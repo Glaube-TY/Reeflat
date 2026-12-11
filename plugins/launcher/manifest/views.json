@@ -1,0 +1,65 @@
+{
+  "views": [
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "en": "Quick launch",
+        "zh": "快捷启动"
+      },
+      "preferredWidth": 0.36,
+      "preferredHeight": 0.4,
+      "maxInstances": null,
+      "operations": ["environment",
+        "allocate",
+        "create",
+        "update",
+        "read",
+        "list",
+        "delete",
+        "restore",
+        "pending-writes",
+        "outcome",
+        "forget-write",
+        "browse",
+        "browse-trash",
+        "new-link",
+        "edit-shortcut",
+        "delete-shortcut",
+        "restore-shortcut",
+        "launch",
+        "system-menu",
+        "preferences",
+        "set-preferences",
+        "choose-folder",
+        "add-programs",
+        "icon",
+        "icon-file",
+        "set-icon",
+        "clear-icon"
+      ],
+      "menus": [
+        {
+          "key": "edit-shortcut",
+          "title": {
+            "en": "Edit",
+            "zh": "编辑"
+          },
+          "operationKey": "edit-shortcut",
+          "group": "shortcut"
+        },
+        {
+          "key": "delete-shortcut",
+          "title": {
+            "en": "Move to trash",
+            "zh": "移入回收站"
+          },
+          "operationKey": "delete-shortcut",
+          "group": "shortcut"
+        }
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

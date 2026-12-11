@@ -1,0 +1,30 @@
+[data-rf-part="notification-entry"] {display:contents}
+[data-rf-part="notification-entry"]>button {position:relative}
+[data-rf-part="notification-entry"] [data-rf-ui="badge"] {position:absolute;inset-block-start:0;inset-inline-end:0;transform:translate(25%,-25%)}
+[data-rf-part="mobile-notifications"] {display:grid;place-items:center;flex:none;inline-size:var(--rf-mobile-tab-width)}
+[data-rf-part="sidebar-footer"] {flex-wrap:wrap}
+[data-rf-part=custom-dialog]:has(> [data-rf-ui=dialog-body] > [data-rf-part=notification-center]) {max-block-size:var(--rf-layer-available-height)}
+body:has([data-rf-part=workbench][data-sidebar=hidden]) [data-rf-part=custom-dialog]:has(> [data-rf-ui=dialog-body] > [data-rf-part=notification-center]) {
+ inset-block:auto calc(var(--rf-space) * 2 + var(--rf-safe-bottom,0px)) !important;
+ inset-inline:calc(var(--rf-space) * 2) auto !important;
+}
+[data-rf-part="notification-center"] {display:grid;gap:calc(var(--rf-space) * 3);min-width:0;overflow-wrap:anywhere}
+[data-rf-part="notification-center"] header {display:flex;align-items:center;justify-content:space-between}
+[data-rf-part="notification-center"] :is(h3,h4,p) {margin:0}
+[data-rf-part="notification-center"] h3 {font-size:var(--rf-type-size-heading);font-weight:var(--rf-type-weight-medium)}
+[data-rf-part="notification-center"] h4 {font-size:var(--rf-type-size-body);font-weight:var(--rf-type-weight-medium)}
+[data-rf-part="notification-center"]>section {display:grid;gap:var(--rf-space)}
+[data-rf-part="notification-list"] {list-style:none;padding:0;margin:0}
+[data-rf-part="notification-list"]:empty {display:none}
+[data-rf-part="notification-list"]>li+li {border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft)}
+[data-rf-part="notification-list"] article {display:grid;justify-items:start;min-width:0;padding-block:var(--rf-space)}
+button[data-rf-part="notification-card"] {display:grid;grid-template-columns:minmax(0, 1fr);justify-content:stretch;justify-items:start;align-content:start;gap:var(--rf-space);inline-size:100%;padding-inline:0;text-align:start;white-space:normal}
+[data-rf-part="notification-list"] article > button[data-rf-variant="text"] {padding-inline-start:0}
+[data-rf-part="notification-card"] strong {font-weight:var(--rf-type-weight-medium)}
+[data-rf-part="notification-source"],[data-rf-part="notification-day"],[data-rf-part="notification-list"] time {font-size:var(--rf-type-size-small);color:var(--rf-text-muted)}
+[data-rf-part="notification-source"],[data-rf-part="notification-actions"] {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);flex-wrap:wrap}
+[data-rf-part="notification-day"] {padding:var(--rf-space) 0 0}
+[data-rf-part="notification-list"] time {font-variant-numeric:tabular-nums}
+@media (pointer:coarse) {
+ [data-rf-part="notification-center"] button {min-block-size:var(--rf-control-hit-size)}
+}

@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Glaube-TY/Reeflat/kernel/broker"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
+)
+
+type httpServerOptions struct {
+	Addr         string
+	WebDir       string
+	Handle       func(context.Context, []byte) broker.Response
+	SyncHandler  http.Handler
+	PeerHandler  http.Handler
+	CancelSync   func()
+	CancelEvents func()
+	SessionToken string
+	Password     *webPassword
+	Desktop      bool
+}
+
+func requestOriginAllowed(r *http.Request) bool {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	origins := r.Header.Values("Origin")
+	return len(origins) == 0 || len(origins) == 1 && origins[0] == scheme+"://"+r.Host
+}
+
+func browserFrontend(r *http.Request) string {
+	if strings.Contains(strings.ToLower(r.UserAgent()), "mobile") {
+		return "browser-mobile"
+	}
+	return "browser-desktop"
+}
+
+func newHTTPServer(opts httpServerOptions) *http.Server {
+	mux := http.NewServeMux()
+
+	// Health check endpoint for Docker / container orchestration
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy"}`))
+	})
+
+	// Mount Hub routes if Hub server is provided
+	if opts.SyncHandler != nil {
+		mux.Handle("/api/sync/v1/", opts.SyncHandler)
+	}
+	if opts.PeerHandler != nil {
+		mux.Handle("/api/sync/peer/v1/", opts.PeerHandler)
+	}
+
+	active := make(chan struct{}, 8)
+	streams := make(chan struct{}, 8)
+	authorize := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !requestOriginAllowed(r) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			slots := active
+			if r.URL.Path == "/api/events" {
+				slots = streams
+			}
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			default:
+				http.Error(w, "busy", http.StatusTooManyRequests)
+				return
+			}
+			auth := r.Header.Get("Authorization")
+			if r.URL.Path == "/api/views/render" {
+				if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+					http.Error(w, "invalid_argument", http.StatusBadRequest)
+					return
+				}
+				controller := http.NewResponseController(w)
+				_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
+				defer controller.SetReadDeadline(time.Time{})
+				r.Body = http.MaxBytesReader(w, r.Body, 32*1024*1024)
+				if r.ParseForm() != nil || len(r.PostForm) != 2 || len(r.PostForm["accessToken"]) != 1 || len(r.PostForm["document"]) != 1 {
+					http.Error(w, "invalid_argument", http.StatusBadRequest)
+					return
+				}
+				auth = "Bearer " + r.PostForm.Get("accessToken")
+			}
+			if opts.SessionToken == "" || !hmac.Equal([]byte(auth), []byte("Bearer "+opts.SessionToken)) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-store")
+			r.Body = http.MaxBytesReader(w, r.Body, 6*1024*1024)
+			next.ServeHTTP(w, r)
+		})
+	}
+	// Broker API endpoint for browser / Web client
+	if opts.Handle != nil {
+		mux.Handle("/api/auth/login", webLogin(opts))
+		mux.Handle("/api/broker", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+
+			ctx := broker.WithTransport(platform.WithFrontend(r.Context(), browserFrontend(r)), "http")
+
+			resp := opts.Handle(ctx, body)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		})))
+		mux.Handle("POST /api/views/render", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body := r.PostForm.Get("document")
+			if len(body) > 24*1024*1024 || !utf8.ValidString(body) {
+				http.Error(w, "invalid_argument", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src data: 'unsafe-inline'; style-src data: 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'")
+			_, _ = io.WriteString(w, body)
+		})))
+		agents := externalAgentHandler(webAPI{opts.Handle})
+		if opts.SessionToken == "" {
+			agents = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			})
+		}
+		mux.Handle("/api", agents)
+		mux.Handle("/api/agent", agents)
+		mux.Handle("/mcp/agent", agents)
+		registerWebAPI(mux, opts, authorize, agents)
+	}
+
+	// Web UI static files with Single Page Application (SPA) fallback
+	if opts.WebDir != "" {
+		mux.HandleFunc("GET /api/docs", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/api/docs/", http.StatusTemporaryRedirect)
+		})
+		mux.HandleFunc("GET /api/docs/", func(w http.ResponseWriter, r *http.Request) {
+			name := strings.TrimPrefix(r.URL.Path, "/api/docs/")
+			if name == "" {
+				name = "index.html"
+			}
+			if name != "index.html" && name != "bootstrap.js" && name != "swagger-ui.css" && name != "swagger-ui-bundle.js" && name != "THIRD_PARTY_NOTICES.txt" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+			http.ServeFile(w, r, filepath.Join(opts.WebDir, "api/docs", name))
+		})
+		fs := http.Dir(opts.WebDir)
+		fileServer := http.FileServer(fs)
+
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			// Don't intercept API routes
+			if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/health" {
+				http.NotFound(w, r)
+				return
+			}
+
+			cleanPath := filepath.Clean(r.URL.Path)
+			filePath := filepath.Join(opts.WebDir, cleanPath)
+
+			info, err := os.Stat(filePath)
+			if err == nil && !info.IsDir() {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+
+			// SPA fallback: serve index.html for client-side routing
+			indexPath := filepath.Join(opts.WebDir, "index.html")
+			if _, err := os.Stat(indexPath); err == nil {
+				http.ServeFile(w, r, indexPath)
+				return
+			}
+
+			fileServer.ServeHTTP(w, r)
+		})
+	}
+
+	server := &http.Server{
+		Addr:              opts.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if opts.CancelEvents != nil {
+		server.RegisterOnShutdown(opts.CancelEvents)
+	}
+	if opts.CancelSync != nil {
+		server.RegisterOnShutdown(opts.CancelSync)
+	}
+	return server
+}

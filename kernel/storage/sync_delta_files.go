@@ -1,0 +1,262 @@
+package storage
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+)
+
+func (r *Root) stageSyncFileObjects(ctx context.Context, batch syncv1.Batch) error {
+	for _, unit := range batch.Units {
+		for _, change := range unit.Changes {
+			if change.Wire() != "platform:file-object" || len(change.Blobs) == 0 {
+				continue
+			}
+			var relative string
+			if err := json.Unmarshal(change.Fields["relativePath"].Value, &relative); err != nil {
+				return ErrTypedRow
+			}
+			if !validSyncObjectPath(relative, change.ID) {
+				return ErrForbidden
+			}
+			ref := change.Blobs[0]
+			var contentHash string
+			var size int64
+			if json.Unmarshal(change.Fields["contentHash"].Value, &contentHash) != nil || contentHash != ref.SHA256 || json.Unmarshal(change.Fields["size"].Value, &size) != nil || size != int64(ref.Bytes) {
+				return ErrTypedRow
+			}
+			source := syncBlobDirectory + "/durable/" + ref.SHA256
+			if err := r.check(source, true); err != nil {
+				return err
+			}
+			if _, err := r.dir.Lstat(source); errors.Is(err, os.ErrNotExist) {
+				name, _, err := r.syncBlobPath(ctx, ref.SHA256)
+				if err != nil {
+					return err
+				}
+				source = name
+			} else if err != nil {
+				return err
+			}
+			if err := r.copySyncObject(ctx, relative, source, ref); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validSyncObjectPath(relative, objectID string) bool {
+	module, _, ok := strings.Cut(relative, "/")
+	return ok && machineKey(module) && contract.IsID(objectID) && relative == objectRelativePath(module, objectID)
+}
+func (r *Root) copySyncObject(ctx context.Context, relative, source string, ref syncv1.BlobRef) error {
+	module, _, _ := strings.Cut(relative, "/")
+	if err := r.ensureManagedObjectDirectory(module); err != nil {
+		return err
+	}
+	return r.copyVerifiedSyncBlob(ctx, "files/"+relative, source, ref)
+}
+
+func (r *Root) copyVerifiedSyncBlob(ctx context.Context, target, source string, ref syncv1.BlobRef) error {
+	if err := r.check(target, true); err != nil {
+		return err
+	}
+	if info, err := r.dir.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != int64(ref.Bytes) {
+			return ErrExternal
+		}
+		return verifyImmutableObject(r.dir, target, int64(ref.Bytes), ref.SHA256, make([]byte, 64<<10))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := r.check(source, false); err != nil {
+		return err
+	}
+	input, err := r.dir.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	token, err := contract.NewID()
+	if err != nil {
+		return err
+	}
+	temporary := target + "-pending-" + token
+	output, err := r.dir.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer r.dir.Remove(temporary)
+	hash := sha256.New()
+	size, copyErr := io.Copy(io.MultiWriter(output, hash), io.LimitReader(input, int64(ref.Bytes)+1))
+	if copyErr != nil || size != int64(ref.Bytes) || hex.EncodeToString(hash.Sum(nil)) != ref.SHA256 {
+		output.Close()
+		return errors.Join(ErrExternal, copyErr)
+	}
+	if err := errors.Join(output.Sync(), output.Close(), ctx.Err()); err != nil {
+		return err
+	}
+	if err := r.dir.Rename(temporary, target); err != nil {
+		return err
+	}
+	return r.synchronizeDirectory(path.Dir(target))
+}
+
+func (r *Root) installSyncFileObject(ctx context.Context, tx *sql.Tx, _ syncv1.Peer, row map[string]any) error {
+	id, idOK := row["object_id"].(string)
+	relative, pathOK := row["relative_path"].(string)
+	size, sizeOK := sqlInteger(row["size"])
+	if !idOK || !pathOK || !sizeOK || !validSyncObjectPath(relative, id) {
+		return ErrForbidden
+	}
+	var reserved string
+	if err := tx.QueryRowContext(ctx, "SELECT entity_type_key FROM entity_ownerships WHERE entity_id=? AND data_class='platform'", id).Scan(&reserved); err != nil || reserved != "file-object" {
+		return errors.Join(ErrForbidden, err)
+	}
+	info, err := r.dir.Lstat("files/" + relative)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return errors.Join(ErrIncompatible, err)
+	}
+	return nil
+}
+
+func (r *Root) PublishSyncPending(ctx context.Context, epoch string) error {
+	if err := r.beginSharedWrite(ctx); err != nil {
+		return err
+	}
+	defer r.sharedWrites.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.publishSyncPendingLocked(ctx, epoch)
+}
+func (r *Root) publishSyncPendingLocked(ctx context.Context, epoch string) error {
+	if err := r.guardSyncEpoch(ctx, epoch); err != nil {
+		return err
+	}
+	rows, err := queryRows(ctx, r.db["state"], "SELECT server_seq,body FROM hub_sync_log WHERE published=0 ORDER BY server_seq LIMIT 128")
+	if err != nil {
+		return err
+	}
+	for _, item := range rows {
+		row := item.(map[string]any)
+		source, ok := row["body"].([]byte)
+		if !ok {
+			return ErrIncompatible
+		}
+		var entry syncv1.Entry
+		if err = json.Unmarshal(source, &entry); err != nil {
+			return err
+		}
+		if r.fail != nil {
+			if err := r.fail("before-sync-file-publication"); err != nil {
+				return err
+			}
+		}
+		if err := r.publishSyncFiles(ctx, entry.Units); err != nil {
+			return err
+		}
+		tx, err := r.db["state"].BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE hub_sync_log SET published=1 WHERE server_seq=?", entry.Seq)
+		if err == nil {
+			err = r.advanceSyncVisible(ctx, tx, epoch)
+		}
+		if err == nil {
+			err = r.commitSharedState(tx)
+		} else {
+			tx.Rollback()
+		}
+		if err != nil {
+			return err
+		}
+		r.publishSyncState(ctx, entry)
+	}
+	return nil
+}
+
+func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
+	for _, unit := range units {
+		for _, change := range unit.Changes {
+			if change.Wire() == "platform:managed-file" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) error {
+	for _, unit := range units {
+		for _, change := range unit.Changes {
+			if change.Wire() != "platform:managed-file" {
+				continue
+			}
+			var owner string
+			if err := r.db["state"].QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&owner); err != nil {
+				return err
+			}
+			record, err := r.managedFileRecord(ctx, r.db["state"], owner, "f.file_id=? AND v.revision=f.revision", change.ID)
+			if err != nil {
+				return err
+			}
+			contents, err := r.fileObjectBytes(&record.control)
+			if err != nil {
+				return err
+			}
+			installation := r.coreID
+			previousProjection := true
+			err = r.db["runtime"].QueryRowContext(ctx, "SELECT installation_id FROM plugin_file_projections WHERE module_key=? AND file_id=?", owner, change.ID).Scan(&installation)
+			if errors.Is(err, sql.ErrNoRows) {
+				previousProjection = false
+				recordOwner := recordConflictOwner(record.control)
+				if recordOwner != "platform" {
+					records, err := r.pluginInstallations(ctx, r.localDeviceID)
+					if err != nil {
+						return err
+					}
+					index := slices.IndexFunc(records, func(record *PluginInstallation) bool { return record.Key() == recordOwner })
+					if index < 0 {
+						installation, err = r.admitExtensionForSyncProjection(ctx, recordOwner)
+						if err != nil {
+							return err
+						}
+					} else {
+						installation = records[index].ID()
+					}
+				} else if strings.HasPrefix(record.control.RelativePath, "extensions/") {
+					installation = r.extensionFiles().installation
+				}
+			} else if err != nil {
+				return err
+			}
+			session := &Session{root: r, owner: owner, installation: installation, read: true, write: true}
+			var previous *fileControl
+			if previousProjection && record.previous != nil {
+				ancestor, err := r.managedFileRecord(ctx, r.db["state"], owner, "v.version_id=?", *record.previous)
+				if err == nil {
+					previous = &ancestor.control
+				} else if !errors.Is(err, ErrNotFound) {
+					return err
+				}
+			}
+			if err := session.materialize(ctx, record.control, previous, contents, record.control.RelativePath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -1,0 +1,214 @@
+{
+  "format": 1,
+  "version": "1.0.0",
+  "sdk": 1,
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "maxInstances": null,
+  "requiredCapabilities": [
+    "ui.dialog"
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "text-tools",
+      "operations": [
+        "format",
+        "configuration",
+        "configure",
+        "allocate"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ],
+  "apiDependencies": [],
+  "dependencies": [],
+  "views": [
+    {
+      "key": "main",
+      "kind": "nativeForm",
+      "title": {
+        "en": "Format text",
+        "zh": "处理文本"
+      },
+      "action": {
+        "en": "Format",
+        "zh": "处理"
+      },
+      "resultLabel": {
+        "en": "Result",
+        "zh": "结果"
+      },
+      "resultKey": "result",
+      "operation": "format",
+      "preferredWidth": 0.35,
+      "preferredHeight": 0.35,
+      "maxInstances": null,
+      "fields": [
+        {
+          "key": "text",
+          "kind": "text",
+          "label": {
+            "en": "Text",
+            "zh": "文本"
+          },
+          "initial": "Hello"
+        }
+      ],
+      "commands": [
+        {
+          "key": "preview",
+          "label": {
+            "en": "Preview",
+            "zh": "预览"
+          },
+          "operation": "preview",
+          "placement": "toolbar"
+        }
+      ]
+    }
+  ],
+  "defaultViewKey": "main",
+  "configuration": [
+    {
+      "key": "prefix",
+      "kind": "text",
+      "label": {
+        "en": "Prefix",
+        "zh": "前缀"
+      },
+      "initial": ""
+    },
+    {
+      "key": "uppercase",
+      "kind": "toggle",
+      "label": {
+        "en": "Uppercase",
+        "zh": "转为大写"
+      },
+      "initial": false
+    }
+  ],
+  "intervals": [],
+  "storage": null,
+  "key": "example-text-tools",
+  "name": {
+    "en": "Text tools example",
+    "zh": "文本工具示例"
+  },
+  "operations": [
+    {
+      "key": "format",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "configuration",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "configure",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "uppercase": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requestId",
+          "revision",
+          "prefix",
+          "uppercase"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "allocate",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "preview",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "preview-closed",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    }
+  ]
+}

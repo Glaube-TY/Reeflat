@@ -1,0 +1,123 @@
+package storage
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	sqlite3 "github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/util/vfsutil"
+	"github.com/ncruces/go-sqlite3/vfs"
+)
+
+// The public file-control API exposes the actual VFS file, without reaching into driver internals.
+func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
+	if !vfs.SupportsFileLocking || !vfs.SupportsSharedMemory {
+		return nil, ErrIncompatible
+	}
+	return driver.Open(uri, func(connection *sqlite3.Conn) error {
+		if name == "runtime" {
+			r.runtimeConnection.Add(1)
+			if err := connection.CreateFunction("reeflat_path_matches", 2, sqlite3.DETERMINISTIC|sqlite3.DIRECTONLY,
+				func(ctx sqlite3.Context, args ...sqlite3.Value) {
+					ctx.ResultBool(strings.EqualFold(args[0].Text(), args[1].Text()))
+				}); err != nil {
+				return err
+			}
+		}
+		if err := fts5.Register(connection); err != nil {
+			return err
+		}
+		if name == "state" {
+			r.stateConnection.Add(1)
+			if err := connection.CreateFunction("reeflat_plugin_record_values", 3, sqlite3.DIRECTONLY,
+				func(ctx sqlite3.Context, args ...sqlite3.Value) {
+					source, err := r.flexibleRecordBytes(args[0].Text(), args[1].Text(), args[2].Int64())
+					if err != nil {
+						ctx.ResultError(err)
+						return
+					}
+					record, err := decodeFlexibleRecord(source)
+					if err != nil {
+						ctx.ResultError(err)
+						return
+					}
+					value, err := contract.CanonicalJSON(record.Values)
+					if err != nil {
+						ctx.ResultError(err)
+						return
+					}
+					ctx.ResultText(string(value))
+				}); err != nil {
+				return err
+			}
+		}
+		if name == "core" || name == "state" {
+			connection.WALHook(func(conn *sqlite3.Conn, schema string, pages int) error {
+				if r.trackWrites.Load() {
+					r.savedAt.Store(time.Now().UnixNano())
+				}
+				if pages >= 1000 {
+					_, _, _ = conn.WALCheckpoint(schema, sqlite3.CHECKPOINT_PASSIVE)
+				}
+				return nil
+			})
+		}
+		file, err := connection.FileControl("main", sqlite3.FCNTL_FILE_POINTER)
+		if err != nil {
+			return err
+		}
+		openedFile, ok := file.(vfs.File)
+		if !ok {
+			return ErrIncompatible
+		}
+		physical, ok := vfsutil.UnwrapFile[interface {
+			vfs.File
+			Stat() (os.FileInfo, error)
+		}](openedFile)
+		if !ok {
+			return ErrIncompatible
+		}
+		return connection.CreateFunction("reeflat_root_file_unchanged", 0, sqlite3.DIRECTONLY,
+			func(ctx sqlite3.Context, _ ...sqlite3.Value) {
+				relative := "database/" + name + ".sqlite"
+				if err := r.verifyDirectoryPins(); err != nil {
+					ctx.ResultBool(false)
+					return
+				}
+				opened, openErr := physical.Stat()
+				current, pathErr := r.dir.Lstat(relative)
+				if openErr != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+					ctx.ResultBool(false)
+					return
+				}
+				file, err := r.dir.Open(relative)
+				if err != nil {
+					ctx.ResultBool(false)
+					return
+				}
+				held, statErr := file.Stat()
+				linkErr := singleLink(file)
+				closeErr := file.Close()
+				ctx.ResultBool(statErr == nil && linkErr == nil && closeErr == nil && os.SameFile(opened, held))
+			})
+	})
+}
+
+func requireOpenStore(db interface {
+	QueryRow(string, ...any) *sql.Row
+}) error {
+	var unchanged int
+	if err := db.QueryRow("SELECT reeflat_root_file_unchanged()").Scan(&unchanged); err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	if unchanged != 1 {
+		return ErrIncompatible
+	}
+	return nil
+}

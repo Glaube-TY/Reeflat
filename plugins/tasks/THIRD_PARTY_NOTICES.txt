@@ -1,0 +1,10 @@
+Reeflat Tasks - third-party data
+
+IANA timezone data, pinned release 2026d.
+Upstream transition facts are public domain.
+License: https://data.iana.org/time-zones/tzdb/LICENSE
+Trusted UTC window: [2020-01-01T00:00:00Z, 2038-01-01T00:00:00Z).
+Generation input: tzdata 2026.4, tzdata-2026.4-py2.py3-none-any.whl.
+Pinned source SHA-256: c2169a8b0a7a5e9674da5a135ccdfb2b3e671b333ed9fed17b41f73c34476e81
+Packaging project license: https://github.com/python/tzdata/blob/master/LICENSE
+The generated JSON contains zone names, offsets, UTC transition seconds and provenance.

@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "key": "calendar",
+  "name": {
+    "en": "Calendar",
+    "zh": "日历"
+  },
+  "description": {
+    "en": "Browse days, weeks, months and years with events from enabled calendar sources.",
+    "zh": "按日、周、月、年查看本地日程和已启用的日历来源。"
+  },
+  "sdk": 1,
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [
+    "files.own.read",
+    "files.own.write",
+    "ui.dialog",
+    "calendar.sources.read",
+    "entities.publish",
+    "notifications.publish"
+  ],
+  "dependencies": []
+}

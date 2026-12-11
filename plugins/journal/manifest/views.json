@@ -1,0 +1,39 @@
+{
+  "views": [
+    {
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "zh": "日记",
+        "en": "Journal"
+      },
+      "preferredWidth": 0.9,
+      "preferredHeight": 0.88,
+      "maxInstances": 1,
+      "operations": [
+        "open-source-entry",
+        "entry",
+        "entries",
+        "month-days",
+        "save-entry",
+        "remove-entry",
+        "entry-outcome",
+        "draft",
+        "protect-draft",
+        "clear-draft",
+        "recover-draft",
+        "attachment",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read",
+        "index",
+        "find",
+        "restore-entry",
+        "input-frame"
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

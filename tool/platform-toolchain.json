@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "checkedAt": "2026-11-05",
+  "node": "26.13.0",
+  "npm": "12.2.2",
+  "go": "1.27.5",
+  "rust": "1.100.1",
+  "dependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.6",
+    "@vitejs/plugin-react": "6.2.1",
+    "@capacitor/core": "8.6.0",
+    "@capacitor/cli": "8.6.0",
+    "@capacitor/android": "8.6.0",
+    "@capacitor/ios": "8.6.0",
+    "codemirror": "6.0.2",
+    "@codemirror/lang-markdown": "6.5.2",
+    "yaml": "2.9.1",
+    "markdown-it": "15.0.3"
+  },
+  "goModules": {
+    "golang.org/x/mobile": "v0.0.0-20261011034528-197770444867",
+    "github.com/google/uuid": "v1.6.0",
+    "github.com/tetratelabs/wazero": "v1.12.0",
+    "github.com/ncruces/go-sqlite3": "v0.36.0",
+    "github.com/ncruces/go-sqlite3-wasm/v6": "v6.4.35401"
+  },
+  "sources": [
+    "https://nodejs.org/dist/index.json",
+    "https://go.dev/dl/?mode=json",
+    "https://react.dev/versions",
+    "https://www.typescriptlang.org/download/",
+    "https://vite.dev/releases",
+    "https://capacitorjs.com/docs",
+    "https://registry.npmjs.org/",
+    "https://pkg.go.dev/github.com/ncruces/go-sqlite3@v0.36.0/ext/fts5",
+    "https://pkg.go.dev/golang.org/x/mobile/cmd/gomobile",
+    "https://pkg.go.dev/github.com/ncruces/go-sqlite3@v0.36.0"
+  ],
+  "archives": {
+    "node-v26.13.0-win-x64.zip": "dcc60d59a0746999f99064a01c020445d54d84228c691cdbf25b49ac3b59150a",
+    "go1.27.5.windows-amd64.zip": "d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847",
+    "android-ndk-r30-windows.zip": "b830098aaf18b67a42eb831c404e15e5f2990a474f054ac145b0bc957ac6d729"
+  },
+  "executionCandidate": {
+    "engine": "QuickJS-NG WASI from fastschema/qjs v0.0.6",
+    "engineCommit": "d01ca4491fb24ccfeccb4c7394e28a3b21fd5986",
+    "wasmSha256": "88fcbeead33cca3ec8394feb0fb3eec8047ec9ac5062aba7a63799cee11989b7",
+    "adapter": "Direct wazero, no filesystem preopens; wrapper is not linked"
+  },
+  "android": {
+    "ndk": "30.0.16248370",
+    "release": "r30 LTS",
+    "source": "https://developer.android.com/ndk/downloads",
+    "kernelProbe": {
+      "minSdk": 24,
+      "abi": "arm64-v8a"
+    }
+  },
+  "sqliteAdmission": {
+    "implementation": "Public FCNTL_FILE_POINTER + os.SameFile on the real file and anchored Root"
+  }
+}

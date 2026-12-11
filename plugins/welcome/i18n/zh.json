@@ -1,0 +1,6 @@
+{
+  "welcome.notes": "新建笔记",
+  "welcome.tasks": "新建任务",
+  "welcome.components": "添加组件",
+  "welcome.unavailable": "无法打开组件。请检查扩展状态。"
+}

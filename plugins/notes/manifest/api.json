@@ -1,0 +1,1319 @@
+{
+  "operations": [
+    {
+      "key": "favorite-state",
+      "domainOperationKey": "read",
+      "description": "读取该文档的收藏状态、收藏记录 ID 和版本。首次收藏的记录 ID 为空，版本为 0。",
+      "inputSchema": {"type":"object","properties":{"fileId":{"type":"string"}},"required":["fileId"],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"favorite":{"type":"boolean"},"favoriteId":{},"revision":{"type":"integer"}},"required":["favorite","favoriteId","revision"],"additionalProperties":false}
+    },
+    {
+      "key": "set-favorite",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["favoriteId"]},
+      "domainOperationKey": "write",
+      "description": "收藏或取消收藏文档。使用 favorite-state 的记录 ID 和版本，首次收藏用 allocate 分配记录 ID。结果未知时通过原 requestId 查询 outcome。",
+      "inputSchema": {"type":"object","properties":{"fileId":{"type":"string"},"favoriteId":{"type":"string"},"requestId":{"type":"string"},"expectedRevision":{"type":"integer"},"favorite":{"type":"boolean"}},"required":["fileId","favoriteId","requestId","expectedRevision","favorite"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "favorites-page",
+      "domainOperationKey": "read",
+      "description": "按收藏时间（favorited）、修改时间（updated）或创建时间（created）列出可打开的收藏，每页最多五条。默认收藏时间倒序（desc）。续页使用原 nextCursor 和相同的排序依据及方向，正序用 asc。",
+      "inputSchema": {"type":"object","properties":{"cursor":{"type":"string"},"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":[],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"fileId":{"type":"string"},"title":{"type":"string"},"icon":{}},"required":["fileId","title","icon"],"additionalProperties":false}},"nextCursor":{}},"required":["items","nextCursor"],"additionalProperties":false}
+    },
+    {
+      "key": "favorite-preferences",
+      "description": "读取当前收藏文档组件的排序依据与顺序。",
+      "domainOperationKey": "read",
+      "inputSchema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":["sortBy","sortOrder"],"additionalProperties":false}
+    },
+    {
+      "key": "set-favorite-preferences",
+      "description": "更新当前收藏文档组件的排序。sortBy 支持 favorited、updated、created，sortOrder 支持 asc、desc。",
+      "domainOperationKey": "write",
+      "inputSchema": {"type":"object","properties":{"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":[],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":["sortBy","sortOrder"],"additionalProperties":false}
+    },
+    {
+      "key": "topic-page",
+      "domainOperationKey": "read",
+      "description": "按笔记相对目录（含子目录）、精确标签和标题关键词筛选，多个非空条件同时满足。每页最多五条，offset 从 0 开始每次加 5，续页传原 state。pending 为 true 时传相同参数及返回的 state 重读同页。",
+      "inputSchema": {"type":"object","properties":{"offset":{"type":"integer"},"state":{"type":"string"},"count":{"type":"integer"},"sortBy":{"type":"string"},"sortOrder":{"type":"string"},"folder":{"type":"string"},"keyword":{"type":"string"},"tag":{"type":"string"}},"required":["offset"],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"fileId":{"type":"string"},"title":{"type":"string"},"icon":{},"updated":{"type":"string"},"created":{"type":"string"}},"required":["fileId","title","icon","updated","created"],"additionalProperties":false}},"state":{"type":"string"},"pending":{"type":"boolean"}},"required":["items","state","pending"],"additionalProperties":false}
+    },
+    {
+      "key": "topic-preferences",
+      "domainOperationKey": "read",
+      "description": "读取当前专题文档组件的筛选条件、显示篇数与排序。",
+      "inputSchema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "set-topic-preferences",
+      "domainOperationKey": "write",
+      "description": "更新当前专题文档组件的筛选条件、显示篇数与排序。",
+      "inputSchema": {"type":"object","properties":{"folder":{"type":"string"},"keyword":{"type":"string"},"tag":{"type":"string"},"count":{"type":"integer"},"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":[],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "recent-count",
+      "description": "读取当前最近文档组件保存的显示篇数，默认五篇。",
+      "domainOperationKey": "read",
+      "inputSchema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+      "outputSchema": {"type":"integer"}
+    },
+    {
+      "key": "set-recent-count",
+      "description": "设置当前最近文档组件的显示篇数，支持 5、10、15、20 和 50。",
+      "domainOperationKey": "write",
+      "inputSchema": {"type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false},
+      "outputSchema": {"type":"integer"}
+    },
+    {
+      "key": "recent-preferences",
+      "description": "读取当前最近文档组件的显示篇数、排序依据及顺序。",
+      "domainOperationKey": "read",
+      "inputSchema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "set-recent-preferences",
+      "description": "更新当前组件的指定偏好。count 支持 5、10、15、20、50，sortBy 支持 updated 或 created，sortOrder 支持 asc 或 desc。",
+      "domainOperationKey": "write",
+      "inputSchema": {"type":"object","properties":{"count":{"type":"integer"},"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":[],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "recent-page",
+      "description": "按修改时间或创建时间选出最新的 count 篇，按 sortOrder 排列。offset 从 0 开始，每次加 5，续页传入首页状态及相同排序参数。",
+      "domainOperationKey": "read",
+      "inputSchema": {"type":"object","properties":{"offset":{"type":"integer"},"state":{"type":"string"},"count":{"type":"integer"},"sortBy":{"type":"string"},"sortOrder":{"type":"string"}},"required":["offset"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "recent",
+      "domainOperationKey": "read",
+      "description": "返回最近更新的已保存文档标题、图标和时间，最多五条。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {"limit": {"type": "integer"}},
+        "required": ["limit"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "fileId": {"type": "string"},
+            "title": {"type": "string"},
+            "icon": {},
+            "updated": {"type": "string"}
+          },
+          "required": ["fileId", "title", "icon", "updated"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "key": "calendar-items",
+      "domainOperationKey": "read",
+      "description": "按本地可见日期范围逐页返回日历事项，开始时间为日期或 UTC 时间戳。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          },
+          "fromDay": {
+            "type": "string"
+          },
+          "untilDay": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "boolean"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "until",
+          "fromDay",
+          "untilDay",
+          "locale"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {"key":"conflicts","domainOperationKey":"read","description":"列出本插件需合并的受管文件；分页读取，保留原始版本。","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":[],"additionalProperties":false},"outputSchema":{}},
+    {"key":"conflict-versions","domainOperationKey":"read","description":"列出指定冲突快照的原始版本；fingerprint 改变时重新比较。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"fingerprint":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["fileId","fingerprint"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"conflict-read","domainOperationKey":"read","description":"分块读取共同基线或指定原始版本，不能作为已合并正文。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"fingerprint":{"type":"string"},"transactionId":{"type":"string"},"base":{"type":"boolean"},"offset":{"type":"integer"},"encoding":{"type":"string"}},"required":["fileId","fingerprint"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"conflict-resolve","agent":{"safety":"high-impact","outcome":"conflict-outcome"},"domainOperationKey":"write","description":"确认选定原始版本；精确冲突快照 CAS，丢失回执后用同一请求核对。最终合并正文经普通版本写入提交。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"requestId":{"type":"string"},"conflictFingerprint":{"type":"string"},"transactionId":{"type":"string"}},"required":["fileId","requestId","conflictFingerprint","transactionId"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"conflict-outcome","domainOperationKey":"read","description":"只核对原合并请求，不重新提交。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"requestId":{"type":"string"},"conflictFingerprint":{"type":"string"},"transactionId":{"type":"string"}},"required":["fileId","requestId","conflictFingerprint","transactionId"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"asset-open","domainOperationKey":"write","description":"用系统默认应用打开受管附件的只读副本。无界面调用须提供本插件的组件身份。","agent":{"safety":"high-impact","outcome":"asset-open-outcome"},"inputSchema":{"type":"object","properties":{"assetId":{"type":"string"},"revision":{"type":"integer"},"panel":{"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false},"requestId":{"type":"string"}},"required":["assetId","revision"],"additionalProperties":false},"outputSchema":{"type":"null"}},
+    {"key":"asset-open-outcome","domainOperationKey":"write","description":"核对附件打开的原请求。","inputSchema":{"type":"object","properties":{"requestId":{"type":"string"}},"required":["requestId"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"open-link","domainOperationKey":"write","inputSchema":{"type":"object","properties":{"uri":{"type":"string"}},"required":["uri"],"additionalProperties":false},"outputSchema":{"type":"null"}},
+    {
+      "key": "source-describe",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "allocate",
+      "description": "分配稳定 UUIDv7 的 noteId 和 requestId；原请求的核对与后续发布继续使用原 ID。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "create",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["noteId"]},
+      "description": "在本地创建根笔记或子笔记，返回提交回执、source 和可读路径的 published 状态。无需准备整棵目录树；autoTitle 仅在名称已占用时添加序号。原请求不确定时继续核对同一 requestId。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "noteId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "parentId": {},
+          "autoTitle": {"type":"boolean"}
+        },
+        "required": [
+          "noteId",
+          "requestId",
+          "title",
+          "body",
+          "tags"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "replace",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "description": "按原 expectedRevision 完整替换 Markdown（保留同一个 UUID）。大于 8 KiB 使用 source-* 分块。提交后调用 publish；不确定结果通过 outcome 核对原 requestId。 expectedVersionId 可固定原版本身份，避免数字 revision 在恢复后的歧义。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "source"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "rebase",
+      "description": "三方合并baseRevision 与 baseVersionId 固定的旧版本上的 Markdown 编辑与当前版本，只返回候选内容和当前 revision，不写入。独立的图标、标签和不重叠正文修改可合并；重叠修改返回 conflict。使用返回 revision 进行 replace，保留原 requestId 与回执保护。单帧至多 8 KiB。",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "baseRevision": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "baseVersionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId",
+          "baseRevision",
+          "source",
+          "baseVersionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "versionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "revision",
+          "versionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "reconcile",
+      "description": "核对原写入，不重发。只对已过期且从未进入输入保护的原请求持久封闭为 superseded，再使用新请求合并；已接收的未确认输入继续保留。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "fileId": {
+            "type": "string"
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "fileExtension": {
+            "type": "string"
+          },
+          "mime": {},
+          "contentHash": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "expectedState": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "currentRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "rename",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "description": "修改标题，保持 ID 和任务引用。标题必须符合文件名与同层唯一规则；提交后调用 publish，整理本篇和后代路径。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "set-tags",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "tags"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "set-icon",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "icon": {}
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "icon"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "设置文档图标：使用内置表情的 Unicode 或主题语义图标名称，null 恢复默认。按原 expectedRevision 提交，再调用 publish；保留正文、UUID 和未知元数据。"
+    },
+    {
+      "key": "read",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "delete",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "description": "软删除没有子文档的笔记，保留历史与引用。先处理子文档，再按原版本删除；提交后调用 publish。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "description": "恢复软删除笔记，沿用原 ID；父文档必须存在，名称不得冲突。提交后调用 publish。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "outcome",
+      "description": "按原 requestId 核对业务写入回执。unknown 不表示失败，不自动用新 ID 重试。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {"key":"prepare-layout","description":"读取当前树并整理可读文件位置，不创建业务版本。返回 loading 时以 continuation=loading.cursor 继续；在变更前先完成此准备。","domainOperationKey":"write","inputSchema":{"type":"object","properties":{"continuation":{"type":"string"}},"required":[],"additionalProperties":false},"outputSchema":{}},
+    {"key":"check-title","domainOperationKey":"write","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"title":{"type":"string"},"parentId":{}},"required":["fileId","title","parentId"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"suggest-title","domainOperationKey":"read","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"parentId":{}},"required":["title","parentId"],"additionalProperties":false},"outputSchema":{}},
+    {
+      "key": "publish",
+      "description": "确认已提交的 fileId/revision 对应可读文件和后代路径完成。返回 loading 时保留原 fileId/revision，并以 continuation=loading.cursor 继续到 ready；不重发业务写入。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "continuation":{"type":"string"}
+        },
+        "required": [
+          "fileId",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "rebuild",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "search",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "append-body",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "description": "在指定的正文版本末尾追加 Markdown。校验文件版本与原请求，保留现有正文及其他元数据。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "expectedRevision": {"type": "integer"},
+          "expectedVersionId": {"type": "string"},
+          "body": {"type": "string"}
+        },
+        "required": ["fileId", "requestId", "expectedRevision", "expectedVersionId", "body"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "edit-body",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "description": "按 expectedRevision 修改 Markdown 正文，保持 Frontmatter 的身份与未知元数据。提交后调用 publish；大正文使用 source-*。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "body"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read-chunk",
+      "description": "按 fileId、原 revision 和字节 offset 分块读取原始 Markdown，拼接 contentBase64 字节并按 nextOffset 继续，不能混合版本。includeTitle 返回同一版本的笔记标题。",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "includeTitle": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "source-begin",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "totalBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4194304
+          },
+          "expectedVersionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "totalBytes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "undefined expectedVersionId 可固定原版本身份，避免数字 revision 在恢复后的歧义。"
+    },
+    {
+      "key": "source-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "contentBase64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId",
+          "revision",
+          "offset",
+          "contentBase64"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "source-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "source-input",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "source-commit",
+      "agent": {"safety":"high-impact","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requestId",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list-children",
+      "description": "分页读取父文档的直接子文档；parentId=null 为根。返回 loading 时用 continuation 继续；可传 previewOffset 读取已确认归属的临时节点，最终排序以 items 为准。nextCursor 用于下一页。",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "parentId": {},
+          "previewOffset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "continuation": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "move",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "description": "按 expectedRevision 修改父文档；parentId=null 移到根目录。禁止循环和同层重名。提交后调用 publish，整理整棵子树路径。",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "parentId": {}
+        },
+        "required": [
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "parentId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "workspace",
+      "description": "按 all、search、tag、tags、path、backlinks、outgoing 或 link-targets 查询；引用查询指定 fileId。link-targets 按名称/路径匹配 query（可为空），按精确名称、名称前缀、名称包含、路径匹配排序，始终返回 path。search 为名称/正文字面匹配，保留祖先；返回 loading 时用 continuation 继续，nextCursor 用于下一页。",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "query": {"type":"string"},
+          "fileId": {"type":"string"},
+          "cursor": {
+            "type": "string"
+          },
+          "continuation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {"key":"settings-read","domainOperationKey":"read","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"outputSchema":{}},
+    {"key":"settings-write","domainOperationKey":"write","agent":{"safety":"routine","useResult":true},"inputSchema":{"type":"object","properties":{"requestId":{"type":"string"},"revision":{"type":"integer"},"values":{"type":"object","properties":{"auto_reveal":{"type":"boolean"},"show_tag_counts":{"type":"boolean"}},"required":["auto_reveal","show_tag_counts"],"additionalProperties":false}},"required":["requestId","revision","values"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"open-source-note","domainOperationKey":"read","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+    {"key":"task-links","domainOperationKey":"write","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"task-link-select","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
+    {"key":"task-candidate-select","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
+    {"key":"task-link-action","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
+    {"key":"task-link-save","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
+    {"key":"task-link-finish","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
+    {
+      "key": "asset-begin",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "导入或按 SHA-256 复用资源。单文件 1 MiB；图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "metadataRequestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "metadataId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "metadataRequestId",
+          "hash",
+          "name",
+          "extension",
+          "totalBytes",
+          "metadataId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "追加最多 8192 解码字节。使用 asset-begin/state 返回的原 requestId、revision、receivedBytes；不确定时先检查原状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "contentBase64": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "offset",
+          "contentBase64",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "核对资源原上传/提交状态，不重新发送不确定写入。assetId 必填，requestId 可用于额外核对。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-commit",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "核对完整摘要、图片类型和原上传 revision 后提交，并发布可迁移的共享资源文件。未知结果继续核对原请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-read",
+      "domainOperationKey": "read",
+      "description": "按原 revision 读取已授权资源，返回最多 8192 解码字节；继续使用 nextOffset。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "assetId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-list",
+      "domainOperationKey": "read",
+      "description": "按名称搜索资源库，分页最多 5 项，pending 不可插入；稀疏搜索页可为空，继续 nextCursor。查询变化后重新开始。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "resolve-reference",
+      "domainOperationKey": "read",
+      "description": "解析本空间文档双链或资源。fileId + kind=note/targetId 生成 [[文档名]]；fileId + wiki 解析手写目标（同名用路径），也可用标准 href 或资源 reference。文档 markdown 为双中括号，资源仍为标准相对 Markdown；改名/移动后 publish 维护双链。返回 loading 时用 continuation 继续。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "wiki": {
+            "type": "string"
+          },
+          "href": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "continuation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "outline",
+      "domainOperationKey": "read",
+      "description": "读取当前 Markdown 的标题大纲。支持 64 Ki UTF-16 单元的预览范围；按 revision 固定版本，以 nextOffset 继续每页 5 项。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "notes",
+      "operations": [
+        "recent",
+        "favorite-state",
+        "set-favorite",
+        "favorites-page",
+        "topic-page",
+        "calendar-items",
+        "conflicts",
+        "conflict-versions",
+        "conflict-read",
+        "conflict-resolve",
+        "conflict-outcome",
+        "prepare-layout",
+        "check-title",
+        "suggest-title",
+        "workspace",
+        "settings-read",
+        "settings-write",
+        "allocate",
+        "create",
+        "replace",
+        "rebase",
+        "rename",
+        "set-tags",
+        "set-icon",
+        "read",
+        "list",
+        "delete",
+        "restore",
+        "outcome",
+        "reconcile",
+        "publish",
+        "rebuild",
+        "search",
+        "edit-body",
+        "append-body",
+        "read-chunk",
+        "source-begin",
+        "source-append",
+        "source-state",
+        "source-input",
+        "source-commit",
+        "list-children",
+        "move",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read",
+        "asset-open",
+        "asset-open-outcome",
+        "asset-list",
+        "resolve-reference",
+        "outline"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ],
+  "apiDependencies": [
+    {"provider":"tasks","apiContractKey":"tasks","operationKey":"read","required":false},
+    {"provider":"tasks","apiContractKey":"tasks","operationKey":"write","required":false}
+  ]
+}

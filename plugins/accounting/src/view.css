@@ -1,0 +1,266 @@
+.accounting {
+ display:grid;
+ grid-template:"header actions" auto "filters filters" auto "body body" minmax(0,1fr) / minmax(0,1fr) auto;
+ reading-flow:grid-rows;
+ min-inline-size:0;
+ block-size:100%;
+ overflow:hidden;
+ color:var(--rf-text);
+ background:var(--rf-surface);
+ container:accounting / inline-size;
+}
+.accounting[data-compact] {
+ grid-template:"header" auto "filters" auto "body" minmax(0,1fr) "actions" auto / minmax(0,1fr);
+}
+.accounting-header,.accounting-actions {
+ display:flex;
+ justify-content:space-between;
+ align-items:center;
+ gap:calc(var(--rf-space) * 2);
+ padding:var(--rf-space) calc(var(--rf-space) * 3);
+}
+.accounting-header {
+ grid-area:header;
+ border-block-end:var(--rf-border-width) solid var(--rf-border-soft);
+ align-items:stretch;
+ padding-block:0;
+}
+.accounting-header nav,.accounting-kinds {
+ display:flex;
+ align-items:center;
+ gap:var(--rf-space);
+}
+.accounting-header nav {
+ min-inline-size:0;
+ overflow:auto;
+ scrollbar-width:none;
+ white-space:nowrap;
+}
+.accounting-header nav > button {
+ align-self:stretch;
+ flex:none;
+ min-block-size:var(--rf-control-height-lg);
+ padding-inline:calc(var(--rf-space) * 3);
+ border:0;
+ border-block-end:calc(var(--rf-border-width) * 2) solid transparent;
+ border-radius:0;
+ color:var(--rf-tab-text);
+ --rf-button-hover-bg:transparent;
+ --rf-button-active-bg:transparent;
+}
+.accounting-header nav > button:focus-visible {outline-offset:calc(-2 * var(--rf-focus-width))}
+.accounting-header nav > button[aria-current=page] {
+ border-block-end-color:var(--rf-tab-indicator);
+ color:var(--rf-tab-selected-text);
+ font-weight:var(--rf-type-weight-strong);
+}
+.accounting-kinds [aria-pressed=true] {
+ background:var(--rf-accent-soft);
+ color:var(--rf-text);
+}
+.accounting-filters {
+ grid-area:filters;
+ display:grid;
+ grid-template-columns:minmax(0,10rem);
+ align-items:start;
+ gap:calc(var(--rf-space) * 2);
+ padding:calc(var(--rf-space) * 3);
+ --accounting-filter-height:var(--rf-control-height);
+}
+.accounting-filters[data-entries=true] {
+ grid-template-columns:minmax(0,10rem) minmax(0,13rem) minmax(120px,9rem) minmax(0,15rem);
+}
+.accounting-filters :is(input,select,summary) {
+ inline-size:100%;
+ min-inline-size:0;
+ min-block-size:var(--accounting-filter-height);
+}
+.accounting-filters > :is(input,select),.accounting-range > summary {
+ block-size:var(--accounting-filter-height);
+ border-color:var(--rf-border-soft);
+ border-radius:var(--rf-input-radius);
+ background-color:var(--rf-surface-soft);
+}
+.accounting-filters > :is(input,select):hover,.accounting-range > summary:hover {border-color:var(--rf-input-hover-border)}
+.accounting-filters > :is(input,select):focus,.accounting-range:focus-within > summary {
+ background-color:var(--rf-input-bg);
+ border-color:var(--rf-input-focus-border);
+}
+.accounting-range {min-inline-size:0}
+.accounting-range > summary {
+ display:flex;
+ align-items:center;
+ gap:calc(var(--rf-space) * 2);
+ padding:var(--rf-space) var(--rf-control-padding-x);
+ border-width:var(--rf-input-border-width);
+ border-style:var(--rf-input-border-style);
+ color:var(--rf-text-secondary);
+ cursor:pointer;
+ list-style:none;
+}
+.accounting-range > summary::-webkit-details-marker {display:none}
+.accounting-range > summary::marker {content:""}
+.accounting-range > summary > :is(:first-child,:last-child) {flex:none}
+.accounting-range > summary > :last-child {margin-inline-start:auto}
+.accounting-range > summary > :nth-child(2) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.accounting-range[open] > summary [data-rf-icon]:last-child {rotate:180deg}
+.accounting-range-fields {margin-block-start:calc(var(--rf-space) * 2)}
+.accounting-range-fields > label {display:grid;flex:1 1 7rem;min-inline-size:0;gap:var(--rf-space);color:var(--rf-text-secondary);font-size:var(--rf-type-size-small)}
+.accounting-body {
+ grid-area:body;
+ min-block-size:0;
+ overflow:auto;
+ padding-inline:calc(var(--rf-space) * 3);
+}
+.accounting-body:has(> .accounting-empty[data-rf-ui=empty]) {display:grid;align-content:center}
+.accounting-list,.accounting-categories {
+ margin:0;
+ padding:0;
+ list-style:none;
+}
+.accounting-list li {
+ border-block-end:var(--rf-border-width) solid var(--rf-border-soft);
+}
+.accounting-list button {
+ inline-size:100%;
+ display:flex;
+ align-items:center;
+ justify-content:space-between;
+ text-align:start;
+ min-block-size:calc(var(--rf-space) * 12);
+ padding-inline:calc(var(--rf-space) * 2);
+ gap:calc(var(--rf-space) * 3);
+}
+.accounting-row-main {display:grid;min-inline-size:0;gap:var(--rf-space)}
+.accounting-row-main :is(strong,small) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.accounting-row-main small,.accounting-empty,.accounting-totals dt {
+ color:var(--rf-text-secondary);
+ font-size:var(--rf-type-size-small);
+}
+.accounting-list,.accounting-categories,.accounting-totals dd,.accounting-period-summary {
+ font-variant-numeric:tabular-nums;
+}
+.accounting-list button>strong {white-space:nowrap;font-weight:var(--rf-type-weight-medium)}
+.accounting-list [data-entry-kind=expense],:is(.accounting-totals,.accounting-period-summary) [data-report=expense] {color:var(--rf-danger)}
+.accounting-list :is([data-entry-kind=income],[data-entry-kind=refund]),:is(.accounting-totals,.accounting-period-summary) [data-report=income] {color:var(--rf-success)}
+.accounting-period-summary,.accounting-period-summary > div {
+ display:flex;
+ flex-wrap:wrap;
+ align-items:baseline;
+ gap:var(--rf-space) calc(var(--rf-space) * 3);
+}
+.accounting-period-summary {
+ column-gap:calc(var(--rf-space) * 6);
+ padding:calc(var(--rf-space) * 2) calc(var(--rf-space) * 3);
+ border-radius:var(--rf-menu-radius);
+ color:var(--rf-text-secondary);
+ background:var(--rf-surface-soft);
+ font-size:var(--rf-type-size-small);
+}
+.accounting-period-summary strong {font-weight:var(--rf-type-weight-medium)}
+.accounting-period-summary span {white-space:nowrap}
+.accounting-actions {
+ grid-area:actions;
+ justify-content:flex-end;
+ border-block-end:var(--rf-border-width) solid var(--rf-border-soft);
+}
+.accounting[data-compact] .accounting-actions {
+ border-block-end:0;
+ border-block-start:var(--rf-border-width) solid var(--rf-border-soft);
+}
+.accounting-actions button[aria-haspopup=dialog] {
+ --rf-button-bg:var(--rf-button-primary-bg);
+ --rf-button-border:var(--rf-button-primary-bg);
+ --rf-button-hover-bg:var(--rf-button-primary-hover-bg);
+ --rf-button-hover-border:var(--rf-button-primary-hover-bg);
+ --rf-button-active-bg:var(--rf-button-primary-active-bg);
+ display:flex;
+ align-items:center;
+ gap:calc(var(--rf-space) * 2);
+ border-radius:var(--rf-menu-radius);
+ padding-inline:calc(var(--rf-space) * 3);
+}
+.accounting-actions button[aria-haspopup=dialog]:not(:disabled) {color:var(--rf-button-primary-text)}
+.accounting :is(h2,h3,p),.accounting-form :is(h2,p) {margin:0}
+.accounting-empty:not([data-rf-ui=empty]) {padding:calc(var(--rf-space) * 4) 0}
+.accounting-empty[data-rf-ui=empty] {font-size:var(--rf-type-font-size)}
+.accounting-empty [data-rf-icon] {color:var(--rf-text-muted)}
+.accounting-balances,.accounting-report {
+ display:grid;
+ gap:calc(var(--rf-space) * 3);
+ padding-block:calc(var(--rf-space) * 3);
+}
+.accounting-form {padding:calc(var(--rf-space) * 4)}
+.accounting-totals {
+ display:grid;
+ grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));
+ gap:calc(var(--rf-space) * 2);
+ margin:calc(var(--rf-space) * 2) 0;
+}
+.accounting-totals div,.accounting-form label,.accounting-fields {display:grid;gap:var(--rf-space)}
+.accounting-totals > div {
+ min-inline-size:0;
+ padding:calc(var(--rf-space) * 3);
+ border:var(--rf-border-width) solid var(--rf-border-soft);
+ border-radius:var(--rf-menu-radius);
+ background:var(--rf-surface-soft);
+}
+.accounting-totals dd {
+ margin:0;
+ font-size:var(--rf-type-size-title);
+ font-weight:var(--rf-type-weight-strong);
+ overflow-wrap:anywhere;
+}
+.accounting-chart,.accounting-trend {inline-size:100%;block-size:calc(var(--rf-space) * 40)}
+.accounting-categories li {display:flex;justify-content:space-between;gap:var(--rf-space);padding-block:var(--rf-space)}
+.accounting-form,.accounting-form fieldset {display:grid;gap:calc(var(--rf-space) * 3)}
+.accounting-form fieldset {min-inline-size:0;margin:0;padding:0;border:0}
+.accounting-archive {padding-block:calc(var(--rf-space) * 2)}
+:is(.accounting-archive,.accounting-daily) > summary {
+ display:flex;
+ align-items:center;
+ gap:calc(var(--rf-space) * 1.5);
+ padding-block:var(--rf-space);
+ list-style:none;
+ cursor:pointer;
+}
+:is(.accounting-archive,.accounting-daily) > summary::-webkit-details-marker {display:none}
+:is(.accounting-archive,.accounting-daily)[open] > summary [data-rf-icon] {rotate:90deg}
+@media (prefers-reduced-motion:no-preference) {
+ :is(.accounting-archive,.accounting-daily) > summary [data-rf-icon] {transition:rotate var(--rf-motion-fast) var(--rf-motion-easing)}
+}
+.accounting-form h2 {font-size:var(--rf-type-size-heading)}
+.accounting-amount input {
+ min-block-size:var(--rf-control-hit-size);
+ font-size:var(--rf-type-size-display);
+ font-variant-numeric:tabular-nums;
+}
+.accounting-kinds {flex-wrap:wrap}
+.accounting-fields {gap:calc(var(--rf-space) * 2)}
+.accounting-form footer {display:flex;align-items:center;justify-content:flex-end;gap:calc(var(--rf-space) * 2)}
+.accounting-inline,.accounting-pair {
+ display:flex;
+ flex-wrap:wrap;
+ align-items:center;
+ gap:calc(var(--rf-space) * 2);
+}
+.accounting-start {justify-self:start}
+.accounting-splits {display:grid;gap:var(--rf-space)}
+.accounting-splits .accounting-inline {flex-wrap:nowrap}
+.accounting-splits input {flex:1 1 0;min-inline-size:0}
+.accounting-pair > label {flex:1;min-inline-size:0}
+.accounting-bill {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+.accounting-list .accounting-post {inline-size:auto;justify-self:end}
+.accounting-secondary {padding:0 calc(var(--rf-space) * 4) calc(var(--rf-space) * 4)}
+.accounting-budget,.accounting-bills {padding-block:calc(var(--rf-space) * 2)}
+.accounting-form footer {flex-wrap:wrap}
+@container accounting (width < 620px) {
+ .accounting-header,.accounting-actions {padding-inline:calc(var(--rf-space) * 2)}
+ .accounting-header nav > button {padding-inline:calc(var(--rf-space) * 2)}
+ .accounting-header nav > button,.accounting-actions button[aria-haspopup=dialog] {
+  min-block-size:var(--rf-control-hit-size);
+  min-inline-size:var(--rf-control-hit-size);
+ }
+ .accounting-filters {--accounting-filter-height:var(--rf-control-hit-size)}
+ .accounting-filters[data-entries=true] {grid-template-columns:repeat(2,minmax(0,1fr))}
+}

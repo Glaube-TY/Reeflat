@@ -1,0 +1,4 @@
+[data-rf-part=startup]{min-block-size:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--rf-space) * 4);padding:calc(var(--rf-space) * 6);text-align:center;overflow-wrap:anywhere}
+[data-rf-part=startup] h1{margin:0;font-size:var(--rf-type-size-title);font-weight:var(--rf-type-weight-strong);color:var(--rf-text)}
+[data-rf-part=startup] p{margin:0;max-inline-size:40ch;color:var(--rf-text-secondary)}
+[data-rf-part=startup] [role=alert]{color:var(--rf-danger)}

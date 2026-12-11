@@ -1,0 +1,32 @@
+{
+  "name": "@reeflat/web",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node ../../tool/i18n-build.mjs --check && node ../../tool/build-emoji.mjs && vite build",
+    "dev": "node ../../tool/build-emoji.mjs && vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.0",
+    "@capacitor/core": "8.6.0",
+    "@reeflat/contracts": "0.1.0",
+    "@reeflat/markdown": "0.1.0",
+    "@tauri-apps/api": "2.13.0",
+    "echarts": "6.1.0",
+    "es-module-lexer": "3.0.4",
+    "image-dimensions": "2.6.0",
+    "react": "19.3.1",
+    "react-arborist": "4.0.1",
+    "react-day-picker": "9.14.0",
+    "react-dnd": "16.0.1",
+    "react-dnd-html5-backend": "16.0.1",
+    "react-dom": "19.3.1",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "6.2.1",
+    "vite": "8.3.6"
+  }
+}

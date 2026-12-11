@@ -1,0 +1,768 @@
+package catalog
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/account"
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/storage"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+)
+
+type syncLink struct {
+	base    string
+	client  *http.Client
+	grant   syncv1.Welcome
+	binding storage.SyncBinding
+}
+
+func syncHTTP(address, key string, pinned bool) (*http.Client, error) {
+	if !contract.ValidServiceOrigin(address) {
+		return nil, storage.ErrForbidden
+	}
+	target, err := url.Parse(address)
+	if err != nil {
+		return nil, err
+	}
+	policy := &tls.Config{MinVersion: tls.VersionTLS12}
+	if !syncv1.ValidDigest(key) {
+		return nil, storage.ErrForbidden
+	}
+	policy.InsecureSkipVerify = pinned && net.ParseIP(target.Hostname()).IsPrivate()
+	{
+		policy.VerifyConnection = func(connection tls.ConnectionState) error {
+			if len(connection.PeerCertificates) == 0 {
+				return storage.ErrForbidden
+			}
+			certificate := connection.PeerCertificates[0]
+			hash := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
+			now := time.Now()
+			if hex.EncodeToString(hash[:]) != key || now.Before(certificate.NotBefore) || now.After(certificate.NotAfter) || certificate.VerifyHostname(target.Hostname()) != nil {
+				return storage.ErrForbidden
+			}
+			return nil
+		}
+	}
+	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 4 * time.Second}).DialContext, TLSClientConfig: policy, TLSHandshakeTimeout: 4 * time.Second, ResponseHeaderTimeout: 8 * time.Second, IdleConnTimeout: 30 * time.Second}
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+}
+
+func (link *syncLink) request(ctx context.Context, method, path string, source io.Reader, length int64, kind string) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, method, link.base+syncv1.Prefix+path, source)
+	if err != nil {
+		return nil, err
+	}
+	if link.grant.Lease != "" {
+		request.Header.Set("Authorization", "Bearer "+link.grant.Lease)
+	}
+	if source != nil {
+		request.Header.Set("Content-Type", kind)
+		request.ContentLength = length
+	}
+	return link.client.Do(request)
+}
+
+func (link *syncLink) json(ctx context.Context, method, path string, body []byte, value any) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var input io.Reader
+	if body != nil {
+		input = bytes.NewReader(body)
+	}
+	response, err := link.request(ctx, method, path, input, int64(len(body)), "application/json")
+	if err != nil {
+		return 0, err
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, syncv1.MaxPullBytes+1))
+	if err != nil || len(raw) > syncv1.MaxPullBytes {
+		return response.StatusCode, errors.Join(storage.ErrBodyTooLarge, err)
+	}
+	if value != nil && len(raw) > 0 {
+		if err = json.Unmarshal(raw, value); err != nil {
+			return response.StatusCode, err
+		}
+	}
+	return response.StatusCode, nil
+}
+
+type syncRouteStatus struct {
+	epoch, route, address, issue string
+}
+
+func (h *Host) wakeSync() {
+	select {
+	case h.syncWake <- struct{}{}:
+	default:
+	}
+}
+
+func (h *Host) resumeAccountSync(ctx context.Context) {
+	if !h.syncClientRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer func() {
+			h.syncClientRunning.Store(false)
+			if next := h.syncAccount.Load(); next != nil && next.life != nil && next.life != ctx && next.life.Err() == nil {
+				h.resumeAccountSync(next.life)
+			}
+		}()
+		delay := time.Second
+		for ctx.Err() == nil {
+			h.syncNetworkMu.Lock()
+			binding, err := h.root.ReadSyncBinding(ctx)
+			if err != nil || binding == nil || binding.Role != "client" || binding.Paused || h.root.SpaceJoinPending() {
+				h.syncNetworkMu.Unlock()
+				h.syncRoute.Store(nil)
+				select {
+				case <-ctx.Done():
+					return
+				case <-h.syncWake:
+					delay = time.Second
+					continue
+				}
+			}
+			linkLife, cancel := context.WithCancel(ctx)
+			h.syncLinkCancel = cancel
+			h.syncNetworkMu.Unlock()
+			err = h.runSyncLink(linkLife, *binding)
+			interrupted := linkLife.Err() != nil
+			cancel()
+			h.syncNetworkMu.Lock()
+			h.syncLinkCancel = nil
+			h.syncNetworkMu.Unlock()
+			if interrupted {
+				h.syncRoute.Store(nil)
+				delay = time.Second
+				continue
+			}
+			h.syncRoute.Store(&syncRouteStatus{epoch: binding.Epoch, route: "offline", issue: syncLinkError(err)})
+			timer := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay/2)+1)))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-h.syncWake:
+				timer.Stop()
+				delay = time.Second
+			case <-timer.C:
+				delay = min(60*time.Second, delay*2)
+			}
+		}
+	}()
+}
+
+func syncLinkError(err error) string {
+	var problem *syncv1.ProtocolError
+	if errors.As(err, &problem) && problem.Code != "" {
+		return problem.Code
+	}
+	switch {
+	case errors.Is(err, account.ErrAuthentication):
+		return "unauthenticated"
+	case errors.Is(err, account.ErrEntitlement):
+		return "not_entitled"
+	default:
+		return "connection_unavailable"
+	}
+}
+
+func (h *Host) discoverSyncRoutes(ctx context.Context, binding storage.SyncBinding) (storage.SyncBinding, bool) {
+	call, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	session, err := h.hubDeviceSession(call, true, h.entitledAccountFor)
+	if err != nil || session.AccountID() != binding.AccountID {
+		return binding, false
+	}
+	devices, err := h.account.HubDevices(call, session)
+	if err != nil {
+		return binding, false
+	}
+	for _, device := range devices {
+		if device.Location == nil || binding.DeviceID != "" && device.ID != binding.DeviceID {
+			continue
+		}
+		if device.Location.ServerKey == binding.ServerKey && device.Location.Identity == binding.Epoch {
+			binding.Address, binding.RemoteAddress = device.Location.Address, device.RemoteAddress
+			return binding, false
+		}
+		if binding.DeviceID != "" {
+			return binding, true
+		}
+	}
+	return binding, false
+}
+
+type syncHandshakeResult struct {
+	syncv1.Welcome
+	Code string `json:"error"`
+}
+
+func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, binding storage.SyncBinding, initialize bool) (syncv1.SpaceJoinTarget, bool, error) {
+	device := h.syncAccountDevice()
+	var proof *account.Proof
+	var err error
+	if initialize {
+		proof, _, err = h.account.AuthorizeDevice(ctx, session, device, time.Now())
+	} else {
+		proof, _, err = h.account.AuthorizeBoundDevice(ctx, session, device, time.Now())
+	}
+	if err != nil {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	credential, err := proof.EncodeCredential()
+	if err != nil {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	defer clear(credential)
+	var signed struct{ Token string }
+	if err := json.Unmarshal(credential, &signed); err != nil {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	nonce, err := contract.NewID()
+	if err != nil {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	probe := syncv1.SpaceJoinProbe{Protocol: 1, SpaceID: device.DataSpaceID, DeviceID: device.DeviceID, Platform: h.backend, Entitlement: signed.Token, Nonce: nonce}
+	if binding.Epoch != "" {
+		probe.Epoch = &binding.Epoch
+	}
+	identity, err := h.root.SyncDeviceIdentity(ctx, h.secrets, nonce, false)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	if identity == nil {
+		publicKey, signingKey, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			return syncv1.SpaceJoinTarget{}, false, err
+		}
+		defer clear(signingKey)
+		probe.DevicePublicKey = base64.RawURLEncoding.EncodeToString(publicKey)
+		message, err := probe.SigningBytes(binding.ServerKey)
+		if err != nil {
+			return syncv1.SpaceJoinTarget{}, false, err
+		}
+		probe.DeviceSignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(signingKey, message))
+	} else {
+		probe.DevicePublicKey = identity.PublicKey
+		probe.DeviceSignature, err = h.root.SignSpaceJoinProbe(ctx, probe, binding.ServerKey)
+		if err != nil {
+			return syncv1.SpaceJoinTarget{}, false, err
+		}
+	}
+	request, err := json.Marshal(probe)
+	if err != nil {
+		return syncv1.SpaceJoinTarget{}, false, err
+	}
+	var reply struct {
+		syncv1.SpaceJoinTarget
+		Code string `json:"error"`
+	}
+	var status int
+	var networkError error
+	for _, route := range []struct {
+		address string
+		lan     bool
+	}{{binding.Address, true}, {binding.RemoteAddress, false}} {
+		address := strings.TrimSuffix(route.address, "/")
+		if address == "" || !route.lan && address == binding.Address {
+			continue
+		}
+		client, err := syncHTTP(address, binding.ServerKey, route.lan)
+		if err != nil {
+			networkError = err
+			continue
+		}
+		link := &syncLink{base: address, client: client}
+		status, networkError = link.json(ctx, http.MethodPost, "/space-join", request, &reply)
+		client.CloseIdleConnections()
+		if networkError == nil {
+			break
+		}
+	}
+	if networkError != nil || status == 0 {
+		return syncv1.SpaceJoinTarget{}, false, errors.Join(account.ErrUnavailable, networkError)
+	}
+	if status == http.StatusNotFound {
+		return syncv1.SpaceJoinTarget{}, false, nil
+	}
+	if status != http.StatusOK {
+		switch reply.Code {
+		case "membership_required", "scope_denied", "protocol_version", "device_revoked", "epoch_mismatch", "unauthenticated", "clock_skew":
+			return syncv1.SpaceJoinTarget{}, false, &syncv1.ProtocolError{Status: status, Code: reply.Code}
+		default:
+			return syncv1.SpaceJoinTarget{}, false, errors.New("hub_unreachable")
+		}
+	}
+	if reply.Protocol != 1 || !contract.IsID(reply.SpaceID) || !contract.IsID(reply.Epoch) ||
+		binding.Epoch != "" && binding.Epoch != reply.Epoch {
+		return syncv1.SpaceJoinTarget{}, false, errors.New("hub_invalid_response")
+	}
+	return reply.SpaceJoinTarget, true, nil
+}
+
+func (h *Host) manualSyncEpoch(ctx context.Context, session *account.Session, binding storage.SyncBinding, initialize bool) (string, error) {
+	client, err := syncHTTP(binding.Address, binding.ServerKey, true)
+	if err != nil {
+		return "", err
+	}
+	defer client.CloseIdleConnections()
+	link := &syncLink{base: binding.Address, client: client, binding: binding}
+	status, err := link.json(ctx, http.MethodGet, "/pull?afterSeq=0", nil, nil)
+	if err != nil || status != http.StatusUnauthorized {
+		return "", errors.Join(errors.New("hub_unreachable"), err)
+	}
+	if initialize {
+		if err = h.account.BindDevice(ctx, session, h.syncAccountDevice()); err != nil {
+			return "", err
+		}
+	}
+	body, _, err := h.signedSyncHandshake(ctx, binding)
+	if err != nil {
+		return "", err
+	}
+	var reply syncHandshakeResult
+	status, err = link.json(ctx, http.MethodPost, "/handshake", body, &reply)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusOK && reply.Protocol == 1 && reply.SpaceID == h.root.SpaceID() && contract.IsID(reply.Epoch) && reply.Lease != "" {
+		return reply.Epoch, nil
+	}
+	return "", &syncv1.ProtocolError{Status: status, Code: reply.Code}
+}
+
+func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[string]int, error) {
+	body, domains, err := h.signedSyncHandshake(ctx, link.binding)
+	if err != nil {
+		return nil, err
+	}
+	var result syncHandshakeResult
+	status, err := link.json(ctx, http.MethodPost, "/handshake", body, &result)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &syncv1.ProtocolError{Status: status, Code: result.Code}
+	}
+	grant := result.Welcome
+	if grant.Protocol != 1 || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" ||
+		int64(grant.LeaseExpiresAtMs) <= time.Now().UnixMilli() {
+		return nil, storage.ErrIncompatible
+	}
+	link.grant = grant
+	for domain, version := range domains {
+		if grant.Domains[domain] != version {
+			delete(domains, domain)
+		}
+	}
+	return domains, nil
+}
+
+func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding) error {
+	if !h.relay.noAcceleration.Load() {
+		var changed bool
+		binding, changed = h.discoverSyncRoutes(ctx, binding)
+		if changed {
+			return &syncv1.ProtocolError{Status: http.StatusConflict, Code: "epoch_mismatch"}
+		}
+	} else {
+		binding.Address = ""
+	}
+	var lastError error
+	for _, candidate := range []struct{ address, route string }{{binding.Address, "lan"}, {binding.RemoteAddress, "remote"}} {
+		address := strings.TrimSuffix(candidate.address, "/")
+		if address == "" || ctx.Err() != nil || candidate.route == "remote" && address == strings.TrimSuffix(binding.Address, "/") {
+			continue
+		}
+		client, err := syncHTTP(address, binding.ServerKey, candidate.route == "lan")
+		if err != nil {
+			lastError = err
+			continue
+		}
+		link := &syncLink{base: address, client: client, binding: binding}
+		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+		status, err := link.json(probe, http.MethodGet, "/pull?afterSeq=0", nil, nil)
+		cancel()
+		if err != nil || status != http.StatusUnauthorized {
+			client.CloseIdleConnections()
+			lastError = err
+			continue
+		}
+		domains, err := h.authenticateSyncLink(ctx, link)
+		if err != nil {
+			client.CloseIdleConnections()
+			return err
+		}
+		defer client.CloseIdleConnections()
+		if err := h.root.ReplayHeldSyncEntries(ctx, binding.Epoch, domains); err != nil {
+			return err
+		}
+		h.syncRoute.Store(&syncRouteStatus{epoch: binding.Epoch, route: candidate.route, address: address})
+		return h.syncConnected(ctx, link, domains)
+	}
+	return errors.Join(account.ErrUnavailable, lastError)
+}
+
+func (h *Host) signedSyncHandshake(ctx context.Context, binding storage.SyncBinding) ([]byte, map[string]int, error) {
+	session, err := h.hubDeviceSession(ctx, true, h.entitledAccountFor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if binding.AccountID != session.AccountID() {
+		return nil, nil, storage.ErrForbidden
+	}
+	proof, _, err := h.account.AuthorizeBoundDevice(ctx, session, h.syncAccountDevice(), time.Now())
+	if err != nil {
+		return nil, nil, err
+	}
+	credential, err := proof.EncodeCredential()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(credential)
+	var signed struct{ Token string }
+	if err = json.Unmarshal(credential, &signed); err != nil {
+		return nil, nil, err
+	}
+	var after syncv1.Sequence
+	var epoch *string
+	if binding.Epoch != "" {
+		epoch = &binding.Epoch
+		after, err = h.root.SyncAfterSeq(ctx, binding.Epoch)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	nonce, err := contract.NewID()
+	if err != nil {
+		return nil, nil, err
+	}
+	domains := h.root.SyncDomains()
+	request := syncv1.Handshake{Protocol: 1, SpaceID: h.root.SpaceID(), DeviceID: h.root.DeviceID(), Platform: h.backend, Epoch: epoch, AfterSeq: after, Domains: domains, Entitlement: signed.Token, Nonce: nonce}
+	identity, err := h.root.SyncDeviceIdentity(ctx, h.secrets, nonce, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	request.DevicePublicKey = identity.PublicKey
+	request.DeviceSignature, err = h.root.SignSyncHandshake(ctx, request, binding.ServerKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, domains, nil
+}
+
+func syncLeaseDeadline(link *syncLink) time.Time {
+	return time.UnixMilli(int64(link.grant.LeaseExpiresAtMs))
+}
+
+func openSyncFeed(ctx context.Context, link *syncLink, notify chan<- struct{}) (context.CancelFunc, <-chan struct{}, error) {
+	life, cancel := context.WithDeadline(ctx, syncLeaseDeadline(link))
+	response, err := link.request(life, http.MethodGet, "/events", nil, 0, "")
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		cancel()
+		return nil, nil, account.ErrUnavailable
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		defer response.Body.Close()
+		scanner := bufio.NewScanner(response.Body)
+		scanner.Buffer(make([]byte, 1024), 4096)
+		for scanner.Scan() {
+			if strings.HasPrefix(scanner.Text(), "data: ") {
+				select {
+				case notify <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	return cancel, closed, nil
+}
+
+func (h *Host) syncConnected(ctx context.Context, link *syncLink, domains map[string]int) error {
+	notify := make(chan struct{}, 1)
+	stopFeed, streamClosed, err := openSyncFeed(ctx, link, notify)
+	if err != nil {
+		return err
+	}
+	defer func() { stopFeed() }()
+	renew := time.NewTimer(max(time.Second, time.Until(syncLeaseDeadline(link).Add(-12*time.Second))))
+	defer renew.Stop()
+	local, stop, err := h.root.ObserveState()
+	if err != nil {
+		return err
+	}
+	defer stop()
+	for ctx.Err() == nil {
+		life, cancel := context.WithDeadline(ctx, syncLeaseDeadline(link))
+		for range 128 {
+			sent, pushErr := h.syncPush(life, link)
+			if pushErr != nil {
+				cancel()
+				return pushErr
+			}
+			if !sent {
+				break
+			}
+		}
+		err := h.syncPull(life, link, domains)
+		cancel()
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-streamClosed:
+			return account.ErrUnavailable
+		case _, open := <-local:
+			if !open {
+				return nil
+			}
+		case <-h.syncWake:
+		case <-notify:
+		case <-renew.C:
+			next := *link
+			renewed, err := h.authenticateSyncLink(ctx, &next)
+			if err != nil {
+				if time.Until(syncLeaseDeadline(link)) > 3*time.Second && syncLinkError(err) == "connection_unavailable" {
+					renew.Reset(time.Second)
+					continue
+				}
+				return err
+			}
+			cancel, closed, err := openSyncFeed(ctx, &next, notify)
+			if err != nil {
+				return err
+			}
+			stopFeed()
+			stopFeed, streamClosed, link, domains = cancel, closed, &next, renewed
+			if err := h.root.ReplayHeldSyncEntries(ctx, link.binding.Epoch, domains); err != nil {
+				return err
+			}
+			renew.Reset(max(time.Second, time.Until(syncLeaseDeadline(link).Add(-12*time.Second))))
+		}
+	}
+	return ctx.Err()
+}
+
+func (h *Host) syncPush(ctx context.Context, link *syncLink) (bool, error) {
+	inflight, err := h.root.NextSyncOutgoing(ctx, link.binding.Epoch)
+	if err != nil || inflight == nil {
+		return false, err
+	}
+	peer := syncv1.Peer{DeviceID: h.root.DeviceID(), Epoch: link.binding.Epoch}
+	refs := []syncv1.BlobRef{}
+	seen := make(map[syncv1.BlobRef]bool)
+	for _, unit := range inflight.Batch.Units {
+		if unit.FileResolution != nil && unit.FileResolution.Blob != nil {
+			refs = append(refs, *unit.FileResolution.Blob)
+		}
+		for _, change := range unit.Changes {
+			for _, ref := range change.Blobs {
+				if !seen[ref] {
+					refs = append(refs, ref)
+					seen[ref] = true
+				}
+			}
+		}
+	}
+	for page := range slices.Chunk(refs, syncv1.MaxChanges) {
+		body, err := json.Marshal(syncv1.BlobList{Epoch: peer.Epoch, Blobs: page})
+		if err != nil {
+			return false, err
+		}
+		var reply struct{ Missing []syncv1.BlobRef }
+		status, err := link.json(ctx, http.MethodPost, "/blobs/missing", body, &reply)
+		if err != nil || status != http.StatusOK {
+			return false, errors.Join(account.ErrUnavailable, err)
+		}
+		for _, ref := range reply.Missing {
+			if err := h.uploadSyncBlob(ctx, link, peer, ref); err != nil {
+				return false, err
+			}
+		}
+	}
+	var receipt syncv1.Receipt
+	status, err := link.json(ctx, http.MethodPost, "/push", inflight.Body, &receipt)
+	if err != nil || status != http.StatusOK || receipt.RequestID != inflight.RequestID {
+		return false, errors.Join(account.ErrUnavailable, err)
+	}
+	return true, h.root.ConfirmSyncOutgoing(ctx, receipt)
+}
+
+func (h *Host) uploadSyncBlob(ctx context.Context, link *syncLink, peer syncv1.Peer, ref syncv1.BlobRef) error {
+	stream, size, err := h.root.SyncGetBlob(ctx, peer, ref.SHA256)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	if size != int64(ref.Bytes) {
+		return storage.ErrExternal
+	}
+	call, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	reply, err := link.request(call, http.MethodPut, "/blobs/"+ref.SHA256, stream, size, "application/octet-stream")
+	if err != nil {
+		return err
+	}
+	reply.Body.Close()
+	if reply.StatusCode != http.StatusCreated && reply.StatusCode != http.StatusNoContent {
+		return account.ErrUnavailable
+	}
+	return nil
+}
+
+func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]int) error {
+	after, err := h.root.SyncAfterSeq(ctx, link.binding.Epoch)
+	if err != nil {
+		return err
+	}
+	peer := syncv1.Peer{DeviceID: h.root.DeviceID(), Epoch: link.binding.Epoch}
+	for ctx.Err() == nil {
+		var reply struct {
+			syncv1.Page
+			BaselineToken string `json:"baselineToken"`
+			Code          string `json:"error"`
+		}
+		status, err := link.json(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=32", nil, &reply)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusGone && reply.BaselineToken != "" {
+			if err := h.syncBaseline(ctx, link, peer, reply.BaselineToken, domains); err != nil {
+				return err
+			}
+			next, err := h.root.SyncAfterSeq(ctx, link.binding.Epoch)
+			if err != nil || next <= after {
+				return errors.Join(storage.ErrIncompatible, err)
+			}
+			after = next
+			continue
+		}
+		if status != http.StatusOK || reply.Epoch != peer.Epoch {
+			if reply.Code != "" {
+				return &syncv1.ProtocolError{Status: status, Code: reply.Code}
+			}
+			return account.ErrUnavailable
+		}
+		if reply.HasMore && len(reply.Entries) == 0 {
+			return storage.ErrIncompatible
+		}
+		for _, raw := range reply.Entries {
+			var entry syncv1.Entry
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return err
+			}
+			for _, unit := range entry.Units {
+				for _, change := range unit.Changes {
+					if err := h.downloadSyncBlobs(ctx, link, peer, change.References()); err != nil {
+						return err
+					}
+				}
+			}
+			if err := h.root.StageSyncCommitted(ctx, peer.Epoch, raw); err != nil {
+				return err
+			}
+			if err := h.root.ApplySyncEntry(ctx, peer.Epoch, raw, domains); err != nil {
+				return err
+			}
+			after = entry.Seq
+		}
+		if after != reply.NextAfterSeq {
+			return storage.ErrIncompatible
+		}
+		if !reply.HasMore {
+			return nil
+		}
+	}
+	return ctx.Err()
+}
+
+func (h *Host) syncBaseline(ctx context.Context, link *syncLink, peer syncv1.Peer, baseline string, domains map[string]int) error {
+	var sequence syncv1.Sequence
+	var all []syncv1.Entity
+	path := "/pull?baselineToken=" + url.QueryEscape(baseline)
+	request := path
+	for {
+		var reply syncv1.BaselinePage
+		status, err := link.json(ctx, http.MethodGet, request, nil, &reply)
+		if err != nil || status != http.StatusOK || reply.Epoch != peer.Epoch || sequence != 0 && sequence != reply.CheckpointSeq {
+			return errors.Join(account.ErrUnavailable, err)
+		}
+		sequence = reply.CheckpointSeq
+		if len(all)+len(reply.Entities) > 100000 {
+			return storage.ErrBodyTooLarge
+		}
+		for _, entity := range reply.Entities {
+			if err := h.downloadSyncBlobs(ctx, link, peer, entity.References()); err != nil {
+				return err
+			}
+		}
+		if err := h.root.StageSyncBaseline(ctx, peer.Epoch, reply.Entities); err != nil {
+			return err
+		}
+		all = append(all, reply.Entities...)
+		if reply.NextPageToken == nil {
+			return h.root.ApplySyncBaseline(ctx, peer.Epoch, sequence, all, domains)
+		}
+		request = path + "&pageToken=" + url.QueryEscape(*reply.NextPageToken)
+	}
+}
+
+func (h *Host) downloadSyncBlobs(ctx context.Context, link *syncLink, peer syncv1.Peer, refs []syncv1.BlobRef) error {
+	missing, err := h.root.SyncMissing(ctx, peer, refs)
+	if err != nil {
+		return err
+	}
+	for _, ref := range missing {
+		call, cancel := context.WithTimeout(ctx, 45*time.Second)
+		response, err := link.request(call, http.MethodGet, "/blobs/"+ref.SHA256, nil, 0, "")
+		if err != nil {
+			cancel()
+			return err
+		}
+		if response.StatusCode != http.StatusOK || response.ContentLength != int64(ref.Bytes) {
+			response.Body.Close()
+			cancel()
+			return account.ErrUnavailable
+		}
+		_, err = h.root.SyncPutBlob(call, peer, ref, response.Body)
+		response.Body.Close()
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return h.root.PromoteReceivedSyncBlobs(ctx, peer, refs)
+}

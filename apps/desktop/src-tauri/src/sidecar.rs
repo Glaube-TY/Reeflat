@@ -1,0 +1,409 @@
+use crate::windows_child::{self, Child};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
+    sync::{
+        mpsc::{sync_channel, SyncSender},
+        Arc, Condvar, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use uuid::Uuid;
+
+const FRAME_LIMIT: usize = 2 * 1024 * 1024;
+const PACKAGE_FRAME_LIMIT: usize = 6 * 1024 * 1024;
+const CALL_LIMIT: usize = 32;
+
+fn failure(id: &str, code: &str) -> Value {
+    json!({"id": id, "ok": false, "code": code})
+}
+
+struct FrameWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for FrameWriter {
+    fn write(&mut self, content: &[u8]) -> io::Result<usize> {
+        if content.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        self.bytes.extend_from_slice(content);
+        Ok(content.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode(frame: &Value, limit: usize) -> Result<Vec<u8>, serde_json::Error> {
+    let mut writer = FrameWriter {
+        bytes: Vec::new(),
+        limit: limit - 1,
+    };
+    serde_json::to_writer(&mut writer, frame)?;
+    writer.bytes.push(b'\n');
+    Ok(writer.bytes)
+}
+
+fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if frame.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unterminated frame",
+                ))
+            };
+        }
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let count = end.unwrap_or(available.len());
+        if count > FRAME_LIMIT - frame.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        frame.extend_from_slice(&available[..count]);
+        reader.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(Some(frame));
+        }
+    }
+}
+
+struct Gate {
+    accepting: bool,
+    writes: Option<SyncSender<Vec<u8>>>,
+    outstanding: HashMap<String, Option<oneshot::Sender<Value>>>,
+    claims: HashMap<String, oneshot::Sender<Value>>,
+    native: Option<mpsc::Sender<Value>>,
+    worker: bool,
+    clean_root: bool,
+    reader_done: bool,
+}
+
+struct PipeState {
+    gate: Mutex<Gate>,
+    drained: Condvar,
+}
+
+impl PipeState {
+    fn retire(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        gate.accepting = false;
+        gate.writes.take();
+        gate.native.take();
+        gate.claims.clear();
+        for (id, waiting) in gate.outstanding.drain() {
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(failure(&id, "unknown"));
+            }
+        }
+        self.drained.notify_all();
+    }
+
+    fn receive(&self, reply: Value) -> bool {
+        let Some(fields) = reply.as_object() else {
+            return false;
+        };
+        if let Some(frame) = fields
+            .get("nativeCall")
+            .or_else(|| fields.get("nativeCancel"))
+            .or_else(|| fields.get("nativeClaimResult"))
+        {
+            let Some(id) = frame["id"]
+                .as_str()
+                .filter(|id| Uuid::parse_str(id).is_ok())
+            else {
+                return false;
+            };
+            if fields.len() != 2 || fields.get("format") != Some(&json!(1)) {
+                return false;
+            }
+            let mut gate = self.gate.lock().unwrap();
+            if fields.contains_key("nativeClaimResult") {
+                if !frame["ok"].is_boolean() {
+                    return false;
+                }
+                if let Some(waiter) = gate.claims.remove(id) {
+                    let _ = waiter.send(frame.clone());
+                }
+                return true;
+            }
+            if gate
+                .native
+                .as_ref()
+                .is_some_and(|native| native.try_send(reply.clone()).is_ok())
+            {
+                return true;
+            }
+            return !fields.contains_key("nativeCall")
+                || gate
+                    .send(&json!({"format":1,"nativeReply":failure(id,"capability_unavailable")}));
+        }
+        let Some(id) = fields.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if fields.get("ok").and_then(Value::as_bool).is_none() {
+            return false;
+        }
+        let mut gate = self.gate.lock().unwrap();
+        if id == "workspace-final-save" {
+            gate.clean_root = reply["ok"] == true
+                && reply["spaceId"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            return true;
+        }
+        if let Some(Some(waiting)) = gate.outstanding.remove(id) {
+            let _ = waiting.send(reply);
+        }
+        if gate.outstanding.is_empty() {
+            self.drained.notify_all();
+        }
+        true
+    }
+}
+
+impl Gate {
+    fn send(&self, message: &Value) -> bool {
+        self.writes.as_ref().is_some_and(|writes| {
+            encode(message, FRAME_LIMIT).is_ok_and(|frame| writes.try_send(frame).is_ok())
+        })
+    }
+}
+
+struct Waiting<'a> {
+    id: String,
+    state: &'a PipeState,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.state.gate.lock().unwrap();
+        if let Some(waiting) = gate.outstanding.get_mut(&self.id) {
+            waiting.take();
+            if gate.worker {
+                gate.send(&json!({"format":1,"workerCancel":{"id":self.id}}));
+            }
+        }
+    }
+}
+
+pub struct Sidecar {
+    state: Arc<PipeState>,
+    child: Child,
+    frames: Mutex<Option<mpsc::Receiver<Value>>>,
+}
+
+impl Sidecar {
+    pub fn spawn(executable: &Path, arguments: &[&OsStr]) -> io::Result<Self> {
+        let windows_child::Spawned {
+            child,
+            mut stdin,
+            stdout,
+            mut stderr,
+        } = windows_child::spawn(executable, arguments)?;
+        let (write, frames) = sync_channel::<Vec<u8>>(CALL_LIMIT + 1);
+        let (native, calls) = mpsc::channel(32);
+        let state = Arc::new(PipeState {
+            gate: Mutex::new(Gate {
+                accepting: true,
+                writes: Some(write),
+                outstanding: HashMap::new(),
+                claims: HashMap::new(),
+                native: Some(native),
+                worker: arguments.contains(&OsStr::new("--system-worker")),
+                clean_root: false,
+                reader_done: false,
+            }),
+            drained: Condvar::new(),
+        });
+        let reader_state = state.clone();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(frame)) = read_frame(&mut reader) {
+                let Ok(reply) = serde_json::from_slice(&frame) else {
+                    break;
+                };
+                if !reader_state.receive(reply) {
+                    break;
+                }
+            }
+            reader_state.retire();
+            reader_state.gate.lock().unwrap().reader_done = true;
+            reader_state.drained.notify_all();
+        });
+        let writer_state = state.clone();
+        thread::spawn(move || {
+            for frame in frames {
+                if stdin.write_all(&frame).is_err() {
+                    writer_state.retire();
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(size) = stderr.read(&mut chunk) {
+                if size == 0 {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            state,
+            child,
+            frames: Mutex::new(Some(calls)),
+        })
+    }
+
+    pub fn native_frames(&self) -> Option<mpsc::Receiver<Value>> {
+        self.frames.lock().unwrap().take()
+    }
+
+    pub fn control(&self, message: &Value) -> bool {
+        self.state.gate.lock().unwrap().send(message)
+    }
+
+    pub fn pending(&self, id: &str) -> bool {
+        self.state
+            .gate
+            .lock()
+            .unwrap()
+            .outstanding
+            .get(id)
+            .is_some_and(Option::is_some)
+    }
+
+    pub async fn claim(&self, id: &str) -> Value {
+        let (waiter, reply) = oneshot::channel();
+        {
+            let mut gate = self.state.gate.lock().unwrap();
+            if !gate.accepting
+                || gate.claims.len() >= 16
+                || gate.claims.contains_key(id)
+                || !gate.send(&json!({"format":1,"nativeClaim":{"id":id}}))
+            {
+                return failure(id, "capability_unavailable");
+            }
+            gate.claims.insert(id.to_owned(), waiter);
+        }
+        if let Ok(Ok(response)) = timeout(Duration::from_secs(4), reply).await {
+            return response;
+        }
+        self.state.gate.lock().unwrap().claims.remove(id);
+        failure(id, "plugin_outcome_unknown")
+    }
+
+    pub async fn invoke(&self, operation: &str, input: Value) -> Value {
+        let id = Uuid::new_v4().to_string();
+        let limit = match operation {
+            "platform.plugins.inspect" | "platform.plugins.install" => PACKAGE_FRAME_LIMIT,
+            _ => FRAME_LIMIT,
+        };
+        let frame = json!({"format": 1, "id": id, "operationId": operation, "input": input});
+        let Ok(frame) = encode(&frame, limit) else {
+            return failure(&id, "invalid_argument");
+        };
+        let (waiting, response) = oneshot::channel();
+        {
+            let mut gate = self.state.gate.lock().unwrap();
+            if !gate.accepting || gate.outstanding.len() >= CALL_LIMIT {
+                return failure(&id, "capability_unavailable");
+            }
+            if !gate
+                .writes
+                .as_ref()
+                .is_some_and(|writes| writes.try_send(frame).is_ok())
+            {
+                return failure(&id, "capability_unavailable");
+            }
+            gate.outstanding.insert(id.clone(), Some(waiting));
+        }
+        let waiting = Waiting {
+            id,
+            state: &self.state,
+        };
+        let duration = match operation {
+            "platform.views.invoke" | "platform.views.menu.invoke" => 135,
+            "native.programs.choose" | "native.resources.choose" | "native.resources.menu" => 125,
+            "platform.workspaces.read" => 60,
+            _ => 15,
+        };
+        match timeout(Duration::from_secs(duration), response).await {
+            Ok(Ok(reply)) => reply,
+            _ => failure(&waiting.id, "unknown"),
+        }
+    }
+
+    pub fn stop_accepting(&self) {
+        self.state.gate.lock().unwrap().accepting = false;
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.stop_accepting();
+        {
+            let gate = self.state.gate.lock().unwrap();
+            let (mut gate, _) = self
+                .state
+                .drained
+                .wait_timeout_while(gate, Duration::from_secs(5), |gate| {
+                    !gate.outstanding.is_empty()
+                })
+                .unwrap();
+            gate.writes.take();
+        }
+        if self.child.wait(Duration::from_secs(5))? {
+            return Ok(());
+        }
+        self.child.terminate()?;
+        if self.child.wait(Duration::from_secs(4))? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "sidecar did not exit",
+            ))
+        }
+    }
+
+    pub fn shutdown_clean(&self, require_root: bool) -> io::Result<()> {
+        let mut gate = self.state.gate.lock().unwrap();
+        gate.accepting = false;
+        gate.writes.take();
+        drop(gate);
+        if !self.child.wait(Duration::from_secs(50))? || self.child.exit_code()? != 0 {
+            return Err(io::Error::other("kernel did not exit cleanly"));
+        }
+        if require_root {
+            let gate = self.state.gate.lock().unwrap();
+            let (gate, _) = self
+                .state
+                .drained
+                .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.reader_done)
+                .unwrap();
+            if !gate.reader_done || !gate.clean_root {
+                return Err(io::Error::other("workspace close receipt missing"));
+            }
+        }
+        Ok(())
+    }
+}

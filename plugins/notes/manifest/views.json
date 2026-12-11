@@ -1,0 +1,74 @@
+{
+  "views": [
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "en": "Notes",
+        "zh": "笔记"
+      },
+      "preferredWidth": 0.86,
+      "preferredHeight": 0.88,
+      "maxInstances": null,
+      "operations": [
+        "conflicts",
+        "conflict-versions",
+        "conflict-read",
+        "conflict-resolve",
+        "conflict-outcome",
+        "prepare-layout",
+        "check-title",
+        "suggest-title",
+        "workspace",
+        "favorite-state",
+        "set-favorite",
+        "settings-read",
+        "settings-write",
+        "open-link",
+        "open-source-note",
+        "task-links",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read",
+        "asset-open",
+        "asset-list",
+        "resolve-reference",
+        "outline"
+      ]
+    },
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "recent",
+      "kind": "component",
+      "title": {"en": "Recent notes", "zh": "最近文档"},
+      "preferredWidth": 0.34,
+      "preferredHeight": 0.32,
+      "maxInstances": 1,
+      "operations": ["recent", "recent-page", "recent-count", "set-recent-count", "recent-preferences", "set-recent-preferences", "open-link"]
+    },
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "favorites",
+      "kind": "component",
+      "title": {"en": "Favorite notes", "zh": "收藏文档"},
+      "preferredWidth": 0.34,
+      "preferredHeight": 0.32,
+      "maxInstances": 1,
+      "operations": ["favorites-page", "favorite-preferences", "set-favorite-preferences", "open-link"]
+    },
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "topic",
+      "kind": "component",
+      "title": {"en": "Topic notes", "zh": "专题文档"},
+      "preferredWidth": 0.34,
+      "preferredHeight": 0.32,
+      "maxInstances": null,
+      "operations": ["topic-page", "topic-preferences", "set-topic-preferences", "open-link"]
+    }
+  ],
+  "defaultViewKey": "main"
+}

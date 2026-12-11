@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "version": "1.0.0",
+  "sdk": 1,
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [],
+  "dependencies": [],
+  "key": "example-text-pipeline",
+  "name": {
+    "en": "Text pipeline example",
+    "zh": "文本协作示例"
+  }
+}

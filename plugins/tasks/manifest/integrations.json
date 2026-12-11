@@ -1,0 +1,38 @@
+{
+  "entitySources": [
+    {
+      "key": "task",
+      "name": {
+        "en": "Tasks",
+        "zh": "任务"
+      },
+      "intents": [
+        "task-target"
+      ],
+      "binding": {
+        "kind": "records",
+        "typeKey": "task"
+      },
+      "describeOperation": "describe-source",
+      "open": {
+        "viewKey": "main",
+        "operationKey": "open-task"
+      }
+    }
+  ],
+  "entitySourceIntents": [
+    "task-source",
+    "calendar-event"
+  ],
+  "calendarSource": "calendar-items",
+  "notificationSources": [
+    {
+      "key": "ordinary",
+      "operation": "ordinary-notifications"
+    },
+    {
+      "key": "recurring",
+      "operation": "series-notifications"
+    }
+  ]
+}

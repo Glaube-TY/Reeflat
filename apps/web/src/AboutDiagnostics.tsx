@@ -1,0 +1,192 @@
+import {useEffect,useState} from 'react';
+import {translate,type MessageKey,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
+import {copyText,notify} from '../../../sdk/plugin/ui.js';
+import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
+import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileApplicationUpdate,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
+import {tauriCall,tauriHost} from './tauri-host';
+import type {ApplicationUpdate} from './native';
+
+type Row=[MessageKey,string];
+const editionLabels={development:'settings.editionDevelopment',installed:'settings.editionInstalled',portable:'settings.editionPortable'} as const;
+const versionNumber=(value:unknown)=>typeof value==='string'&&/^\d{1,6}(?:\.\d{1,8}){0,3}$/.test(value)?value:undefined;
+const webViewPackage=(value:unknown)=>typeof value==='string'&&value.length<=96&&/^(?:[a-z][a-z0-9_]*\.)+[a-z][a-z0-9_]*$/i.test(value)?value:undefined;
+function browserRuntime(){
+ for(const [token,name] of [['Edg','Edge'],['Chrome','Chromium'],['Firefox','Firefox'],['Version','Safari']]){
+  const version=versionNumber(navigator.userAgent.match(new RegExp(token+'/([\\d.]+)'))?.[1]);
+  if(version)return name+' '+version;
+ }
+}
+function browserSystem(){
+ const userAgent=navigator.userAgent;
+ if(/\bAndroid\b/.test(userAgent))return 'Android';
+ if(/\b(?:iPad|iPhone)\b/.test(userAgent))return 'iOS';
+ if(/\bWindows\b/.test(userAgent))return 'Windows';
+ if(/\bMacintosh\b/.test(userAgent))return 'macOS';
+ if(/\bLinux\b/.test(userAgent))return 'Linux';
+}
+
+async function readDiagnostics(){
+ const application=window.reeflat?.application;
+ const buildRequest=fetch(new URL('build-info.json',document.baseURI)).then(async response=>response.ok?await response.json() as {version?:unknown;commit?:unknown;kernel?:unknown;channel?:unknown}:undefined).catch(()=>undefined);
+ const [build,desktop,mobile]=await Promise.all([
+  buildRequest,
+  application?.diagnostics(),
+  mobileHost?mobileApplicationDiagnostics():undefined
+ ]);
+ if(application&&!desktop?.ok)throw Error('diagnostics_unavailable');
+ const rows:Row[]=[];
+ const add=(key:MessageKey,value:string|undefined)=>{if(value)rows.push([key,value]);};
+ add('settings.diagnosticPlatform',application?'Windows':mobileHost?'Android':'NAS Docker');
+ add('settings.softwareVersion',versionNumber(desktop?.result?.version??mobile?.version??build?.version));
+ add('settings.releaseChannel',build?.channel==='preview'?'preview':undefined);
+ add('settings.hostEdition',desktop?.result?.edition&&Object.hasOwn(editionLabels,desktop.result.edition)?desktop.result.edition:undefined);
+ add('settings.buildCommit',typeof build?.commit==='string'&&/^[a-f0-9]{12}$/.test(build.commit)?build.commit:undefined);
+ const go=typeof build?.kernel==='string'&&/^go\d+\.\d+\.\d+$/.test(build.kernel)?build.kernel:undefined;
+ const mobileKernel=versionNumber(mobile?.kernelVersion);
+ add('settings.kernelVersion',mobileKernel?[mobileKernel,go].filter(Boolean).join(' · '):go);
+ if(desktop?.result){
+  const tauri=versionNumber(desktop.result.tauri),webview2=versionNumber(desktop.result.webview2);
+  add('settings.systemVersion',versionNumber(desktop.result.system));
+  add('settings.browserRuntime',[tauri&&'Tauri '+tauri,webview2&&'WebView2 '+webview2].filter(Boolean).join(' · '));
+ }else if(mobile){
+  const provider=webViewPackage(mobile.webViewPackage),version=versionNumber(mobile.webViewVersion);
+  add('settings.systemVersion',versionNumber(mobile.system));
+  add('settings.webViewVersion',provider&&version?provider+' '+version:undefined);
+ }else{
+  add('settings.systemVersion',browserSystem());
+  add('settings.browserRuntime',browserRuntime());
+ }
+ return rows;
+}
+
+function LicenseIndex({locale}:{locale:Language}){
+ const [files,setFiles]=useState<string[]>([]),[text,setText]=useState(''),[error,setError]=useState(false);
+ const [selected,setSelected]=useState('');
+ useEffect(()=>{
+  const load=new AbortController();
+  void fetch(new URL('licenses/index.json',document.baseURI),{signal:load.signal}).then(async reply=>{
+   if(!reply.ok)throw Error('licenses_unavailable');
+   const index:unknown=await reply.json();
+   if(!Array.isArray(index)||!index.every(file=>typeof file==='string'&&/^[a-z\d._-]+$/i.test(file)))throw Error('licenses_unavailable');
+   setFiles(index);
+  }).catch(()=>{if(!load.signal.aborted)setError(true);});
+  return()=>load.abort();
+ },[]);
+ useEffect(()=>{
+  if(!selected)return;
+  const load=new AbortController();
+  setText('');setError(false);
+  void fetch(new URL('licenses/'+selected,document.baseURI),{signal:load.signal}).then(reply=>{
+   if(!reply.ok)throw Error('licenses_unavailable');
+   return reply.text();
+  }).then(value=>{if(!load.signal.aborted)setText(value);}).catch(()=>{if(!load.signal.aborted)setError(true);});
+  return()=>load.abort();
+ },[selected]);
+ return <>
+  {files.length>0&&<div data-rf-part="settings-actions">
+   <label htmlFor="reeflat-license-file">{translate(locale,'settings.licenses')}</label>
+   <select id="reeflat-license-file" value={selected} onChange={event=>setSelected(event.currentTarget.value)}>
+    <option value="" disabled>{translate(locale,'settings.chooseLicense')}</option>
+    {files.map(file=><option key={file}>{file}</option>)}
+   </select>
+  </div>}
+  {text&&<textarea data-rf-part="diagnostic-preview" aria-label={translate(locale,'settings.licenses')} rows={14} value={text} readOnly/>}
+  {error&&<p role="alert">{translate(locale,'settings.licensesUnavailable')}</p>}
+ </>;
+}
+
+function UpdateControls({locale}:{locale:Language}){
+ const [offer,setOffer]=useState<ApplicationUpdate>(),[ready,setReady]=useState(false);
+ const [working,setWorking]=useState(false),[status,setStatus]=useState<MessageKey>();
+ const call=async(action:'check'|'download'|'install')=>{
+  if(mobileHost)return mobileApplicationUpdate(action);
+  const reply=await tauriCall<ApplicationUpdate>('update.'+action);
+  if(!reply.ok)throw Error(reply.code);
+  return reply.result;
+ };
+ const run=async(action:'check'|'download'|'install')=>{
+  setWorking(true);
+  setStatus(action==='check'?'settings.updateChecking':action==='download'?'settings.updateDownloading':'settings.updateSaving');
+  if(action==='check'){setOffer(undefined);setReady(false);}
+  try{
+   const reply=await call(action);
+   if(action==='check'){
+    setOffer(reply);
+    setStatus(reply?.version?undefined:'settings.updateCurrent');
+   }else if(action==='download'){
+    setReady(true);
+    setStatus('settings.updateReady');
+   }else{
+    setStatus(reply?.permission?'settings.updateAllowInstall':undefined);
+   }
+  }catch(error){
+   const code=error instanceof Error?error.message:'';
+   setStatus(code==='update_drafts_pending'||code==='busy'&&action==='install'?'settings.updateDraftsPending':
+    code==='update_shutdown_failed'?'settings.updateRestartRequired':action==='download'?'settings.updateDownloadFailed':'settings.updateUnavailable');
+  }finally{setWorking(false);}
+ };
+ const open=async()=>{
+  const releases='https://github.com/Glaube-TY/Reeflat/releases';
+  try{
+   if(mobileHost)await openMobileLink(releases);
+   else if(!(await tauriCall('update.open')).ok)throw Error('update_unavailable');
+  }catch{setStatus('settings.updateUnavailable');}
+ };
+ return <>
+  <div data-rf-part="settings-actions">
+   <button type="button" disabled={working} onClick={()=>void run('check')}>{translate(locale,'settings.checkUpdates')}</button>
+   {offer?.version&&offer.installable&&!ready&&<button type="button" disabled={working} onClick={()=>void run('download')}>{translate(locale,'settings.downloadUpdate')}</button>}
+   {offer?.version&&offer.installable&&ready&&<button type="button" disabled={working} onClick={()=>void run('install')}>{translate(locale,'settings.saveAndUpdate')}</button>}
+   {offer?.version&&!offer.installable&&<button type="button" disabled={working} onClick={()=>void open()}>{translate(locale,'settings.openReleases')}</button>}
+  </div>
+  {offer?.version&&<p role="status">{translate(locale,'settings.updateAvailable')} {offer.version}</p>}
+  {status&&<p role="status">{translate(locale,status)}</p>}
+ </>;
+}
+
+export default function AboutDiagnostics({locale,preference}:{locale:Language;preference:LanguagePreference}){
+ const [rows,setRows]=useState<Row[]>(),[failed,setFailed]=useState(false);
+ useEffect(()=>{
+  let current=true;
+  void readDiagnostics().then(value=>{if(current)setRows(value);}).catch(()=>{if(current)setFailed(true);});
+  return()=>{current=false;};
+ },[]);
+ const displayValue=(key:MessageKey,value:string)=>key==='settings.releaseChannel'&&value==='preview'?translate(locale,'settings.releasePreview'):
+  key==='settings.hostEdition'&&Object.hasOwn(editionLabels,value)?translate(locale,editionLabels[value as keyof typeof editionLabels]):value;
+ const summary=rows?[...rows,['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n'):'';
+ const copy=async()=>{
+  if(!summary)return;
+  try{
+   if(mobileHost)await copyMobileApplicationDiagnostics(summary);
+   else await copyText(summary);
+   notify(translate(locale,'settings.diagnosticsCopied'),{tone:'success',key:'diagnostics-copy'});
+  }catch{notify(translate(locale,'settings.diagnosticsCopyFailed'),{tone:'error',key:'diagnostics-copy'});}
+ };
+ const exportSummary=async()=>{
+  if(!summary)return;
+  const name='reeflat-diagnostics.txt',bytes=new TextEncoder().encode(summary+'\n');
+  if(mobileHost){
+   try{await saveMobileAttachment(name,bytes);}catch{notify(translate(locale,'settings.diagnosticsExportFailed'),{tone:'error',key:'diagnostics-export'});}
+   return;
+  }
+  const url=URL.createObjectURL(new Blob([bytes],{type:'text/plain;charset=utf-8'}));
+  const link=Object.assign(document.createElement('a'),{href:url,download:name});
+  document.body.appendChild(link);link.click();link.remove();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+ };
+ const openLogs=window.reeflat?.application?.openLogs;
+ return <>
+  {rows?.map(([key,value])=><div key={key} data-rf-part="setting-row" data-rf-layout="settings-diagnostic"><span>{translate(locale,key)}</span><span dir="auto">{displayValue(key,value)}</span></div>)}
+  {failed&&<p role="alert">{translate(locale,'settings.diagnosticsUnavailable')}</p>}
+  {(tauriHost||mobileHost)&&<UpdateControls locale={locale}/>}
+  <div data-rf-part="settings-actions">
+   <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
+   <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} content={<>
+    <textarea data-rf-part="diagnostic-preview" rows={10} readOnly value={summary} aria-label={translate(locale,'settings.previewDiagnostics')}/>
+    <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
+   </>}>{translate(locale,'settings.previewDiagnostics')}</DialogTrigger>
+   <DialogTrigger label={translate(locale,'settings.licenses')} content={()=> <LicenseIndex locale={locale}/>}>{translate(locale,'settings.licenses')}</DialogTrigger>
+   {openLogs&&<button type="button" onClick={()=>void openLogs().then(reply=>{if(!reply.ok)throw Error('logs_unavailable');}).catch(()=>notify(translate(locale,'settings.openLogsFailed'),{tone:'error',key:'open-logs'}))}>{translate(locale,'settings.openLogsFolder')}</button>}
+  </div>
+ </>;
+}

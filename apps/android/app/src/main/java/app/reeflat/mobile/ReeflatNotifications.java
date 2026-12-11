@@ -1,0 +1,138 @@
+package app.reeflat.mobile;
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.SystemClock;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import app.reeflat.kernel.mobile.Notifications;
+import org.json.JSONObject;
+
+final class ReeflatNotifications implements Notifications {
+    static final String OPEN = "app.reeflat.OPEN_NOTIFICATION";
+    static final String TOKEN = "app.reeflat.notification-token";
+    private static final String CHANNEL = "reeflat_reminders";
+    private final Context context;
+    private final Runnable changeListener;
+    private long version;
+    private boolean enabled;
+    private boolean preview;
+    private boolean paused;
+    private long burstStarted;
+    private int burstCount;
+
+    ReeflatNotifications(Context context, Runnable changeListener) {
+        this.context = context.getApplicationContext();
+        this.changeListener = changeListener;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nativeManager = context.getSystemService(NotificationManager.class);
+            nativeManager.createNotificationChannel(new NotificationChannel(CHANNEL, chinese(context) ? "提醒通知" : "Reminders", NotificationManager.IMPORTANCE_DEFAULT));
+        }
+    }
+
+    private static boolean chinese(Context context) {
+        return context.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("zh");
+    }
+
+    synchronized void pause(boolean value) { paused = value; }
+
+    synchronized void apply(JSONObject policy) throws java.io.IOException, org.json.JSONException {
+        long next = policy.getLong("version");
+        if (next >= version) {
+            boolean nextEnabled = policy.getBoolean("enabled");
+            ReeflatAlarmScheduler.applyPolicy(context, next, nextEnabled);
+            version = next;
+            enabled = nextEnabled;
+            preview = policy.getBoolean("showPreview");
+        }
+        paused = false;
+    }
+
+    synchronized void suspendPolicy() throws java.io.IOException, org.json.JSONException {
+        paused = true;
+        ReeflatAlarmScheduler.applyPolicy(context, version, false);
+    }
+
+    @Override public boolean publishAlarms(String plan) { return ReeflatAlarmScheduler.publish(context, plan); }
+
+    @Override public void clearAlarms() {
+        try { ReeflatAlarmScheduler.clear(context); }
+        catch (java.io.IOException | org.json.JSONException | RuntimeException error) { ReeflatAlarmScheduler.report(error); }
+    }
+
+    @Override public boolean alarmsForeground() { return ReeflatAlarmScheduler.foreground(this); }
+
+    @Override public boolean claimAlarms(String jobs) { return ReeflatAlarmScheduler.claim(context, this, jobs); }
+
+    @Override public String alarmStatus() { return ReeflatAlarmScheduler.status(context); }
+
+    @Override public void changed() { changeListener.run(); }
+
+    @Override public String permission() { return permission(context); }
+
+    static String permission(Context context) {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return "denied";
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = context.getSystemService(NotificationManager.class).getNotificationChannel(CHANNEL);
+            if (channel == null || channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return "channel-disabled";
+        }
+        return "granted";
+    }
+
+    @Override public synchronized String notify(String encoded) {
+        if (paused || !enabled) return "paused";
+        try {
+            JSONObject payload = new JSONObject(encoded);
+            if (payload.getLong("version") != version || payload.getBoolean("preview") != preview) return "paused";
+            if (!permission().equals("granted")) return "permission-denied";
+            String token = payload.getString("token");
+            int count = payload.getInt("count");
+            if (!token.matches("[A-Za-z0-9_-]{32}") || count < 1 || count > 12) return "failed";
+
+            String title = preview ? payload.getJSONObject("title").getString(chinese(context) ? "zh" : "en") : "Reeflat";
+            long now = SystemClock.elapsedRealtime();
+            if (now - burstStarted >= 15000) {
+                burstStarted = now;
+                burstCount = 0;
+            }
+            if (burstCount >= 6) return "paused";
+            burstCount++;
+            return post(context, token, count, title);
+        } catch (SecurityException error) {
+            return "permission-denied";
+        } catch (Exception error) {
+            return "failed";
+        }
+    }
+    static String post(Context context, String token, int count, String title) {
+        if (!token.matches("[A-Za-z0-9_-]{32}") || count < 1 || count > 32) return "failed";
+        boolean zh = chinese(context);
+        String summary = zh ? "有 " + count + " 条到期提醒" : count == 1 ? "One reminder is due" : count + " reminders are due";
+        Intent open = new Intent(context, MainActivity.class)
+            .setAction(OPEN).setData(Uri.fromParts("reeflat-reminder", token, null))
+            .putExtra(TOKEN, token)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent activation = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.reeflat).setContentTitle(title).setContentText(summary)
+            .setAutoCancel(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setContentIntent(activation);
+        try {
+            NotificationManagerCompat.from(context).notify(token, 1, notification.build());
+            return "accepted";
+        } catch (SecurityException error) {
+            return "permission-denied";
+        } catch (RuntimeException error) {
+            return "unknown";
+        }
+    }
+
+    static void cancel(Context context, String token) {
+        NotificationManagerCompat.from(context).cancel(token, 1);
+    }
+
+}

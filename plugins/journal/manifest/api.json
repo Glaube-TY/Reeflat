@@ -1,0 +1,738 @@
+{
+  "operations": [
+    {
+      "key": "open-source-entry",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "entry",
+      "domainOperationKey": "read",
+      "description": "读取一条日记。较长正文按原 revision 和 nextOffset 继续读取。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entryId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "entries",
+      "domainOperationKey": "read",
+      "description": "按日期、往年同月同日或全部日记分页读取。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "integer"
+          },
+          "anniversary": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "before": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "from": {
+            "type": "integer"
+          },
+          "through": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "entryId": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "day": {
+                  "type": "integer"
+                },
+                "minutes": {
+                  "type": "integer"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "mood": {},
+                "versionId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "entryId",
+                "revision",
+                "day",
+                "minutes",
+                "body",
+                "mood",
+                "versionId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "month-days",
+      "domainOperationKey": "read",
+      "description": "按日期范围分页读取有日记的日期。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "integer"
+          },
+          "until": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "until"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "days",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "save-entry",
+      "agent": {"safety":"routine","outcome":"entry-outcome","allocate":["entryId"]},
+      "domainOperationKey": "write",
+      "description": "使用原请求和版本在本地保存正文、日期与心情。正文上限 64 KiB，长正文通过 input-frame 分帧。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "day": {
+            "type": "integer"
+          },
+          "minutes": {
+            "type": "integer"
+          },
+          "body": {
+            "type": "string"
+          },
+          "mood": {},
+          "requestId": {
+            "type": "string"
+          },
+          "versionId": {},
+          "transferId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entryId",
+          "revision",
+          "day",
+          "minutes",
+          "body",
+          "mood",
+          "requestId",
+          "versionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer"
+          },
+          "versionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "versionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "remove-entry",
+      "agent": {"safety":"high-impact","outcome":"entry-outcome"},
+      "domainOperationKey": "write",
+      "description": "以原请求和版本软删除日记。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "day": {
+            "type": "integer"
+          },
+          "minutes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entryId",
+          "revision",
+          "requestId",
+          "versionId",
+          "day",
+          "minutes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entryId",
+          "revision"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "entry-outcome",
+      "domainOperationKey": "write",
+      "description": "核对原写入。resume 只处理仍处于本机暂存状态的同一请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "resume": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "draft",
+      "domainOperationKey": "write",
+      "description": "按 token 和 nextOffset 分帧读取受保护的本机日记草稿。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "protect-draft",
+      "domainOperationKey": "write",
+      "description": "将未保存的日记草稿单独保留在当前设备。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "day": {
+            "type": "integer"
+          },
+          "minutes": {
+            "type": "integer"
+          },
+          "body": {
+            "type": "string"
+          },
+          "mood": {},
+          "attempt": {},
+          "conflict": {
+            "type": "boolean"
+          },
+          "previousEntryId": {
+            "type": "string"
+          },
+          "transferId": {
+            "type": "string"
+          },
+          "versionId": {}
+        },
+        "required": [
+          "entryId",
+          "revision",
+          "day",
+          "minutes",
+          "body",
+          "mood",
+          "attempt",
+          "conflict",
+          "versionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "null"
+      }
+    },
+    {
+      "key": "clear-draft",
+      "domainOperationKey": "write",
+      "description": "清除已经另行保存的本机草稿。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entryId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "null"
+      }
+    },
+    {
+      "key": "recover-draft",
+      "domainOperationKey": "write",
+      "description": "核对草稿原请求并载入当前设备保留的草稿。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "attachment",
+      "domainOperationKey": "read",
+      "description": "验证属于日记的附件并读取元数据。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-begin",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "导入或按 SHA-256 复用资源。单文件 1 MiB；图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "metadataRequestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "metadataId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "metadataRequestId",
+          "hash",
+          "name",
+          "extension",
+          "totalBytes",
+          "metadataId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "追加最多 8192 解码字节。使用 asset-begin/state 返回的原 requestId、revision、receivedBytes；不确定时先检查原状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "contentBase64": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "offset",
+          "contentBase64",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "核对资源原上传/提交状态，不重新发送不确定写入。assetId 必填，requestId 可用于额外核对。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-commit",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "核对完整摘要、图片类型和原上传 revision 后提交，并发布可迁移的共享资源文件。未知结果继续核对原请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-read",
+      "domainOperationKey": "read",
+      "description": "按原 revision 读取已授权资源，返回最多 8192 解码字节；继续使用 nextOffset。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "assetId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "index",
+      "domainOperationKey": "read",
+      "description": "按页更新设备上的日记全文索引。仅在搜索时使用。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "find",
+      "domainOperationKey": "read",
+      "description": "在日记正文中查找关键词，返回匹配位置附近的摘要。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore-entry",
+      "agent": {"safety":"high-impact","outcome":"entry-outcome"},
+      "domainOperationKey": "write",
+      "description": "按原请求与墓碑版本恢复日记，保留原条目 ID。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entryId",
+          "revision",
+          "versionId",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "input-frame",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "暂存长正文的有序传输帧，返回已接收的 UTF-16 位置。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "transferId": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "transferId",
+          "offset",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "integer"
+      }
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "journal",
+      "operations": [
+        "entries",
+        "entry",
+        "month-days",
+        "attachment",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read",
+        "save-entry",
+        "remove-entry",
+        "entry-outcome",
+        "restore-entry",
+        "index",
+        "find",
+        "input-frame"
+      ],
+      "transports": ["http", "cli", "mcp"]
+    }
+  ]
+}

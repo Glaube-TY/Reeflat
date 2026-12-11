@@ -1,0 +1,10 @@
+{
+  "name": "@reeflat/theme",
+  "version": "0.2.1",
+  "type": "module",
+  "description": "Reeflat CSS theme and icon pack authoring SDK",
+  "exports": {".": {"types": "./index.d.ts", "import": "./pack.mjs"}},
+  "bin": {"reeftheme": "./pack.mjs"},
+  "files": ["pack.mjs", "index.d.ts", "README.md", "TOKENS.md"],
+  "engines": {"node": ">=22.22.2"}
+}

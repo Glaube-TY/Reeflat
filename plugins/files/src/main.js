@@ -1,0 +1,20 @@
+import {resourceDisplay,registerOperation,registerView,rejectOperation,getResourceBinding,selectResourceDirectory,clearResourceBinding,listResourceDirectory,resourceEntryIcon,openResourceEntry,resourceOpenOutcome,showResourceContextMenu,setResourceOptions,getViewState,setViewState} from '@reeflat/plugin';
+const register=(key,handler)=>registerOperation(key,async input=>{try{return await handler(input);}catch(error){if(typeof error?.code==='string')rejectOperation(error.code);throw error;}});
+const scope=input=>input.panel?{panel:input.panel}:{};
+registerView('main');
+register('browse',async(input)=>{
+ const binding=await getResourceBinding('root',scope(input)),parent=input.parent??'';
+ if(!binding.bound)return {...binding,parent:null,items:[],nextCursor:null};
+ const offset=Number(input.cursor??0);if(!Number.isSafeInteger(offset)||offset<0||offset>4096)rejectOperation('invalid_argument');
+ const page=await listResourceDirectory('root',{...scope(input),...(parent?{parentEntryKey:parent}:{}),offset,limit:20});
+ return {...binding,parent:parent||null,items:page.items.map(entry=>({id:entry.entryKey,title:entry.displayName,kind:entry.kind,...(entry.size===undefined?{}:{size:entry.size})})),nextCursor:page.nextOffset===null?null:String(page.nextOffset)};
+});
+register('icon',input=>resourceEntryIcon('root',input.id,input.pixelSize??32,scope(input)));
+register('choose',()=>selectResourceDirectory('root'));
+register('open',({id,...scope})=>openResourceEntry('root',id,scope));
+register('open-outcome',({requestId})=>resourceOpenOutcome(requestId));
+register('system-menu',async({id})=>{await showResourceContextMenu('root',id);return null;});
+register('disconnect',input=>clearResourceBinding('root',input));
+register('options',input=>setResourceOptions('root',{...scope(input),state:input.state,hideWindowsShortcutFiles:input.hideWindowsShortcutFiles,launchableOnly:false}));
+register('preferences',input=>getViewState(scope(input)));
+register('set-preferences',input=>{if(Object.keys(input.value).some(key=>!['view','parent','sort','descending','iconSize','flow'].includes(key))||!['grid','tree'].includes(input.value.view)||typeof input.value.parent!=='string'||input.value.parent.length>1024||input.value.parent!==''&&(!input.value.parent.split('/').every(part=>part&&part!=='.'&&part!=='..'&&part.trim()===part&&!part.endsWith('.'))||/[\\:\u0000<>"|?*]/.test(input.value.parent)))rejectOperation('invalid_argument');let display;try{display=resourceDisplay(input.value);}catch{rejectOperation('invalid_argument');}return setViewState({view:input.value.view,parent:input.value.parent,...display},input.state,scope(input));});

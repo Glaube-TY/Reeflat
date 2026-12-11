@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+}
+
+def releaseCredentials = ['REEFLAT_ANDROID_KEYSTORE', 'REEFLAT_ANDROID_STORE_PASSWORD',
+                          'REEFLAT_ANDROID_KEY_ALIAS', 'REEFLAT_ANDROID_KEY_PASSWORD'].collectEntries { name ->
+    [(name): providers.environmentVariable(name).orElse(providers.gradleProperty(name)).orNull]
+}
+
+android {
+    namespace 'app.reeflat.mobile'
+    compileSdk 36
+    sourceSets.main.assets.srcDirs = [providers.gradleProperty('reeflatAssets').get()]
+
+    defaultConfig {
+        applicationId "app.reeflat.mobile"
+        minSdk 24
+        targetSdk 36
+        versionCode 3
+        versionName "0.0.1"
+        aaptOptions {
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+    signingConfigs {
+        release {
+            if (releaseCredentials.REEFLAT_ANDROID_KEYSTORE) {
+                storeFile file(releaseCredentials.REEFLAT_ANDROID_KEYSTORE)
+            }
+            storePassword releaseCredentials.REEFLAT_ANDROID_STORE_PASSWORD
+            keyAlias releaseCredentials.REEFLAT_ANDROID_KEY_ALIAS
+            keyPassword releaseCredentials.REEFLAT_ANDROID_KEY_PASSWORD
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
+        }
+        debug {
+            signingConfig signingConfigs.debug
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+}
+
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
+    doFirst {
+        def missing = releaseCredentials.findAll { name, value -> !value }.keySet()
+        if (!missing.isEmpty()) {
+            throw new GradleException('Missing Reeflat release signing inputs: ' + missing.join(', '))
+        }
+        if (!new File(releaseCredentials.REEFLAT_ANDROID_KEYSTORE).isAbsolute() || !android.signingConfigs.release.storeFile.isFile()) {
+            throw new GradleException('REEFLAT_ANDROID_KEYSTORE must name an existing absolute keystore file')
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.activity:activity:1.11.0'
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation project(':capacitor-android')
+    implementation files(providers.gradleProperty('reeflatKernel').get())
+}

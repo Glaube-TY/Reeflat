@@ -1,0 +1,160 @@
+import {OperationError, newReeflatId, type Invoke} from '@reeflat/contracts';
+import {AssetImportError, createAssetClient} from '../../../sdk/plugin/assets-client';
+import {referenceMarkdown} from '../../../packages/markdown/src/references';
+
+export const moods = {
+ good: "journal.happy", calm: "journal.calm", neutral: "journal.okay",
+ low: "journal.low", tired: "journal.tired",
+} as const;
+export type Mood = keyof typeof moods;
+export type Entry = {
+ entryId: string;
+ revision: number;
+ versionId: string | null;
+ day: number;
+ minutes: number;
+ body: string;
+ mood: Mood | null;
+};
+export type Attempt = {requestId: string; revision: number};
+export type Draft = Entry & {attempt: Attempt | null; conflict: boolean};
+export type Page<T> = {items: T[]; nextCursor: string | null};
+export type EntryFilter = {day?: number; anniversary?: number; before?: number; deleted?: boolean; from?: number; through?: number};
+type Outcome = {outcome: 'confirmed' | 'rejected' | 'unknown'; revision: number | null; versionId: string | null; error: string | null};
+export type {Translator as Translate} from '../i18n/messages.mts';
+export type SaveAttachment = (name: string, data: Uint8Array) => Promise<boolean>;
+
+export function safeAttachmentName(name: string) {
+ return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').slice(0, 100).replace(/[\uD800-\uDBFF]$/, '').replace(/[. ]+$/, '') || 'attachment';
+}
+
+export function draftFrom(entry: Entry): Draft {
+ const {entryId, revision, versionId, day, minutes, body, mood} = entry;
+ return {entryId, revision, versionId, day, minutes, body, mood, attempt: null, conflict: false};
+}
+
+export function blankEntry(day: number): Entry {
+ const now = new Date();
+ return {entryId: newReeflatId(), revision: 0, versionId: null, day, minutes: now.getHours() * 60 + now.getMinutes(), body: '', mood: null};
+}
+
+export function sameInput(a: Entry, b: Entry) {
+ return a.day === b.day && a.minutes === b.minutes && a.body === b.body && a.mood === b.mood;
+}
+
+const encoder = new TextEncoder();
+export function contentLimit({body}: Pick<Entry, 'body'>) {
+ return encoder.encode(body).length > 64 * 1024;
+}
+
+export function isRejected(error: unknown): error is OperationError {
+ return error instanceof OperationError && [
+  'conflict', 'not_found', 'forbidden', 'invalid_argument', 'body_too_large', 'protected_input_quota_exceeded', 'input_transfer_failed',
+ ].includes(error.code);
+}
+
+export function journalClient(invoke: Invoke) {
+ const call = <T>(operation: string, input: unknown = {}) => invoke(operation, input) as Promise<T>;
+ const assets = createAssetClient(call);
+ const entries = (filter: EntryFilter, cursor?: string) =>
+  call<Page<Entry>>('entries', {...filter, ...(cursor ? {cursor} : {})});
+ async function entry(entryId: string, revision?: number, deleted = false) {
+  const first = await call<(Entry & {nextOffset?: number}) | null>('entry', {
+   entryId, ...(revision === undefined ? {} : {revision}), ...(deleted ? {deleted} : {}),
+  });
+  if (!first) return null;
+  const {nextOffset, ...head} = first;
+  let offset = nextOffset ?? null;
+  while (offset !== null) {
+   const part = await call<{text: string; nextOffset: number | null; versionId: string}>('entry', {
+    entryId, revision: head.revision, offset, ...(deleted ? {deleted} : {}),
+   });
+   if (part.versionId !== head.versionId || part.nextOffset !== null && part.nextOffset <= offset) throw Error('conflict');
+   head.body += part.text;
+   offset = part.nextOffset;
+  }
+  if (contentLimit(head)) throw Error('body_too_large');
+  return head;
+ }
+
+ async function writeBody<T>(operation: string, input: {body: string} & Record<string, unknown>) {
+  if (encoder.encode(JSON.stringify(input)).length <= 14000) return call<T>(operation, input);
+  const transferId = newReeflatId();
+  let offset = 0;
+  try {
+   for (const text of input.body.match(/[\s\S]{1,1200}/gu) ?? []) {
+    const next = await call<number>('input-frame', {transferId, offset, text});
+    if (next !== offset + text.length) throw Error('invalid_frame');
+    offset = next;
+   }
+  } catch {
+   throw new OperationError('input_transfer_failed');
+  }
+  return call<T>(operation, {...input, body: '', transferId});
+ }
+
+ type DraftPage = Draft & {nextOffset?: number | null; token?: string};
+ async function readDraft(operation: 'draft' | 'recover-draft') {
+  const first = await call<DraftPage | null>(operation);
+  if (!first) return null;
+  const {token, nextOffset, ...draft} = first;
+  let offset = nextOffset ?? null;
+  while (offset !== null) {
+   const part = await call<DraftPage>('draft', {token, offset});
+   if (part.token !== token || part.nextOffset === undefined || part.nextOffset !== null && part.nextOffset <= offset) throw Error('conflict');
+   draft.body += part.body;
+   offset = part.nextOffset;
+  }
+  return draft;
+ }
+ async function monthDays(from: number, until: number) {
+  const days = new Set<number>();
+  let cursor: string | undefined;
+  do {
+   const page = await call<{days: number[]; nextCursor: string | null}>('month-days', {from, until, ...(cursor ? {cursor} : {})});
+   for (const day of page.days) days.add(day);
+   cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return days;
+ }
+ let building: Promise<void> | undefined;
+ async function find(query: string, cursor?: string) {
+  if (!query) return {items: [], nextCursor: null};
+  if (!cursor) {
+   building ??= (async () => {
+    let next: string | undefined;
+    do {
+     const page = await call<{nextCursor: string | null}>('index', next ? {cursor: next} : {});
+     next = page.nextCursor ?? undefined;
+    } while (next);
+   })().finally(() => {building = undefined;});
+   await building;
+  }
+  return call<Page<Entry>>('find', {query, ...(cursor ? {cursor} : {})});
+ }
+ async function importAttachment(file: File, original?: AssetImportError) {
+  const asset = await assets.importAsset(file, original?.identity);
+  return referenceMarkdown(asset.assetId, asset.name, 'attachments/' + asset.assetId + '.' + asset.extension, asset.mime.startsWith('image/'));
+ }
+ return {
+  entries, monthDays, importAttachment, find,
+  importAsset: (file: File, original?: AssetImportError) => assets.importAsset(file, original?.identity),
+  entry,
+  save: ({entryId, revision, versionId, day, minutes, body, mood}: Entry, requestId: string) =>
+   writeBody<{revision: number; versionId: string}>('save-entry', {entryId, revision, versionId, day, minutes, body, mood, requestId}),
+  remove: ({entryId, revision, versionId, day, minutes}: Entry, requestId: string) =>
+   call('remove-entry', {entryId, revision, versionId, day, minutes, requestId}),
+  restore: ({entryId, revision, versionId}: Entry, requestId: string) =>
+   call('restore-entry', {entryId, revision, versionId, requestId}),
+  outcome: (requestId: string, item: Entry, revision = item.revision, resume = false) =>
+   call<Outcome | null>('entry-outcome', {requestId, entryId: item.entryId, revision, ...(resume ? {resume} : {})}),
+  readDraft: () => readDraft('draft'),
+  recoverDraft: () => readDraft('recover-draft'),
+  protectDraft: (item: Draft, previousEntryId?: string) => writeBody('protect-draft', {...item, ...(previousEntryId ? {previousEntryId} : {})}),
+  clearDraft: (entryId: string) => call('clear-draft', {entryId}),
+  attachment: (assetId: string) => call<{name: string; extension: string; mime: string; revision: number; size: number}>('attachment', {assetId}),
+  readAttachment: assets.readAsset,
+ };
+}
+export type JournalClient = ReturnType<typeof journalClient>;
+export {AssetImportError};

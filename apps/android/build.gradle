@@ -1,0 +1,27 @@
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.13.0'
+    }
+}
+
+def reeflatBuildDir = providers.gradleProperty('reeflatBuildDir')
+allprojects {
+    if (reeflatBuildDir.isPresent()) {
+        layout.buildDirectory.set(new File(reeflatBuildDir.get(), project.name))
+    }
+    repositories {
+        google()
+        mavenCentral()
+        flatDir {
+            dirs 'app/libs'
+        }
+    }
+}
+
+tasks.register('clean', Delete) {
+    delete rootProject.layout.buildDirectory
+}

@@ -1,0 +1,8 @@
+<resources>
+    <string name="webview_update_title">需要更新系统 WebView</string>
+    <string name="webview_update_detail">当前 WebView：%1$s（%2$s）\nReeflat 需要 Chromium %3$d+。\n只需更新系统 WebView 组件。无需升级安卓系统。</string>
+    <string name="webview_not_detected">未检测到</string>
+    <string name="webview_update_store">前往应用商店更新</string>
+    <string name="webview_update_retry">重新检测</string>
+    <string name="webview_update_store_unavailable">请通过系统应用商店或官方渠道更新系统 WebView。</string>
+</resources>

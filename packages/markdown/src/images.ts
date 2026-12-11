@@ -1,0 +1,6 @@
+export function observeMarkdownImages(root:HTMLElement,resolve:(href:string,reference?:string)=>Promise<string>,measure:()=>void){
+ const seen=new WeakSet<HTMLImageElement>(),active=new Set<HTMLImageElement>();let disposed=false;
+ const intersection=new IntersectionObserver(entries=>{for(const entry of entries){if(!entry.isIntersecting)continue;const image=entry.target as HTMLImageElement;intersection.unobserve(image);void resolve(image.dataset.rfImageHref!,image.dataset.rfImageReference).then(url=>{if(disposed||!image.isConnected||!/^data:image\/(png|jpeg|gif|webp);base64,/.test(url))return;image.onload=measure;image.src=url;}).catch(()=>{if(!disposed&&image.isConnected){image.dataset.rfImageError='true';image.title=image.alt;}});}}, {rootMargin:'200px'});
+ const scan=()=>{for(const image of root.querySelectorAll<HTMLImageElement>('img[data-rf-image-href]'))if(!seen.has(image)){seen.add(image);active.add(image);intersection.observe(image);}for(const image of active)if(!root.contains(image)){intersection.unobserve(image);active.delete(image);}};
+ const mutations=new MutationObserver(scan);mutations.observe(root,{childList:true,subtree:true});scan();return()=>{disposed=true;mutations.disconnect();intersection.disconnect();active.clear();};
+}

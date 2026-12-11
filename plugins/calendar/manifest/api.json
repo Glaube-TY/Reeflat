@@ -1,0 +1,339 @@
+{
+  "operations": [
+    {
+      "key": "events",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "until"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-event",
+      "agent": {
+        "safety": "routine",
+        "outcome": "outcome",
+        "allocate": [
+          "eventId"
+        ]
+      },
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "startAt": {
+            "type": "string"
+          },
+          "endAt": {
+            "type": "string"
+          },
+          "reminderAt": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "eventId",
+          "requestId",
+          "expectedRevision",
+          "title",
+          "startAt",
+          "endAt"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "delete-event",
+      "agent": {
+        "safety": "high-impact",
+        "outcome": "outcome"
+      },
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "eventId",
+          "requestId",
+          "expectedRevision",
+          "expectedVersionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "outcome",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-event",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string"
+          },
+          "startAt": {
+            "type": "string"
+          },
+          "endAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "confirm-delete",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "eventId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "submit-event",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "sources",
+      "domainOperationKey": "read",
+      "description": "列出当前本地空间声明参与日历的来源。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "after": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "source-items",
+      "domainOperationKey": "read",
+      "description": "读取一个已声明来源在可见日期范围内的日历事项。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "range": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "until": {
+                "type": "string"
+              },
+              "fromDay": {
+                "type": "string"
+              },
+              "untilDay": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "boolean"
+              },
+              "locale": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "until",
+              "fromDay",
+              "untilDay",
+              "locale"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "provider",
+          "range"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "event-notifications",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": []
+      },
+      "outputSchema": {}
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "calendar",
+      "operations": [
+        "events",
+        "save-event",
+        "delete-event",
+        "outcome"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ]
+}

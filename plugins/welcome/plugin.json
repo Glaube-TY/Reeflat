@@ -1,0 +1,18 @@
+{
+  "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
+  "format": 1,
+  "key": "welcome",
+  "sdk": 1,
+  "description": {
+    "zh": "从这里开始使用 Reeflat，查看工作区、组件和常用操作的入门指引。",
+    "en": "Get started with Reeflat, workspaces, components and everyday actions."
+  },
+  "name": {
+    "en": "Welcome",
+    "zh": "欢迎"
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [],
+  "dependencies": []
+}

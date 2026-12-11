@@ -1,0 +1,6 @@
+{
+  "identifier": "workbench",
+  "description": "Use the desktop bridge from a managed workbench.",
+  "webviews": ["workbench-*"],
+  "permissions": ["allow-host-call","allow-host-events"]
+}

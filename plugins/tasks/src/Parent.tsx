@@ -1,0 +1,14 @@
+import {translate} from '../i18n/messages.mts';
+import {useEffect,useState} from 'react';
+import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
+import {Icon} from '../../../sdk/plugin/icons-react.js';
+import type {TasksClient,TaskRow} from './client';
+import type {TaskOperations} from './Details';
+export function TaskParent({api,row,zh,disabled,operations,onOpen,beforeChange}:{api:TasksClient;row:TaskRow;zh:boolean;disabled:boolean;operations:TaskOperations;onOpen:(row:TaskRow)=>void;beforeChange:()=>Promise<boolean>}){
+ const [parent,setParent]=useState<TaskRow|null>(null),[query,setQuery]=useState(''),[items,setItems]=useState<TaskRow[]>([]),[cursor,setCursor]=useState<string|null>(null),[error,setError]=useState(false),[busy,setBusy]=useState(false);
+ useEffect(()=>{if(row.parentId)void api.read(row.parentId).then(setParent).catch(()=>setError(true));else setParent(null);},[api,row.parentId]);
+ async function load(next?:string){try{const page=await api.page({collection:'all',query,sort:'title',...(next?{cursor:next}:{})});setItems(old=>next?[...old,...page.items]:page.items);setCursor(page.nextCursor);setError(false);}catch{setError(true);}}
+ useEffect(()=>{if(disabled)return;const timer=setTimeout(()=>void load(),180);return()=>clearTimeout(timer);},[query,disabled]);
+ async function save(parentId:string|null){if(busy||!await beforeChange())return;setBusy(true);try{const latest=await api.read(row.taskId);await operations.run(row.taskId,()=>api.save(latest,{parentId}));setError(false);}catch{setError(true);}finally{setBusy(false);}}
+ return <div className="tasks-parent">{parent&&<button type="button" data-rf-variant="text" onClick={()=>onOpen(parent)}><Icon name="reeflat-parent-folder"/>{parent.title}</button>}{!disabled&&<DialogTrigger label={translate(zh, "tasks.changeParentTask")} variant="ghost" disabled={disabled||busy} onActivate={()=>void load()} content={<section className="tasks-parent-picker"><input type="search" aria-label={translate(zh, "tasks.searchParentTasks")} placeholder={translate(zh, "tasks.searchTasks")} value={query} onChange={e=>setQuery(e.target.value)}/><button type="button" data-rf-variant="text" disabled={disabled||busy} onClick={()=>void save(null)}>{translate(zh, "tasks.makeATopLevelTask")}</button><ul>{items.filter(item=>item.taskId!==row.taskId).map(item=><li key={item.taskId}><button type="button" data-rf-variant="text" disabled={disabled||busy} onClick={()=>void save(item.taskId)}>{item.title}</button></li>)}</ul>{cursor&&<button type="button" data-rf-variant="text" onClick={()=>void load(cursor)}>{translate(zh, "tasks.loadMore")}</button>}{error&&<p role="alert">{translate(zh, "tasks.parentChangeIncompleteATaskCannotBecomeIts")}</p>}</section>}><Icon name="reeflat-note-tree"/>{translate(zh, "tasks.parentTask")}</DialogTrigger>}{disabled&&error&&<small role="alert">{translate(zh, "tasks.parentTaskCouldNotBeRead")}</small>}</div>;
+}

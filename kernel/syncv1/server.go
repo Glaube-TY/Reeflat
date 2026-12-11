@@ -1,0 +1,636 @@
+package syncv1
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/account"
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+)
+
+type Handshake struct {
+	Protocol        int            `json:"protocol"`
+	SpaceID         string         `json:"spaceId"`
+	DeviceID        string         `json:"deviceId"`
+	Platform        string         `json:"platform,omitempty"`
+	Epoch           *string        `json:"epoch"`
+	AfterSeq        Sequence       `json:"afterSeq"`
+	Domains         map[string]int `json:"domains"`
+	Entitlement     string         `json:"entitlement"`
+	Nonce           string         `json:"nonce"`
+	DevicePublicKey string         `json:"devicePublicKey,omitempty"`
+	DeviceSignature string         `json:"deviceSignature"`
+}
+
+func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
+	request.DeviceSignature = ""
+	source, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	fields := map[string]any{}
+	if err := contract.Decode(source, &fields); err != nil {
+		return nil, err
+	}
+	return contract.CanonicalJSON(map[string]any{"nasPublicKey": serverKey, "handshake": fields})
+}
+
+type Welcome struct {
+	Watermark
+	Protocol         int            `json:"protocol"`
+	SpaceID          string         `json:"spaceId"`
+	ServerTimeMs     Sequence       `json:"serverTimeMs"`
+	Domains          map[string]int `json:"domains"`
+	Lease            string         `json:"lease"`
+	LeaseExpiresAtMs Sequence       `json:"leaseExpiresAtMs"`
+	BaselineRequired bool           `json:"baselineRequired"`
+}
+type Trust struct {
+	AccountID, SpaceID, Epoch, ServerKey, Issuer string
+	EntitlementKey                               account.EntitlementKey
+}
+type Member struct {
+	PublicKey  ed25519.PublicKey
+	Generation string
+	Platform   string
+}
+
+type ApprovalCandidate struct {
+	PublicKey string
+	Platform  string
+}
+type Peer struct {
+	DeviceID, Epoch, Generation string
+	Expires                     int64
+	Domains                     map[string]int
+}
+type Backend interface {
+	AdmitSyncMember(context.Context, string, string, ApprovalCandidate) (Member, error)
+	RecordSyncMemberPlatform(context.Context, string, string, string, string) error
+	SyncWatermark(context.Context, string) (Watermark, error)
+	SyncDomains() map[string]int
+	SyncPush(context.Context, Peer, Batch, string) (Receipt, error)
+	SyncPull(context.Context, string, Sequence, int) (Page, error)
+	SyncCheckpoint(context.Context, string, Sequence, string, int) (BaselinePage, string, error)
+	SyncMissing(context.Context, Peer, []BlobRef) ([]BlobRef, error)
+	SyncPutBlob(context.Context, Peer, BlobRef, io.Reader) (bool, error)
+	SyncGetBlob(context.Context, Peer, string) (io.ReadCloser, int64, error)
+}
+type Server struct {
+	Backend         Backend
+	ReadTrust       func(context.Context) (Trust, error)
+	ReadMember      func(context.Context, string) (Member, error)
+	secret          [32]byte
+	wakeMu          sync.Mutex
+	wake            chan struct{}
+	nonceMu         sync.Mutex
+	spaceJoinNonces map[string]time.Time
+}
+
+func NewServer(backend Backend, trust func(context.Context) (Trust, error), member func(context.Context, string) (Member, error)) (*Server, error) {
+	service := &Server{Backend: backend, ReadTrust: trust, ReadMember: member, wake: make(chan struct{})}
+	_, err := rand.Read(service.secret[:])
+	return service, err
+}
+
+var ErrMemberUnapproved = errors.New("membership_required")
+var ErrMemberRevoked = errors.New("device_revoked")
+
+func (s *Server) Notify() {
+	s.wakeMu.Lock()
+	close(s.wake)
+	s.wake = make(chan struct{})
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) notified() <-chan struct{} {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	return s.wake
+}
+
+type lease struct {
+	AccountID  string         `json:"accountId"`
+	SpaceID    string         `json:"spaceId"`
+	Epoch      string         `json:"epoch"`
+	DeviceID   string         `json:"deviceId"`
+	Generation string         `json:"generation"`
+	Domains    map[string]int `json:"domains"`
+	Expires    int64          `json:"expires"`
+}
+type baselineToken struct {
+	AccountID string   `json:"accountId"`
+	SpaceID   string   `json:"spaceId"`
+	DeviceID  string   `json:"deviceId"`
+	Epoch     string   `json:"epoch"`
+	Sequence  Sequence `json:"sequence"`
+	After     string   `json:"after"`
+	Expires   int64    `json:"expires"`
+}
+
+func (s *Server) token(kind string, value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, s.secret[:])
+	mac.Write([]byte(kind))
+	mac.Write(encoded)
+	return base64.RawURLEncoding.EncodeToString(encoded) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+func (s *Server) readToken(kind, token string, value any) error {
+	head, tail, ok := strings.Cut(token, ".")
+	if !ok || len(token) > 8192 {
+		return errors.New("unauthenticated")
+	}
+	body, err := base64.RawURLEncoding.Strict().DecodeString(head)
+	signature, sigErr := base64.RawURLEncoding.Strict().DecodeString(tail)
+	if err != nil || sigErr != nil {
+		return errors.New("unauthenticated")
+	}
+	mac := hmac.New(sha256.New, s.secret[:])
+	mac.Write([]byte(kind))
+	mac.Write(body)
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return errors.New("unauthenticated")
+	}
+	return Decode(body, value)
+}
+func (s *Server) authorize(ctx context.Context, header string, now time.Time) (lease, error) {
+	var grant lease
+	if !strings.HasPrefix(header, "Bearer ") || s.readToken("lease", strings.TrimPrefix(header, "Bearer "), &grant) != nil || now.UnixMilli() >= grant.Expires {
+		return grant, &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	trust, err := s.ReadTrust(ctx)
+	if err != nil || trust.Epoch != grant.Epoch || trust.AccountID != grant.AccountID || trust.SpaceID != grant.SpaceID {
+		return grant, &ProtocolError{Status: 403, Code: "scope_denied"}
+	}
+	member, err := s.ReadMember(ctx, grant.DeviceID)
+	if err != nil || member.Generation != grant.Generation || len(member.PublicKey) != ed25519.PublicKeySize {
+		return grant, &ProtocolError{Status: 403, Code: "device_revoked"}
+	}
+	return grant, nil
+}
+
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	if r.Header.Get("Content-Encoding") != "" {
+		return nil, &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var over *http.MaxBytesError
+	if errors.As(err, &over) {
+		return nil, &ProtocolError{Status: 413, Code: "batch_too_large"}
+	}
+	if err != nil {
+		return nil, &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	return body, nil
+}
+func writeJSON(w http.ResponseWriter, status int, source any) {
+	body, err := Encode(source)
+	if err != nil {
+		status = http.StatusServiceUnavailable
+		body = []byte("{\"error\":\"temporarily_unavailable\"}")
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+func writeError(w http.ResponseWriter, err error) {
+	var problem *ProtocolError
+	if !errors.As(err, &problem) {
+		problem = &ProtocolError{Status: 503, Code: "temporarily_unavailable", Retryable: true}
+	}
+	if problem.Retryable {
+		w.Header().Set("Retry-After", "1")
+	}
+	writeJSON(w, problem.Status, problem)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	endpoint, ok := strings.CutPrefix(r.URL.Path, Prefix+"/")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if endpoint == "handshake" && r.Method == http.MethodPost {
+		if err := s.handshake(w, r, time.Now()); err != nil {
+			writeError(w, err)
+		}
+		return
+	}
+	if endpoint == "space-join" && r.Method == http.MethodPost {
+		if err := s.spaceJoin(w, r, time.Now()); err != nil {
+			writeError(w, err)
+		}
+		return
+	}
+	grant, err := s.authorize(r.Context(), r.Header.Get("Authorization"), time.Now())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	peer := Peer{DeviceID: grant.DeviceID, Epoch: grant.Epoch, Generation: grant.Generation, Expires: grant.Expires, Domains: grant.Domains}
+	ctx := r.Context()
+	switch {
+	case endpoint == "push" && r.Method == http.MethodPost:
+		body, err := readBody(w, r, MaxBatchBytes)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var batch Batch
+		if Decode(body, &batch) != nil {
+			writeError(w, &ProtocolError{Status: 400, Code: "invalid_request"})
+			return
+		}
+		if err = batch.Validate(); err != nil {
+			status := 400
+			if err.Error() == "batch_too_large" {
+				status = 413
+			}
+			writeError(w, &ProtocolError{Status: status, Code: err.Error()})
+			return
+		}
+		if batch.Epoch != grant.Epoch {
+			writeError(w, &ProtocolError{Status: 409, Code: "epoch_mismatch", RequestID: &batch.RequestID})
+			return
+		}
+		hash := sha256.Sum256(body)
+		receipt, err := s.Backend.SyncPush(ctx, peer, batch, hex.EncodeToString(hash[:]))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
+	case endpoint == "pull" && r.Method == http.MethodGet:
+		if err := s.pull(w, r, grant); err != nil {
+			writeError(w, err)
+		}
+	case endpoint == "events" && r.Method == http.MethodGet:
+		s.events(w, r, grant)
+	case endpoint == "blobs/missing" && r.Method == http.MethodPost:
+		body, err := readBody(w, r, 16384)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var requested BlobList
+		if Decode(body, &requested) != nil || len(requested.Blobs) > MaxChanges {
+			writeError(w, &ProtocolError{Status: 400, Code: "invalid_request"})
+			return
+		}
+		if requested.Epoch != grant.Epoch {
+			writeError(w, &ProtocolError{Status: 409, Code: "epoch_mismatch"})
+			return
+		}
+		for _, ref := range requested.Blobs {
+			if !ref.Valid() {
+				writeError(w, &ProtocolError{Status: 400, Code: "invalid_blob_digest"})
+				return
+			}
+		}
+		missing, err := s.Backend.SyncMissing(ctx, peer, requested.Blobs)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"missing": missing})
+	case strings.HasPrefix(endpoint, "blobs/") && (r.Method == http.MethodGet || r.Method == http.MethodPut):
+		s.blob(w, r, peer, strings.TrimPrefix(endpoint, "blobs/"))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time) error {
+	body, err := readBody(w, r, 16384)
+	if err != nil {
+		return err
+	}
+	var probe SpaceJoinProbe
+	if Decode(body, &probe) != nil || !contract.IsID(probe.SpaceID) || !contract.IsID(probe.DeviceID) ||
+		!contract.IsID(probe.Nonce) || probe.Platform != "" && !contract.PluginKey(probe.Platform) ||
+		probe.Epoch != nil && !contract.IsID(*probe.Epoch) {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	if probe.Protocol != 1 {
+		return &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
+	if r.TLS == nil {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	ctx := r.Context()
+	trust, err := s.ReadTrust(ctx)
+	if err != nil {
+		return &ProtocolError{Status: 403, Code: "scope_denied"}
+	}
+	claims, err := account.VerifyEntitlement(probe.Entitlement, trust.EntitlementKey, trust.AccountID, probe.DeviceID, probe.SpaceID, now)
+	if err != nil || claims.Issuer != trust.Issuer || claims.IssuedAt > now.Unix()+5 || claims.IssuedAt+120 <= now.Unix() {
+		return &ProtocolError{Status: 403, Code: "membership_required"}
+	}
+	publicKey, keyErr := base64.RawURLEncoding.Strict().DecodeString(probe.DevicePublicKey)
+	signature, signatureErr := base64.RawURLEncoding.Strict().DecodeString(probe.DeviceSignature)
+	message, messageErr := probe.SigningBytes(trust.ServerKey)
+	if keyErr != nil || signatureErr != nil || messageErr != nil || len(publicKey) != ed25519.PublicKeySize ||
+		!ed25519.Verify(ed25519.PublicKey(publicKey), message, signature) {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	member, err := s.ReadMember(ctx, probe.DeviceID)
+	if errors.Is(err, ErrMemberRevoked) {
+		return &ProtocolError{Status: 403, Code: "device_revoked"}
+	}
+	if err == nil && !bytes.Equal(member.PublicKey, publicKey) {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	if err != nil && !errors.Is(err, ErrMemberUnapproved) {
+		return &ProtocolError{Status: 403, Code: "membership_required"}
+	}
+	if probe.Epoch != nil && *probe.Epoch != trust.Epoch {
+		return &ProtocolError{Status: 409, Code: "epoch_mismatch"}
+	}
+	if err := s.consumeSpaceJoinNonce(probe.Nonce, now, time.Unix(claims.IssuedAt+120, 0)); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, SpaceJoinTarget{Protocol: 1, SpaceID: trust.SpaceID, Epoch: trust.Epoch})
+	return nil
+}
+
+func (s *Server) consumeSpaceJoinNonce(nonce string, now, expiry time.Time) error {
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	for id, until := range s.spaceJoinNonces {
+		if !now.Before(until) {
+			delete(s.spaceJoinNonces, id)
+		}
+	}
+	if _, used := s.spaceJoinNonces[nonce]; used {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	if len(s.spaceJoinNonces) >= 1024 {
+		return &ProtocolError{Status: 503, Code: "temporarily_unavailable", Retryable: true}
+	}
+	if s.spaceJoinNonces == nil {
+		s.spaceJoinNonces = make(map[string]time.Time)
+	}
+	s.spaceJoinNonces[nonce] = expiry
+	return nil
+}
+
+func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time) error {
+	body, err := readBody(w, r, 16384)
+	if err != nil {
+		return err
+	}
+	var request Handshake
+	if Decode(body, &request) != nil || !contract.IsID(request.SpaceID) || !contract.IsID(request.DeviceID) || !contract.IsID(request.Nonce) ||
+		len(request.Domains) > 128 || request.Epoch != nil && !contract.IsID(*request.Epoch) {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	if request.Platform != "" && !contract.PluginKey(request.Platform) {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	if request.Protocol != 1 {
+		return &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
+	for key, version := range request.Domains {
+		if !contract.PluginKey(key) || version < 1 {
+			return &ProtocolError{Status: 400, Code: "invalid_request"}
+		}
+	}
+	if r.TLS == nil {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	ctx := r.Context()
+	trust, err := s.ReadTrust(ctx)
+	if err != nil || trust.SpaceID != request.SpaceID {
+		return &ProtocolError{Status: 403, Code: "scope_denied"}
+	}
+	if request.Epoch != nil && *request.Epoch != trust.Epoch {
+		return &ProtocolError{Status: 409, Code: "epoch_mismatch"}
+	}
+	claims, err := account.VerifyEntitlement(request.Entitlement, trust.EntitlementKey, trust.AccountID, request.DeviceID, trust.SpaceID, now)
+	if err != nil || claims.Issuer != trust.Issuer || claims.IssuedAt > now.Unix()+5 || claims.IssuedAt+120 <= now.Unix() {
+		return &ProtocolError{Status: 403, Code: "membership_required"}
+	}
+	member, err := s.ReadMember(ctx, request.DeviceID)
+	if errors.Is(err, ErrMemberRevoked) {
+		return &ProtocolError{Status: 403, Code: "device_revoked"}
+	}
+	admitting := errors.Is(err, ErrMemberUnapproved)
+	if admitting {
+		public, keyErr := base64.RawURLEncoding.Strict().DecodeString(request.DevicePublicKey)
+		if keyErr != nil || len(public) != ed25519.PublicKeySize {
+			return &ProtocolError{Status: 401, Code: "unauthenticated"}
+		}
+		member.PublicKey = public
+	} else if err != nil || len(member.PublicKey) != ed25519.PublicKeySize {
+		return &ProtocolError{Status: 403, Code: "scope_denied"}
+	} else if request.DevicePublicKey != "" && request.DevicePublicKey != base64.RawURLEncoding.EncodeToString(member.PublicKey) {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	signed, err := request.SigningBytes(trust.ServerKey)
+	signature, sigErr := base64.RawURLEncoding.Strict().DecodeString(request.DeviceSignature)
+	if err != nil || sigErr != nil || !ed25519.Verify(member.PublicKey, signed, signature) {
+		return &ProtocolError{Status: 401, Code: "unauthenticated"}
+	}
+	if admitting {
+		member, err = s.Backend.AdmitSyncMember(ctx, trust.Epoch, request.DeviceID, ApprovalCandidate{PublicKey: request.DevicePublicKey, Platform: request.Platform})
+		if errors.Is(err, ErrMemberRevoked) {
+			return &ProtocolError{Status: 403, Code: "device_revoked"}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if request.Platform != "" && request.Platform != member.Platform {
+		if err := s.Backend.RecordSyncMemberPlatform(ctx, trust.Epoch, request.DeviceID, member.Generation, request.Platform); err != nil {
+			return err
+		}
+	}
+	mark, err := s.Backend.SyncWatermark(ctx, trust.Epoch)
+	if err != nil {
+		return err
+	}
+	domains := s.Backend.SyncDomains()
+	eligible := map[string]int{}
+	for key, version := range domains {
+		if request.Domains[key] == version {
+			eligible[key] = version
+		}
+	}
+	expires := (claims.IssuedAt + 120) * 1000
+	grant := lease{AccountID: trust.AccountID, SpaceID: trust.SpaceID, Epoch: trust.Epoch, DeviceID: request.DeviceID, Generation: member.Generation, Domains: eligible, Expires: expires}
+	token, err := s.token("lease", grant)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, Welcome{Watermark: mark, Protocol: 1, SpaceID: trust.SpaceID, ServerTimeMs: Sequence(now.UnixMilli()), Lease: token, LeaseExpiresAtMs: Sequence(expires), Domains: domains, BaselineRequired: request.AfterSeq < mark.FloorSeq})
+	return nil
+}
+
+func (s *Server) pull(w http.ResponseWriter, r *http.Request, grant lease) error {
+	query := r.URL.Query()
+	limit := 32
+	if value := query.Get("limit"); value != "" {
+		count, err := strconv.Atoi(value)
+		if err != nil || count < 1 || count > 128 {
+			return &ProtocolError{Status: 400, Code: "invalid_request"}
+		}
+		limit = count
+	}
+	ctx := r.Context()
+	if token := query.Get("baselineToken"); token != "" {
+		var verified baselineToken
+		if s.readToken("baseline", token, &verified) != nil || verified.DeviceID != grant.DeviceID || verified.AccountID != grant.AccountID || verified.SpaceID != grant.SpaceID || verified.Epoch != grant.Epoch || verified.Expires <= time.Now().Unix() {
+			return &ProtocolError{Status: 410, Code: "baseline_expired"}
+		}
+		if page := query.Get("pageToken"); page != "" {
+			var next baselineToken
+			if s.readToken("page", page, &next) != nil || next.DeviceID != verified.DeviceID || next.AccountID != verified.AccountID || next.SpaceID != verified.SpaceID || next.Epoch != verified.Epoch || next.Sequence != verified.Sequence || next.Expires != verified.Expires {
+				return &ProtocolError{Status: 410, Code: "baseline_expired"}
+			}
+			verified.After = next.After
+		}
+		result, after, err := s.Backend.SyncCheckpoint(ctx, grant.Epoch, verified.Sequence, verified.After, limit)
+		if err != nil {
+			return err
+		}
+		if after != "" {
+			verified.After = after
+			next, err := s.token("page", verified)
+			if err != nil {
+				return err
+			}
+			result.NextPageToken = &next
+		}
+		writeJSON(w, http.StatusOK, result)
+		return nil
+	}
+	after, err := ParseSequence(query.Get("afterSeq"))
+	if err != nil {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	reply, err := s.Backend.SyncPull(ctx, grant.Epoch, after, limit)
+	if err != nil {
+		return err
+	}
+	if after < reply.FloorSeq {
+		token, err := s.token("baseline", baselineToken{AccountID: grant.AccountID, SpaceID: grant.SpaceID, DeviceID: grant.DeviceID, Epoch: grant.Epoch, Sequence: reply.FloorSeq, Expires: time.Now().Unix() + 600})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusGone, map[string]any{"error": "baseline_required", "epoch": grant.Epoch, "checkpointSeq": reply.FloorSeq, "baselineToken": token, "expiresInSeconds": 600})
+		return nil
+	}
+	writeJSON(w, http.StatusOK, reply)
+	return nil
+}
+
+func (s *Server) events(w http.ResponseWriter, r *http.Request, grant lease) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, errors.New("stream_unavailable"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	controller := http.NewResponseController(w)
+	ctx := r.Context()
+	tick := time.NewTicker(20 * time.Second)
+	defer tick.Stop()
+	expiry := time.NewTimer(time.Until(time.UnixMilli(grant.Expires)))
+	defer expiry.Stop()
+	last := Sequence(-1)
+	heartbeat := time.Time{}
+	for {
+		changed := s.notified()
+		if _, err := s.authorize(ctx, r.Header.Get("Authorization"), time.Now()); err != nil {
+			return
+		}
+		mark, err := s.Backend.SyncWatermark(ctx, grant.Epoch)
+		if err != nil {
+			return
+		}
+		if mark.LatestSeq > last || time.Since(heartbeat) >= 20*time.Second {
+			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if mark.LatestSeq > last {
+				body, err := json.Marshal(map[string]any{"epoch": grant.Epoch, "latestSeq": mark.LatestSeq})
+				if err != nil {
+					return
+				}
+				message := "id: " + strconv.FormatInt(int64(mark.LatestSeq), 10) + "\nevent: latest\ndata: " + string(body) + "\n\n"
+				if _, err = io.WriteString(w, message); err != nil {
+					return
+				}
+				last = mark.LatestSeq
+			} else if _, err = io.WriteString(w, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+			heartbeat = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry.C:
+			return
+		case <-tick.C:
+		case <-changed:
+		}
+	}
+}
+
+func (s *Server) blob(w http.ResponseWriter, r *http.Request, peer Peer, hash string) {
+	if !ValidDigest(hash) {
+		writeError(w, &ProtocolError{Status: 400, Code: "invalid_blob_digest"})
+		return
+	}
+	if r.Method == http.MethodPut {
+		if r.ContentLength < 0 || r.ContentLength > MaxBlobBytes {
+			writeError(w, &ProtocolError{Status: 413, Code: "blob_too_large"})
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/octet-stream" {
+			writeError(w, &ProtocolError{Status: 400, Code: "invalid_request"})
+			return
+		}
+		created, err := s.Backend.SyncPutBlob(r.Context(), peer, BlobRef{SHA256: hash, Bytes: Sequence(r.ContentLength)}, r.Body)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if created {
+			w.WriteHeader(http.StatusCreated)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+		return
+	}
+	reader, size, err := s.Backend.SyncGetBlob(r.Context(), peer, hash)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer reader.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("ETag", strconv.Quote(hash))
+	_, _ = io.CopyN(w, reader, size)
+}

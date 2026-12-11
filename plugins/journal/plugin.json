@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "key": "journal",
+  "name": {
+    "zh": "日记",
+    "en": "Journal"
+  },
+  "description": {
+    "zh": "按天记录与回看日记。支持补记、往年今日和附件。",
+    "en": "Write and browse journal entries by date. Add past entries and attachments. Revisit this day in past years."
+  },
+  "sdk": 1,
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [
+    "files.own.read",
+    "files.own.write",
+    "files.own.search"
+  ],
+  "dependencies": [],
+  "files": {}
+}

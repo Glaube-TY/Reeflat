@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Reeflat</string>
+    <string name="webview_update_title">Update Android System WebView</string>
+    <string name="webview_update_detail">Current WebView: %1$s (%2$s)\nReeflat requires Chromium %3$d+.\nUpdate Android System WebView separately. You can keep your current Android version.</string>
+    <string name="webview_not_detected">Not detected</string>
+    <string name="webview_update_store">Update in app store</string>
+    <string name="webview_update_retry">Check again</string>
+    <string name="webview_update_store_unavailable">Update Android System WebView from your system store or an official channel.</string>
+</resources>

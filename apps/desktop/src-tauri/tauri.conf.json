@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Reeflat Dev",
+  "version": "0.0.1",
+  "identifier": "app.reeflat.desktop.dev",
+  "build": {
+    "frontendDist": "../../web/build"
+  },
+  "app": {
+    "security": {
+      "capabilities": ["workbench"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; frame-src http://reeflat-view.localhost; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../build/reeflat.ico"],
+    "externalBin": ["binaries/reeflat-kernel"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwQkVDMTk0REFEN0I1MTAKUldRUXRkZmFsTUcrRUJ1ellHb1pVcWJzdUl0dGhkSDROQ051ZU5xTVhCQWlrdzkvbzc3bjB1TGYK",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/Glaube-TY/Reeflat/releases/download/preview/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

@@ -1,0 +1,238 @@
+// Package mobile binds the same local Go Broker for Capacitor native adapters.
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/Glaube-TY/Reeflat/kernel/account"
+
+	"github.com/Glaube-TY/Reeflat/kernel/broker"
+	"github.com/Glaube-TY/Reeflat/kernel/builtin"
+	"github.com/Glaube-TY/Reeflat/kernel/catalog"
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
+	"github.com/Glaube-TY/Reeflat/kernel/storage"
+)
+
+type Host struct {
+	mu                    sync.RWMutex
+	dir                   string
+	secrets               platform.SecretProtector
+	deviceName            string
+	backend               string
+	installationDirectory string
+	workbenchReady        func(*catalog.Host)
+	notifications         Notifications
+	modules               []*contract.PackageEnvelope
+	plans                 []*storage.ModulePlan
+	life                  context.Context
+	cancel                context.CancelFunc
+	mode                  string
+	root                  *storage.Root
+	api                   *broker.Broker
+	plugins               *catalog.Host
+	calls                 chan struct{}
+	closed                atomic.Bool
+	active                atomic.Pointer[catalog.Host]
+}
+
+// Open uses an app-owned directory and native secret protection, never renderer-supplied paths or keys.
+func Open(directory, temporary string, secrets Secrets) (*Host, error) {
+	return OpenWithDeviceName(directory, temporary, "", secrets)
+}
+
+func OpenWithDeviceName(directory, temporary, deviceName string, secrets Secrets) (*Host, error) {
+	return OpenWithNotifications(directory, temporary, deviceName, secrets, nil)
+}
+
+func OpenWithNotifications(directory, temporary, deviceName string, secrets Secrets, notifications Notifications) (*Host, error) {
+	if !filepath.IsAbs(directory) || !filepath.IsAbs(temporary) || temporary == directory || strings.HasPrefix(temporary, directory+string(filepath.Separator)) || secrets == nil || secrets.Kind() != "android-keystore" {
+		return nil, platform.ErrInvalid
+	}
+	info, err := os.Lstat(temporary)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, platform.ErrInvalid
+	}
+	// Android's default /data/local/tmp is not writable by apps; SQLite spill files belong in the app cache.
+	if err := os.Setenv("TMPDIR", temporary); err != nil {
+		return nil, err
+	}
+	if err := os.Setenv("SQLITE_TMPDIR", temporary); err != nil {
+		return nil, err
+	}
+	return openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications)
+}
+
+func OpenHosted(directory, installationDirectory, deviceName string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host)) (*Host, error) {
+	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !filepath.IsAbs(installationDirectory) ||
+		secrets == nil || secrets.Kind() != "aes256-gcm" {
+		return nil, platform.ErrInvalid
+	}
+	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil)
+	if err != nil {
+		return nil, err
+	}
+	if host.mode == "create" {
+		host.Close()
+		return nil, storage.ErrIncompatible
+	}
+	return host, nil
+}
+
+func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications) (*Host, error) {
+	modules, err := builtin.Modules()
+	if err != nil {
+		return nil, err
+	}
+	plans, err := builtin.StoragePlans(modules...)
+	if err != nil {
+		return nil, err
+	}
+	life, cancel := context.WithCancel(platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend))
+	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, modules: modules, plans: plans, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
+	if entries, err := os.ReadDir(h.dir); errors.Is(err, os.ErrNotExist) || err == nil && len(entries) == 0 {
+		if backend != "android" {
+			cancel()
+			return nil, storage.ErrIncompatible
+		}
+		root, err := storage.Open(h.dir, true, secrets, plans...)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		if err := h.attach(root); err != nil {
+			cancel()
+			return nil, err
+		}
+		return h, nil
+	} else if err != nil {
+		cancel()
+		return nil, err
+	}
+	if err := h.open(); err != nil {
+		h.Close()
+		return nil, err
+	}
+	return h, nil
+}
+
+func (h *Host) Invoke(request string) (string, error) {
+	return encode(h.Handle(h.life, []byte(request)))
+}
+
+func (h *Host) Handle(ctx context.Context, request []byte) broker.Response {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed.Load() || h.api == nil {
+		return broker.Response{Code: "capability_unavailable"}
+	}
+	return h.api.Handle(ctx, request)
+}
+
+// Reply completes one native transport call; business operations still enter Invoke's Broker.
+type Reply interface{ Resolve(response string) }
+
+func (h *Host) Dispatch(request string, reply Reply) {
+	if reply == nil {
+		return
+	}
+	select {
+	case h.calls <- struct{}{}:
+		go func() {
+			defer func() { <-h.calls }()
+			response, err := h.Invoke(request)
+			if err != nil {
+				response, _ = encode(broker.Response{Code: "unknown"})
+			}
+			reply.Resolve(response)
+		}()
+	default:
+		response, _ := encode(broker.Response{Code: "capability_unavailable"})
+		reply.Resolve(response)
+	}
+}
+
+func (h *Host) Close() error {
+	h.closed.Store(true)
+	h.StopServing()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.retire()
+}
+
+func (h *Host) StopServing() {
+	h.cancel()
+	if active := h.active.Load(); active != nil {
+		active.CancelSyncTransfers()
+		active.CloseSubscriptions()
+	}
+}
+
+func (h *Host) retire() error {
+	h.active.Store(nil)
+	var err error
+	if h.plugins != nil {
+		err = h.plugins.Close()
+	}
+	if h.root != nil {
+		err = errors.Join(err, h.root.Close())
+	}
+	h.root, h.plugins, h.api = nil, nil, nil
+	return err
+}
+
+func (h *Host) open() error {
+	root, err := storage.Open(h.dir, false, h.secrets, h.plans...)
+	if err != nil {
+		return err
+	}
+	return h.attach(root)
+}
+
+func (h *Host) attach(root *storage.Root) error {
+	client, err := account.NewServiceClient()
+	if err != nil {
+		root.Close()
+		return err
+	}
+	installation, installationErr := account.LoadInstallation(h.life, h.installationDirectory, h.deviceName, h.backend, h.secrets)
+	if installationErr == nil {
+		installationErr = client.SetInstallation(installation)
+	}
+	if installationErr != nil {
+		client.Close()
+		client = nil
+	}
+	var system platform.System
+	if h.notifications != nil {
+		system = notificationSystem{System: platform.NewSystem(), bridge: h.notifications}
+	}
+	plugins, err := catalog.NewWithAccount(h.life, root, root.DeviceID(), system, h.secrets, client, h.modules...)
+	h.mode = "workbench"
+	if err != nil {
+		if client != nil {
+			client.Close()
+		}
+		root.Close()
+		return err
+	}
+	h.root, h.plugins, h.api = root, plugins, plugins.API(nil, true)
+	h.active.Store(plugins)
+	h.trackNotificationPolicy(plugins)
+	if h.workbenchReady != nil {
+		h.workbenchReady(plugins)
+	}
+	return nil
+}
+
+func encode(value broker.Response) (string, error) {
+	body, err := json.Marshal(value)
+	return string(body), err
+}

@@ -1,0 +1,1033 @@
+{
+  "key": "reeflat-linear",
+  "name": {
+    "zh": "Reeflat 线性",
+    "en": "Reeflat Linear"
+  },
+  "version": "1.0.0",
+  "strokeWidth": 1.25,
+  "source": {
+    "project": "Lucide",
+    "version": "0.577.0",
+    "commit": "0ea8780434e2b4527dc860b18ff94883d080b59c",
+    "license": "ISC and MIT"
+  },
+  "icons": [
+    {
+      "name": "reeflat-account",
+      "label": {
+        "zh": "账号",
+        "en": "Account"
+      },
+      "source": "user-round"
+    },
+    {
+      "name": "reeflat-add",
+      "label": {
+        "zh": "新建或添加",
+        "en": "add"
+      },
+      "source": "plus"
+    },
+    {
+      "name": "reeflat-align-center",
+      "label": {
+        "zh": "align center",
+        "en": "align center"
+      },
+      "source": "text-align-center"
+    },
+    {
+      "name": "reeflat-align-center-horizontal",
+      "label": {
+        "zh": "align center horizontal",
+        "en": "align center horizontal"
+      },
+      "source": "align-center-horizontal"
+    },
+    {
+      "name": "reeflat-align-end-horizontal",
+      "label": {
+        "zh": "align end horizontal",
+        "en": "align end horizontal"
+      },
+      "source": "align-end-horizontal"
+    },
+    {
+      "name": "reeflat-align-left",
+      "label": {
+        "zh": "align left",
+        "en": "align left"
+      },
+      "source": "text-align-start"
+    },
+    {
+      "name": "reeflat-align-right",
+      "label": {
+        "zh": "align right",
+        "en": "align right"
+      },
+      "source": "text-align-end"
+    },
+    {
+      "name": "reeflat-align-start-horizontal",
+      "label": {
+        "zh": "align start horizontal",
+        "en": "align start horizontal"
+      },
+      "source": "align-start-horizontal"
+    },
+    {
+      "name": "reeflat-api",
+      "label": {
+        "zh": "本机接口",
+        "en": "api"
+      },
+      "source": "plug"
+    },
+    {
+      "name": "reeflat-arrow-up-wide-narrow",
+      "label": {
+        "zh": "arrow up wide narrow",
+        "en": "arrow up wide narrow"
+      },
+      "source": "arrow-up-wide-narrow"
+    },
+    {
+      "name": "reeflat-bell",
+      "label": {
+        "zh": "提醒",
+        "en": "Reminder"
+      },
+      "source": "bell"
+    },
+    {
+      "name": "reeflat-between-horizontal-end",
+      "label": {
+        "zh": "between horizontal end",
+        "en": "between horizontal end"
+      },
+      "source": "between-horizontal-end"
+    },
+    {
+      "name": "reeflat-between-horizontal-start",
+      "label": {
+        "zh": "between horizontal start",
+        "en": "between horizontal start"
+      },
+      "source": "between-horizontal-start"
+    },
+    {
+      "name": "reeflat-between-vertical-end",
+      "label": {
+        "zh": "between vertical end",
+        "en": "between vertical end"
+      },
+      "source": "between-vertical-end"
+    },
+    {
+      "name": "reeflat-between-vertical-start",
+      "label": {
+        "zh": "between vertical start",
+        "en": "between vertical start"
+      },
+      "source": "between-vertical-start"
+    },
+    {
+      "name": "reeflat-bold",
+      "label": {
+        "zh": "bold",
+        "en": "bold"
+      },
+      "source": "bold"
+    },
+    {
+      "name": "reeflat-bookmark",
+      "label": {
+        "zh": "书签",
+        "en": "bookmark"
+      },
+      "source": "bookmark"
+    },
+    {
+      "name": "reeflat-bring-to-front",
+      "label": {
+        "zh": "置顶",
+        "en": "bring to front"
+      },
+      "source": "arrow-up-to-line"
+    },
+    {
+      "name": "reeflat-calendar",
+      "label": {
+        "zh": "日历与近期",
+        "en": "Calendar"
+      },
+      "source": "calendar-days"
+    },
+    {
+      "name": "reeflat-check",
+      "label": {
+        "zh": "确认或完成",
+        "en": "check"
+      },
+      "source": "check"
+    },
+    {
+      "name": "reeflat-chevron-down",
+      "label": {
+        "zh": "向下展开",
+        "en": "chevron down"
+      },
+      "source": "chevron-down"
+    },
+    {
+      "name": "reeflat-chevron-left",
+      "label": {
+        "zh": "向左",
+        "en": "chevron left"
+      },
+      "source": "chevron-left"
+    },
+    {
+      "name": "reeflat-chevron-right",
+      "label": {
+        "zh": "向右展开",
+        "en": "chevron right"
+      },
+      "source": "chevron-right"
+    },
+    {
+      "name": "reeflat-chevron-up",
+      "label": {
+        "zh": "向上",
+        "en": "chevron up"
+      },
+      "source": "chevron-up"
+    },
+    {
+      "name": "reeflat-close",
+      "label": {
+        "zh": "关闭",
+        "en": "close"
+      },
+      "source": "x"
+    },
+    {
+      "name": "reeflat-code",
+      "label": {
+        "zh": "code",
+        "en": "code"
+      },
+      "source": "code"
+    },
+    {
+      "name": "reeflat-code-xml",
+      "label": {
+        "zh": "code xml",
+        "en": "code xml"
+      },
+      "source": "code-xml"
+    },
+    {
+      "name": "reeflat-columns-2",
+      "label": {
+        "zh": "columns 2",
+        "en": "columns 2"
+      },
+      "source": "columns-2"
+    },
+    {
+      "name": "reeflat-component",
+      "label": {
+        "zh": "组件",
+        "en": "component"
+      },
+      "source": "blocks"
+    },
+    {
+      "name": "reeflat-copy",
+      "label": {
+        "zh": "复制",
+        "en": "copy"
+      },
+      "source": "copy"
+    },
+    {
+      "name": "reeflat-cut",
+      "label": {
+        "zh": "剪切",
+        "en": "cut"
+      },
+      "source": "scissors"
+    },
+    {
+      "name": "reeflat-database",
+      "label": {
+        "zh": "数据空间",
+        "en": "database"
+      },
+      "source": "database"
+    },
+    {
+      "name": "reeflat-delete",
+      "label": {
+        "zh": "删除",
+        "en": "delete"
+      },
+      "source": "trash"
+    },
+    {
+      "name": "reeflat-device",
+      "label": {
+        "zh": "设备",
+        "en": "device"
+      },
+      "source": "monitor"
+    },
+    {
+      "name": "reeflat-download",
+      "label": {
+        "zh": "下载或导出",
+        "en": "download"
+      },
+      "source": "download"
+    },
+    {
+      "name": "reeflat-drag-horizontal",
+      "label": {
+        "zh": "横向拖动",
+        "en": "drag horizontal"
+      },
+      "source": "grip-horizontal"
+    },
+    {
+      "name": "reeflat-drag-vertical",
+      "label": {
+        "zh": "纵向拖动",
+        "en": "drag vertical"
+      },
+      "source": "grip-vertical"
+    },
+    {
+      "name": "reeflat-error",
+      "label": {
+        "zh": "错误",
+        "en": "error"
+      },
+      "source": "circle-alert"
+    },
+    {
+      "name": "reeflat-expand",
+      "label": {
+        "zh": "expand",
+        "en": "expand"
+      },
+      "source": "expand"
+    },
+    {
+      "name": "reeflat-external-link",
+      "label": {
+        "zh": "打开外部链接",
+        "en": "external link"
+      },
+      "source": "external-link"
+    },
+    {
+      "name": "reeflat-eye",
+      "label": {
+        "zh": "显示",
+        "en": "eye"
+      },
+      "source": "eye"
+    },
+    {
+      "name": "reeflat-eye-off",
+      "label": {
+        "zh": "隐藏",
+        "en": "eye off"
+      },
+      "source": "eye-off"
+    },
+    {
+      "name": "reeflat-file",
+      "label": {
+        "zh": "文件",
+        "en": "file"
+      },
+      "source": "file"
+    },
+    {
+      "name": "reeflat-file-access",
+      "label": {
+        "zh": "文件权限",
+        "en": "file access"
+      },
+      "source": "shield-check"
+    },
+    {
+      "name": "reeflat-files",
+      "label": {
+        "zh": "文件",
+        "en": "files"
+      },
+      "source": "folder"
+    },
+    {
+      "name": "reeflat-filter",
+      "label": {
+        "zh": "筛选",
+        "en": "Filter"
+      },
+      "source": "Reeflat"
+    },
+    {
+      "name": "reeflat-flag",
+      "label": {
+        "zh": "优先级",
+        "en": "Priority"
+      },
+      "source": "flag"
+    },
+    {
+      "name": "reeflat-fold-vertical",
+      "label": {
+        "zh": "全部折叠",
+        "en": "fold-vertical"
+      },
+      "source": "fold-vertical"
+    },
+    {
+      "name": "reeflat-folder-open",
+      "label": {
+        "zh": "打开文件夹",
+        "en": "folder open"
+      },
+      "source": "folder-open"
+    },
+    {
+      "name": "reeflat-grid-3x3",
+      "label": {
+        "zh": "grid 3x3",
+        "en": "grid 3x3"
+      },
+      "source": "grid-3x3"
+    },
+    {
+      "name": "reeflat-grip",
+      "label": {
+        "zh": "grip",
+        "en": "grip"
+      },
+      "source": "grip"
+    },
+    {
+      "name": "reeflat-heading-1",
+      "label": {
+        "zh": "heading 1",
+        "en": "heading 1"
+      },
+      "source": "heading-1"
+    },
+    {
+      "name": "reeflat-heading-2",
+      "label": {
+        "zh": "heading 2",
+        "en": "heading 2"
+      },
+      "source": "heading-2"
+    },
+    {
+      "name": "reeflat-heading-3",
+      "label": {
+        "zh": "heading 3",
+        "en": "heading 3"
+      },
+      "source": "heading-3"
+    },
+    {
+      "name": "reeflat-heading-4",
+      "label": {
+        "zh": "四级标题",
+        "en": "heading 4"
+      },
+      "source": "heading-4"
+    },
+    {
+      "name": "reeflat-heading-5",
+      "label": {
+        "zh": "五级标题",
+        "en": "heading 5"
+      },
+      "source": "heading-5"
+    },
+    {
+      "name": "reeflat-heading-6",
+      "label": {
+        "zh": "六级标题",
+        "en": "heading 6"
+      },
+      "source": "heading-6"
+    },
+    {
+      "name": "reeflat-help",
+      "label": {
+        "zh": "帮助或未知图标",
+        "en": "help"
+      },
+      "source": "circle-question-mark"
+    },
+    {
+      "name": "reeflat-highlighter",
+      "label": {
+        "zh": "highlighter",
+        "en": "highlighter"
+      },
+      "source": "highlighter"
+    },
+    {
+      "name": "reeflat-icons",
+      "label": {
+        "zh": "图标包",
+        "en": "icons"
+      },
+      "source": "shapes"
+    },
+    {
+      "name": "reeflat-image",
+      "label": {
+        "zh": "image",
+        "en": "image"
+      },
+      "source": "image"
+    },
+    {
+      "name": "reeflat-image-off",
+      "label": {
+        "zh": "image off",
+        "en": "image off"
+      },
+      "source": "image-off"
+    },
+    {
+      "name": "reeflat-inbox",
+      "label": {
+        "zh": "收集箱",
+        "en": "Inbox"
+      },
+      "source": "inbox"
+    },
+    {
+      "name": "reeflat-info",
+      "label": {
+        "zh": "信息",
+        "en": "info"
+      },
+      "source": "info"
+    },
+    {
+      "name": "reeflat-italic",
+      "label": {
+        "zh": "italic",
+        "en": "italic"
+      },
+      "source": "italic"
+    },
+    {
+      "name": "reeflat-launcher",
+      "label": {
+        "zh": "启动器",
+        "en": "launcher"
+      },
+      "source": "app-window"
+    },
+    {
+      "name": "reeflat-layers",
+      "label": {
+        "zh": "layers",
+        "en": "layers"
+      },
+      "source": "layers"
+    },
+    {
+      "name": "reeflat-link",
+      "label": {
+        "zh": "链接",
+        "en": "link"
+      },
+      "source": "link"
+    },
+    {
+      "name": "reeflat-list",
+      "label": {
+        "zh": "list",
+        "en": "list"
+      },
+      "source": "list"
+    },
+    {
+      "name": "reeflat-list-ordered",
+      "label": {
+        "zh": "list ordered",
+        "en": "list ordered"
+      },
+      "source": "list-ordered"
+    },
+    {
+      "name": "reeflat-locate",
+      "label": {
+        "zh": "定位",
+        "en": "locate"
+      },
+      "source": "locate"
+    },
+    {
+      "name": "reeflat-lock",
+      "label": {
+        "zh": "锁定",
+        "en": "lock"
+      },
+      "source": "lock-keyhole"
+    },
+    {
+      "name": "reeflat-logo",
+      "label": {
+        "zh": "礁台品牌标志",
+        "en": "logo"
+      },
+      "source": "Reeflat"
+    },
+    {
+      "name": "reeflat-magnet",
+      "label": {
+        "zh": "磁铁",
+        "en": "Magnet"
+      },
+      "source": "magnet"
+    },
+    {
+      "name": "reeflat-mail",
+      "label": {
+        "zh": "邮箱",
+        "en": "Email"
+      },
+      "source": "mail"
+    },
+    {
+      "name": "reeflat-merge",
+      "label": {
+        "zh": "merge",
+        "en": "merge"
+      },
+      "source": "merge"
+    },
+    {
+      "name": "reeflat-messages",
+      "label": {
+        "zh": "消息",
+        "en": "Messages"
+      },
+      "source": "messages-square"
+    },
+    {
+      "name": "reeflat-minus",
+      "label": {
+        "zh": "minus",
+        "en": "minus"
+      },
+      "source": "minus"
+    },
+    {
+      "name": "reeflat-moon",
+      "label": {
+        "zh": "深色模式",
+        "en": "moon"
+      },
+      "source": "moon"
+    },
+    {
+      "name": "reeflat-more",
+      "label": {
+        "zh": "更多操作",
+        "en": "more"
+      },
+      "source": "ellipsis"
+    },
+    {
+      "name": "reeflat-more-vertical",
+      "label": {
+        "zh": "纵向更多操作",
+        "en": "more vertical"
+      },
+      "source": "ellipsis-vertical"
+    },
+    {
+      "name": "reeflat-move",
+      "label": {
+        "zh": "move",
+        "en": "move"
+      },
+      "source": "move"
+    },
+    {
+      "name": "reeflat-network",
+      "label": {
+        "zh": "network",
+        "en": "network"
+      },
+      "source": "network"
+    },
+    {
+      "name": "reeflat-note-tree",
+      "label": {
+        "zh": "文档树",
+        "en": "Note tree"
+      },
+      "source": "folder-tree"
+    },
+    {
+      "name": "reeflat-notes",
+      "label": {
+        "zh": "笔记",
+        "en": "notes"
+      },
+      "source": "file-text"
+    },
+    {
+      "name": "reeflat-outline",
+      "label": {
+        "zh": "文档大纲",
+        "en": "Document outline"
+      },
+      "source": "list-tree"
+    },
+    {
+      "name": "reeflat-panel-left",
+      "label": {
+        "zh": "panel left",
+        "en": "panel left"
+      },
+      "source": "panel-left"
+    },
+    {
+      "name": "reeflat-panels-top-left",
+      "label": {
+        "zh": "panels top left",
+        "en": "panels top left"
+      },
+      "source": "panels-top-left"
+    },
+    {
+      "name": "reeflat-parent-folder",
+      "label": {
+        "zh": "上一级目录",
+        "en": "parent folder"
+      },
+      "source": "arrow-up"
+    },
+    {
+      "name": "reeflat-paste",
+      "label": {
+        "zh": "粘贴",
+        "en": "paste"
+      },
+      "source": "clipboard"
+    },
+    {
+      "name": "reeflat-phone",
+      "label": {
+        "zh": "手机号",
+        "en": "Mobile number"
+      },
+      "source": "smartphone"
+    },
+    {
+      "name": "reeflat-pilcrow",
+      "label": {
+        "zh": "pilcrow",
+        "en": "pilcrow"
+      },
+      "source": "pilcrow"
+    },
+    {
+      "name": "reeflat-play",
+      "label": {
+        "zh": "play",
+        "en": "play"
+      },
+      "source": "play"
+    },
+    {
+      "name": "reeflat-puzzle",
+      "label": {
+        "zh": "拼图",
+        "en": "puzzle"
+      },
+      "source": "puzzle"
+    },
+    {
+      "name": "reeflat-quote",
+      "label": {
+        "zh": "quote",
+        "en": "quote"
+      },
+      "source": "quote"
+    },
+    {
+      "name": "reeflat-ratio",
+      "label": {
+        "zh": "ratio",
+        "en": "ratio"
+      },
+      "source": "ratio"
+    },
+    {
+      "name": "reeflat-redo",
+      "label": {
+        "zh": "重做",
+        "en": "Redo"
+      },
+      "source": "redo-2"
+    },
+    {
+      "name": "reeflat-refresh",
+      "label": {
+        "zh": "刷新",
+        "en": "refresh"
+      },
+      "source": "refresh-cw"
+    },
+    {
+      "name": "reeflat-rename",
+      "label": {
+        "zh": "编辑或重命名",
+        "en": "rename"
+      },
+      "source": "pencil"
+    },
+    {
+      "name": "reeflat-repeat",
+      "label": {
+        "zh": "重复任务",
+        "en": "Repeat"
+      },
+      "source": "repeat"
+    },
+    {
+      "name": "reeflat-rows-2",
+      "label": {
+        "zh": "rows 2",
+        "en": "rows 2"
+      },
+      "source": "rows-2"
+    },
+    {
+      "name": "reeflat-search",
+      "label": {
+        "zh": "搜索",
+        "en": "search"
+      },
+      "source": "search"
+    },
+    {
+      "name": "reeflat-settings",
+      "label": {
+        "zh": "设置",
+        "en": "settings"
+      },
+      "source": "sliders-horizontal"
+    },
+    {
+      "name": "reeflat-sidebar-collapse",
+      "label": {
+        "zh": "收起侧栏",
+        "en": "sidebar collapse"
+      },
+      "source": "panel-left-close"
+    },
+    {
+      "name": "reeflat-sidebar-expand",
+      "label": {
+        "zh": "展开侧栏",
+        "en": "sidebar expand"
+      },
+      "source": "panel-left-open"
+    },
+    {
+      "name": "reeflat-split",
+      "label": {
+        "zh": "split",
+        "en": "split"
+      },
+      "source": "split"
+    },
+    {
+      "name": "reeflat-square-check",
+      "label": {
+        "zh": "square check",
+        "en": "square check"
+      },
+      "source": "square-check"
+    },
+    {
+      "name": "reeflat-square-code",
+      "label": {
+        "zh": "square code",
+        "en": "square code"
+      },
+      "source": "square-code"
+    },
+    {
+      "name": "reeflat-sticky-note",
+      "label": {
+        "zh": "sticky note",
+        "en": "sticky note"
+      },
+      "source": "sticky-note"
+    },
+    {
+      "name": "reeflat-strikethrough",
+      "label": {
+        "zh": "strikethrough",
+        "en": "strikethrough"
+      },
+      "source": "strikethrough"
+    },
+    {
+      "name": "reeflat-sun",
+      "label": {
+        "zh": "浅色模式",
+        "en": "sun"
+      },
+      "source": "sun"
+    },
+    {
+      "name": "reeflat-sync",
+      "label": {
+        "zh": "同步",
+        "en": "sync"
+      },
+      "source": "cloud"
+    },
+    {
+      "name": "reeflat-table",
+      "label": {
+        "zh": "table",
+        "en": "table"
+      },
+      "source": "table"
+    },
+    {
+      "name": "reeflat-table-2",
+      "label": {
+        "zh": "table 2",
+        "en": "table 2"
+      },
+      "source": "table-2"
+    },
+    {
+      "name": "reeflat-tag",
+      "label": {
+        "zh": "标签",
+        "en": "tag"
+      },
+      "source": "tag"
+    },
+    {
+      "name": "reeflat-tasks",
+      "label": {
+        "zh": "任务",
+        "en": "tasks"
+      },
+      "source": "list-checks"
+    },
+    {
+      "name": "reeflat-theme",
+      "label": {
+        "zh": "主题",
+        "en": "theme"
+      },
+      "source": "palette"
+    },
+    {
+      "name": "reeflat-type",
+      "label": {
+        "zh": "type",
+        "en": "type"
+      },
+      "source": "type"
+    },
+    {
+      "name": "reeflat-underline",
+      "label": {
+        "zh": "underline",
+        "en": "underline"
+      },
+      "source": "underline"
+    },
+    {
+      "name": "reeflat-undo",
+      "label": {
+        "zh": "撤销",
+        "en": "Undo"
+      },
+      "source": "undo-2"
+    },
+    {
+      "name": "reeflat-unlink",
+      "label": {
+        "zh": "取消链接",
+        "en": "unlink"
+      },
+      "source": "unlink"
+    },
+    {
+      "name": "reeflat-unlock",
+      "label": {
+        "zh": "解锁",
+        "en": "unlock"
+      },
+      "source": "lock-keyhole-open"
+    },
+    {
+      "name": "reeflat-upload",
+      "label": {
+        "zh": "上传或导入",
+        "en": "upload"
+      },
+      "source": "upload"
+    },
+    {
+      "name": "reeflat-warning",
+      "label": {
+        "zh": "警告",
+        "en": "warning"
+      },
+      "source": "triangle-alert"
+    },
+    {
+      "name": "reeflat-welcome",
+      "label": {
+        "zh": "开始",
+        "en": "welcome"
+      },
+      "source": "house"
+    },
+    {
+      "name": "reeflat-window-maximize",
+      "label": {
+        "zh": "最大化窗口",
+        "en": "maximize window"
+      },
+      "source": "Reeflat"
+    },
+    {
+      "name": "reeflat-window-restore",
+      "label": {
+        "zh": "还原窗口",
+        "en": "restore window"
+      },
+      "source": "Reeflat"
+    }
+  ]
+}

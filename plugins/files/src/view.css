@@ -1,0 +1,45 @@
+.rf-files :focus-visible{outline:var(--rf-focus-width) solid var(--rf-focus-color);outline-offset:var(--rf-focus-offset)}
+.rf-files [role=tree],.rf-files [role=treeitem]:focus-visible{outline-offset:-2px}
+.rf-files-toolbar {
+ display:grid;grid-template-columns:minmax(0,1fr);gap:var(--rf-space);padding-inline:var(--rf-space);
+ padding-block-end:calc(var(--rf-space) * 2);border-block-end:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);
+}
+.rf-files-toolbar .rf-resource-toolbar {flex-wrap:nowrap}
+.rf-files-toolbar .rf-resource-path .rf-resource-location {flex-basis:0}
+.rf-files-search {
+ display:flex;
+ align-items:center;
+ flex:1;
+ min-inline-size:0;
+ min-block-size:var(--rf-control-height);
+ gap:calc(var(--rf-space) * 1.5);
+ padding-inline:calc(var(--rf-space) * 2.5);
+ border:var(--rf-border-width) solid transparent;
+ border-radius:var(--rf-input-radius);
+ background:var(--rf-surface-soft);
+ color:var(--rf-text-muted);
+}
+.rf-files-search:focus-within {border-color:var(--rf-input-focus-border);background:var(--rf-input-bg)}
+.rf-files-search [data-rf-icon] {flex:none}
+.rf-files-search .rf-resource-search {
+ flex:1 1 0;
+ min-inline-size:0;
+ min-block-size:0;
+ block-size:calc(var(--rf-control-height) - 2 * var(--rf-border-width));
+ padding:0;
+ border:0;
+ outline:none;
+ background:transparent;
+ box-shadow:none;
+}
+@media (pointer:coarse) {
+ .rf-files-search {min-block-size:var(--rf-control-hit-size)}
+ .rf-files-search .rf-resource-search {block-size:calc(var(--rf-control-hit-size) - 2 * var(--rf-border-width))}
+}
+@media (forced-colors:active) {
+ .rf-files-search:focus-within {border-color:Highlight}
+}
+.rf-files-toolbar .rf-resource-toolbar .rf-resource-tool[aria-pressed=true] {background:var(--rf-surface-soft);color:var(--rf-accent)}
+@container resource-browser (min-width:540px) {
+ .rf-files-toolbar {grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:calc(var(--rf-space) * 4)}
+}

@@ -1,0 +1,30 @@
+{
+  "entitySources": [
+    {
+      "key": "event",
+      "name": {
+        "en": "Calendar events",
+        "zh": "日历日程"
+      },
+      "intents": [
+        "calendar-event"
+      ],
+      "binding": {
+        "kind": "files",
+        "extensions": [
+          "json"
+        ]
+      },
+      "open": {
+        "viewKey": "main",
+        "operationKey": "open-event"
+      }
+    }
+  ],
+  "notificationSources": [
+    {
+      "key": "events",
+      "operation": "event-notifications"
+    }
+  ]
+}

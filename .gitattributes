@@ -1,0 +1,22 @@
+/kernel/** text eol=lf
+/apps/web/** text eol=lf
+/apps/desktop/** text eol=lf
+/packages/contracts/** text eol=lf
+/packages/markdown/** text eol=lf
+/runtime/quickjs/** text eol=lf
+/sdk/plugin/** text eol=lf
+/plugins/welcome/src/** text=auto eol=lf
+/plugins/notes/src/** text=auto eol=lf
+/plugins/tasks/src/** text=auto eol=lf
+/plugins/launcher/src/** text=auto eol=lf
+/plugins/files/src/** text=auto eol=lf
+/runtime/quickjs/licenses/node-v24.18.0.txt whitespace=-space-before-tab
+*.wasm binary
+*.wasm.gz binary
+/fixtures/platform/plugin-package-source/** -text
+*.ttf binary
+/apps/web/public/licenses/OFL-NotoSansSC.txt whitespace=-blank-at-eol
+
+/themes/reeflat-icons/** text eol=lf
+/icon/*.svg text eol=lf
+/tool/build-icons.mjs text eol=lf

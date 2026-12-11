@@ -1,0 +1,2786 @@
+{
+  "operations": [
+    {
+      "key": "calendar-items",
+      "domainOperationKey": "read",
+      "description": "按本地可见日期范围逐页返回日历事项，开始时间为日期或 UTC 时间戳。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          },
+          "fromDay": {
+            "type": "string"
+          },
+          "untilDay": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "boolean"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "until",
+          "fromDay",
+          "untilDay",
+          "locale"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "preview-next",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "recurrence": {
+            "type": "object",
+            "properties": {
+              "rule": {
+                "type": "object",
+                "properties": {
+                  "frequencyKey": {
+                    "type": "string"
+                  },
+                  "interval": {
+                    "type": "integer"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "frequencyKey",
+                  "interval",
+                  "weekdays"
+                ],
+                "additionalProperties": false
+              },
+              "schedule": {
+                "type": "object",
+                "properties": {
+                  "timezoneId": {
+                    "type": "string"
+                  },
+                  "anchorKind": {
+                    "type": "string"
+                  },
+                  "anchorLocal": {
+                    "type": "object",
+                    "properties": {
+                      "year": {
+                        "type": "integer"
+                      },
+                      "month": {
+                        "type": "integer"
+                      },
+                      "day": {
+                        "type": "integer"
+                      },
+                      "hour": {
+                        "type": "integer"
+                      },
+                      "minute": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "year",
+                      "month",
+                      "day",
+                      "hour",
+                      "minute"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "dueOffsetMinutes": {}
+                },
+                "required": [
+                  "timezoneId",
+                  "anchorKind",
+                  "anchorLocal",
+                  "dueOffsetMinutes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "rule",
+              "schedule"
+            ],
+            "additionalProperties": false
+          },
+          "afterUtc": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "recurrence",
+          "afterUtc"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "occurrenceKey": {
+            "type": "string"
+          },
+          "timezoneId": {
+            "type": "string"
+          },
+          "anchorUtc": {
+            "type": "string"
+          },
+          "startAt": {
+            "type": "string"
+          },
+          "dueAt": {
+            "type": "string"
+          },
+          "startResolution": {
+            "type": "string"
+          },
+          "dueResolution": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "occurrenceKey",
+          "timezoneId",
+          "anchorUtc"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "allocate",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "create",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["taskId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "values": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "statusKey": {
+                "type": "string"
+              },
+              "priorityKey": {},
+              "startAt": {},
+              "dueAt": {},
+              "sortKey": {
+                "type": "integer"
+              },
+              "projectId": {},
+              "sectionId": {},
+              "parentId": {},
+              "tagIds": {
+                "type": "string"
+              },
+              "planDay": {},
+              "deferUntil": {},
+              "someday": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "title",
+              "statusKey",
+              "priorityKey",
+              "startAt",
+              "dueAt",
+              "sortKey"
+            ],
+            "additionalProperties": false
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string"
+              },
+              "sourceKey": {
+                "type": "string"
+              },
+              "entityId": {
+                "type": "string"
+              },
+              "relationId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "sourceKey",
+              "entityId",
+              "relationId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "taskId",
+          "requestId",
+          "values"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Create an ordinary task with a stable taskId and retained requestId. Core values: title,statusKey,priorityKey,startAt,dueAt,sortKey (distinct manual integer position). Optional projectId,sectionId,parentId UUID or null; tagIds JSON UUID array string (<=16); planDay YYYY-MM-DD or null, deferUntil UTC or null, someday boolean. Completed time and priority order are generated by the service."
+    },
+    {
+      "key": "update",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "values": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "statusKey": {
+                "type": "string"
+              },
+              "priorityKey": {},
+              "startAt": {},
+              "dueAt": {},
+              "sortKey": {
+                "type": "integer"
+              },
+              "projectId": {},
+              "sectionId": {},
+              "parentId": {},
+              "tagIds": {
+                "type": "string"
+              },
+              "planDay": {},
+              "deferUntil": {},
+              "someday": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "title",
+              "statusKey",
+              "priorityKey",
+              "startAt",
+              "dueAt",
+              "sortKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "taskId",
+          "requestId",
+          "expectedRevision",
+          "values"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "includeDeleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "schedule",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "statusKey": {
+                  "type": "string"
+                },
+                "deleted": {
+                  "type": "boolean"
+                },
+                "startAt": {
+                  "type": "string"
+                },
+                "dueAt": {
+                  "type": "string"
+                },
+                "planDay": {
+                  "type": "string"
+                },
+                "completedAt": {
+                  "type": "string"
+                },
+                "priorityKey": {
+                  "type": "string"
+                },
+                "projectId": {
+                  "type": "string"
+                },
+                "parentId": {
+                  "type": "string"
+                },
+                "seriesId": {
+                  "type": "string"
+                },
+                "deferUntil": {
+                  "type": "string"
+                },
+                "someday": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "taskId",
+                "revision",
+                "title",
+                "statusKey",
+                "deleted"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Read compact task dates, completion, deletion and revisions. Watch this operation for commit-driven calendar projections; pagination remains bound to the current snapshot."
+    },
+    {
+      "key": "delete",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "pending-writes",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "outcome",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "forget-write",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "browse",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "browse-trash",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "new-task",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-task",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-task",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "delete-task",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore-task",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "change-deleted",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "finish-save",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "allocate-series",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "create-series",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["seriesId","phaseId","taskId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "phaseId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "priorityKey": {},
+          "recurrence": {
+            "type": "object",
+            "properties": {
+              "rule": {
+                "type": "object",
+                "properties": {
+                  "frequencyKey": {
+                    "type": "string"
+                  },
+                  "interval": {
+                    "type": "integer"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "frequencyKey",
+                  "interval",
+                  "weekdays"
+                ],
+                "additionalProperties": false
+              },
+              "schedule": {
+                "type": "object",
+                "properties": {
+                  "timezoneId": {
+                    "type": "string"
+                  },
+                  "anchorKind": {
+                    "type": "string"
+                  },
+                  "anchorLocal": {
+                    "type": "object",
+                    "properties": {
+                      "year": {
+                        "type": "integer"
+                      },
+                      "month": {
+                        "type": "integer"
+                      },
+                      "day": {
+                        "type": "integer"
+                      },
+                      "hour": {
+                        "type": "integer"
+                      },
+                      "minute": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "year",
+                      "month",
+                      "day",
+                      "hour",
+                      "minute"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "dueOffsetMinutes": {}
+                },
+                "required": [
+                  "timezoneId",
+                  "anchorKind",
+                  "anchorLocal",
+                  "dueOffsetMinutes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "rule",
+              "schedule"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "seriesId",
+          "phaseId",
+          "taskId",
+          "requestId",
+          "title",
+          "priorityKey",
+          "recurrence"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read-series",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "includeDeleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "seriesId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "advance-series",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["nextTaskId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedSeriesRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "nextTaskId": {
+            "type": "string"
+          },
+          "statusKey": {
+            "type": "string"
+          },
+          "nextPhaseId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "expectedRevision",
+          "expectedSeriesRevision",
+          "requestId",
+          "nextTaskId",
+          "statusKey"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "stop-series",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedSeriesRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "expectedRevision",
+          "expectedSeriesRevision",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "new-series",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-series",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "series-actions",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "apply-series-action",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "dismiss",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "dismissed",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "edit-series-template",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "priorityKey": {}
+        },
+        "required": [
+          "seriesId",
+          "expectedRevision",
+          "requestId",
+          "title",
+          "priorityKey"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "edit-future",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedSeriesRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "recurrence": {},
+          "clearPending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "taskId",
+          "expectedRevision",
+          "expectedSeriesRevision",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "resume-series",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["nextPhaseId","nextTaskId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "nextPhaseId": {
+            "type": "string"
+          },
+          "nextTaskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seriesId",
+          "expectedRevision",
+          "requestId",
+          "nextPhaseId",
+          "nextTaskId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list-phases",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seriesId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read-phase",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "phaseId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seriesId",
+          "phaseId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "series-template",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "future-rule",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "future-times",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "resume-series-prompt",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-series-template",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-future",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "confirm-resume-series",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "context": {},
+          "values": {}
+        },
+        "required": [
+          "requestId",
+          "confirmed",
+          "context"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "browse-stopped-series",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "reference-sources",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "cursor": {}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "resolve-reference-source",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "sourceKey": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "sourceKey",
+          "entityId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "link-source",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["relationId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "sourceKey": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "relationId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "sourceKey",
+          "entityId",
+          "taskId",
+          "relationId",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list-source-references",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "cursor": {},
+          "limit": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string"
+              },
+              "sourceKey": {
+                "type": "string"
+              },
+              "entityId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "sourceKey",
+              "entityId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "unlink-source",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "relationId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "relationId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore-source",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "relationId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "relationId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-source-references",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "select-source-reference",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "change-source-reference",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "describe-source",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "title",
+          "revision"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "source-reference-action",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "reminder-conflicts",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fireAt": {"type":"string"},
+          "excludeProvider": {"type":"string"},
+          "excludeNotificationId": {"type":"string"}
+        },
+        "required": ["fireAt"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list-reminders",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ownerKind": {
+            "type": "string"
+          },
+          "ownerId": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ownerKind",
+          "ownerId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read-reminder",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ownerKind": {
+            "type": "string"
+          },
+          "reminderId": {
+            "type": "string"
+          },
+          "includeDeleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ownerKind",
+          "reminderId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "write-reminder",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["reminderId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "ownerKind": {
+            "type": "string"
+          },
+          "ownerId": {
+            "type": "string"
+          },
+          "reminderId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "values": {
+            "type": "object",
+            "properties": {
+              "anchorKind": {
+                "type": "string"
+              },
+              "offsetSecondsBefore": {
+                "type": "integer"
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "anchorKind",
+              "offsetSecondsBefore",
+              "enabled"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "action",
+          "ownerKind",
+          "ownerId",
+          "reminderId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-reminders",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "seriesId": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "select-reminder",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "save-reminder",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "open-stopped-reminders",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "ordinary-notifications",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "series-notifications",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "query",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "day": {
+            "type": "string"
+          },
+          "projectId": {},
+          "sectionId": {},
+          "parentId": {},
+          "tagId": {
+            "type": "string"
+          },
+          "priority": {},
+          "status": {
+            "type": "string"
+          },
+          "dueFrom": {
+            "type": "string"
+          },
+          "dueUntil": {
+            "type": "string"
+          },
+          "sort": {
+            "type": "string"
+          },
+          "descending": {
+            "type": "boolean"
+          },
+          "viewId": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "asOf": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read tasks headlessly. Collections inbox (no project), today (plan or scheduled), plan (manual planDay), upcoming, all, completed, someday, deferred and trash. day=YYYY-MM-DD; today/upcoming require from/until UTC boundaries (max 32 days); deferred requires from. Optional AND filters projectId/sectionId/parentId nullable UUID, tagId UUID, priority nullable, status, dueFrom/dueUntil UTC. sort=created/manual/title/due/priority/completed and descending boolean; null sort values last. viewId loads a saved filter by stable ID. Title substring query <=512. limit=1..5; identical cursor parameters and data revision required. Optional group=project|section|priority|date groups in the server order. Optional asOf pins defer visibility for today/upcoming (default from). Manual drag swaps distinct sortKey positions."
+    },
+    {
+      "key": "preferences",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read device-local task collection preference and its CAS state. Returns {value:{collection?},state}; headless callers supply the owned panel {workspaceId,panelId,viewKey}."
+    },
+    {
+      "key": "set-preferences",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "object",
+            "properties": {
+              "collection": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "collection"
+            ],
+            "additionalProperties": false
+          },
+          "state": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "value",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Immediately save {collection:inbox|today|upcoming|all|completed} for the owned task panel, using the state returned by preferences. Headless callers pass panel {workspaceId,panelId,viewKey}. On conflict reread before an explicit change; never blindly retry. No task content is stored in preferences."
+    },
+    {
+      "key": "convert-series",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["seriesId","phaseId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "seriesId": {
+            "type": "string"
+          },
+          "phaseId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "priorityKey": {},
+          "recurrence": {
+            "type": "object",
+            "properties": {
+              "rule": {
+                "type": "object",
+                "properties": {
+                  "frequencyKey": {
+                    "type": "string"
+                  },
+                  "interval": {
+                    "type": "integer"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "frequencyKey",
+                  "interval",
+                  "weekdays"
+                ],
+                "additionalProperties": false
+              },
+              "schedule": {
+                "type": "object",
+                "properties": {
+                  "timezoneId": {
+                    "type": "string"
+                  },
+                  "anchorKind": {
+                    "type": "string"
+                  },
+                  "anchorLocal": {
+                    "type": "object",
+                    "properties": {
+                      "year": {
+                        "type": "integer"
+                      },
+                      "month": {
+                        "type": "integer"
+                      },
+                      "day": {
+                        "type": "integer"
+                      },
+                      "hour": {
+                        "type": "integer"
+                      },
+                      "minute": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "year",
+                      "month",
+                      "day",
+                      "hour",
+                      "minute"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "dueOffsetMinutes": {}
+                },
+                "required": [
+                  "timezoneId",
+                  "anchorKind",
+                  "anchorLocal",
+                  "dueOffsetMinutes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "rule",
+              "schedule"
+            ],
+            "additionalProperties": false
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seriesId",
+          "phaseId",
+          "taskId",
+          "requestId",
+          "title",
+          "priorityKey",
+          "recurrence",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Convert an existing ordinary open task into a recurring series atomically, keeping taskId. Use its expectedRevision and fresh UUIDv7 seriesId/phaseId/requestId from allocate-series; taskId is the existing task. recurrence is the same definition as create-series and determines the first planned/deadline time. Returns {requestId,records:[{seriesId|phaseId|taskId,revision}]}. Query outcome with the original requestId if unconfirmed; do not resend."
+    },
+    {
+      "key": "organization-list",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read projects, sections, tags or saved-view records (kind=project|section|tag|saved-view), 20 per page, manual order. Query matches names. Projects have explicit archived filter; sections may filter projectId. deleted=true discovers retained deleted records and revisions for explicit restore."
+    },
+    {
+      "key": "write-organization",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["entityId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "action": {
+            "type": "string"
+          },
+          "values": {}
+        },
+        "required": [
+          "kind",
+          "entityId",
+          "requestId",
+          "expectedRevision",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "CAS create/update/delete/restore a project, section, tag or saved-view. Project values name,color (#RRGGBB or empty),sortKey,favorite,archived; section name,projectId,sortKey; tag name,color,sortKey; saved-view name,query (JSON TaskQuery),sortKey. Names <=128. Deleting a nonempty organization rejects."
+    },
+    {
+      "key": "subtasks",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "completed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Page direct children in manual order. totalCount is direct-child progress denominator; completed=true gives completed child count. Each child may have independent dates/status/priority."
+    },
+    {
+      "key": "task-history",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read two immutable task activity snapshots per page, newest first; includes deleted tasks. completedAt is actual completion time."
+    },
+    {
+      "key": "batch",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "type": "string"
+                },
+                "expectedRevision": {
+                  "type": "integer"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "values": {}
+              },
+              "required": [
+                "taskId",
+                "expectedRevision",
+                "action"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "requestId",
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Atomically modify up to eight distinct ordinary tasks with CAS and history. action=update|delete|restore, values is a partial task-values object. Reject cycles, invalid sections, nonexisting tags and deleting a parent with children. For recurring transitions use advance-series. Deleting a parent is allowed when all its active direct children are included for deletion in the same transaction."
+    },
+    {
+      "key": "undo",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "activityId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "activityId",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Undo one ordinary-task activity only if its exact resulting revision is still current. Preserves identity; creates an undo event. Conflicts never overwrite subsequent edits."
+    },
+    {
+      "key": "asset-open",
+      "domainOperationKey": "write",
+      "description": "用系统默认应用打开受管附件的只读副本。无界面调用须提供本插件的组件身份。",
+      "agent": {"safety":"high-impact","outcome":"asset-open-outcome"},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "panel": {"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false},
+          "requestId": {"type":"string"}
+        },
+        "required": [
+          "assetId",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "null"
+      }
+    },
+    {
+      "key": "asset-open-outcome",
+      "domainOperationKey": "write",
+      "description": "核对附件打开的原请求。",
+      "inputSchema": {"type":"object","properties":{"requestId":{"type":"string"}},"required":["requestId"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-begin",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "导入或按 SHA-256 复用资源。单文件 1 MiB；图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "metadataRequestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "metadataId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "metadataRequestId",
+          "hash",
+          "name",
+          "extension",
+          "totalBytes",
+          "metadataId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "追加最多 8192 解码字节。使用 asset-begin/state 返回的原 requestId、revision、receivedBytes；不确定时先检查原状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "contentBase64": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "offset",
+          "contentBase64",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "核对资源原上传/提交状态，不重新发送不确定写入。assetId 必填，requestId 可用于额外核对。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-commit",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "核对完整摘要、图片类型和原上传 revision 后提交，并发布可迁移的共享资源文件。未知结果继续核对原请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-read",
+      "domainOperationKey": "read",
+      "description": "按原 revision 读取已授权资源，返回最多 8192 解码字节；继续使用 nextOffset。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "assetId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-list",
+      "domainOperationKey": "read",
+      "description": "按名称搜索资源库，分页最多 5 项，pending 不可插入；稀疏搜索页可为空，继续 nextCursor。查询变化后重新开始。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "resolve-reference",
+      "domainOperationKey": "read",
+      "description": "Resolve an owned task attachment. fileId is taskId. Either targetId is assetId or href/reference comes from the task Markdown. Returns a portable relative Markdown reference.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "href": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "body-read",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read a task Markdown body as revision-pinned UTF-8 chunks. New body returns fileId:null,revision:0. Body is one file docs/<taskId>.md, <=1 MiB."
+    },
+    {
+      "key": "body-begin",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "fileId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "totalBytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskId",
+          "fileId",
+          "requestId",
+          "expectedRevision",
+          "totalBytes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Begin a CAS task Markdown upload <=1 MiB. Allocate a fileId once for a new body; retain original request for all chunks and outcome checks."
+    },
+    {
+      "key": "body-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId",
+          "revision",
+          "offset",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Append a bounded UTF-8 chunk to the original upload."
+    },
+    {
+      "key": "body-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Inspect the original task body upload or commit outcome; never replay an uncertain write."
+    },
+    {
+      "key": "body-pending-read",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read retained protected original body input in chunks."
+    },
+    {
+      "key": "body-commit",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskId",
+          "requestId",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Commit a complete task body upload once, then publish its portable Markdown file. Uncertain delivery is resolved with body-state."
+    },
+    {
+      "key": "open-link",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "null"
+      }
+    },
+    {
+      "key": "pending-files",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "List original owned pending file request UUIDs, including body and asset uploads. Inspect body-state and body-pending-read to recover retained original input. Does not replay any write."
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "tasks",
+      "operations": [
+        "calendar-items",
+        "preview-next",
+        "allocate",
+        "create",
+        "update",
+        "read",
+        "list",
+        "delete",
+        "restore",
+        "pending-writes",
+        "outcome",
+        "forget-write",
+        "allocate-series",
+        "create-series",
+        "read-series",
+        "advance-series",
+        "stop-series",
+        "edit-series-template",
+        "edit-future",
+        "resume-series",
+        "list-phases",
+        "read-phase",
+        "reference-sources",
+        "resolve-reference-source",
+        "link-source",
+        "list-source-references",
+        "unlink-source",
+        "restore-source",
+        "list-reminders",
+        "read-reminder",
+        "write-reminder",
+        "query",
+        "preferences",
+        "set-preferences",
+        "convert-series",
+        "organization-list",
+        "write-organization",
+        "subtasks",
+        "task-history",
+        "batch",
+        "undo",
+        "asset-open",
+        "asset-open-outcome",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read",
+        "asset-list",
+        "resolve-reference",
+        "body-read",
+        "body-begin",
+        "body-append",
+        "body-state",
+        "body-pending-read",
+        "body-commit",
+        "open-link",
+        "pending-files",
+        "schedule"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ]
+}

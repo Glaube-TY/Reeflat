@@ -1,0 +1,704 @@
+{
+  "operations": [
+    {"key":"environment","domainOperationKey":"read","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"outputSchema":{},"description":"Current client and kernel capabilities for adapting shortcuts."},
+    {
+      "key": "allocate",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "create",
+      "agent": {"safety":"routine","outcome":"outcome","allocate":["shortcutId"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shortcutId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "values": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "kindKey": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "kindKey",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "shortcutId",
+          "requestId",
+          "values"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "update",
+      "agent": {"safety":"routine","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shortcutId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "values": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "kindKey": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "kindKey",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "shortcutId",
+          "requestId",
+          "expectedRevision",
+          "values"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "read",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shortcutId": {
+            "type": "string"
+          },
+          "includeDeleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shortcutId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "delete",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shortcutId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shortcutId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "shortcutId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shortcutId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "pending-writes",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "outcome",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "forget-write",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "browse",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "List desktop, folder or custom shortcuts; desktop includes Windows Shell namespace items. Cursor is tied to the chosen source. For folder calls without a View, pass a panel returned by platform.workspaces.panels for launcher/browse."
+    },
+    {
+      "key": "browse-trash",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "new-link",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "edit-shortcut",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "save-shortcut",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "finish-save",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "delete-shortcut",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "restore-shortcut",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "change-deleted",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "launch",
+      "domainOperationKey": "write",
+      "description": "Launch a custom shortcut, folder entry or desktop entry. Direct headless Windows calls pass panel and a UUIDv7 requestId. For source=custom, the default, pass expectedRevision from read. For source=folder, pass state from browse. Source=desktop uses an id returned by desktop browse.",
+      "agent": {"safety":"high-impact","outcome":"launch-outcome"},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "panel": {"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false},
+          "requestId": {"type":"string"},
+          "state": {"type":"string"},
+          "expectedRevision": {"type":"integer"}
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "launch-outcome",
+      "domainOperationKey": "write",
+      "description": "Check the original native launch receipt.",
+      "inputSchema": {"type":"object","properties":{"requestId":{"type":"string"}},"required":["requestId"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "system-menu",
+      "environments": {"frontends":["desktop"],"capabilities":["system.desktop.context-menu"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "preferences",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read device-local source selection and CAS state. Headless callers pass a panel returned by platform.workspaces.panels for launcher/preferences."
+    },
+    {
+      "key": "set-preferences",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "string"
+              },
+              "descending": {
+                "type": "boolean"
+              },
+              "iconSize": {
+                "type": "string"
+              },
+              "flow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "state": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "value",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Save source/navigation and icon display (sort, descending, iconSize, flow) for the owned panel using preferences.state. Options apply immediately; reread on conflict, never blindly retry. sort=default/name/type; descending=boolean; iconSize=small/medium/large; flow=row/column."
+    },
+    {
+      "key": "choose-folder",
+      "environments": {"capabilities":["system.resources.select"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "add-programs",
+      "environments": {"capabilities":["system.programs.select"]},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "icon",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          },
+          "pixelSize": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read PNG icon for id at optional pixelSize: 16,24,32,48,64,96,128,192,256 physical pixels. Output is bounded to 8 KiB and may use a smaller native size."
+    },
+    {
+      "key": "icon-file",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read current custom-icon file metadata. null means absent; a deleted file still has a revision for CAS."
+    },
+    {
+      "key": "set-icon",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pngBase64": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "pngBase64",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Validate and normalize PNGBase64, then save with expectedRevision from icon-file (0 when null). Pass a UUID requestId for external writes. On conflict reread metadata; on Unknown inspect the original files request through platform.storage APIs before proceeding."
+    },
+    {
+      "key": "clear-icon",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Remove the custom icon with the current file revision; automatic/default icon is used again. Pass the original requestId when inspecting an unconfirmed write."
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "launcher.shortcuts",
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ],
+      "operations": ["environment",
+        "allocate",
+        "create",
+        "update",
+        "read",
+        "list",
+        "delete",
+        "restore",
+        "pending-writes",
+        "outcome",
+        "forget-write",
+        "browse",
+        "launch",
+        "launch-outcome",
+        "icon",
+        "icon-file",
+        "set-icon",
+        "clear-icon",
+        "preferences",
+        "set-preferences"
+      ]
+    }
+  ]
+}

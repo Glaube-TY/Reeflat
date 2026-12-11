@@ -1,0 +1,17 @@
+{
+  "views": [
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "en": "Getting started",
+        "zh": "开始使用"
+      },
+      "preferredWidth": 0.38,
+      "preferredHeight": 0.36,
+      "maxInstances": 1
+    }
+  ],
+  "defaultViewKey": "main"
+}

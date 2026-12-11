@@ -1,0 +1,879 @@
+{
+  "operations": [
+    {
+      "key": "accounts",
+      "domainOperationKey": "read",
+      "description": "按页读取当前账本的账户和带符号余额数据。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount",
+          "state"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "entries",
+      "domainOperationKey": "read",
+      "description": "按本地月、账户、分类或方向读取流水。同币种转账会同时匹配转出和转入账户。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "fromDay": {
+            "type": "string"
+          },
+          "untilDay": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount",
+          "state"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "save-account",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["accountId"]},
+      "domainOperationKey": "write",
+      "description": "在本地事务中创建或更新账户。期初和币种仅在创建时设置，零余额账户可归档。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "openingMinor": {
+            "type": "integer"
+          },
+          "archived": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requestId",
+          "accountId",
+          "expectedRevision",
+          "name",
+          "kind",
+          "currency",
+          "openingMinor",
+          "archived"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "save-entry",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["entryId"]},
+      "domainOperationKey": "write",
+      "description": "按预期版本保存一笔流水与关联账户余额。转账要求两个不同的同币种账户，费用另记支出。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "amountMinor": {
+            "type": "integer"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "memo": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "string"
+          },
+          "refundOf": {
+            "type": "string"
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "category": {
+                  "type": "string"
+                },
+                "amountMinor": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "category",
+                "amountMinor"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "requestId",
+          "entryId",
+          "expectedRevision",
+          "day",
+          "kind",
+          "amountMinor",
+          "accountId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "remove-entry",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "description": "按原版本移除流水，并在同一笔事务中撤回对账户余额的影响。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId",
+          "entryId",
+          "expectedRevision",
+          "expectedVersionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "pending",
+      "domainOperationKey": "write",
+      "description": "读取本机保留的账本写入请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "key": "outcome",
+      "domainOperationKey": "write",
+      "description": "核对原写入请求，以已保存、被拒绝或待确认为准。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "statement-balance",
+      "domainOperationKey": "read",
+      "description": "计算该账户截至账单日的整数余额。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accountId",
+          "day"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "balanceMinor": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "balanceMinor",
+          "currency"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "reconcile",
+      "agent": {"safety":"high-impact","outcome":"outcome"},
+      "domainOperationKey": "write",
+      "description": "核对账单余额并保存截止日，或撤销当前对账标记。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          },
+          "amountMinor": {
+            "type": "integer"
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accountId",
+          "requestId",
+          "expectedRevision",
+          "expectedVersionId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "refund-balance",
+      "domainOperationKey": "read",
+      "description": "按分类查询原支出还可以退还的金额。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "string"
+          },
+          "except": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entryId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "category": {
+              "type": "string"
+            },
+            "amountMinor": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "category",
+            "amountMinor"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "key": "budgets",
+      "domainOperationKey": "read",
+      "description": "读取当前月或全部月预算。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount",
+          "state"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "save-budget",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["budgetId"]},
+      "domainOperationKey": "write",
+      "description": "创建时 expectedRevision 为 0。更新或移除时传当前 expectedRevision 和 expectedVersionId。保存时传 month、currency、amountMinor，可选 category。移除现有预算时传 remove=true。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "budgetId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "month": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "amountMinor": {
+            "type": "integer"
+          },
+          "remove": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "budgetId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "schedules",
+      "domainOperationKey": "read",
+      "description": "逐页读取周期账单及下一次入账日期。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount",
+          "state"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "save-schedule",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["scheduleId"]},
+      "domainOperationKey": "write",
+      "description": "创建时 expectedRevision 为 0。更新或移除时传当前 expectedRevision 和 expectedVersionId。保存时传 name、day、frequency、active、kind、amountMinor 和 accountId。frequency 支持 weekly、monthly 和 yearly。kind 支持 expense、income 和 transfer。转账另需 targetId。移除未入账的周期账单时传 remove=true。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scheduleId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "amountMinor": {
+            "type": "integer"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "remove": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scheduleId",
+          "requestId",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "post-schedule",
+      "agent": {"safety":"high-impact","outcome":"outcome","allocate":["entryId"]},
+      "domainOperationKey": "write",
+      "description": "确认本次周期账单并保存一笔流水。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scheduleId": {
+            "type": "string"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer"
+          },
+          "expectedVersionId": {
+            "type": "string"
+          },
+          "day": {
+            "type": "string"
+          },
+          "postingDay": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scheduleId",
+          "entryId",
+          "requestId",
+          "expectedRevision",
+          "expectedVersionId",
+          "day"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "calendar-items",
+      "domainOperationKey": "read",
+      "description": "开启日历汇总后返回每日记账笔数。fromDay 与 untilDay 使用 YYYY-MM-DD，包含起日，排除止日。查单日时将 untilDay 设为次日。from 与 until 使用 RFC3339 时间。日期范围最长 372 天。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          },
+          "fromDay": {
+            "type": "string"
+          },
+          "untilDay": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "boolean"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "until",
+          "fromDay",
+          "untilDay",
+          "locale"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {}
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "accounting",
+      "operations": [
+        "accounts",
+        "entries",
+        "save-account",
+        "save-entry",
+        "remove-entry",
+        "pending",
+        "outcome",
+        "statement-balance",
+        "reconcile",
+        "refund-balance",
+        "budgets",
+        "save-budget",
+        "schedules",
+        "save-schedule",
+        "post-schedule",
+        "calendar-items"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ]
+}

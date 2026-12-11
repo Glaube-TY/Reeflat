@@ -1,0 +1,14 @@
+{
+  "views": [
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "main",
+      "kind": "component",
+      "title": {"zh":"AI 助理","en":"AI Assistant"},
+      "preferredWidth": 0.85,
+      "preferredHeight": 0.82,
+      "maxInstances": 1
+    }
+  ],
+  "defaultViewKey": "main"
+}

@@ -1,0 +1,2 @@
+.launcher-view :focus-visible{outline:var(--rf-focus-width) solid var(--rf-focus-color);outline-offset:var(--rf-focus-offset)}
+.launcher-view:focus-visible{outline-offset:calc(-1 * var(--rf-focus-width))}

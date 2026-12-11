@@ -1,0 +1,21 @@
+{
+  "name": "@reeflat-example/text-pipeline",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "node build.mjs",
+    "package": "reefpack"
+  },
+  "dependencies": {
+    "@reeflat/plugin": "0.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "typescript": "7.0.2"
+  }
+}

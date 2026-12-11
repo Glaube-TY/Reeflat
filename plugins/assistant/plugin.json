@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "key": "assistant",
+  "sdk": 1,
+  "description": {"zh":"与个人助理对话，并确认它提出的任务。","en":"Chat with your personal assistant and review its proposed tasks."},
+  "name": {"zh":"AI 助理","en":"AI Assistant"},
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [],
+  "dependencies": []
+}

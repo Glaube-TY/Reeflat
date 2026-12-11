@@ -1,0 +1,77 @@
+name: Source build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read locked toolchain
+        id: versions
+        run: |
+          echo "node=$(node -p "require('./tool/platform-toolchain.json').node")" >> "$GITHUB_OUTPUT"
+          echo "npm=$(node -p "require('./tool/platform-toolchain.json').npm")" >> "$GITHUB_OUTPUT"
+          echo "go=$(node -p "require('./tool/platform-toolchain.json').go")" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.versions.outputs.node }}
+          cache: npm
+      - name: Install locked npm
+        run: npm install --global --ignore-scripts "npm@${{ steps.versions.outputs.npm }}"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.versions.outputs.go }}
+          cache-dependency-path: kernel/go.sum
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Check types
+        run: npm run typecheck
+      - name: Build Web
+        run: npm run build:web
+      - name: Build kernel
+        working-directory: kernel
+        env:
+          GOTOOLCHAIN: local
+        run: go build ./cmd/reeflat-kernel
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read locked toolchain
+        id: versions
+        run: |
+          $lock = Get-Content tool/platform-toolchain.json | ConvertFrom-Json
+          foreach ($key in 'node','npm','go','rust') {
+            "$key=$($lock.$key)" >> $env:GITHUB_OUTPUT
+          }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.versions.outputs.node }}
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.versions.outputs.go }}
+          cache-dependency-path: kernel/go.sum
+      - name: Install locked tools
+        env:
+          REEFLAT_NPM: ${{ steps.versions.outputs.npm }}
+          RUSTUP_TOOLCHAIN: ${{ steps.versions.outputs.rust }}
+        run: |
+          npm install --global --ignore-scripts "npm@$env:REEFLAT_NPM"
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt
+          npm ci --ignore-scripts
+      - name: Build Windows
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.versions.outputs.rust }}
+        run: |
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+          npm run build:windows

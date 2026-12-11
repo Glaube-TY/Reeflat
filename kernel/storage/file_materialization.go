@@ -1,0 +1,711 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+)
+
+type presentedFile struct {
+	handle  *heldFile
+	content []byte
+}
+type filePresentationAuthority interface {
+	check(context.Context) error
+	verifyControl(context.Context, *fileControl) error
+	saveProjection(context.Context, *fileProjection, *fileProjection) error
+}
+
+type fileMaterialization struct {
+	root            *Root
+	authority       filePresentationAuthority
+	session         *Session
+	ctx             context.Context
+	directory       *directoryPin
+	record          *fileProjection
+	initialLocation string
+}
+
+func (w *fileMaterialization) leaf(control *fileControl) string {
+	if w.record != nil {
+		return filepath.Base(w.record.location)
+	}
+	if w.initialLocation != "" {
+		return filepath.Base(w.initialLocation)
+	}
+	return filepath.Base(fileDataPath(control))
+}
+func (w *fileMaterialization) check() error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	return w.authority.check(w.ctx)
+}
+func (w *fileMaterialization) fail(stage string) error {
+	if w.root.fail != nil {
+		return w.root.fail(stage)
+	}
+	return nil
+}
+func (w *fileMaterialization) open(leaf string) (*presentedFile, error) {
+	if err := w.check(); err != nil {
+		return nil, err
+	}
+	handle, err := w.directory.openFile(leaf, false, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	limit := int64(MaxFileBytes)
+	if w.session.owner == "notes" {
+		limit = syncv1.MaxMarkdownBytes
+	}
+	content, err := handle.read(limit)
+	if err != nil {
+		return nil, errors.Join(err, handle.close())
+	}
+	return &presentedFile{handle: handle, content: content}, nil
+}
+func matchesPresentation(file *presentedFile, control *fileControl) bool {
+	return file != nil && control != nil && int64(len(file.content)) == control.Size && digest(file.content) == control.ContentHash
+}
+func (w *fileMaterialization) present(control *fileControl) (_ bool, resultErr error) {
+	if control == nil {
+		return false, nil
+	}
+	file, err := w.open(w.leaf(control))
+	if err != nil {
+		return false, err
+	}
+	if file == nil {
+		return control.ContentDeleted, nil
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
+	return !control.ContentDeleted && matchesPresentation(file, control), nil
+}
+func (w *fileMaterialization) absent(leaf string) (bool, error) {
+	file, err := w.open(leaf)
+	if err != nil {
+		return false, err
+	}
+	if file == nil {
+		return true, nil
+	}
+	return false, file.handle.close()
+}
+func (w *fileMaterialization) bytesFor(control *fileControl) ([]byte, error) {
+	if err := w.check(); err != nil {
+		return nil, err
+	}
+	if err := w.authority.verifyControl(w.ctx, control); err != nil {
+		return nil, err
+	}
+	return w.root.fileObjectBytes(control)
+}
+func managedProjectionLimit(control *fileControl) int64 {
+	return managedFileLimit(control.ModuleKey, control.Extension)
+}
+
+func managedFileLimit(owner, extension string) int64 {
+	if owner == "notes" && extension == "md" {
+		return syncv1.MaxMarkdownBytes
+	}
+	return MaxFileBytes
+}
+
+func (r *Root) fileObjectBytes(control *fileControl) ([]byte, error) {
+	content, err := r.read("files/"+objectRelativePath(control.ModuleKey, control.ObjectID), managedProjectionLimit(control))
+	if err != nil || int64(len(content)) != control.Size || digest(content) != control.ContentHash {
+		return nil, errors.Join(ErrIncompatible, err)
+	}
+	return content, nil
+}
+func (w *fileMaterialization) save(next *fileProjection) error {
+	if err := w.check(); err != nil {
+		return err
+	}
+	if next.location == "" {
+		if w.record != nil {
+			next.location = w.record.location
+		} else {
+			control := next.target
+			if control == nil {
+				control = next.baseline
+			}
+			next.location = w.initialLocation
+			if next.location == "" {
+				next.location = fileDataPath(control)
+			}
+		}
+	}
+	if next.phase != "ready" && next.nextLocation == "" {
+		next.nextLocation = next.location
+	}
+	if next.phase == "ready" {
+		next.nextLocation = ""
+	}
+	if err := w.authority.saveProjection(w.ctx, w.record, next); err != nil {
+		return err
+	}
+	w.record = next
+	return w.check()
+}
+func (w *fileMaterialization) synchronize() error {
+	if err := w.check(); err != nil {
+		return err
+	}
+	if err := w.directory.synchronize(); err != nil {
+		return err
+	}
+	return w.check()
+}
+func (w *fileMaterialization) discard(leaf string, expected *fileControl) (resultErr error) {
+	file, err := w.open(leaf)
+	if err != nil || file == nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
+	if !matchesPresentation(file, expected) {
+		return ErrExternal
+	}
+	return file.handle.discard()
+}
+func (w *fileMaterialization) discardPrivate(target *fileControl) (resultErr error) {
+	file, err := w.open("private-" + w.record.stagingID)
+	if err != nil || file == nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
+	if target.ContentDeleted {
+		return ErrExternal
+	}
+	content, err := w.bytesFor(target)
+	if err != nil {
+		return err
+	}
+	if len(file.content) > len(content) || !bytes.Equal(file.content, content[:len(file.content)]) {
+		return ErrExternal
+	}
+	return file.handle.discard()
+}
+func (w *fileMaterialization) flushVisible(control *fileControl) (resultErr error) {
+	if control == nil || control.ContentDeleted {
+		return nil
+	}
+	file, err := w.open(w.leaf(control))
+	if err != nil {
+		return err
+	}
+	if file == nil {
+		return ErrExternal
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
+	if !matchesPresentation(file, control) {
+		return ErrExternal
+	}
+	return file.handle.synchronize()
+}
+func (w *fileMaterialization) restoreBackup(base *fileControl) (resultErr error) {
+	file, err := w.open("backup-" + w.record.backupID)
+	if err != nil {
+		return err
+	}
+	if file == nil {
+		return ErrExternal
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
+	if !matchesPresentation(file, base) {
+		return ErrExternal
+	}
+	moved, err := file.handle.moveNoReplace(w.leaf(base))
+	if err != nil {
+		return err
+	}
+	if !moved {
+		return ErrExternal
+	}
+	return nil
+}
+
+// Settle only recorded presentation work; no Canonical request is replayed.
+func (w *fileMaterialization) settle() error {
+	pending := w.record
+	target, base := pending.target, pending.baseline
+	if _, err := w.bytesFor(target); err != nil {
+		return err
+	}
+	if base != nil {
+		if _, err := w.bytesFor(base); err != nil {
+			return err
+		}
+	}
+	var visible *fileControl
+	targetPresent, err := w.present(target)
+	if err != nil {
+		return err
+	}
+	if targetPresent {
+		visible = target
+		if base != nil && !base.ContentDeleted && w.leaf(base) != w.leaf(target) {
+			if err := w.discard(w.leaf(base), base); err != nil {
+				return err
+			}
+		}
+	} else {
+		basePresent, err := w.present(base)
+		if err != nil {
+			return err
+		}
+		if basePresent {
+			visible = base
+		} else {
+			absent, err := w.absent(w.leaf(target))
+			if err != nil {
+				return err
+			}
+			if !absent {
+				return ErrExternal
+			}
+			if base != nil && !base.ContentDeleted {
+				absent, err = w.absent(w.leaf(base))
+				if err != nil {
+					return err
+				}
+				if !absent {
+					return ErrExternal
+				}
+				if err := w.restoreBackup(base); err != nil {
+					return err
+				}
+			}
+			visible = base
+		}
+	}
+	if err := w.discardPrivate(target); err != nil {
+		return err
+	}
+	var staged, backup *fileControl
+	if !target.ContentDeleted {
+		staged = target
+	}
+	if base != nil && !base.ContentDeleted {
+		backup = base
+	}
+	if err := w.discard("staging-"+pending.stagingID, staged); err != nil {
+		return err
+	}
+	if err := w.discard("backup-"+pending.backupID, backup); err != nil {
+		return err
+	}
+	if err := w.flushVisible(visible); err != nil {
+		return err
+	}
+	if err := w.synchronize(); err != nil {
+		return err
+	}
+	next := *pending
+	next.revision++
+	next.phase = "ready"
+	next.baseline = visible
+	next.target = nil
+	next.stagingID = ""
+	next.backupID = ""
+	return w.save(&next)
+}
+func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (resultErr error) {
+	if target.ContentDeleted {
+		return nil
+	}
+	staged, err := w.open("staging-" + w.record.stagingID)
+	if err != nil {
+		return err
+	}
+	if staged != nil {
+		defer func() { resultErr = errors.Join(resultErr, staged.handle.close()) }()
+		if !matchesPresentation(staged, target) {
+			return ErrExternal
+		}
+		return staged.handle.synchronize()
+	}
+	output, err := w.directory.openFile("private-"+w.record.stagingID, true, true)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, output.close()) }()
+	if err := output.write(content); err != nil {
+		return err
+	}
+	if err := output.synchronize(); err != nil {
+		return err
+	}
+	if err := w.fail("projection-private"); err != nil {
+		return err
+	}
+	if err := w.check(); err != nil {
+		return err
+	}
+	moved, err := output.moveNoReplace("staging-" + w.record.stagingID)
+	if err != nil {
+		return err
+	}
+	if !moved {
+		collision, err := w.open("staging-" + w.record.stagingID)
+		if err != nil {
+			return err
+		}
+		if collision == nil {
+			return ErrExternal
+		}
+		match := matchesPresentation(collision, target)
+		closeErr := collision.handle.close()
+		if !match {
+			return errors.Join(ErrExternal, closeErr)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return w.synchronize()
+}
+func (w *fileMaterialization) backUp(base *fileControl) (resultErr error) {
+	previous, err := w.open(w.leaf(base))
+	if err != nil {
+		return err
+	}
+	if previous == nil {
+		return ErrExternal
+	}
+	defer func() { resultErr = errors.Join(resultErr, previous.handle.close()) }()
+	if !matchesPresentation(previous, base) {
+		return ErrExternal
+	}
+	moved, err := previous.handle.moveNoReplace("backup-" + w.record.backupID)
+	if err != nil {
+		return err
+	}
+	if !moved {
+		return ErrExternal
+	}
+	return nil
+}
+func (w *fileMaterialization) publish(target *fileControl) (resultErr error) {
+	staged, err := w.open("staging-" + w.record.stagingID)
+	if err != nil {
+		return err
+	}
+	if staged == nil {
+		return ErrExternal
+	}
+	defer func() { resultErr = errors.Join(resultErr, staged.handle.close()) }()
+	if !matchesPresentation(staged, target) {
+		return ErrExternal
+	}
+	moved, err := staged.handle.moveNoReplace(w.leaf(target))
+	if err != nil {
+		return err
+	}
+	if moved {
+		return nil
+	}
+	collision, err := w.open(w.leaf(target))
+	if err != nil {
+		return err
+	}
+	if collision == nil {
+		return ErrExternal
+	}
+	defer func() { resultErr = errors.Join(resultErr, collision.handle.close()) }()
+	if !matchesPresentation(collision, target) {
+		return ErrExternal
+	}
+	return nil
+}
+func (w *fileMaterialization) apply(content []byte) error {
+	pending := w.record
+	target, base := pending.target, pending.baseline
+	if err := w.stageBytes(target, content); err != nil {
+		return err
+	}
+	if err := w.fail("projection-staged"); err != nil {
+		return err
+	}
+	if base != nil && !base.ContentDeleted {
+		if err := w.backUp(base); err != nil {
+			return err
+		}
+		if err := w.synchronize(); err != nil {
+			return err
+		}
+	}
+	if err := w.fail("projection-backed-up"); err != nil {
+		return err
+	}
+	if target.ContentDeleted {
+		absent, err := w.absent(w.leaf(target))
+		if err != nil {
+			return err
+		}
+		if !absent {
+			return ErrExternal
+		}
+	} else if err := w.publish(target); err != nil {
+		return err
+	}
+	if err := w.flushVisible(target); err != nil {
+		return err
+	}
+	if err := w.synchronize(); err != nil {
+		return err
+	}
+	next := *pending
+	next.revision++
+	next.phase = "published"
+	if err := w.save(&next); err != nil {
+		return err
+	}
+	if err := w.fail("projection-published"); err != nil {
+		return err
+	}
+	return w.settle()
+}
+func (w *fileMaterialization) current(desired fileControl) error {
+	if err := w.check(); err != nil {
+		return err
+	}
+	if err := w.session.root.guardState(w.ctx, w.session.root.db["state"]); err != nil {
+		return err
+	}
+	latest, err := w.session.root.managedFileRecord(w.ctx, w.session.root.db["state"], desired.ModuleKey, "f.file_id=? AND v.revision=f.revision", desired.FileID)
+	if err != nil || latest.control.VersionID != desired.VersionID {
+		return errors.Join(ErrConflict, err)
+	}
+	return nil
+}
+func (w *fileMaterialization) run(desired fileControl, previous *fileControl, content []byte) error {
+	var err error
+	w.record, err = w.session.projection(w.ctx, desired.FileID)
+	if err != nil {
+		return err
+	}
+	if w.record != nil && w.record.phase != "ready" {
+		if err := w.settle(); err != nil {
+			return err
+		}
+	}
+	if err := w.current(desired); err != nil {
+		return err
+	}
+	var base *fileControl
+	revision := int64(0)
+	if w.record != nil {
+		base = w.record.baseline
+		revision = w.record.revision
+	} else {
+		base = previous
+	}
+	if previous != nil && !sameFileControl(base, previous) {
+		if _, err := w.bytesFor(previous); err != nil {
+			return err
+		}
+		present, err := w.present(previous)
+		if err != nil {
+			return err
+		}
+		if present {
+			base = previous
+		}
+	}
+	if base != nil {
+		if _, err := w.bytesFor(base); err != nil {
+			return err
+		}
+	}
+	present, err := w.present(&desired)
+	if err != nil {
+		return err
+	}
+	oldAbsent := base == nil || w.leaf(base) == w.leaf(&desired)
+	if present && !oldAbsent {
+		oldAbsent, err = w.absent(w.leaf(base))
+		if err != nil {
+			return err
+		}
+	}
+	if present && oldAbsent {
+		if err := w.flushVisible(&desired); err != nil {
+			return err
+		}
+		if err := w.synchronize(); err != nil {
+			return err
+		}
+		same := false
+		if base != nil {
+			before, _ := base.digest()
+			after, _ := desired.digest()
+			same = before == after
+		}
+		if w.record == nil || !same {
+			next := &fileProjection{installation: w.session.installation, module: w.session.owner, fileID: desired.FileID, revision: revision + 1, phase: "ready", baseline: &desired}
+			if err := w.save(next); err != nil {
+				return err
+			}
+		}
+	} else {
+		if base != nil {
+			present, err := w.present(base)
+			if err != nil {
+				return err
+			}
+			if !present {
+				return ErrExternal
+			}
+		} else {
+			absent, err := w.absent(w.leaf(&desired))
+			if err != nil {
+				return err
+			}
+			if !absent {
+				return ErrExternal
+			}
+		}
+		stage, err := contract.NewID()
+		if err != nil {
+			return err
+		}
+		backup, err := contract.NewID()
+		if err != nil {
+			return err
+		}
+		next := &fileProjection{installation: w.session.installation, module: w.session.owner, fileID: desired.FileID, revision: revision + 1, phase: "preparing", baseline: base, target: &desired, stagingID: stage, backupID: backup}
+		if err := w.save(next); err != nil {
+			return err
+		}
+		if err := w.current(desired); err != nil {
+			return err
+		}
+		if err := w.apply(content); err != nil {
+			return err
+		}
+	}
+	return w.current(desired)
+}
+func (s *Session) materialize(ctx context.Context, desired fileControl, previous *fileControl, content []byte, initialLocation string) (resultErr error) {
+	r := s.root
+	projection, err := s.projection(ctx, desired.FileID)
+	if err != nil {
+		return err
+	}
+	if projection != nil && projection.nextLocation != "" && projection.nextLocation != projection.location {
+		if err := s.finishFileRelocation(ctx, projection); err != nil {
+			return err
+		}
+	}
+	var location string
+	if projection == nil && initialLocation != "" {
+		location = "files/" + s.owner + "/" + initialLocation
+	} else if location, err = r.presentedPath(ctx, &desired); err != nil {
+		return err
+	}
+	parent, err := r.ensurePresentedParent(location)
+	if err != nil {
+		return err
+	}
+	directory, err := pinDirectory(filepath.Join(r.path, filepath.FromSlash(parent)), true)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if directory != nil {
+			resultErr = errors.Join(resultErr, directory.close())
+		}
+	}()
+	work := s.presentationWork(ctx, directory)
+	work.initialLocation = initialLocation
+	if err := work.run(desired, previous, content); err != nil {
+		return err
+	}
+	if desired.ContentDeleted {
+		err := directory.close()
+		directory = nil
+		if err != nil {
+			return err
+		}
+		r.pruneEmptyPresentedParents(s.owner, parent)
+	}
+	return nil
+}
+
+type pluginFilePresentation struct{ session *Session }
+
+func (p pluginFilePresentation) check(ctx context.Context) error { return p.session.allowed(true) }
+func (p pluginFilePresentation) verifyControl(ctx context.Context, control *fileControl) error {
+	record, err := p.session.fileRecord(ctx, p.session.root.db["state"], "v.request_id=?", control.RequestID)
+	if err != nil {
+		return err
+	}
+	expected, err := control.digest()
+	if err != nil {
+		return err
+	}
+	actual, err := record.control.digest()
+	if err != nil || actual != expected {
+		return errors.Join(ErrIncompatible, err)
+	}
+	return nil
+}
+func (p pluginFilePresentation) saveProjection(ctx context.Context, previous, next *fileProjection) error {
+	return p.session.saveProjection(ctx, previous, next)
+}
+func (s *Session) presentationWork(ctx context.Context, directory *directoryPin) *fileMaterialization {
+	return &fileMaterialization{root: s.root, authority: pluginFilePresentation{s}, session: s, ctx: ctx, directory: directory}
+}
+
+func (r *Root) fileWriteCheckpoint(ctx context.Context, stage string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.fail != nil {
+		return r.fail(stage)
+	}
+	return nil
+}
+
+func (r *Root) publishBatchObject(ctx context.Context, owner, objectID string, body []byte) error {
+	location := "files/" + objectRelativePath(owner, objectID)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if current, err := r.read(location, int64(len(body))); err == nil {
+		if !bytes.Equal(current, body) {
+			return ErrExternal
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := r.ensureManagedObjectDirectory(owner); err != nil {
+		return err
+	}
+	return r.exclusiveWrite(location, body)
+}
+func (r *Root) originalPresentationMatches(name string, control *fileControl) (bool, error) {
+	if control == nil || control.ContentDeleted {
+		if err := r.check(name, true); err != nil {
+			return false, err
+		}
+		_, err := r.dir.Lstat(name)
+		return errors.Is(err, os.ErrNotExist), nil
+	}
+	body, err := r.read(name, control.Size)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && int64(len(body)) == control.Size && digest(body) == control.ContentHash, err
+}

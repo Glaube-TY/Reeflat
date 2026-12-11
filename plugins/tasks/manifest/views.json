@@ -1,0 +1,108 @@
+{
+  "views": [
+    {
+      "environments": {
+        "frontends": [
+          "desktop",
+          "mobile",
+          "browser-desktop",
+          "browser-mobile"
+        ]
+      },
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "en": "Tasks",
+        "zh": "任务"
+      },
+      "preferredWidth": 0.36,
+      "preferredHeight": 0.4,
+      "maxInstances": null,
+      "operations": [
+        "browse",
+        "open-task",
+        "new-task",
+        "new-series",
+        "series-actions",
+        "delete-task",
+        "series-template",
+        "future-rule",
+        "open-source-references",
+        "open-reminders",
+        "reminder-conflicts",
+        "browse-trash",
+        "restore-task",
+        "browse-stopped-series",
+        "resume-series-prompt",
+        "open-stopped-reminders"
+      ],
+      "menus": [
+        {
+          "key": "series-actions",
+          "title": {
+            "en": "Recurring…",
+            "zh": "周期操作…"
+          },
+          "operationKey": "series-actions",
+          "group": "task"
+        },
+        {
+          "key": "delete-task",
+          "title": {
+            "en": "Move to trash",
+            "zh": "移入回收站"
+          },
+          "operationKey": "delete-task",
+          "group": "task"
+        },
+        {
+          "key": "series-template",
+          "title": {
+            "en": "Future defaults",
+            "zh": "未来默认内容"
+          },
+          "operationKey": "series-template",
+          "group": "task"
+        },
+        {
+          "key": "future-rule",
+          "title": {
+            "en": "Future repeat rule",
+            "zh": "未来重复规则"
+          },
+          "operationKey": "future-rule",
+          "group": "task"
+        },
+        {
+          "key": "sources",
+          "title": {
+            "en": "Sources",
+            "zh": "来源"
+          },
+          "operationKey": "open-source-references",
+          "group": "task"
+        },
+        {
+          "key": "reminders",
+          "title": {
+            "en": "Reminders",
+            "zh": "提醒"
+          },
+          "operationKey": "open-reminders",
+          "group": "task"
+        }
+      ]
+    },
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "today",
+      "kind": "component",
+      "title": {"en": "Tasks today", "zh": "今日待办"},
+      "preferredWidth": 0.34,
+      "preferredHeight": 0.32,
+      "maxInstances": 1,
+      "operations": ["query"]
+    }
+  ],
+  "defaultViewKey": "main"
+}

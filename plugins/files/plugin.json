@@ -1,0 +1,23 @@
+{
+  "environments": {"backends":["windows"],"frontends":["desktop"],"capabilities":["system.resources.read"]},
+  "format": 1,
+  "key": "files",
+  "sdk": 1,
+  "description": {
+    "zh": "在工作区中浏览已授权的文件夹，按名称查找文件并调用系统操作。可用的本机操作随设备环境变化。",
+    "en": "Browse authorized folders, find files by name and use available system actions. Local actions depend on the device environment."
+  },
+  "name": {
+    "en": "Folders",
+    "zh": "文件夹"
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [
+    "system.resources.read",
+    "system.resources.select",
+    "system.resources.open",
+    "system.resources.context-menu"
+  ],
+  "dependencies": []
+}

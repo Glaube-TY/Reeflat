@@ -1,0 +1,12 @@
+{
+  "entitySources": [{
+    "key": "note",
+    "name": {"en": "Notes", "zh": "笔记"},
+    "intents": ["task-source", "capsule-source"],
+    "binding": {"kind": "files", "extensions": ["md"]},
+    "describeOperation": "source-describe",
+    "open": {"viewKey":"main","operationKey":"open-source-note","focus":true}
+  }],
+  "entitySourceIntents": ["task-target"],
+  "calendarSource": "calendar-items"
+}

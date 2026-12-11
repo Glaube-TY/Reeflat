@@ -1,0 +1,111 @@
+//go:build !windows
+
+package storage
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+type directoryNode struct {
+	path     string
+	file     *os.File
+	identity os.FileInfo
+}
+type directoryPin struct {
+	nodes    []directoryNode
+	writable bool
+}
+
+func pinBackupParent(path string) (*directoryPin, error) {
+	return pinDirectory(path, true)
+}
+
+func pinDirectory(path string, writable bool) (_ *directoryPin, resultErr error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil || absolute == "/" {
+		return nil, ErrUnsafePath
+	}
+	pin := &directoryPin{writable: writable}
+	defer func() {
+		if resultErr != nil {
+			pin.close()
+		}
+	}()
+	fd, err := unix.Open("/", ancestorDirectoryFlags(), 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), "/")
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	pin.nodes = append(pin.nodes, directoryNode{path: "/", file: file, identity: info})
+	current := "/"
+	parts := strings.Split(strings.TrimPrefix(absolute, "/"), "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return nil, ErrUnsafePath
+		}
+		flags := ancestorDirectoryFlags()
+		if i == len(parts)-1 {
+			flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+		}
+		fd, err = unix.Openat(int(file.Fd()), part, flags, 0)
+		if err != nil {
+			return nil, err
+		}
+		current = filepath.Join(current, part)
+		file = os.NewFile(uintptr(fd), current)
+		info, err = file.Stat()
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		pin.nodes = append(pin.nodes, directoryNode{path: current, file: file, identity: info})
+	}
+	if err := pin.verify(); err != nil {
+		return nil, err
+	}
+	return pin, nil
+}
+func (p *directoryPin) file() *os.File { return p.nodes[len(p.nodes)-1].file }
+func (p *directoryPin) verify() error {
+	if p == nil || len(p.nodes) == 0 {
+		return ErrUnsafePath
+	}
+	for _, node := range p.nodes {
+		held, err := node.file.Stat()
+		current, pathErr := os.Lstat(node.path)
+		if err != nil || pathErr != nil || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(held, node.identity) || !os.SameFile(held, current) {
+			return ErrUnsafePath
+		}
+	}
+	return nil
+}
+func (p *directoryPin) synchronize() error {
+	if !p.writable {
+		return ErrForbidden
+	}
+	if err := p.verify(); err != nil {
+		return err
+	}
+	if err := syncDirectoryHandle(p.file()); err != nil {
+		return err
+	}
+	return p.verify()
+}
+func (p *directoryPin) close() error {
+	var failures []error
+	for i := len(p.nodes) - 1; i >= 0; i-- {
+		failures = append(failures, p.nodes[i].file.Close())
+	}
+	p.nodes = nil
+	return errors.Join(failures...)
+}

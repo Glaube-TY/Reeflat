@@ -1,0 +1,443 @@
+package app.reeflat.mobile;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
+import android.os.Build;
+import androidx.webkit.WebViewCompat;
+import androidx.activity.result.ActivityResult;
+import app.reeflat.kernel.mobile.Host;
+import app.reeflat.kernel.mobile.Mobile;
+import app.reeflat.kernel.mobile.Reply;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+@CapacitorPlugin(name = "Reeflat", permissions = @Permission(alias = "notifications", strings = android.Manifest.permission.POST_NOTIFICATIONS))
+public class ReeflatPlugin extends Plugin {
+    private final ThreadPoolExecutor executor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32));
+    private final ThreadPoolExecutor preferencesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8));
+    private final ThreadPoolExecutor updatesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1));
+    private final ReeflatUpdates updates = new ReeflatUpdates();
+    private final CompletableFuture<Host> ready = new CompletableFuture<>();
+    private volatile boolean closed;
+    private ReeflatNotifications reminders;
+    private final java.util.Map<String, byte[]> documents = new java.util.HashMap<>();
+    private int documentBytes;
+
+    @PluginMethod public synchronized void renderDocument(PluginCall call) {
+        String text = call.getString("document");
+        if (closed || text == null || text.length() > 8 * 1024 * 1024 || documents.size() >= 64) { call.reject("limit_exceeded"); return; }
+        byte[] body = text.getBytes(StandardCharsets.UTF_8);
+        if (body.length > 8 * 1024 * 1024 || documentBytes + body.length > 32 * 1024 * 1024) { call.reject("limit_exceeded"); return; }
+        String id = java.util.UUID.randomUUID().toString();
+        documents.put(id, body); documentBytes += body.length;
+        JSObject result = new JSObject(); result.put("id", id); result.put("url", "https://localhost/_reeflat-view/" + id); call.resolve(result);
+    }
+
+    @PluginMethod public synchronized void releaseDocument(PluginCall call) {
+        byte[] body = documents.remove(call.getString("id", ""));
+        if (body != null) documentBytes -= body.length;
+        call.resolve();
+    }
+
+    synchronized android.webkit.WebResourceResponse document(android.net.Uri uri, boolean mainFrame) {
+        byte[] body = null;
+        if (!mainFrame && "https".equals(uri.getScheme()) && "localhost".equals(uri.getHost()) && uri.getPort() == -1 && uri.getQuery() == null)
+            body = documents.get(uri.getLastPathSegment());
+        return new android.webkit.WebResourceResponse("text/html", "UTF-8", body == null ? 404 : 200, body == null ? "Not Found" : "OK",
+            java.util.Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff", "Referrer-Policy", "no-referrer"),
+            new java.io.ByteArrayInputStream(body == null ? new byte[0] : body));
+    }
+
+    @Override public void load() {
+        reminders = new ReeflatNotifications(getContext(), () -> getActivity().runOnUiThread(() -> {
+            if (!closed) notifyListeners("notificationsChanged", new JSObject());
+        }));
+        activateNotification(getActivity().getIntent());
+        executor.execute(() -> {
+            try {
+                File root = new File(getContext().getFilesDir(), "reeflat-root").getCanonicalFile();
+                reminders.apply(new JSONObject(Mobile.applicationNotifications(getContext().getFilesDir().getCanonicalPath(), "")));
+                Host host = Mobile.openWithNotifications(root.getAbsolutePath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, new AndroidSecrets(root.exists()), reminders);
+                try { host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), "", null), ""); }
+                catch (Exception error) { ReeflatAlarmScheduler.report(error); }
+                ready.complete(host);
+            } catch (Exception error) {
+                ready.completeExceptionally(error);
+            }
+        });
+    }
+
+    private interface Request { String run(Host host) throws Exception; }
+    private void submit(PluginCall call, Request request) {
+        if (closed) { call.reject("capability_unavailable"); return; }
+        try {
+            executor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    String response = request.run(ready.get());
+                    JSObject result = new JSObject();
+                    result.put("response", response);
+                    call.resolve(result);
+                } catch (Exception error) {
+                    call.reject("capability_unavailable");
+                }
+            });
+        } catch (RejectedExecutionException error) { call.reject("limit_exceeded"); }
+    }
+
+    @PluginMethod public void invoke(PluginCall call) {
+        String request = call.getString("request");
+        if (request == null || request.getBytes(StandardCharsets.UTF_8).length > 6 * 1024 * 1024) {
+            call.reject("invalid_argument"); return;
+        }
+        if (closed) { call.reject("capability_unavailable"); return; }
+        try {
+            executor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    ready.get().dispatch(request, new Reply() {
+                        @Override public void resolve(String response) {
+                            JSObject result = new JSObject(); result.put("response", response); call.resolve(result);
+                        }
+                    });
+                } catch (Exception error) { call.reject("unknown"); }
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
+    }
+
+    @PluginMethod public void applicationLanguage(PluginCall call) {
+        if (closed) { call.reject("capability_unavailable"); return; }
+        String preference = call.getString("preference", ""), legacy = call.getString("legacy", "");
+        if (!preference.isEmpty() && !preference.equals("system") && !preference.equals("zh") && !preference.equals("en") ||
+            !legacy.isEmpty() && !legacy.equals("zh") && !legacy.equals("en") ||
+            !preference.isEmpty() && !legacy.isEmpty()) { call.reject("invalid_argument"); return; }
+        try {
+            preferencesExecutor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    String selected = Mobile.applicationLanguage(getContext().getFilesDir().getCanonicalPath(), preference, legacy);
+                    JSObject result = new JSObject();
+                    result.put("preference", selected);
+                    result.put("languages", android.os.LocaleList.getDefault().toLanguageTags());
+                    call.resolve(result);
+                } catch (Exception error) { call.reject("application_settings_unavailable"); }
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
+    }
+
+    @PluginMethod public void applicationAppearanceMode(PluginCall call) {
+        if (closed) { call.reject("capability_unavailable"); return; }
+        String mode = call.getString("mode", "");
+        if (call.getData().has("mode") && !mode.equals("system") && !mode.equals("light") && !mode.equals("dark")) {
+            call.reject("invalid_argument");
+            return;
+        }
+        try {
+            preferencesExecutor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    String selected = Mobile.applicationAppearanceMode(getContext().getFilesDir().getCanonicalPath(), mode);
+                    JSObject result = new JSObject();
+                    result.put("mode", selected);
+                    call.resolve(result);
+                } catch (Exception error) { call.reject("application_settings_unavailable"); }
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
+    }
+
+    @PluginMethod public void applicationNotifications(PluginCall call) {
+        if (closed || reminders == null) { call.reject("capability_unavailable"); return; }
+        String state = call.getString("state");
+        Boolean enabled = call.getBoolean("enabled");
+        Boolean preview = call.getBoolean("showPreview");
+        boolean changing = state != null || enabled != null || preview != null;
+        if (changing && (state == null || enabled == null || preview == null)) { call.reject("invalid_argument"); return; }
+        try {
+            preferencesExecutor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    if (changing) reminders.suspendPolicy();
+                    String input = changing ? new JSObject().put("state", state).put("enabled", enabled).put("showPreview", preview).toString() : "";
+                    JSObject policy = new JSObject(ready.get().applicationNotifications(input));
+                    reminders.apply(policy);
+                    if (changing) ready.get().refreshNotificationAlarms();
+                    JSONObject alarms = new JSONObject(reminders.alarmStatus());
+                    policy.put("permissionState", reminders.permission());
+                    policy.put("backgroundMode", alarms.optString("backgroundMode", "while-running"));
+                    policy.put("exactAlarmState", alarms.optString("exactAlarmState", "not-applicable"));
+                    policy.put("backgroundPlanExpired", alarms.optBoolean("backgroundPlanExpired"));
+                    call.resolve(policy);
+                    if (changing && enabled && reminders.permission().equals("denied") && Build.VERSION.SDK_INT >= 33) {
+                        notifyListeners("notificationsChanged", new JSObject());
+                    }
+                } catch (Exception error) {
+                    if (changing) {
+                        try {
+                            reminders.apply(new JSONObject(ready.get().applicationNotifications("")));
+                            ready.get().refreshNotificationAlarms();
+                        } catch (Exception unreadable) { ReeflatAlarmScheduler.report(unreadable); }
+                    }
+                    String reason = error.getMessage();
+                    call.reject("conflict".equals(reason) ? "conflict" : "application_settings_unavailable");
+                }
+            });
+        } catch (RejectedExecutionException error) { call.reject("limit_exceeded"); }
+    }
+
+    @PluginMethod public void requestNotificationPermission(PluginCall call) {
+        if (reminders == null || closed) { call.reject("capability_unavailable"); return; }
+        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "notificationPermissionResult");
+        } else {
+            notificationPermissionResult(call);
+        }
+    }
+
+    @PermissionCallback private void notificationPermissionResult(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("permissionState", reminders.permission());
+        call.resolve(result);
+        notifyListeners("notificationsChanged", result);
+    }
+
+    @PluginMethod public void openNotificationSettings(PluginCall call) {
+        Intent intent = Build.VERSION.SDK_INT >= 26
+            ? new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getContext().getPackageName())
+            : new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", getContext().getPackageName(), null));
+        getActivity().runOnUiThread(() -> {
+            try { getActivity().startActivity(intent); call.resolve(); }
+            catch (RuntimeException error) { call.reject("capability_unavailable"); }
+        });
+    }
+
+    @PluginMethod public void openExactAlarmSettings(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 31 || closed) { call.reject("capability_unavailable"); return; }
+        Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+            Uri.fromParts("package", getContext().getPackageName(), null));
+        getActivity().runOnUiThread(() -> {
+            try { getActivity().startActivity(intent); call.resolve(); }
+            catch (RuntimeException error) { call.reject("capability_unavailable"); }
+        });
+    }
+
+    private void restoreAlarms(String token) {
+        ready.thenAccept(host -> {
+            if (closed) return;
+            try {
+                preferencesExecutor.execute(() -> {
+                    if (closed) return;
+                    boolean resume = token.isEmpty();
+                    boolean restored = false;
+                    long observedAt = System.currentTimeMillis();
+                    try {
+                        host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), token, resume ? reminders : null), token);
+                        restored = true;
+                        if (resume) ReeflatAlarmScheduler.acknowledge(getContext(), observedAt);
+                    } catch (Exception error) { ReeflatAlarmScheduler.report(error); }
+                    if (resume) {
+                        ReeflatAlarmScheduler.finishHandoff(reminders, restored);
+                        ReeflatAlarmScheduler.rearm(getContext());
+                    }
+                    host.refreshNotificationAlarms();
+                    getActivity().runOnUiThread(() -> {
+                        if (closed) return;
+                        if (!token.isEmpty()) {
+                            JSObject activation = new JSObject();
+                            activation.put("token", token);
+                            notifyListeners("notificationActivate", activation, true);
+                        }
+                        notifyListeners("notificationsChanged", new JSObject());
+                    });
+                });
+            } catch (RejectedExecutionException ignored) {
+                if (!closed) ReeflatAlarmScheduler.report(ignored);
+            }
+        });
+    }
+
+    private void activateNotification(Intent intent) {
+        if (intent == null || !ReeflatNotifications.OPEN.equals(intent.getAction())) return;
+        String token = intent.getStringExtra(ReeflatNotifications.TOKEN);
+        intent.removeExtra(ReeflatNotifications.TOKEN);
+        if (token != null && token.matches("[A-Za-z0-9_-]{32}")) restoreAlarms(token);
+    }
+
+    @Override protected void handleOnNewIntent(Intent intent) { activateNotification(intent); }
+
+    @Override protected void handleOnResume() {
+        ReeflatAlarmScheduler.resume(reminders);
+        restoreAlarms("");
+    }
+
+    @Override protected void handleOnPause() {
+        ReeflatAlarmScheduler.pause(reminders);
+    }
+
+    @PluginMethod public void applicationDiagnostics(PluginCall call) {
+        android.content.pm.PackageInfo provider = WebViewCompat.getCurrentWebViewPackage(getContext());
+        JSObject result = new JSObject();
+        result.put("system", Build.VERSION.RELEASE);
+        try { result.put("version", getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0).versionName); }
+        catch (android.content.pm.PackageManager.NameNotFoundException error) { call.reject("capability_unavailable"); return; }
+        result.put("kernelVersion", Mobile.applicationVersion());
+        if (provider != null && WebViewGate.isSupported(provider.versionName)) {
+            result.put("webViewPackage", provider.packageName);
+            result.put("webViewVersion", provider.versionName);
+        }
+        call.resolve(result);
+    }
+
+    @PluginMethod public void applicationUpdate(PluginCall call) {
+        String action = call.getString("action", "");
+        if (closed) { call.reject("update_unavailable"); return; }
+        try {
+            updatesExecutor.execute(() -> {
+                if (closed) { call.reject("update_unavailable"); return; }
+                try {
+                    if ("check".equals(action)) {
+                        call.resolve(updates.check(getContext()));
+                    } else if ("download".equals(action)) {
+                        updates.download(getContext());
+                        call.resolve();
+                    } else if ("install".equals(action)) {
+                        Activity activity = getActivity();
+                        Intent intent = updates.installation(activity);
+                        activity.runOnUiThread(() -> {
+                            if (closed) { call.reject("update_unavailable"); return; }
+                            try {
+                                activity.startActivity(intent);
+                                JSObject reply = new JSObject();
+                                reply.put("permission", android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction()));
+                                call.resolve(reply);
+                            } catch (RuntimeException error) {
+                                call.reject("update_unavailable");
+                            }
+                        });
+                    } else {
+                        call.reject("update_unavailable");
+                    }
+                } catch (Exception error) {
+                    call.reject("download".equals(action) ? "update_download_failed" : "update_unavailable");
+                }
+            });
+        } catch (RejectedExecutionException error) { call.reject("busy"); }
+    }
+
+    @PluginMethod public void copyApplicationDiagnostics(PluginCall call) {
+        String summary = call.getString("text");
+        if (closed || summary == null || summary.isEmpty() || summary.length() > 4096 || summary.indexOf('\0') >= 0) {
+            call.reject("invalid_argument"); return;
+        }
+        getBridge().executeOnMainThread(() -> {
+            ClipboardManager clipboard = getContext().getSystemService(ClipboardManager.class);
+            if (clipboard == null || !getActivity().hasWindowFocus()) { call.reject("clipboard_unavailable"); return; }
+            try {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Reeflat", summary));
+                call.resolve();
+            } catch (RuntimeException error) { call.reject("clipboard_unavailable"); }
+        });
+    }
+
+    @PluginMethod public void setSurfaceBackground(PluginCall call) {
+        Integer rgb = call.getInt("rgb");
+        if (rgb == null || rgb < 0 || rgb > 0xFFFFFF) { call.reject("invalid_argument"); return; }
+        getBridge().executeOnMainThread(() -> {
+            int color = 0xFF000000 | rgb;
+            getBridge().getWebView().setBackgroundColor(color);
+            getActivity().getWindow().setBackgroundDrawable(new ColorDrawable(color));
+            call.resolve();
+        });
+    }
+
+
+    @PluginMethod public void openLink(PluginCall call) {
+        String uri = call.getString("uri");
+        try {
+            if (uri == null || uri.length() > 4096) throw new IllegalArgumentException();
+            java.net.URI parsed = new java.net.URI(uri);
+            if ((!"https".equals(parsed.getScheme()) && !"http".equals(parsed.getScheme())) || parsed.getHost() == null || parsed.getRawUserInfo() != null) throw new IllegalArgumentException();
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(uri));
+            intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (Exception error) { call.reject("capability_unavailable"); }
+    }
+
+    @PluginMethod public void finish(PluginCall call) {
+        getActivity().runOnUiThread(() -> { call.resolve(); getActivity().finish(); });
+    }
+
+    @PluginMethod public void saveAttachment(PluginCall call) {
+        String name = call.getString("name"), content = call.getString("contentBase64");
+        if (closed || name == null || name.isBlank() || name.length() > 120 || name.endsWith(".") || name.endsWith(" ") ||
+            name.codePoints().anyMatch(c -> c < 32 || "/\\:*?\"<>|".indexOf(c) >= 0) ||
+            content == null || content.isEmpty() || content.length() > ((1024 * 1024 + 2) / 3) * 4) {
+            call.reject("invalid_argument"); return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, name);
+        try { startActivityForResult(call, intent, "saveDocumentResult"); }
+        catch (Exception error) { call.reject("capability_unavailable"); }
+    }
+
+    @ActivityCallback private void saveDocumentResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK) {
+            JSObject reply = new JSObject(); reply.put("saved", false); call.resolve(reply); return;
+        }
+        Uri uri = result.getData() == null ? null : result.getData().getData();
+        if (closed || uri == null || !"content".equals(uri.getScheme())) { call.reject("invalid_argument"); return; }
+        try {
+            executor.execute(() -> {
+                byte[] bytes;
+                try {
+                    bytes = android.util.Base64.decode(call.getString("contentBase64", ""), android.util.Base64.NO_WRAP);
+                } catch (IllegalArgumentException error) { call.reject("invalid_argument"); return; }
+                if (bytes.length == 0 || bytes.length > 1024 * 1024) { call.reject("body_too_large"); return; }
+                try (OutputStream stream = getContext().getContentResolver().openOutputStream(uri, "wt")) {
+                    if (stream == null) { call.reject("capability_unavailable"); return; }
+                    stream.write(bytes);
+                } catch (Exception error) { call.reject("write_failed"); return; }
+                JSObject reply = new JSObject(); reply.put("saved", true); call.resolve(reply);
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
+    }
+
+    @Override protected void handleOnDestroy() {
+        closed = true;
+        preferencesExecutor.shutdownNow();
+        updatesExecutor.shutdownNow();
+        if (reminders != null) {
+            ReeflatAlarmScheduler.pause(reminders);
+            reminders.pause(true);
+        }
+        synchronized (this) { documents.clear(); documentBytes = 0; }
+        ready.whenComplete((host, error) -> {
+            new Thread(() -> {
+                try { if (host != null) host.close(); }
+                catch (Exception ignored) { android.util.Log.e("Reeflat", "Kernel shutdown could not be confirmed"); }
+                finally { executor.shutdownNow(); }
+            }, "ReeflatShutdown").start();
+        });
+        super.handleOnDestroy();
+    }
+}

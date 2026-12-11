@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "key": "accounting",
+  "name": {
+    "zh": "记账",
+    "en": "Accounting"
+  },
+  "description": {
+    "zh": "记录收支、转账与退款。管理对账、周期账单和预算。",
+    "en": "Record spending, transfers, and refunds. Reconcile accounts and manage recurring bills and budgets."
+  },
+  "sdk": 1,
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [
+    "files.own.read",
+    "files.own.write"
+  ],
+  "dependencies": [],
+  "files": {}
+}

@@ -1,0 +1,31 @@
+{
+  "storage": {
+    "format": 1,
+    "types": [
+      {
+        "key": "shortcut",
+        "idKey": "shortcutId",
+        "fields": {
+          "title": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "kindKey": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "target": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        }
+      }
+    ]
+  }
+}

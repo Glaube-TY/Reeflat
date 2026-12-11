@@ -1,0 +1,266 @@
+.tasks-view {height:100%;min-height:0;min-width:0;display:flex;overflow:hidden;container-type:inline-size;container-name:tasks;}
+.tasks-sidebar {position:relative;flex:0 0 clamp(120px,var(--rf-tasks-sidebar-width),45%);min-width:0;display:flex;flex-direction:column;background:var(--rf-surface);border-inline-end:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);padding:calc(var(--rf-space) * 3);}
+.tasks-sidebar-tools {display:flex;flex:none;align-items:center;gap:var(--rf-space);margin-block-end:calc(var(--rf-space) * 2);}
+.tasks-sidebar-tools .tasks-sidebar-new {flex:1;min-width:0;justify-content:flex-start;gap:calc(var(--rf-space) * 2);border:0;background:var(--rf-accent-soft);color:var(--rf-accent);font-weight:var(--rf-type-weight-medium);}
+.tasks-sidebar-new > span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.tasks-sidebar-tools .tasks-sidebar-new:enabled:hover {background:var(--rf-surface-selected);color:var(--rf-accent);}
+.tasks-icon {display:inline-grid;place-items:center;flex:none;width:var(--rf-control-height);height:var(--rf-control-height);min-height:0;padding:var(--rf-space);border:0;background:transparent;color:var(--rf-text-secondary);}
+.tasks-search {display:flex;align-items:center;gap:calc(var(--rf-space) * 1.5);padding-inline:calc(var(--rf-space) * 2.5);background:var(--rf-surface-soft);border:var(--rf-input-border-width) var(--rf-input-border-style) transparent;border-radius:var(--rf-input-radius);color:var(--rf-text-muted);margin-block-end:calc(var(--rf-space) * 3);}
+.tasks-search:focus-within {background:var(--rf-input-bg);border-color:var(--rf-input-focus-border);}
+.tasks-search input {width:100%;border:0;padding-inline:0;background:transparent;box-shadow:none;}
+.tasks-sidebar nav {display:flex;flex-direction:column;gap:var(--rf-space);overflow:auto;min-height:0;}
+.tasks-sidebar nav button,.tasks-sidebar-bottom button {display:flex;align-items:center;justify-content:flex-start;gap:calc(var(--rf-space) * 2);width:100%;min-width:0;text-align:start;padding:calc(var(--rf-space) * 1.5) calc(var(--rf-space) * 2);border:0;background:transparent;}
+.tasks-sidebar-bottom button {color:var(--rf-text-muted);}
+.tasks-sidebar-bottom button:hover {color:var(--rf-text-secondary);}
+.tasks-sidebar button[aria-current=page] {background:var(--rf-row-selected-bg);color:var(--rf-accent);}
+.tasks-sidebar nav button span,.tasks-sidebar-bottom button span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.tasks-sidebar-bottom {margin-block-start:auto;padding-block-start:calc(var(--rf-space) * 2);border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);}
+.tasks-main {container-type:inline-size;container-name:task-content;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--rf-surface);}
+.tasks-header {display:flex;align-items:center;gap:var(--rf-space);flex:none;padding:calc(var(--rf-space) * 3) calc(var(--rf-space) * 4);}
+.tasks-header h2 {margin:0;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--rf-type-size-title);font-weight:var(--rf-type-weight-strong);}
+.tasks-scroll {flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 calc(var(--rf-space) * 4);}
+.tasks-scroll[hidden] {display:none;}
+.tasks-list {list-style:none;padding:0;margin:0;}
+.tasks-row {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);min-width:0;min-height:var(--rf-task-row-height);padding:var(--rf-space) calc(var(--rf-space) * 2);border-radius:var(--rf-radius);}
+.tasks-row:hover {background:var(--rf-row-hover-bg);}
+.tasks-row[data-selected] {background:color-mix(in srgb,var(--rf-row-selected-bg) 72%,var(--rf-surface));}
+.tasks-subtasks input[type=checkbox] {--rf-choice-size:var(--rf-checklist-marker-size);}
+.tasks-entry {display:flex;align-items:center;justify-content:flex-start;flex:1;min-width:0;text-align:start;padding:var(--rf-space) 0;border:0;border-radius:0;background:transparent;color:var(--rf-text);min-height:0;}
+.tasks-row .tasks-entry:is(:hover,:active) {background:transparent;box-shadow:none;}
+.tasks-entry {gap:calc(var(--rf-space) * 2);}
+.tasks-entry-title {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.tasks-check-target {display:inline-grid;flex:none;place-items:center;}
+.tasks-check-target:has(input:enabled) {cursor:pointer;}
+.tasks-row[data-completed] .tasks-entry {text-decoration:var(--rf-checklist-completed-decoration);color:var(--rf-text-muted);}
+.tasks-row .tasks-more {width:28px;height:28px;border:0;background:transparent;box-shadow:none;}
+.tasks-row .tasks-more:enabled:is(:hover,[aria-expanded=true]) {color:var(--rf-text);border:0;background:transparent;box-shadow:none;}
+@media (hover:hover) and (pointer:fine) {
+ .tasks-row {position:relative;}
+ .tasks-entry-title {mask-image:linear-gradient(to right,#000 calc(100% - 38px),transparent calc(100% - 6px));mask-size:calc(100% + 38px) 100%;mask-position:left center;mask-repeat:no-repeat;transition:mask-position var(--rf-motion-fast) var(--rf-motion-easing);}
+ .tasks-row .tasks-more {position:absolute;inset-inline-end:calc(var(--rf-space) * 2);inset-block-start:50%;translate:6px -50%;opacity:0;pointer-events:none;transition:opacity var(--rf-motion-fast) var(--rf-motion-easing),translate var(--rf-motion-fast) var(--rf-motion-easing);}
+ .tasks-row :is(.tasks-date,.tasks-row-tag,.tasks-recurring) {transition:translate var(--rf-motion-fast) var(--rf-motion-easing);}
+ .tasks-row:is(:hover,:focus-within,:has(.tasks-more[aria-expanded=true])) .tasks-entry-title {mask-position:right center;}
+ .tasks-row:is(:hover,:focus-within,:has(.tasks-more[aria-expanded=true])) :is(.tasks-date,.tasks-row-tag,.tasks-recurring) {translate:-32px 0;}
+ .tasks-row:is(:hover,:focus-within,:has(.tasks-more[aria-expanded=true])) .tasks-more {translate:0 -50%;opacity:1;pointer-events:auto;}
+ @media (prefers-reduced-motion:reduce) {
+  .tasks-entry-title,.tasks-row :is(.tasks-more,.tasks-date,.tasks-row-tag,.tasks-recurring) {transition:none;}
+  .tasks-row .tasks-more {translate:0 -50%;}
+ }
+}
+@media (hover:none),(pointer:coarse) {
+ .tasks-row .tasks-more {width:var(--rf-control-hit-size);height:var(--rf-control-hit-size);}
+}
+.tasks-date {display:flex;align-items:center;gap:var(--rf-space);flex:none;white-space:nowrap;font-size:var(--rf-type-size-small);color:var(--rf-text-muted);font-variant-numeric:tabular-nums;}
+.tasks-recurring,.tasks-priority {display:inline-flex;align-items:center;flex:none;}
+.tasks-recurring {color:var(--rf-text-muted);}
+.tasks-recurring .rf-icon,.tasks-priority .rf-icon {width:var(--rf-type-size-label);height:var(--rf-type-size-label);}
+.tasks-quick-create {flex:none;display:flex;align-items:center;gap:calc(var(--rf-space) * 2);padding:calc(var(--rf-space) * 2.5) calc(var(--rf-space) * 4);border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);background:var(--rf-surface);}
+.tasks-quick-create input {flex:1;min-width:0;min-height:var(--rf-control-height);padding-inline:calc(var(--rf-space) * 3);border:var(--rf-input-border-width) var(--rf-input-border-style) transparent;border-radius:var(--rf-menu-radius);background:var(--rf-surface-soft);box-shadow:none;}
+.tasks-quick-create input:focus {border-color:var(--rf-input-focus-border);background:var(--rf-input-bg);}
+.tasks-quick-create > .tasks-add-submit {width:var(--rf-control-height);height:var(--rf-control-height);min-height:var(--rf-control-height);padding:0;border:0;border-radius:var(--rf-menu-radius);background:var(--rf-accent-soft);color:var(--rf-accent);}
+.tasks-quick-create > .tasks-add-submit:enabled {background:var(--rf-primary-bg);color:var(--rf-primary-fg);}
+@media (hover:hover) {
+ .tasks-quick-create > .tasks-add-submit:enabled:hover {background:var(--rf-primary-hover);}
+}
+.tasks-quick-create > .tasks-add-submit:enabled:active {background:var(--rf-primary-active);}
+.tasks-empty {padding:calc(var(--rf-space) * 3) 0;color:var(--rf-text-muted);}
+.tasks-sentinel {display:flex;justify-content:center;min-height:var(--rf-space);padding-block:var(--rf-space);}
+.tasks-error {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);flex-wrap:wrap;color:var(--rf-danger);padding:calc(var(--rf-space) * 2) calc(var(--rf-space) * 4);font-size:var(--rf-type-size-small);}
+.tasks-details {flex:1;min-height:0;overflow:auto;padding:0 calc(var(--rf-space) * 6) calc(var(--rf-space) * 5);max-width:100%;}
+.tasks-detail-title-field {flex:1;min-width:0;}
+@supports not (field-sizing:content) {
+ .tasks-detail-title-field {display:grid;grid-template-columns:minmax(0,1fr);}
+ .tasks-detail-title-field::after,.tasks-detail-title-field > textarea {grid-area:1/1;}
+ .tasks-detail-title-field::after {content:attr(data-title) ' ';visibility:hidden;white-space:pre-wrap;overflow-wrap:anywhere;font-weight:var(--rf-type-weight-strong);}
+}
+.tasks-detail-title {flex:1;width:100%;min-width:0;min-block-size:1lh;field-sizing:content;resize:none;overflow:hidden;overflow-wrap:anywhere;font-weight:var(--rf-type-weight-strong);line-height:var(--rf-type-heading-line-height);padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;}
+
+.tasks-reminder-items {display:flex;flex-direction:column;gap:calc(var(--rf-space) * 2);}
+.tasks-reminder-row {display:flex;align-items:center;gap:var(--rf-space);padding-block:var(--rf-space);}
+.tasks-reminder-row select {flex:1;min-width:0;}
+.tasks-save-state,.tasks-muted {font-size:var(--rf-type-size-small);color:var(--rf-text-muted);}
+@container tasks (max-width:600px) {
+ .tasks-sidebar {display:none;}
+ .tasks-view[data-navigation] .tasks-sidebar {display:flex;flex-basis:100%;border-inline-end:0;}
+ .tasks-view[data-navigation] .tasks-main {display:none;}
+ .tasks-sidebar [data-rf-ui=sidebar-resize] {display:none;}
+ .tasks-sidebar-new {min-height:var(--rf-control-hit-size);}
+ .tasks-header {padding:0 calc(var(--rf-space) * 2);}
+ .tasks-header h2 {font-size:var(--rf-type-size-heading);}
+ .tasks-scroll {padding-inline:calc(var(--rf-space) * 2);padding-block-end:calc(var(--rf-space) * 6);}
+ .tasks-row {min-height:var(--rf-control-hit-size);gap:0;padding:0;}
+ .tasks-entry {min-height:var(--rf-control-hit-size);padding-inline-end:var(--rf-space);}
+ .tasks-check-target {min-width:var(--rf-control-hit-size);min-height:var(--rf-control-hit-size);}
+ .tasks-time {display:none;}
+ .tasks-quick-create {padding-inline:calc(var(--rf-space) * 3);}
+ .tasks-quick-create input {min-height:var(--rf-control-hit-size);}
+ .tasks-quick-create > .tasks-add-submit {width:var(--rf-control-hit-size);height:var(--rf-control-hit-size);min-height:var(--rf-control-hit-size);}
+ .tasks-details {padding:0 calc(var(--rf-space) * 3) calc(var(--rf-space) * 3);}
+ .tasks-reminder-row {flex-wrap:wrap;}
+ .tasks-reminder-row select {flex-basis:35%;}
+}
+
+.tasks-panes {flex:1;min-height:0;display:flex;}
+.tasks-list-pane {flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;}
+.tasks-detail-pane {container-type:inline-size;container-name:task-detail;flex:0 0 clamp(360px,50%,var(--rf-task-detail-width));min-width:0;min-height:0;display:flex;flex-direction:column;border-inline-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);}
+.tasks-detail-header {padding-block:calc(var(--rf-space) * 2);}
+.tasks-detail-header>span {flex:1;}
+.tasks-detail-back {display:none;}
+.tasks-detail-pane:focus,.tasks-list-heading:focus {outline:none;}
+.tasks-compact-back {display:none;}
+@container task-content (max-width:719px) {
+ .tasks-panes[data-selected] .tasks-list-pane {display:none;}
+ .tasks-detail-pane {flex:1;border-inline-start:0;}
+ .tasks-detail-back {display:inline-grid;}
+ .tasks-detail-close {display:none;}
+}
+@container task-detail (max-width:480px) {
+ .tasks-reminder-row {flex-wrap:wrap;}
+ .tasks-reminder-row select {flex-basis:35%;}
+}
+@container tasks (max-width:600px) { .tasks-compact-back {display:inline-grid;} }
+
+.tasks-organizations {flex:1;min-height:0;overflow:auto;padding-block:calc(var(--rf-space) * 3);}
+.tasks-organizations>div {margin-block-end:calc(var(--rf-space) * 4);}
+.tasks-nav-heading {display:flex;align-items:center;gap:var(--rf-space);padding-inline:calc(var(--rf-space) * 2);color:var(--rf-text-muted);font-size:var(--rf-type-size-small);}
+.tasks-nav-heading>span {flex:1;}
+.tasks-nav-heading button {display:inline-grid;place-items:center;padding:var(--rf-space);border:0;background:transparent;min-height:0;color:var(--rf-text-muted);}
+.tasks-nav-heading .rf-icon {width:14px;height:14px;}
+.tasks-organizations>div>button {display:flex;align-items:center;justify-content:flex-start;gap:calc(var(--rf-space) * 2);width:100%;text-align:start;padding:calc(var(--rf-space) * 1.5) calc(var(--rf-space) * 2);border:0;background:transparent;}
+.tasks-organizations>div>button>span:last-child {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.tasks-organization-icon {display:inline-flex;flex:none;color:var(--rf-text-secondary);}
+.tasks-header>button[data-rf-command],.tasks-header>button[aria-haspopup=dialog] {display:grid;place-items:center;min-width:var(--rf-control-height-sm);width:var(--rf-control-height-sm);padding:var(--rf-space);border:0;background:transparent;color:var(--rf-text-secondary);}
+.tasks-row .tasks-row-tag[data-rf-ui=tag] {--rf-tag-tint:12%;max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;color:var(--rf-text-secondary);}
+
+.tasks-parent {display:flex;align-items:center;justify-content:space-between;gap:var(--rf-space);}
+.tasks-parent>button {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:var(--rf-space);}
+.tasks-parent>button[aria-haspopup]:not(:only-child) {margin-inline-start:auto;}
+.tasks-options>.tasks-parent>button:only-child {flex:1;justify-content:flex-start;}
+.tasks-body {padding-block:var(--rf-space) calc(var(--rf-space) * 3);}
+
+.tasks-body-editor {min-height:var(--rf-task-body-height);}
+.tasks-body-editor .rf-markdown-editor .cm-content,.tasks-body-editor .rf-markdown-preview>.rf-markdown-preview-content {padding:calc(var(--rf-space) * 2) 0 calc(var(--rf-space) * 6);}
+.tasks-subtasks,.tasks-history {padding-block:calc(var(--rf-space) * 2);border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-row-border);}
+.tasks-subtasks summary,.tasks-history summary {cursor:pointer;color:var(--rf-text-secondary);padding-block:calc(var(--rf-space) * 2);}
+.tasks-subtasks summary span {font-size:var(--rf-type-size-small);color:var(--rf-text-muted);font-variant-numeric:tabular-nums;}
+.tasks-subtasks ul,.tasks-history ul,.tasks-resources ul,.tasks-parent-picker ul,.tasks-organization-manager ul {list-style:none;padding:0;margin:0;}
+.tasks-subtasks li,.tasks-history li,.tasks-resources li {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);padding-block:var(--rf-space);}
+.tasks-subtasks li>button {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0;text-align:start;}
+.tasks-subtasks [data-completed] {text-decoration:var(--rf-checklist-completed-decoration);color:var(--rf-text-muted);}
+.tasks-subtasks input:not([type=checkbox]) {width:100%;margin-block:var(--rf-space);}
+.tasks-history li {font-size:var(--rf-type-size-small);color:var(--rf-text-secondary);flex-wrap:wrap;}
+.tasks-history li>button {margin-inline-start:auto;}
+.tasks-filter-panel>header {display:flex;justify-content:space-between;align-items:center;gap:calc(var(--rf-space) * 2);}
+.tasks-filter-panel h2 {margin:0;font-size:var(--rf-type-size-heading);}
+.tasks-filter-panel h2:focus {outline:none;}
+.tasks-menu-label {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);min-width:0;}
+.tasks-menu-label>[data-rf-part=icon] {flex:none;color:var(--rf-text-secondary);}
+.tasks-filter-field {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:center;gap:calc(var(--rf-space) * 2);padding-block:var(--rf-space);}
+.tasks-filter-field :is(select,input) {width:100%;min-width:0;}
+.tasks-filter-sort {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--rf-space);align-items:center;}
+.tasks-filter-sort>button {color:var(--rf-text-secondary);}
+.tasks-filter-sort>button[aria-pressed=true]>[data-rf-part=icon] {transform:scaleY(-1);}
+.tasks-filter-panel details {border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-row-border);}
+:is(.tasks-filter-panel,.tasks-history) summary {display:flex;align-items:center;justify-content:space-between;gap:calc(var(--rf-space) * 2);min-height:var(--rf-control-height);cursor:pointer;list-style:none;}
+:is(.tasks-filter-panel,.tasks-history) summary::-webkit-details-marker {display:none;}
+:is(.tasks-filter-panel,.tasks-history) summary>[data-rf-part=icon] {flex:none;}
+.tasks-filter-panel summary small {color:var(--rf-text-muted);}
+:is(.tasks-filter-panel,.tasks-options) details[open]>summary>[data-rf-part=icon] {transform:rotate(180deg);}
+.tasks-options .tasks-history>summary {padding-inline:var(--rf-control-padding-x);}
+.tasks-filter-panel form {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);padding-block:var(--rf-space) calc(var(--rf-space) * 2);}
+.tasks-filter-panel form input {flex:1;min-width:0;}
+.tasks-organization-manager h2 {margin-block:0 calc(var(--rf-space) * 3);font-size:var(--rf-type-size-title);}
+[data-rf-position=bottom] :is(.tasks-filter-panel,.tasks-options,.tasks-schedule-editor,.tasks-reminder-editor,.tasks-location-editor,.tasks-tag-picker,.tasks-priority-editor) {
+ font-size:var(--rf-type-size-label);
+}
+[data-rf-position=bottom] .tasks-filter-panel :is(summary,select,input,button:not([data-rf-variant=text])) {min-height:var(--rf-control-hit-size);}
+[data-rf-position=bottom] .tasks-filter-panel .tasks-filter-field {padding-block:0;min-height:var(--rf-control-hit-size);}
+[data-rf-position=bottom] .tasks-filter-field :is(select,input) {background-color:transparent;border-color:transparent;box-shadow:none;}
+[data-rf-position=bottom] .tasks-filter-field :is(select,input):focus-visible {border-color:var(--rf-input-focus-border);}
+.tasks-filter-date {position:relative;min-width:0;}
+.tasks-filter-date input {display:block;}
+.tasks-filter-date>span {display:none;}
+[data-rf-position=bottom] .tasks-filter-date:not(:has(:focus-visible))>span {
+ position:absolute;inset-block:0;inset-inline-start:calc(var(--rf-control-padding-x) + var(--rf-input-border-width));display:grid;align-items:center;
+ color:var(--rf-text-muted);pointer-events:none;
+}
+[data-rf-position=bottom] .tasks-filter-date:has(>span) input:not(:focus-visible)::-webkit-datetime-edit {visibility:hidden;}
+[data-rf-position=bottom] .tasks-filter-panel>button {min-height:var(--rf-control-hit-size);}
+[data-rf-position=bottom] .tasks-filter-panel button[data-rf-size=icon] {--rf-icon-button-size:var(--rf-mobile-page-control-size);}
+[data-rf-position=bottom] :is(.tasks-option-actions>button,.tasks-options .tasks-parent>button,.tasks-options .tasks-history>summary,.tasks-priority-editor [data-rf-ui=check-label]) {min-height:var(--rf-control-hit-size);}
+.tasks-view :is(button,summary)[data-rf-pressed]:not(:disabled),
+:is(.tasks-filter-panel,.tasks-options) :is(button,summary)[data-rf-pressed]:not(:disabled) {background:var(--rf-button-active-bg);}
+:is(.tasks-header,.tasks-quick-create,.tasks-filter-panel) :is(button,summary) {-webkit-tap-highlight-color:transparent;}
+.tasks-organization-manager li {display:flex;align-items:center;gap:var(--rf-space);padding-block:var(--rf-space);}
+.tasks-organization-manager li input:not([type=color]) {flex:1;min-width:0;}
+.tasks-organization-manager li input[type=color] {flex:none;width:32px;min-width:0;padding:2px;}
+.tasks-organization-manager form {display:flex;flex-wrap:wrap;gap:var(--rf-space);padding-block:calc(var(--rf-space) * 3);}
+.tasks-organization-manager form input {flex:1;min-width:160px;}
+.tasks-tag-picker {display:flex;flex-direction:column;gap:calc(var(--rf-space) * 3);}
+.tasks-tag-picker label {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);min-height:var(--rf-control-height-sm);}
+.tasks-batch {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);flex-wrap:wrap;padding:calc(var(--rf-space) * 2) calc(var(--rf-space) * 4);background:var(--rf-surface-muted);font-size:var(--rf-type-size-small);}
+.tasks-batch button {display:flex;align-items:center;gap:var(--rf-space);}
+.tasks-group-title {padding-block:calc(var(--rf-space) * 4) var(--rf-space);font-size:var(--rf-type-size-small);color:var(--rf-text-secondary);font-weight:var(--rf-type-weight-strong);}
+
+@container tasks (max-width:600px) { .tasks-row-tag {display:none;} .tasks-batch {padding-inline:calc(var(--rf-space) * 2);} }
+
+.tasks-row:has(.tasks-group-title) {flex-wrap:wrap;}
+.tasks-group-title {flex-basis:100%;}
+
+.tasks-body-editor .rf-markdown-preview-content h1,.tasks-body-editor .rf-markdown-editor[data-mode=live] .rf-markdown-heading1 {font-size:var(--rf-type-size-title);}
+
+.tasks-detail-title-row {display:flex;align-items:flex-start;gap:calc(var(--rf-space) * 2);font-size:var(--rf-type-size-display);line-height:var(--rf-type-heading-line-height);}
+.tasks-detail-title-row>.tasks-check-target {align-items:start;padding-block-start:calc((1lh - var(--rf-choice-size)) / 2);}
+.tasks-task-organization,.tasks-detail-summary {display:flex;align-items:center;flex-wrap:wrap;gap:var(--rf-space);margin-block-start:calc(var(--rf-space) * 2);}
+.tasks-task-organization>button,.tasks-detail-summary button {display:inline-flex;align-items:center;justify-content:flex-start;gap:var(--rf-space);min-width:0;max-width:100%;text-align:start;}
+.tasks-task-organization>button>span {overflow-wrap:anywhere;}
+.tasks-detail-summary>button:first-child {white-space:normal;}
+.tasks-schedule-values {display:flex;flex-wrap:wrap;column-gap:calc(var(--rf-space) * 3);row-gap:var(--rf-space);}
+.tasks-schedule-values>span {white-space:nowrap;}
+.tasks-priority {gap:var(--rf-space);}
+.tasks-reminders {display:contents;}
+.tasks-reminders>p {flex-basis:100%;}
+.tasks-schedule-editor,.tasks-location-editor,.tasks-reminder-editor,.tasks-options {display:flex;flex-direction:column;gap:calc(var(--rf-space) * 3);}
+.tasks-schedule-editor label,.tasks-location-editor label {display:flex;flex-direction:column;gap:var(--rf-space);min-width:0;}
+.tasks-schedule-editor input:not([type=checkbox]),.tasks-location-editor select {min-width:0;width:100%;}
+.tasks-schedule-editor label:has(input[type=checkbox]) {flex-direction:row;align-items:center;gap:calc(var(--rf-space) * 2);}
+.tasks-schedule-editor details>label {margin-block-start:calc(var(--rf-space) * 2);}
+.tasks-option-actions,.tasks-organization-tools {display:flex;flex-direction:column;gap:var(--rf-space);}
+.tasks-active-filters {display:flex;align-items:center;justify-content:space-between;gap:calc(var(--rf-space) * 2);padding:0 calc(var(--rf-space) * 4) calc(var(--rf-space) * 2);}
+.tasks-active-filters>span {overflow-wrap:anywhere;min-width:0;}
+.tasks-option-actions>button,.tasks-organization-tools>button {display:flex;align-items:center;justify-content:flex-start;gap:calc(var(--rf-space) * 2);text-align:start;}
+:is(.tasks-other-collections,.tasks-schedule-editor details,.tasks-subtasks details) > summary {display:flex;align-items:center;gap:calc(var(--rf-space) * 2);min-block-size:var(--rf-control-height);cursor:pointer;list-style:none;}
+:is(.tasks-other-collections,.tasks-schedule-editor details,.tasks-subtasks details) > summary::-webkit-details-marker {display:none;}
+:is(.tasks-other-collections,.tasks-schedule-editor details,.tasks-subtasks details)[open] > summary > [data-rf-part=icon] {rotate:90deg;}
+@media (prefers-reduced-motion:no-preference) {
+ :is(.tasks-other-collections,.tasks-schedule-editor details,.tasks-subtasks details) > summary > [data-rf-part=icon] {transition:rotate var(--rf-motion-fast) var(--rf-motion-easing);}
+}
+.tasks-other-collections > summary {padding:calc(var(--rf-space) * 1.5) calc(var(--rf-space) * 2);border-radius:var(--rf-button-radius);}
+.tasks-other-collections > summary:hover {background:var(--rf-row-hover-bg);}
+@media (pointer:coarse),(width <= 600px) {
+ :is(.tasks-other-collections,.tasks-schedule-editor details,.tasks-subtasks details) > summary {min-block-size:var(--rf-control-hit-size);}
+}
+.tasks-nav-heading>button {opacity:0;}
+.tasks-nav-heading:hover>button,.tasks-nav-heading:focus-within>button {opacity:1;}
+.tasks-body-editor .rf-markdown-editor,.tasks-body-editor .rf-markdown-panes {height:auto;min-height:var(--rf-task-body-height);overflow:visible;}
+.tasks-body-editor .rf-markdown-source,.tasks-body-editor .rf-markdown-preview {overflow:visible;}
+.tasks-body-editor .cm-editor {height:auto;min-height:var(--rf-task-body-height);}
+.tasks-body-editor .cm-scroller {overflow:visible;}
+@container tasks (max-width:600px) {
+ .tasks-header>button:is(.tasks-icon,[aria-haspopup=dialog]) {width:var(--rf-control-hit-size);min-width:var(--rf-control-hit-size);min-height:var(--rf-control-hit-size);}
+ .tasks-detail-header {padding-block:0;}
+ .tasks-detail-pane {--rf-task-body-height:var(--rf-task-compact-body-height);}
+ .tasks-detail-title-row {font-size:var(--rf-type-size-title);}
+ .tasks-body {padding-block:var(--rf-space);}
+ .tasks-body-editor .rf-markdown-editor .cm-content,.tasks-body-editor .rf-markdown-preview>.rf-markdown-preview-content {padding-block-end:calc(var(--rf-space) * 2);}
+ .tasks-body-editor .rf-markdown-preview-content h1,.tasks-body-editor .rf-markdown-editor[data-mode=live] .rf-markdown-heading1 {font-size:var(--rf-type-size-heading);}
+ .tasks-task-organization,.tasks-detail-summary {margin-block-start:var(--rf-space);}
+ .tasks-task-organization>button,.tasks-detail-summary button {min-height:var(--rf-control-hit-size);}
+ .tasks-active-filters {padding-inline:calc(var(--rf-space) * 3);font-size:var(--rf-type-size-small);}
+ .tasks-organizations {padding-block:calc(var(--rf-space) * 2);}
+ .tasks-organizations>div,.tasks-search {margin-block-end:calc(var(--rf-space) * 2);}
+ .tasks-subtasks {padding-block:var(--rf-space);}
+}
+@media (hover:none) { .tasks-nav-heading>button {opacity:1;} }
+.tasks-priority-editor [role=radiogroup] {display:flex;flex-direction:column;gap:var(--rf-space);}
+.tasks-priority-editor [data-rf-ui=check-label]>span:nth-child(2) {flex:1;}

@@ -1,0 +1,35 @@
+{
+  "name": "reeflat",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "26.13.0",
+    "npm": "12.2.2"
+  },
+  "packageManager": "npm@12.2.2",
+  "workspaces": [
+    "apps/web",
+    "apps/desktop",
+    "packages/contracts",
+    "packages/markdown",
+    "plugins/calendar"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build:web": "npm run build --workspace apps/web",
+    "build:windows": "node tool/build-windows.mjs",
+    "build:android": "node tool/build-android.mjs"
+  },
+  "devDependencies": {
+    "@iconify-json/fluent-emoji": "1.2.7",
+    "@types/node": "26.6.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "emojibase-data": "18.0.0",
+    "sharp": "0.35.5",
+    "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "node-diff3": "3.2.0"
+  }
+}

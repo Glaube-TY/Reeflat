@@ -1,0 +1,36 @@
+{
+  "views": [
+    {
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "zh": "灵感胶囊",
+        "en": "Inspiration Capsule"
+      },
+      "preferredWidth": 0.72,
+      "preferredHeight": 0.78,
+      "maxInstances": 1,
+      "operations": [
+        "open-source-capsule",
+        "capture",
+        "capture-outcome",
+        "recent",
+        "list",
+        "read",
+        "open-link",
+        "open-note",
+        "note-targets",
+        "note-target",
+        "archive",
+        "review",
+        "review-reconcile",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read"
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

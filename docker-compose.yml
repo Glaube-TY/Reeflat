@@ -1,0 +1,34 @@
+x-reeflat: &reeflat
+  build:
+    context: .
+  image: reeflat:local
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+
+services:
+  reeflat:
+    <<: *reeflat
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      REEFLAT_HUB_PUBLIC_ADDRESS: ${REEFLAT_HUB_PUBLIC_ADDRESS:-}
+      REEFLAT_HTTP_TOKEN_FILE: /run/secrets/http-token
+      REEFLAT_ACCESS_PASSWORD_FILE: /run/secrets/access-password
+      REEFLAT_SERVER_KEY: ${REEFLAT_SERVER_KEY:-}
+    secrets: [http-token, access-password]
+    volumes:
+      - reeflat-data:/data
+
+secrets:
+  http-token:
+    file: ${REEFLAT_HTTP_TOKEN_FILE:-./secrets/http-token}
+  access-password:
+    file: ${REEFLAT_ACCESS_PASSWORD_FILE:-./secrets/access-password.json}
+
+volumes:
+  reeflat-data:

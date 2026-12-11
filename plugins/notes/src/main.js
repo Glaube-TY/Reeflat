@@ -1,0 +1,1048 @@
+import {translate, localizedLabels} from '../i18n/messages.mts';
+import {registerOperation,registerView,registerEntitySource,invokeApi,openEntitySource,openDialog,openLink,rejectOperation,newId,writeTextFile,readTextFile,readFileChunk,readTextFileChunk,readFileWriteTextChunk,listFiles,recentFiles,filteredFileDisplays,fileBranch,cacheFileDisplays,fileSummaries,fileReferenceSummaries,lookupFile,getViewState,setViewState,listFileConflicts,listFileConflictVersions,readFileConflict,resolveFileConflict,fileConflictOutcome,deleteFile,restoreFile,fileWriteOutcome,reconcileFileWrite,beginFileWrite,appendFileWrite,fileWriteState,readFileWriteChunk,commitFileWrite,prepareTextFileEdits,materializeFile,rebuildFileTextIndex,searchFiles,readConfiguration,writeConfiguration,registerSettings} from '@reeflat/plugin';
+import {isReeflatId} from '@reeflat/contracts';
+import {mergeNote} from './merge.ts';
+import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
+import {noteNameError,notePaths,proposedPaths,titleKey} from './paths.ts';
+import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
+import {markdownReferences} from '../../../packages/markdown/src/references.ts';
+import {resolveWiki} from '../../../packages/markdown/src/wikilinks.ts';
+import {markdownHeadings} from '../../../packages/markdown/src/structure.ts';
+import {parseNote,parseNotePrefix,createNote as buildNote,editNote,metadataEdits,formatTimestamp,utf8Length} from './markdown.ts';
+
+// A committed source upload is a note before publish assigns its readable docs/ path.
+const isNoteFile=file=>file.fileExtension==='md'&&file.mime==='text/markdown';
+function noteFields(note) {
+  return {id:note.fields.id,title:note.fields.title,tags:note.fields.tags,parentId:note.fields.parentId ?? null,icon:note.fields.icon ?? null,
+    updated:formatTimestamp(note.fields.updated),
+    bodyOffset:utf8Length(note.source.slice(0,note.bodyStart))};
+}
+function inspectHeader(prefix,complete,changes) {
+  const note = parseNotePrefix(prefix,complete);
+  if (!note) return {pending:true};
+  return {fields:noteFields(note),...(changes ? {sourceEdits:metadataEdits(note,changes,new Date().toISOString())} : {})};
+}
+function registerNotes(key, handler) {
+  registerOperation(key, async input => {
+    try { return await handler(input); }
+    catch (error) {
+      if (typeof error?.code === 'string') rejectOperation(error.code);
+      if (error instanceof Error && (error.message.startsWith('notes_') || error.message === 'Invalid Markdown frontmatter')) rejectOperation('invalid_argument');
+      throw error;
+    }
+  });
+}
+function inspect(source, fileId) {
+  const fields = noteFields(parseNote(source,fileId));
+  if (fields.id !== fileId) throw new Error('notes_identity_mismatch');
+  return fields;
+}
+function boundedSource(source, fileId) {
+  // Whole-text APIs keep the original 8 KiB frame limit; source-* handles protected larger input.
+  const encoded = JSON.stringify(source);
+  let bytes = 0, jsonBytes = 0;
+  for (const char of source) {
+    const point = char.codePointAt(0);
+    if (point >= 0xd800 && point <= 0xdfff) throw new Error('notes_invalid_unicode');
+    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+  }
+  for (const char of encoded) {
+    const point = char.codePointAt(0);
+    jsonBytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+  }
+  if (bytes > 8192 || jsonBytes > 12000) throw new Error('notes_source_limit');
+  inspect(source, fileId);
+  return source;
+}
+function summary(file, fields = inspect(file.text, file.fileId)) {
+  if (file.fileExtension !== 'md' || file.mime !== 'text/markdown') throw new Error('notes_file_format');
+  if (fields.id !== file.fileId) throw new Error('notes_identity_mismatch');
+  return { fileId: file.fileId, versionId:file.versionId, revision: file.revision, title: fields.title.slice(0, 160),
+    parentId: fields.parentId, icon: fields.icon, tags: fields.tags.slice(0, 8).map(tag => tag.slice(0, 64)), updated: fields.updated };
+}
+function pathsFor(tree,candidate) {
+  try {return candidate ? proposedPaths(tree.nodes,candidate) : notePaths(tree.nodes);}
+  catch (_) {rejectOperation('invalid_argument');}
+}
+async function checkLocation(tree,fileId,title,parentId,revision) {
+  if (tree.nodes.get(fileId)?.conflicted) rejectOperation("conflict");
+  for (let id=parentId;id!==null;id=tree.nodes.get(id)?.parentId??null) if(tree.nodes.get(id)?.conflicted)rejectOperation("conflict");
+  const paths=pathsFor(tree,{fileId,title,parentId});
+  await materializeFile(fileId,{revision,path:paths.get(fileId),checkOnly:true});
+}
+function publicOutcome(outcome) {
+  if (outcome === null || outcome.status === 'superseded') return outcome;
+  const { contentBase64, contentSize, expectedRevision, ...result } = outcome;
+  return result;
+}
+async function creationPath(fileId,title,parentId) {
+  const nodes=new Map([[fileId,{fileId,title,parentId}]]),seen=new Set([fileId]);
+  for(let id=parentId;id!==null;){
+    if(seen.has(id)||seen.size>64)rejectOperation('invalid_argument');seen.add(id);
+    const header=await readNoteHeader(id);
+    nodes.set(id,{fileId:id,...header.fields});id=header.fields.parentId;
+  }
+  return pathsFor({nodes}).get(fileId);
+}
+async function createNote(input) {
+  const parentId=input.parentId??null;
+  const snapshot=parentId===null?null:await listFiles({limit:1,fileExtension:'md'});
+  let title=input.title,path;
+  for(let suffix=1;suffix<=512;suffix++){
+    path=await creationPath(input.noteId,title,parentId);
+    if(!input.autoTitle)break;
+    try{await materializeFile(input.noteId,{revision:0,path,checkOnly:true});break;}
+    catch(error){if(!input.autoTitle||error?.code!=='conflict'||suffix===512)throw error;title=input.title+' '+(suffix+1);}
+  }
+  const candidate=buildNote(input.noteId,title,new Date().toISOString(),input.body,input.tags,parentId);
+  const source=boundedSource(candidate.source,input.noteId);
+  const result=await writeTextFile({fileId:input.noteId,requestId:input.requestId,expectedRevision:0,
+    path:'docs/'+input.noteId+'.md',presentationPath:path,fileExtension:'md',mime:'text/markdown',...(snapshot?{expectedState:snapshot.state}:{}),text:source});
+  const published=result.status==='committed';
+  if(published){
+    rememberSummary(result,noteFields(candidate));
+    publishedLocations.set(input.noteId,JSON.stringify([result.revision,path]));
+  }
+  return {...publicOutcome(result),source,published};
+}
+async function replaceNote(input) {
+  const candidate=inspect(input.source,input.fileId);
+  const header=await readNoteHeader(input.fileId);
+  if(header.file.revision!==input.expectedRevision||input.expectedVersionId!==undefined&&input.expectedVersionId!==header.file.versionId)rejectOperation('conflict');
+  let expectedState;
+  if(candidate.title!==header.fields.title||candidate.parentId!==header.fields.parentId){
+    const tree=await noteTree();
+    placement(tree,input.fileId,candidate.parentId);
+    await checkLocation(tree,input.fileId,candidate.title,candidate.parentId,input.expectedRevision);
+    expectedState=tree.state;
+    await prepareReferenceLocation(input.fileId,input.expectedRevision+1,tree);
+  }
+  const result=await writeTextFile({fileId:input.fileId,requestId:input.requestId,
+    expectedRevision:input.expectedRevision,fileExtension:'md',mime:'text/markdown',...(expectedState?{expectedState}:{}),
+    text:boundedSource(input.source,input.fileId)});
+  if(result.status==='committed')rememberSummary(result,candidate);
+  return result;
+}
+async function readHeader(read, inspectPrefix = inspectHeader) {
+  let first, offset = 0, prefix = '';
+  for (;;) {
+    const chunk = await read(offset);
+    first ??= chunk;
+    if (chunk.offset !== offset || typeof chunk.text !== 'string' ||
+        chunk.fileId !== first.fileId || chunk.revision !== first.revision ||
+        chunk.contentHash !== first.contentHash) throw new Error('notes_source_range');
+    prefix += chunk.text;
+    const result = inspectPrefix(prefix, chunk.nextOffset === null);
+    if (result.error) throw new Error('notes_invalid_source');
+    if (result.fields) {
+      if (result.fields.id !== first.fileId) throw new Error('notes_identity_mismatch');
+      const { offset: start, text, nextOffset, ...file } = first;
+      return { file, fields: result.fields, ...(result.prefixEdit ? {prefixEdit: result.prefixEdit} : {}),
+        ...(result.sourceEdits ? {sourceEdits:result.sourceEdits} : {}) };
+    }
+    if (!result.pending || !Number.isSafeInteger(chunk.nextOffset) ||
+        chunk.nextOffset <= offset || chunk.nextOffset >= chunk.size)
+      throw new Error('notes_source_range');
+    offset = chunk.nextOffset;
+  }
+}
+async function readNote(fileId, revision) {
+  const file = await readTextFile(fileId, revision === undefined ? {} : { revision });
+  summary(file);
+  return file;
+}
+const noteSummaries = new Map();
+function rememberSummary(file,fields){
+  const value=summary(file,fields);
+  noteSummaries.delete(file.fileId);noteSummaries.set(file.fileId,{version:summaryVersion(file),contentHash:file.contentHash,value});
+  if(noteSummaries.size>512)noteSummaries.delete(noteSummaries.keys().next().value);
+  return value;
+}
+function summaryVersion(file) {
+  return JSON.stringify([file.versionId, file.revision, file.contentHash,
+    file.deleted, file.fileExtension, file.mime, file.size]);
+}
+function branchProjection(file, note) {
+  return {fileId:file.fileId,versionId:file.versionId,contentHash:file.contentHash,
+    title:note.title,icon:note.icon,tags:note.tags,branch:{parentId:note.parentId??'',updated:note.updated}};
+}
+async function persistBranchProjections(items) {
+  if(!items.length)return;
+  if(utf8Length(JSON.stringify(items))<14*1024)await cacheFileDisplays(items);
+  else for(const item of items)await cacheFileDisplays([item]);
+}
+async function noteSummary(file, deleted = false) {
+  const version = summaryVersion(file), cached = noteSummaries.get(file.fileId);
+  if (cached?.version === version) return {...cached.value, tags: [...cached.value.tags]};
+  const header = await readNoteHeader(file.fileId, file.revision, undefined, deleted);
+  if (summaryVersion(header.file) !== version) rejectOperation('conflict');
+  const value = rememberSummary(header.file, header.fields);
+  return {...value, tags: [...value.tags]};
+}
+registerNotes('calendar-items', async ({from,until,locale,summary,cursor}) => {
+  const duration = Date.parse(until)-Date.parse(from);
+  if (!(duration>0 && duration<=372*86400000) || !['en','zh'].includes(locale)) rejectOperation('invalid_argument');
+  const page = await listFiles({fileExtension:'md',createdFrom:from,createdUntil:until,limit:4,...(cursor ? {cursor} : {})});
+  const items = [];
+  for (const file of page.items) {
+    if (!isNoteFile(file)) continue;
+    const title = summary ? (translate(locale, "notes.note")) : (await noteSummary(file)).title;
+    items.push({id:file.fileId,title,start:file.createdAt,label:translate(locale, "notes.created")});
+  }
+  return {items,nextCursor:page.nextCursor};
+});
+
+async function readNoteHeader(fileId, revision, inspectPrefix, deleted = false) {
+  let pinned = revision;
+  const header = await readHeader(async offset => {
+    const chunk = await readTextFileChunk(fileId, { offset, ...(pinned === undefined ? {} : { revision: pinned }), ...(deleted ? {deleted:true} : {}) });
+    pinned ??= chunk.revision;
+    return chunk;
+  }, inspectPrefix);
+  summary(header.file, header.fields);
+  return header;
+}
+function progress(value) {
+  return value?.status === 'uploading' ? value : publicOutcome(value);
+}
+async function commitSource(input) {
+  const state = await fileWriteState(input.requestId);
+  // A handoff is reconciled using the original outcome; it is never submitted again.
+  if (state?.status !== 'uploading') return publicOutcome(state);
+  if (!state.ready || state.revision !== input.revision) rejectOperation('conflict');
+  const header = await readHeader(offset => readFileWriteTextChunk(input.requestId,
+    { offset, revision: input.revision }));
+  if (header.fields.id !== state.fileId) throw new Error('notes_identity_mismatch');
+  const original=state.expectedRevision>0?await readNoteHeader(state.fileId):null;
+  if(!original||original.fields.title!==header.fields.title||original.fields.parentId!==header.fields.parentId){
+    const tree=await noteTree();placement(tree,state.fileId,header.fields.parentId);
+    if(state.expectedState!==undefined&&state.expectedState!==tree.state||state.expectedState===undefined&&(!original||original.fields.parentId!==header.fields.parentId))rejectOperation('conflict');
+    await checkLocation(tree,state.fileId,header.fields.title,header.fields.parentId,state.expectedRevision);
+    if(original)await prepareReferenceLocation(state.fileId,state.expectedRevision+1,tree);
+  }
+  const result=await commitFileWrite(input);
+  if(result?.status==='committed')rememberSummary(result,header.fields);
+  return publicOutcome(result);
+}
+async function listNotes(input) {
+  const limit = input.limit ?? 5;
+  if (limit < 1 || limit > 5) throw new Error('notes_page_limit');
+  const page = await listFiles({ ...input, limit, fileExtension:'md' });
+  const items = [];
+  for (const file of page.items) {
+    if(isNoteFile(file))items.push(await noteSummary(file, input.deleted === true));
+  }
+  return { items, nextCursor: page.nextCursor };
+}
+async function searchNotes(input) {
+  const limit = input.limit ?? 5;
+  if (limit < 1 || limit > 5) throw new Error('notes_page_limit');
+  const page = await searchFiles({ ...input, limit, literal: /\p{Script=Han}/u.test(input.query) });
+  if (!page.items.length) return page;
+  const files = await fileSummaries(page.items.map(hit => hit.fileId));
+  const filesById = new Map(files.map(file => [file.fileId, file]));
+  const items = [];
+  for (const hit of page.items) {
+    const file = filesById.get(hit.fileId);
+    if (file?.versionId === hit.versionId && isNoteFile(file)) items.push(await noteSummary(file));
+  }
+  return { items, nextCursor: page.nextCursor };
+}
+async function editBody(input) {
+  const file = await readNote(input.fileId,input.expectedRevision);
+  return replaceNote({...input,source:editNote(parseNote(file.text,input.fileId),{},input.body,new Date().toISOString()).source});
+}
+async function appendBody({fileId,requestId,expectedRevision,expectedVersionId,body}) {
+  if (!body.trim() || !body.isWellFormed() || body.includes('\0') || utf8Length(body) > 8192) rejectOperation('invalid_argument');
+  const header = await readNoteHeader(fileId,undefined,(prefix,complete)=>inspectHeader(prefix,complete,{}));
+  const file = header.file;
+  if (file.revision !== expectedRevision || file.versionId !== expectedVersionId) rejectOperation('conflict');
+  const state = await prepareTextFileEdits({fileId,requestId,expectedRevision,expectedVersionId,edits:[
+    ...header.sourceEdits,
+    {start:file.size,end:file.size,text:(file.size === header.fields.bodyOffset ? '' : '\n\n')+body},
+  ]});
+  return commitSource({requestId,revision:state.revision});
+}
+async function editMetadata(input) {
+  const header = await readNoteHeader(input.fileId,undefined,
+    (prefix,complete)=>inspectHeader(prefix,complete,Object.fromEntries(
+      ['title','tags','parentId','icon'].filter(key=>Object.hasOwn(input,key)).map(key=>[key,input[key]]))));
+  if (header.file.revision !== input.expectedRevision) rejectOperation('conflict');
+  const title=input.title??header.fields.title,parentId=Object.hasOwn(input,'parentId')?input.parentId:header.fields.parentId;
+  let expectedState=input.expectedState;
+  if(title!==header.fields.title||parentId!==header.fields.parentId){
+    const tree=await noteTree();
+    placement(tree,input.fileId,parentId);await checkLocation(tree,input.fileId,title,parentId,input.expectedRevision);
+    expectedState??=tree.state;
+    await prepareReferenceLocation(input.fileId,input.expectedRevision+1,tree);
+  }
+  const state = await prepareTextFileEdits({fileId:input.fileId,requestId:input.requestId,
+    expectedRevision:header.file.revision,edits:header.sourceEdits,
+    ...(expectedState===undefined?{}:{expectedState})});
+  return publicOutcome(await commitFileWrite({requestId:input.requestId,revision:state.revision}));
+}
+async function deleteNote(input) {
+  const tree = await noteTree();
+  if ([...tree.nodes.values()].some(node => node.parentId === input.fileId)) rejectOperation('conflict');
+  return deleteFile({...input, expectedState: tree.state});
+}
+async function restoreNote(input) {
+  const tree = await noteTree();
+  const header = await readNoteHeader(input.fileId, input.expectedRevision, undefined, true);
+  placement(tree, input.fileId, header.fields.parentId);
+  await checkLocation(tree,input.fileId,header.fields.title,header.fields.parentId,input.expectedRevision);
+  return restoreFile({...input, expectedState: tree.state});
+}
+let completeTree;
+const treeBuilds = new Map();
+function addTreeNode(build, node) {
+  if (build.nodes.has(node.fileId)) rejectOperation('conflict');
+  build.nodes.set(node.fileId, node);
+  let siblings = build.branches.get(node.parentId);
+  if (!siblings) build.branches.set(node.parentId, siblings = []);
+  siblings.push(node);
+}
+function treePending(build, scope) {
+  const cursor = JSON.stringify({source: scope, done: build.scanned});
+  if (cursor.length > 4096) rejectOperation('body_too_large');
+  return {build, loading: {cursor, completed: build.scanned}};
+}
+async function prepareTree(continuation) {
+  const started = Date.now(), first = await listFiles({limit: 1,fileExtension:'md'});
+  if (typeof first.state !== 'string') rejectOperation('capability_unavailable');
+  const scope = first.nextCursor ?? first.state;
+  let requestedProgress;
+  if (continuation !== undefined) {
+    let input;
+    try { input = JSON.parse(continuation); } catch (_) { rejectOperation('invalid_argument'); }
+    if (!input || Object.keys(input).length !== 2 || input.source !== scope ||
+        !Number.isSafeInteger(input.done) || input.done < 0)
+      rejectOperation('conflict');
+    requestedProgress = input.done;
+  }
+  if (completeTree?.state === first.state)
+    return {tree: {...completeTree, sourceCursor: first.nextCursor}};
+  let build = treeBuilds.get(scope);
+  // Other readers may advance the same checked snapshot between calls.
+  if (continuation !== undefined && (!build || requestedProgress > build.scanned))
+    rejectOperation('conflict');
+  if (!build) {
+    // These are disposable read snapshots, bounded independently of saved note data.
+    if (treeBuilds.size >= 8) treeBuilds.delete(treeBuilds.keys().next().value);
+    build = {state: first.state, nodes: new Map(), branches: new Map(), page: null, at: 0, next: undefined, scanned:0, conflicts:null, conflictAt:0, conflictNext:undefined};
+    treeBuilds.set(scope, build);
+  }
+  // shortcut: cold snapshots discover parents from headers until a persistent branch index is available.
+  let inspected = 0, missed = 0;
+  let projections = [];
+  while (inspected < 20) {
+    if (build.page === null || build.at >= build.page.length) {
+      if (build.page !== null && build.next === null) break;
+      const page = await listFiles({limit: 20,fileExtension:'md', ...(build.next ? {cursor: build.next} : {})});
+      if (page.state !== build.state) rejectOperation('conflict');
+      build.page = page.items; build.at = 0; build.next = page.nextCursor;
+      if (!build.page.length) break;
+    }
+    const file = build.page[build.at];
+    if(!isNoteFile(file)){build.at++;build.scanned++;inspected++;continue;}
+    const previous=completeTree?.nodes.get(file.fileId);
+    const retained=previous&&!previous.conflicted&&previous.versionId===file.versionId&&previous.revision===file.revision?previous:undefined;
+    const cached = retained||noteSummaries.get(file.fileId)?.version === summaryVersion(file);
+    if (!cached && missed >= 4 || inspected > 0 && Date.now() - started >= 100) break;
+    const node = retained??await noteSummary(file);
+    addTreeNode(build, node);
+    if(!retained)projections.push(branchProjection(file,node));
+    if(projections.length===5){
+      await persistBranchProjections(projections).catch(()=>{});
+      projections=[];
+    }
+    build.at++;build.scanned++; inspected++;
+    if (!cached) missed++;
+  }
+  await persistBranchProjections(projections).catch(()=>{});
+  const final = await listFiles({limit: 1,fileExtension:'md'});
+  if (final.state !== build.state) {
+    treeBuilds.delete(scope);
+    rejectOperation('conflict');
+  }
+  if (build.at < build.page.length || build.next !== null) return treePending(build, scope);
+  if (first.conflictCount > 0) {
+    if (build.conflicts===null || build.conflictAt>=build.conflicts.length) {
+      if (build.conflictNext!==null) {
+        const page=await listFileConflicts({limit:5,...(build.conflictNext?{cursor:build.conflictNext}:{})});
+        build.conflicts=page.items;build.conflictAt=0;build.conflictNext=page.nextCursor;
+      }
+    }
+    const conflict=build.conflicts?.[build.conflictAt];
+    if (conflict) {
+      let selection={base:true};
+      if (!conflict.base) {const page=await listFileConflictVersions({fileId:conflict.fileId,fingerprint:conflict.fingerprint,limit:1});if(!page.items[0])rejectOperation("conflict");selection={transactionId:page.items[0].transactionId};}
+      const read=offset=>readFileConflict({fileId:conflict.fileId,fingerprint:conflict.fingerprint,...selection,encoding:"utf8",offset});
+      const prefix=await read(0);
+      if(isNoteFile(prefix)){
+        const header=await readHeader(offset=>offset===0?prefix:read(offset));
+        addTreeNode(build,{...summary(header.file,header.fields),conflicted:true});
+      }
+      build.conflictAt++;build.scanned++;
+    }
+    const checked=await listFiles({limit:1,fileExtension:'md'});
+    if(checked.state!==build.state){
+      treeBuilds.delete(scope);
+      rejectOperation('conflict');
+    }
+    if(build.conflictAt<build.conflicts.length || build.conflictNext!==null) return treePending(build, scope);
+  }
+  const done = new Set();
+  for (const note of build.nodes.values()) {
+    const path = new Set();
+    let id = note.fileId;
+    while (id !== null && !done.has(id)) {
+      if (path.has(id) || !build.nodes.has(id)) rejectOperation('invalid_argument');
+      path.add(id);
+      id = build.nodes.get(id).parentId;
+    }
+    for (const id of path) done.add(id);
+  }
+  for(const siblings of build.branches.values())siblings.sort((left,right)=>left.title.localeCompare(right.title));
+  completeTree = {nodes: build.nodes, branches: build.branches, state: build.state};
+  treeBuilds.delete(scope);
+  return {tree: {...completeTree, sourceCursor: final.nextCursor}};
+}
+async function noteTree() {
+  let prepared = await prepareTree();
+  if(!prepared.tree)prepared = await prepareTree(prepared.loading.cursor);
+  if (!prepared.tree) rejectOperation('plugin_index_not_ready');
+  return prepared.tree;
+}
+function placement(tree, fileId, parentId) {
+  let id = parentId;
+  while (id !== null) {
+    if (id === fileId) rejectOperation('conflict');
+    const node = tree.nodes.get(id);
+    if (!node) rejectOperation('not_found');
+    id = node.parentId;
+  }
+}
+function noteLocation(tree, parentId) {
+  const names = [];
+  for (let id = parentId; id !== null;) {
+    const node = tree.nodes.get(id);
+    if (!node) rejectOperation('not_found');
+    names.unshift(node.title);
+    id = node.parentId;
+  }
+  return {en: (translate('en', "notes.breadcrumbRoot") + (names.length ? ' / ' + names.join(' / ') : '')).slice(0,512),
+    zh: (translate('zh', "notes.breadcrumbRoot") + (names.length ? ' / ' + names.join(' / ') : '')).slice(0,512)};
+}
+const branchLocations = new Map();
+async function indexedBranchLocation(state, parentId) {
+  if(parentId===null)return noteLocation({nodes:new Map()}, null);
+  const saved = branchLocations.get(state);
+  if(saved)return saved;
+  const nodes = new Map();
+  for(let id=parentId;id!==null;){
+    if(nodes.has(id))rejectOperation('invalid_argument');
+    const header = await readNoteHeader(id);
+    const note = summary(header.file,header.fields);
+    nodes.set(id,note);
+    id=note.parentId;
+  }
+  const location = noteLocation({nodes},parentId);
+  if(branchLocations.size>=64)branchLocations.delete(branchLocations.keys().next().value);
+  branchLocations.set(state,location);
+  return location;
+}
+async function indexedChildren(parentId, limit, cursor) {
+  const plan = {parentId:parentId??'',fileExtension:'md',mime:'text/markdown',limit,
+    ...(cursor?{state:cursor.index,offset:cursor.offset}:{})};
+  let page = await fileBranch(plan);
+  if(page.conflicted)return null;
+  if(page.missing.length){
+    const projections=[];
+    for(const file of page.missing){
+      const header=await readNoteHeader(file.fileId,file.revision);
+      if(header.file.versionId!==file.versionId||header.file.contentHash!==file.contentHash)rejectOperation('conflict');
+      projections.push(branchProjection(header.file,rememberSummary(header.file,header.fields)));
+    }
+    await persistBranchProjections(projections);
+    page = await fileBranch(plan);
+    if(page.missing.length||page.conflicted)return null;
+  }
+  const location = await indexedBranchLocation(page.state,parentId);
+  const offset = (cursor?.offset??0)+page.items.length;
+  return {items:page.items.map(row=>({...row,parentId})),totalCount:page.totalCount,location,
+    nextCursor:offset<page.totalCount?JSON.stringify({index:page.state,parentId,offset}):null};
+}
+async function children(input) {
+  const parentId = input.parentId ?? null, limit = input.limit ?? 5, previewOffset = input.previewOffset;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5 ||
+      previewOffset !== undefined && (!Number.isSafeInteger(previewOffset) || previewOffset < 0 || input.cursor))
+    rejectOperation('invalid_argument');
+  if(input.continuation===undefined){
+    let indexed;
+    if(input.cursor){
+      try {indexed=JSON.parse(input.cursor);}catch (_) {rejectOperation('invalid_argument');}
+      if(indexed?.index&&(Object.keys(indexed).length!==3||indexed.parentId!==parentId||
+          typeof indexed.index!=='string'||!Number.isSafeInteger(indexed.offset)||indexed.offset<0))rejectOperation('invalid_argument');
+    }
+    if(!input.cursor||indexed?.index){
+      const result=await indexedChildren(parentId,limit,indexed);
+      if(result)return result;
+      if(indexed?.index)rejectOperation('conflict');
+    }
+  }
+  const prepared = await prepareTree(input.continuation);
+  if (!prepared.tree) {
+    const result = {items: [], totalCount: null, nextCursor: null,
+      loading: prepared.loading, location: localizedLabels("notes.notes")};
+    if (previewOffset === undefined) return result;
+    const {nodes,branches} = prepared.build, visited = new Set();
+    let ancestor = parentId;
+    while (ancestor !== null && nodes.has(ancestor) && !visited.has(ancestor)) {
+      visited.add(ancestor);
+      ancestor = nodes.get(ancestor).parentId;
+    }
+    // Only show a branch once its path to the root is known in this snapshot.
+    const preview = ancestor === null ? branches.get(parentId)?.slice(previewOffset, previewOffset + limit) : null;
+    return preview?.length ? {...result, preview} : result;
+  }
+  const tree = prepared.tree;
+  if (parentId !== null && !tree.nodes.has(parentId)) rejectOperation('not_found');
+  let offset = 0;
+  if (input.cursor) {
+    let cursor;
+    try {cursor = JSON.parse(input.cursor);} catch (_) {rejectOperation('invalid_argument');}
+    if (!cursor || Object.keys(cursor).length !== 4 || cursor.parentId !== parentId ||
+        cursor.state !== tree.state || typeof cursor.source !== 'string' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) {
+      rejectOperation('conflict');
+    }
+    // The original SDK cursor fences caller/session/generation as well as the read snapshot.
+    await listFiles({limit: 1,fileExtension:'md',cursor:cursor.source});
+    offset = cursor.offset;
+  }
+  const all = tree.branches.get(parentId)??[];
+  return {items: all.slice(offset, offset + limit), totalCount: all.length,
+    location: noteLocation(tree, parentId),
+    nextCursor: offset + limit < all.length ? JSON.stringify({state: tree.state, parentId, offset: offset + limit, source: tree.sourceCursor}) : null};
+}
+async function moveNote(input) {
+  const tree = await noteTree(), parentId = input.parentId ?? null;
+  const node = tree.nodes.get(input.fileId);
+  if (!node) rejectOperation('not_found');
+  if (node.revision !== input.expectedRevision) rejectOperation('conflict');
+  placement(tree, node.fileId, parentId);
+  return editMetadata({...input, parentId, expectedState: tree.state});
+}
+
+registerNotes('open-link',async({uri})=>{await openLink(uri);return null;});
+registerEntitySource('note');
+registerNotes('source-describe',async ({id})=>{
+  const header = await readNoteHeader(id);
+  return {title:header.fields.title,revision:header.file.revision};
+});
+registerNotes('open-source-note',async ({id})=>({id:(await readNoteHeader(id)).file.fileId}));
+
+const tasksApi=(key,input={})=>invokeApi('tasks','tasks','tasks/'+key,input);
+const taskSource=noteId=>({provider:'notes',sourceKey:'note',entityId:noteId});
+const taskLabel=title=>Array.from(title??'').slice(0,48).join('')||'…';
+async function linkedTasks({noteId,deleted=false,cursor}) {
+  await readNoteHeader(noteId);
+  const page=await tasksApi('list-source-references',{source:taskSource(noteId),deleted,limit:5,...(cursor?{cursor}:{})});
+  const items=page.items.map(ref=>({relationId:ref.relationId,revision:ref.revision,targetId:ref.targetId,
+    targetStatus:ref.targetStatus,title:taskLabel(ref.target?.title)}));
+  return openDialog({kind:'form',title:deleted?localizedLabels("notes.removedTaskLinks"):localizedLabels("notes.linkedTasks"),
+    fields:[{key:'selection',kind:'choice',label:localizedLabels("notes.task"),initial:'done',
+      choices:[...items.map((item,i)=>({key:'ref'+i,label:{en:item.title+(item.targetStatus==='available'?'':translate('en', "notes.unavailableSuffix")),zh:item.title+(item.targetStatus==='available'?'':translate('zh', "notes.unavailableSuffix"))}})),
+        ...(!deleted?[{key:'new',label:localizedLabels("notes.newTask")},{key:'link',label:localizedLabels("notes.linkExistingTask")}]:[]),
+        ...(page.nextCursor?[{key:'next',label:localizedLabels("notes.nextPage")}]:[]),
+        {key:'switch',label:deleted?localizedLabels("notes.activeLinks"):localizedLabels("notes.removedLinks")},
+        {key:'done',label:localizedLabels("notes.done")}]}]},
+    'task-link-select',{noteId,deleted,items,nextCursor:page.nextCursor});
+}
+async function taskCandidates({noteId,cursor}) {
+  await readNoteHeader(noteId);
+  const page=await tasksApi('list',{limit:5,...(cursor?{cursor}:{})});
+  const items=page.items.map(task=>({taskId:task.taskId,title:taskLabel(task.title)}));
+  return openDialog({kind:'form',title:localizedLabels("notes.linkExistingTask"),
+    fields:[{key:'selection',kind:'choice',label:localizedLabels("notes.task"),initial:'done',
+      choices:[...items.map((item,i)=>({key:'ref'+i,label:{en:item.title,zh:item.title}})),
+        ...(page.nextCursor?[{key:'next',label:localizedLabels("notes.nextPage")}]:[]),
+        {key:'done',label:localizedLabels("notes.cancel")}]}]},
+    'task-candidate-select',{noteId,items,nextCursor:page.nextCursor});
+}
+registerNotes('task-links',({id})=>linkedTasks({noteId:id}));
+registerNotes('task-link-select',async input=>{
+  if(!input.confirmed||input.values.selection==='done')return null;
+  const context=input.context,selection=input.values.selection;
+  if(selection==='next'){
+    if(!context.nextCursor)rejectOperation('invalid_argument');
+    return linkedTasks({...context,cursor:context.nextCursor});
+  }
+  if(selection==='switch')return linkedTasks({noteId:context.noteId,deleted:!context.deleted});
+  if(selection==='link')return taskCandidates(context);
+  if(selection==='new'){
+    const header=await readNoteHeader(context.noteId),ids=await tasksApi('allocate');
+    return openDialog({kind:'form',title:localizedLabels("notes.newLinkedTask"),
+      fields:[{key:'title',kind:'text',label:localizedLabels("notes.title"),initial:header.fields.title}]},
+      'task-link-save',{action:'create',noteId:context.noteId,...ids,relationId:await newId()},'task-link-finish');
+  }
+  const index=context.items.findIndex((_,i)=>selection==='ref'+i);
+  if(index<0)rejectOperation('invalid_argument');
+  const item=context.items[index],record=item.targetStatus==='missing'?null:await tasksApi('read',{taskId:item.targetId,includeDeleted:true});
+  return openDialog({kind:'form',title:{en:item.title,zh:item.title},...(record?{message:{en:record.title,zh:record.title}}:{}),
+    fields:[{key:'action',kind:'choice',label:localizedLabels("notes.action"),initial:'done',
+      choices:[...(item.targetStatus==='available'?[{key:'open',label:localizedLabels("notes.openTask")}]:[]),
+        {key:'change',label:context.deleted?localizedLabels("notes.restoreLink"):localizedLabels("notes.removeLink")},
+        {key:'done',label:localizedLabels("notes.cancel")}]}]},
+    'task-link-action',{noteId:context.noteId,deleted:context.deleted,...item});
+});
+registerNotes('task-candidate-select',async input=>{
+  if(!input.confirmed||input.values.selection==='done')return null;
+  const context=input.context;
+  if(input.values.selection==='next'){
+    if(!context.nextCursor)rejectOperation('invalid_argument');
+    return taskCandidates({...context,cursor:context.nextCursor});
+  }
+  const index=context.items.findIndex((_,i)=>input.values.selection==='ref'+i);
+  if(index<0)rejectOperation('invalid_argument');
+  const item=context.items[index],record=await tasksApi('read',{taskId:item.taskId});
+  return openDialog({kind:'confirm',title:localizedLabels("notes.linkThisTask"),message:{en:record.title,zh:record.title}},
+    'task-link-save',{action:'link',noteId:context.noteId,taskId:item.taskId,relationId:await newId(),requestId:await newId()},'task-link-finish');
+});
+registerNotes('task-link-action',async input=>{
+  if(!input.confirmed||input.values.action==='done')return null;
+  const context=input.context;
+  await readNoteHeader(context.noteId);
+  if(input.values.action==='open')return openEntitySource('tasks','task',context.targetId);
+  if(input.values.action!=='change')rejectOperation('invalid_argument');
+  return openDialog({kind:'confirm',title:context.deleted?localizedLabels("notes.restoreThisLink"):localizedLabels("notes.removeThisLink"),
+    message:{en:context.title,zh:context.title}},
+    'task-link-save',{...context,action:context.deleted?'restore':'delete',requestId:await newId()},'task-link-finish');
+});
+registerNotes('task-link-save',async input=>{
+  if(!input.confirmed)return null;
+  const context=input.context;
+  await readNoteHeader(context.noteId);
+  let result;
+  if(context.action==='create'){
+    result=await tasksApi('create',{taskId:context.taskId,requestId:context.requestId,
+      values:{title:input.values.title,statusKey:'open',priorityKey:null,startAt:null,dueAt:null,sortKey:Date.now()},
+      source:{...taskSource(context.noteId),relationId:context.relationId}});
+  } else if(context.action==='link'){
+    result=await tasksApi('link-source',{...taskSource(context.noteId),taskId:context.taskId,relationId:context.relationId,requestId:context.requestId});
+  } else if(context.action==='delete'||context.action==='restore'){
+    result=await tasksApi(context.action==='delete'?'unlink-source':'restore-source',
+      {relationId:context.relationId,expectedRevision:context.revision,requestId:context.requestId});
+  } else rejectOperation('invalid_argument');
+  return {...result,requestId:context.requestId};
+});
+registerNotes('task-link-finish',async input=>{
+  if(input?.requestId&&Number.isInteger(input.revision))await tasksApi('forget-write',{requestId:input.requestId});
+  return null;
+});
+registerView('main');
+registerView('recent');
+registerView('favorites');
+registerView('topic');
+const recentCounts=[5,10,15,20,50],recentFields=['updated','created'],favoriteFields=['favorited',...recentFields],sortOrders=['desc','asc'];
+async function displayNotes(files,repair=false){
+ const missing=[];
+ const items=await Promise.all(files.map(async ({fileId,versionId,contentHash,revision,display:cachedDisplay})=>{
+  let display=cachedDisplay;
+  if(repair||!display||!isDocumentIcon(display.icon)){
+   const cached=noteSummaries.get(fileId);
+   let value=cached?.value;
+   if(value?.versionId!==versionId||value.revision!==revision||cached.contentHash!==contentHash){
+    const header=await readNoteHeader(fileId,revision);
+    if(header.file.versionId!==versionId||header.file.contentHash!==contentHash)rejectOperation('conflict');
+    value=rememberSummary(header.file,header.fields);
+   }
+   display={title:value.title,icon:value.icon};
+   missing.push({fileId,versionId,contentHash,...display,tags:value.tags});
+  }
+  return {fileId,...display};
+ }));
+ // An unavailable projection leaves verified summaries usable.
+ if(missing.length){
+  const cache=async()=>{
+   if(utf8Length(JSON.stringify(missing))<14*1024)await cacheFileDisplays(missing);
+   else for(const item of missing)await cacheFileDisplays([item]);
+  };
+  if(repair)await cache();
+  else await cache().catch(()=>{});
+ }
+ return items;
+}
+async function recentNotes(options){
+ const files=await recentFiles({pathPrefix:'docs',fileExtension:'md',...options,includeDisplay:true});
+ return datedNotes(files);
+}
+const displaySources=files=>files.map(({fileId,source})=>({fileId,...source}));
+async function datedNotes(files){
+ const items=await displayNotes(displaySources(files));
+ return items.map((item,index)=>({...item,updated:files[index].updatedAt,created:files[index].createdAt}));
+}
+
+const favoritePrefix='favorites',favoriteMIME='application/vnd.reeflat.note-favorite+json';
+const favoritePath=id=>favoritePrefix+'/'+id+'.json';
+async function favoriteFile(fileId){
+ if(!isReeflatId(fileId))rejectOperation('invalid_argument');
+ const path=favoritePath(fileId),file=await lookupFile(path,{logicalOnly:true});
+ if(file&&(file.path!==path||file.mime!==favoriteMIME))rejectOperation('conflict');
+ return file;
+}
+registerNotes('favorite-state',async({fileId})=>{
+ const file=await favoriteFile(fileId);
+ return {favorite:!!file&&!file.deleted,favoriteId:file?.fileId??null,revision:file?.revision??0};
+});
+registerNotes('set-favorite',async({fileId,favoriteId,requestId,expectedRevision,favorite})=>{
+ if(!isReeflatId(favoriteId)||favoriteId===fileId||!isReeflatId(requestId)||!Number.isSafeInteger(expectedRevision)||expectedRevision<0||typeof favorite!=='boolean')rejectOperation('invalid_argument');
+ const file=await favoriteFile(fileId);
+ if(file?.requestId===requestId&&file.fileId===favoriteId&&file.revision===expectedRevision+1&&file.deleted===!favorite)
+  return publicOutcome(await fileWriteOutcome(requestId));
+ if((file?.revision??0)!==expectedRevision||file&&file.fileId!==favoriteId||favorite===(!!file&&!file.deleted))rejectOperation('conflict');
+ const change={fileId:favoriteId,requestId,expectedRevision};
+ if(!favorite)return publicOutcome(await deleteFile(change));
+ const [target]=await fileSummaries([fileId]);
+ if(!target||!isNoteFile(target))rejectOperation('not_found');
+ if(file)return publicOutcome(await restoreFile(change));
+ return publicOutcome(await writeTextFile({...change,path:favoritePath(fileId),fileExtension:'json',mime:favoriteMIME,text:'{}'}));
+});
+registerNotes('favorites-page',async({cursor,sortBy='favorited',sortOrder='desc'})=>{
+ if(!favoriteFields.includes(sortBy)||!sortOrders.includes(sortOrder))rejectOperation('invalid_argument');
+ const page=await fileReferenceSummaries({
+  pathPrefix:favoritePrefix,referenceMime:favoriteMIME,fileExtension:'md',fileMime:'text/markdown',
+  sortBy:sortBy==='favorited'?'reference':sortBy,sortOrder,...(cursor===undefined?{}:{cursor}),
+ });
+ return {items:await displayNotes(page.items),nextCursor:page.nextCursor};
+});
+function favoritePreferences(value){
+ return {sortBy:favoriteFields.includes(value.favoriteSortBy)?value.favoriteSortBy:'favorited',
+  sortOrder:sortOrders.includes(value.favoriteSortOrder)?value.favoriteSortOrder:'desc'};
+}
+registerNotes('favorite-preferences',async()=>favoritePreferences((await getViewState()).value));
+registerNotes('set-favorite-preferences',async(patch)=>{
+ const {value,state}=await getViewState(),before=favoritePreferences(value);
+ const {sortBy,sortOrder}={...before,...patch};
+ if(!favoriteFields.includes(sortBy)||!sortOrders.includes(sortOrder))rejectOperation('invalid_argument');
+ if(sortBy===before.sortBy&&sortOrder===before.sortOrder)return before;
+ const saved=await setViewState({...value,favoriteSortBy:sortBy,favoriteSortOrder:sortOrder},state);
+ return favoritePreferences(saved.value);
+});
+registerNotes('recent',async ({limit})=>(await recentNotes({limit})).map(({created,...row})=>row));
+registerNotes('recent-page',async ({offset,state,count=50,sortBy='updated',sortOrder='desc'})=>{
+ if(!recentCounts.includes(count)||!recentFields.includes(sortBy)||!sortOrders.includes(sortOrder)||
+    !Number.isInteger(offset)||offset<0||offset>=count||offset%5!==0||(offset===0)!==(state===undefined))rejectOperation('invalid_argument');
+ const before=await listFiles({limit:1,fileExtension:'md'});
+ const snapshot=JSON.stringify([before.state,count,sortBy,sortOrder]);
+ if(typeof before.state!=='string'||state!==undefined&&state!==snapshot)rejectOperation('conflict');
+ const items=await recentNotes({limit:5,offset,sortBy,ascendingWindow:sortOrder==='asc'?count:0});
+ if((await listFiles({limit:1,fileExtension:'md'})).state!==before.state)rejectOperation('conflict');
+ return {items,state:snapshot};
+});
+function recentPreferences(value){
+ return {count:recentCounts.includes(value.recentCount)?value.recentCount:5,
+  sortBy:recentFields.includes(value.recentSortBy)?value.recentSortBy:'updated',
+  sortOrder:sortOrders.includes(value.recentSortOrder)?value.recentSortOrder:'desc'};
+}
+async function readRecentPreferences(){return recentPreferences((await getViewState()).value);}
+async function writeRecentPreferences(patch){
+ const {value,state}=await getViewState(),before=recentPreferences(value);
+ const {count,sortBy,sortOrder}={...before,...patch};
+ if(!recentCounts.includes(count)||!recentFields.includes(sortBy)||!sortOrders.includes(sortOrder))rejectOperation('invalid_argument');
+ if(count===before.count&&sortBy===before.sortBy&&sortOrder===before.sortOrder)return before;
+ const saved=await setViewState({...value,recentCount:count,recentSortBy:sortBy,recentSortOrder:sortOrder},state);
+ return recentPreferences(saved.value);
+}
+registerNotes('recent-count',async ()=>(await readRecentPreferences()).count);
+registerNotes('set-recent-count',async ({count})=>(await writeRecentPreferences({count})).count);
+registerNotes('recent-preferences',readRecentPreferences);
+registerNotes('set-recent-preferences',writeRecentPreferences);
+function topicFilters({folder='',keyword='',tag=''}){
+ if(typeof folder!=='string'||typeof keyword!=='string'||typeof tag!=='string'||
+    keyword.length>160||tag.length>64||utf8Length('docs/'+folder)>512||
+    folder&&folder.split('/').some(part=>noteNameError(part)))rejectOperation('invalid_argument');
+ return {folder,keyword,tag};
+}
+function topicPreferences(value){
+ const saved=value.topic??{};
+ return {...topicFilters(saved),count:recentCounts.includes(saved.count)?saved.count:5,
+  sortBy:recentFields.includes(saved.sortBy)?saved.sortBy:'updated',
+  sortOrder:sortOrders.includes(saved.sortOrder)?saved.sortOrder:'desc'};
+}
+registerNotes('topic-preferences',async()=>topicPreferences((await getViewState()).value));
+registerNotes('set-topic-preferences',async patch=>{
+ const {value,state}=await getViewState();
+ const before=topicPreferences(value),next={...before,...patch};
+ topicFilters(next);
+ if(!recentCounts.includes(next.count)||!recentFields.includes(next.sortBy)||!sortOrders.includes(next.sortOrder))rejectOperation('invalid_argument');
+ if(Object.keys(before).every(key=>before[key]===next[key]))return before;
+ return topicPreferences((await setViewState({...value,topic:next},state)).value);
+});
+registerNotes('topic-page',async input=>{
+ const {offset,state,count=5,sortBy='updated',sortOrder='desc'}=input;
+ if(!recentCounts.includes(count)||!recentFields.includes(sortBy)||!sortOrders.includes(sortOrder)||
+    !Number.isInteger(offset)||offset<0||offset>=count||offset%5!==0||offset>0&&state===undefined)rejectOperation('invalid_argument');
+ const {folder,keyword,tag}=topicFilters(input);
+ if(!folder&&!keyword&&!tag)return {items:[],state:'unfiltered',pending:false};
+ const page=await filteredFileDisplays({pathPrefix:folder?'docs/'+folder:'docs',fileExtension:'md',limit:5,offset,sortBy,
+  ascendingWindow:sortOrder==='asc'?count:0,filter:{title:keyword,tag,mime:'text/markdown'}});
+ const snapshot=JSON.stringify([page.state,count,sortBy,sortOrder,folder,keyword,tag]);
+ if(state!==undefined&&state!==snapshot)rejectOperation('conflict');
+ if(page.missing.length){
+  await displayNotes(displaySources(page.missing),true);
+  return {items:[],state:snapshot,pending:true};
+ }
+ return {items:await datedNotes(page.items),state:snapshot,pending:false};
+});
+registerNotes('allocate',async()=>{const [noteId,requestId]=await Promise.all([newId(),newId()]);return {noteId,requestId};});
+registerNotes('create',createNote);
+registerNotes('replace',replaceNote);
+registerNotes('rebase',async({fileId,baseRevision,baseVersionId,source})=>{
+ boundedSource(source,fileId);
+ const header=await readNoteHeader(fileId),conflict={status:'conflict',revision:header.file.revision,versionId:header.file.versionId};
+ let base;
+ try{base=parseNote(await readCompleteSource(fileId,baseRevision,baseVersionId),fileId);}
+ catch(error){if(error?.code==='not_found')return conflict;throw error;}
+ const latest=parseNote(await readCompleteSource(fileId,header.file.revision,header.file.versionId),fileId),merged=mergeNote(base,parseNote(source,fileId),latest);
+ if(!merged)return conflict;
+ return {status:'ready',revision:header.file.revision,versionId:header.file.versionId,source:boundedSource(merged.source,fileId)};
+});
+registerNotes('rename',editMetadata);
+registerNotes('set-tags',editMetadata);
+registerNotes('set-icon',editMetadata);
+registerNotes('read',async ({fileId})=>{const file=await readNote(fileId);boundedSource(file.text,fileId);return file;});
+registerNotes('read-chunk',async input=>{
+  const chunk=await readFileChunk(input.fileId,{offset:input.offset??0,...(input.revision===undefined?{}:{revision:input.revision})});
+  if(!input.includeTitle)return chunk;
+  return {...chunk,title:(await noteSummary(chunk)).title};
+});
+registerNotes('source-begin',async input=>{
+  const snapshot=await listFiles({limit:1,fileExtension:'md'}),original=input.expectedRevision>0?await readNoteHeader(input.fileId):null;
+  if(original&&(original.file.revision!==input.expectedRevision||input.expectedVersionId!==undefined&&input.expectedVersionId!==original.file.versionId))rejectOperation('conflict');
+  const {expectedVersionId,...request}=input;
+  return progress(await beginFileWrite({...request,expectedState:snapshot.state,fileExtension:'md',mime:'text/markdown'}));
+});
+registerNotes('source-append',input=>appendFileWrite(input));
+registerNotes('source-state',async ({requestId})=>progress(await fileWriteState(requestId)));
+registerNotes('source-input',({requestId,...options})=>readFileWriteChunk(requestId,options));
+registerNotes('source-commit',commitSource);
+registerNotes('list',listNotes);
+registerNotes('list-children',children);
+registerNotes('move',moveNote);
+registerNotes('edit-body',editBody);
+registerNotes('append-body',appendBody);
+registerNotes('delete',deleteNote);
+registerNotes('restore',restoreNote);
+registerNotes('outcome',async ({requestId})=>publicOutcome(await fileWriteOutcome(requestId)));
+registerNotes('reconcile',async input=>publicOutcome(await reconcileFileWrite(input)));
+const publishedLocations=new Map();
+let layoutWork;
+async function publishLayout(input) {
+  const prepared=await prepareTree(input.continuation?.startsWith('tree:')?input.continuation.slice(5):undefined);
+  if(!prepared.tree)return {loading:{cursor:'tree:'+prepared.loading.cursor,completed:prepared.loading.completed}};
+  const tree=prepared.tree, paths=pathsFor(tree);
+  if(input.continuation?.startsWith('layout:')) {
+    if(!layoutWork || layoutWork.state!==tree.state || input.continuation!==layoutWork.token)rejectOperation('conflict');
+  } else {
+    if(input.continuation && !input.continuation.startsWith('tree:'))rejectOperation('invalid_argument');
+    layoutWork={id:await newId(),state:tree.state,at:0,items:[...tree.nodes.values()].filter(node=>!hasConflictAncestor(tree,node)).sort((a,b)=>paths.get(a.fileId).split('/').length-paths.get(b.fileId).split('/').length)};
+  }
+  const work=layoutWork,started=Date.now();let count=0;
+  while(work.at<work.items.length) {
+    const node=work.items[work.at],path=paths.get(node.fileId),key=JSON.stringify([node.revision,path]);
+    if(publishedLocations.get(node.fileId)!==key) {
+      await materializeFile(node.fileId,{revision:node.revision,path});publishedLocations.set(node.fileId,key);count++;
+    }
+    work.at++;
+    if(count>=4 || Date.now()-started>=100)break;
+  }
+  if(work.at<work.items.length){work.token='layout:'+JSON.stringify({id:work.id,at:work.at});return {loading:{cursor:work.token,completed:4096+work.at}};}
+  for(const id of publishedLocations.keys())if(!tree.nodes.has(id))publishedLocations.delete(id);
+  return {status:'ready'};
+}
+function hasConflictAncestor(tree,node){for(let id=node.fileId;id!==null;id=tree.nodes.get(id)?.parentId??null)if(tree.nodes.get(id)?.conflicted)return true;return false;}
+const completeSources=new Map();
+async function readCompleteSource(fileId,revision,versionId){
+ const first=await readTextFileChunk(fileId,{revision,offset:0});
+ if(versionId!==undefined&&first.versionId!==versionId)rejectOperation('conflict');
+ const key=first.versionId,cached=completeSources.get(key);if(cached!==undefined)return cached;
+ let source='',offset=0;
+ for(let step=0;step<2048;step++){
+  const chunk=step===0?first:await readTextFileChunk(fileId,{revision,offset});
+  if(chunk.versionId!==first.versionId||chunk.contentHash!==first.contentHash||chunk.size!==first.size||chunk.fileId!==fileId||chunk.revision!==first.revision||chunk.offset!==offset)rejectOperation('conflict');
+  source+=chunk.text;
+  if(chunk.nextOffset===null){if(source.length<=131072){let units=[...completeSources.values()].reduce((sum,value)=>sum+value.length,0);while(completeSources.size>=8||units+source.length>262144){const oldest=completeSources.keys().next().value;units-=completeSources.get(oldest).length;completeSources.delete(oldest);}completeSources.set(key,source);}return source;}
+  if(chunk.nextOffset<=offset)rejectOperation('conflict');offset=chunk.nextOffset;
+ }
+ rejectOperation('body_too_large');
+}
+registerResources(registerNotes,{tree:prepareTree});
+registerNotes('outline',async({fileId,revision,offset=0})=>{const header=await readNoteHeader(fileId,revision),source=await readCompleteSource(fileId,header.file.revision),body=parseNote(source,fileId).body;if(body.length>65536)rejectOperation('body_too_large');const headings=markdownHeadings(body);if(!Number.isSafeInteger(offset)||offset<0)rejectOperation('invalid_argument');return {revision:header.file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};});
+let referenceWork;
+async function publishReferences(input){
+ const continuation=input.continuation?.startsWith('refs:')?input.continuation:undefined;
+ if(continuation){if(!referenceWork||referenceWork.token!==continuation)rejectOperation('conflict');}else referenceWork={id:await newId(),at:0,step:0,changed:false,treeCursor:undefined};
+ const work=referenceWork,prepared=await prepareTree(work.treeCursor);work.treeCursor=prepared.loading?.cursor;
+ if(prepared.tree){const tree=prepared.tree,paths=pathsFor(tree),nodes=[...tree.nodes.values()].filter(node=>!hasConflictAncestor(tree,node)).sort((a,b)=>a.fileId.localeCompare(b.fileId));
+  if(!work.locationLoaded){work.location=await referenceLocation(input,tree);work.locationLoaded=true;}
+  if(work.at<nodes.length){const node=nodes[work.at],before=work.location?.versions.get(node.fileId)===node.revision?work.location.paths:undefined;if(await repairReferenceFile(node,paths,readCompleteSource,before))work.changed=true;work.at++;}
+  else if(work.changed){work.at=0;work.changed=false;}else {await work.location?.finish();return {status:'ready'};}
+ }
+ work.step++;if(work.step>20000)rejectOperation('body_too_large');work.token='refs:'+JSON.stringify({id:work.id,step:work.step});return {loading:{cursor:work.token,completed:4608+work.step}};
+}
+registerNotes('conflicts',input=>listFileConflicts(input));
+registerNotes('conflict-versions',input=>listFileConflictVersions(input));
+registerNotes('conflict-read',input=>readFileConflict(input));
+registerNotes('conflict-resolve',input=>resolveFileConflict(input));
+registerNotes('conflict-outcome',input=>fileConflictOutcome(input));
+registerNotes('prepare-layout',publishLayout);
+registerNotes('publish',async input=>{
+  if(!input.continuation&&input.revision===1){
+    const header=await readNoteHeader(input.fileId);
+    if(header.file.revision===1){
+      const path=await creationPath(input.fileId,header.fields.title,header.fields.parentId);
+      await materializeFile(input.fileId,{revision:1,path});
+      publishedLocations.set(input.fileId,JSON.stringify([1,path]));
+      return {status:'ready',fileId:input.fileId,revision:1,currentRevision:1};
+    }
+  }
+  if(!input.continuation||input.continuation.startsWith('publish:')){
+    const prepared=await prepareTree(input.continuation?.slice(8));
+    if(!prepared.tree)return {loading:{cursor:'publish:'+prepared.loading.cursor,completed:prepared.loading.completed}};
+    input={...input,continuation:undefined};
+    const tree=prepared.tree,node=tree.nodes.get(input.fileId);
+    if(node?.conflicted)return {status:'conflicted',fileId:input.fileId,revision:input.revision};
+    let header;
+    try{header=await readNoteHeader(input.fileId);}catch(error){if(error?.code!=='not_found')throw error;}
+    const revision=Math.max(input.revision,header?.file.revision??input.revision);
+    // A newly created empty note only needs its own readable path.
+    if(input.revision===1&&revision===1&&header&&header.file.size===header.fields.bodyOffset&&node&&!hasConflictAncestor(tree,node)){
+      const path=pathsFor(tree).get(input.fileId);
+      await materializeFile(input.fileId,{revision,path});
+      publishedLocations.set(input.fileId,JSON.stringify([revision,path]));
+      return {status:'ready',fileId:input.fileId,revision,currentRevision:revision};
+    }
+    await materializeFile(input.fileId,{revision});
+  }
+  if(!input.continuation?.startsWith('refs:')){const layout=await publishLayout(input);if(layout.loading)return layout;}
+  const result=await publishReferences(input);
+  if(result.loading)return result;let currentRevision=input.revision;try{currentRevision=(await readNoteHeader(input.fileId)).file.revision;}catch(error){if(error?.code!=='not_found')throw error;}return {status:'ready',fileId:input.fileId,revision:input.revision,currentRevision};
+});
+registerNotes('check-title',async input=>{
+  const tree=await noteTree();placement(tree,input.fileId,input.parentId);
+  let paths;
+  try{paths=proposedPaths(tree.nodes,{fileId:input.fileId,title:input.title,parentId:input.parentId});}
+  catch(error){return {error:error.message};}
+  try{await materializeFile(input.fileId,{revision:tree.nodes.get(input.fileId)?.revision ?? 0,path:paths.get(input.fileId),checkOnly:true});}
+  catch(error){if(error?.code==='conflict')return {error:'duplicate'};if(error?.code==='invalid_argument')return {error:'path'};throw error;}
+  return {error:null};
+});
+registerNotes('suggest-title',async({title,parentId})=>{
+  const tree=await noteTree(),used=new Set([...tree.nodes.values()].filter(node=>node.parentId===parentId).map(node=>titleKey(node.title)));
+  let value=title;for(let index=2;used.has(titleKey(value));index++)value=title+' '+index;
+  return {title:value};
+});
+registerNotes('rebuild',input=>rebuildFileTextIndex(input));
+registerNotes('search',searchNotes);
+
+const viewQueries = new Map();
+registerNotes('workspace', async input => {
+  const {kind,tag,fileId} = input, query = input.query ?? '';
+  if (!['all','tag','search','tags','path','backlinks','outgoing','link-targets'].includes(kind) ||
+      (kind === 'tag' ? typeof tag !== 'string' || !tag.length : tag !== undefined) ||
+      (['path','backlinks','outgoing'].includes(kind) ? typeof fileId !== 'string' : fileId !== undefined) ||
+      typeof query !== 'string' || query.length > 256 || !['search','tags','link-targets'].includes(kind) && input.query !== undefined || kind === 'search' && !query.trim()) rejectOperation('invalid_argument');
+  const continuation = input.continuation;
+  if (continuation !== undefined && (typeof continuation !== 'string' || !/^[tf]:/.test(continuation))) rejectOperation('invalid_argument');
+  const prepared = await prepareTree(continuation?.startsWith('t:') ? continuation.slice(2) : undefined);
+  if (!prepared.tree) {
+    if (continuation?.startsWith('f:') || input.cursor) rejectOperation('conflict');
+    return {items:[],totalCount:null,nextCursor:null,loading:{...prepared.loading,cursor:'t:'+prepared.loading.cursor}};
+  }
+  const tree = prepared.tree, paths=pathsFor(tree), scope = tree.sourceCursor ?? tree.state;
+  const key = JSON.stringify([scope,kind,tag,fileId,query]);
+  let build = viewQueries.get(key);
+  if (continuation?.startsWith('f:') && (!build || continuation !== build.continuation)) rejectOperation('conflict');
+  if (!build) {
+    if (input.cursor) rejectOperation('conflict');
+    if (viewQueries.size >= 8) viewQueries.delete(viewQueries.keys().next().value);
+    build = {id:await newId(),nodes:[...tree.nodes.values()],items:[],matches:new Set(),tags:new Map(),at:0,work:0,state:tree.state};
+    if(['backlinks','outgoing'].includes(kind)&&!tree.nodes.has(fileId))rejectOperation('not_found');
+    if(kind==='outgoing')build.nodes=[tree.nodes.get(fileId)];
+    if (kind === 'path') {
+      if (!tree.nodes.has(fileId)) rejectOperation('not_found');
+      for (let id=fileId;id!==null;id=tree.nodes.get(id).parentId) build.items.unshift(tree.nodes.get(id));
+      build.at=build.nodes.length;
+    }
+    viewQueries.set(key,build);
+  }
+  if (build.state !== tree.state) rejectOperation('conflict');
+  const started = Date.now(), needle = kind==='link-targets'?titleKey(query.trim()):query.trim().toLowerCase();
+  let inspected = 0;
+  while (build.at < build.nodes.length && inspected < (['all','link-targets'].includes(kind) ? 20 : 4)) {
+    const node = build.nodes[build.at];
+    let matches = kind === 'all', advance = true;
+    if(kind==='link-targets')matches=titleKey(paths.get(node.fileId)).includes(needle);
+    else if (kind === 'tag' || kind === 'tags') {
+      const header = await readNoteHeader(node.fileId,node.revision);
+      if (kind === 'tags') for (const name of new Set(header.fields.tags)) {
+        if (name.toLowerCase().includes(needle)) build.tags.set(name,(build.tags.get(name) ?? 0)+1);
+      }
+      else matches = header.fields.tags.includes(tag);
+    } else if(['backlinks','outgoing'].includes(kind)){
+      if(node.conflicted){build.at++;build.work++;inspected++;continue;}
+      if(!build.body){const header=await readNoteHeader(node.fileId,node.revision);build.body={offset:header.fields.bodyOffset,text:''};}
+      const chunk=await readTextFileChunk(node.fileId,{revision:node.revision,offset:build.body.offset});build.body.text+=chunk.text;
+      if(chunk.nextOffset!==null){build.body.offset=chunk.nextOffset;advance=false;}else{const ids=new Set(markdownReferences(build.body.text).filter(reference=>reference.kind==='note').map(reference=>resolveWiki(paths.get(node.fileId),reference.href,paths)).filter(Boolean));if(kind==='backlinks')matches=ids.has(fileId);else for(const id of ids){const target=tree.nodes.get(id);if(target&&!build.matches.has(id)){build.items.push(target);build.matches.add(id);}}}
+    } else if (kind === 'search') {
+      if (!build.body) {
+        const header = await readNoteHeader(node.fileId,node.revision);
+        matches = header.fields.title.toLowerCase().includes(needle);
+        if (!matches) build.body = {offset:header.fields.bodyOffset,tail:''};
+      }
+      if (build.body) {
+        // Stream literal matches: the shared word index cannot find Chinese substrings.
+        const chunk = await readTextFileChunk(node.fileId,{revision:node.revision,offset:build.body.offset});
+        if (chunk.offset !== build.body.offset || chunk.revision !== node.revision || typeof chunk.text !== 'string') rejectOperation('conflict');
+        const text = build.body.tail+chunk.text.toLowerCase();
+        matches = text.includes(needle);
+        if (!matches && chunk.nextOffset !== null) {
+          if (!Number.isSafeInteger(chunk.nextOffset) || chunk.nextOffset <= chunk.offset || chunk.nextOffset >= chunk.size) rejectOperation('capability_unavailable');
+          build.body = {offset:chunk.nextOffset,tail:text.slice(-needle.length)};
+          advance = false;
+        }
+      }
+    }
+    if (matches) {build.items.push(node);build.matches.add(node.fileId);}
+    if (advance) {build.at++;build.body=undefined;}
+    inspected++;build.work++;
+    if (Date.now()-started >= 100) break;
+  }
+  if (build.at < build.nodes.length) {
+    build.continuation='f:'+JSON.stringify({id:build.id,done:build.work});
+    return {items:[],totalCount:null,nextCursor:null,loading:{cursor:build.continuation,completed:4096+build.work}};
+  }
+  if (!build.finished) {
+    if (kind === 'search') {
+      const visible = new Set();
+      for (const row of build.items) for (let id=row.fileId;id!==null&&!visible.has(id);id=tree.nodes.get(id).parentId) visible.add(id);
+      build.items=[...visible].map(id=>({...tree.nodes.get(id),matched:build.matches.has(id)}));
+    } else if (kind === 'tags') build.items=[...build.tags].map(([name,count])=>({name,count}));
+    if(kind==='link-targets'){const rank=row=>{const title=titleKey(row.title);return title===needle?0:title.startsWith(needle)?1:title.includes(needle)?2:3;};build.items.sort((a,b)=>rank(a)-rank(b)||paths.get(a.fileId).localeCompare(paths.get(b.fileId)));}
+    else if (kind !== 'path') build.items.sort((a,b)=>(a.title ?? a.name).localeCompare(b.title ?? b.name));
+    build.finished=true;
+  }
+  let offset = 0;
+  if (input.cursor !== undefined) {
+    let cursor;try {cursor=JSON.parse(input.cursor);} catch (_) {rejectOperation('invalid_argument');}
+    if (!cursor || Object.keys(cursor).length !== 4 || cursor.query !== build.id || cursor.state !== tree.state || cursor.source !== tree.sourceCursor || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || cursor.offset >= build.items.length) rejectOperation('conflict');
+    if (cursor.source) await listFiles({limit:1,fileExtension:'md',cursor:cursor.source});
+    offset=cursor.offset;
+  }
+  const final=await listFiles({limit:1,fileExtension:'md'});if (final.state!==tree.state) rejectOperation('conflict');
+  return {items:build.items.slice(offset,offset+5).map(row=>(kind==='link-targets'||kind!=='tags'&&[...tree.nodes.values()].filter(node=>titleKey(node.title)===titleKey(row.title)).length>1)?{...row,path:paths.get(row.fileId)}:row),totalCount:build.items.length,nextCursor:offset+5<build.items.length ? JSON.stringify({query:build.id,state:tree.state,source:tree.sourceCursor,offset:offset+5}) : null};
+});
+registerSettings();
+registerNotes('settings-read',()=>readConfiguration());
+registerNotes('settings-write',({requestId,revision,values})=>writeConfiguration(requestId,revision,values));

@@ -1,0 +1,17 @@
+[data-rf-part=dialog] { flex:1; min-height:0; display:flex; flex-direction:column; margin:0; background:var(--rf-dialog-bg); }
+[data-rf-part=dialog] header { padding:calc(var(--rf-space) * 5) calc(var(--rf-space) * 6) calc(var(--rf-space) * 3); }
+[data-rf-part=dialog] h1 { font-size:var(--rf-type-size-title); font-weight:var(--rf-type-weight-strong); margin:0; }
+[data-rf-part=dialog-content] { flex:1; min-height:0; overflow:auto; padding:0 calc(var(--rf-space) * 6) calc(var(--rf-space) * 4); display:flex; flex-direction:column; gap:calc(var(--rf-space) * 4); }
+[data-rf-part=dialog-content] p { white-space:pre-wrap; margin:0; }
+[data-rf-part=dialog-content] label { display:flex; flex-direction:column; gap:6px; }
+[data-rf-part=dialog-content] input:not([type=checkbox]), [data-rf-part=dialog-content] select { width:100%; }
+[data-rf-part=dialog-content] label:has(> input[role=switch]) { flex-direction:row; align-items:center; justify-content:space-between; gap:calc(var(--rf-space) * 3); min-height:var(--rf-control-height); }
+[data-rf-part=dialog-editor] { flex:1; min-height:180px; border:var(--rf-border-width) var(--rf-border-style) var(--rf-border); border-radius:var(--rf-dialog-radius); overflow:hidden; }
+[data-rf-part=dialog-field-editor] { height:180px; border:var(--rf-border-width) var(--rf-border-style) var(--rf-border); border-radius:var(--rf-dialog-radius); overflow:hidden; }
+[data-rf-part=dialog] footer { display:flex; gap:calc(var(--rf-space) * 2); align-items:center; padding:calc(var(--rf-space) * 3) calc(var(--rf-space) * 6) calc(var(--rf-space) * 5); border-top:var(--rf-border-width) var(--rf-border-style) var(--rf-border); }
+[data-rf-part=dialog] footer span { margin-right:auto; font-size:var(--rf-type-size-small); color:var(--rf-text-muted); }
+[data-rf-part=dialog] footer [role=alert] { color:var(--rf-danger); }
+[data-rf-part=dialog] footer button { padding:calc(var(--rf-space) * 2) calc(var(--rf-space) * 4); min-height:var(--rf-control-height-lg); }
+[data-rf-part=dialog] button[type=submit] { background:var(--rf-button-primary-bg); color:var(--rf-button-primary-text); }
+@media(max-width:480px){[data-rf-part=dialog] header {padding:calc(var(--rf-space) * 4);}[data-rf-part=dialog-content]{padding:0 calc(var(--rf-space) * 4) calc(var(--rf-space) * 3);}[data-rf-part=dialog] footer{padding:calc(var(--rf-space) * 3) calc(var(--rf-space) * 4);flex-wrap:wrap;}[data-rf-part=dialog] footer span{flex-basis:100%;}}
+[data-rf-part=dialog] button[type=submit]:hover:not(:disabled) { background:var(--rf-button-primary-hover-bg); }

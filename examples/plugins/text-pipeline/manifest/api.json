@@ -1,0 +1,102 @@
+{
+  "operations": [
+    {
+      "key": "format",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "configuration",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "configure",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "uppercase": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requestId",
+          "revision",
+          "prefix",
+          "uppercase"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "allocate",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "pipeline",
+      "operations": [
+        "format",
+        "configuration",
+        "configure",
+        "allocate"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ],
+  "apiDependencies": [
+    {
+      "provider": "example-text-tools",
+      "apiContractKey": "text-tools",
+      "operationKey": "read",
+      "required": true
+    },
+    {
+      "provider": "example-text-tools",
+      "apiContractKey": "text-tools",
+      "operationKey": "write",
+      "required": true
+    }
+  ]
+}

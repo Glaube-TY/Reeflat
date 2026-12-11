@@ -1,0 +1,9 @@
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault
+-keep class * extends com.getcapacitor.Plugin { *; }
+-keep class app.reeflat.kernel.mobile.** { *; }
+-keep class go.** { *; }
+-keep class app.reeflat.mobile.AndroidSecrets { *; }
+-keep class app.reeflat.mobile.ReeflatNotifications { *; }
+-keep class app.reeflat.mobile.MainActivity { *; }
+-keep class app.reeflat.mobile.ReeflatAlarmReceiver { *; }
+-keep class app.reeflat.mobile.ReeflatAlarmReceiver$Rearm { *; }

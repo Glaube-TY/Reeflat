@@ -1,0 +1,13 @@
+{
+  "name": "@reeflat/quickjs-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.22.2" },
+  "scripts": { "test": "node --test", "build": "node build.mjs" },
+  "dependencies": {
+    "quickjs-emscripten-core": "0.32.0",
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0"
+  },
+  "devDependencies": { "esbuild": "0.25.12" }
+}

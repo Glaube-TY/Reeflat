@@ -1,0 +1,39 @@
+{
+  "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
+  "format": 1,
+  "key": "launcher",
+  "sdk": 1,
+  "description": {
+    "zh": "集中收藏网站和常用启动项。Windows 可启动本机程序、文件夹和快捷方式；其他客户端显示当前环境支持的入口。",
+    "en": "Keep websites and frequently used launch items together. Windows can open local apps, folders and shortcuts; other clients show the entries their environment supports."
+  },
+  "name": {
+    "en": "Quick launch",
+    "zh": "快捷启动"
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "requiredCapabilities": [
+    "data.own.read",
+    "data.own.write",
+    "ui.dialog",
+    "system.applications.read",
+    "system.applications.open",
+    "system.links.open",
+    "files.own.read",
+    "files.own.write",
+    "system.resources.read",
+    "system.resources.select",
+    "system.resources.open",
+    "system.resources.context-menu",
+    "system.desktop.read",
+    "system.desktop.open",
+    "system.desktop.context-menu",
+    "system.programs.select",
+    "system.programs.read",
+    "system.programs.open",
+    "system.programs.context-menu",
+    "system.links.icon"
+  ],
+  "dependencies": []
+}

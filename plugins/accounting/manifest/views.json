@@ -1,0 +1,33 @@
+{
+  "views": [
+    {
+      "key": "main",
+      "kind": "component",
+      "title": {
+        "zh": "记账",
+        "en": "Accounting"
+      },
+      "preferredWidth": 0.85,
+      "preferredHeight": 0.88,
+      "maxInstances": 1,
+      "operations": [
+        "accounts",
+        "entries",
+        "save-account",
+        "save-entry",
+        "remove-entry",
+        "pending",
+        "outcome",
+        "statement-balance",
+        "reconcile",
+        "refund-balance",
+        "budgets",
+        "save-budget",
+        "schedules",
+        "save-schedule",
+        "post-schedule"
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

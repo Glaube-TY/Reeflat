@@ -1,0 +1,133 @@
+{
+  "name": "@reeflat/plugin",
+  "version": "0.4.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./browser": {
+      "types": "./browser.d.ts",
+      "import": "./browser.js"
+    },
+    "./ui": {
+      "types": "./ui.d.ts",
+      "import": "./ui.js"
+    },
+    "./ui.css": "./ui.css",
+    "./icons": {
+      "types": "./icons.d.ts",
+      "import": "./icons.js"
+    },
+    "./icons-react": {
+      "types": "./icons-react.d.ts",
+      "import": "./icons-react.js"
+    },
+    "./sidebar-react": {
+      "types": "./sidebar-react.d.ts",
+      "import": "./sidebar-react.js"
+    },
+    "./emoji": {
+      "types": "./emoji.d.ts",
+      "import": "./emoji.js"
+    },
+    "./emoji-react": {
+      "types": "./emoji-react.d.ts",
+      "import": "./emoji-react.js"
+    },
+    "./document-icon": {
+      "types": "./document-icon.d.ts",
+      "import": "./document-icon.js"
+    },
+    "./resource-display": {
+      "types": "./resource-display.d.ts",
+      "import": "./resource-display.js"
+    },
+    "./gestures": {
+      "types": "./gestures.d.ts",
+      "import": "./gestures.js"
+    },
+    "./page": {
+      "types": "./page.d.ts",
+      "import": "./page.js"
+    },
+    "./sync": {
+      "types": "./sync.d.ts",
+      "import": "./sync.js"
+    },
+    "./subscriptions": {
+      "types": "./subscriptions.d.ts",
+      "import": "./subscriptions.js"
+    }
+  },
+  "bin": {
+    "reefpack": "./pack.mjs"
+  },
+  "files": [
+    "index.js",
+    "storage.js",
+    "collection.js",
+    "conflict.js",
+    "index.d.ts",
+    "pack.mjs",
+    "manifest.mjs",
+    "README.md",
+    "browser.js",
+    "browser.d.ts",
+    "ui.js",
+    "ui.d.ts",
+    "ui.css",
+    "i18n.mjs",
+    "i18n.d.mts",
+    "ui-text.js",
+    "UI.md",
+    "icons.js",
+    "icons.d.ts",
+    "icons-react.js",
+    "icons-react.d.ts",
+    "icons.generated.js",
+    "icon-names.d.ts",
+    "THIRD_PARTY_NOTICES.txt",
+    "sidebar.js",
+    "sidebar-react.js",
+    "sidebar-react.d.ts",
+    "emoji.js",
+    "emoji.d.ts",
+    "emoji-react.js",
+    "emoji-react.d.ts",
+    "document-icon.js",
+    "document-icon.d.ts",
+    "emoji-id.js",
+    "emoji-values.js",
+    "emoji-catalog.json",
+    "EMOJI_LICENSES.txt",
+    "resource-display.js",
+    "resource-display.d.ts",
+    "gestures.js",
+    "gestures.d.ts",
+    "page.js",
+    "page.d.ts",
+    "sync.js",
+    "sync.d.ts",
+    "subscriptions.js",
+    "subscriptions.d.ts"
+  ],
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "dependencies": {
+    "node-diff3": "3.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  }
+}

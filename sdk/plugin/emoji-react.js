@@ -1,0 +1,4 @@
+import {createElement,useLayoutEffect,useRef} from 'react';
+import {setDocumentIcon,bindIconPicker} from './emoji.js';
+export function DocumentIcon({value=null}){const ref=useRef(null);useLayoutEffect(()=>{setDocumentIcon(ref.current,value);},[value]);return createElement('span',{ref,'data-rf-part':'document-icon','aria-hidden':true});}
+export function DocumentIconPicker({value=null,label,onSelect,locale='zh',disabled=false}){const ref=useRef(null),latest=useRef({value,onSelect});latest.current={value,onSelect};useLayoutEffect(()=>bindIconPicker(ref.current,{value:()=>latest.current.value,onSelect:value=>latest.current.onSelect(value),locale}),[locale]);return createElement('button',{ref,type:'button',disabled,title:label,'aria-label':label,'aria-haspopup':'dialog','data-rf-part':'document-icon-trigger'},createElement(DocumentIcon,{value}));}

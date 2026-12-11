@@ -1,0 +1,12 @@
+{
+  "name": "@reeflat/desktop",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "swagger-ui-dist": "5.34.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}
