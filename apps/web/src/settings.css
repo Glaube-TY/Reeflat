@@ -41,9 +41,37 @@
  flex:0 1 auto;inline-size:auto;min-inline-size:min(44%,13rem);max-inline-size:min(100%,22rem);
  margin-inline-start:auto;background-color:var(--rf-surface-soft);
 }
-[data-rf-layout=settings-diagnostic] > :first-child{flex:none;max-inline-size:50%;overflow-wrap:anywhere}
-[data-rf-layout=settings-diagnostic] > :last-child{min-inline-size:0;overflow-wrap:anywhere;text-align:end}
 [data-rf-part=diagnostic-preview]{display:block;inline-size:100%;margin-block:var(--rf-space)}
+[data-rf-part=about-content]{
+ display:grid;gap:calc(var(--rf-space) * 5);max-inline-size:38rem;margin-inline:auto;overflow-wrap:anywhere;
+}
+[data-rf-part=about-content] > section{display:grid;gap:calc(var(--rf-space) * 2);min-inline-size:0}
+[data-rf-part=about-content] > section + section{
+ border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);
+ padding-block-start:calc(var(--rf-space) * 4);
+}
+[data-rf-part=about-content] :is(h2,h3,p){margin:0}
+[data-rf-part=about-content] h2{font-size:var(--rf-type-size-title)}
+[data-rf-part=about-content] h3{font-size:var(--rf-type-size-heading)}
+[data-rf-part=about-brand],[data-rf-part=about-version]{display:flex;align-items:center;gap:calc(var(--rf-space) * 3)}
+[data-rf-part=about-brand] p,[data-rf-part=about-version]{color:var(--rf-text-muted)}
+[data-rf-part=about-version]{flex-wrap:wrap;font-variant-numeric:tabular-nums}
+[data-rf-part=about-content] [data-rf-part=settings-actions]{justify-content:flex-start}
+[data-rf-part=about-links]{list-style:none;margin:0;padding:0}
+[data-rf-part=about-links] > li + li{border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft)}
+[data-rf-part=about-links] > li > :is(a,button){
+ display:flex;align-items:center;justify-content:space-between;gap:calc(var(--rf-space) * 3);
+ inline-size:100%;min-block-size:var(--rf-control-hit-size);padding:var(--rf-space) calc(var(--rf-space) * 2);
+ color:var(--rf-text);text-align:start;text-decoration:none;
+}
+[data-rf-part=about-links] > li > a:hover{background:var(--rf-row-hover-bg)}
+[data-rf-part=about-links] > li > :is(a,button):focus-visible{
+ outline:var(--rf-focus-width) solid var(--rf-focus-color);outline-offset:calc(-1 * var(--rf-focus-width));
+}
+[data-rf-part=about-links] [data-rf-icon],[data-rf-part=about-brand] > [data-rf-icon]{flex:none}
+[data-rf-part=mobile-settings-content] [data-rf-part=about-content] [data-rf-part=settings-actions] button{
+ min-block-size:var(--rf-control-hit-size);max-inline-size:100%;white-space:normal;
+}
 [data-rf-part=settings-card] [data-rf-part=setting-row] > [data-rf-part=settings-actions]{justify-content:flex-end}
 [data-rf-part=mobile-settings-content] [data-rf-part=settings-card] [data-rf-part=setting-toggle]{
  background:transparent;border-inline:0;border-block-end:0;border-radius:0;min-block-size:var(--rf-mobile-row-height);

@@ -28,5 +28,5 @@ Reeflat 是本地优先的个人工作平台。用工作台组织笔记、任务
 
 - 插件作者从[插件 SDK](docs/PLUGIN_SDK.md)和[示例](docs/examples/PLUGINS.md)开始。
 - 源码构建见[开发指南](docs/DEVELOPMENT.md)。平台结构见[总体架构](docs/ARCHITECTURE.md)。
-- 反馈问题时附平台、操作步骤及「关于与诊断」导出的脱敏信息。[GitHub Issues](https://github.com/Glaube-TY/Reeflat/issues)
+- 反馈问题时附平台、操作步骤及脱敏诊断。打开「设置 → 关于 → 预览脱敏诊断」导出文件。[GitHub Issues](https://github.com/Glaube-TY/Reeflat/issues)
 - 源码采用 [MIT 许可](LICENSE)。随包分发的第三方组件带有[许可与声明](apps/web/public/licenses/)。

@@ -128,16 +128,32 @@ async fn download(update: &Update, size: usize) -> Result<Vec<u8>, bool> {
     }
 }
 
+fn product_link(target: &str) -> Option<&'static str> {
+    match target {
+        "releases" => Some(RELEASES),
+        "repository" => Some("https://github.com/Glaube-TY/Reeflat"),
+        "issues" => Some("https://github.com/Glaube-TY/Reeflat/issues"),
+        _ => None,
+    }
+}
+
+pub(crate) fn open_product_link(window: &WebviewWindow, target: &str) -> Value {
+    let Some(url) = product_link(target) else {
+        return rejected("invalid_argument");
+    };
+    let owner = window.hwnd().ok().map(|handle| handle.0 as isize);
+    if native::open_shell(owner, url) {
+        accepted(Value::Null)
+    } else {
+        rejected("capability_unavailable")
+    }
+}
+
 pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) -> Value {
     let app = window.app_handle();
     let installed = native::installed();
     if action == "update.open" {
-        let owner = window.hwnd().ok().map(|handle| handle.0 as isize);
-        return if native::open_shell(owner, RELEASES) {
-            accepted(Value::Null)
-        } else {
-            rejected("capability_unavailable")
-        };
+        return open_product_link(window, "releases");
     }
     let Ok(mut pending) = host.updates.pending.try_lock() else {
         return rejected("busy");
@@ -327,6 +343,22 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_link_only_accepts_known_targets() {
+        assert_eq!(product_link("releases"), Some(RELEASES));
+        assert_eq!(
+            product_link("repository"),
+            Some("https://github.com/Glaube-TY/Reeflat")
+        );
+        assert_eq!(
+            product_link("issues"),
+            Some("https://github.com/Glaube-TY/Reeflat/issues")
+        );
+        assert_eq!(product_link(RELEASES), None);
+        assert_eq!(product_link(""), None);
+        assert_eq!(product_link("file:///C:/"), None);
+    }
 
     #[test]
     fn update_requires_newer_version_and_preview_asset() {

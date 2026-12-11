@@ -98,8 +98,11 @@ function App({space}:{space?:DataSpaceState}) {
  const modalOpen=useModalLayer();
  const locale=useLanguage(),languagePreference=useLanguagePreference(),[settings,setSettings]=useState(false),[layoutEditing,setLayoutEditing]=useState(false),[visitedSettings,setVisitedSettings]=useState<ReadonlySet<SettingsTab>>(()=>new Set());
  const [settingsTab,setSettingsTab]=useState<SettingsTab|null>(mobileShell?null:'general');
+ const [aboutVisited,setAboutVisited]=useState(false);
  useEffect(()=>{
   if(settings&&settingsTab&&['sync','api','network'].includes(settingsTab))setVisitedSettings(previous=>previous.has(settingsTab)?previous:new Set([...previous,settingsTab]));
+  if(!settings)setAboutVisited(false);
+  else if(settingsTab==='about')setAboutVisited(true);
  },[settings,settingsTab]);
  const [records,setRecords]=useState<PluginRow[]>([]),[workbench,setWorkbench]=useState<Workbench>(),[workspaceId,setWorkspaceId]=useState('');
  const workbenchRef=useRef<Workbench|undefined>(undefined);
@@ -841,9 +844,6 @@ function App({space}:{space?:DataSpaceState}) {
         {workbench?.preferences.panelHeadersVisible===false&&<div data-rf-part="setting-row"><span>{translate(zh, "workbench.panelsInThisWorkspace")}</span><div data-rf-part="settings-actions"><DialogTrigger label={translate(zh, "workbench.manageWorkspacePanels")} options={{width:560}} content={<section data-rf-part="settings-editor" data-rf-settings-editor><h3>{translate(zh, "workbench.panelsInThisWorkspace")}</h3><section data-rf-part="panel-management" aria-label={translate(zh, "workbench.panels")}>{workbench.panels.filter(panel=>panel.workspaceId===workspaceId).map(panel=>{const row=records.find(row=>row.key===panel.moduleKey),title=row?.views.find(view=>view.key===panel.viewKey)?.title[locale]??row?.name[locale]??panel.moduleKey;return <div key={panel.panelId}><span>{title}</span><button type="button" disabled={busy||mutationsBlocked} onClick={()=>void removePanel(panel).catch(()=>{})}>{(translate(zh, "workbench.remove"))+title}</button></div>;})}</section></section>}>{translate(zh, "workbench.manage")}</DialogTrigger></div></div>}
        </SettingsGroup>}
        {settings&&settingsTab==='general'&&(tauriHost||mobileHost)&&<Suspense fallback={null}><NetworkProxySettings locale={locale}/></Suspense>}
-       {settings&&settingsTab==='general'&&<SettingsGroup title={translate(locale,'settings.aboutDiagnostics')}>
-        <Suspense fallback={null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>
-       </SettingsGroup>}
       </div>
      </section>
      <section role={mobileShell?'region':'tabpanel'} id="settings-page-data" aria-labelledby="settings-tab-data" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='data'}>
@@ -877,6 +877,9 @@ function App({space}:{space?:DataSpaceState}) {
      <section role={mobileShell?'region':'tabpanel'} id="settings-page-api" aria-labelledby="settings-tab-api" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='api'}><div data-rf-part="settings-content">
       {visitedSettings.has('api')&&<Suspense fallback={<p role="status">{translate(zh, "workbench.readingApiSettings")}</p>}><div data-rf-part="settings-groups"><PluginAPISettings locale={locale} active={settings&&settingsTab==='api'} onManageAssistant={()=>setSettingsTab('agent')}/></div></Suspense>}
      </div></section>
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-about" aria-labelledby="settings-tab-about" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='about'}>
+      {settings&&(aboutVisited||settingsTab==='about')&&<Suspense fallback={null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>}
+     </section>
     </>;
  const settingsWindow=!mobileShell&&<SettingsWindow open={settings} locale={locale} tab={settingsTab??'general'} onTabChange={setSettingsTab} onClose={()=>setSettings(false)} feedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>}>{settingsContent}</SettingsWindow>;
  if(recovering&&!workbench)return <StartupScreen><p role="status">{translate(zh, "workbench.readingWorkspace")}</p></StartupScreen>;

@@ -2,11 +2,24 @@ import {useEffect,useState} from 'react';
 import {translate,type MessageKey,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {copyText,notify} from '../../../sdk/plugin/ui.js';
 import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
+import {Icon} from '../../../sdk/plugin/icons-react';
 import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileApplicationUpdate,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
 import {tauriCall,tauriHost} from './tauri-host';
 import type {ApplicationUpdate,NetworkDiagnostic} from './native';
 
 type Row=[MessageKey,string];
+const releasePage={target:'releases',label:'settings.releasePage',href:'https://github.com/Glaube-TY/Reeflat/releases'} as const;
+const productLinks=[
+ releasePage,
+ {target:'repository',label:'settings.projectRepository',href:'https://github.com/Glaube-TY/Reeflat'},
+ {target:'issues',label:'settings.issueTracker',href:'https://github.com/Glaube-TY/Reeflat/issues'},
+] as const;
+
+async function openProductLink(link:typeof productLinks[number]){
+ if(mobileHost)await openMobileLink(link.href);
+ else if(!(await tauriCall('application.open-product-link',{target:link.target})).ok)throw Error('link_unavailable');
+}
+
 const routeStages={ok:'settings.networkComplete',connect:'settings.networkConnect',trust:'settings.networkTrust',http:'settings.networkHttp',response:'settings.networkResponse',manifest:'settings.networkManifest',conflict:'settings.networkConflict',stale:'settings.networkStale','proxy-auth':'settings.networkProxyAuth'} as const;
 function describeRoute(route:NetworkDiagnostic|undefined,locale:Language){
  if(route?.purpose!=='update'||!Object.hasOwn(routeStages,route.stage)||!Number.isFinite(route.elapsedMs)||route.elapsedMs<0||route.elapsedMs>600000)return;
@@ -134,15 +147,12 @@ function UpdateControls({locale,onRoute}:{locale:Language;onRoute:(diagnostic:Ne
   }finally{setWorking(false);}
  };
  const open=async()=>{
-  const releases='https://github.com/Glaube-TY/Reeflat/releases';
-  try{
-   if(mobileHost)await openMobileLink(releases);
-   else if(!(await tauriCall('update.open')).ok)throw Error('update_unavailable');
-  }catch{setStatus('settings.updateUnavailable');}
+  try{await openProductLink(releasePage);}
+  catch{setStatus('settings.productLinkUnavailable');}
  };
  return <>
   <div data-rf-part="settings-actions">
-   <button type="button" disabled={working} onClick={()=>void run('check')}>{translate(locale,'settings.checkUpdates')}</button>
+   <button type="button" data-rf-variant="primary" disabled={working} onClick={()=>void run('check')}>{translate(locale,'settings.checkUpdates')}</button>
    {offer?.version&&offer.installable&&!ready&&<button type="button" disabled={working} onClick={()=>void run('download')}>{translate(locale,'settings.downloadUpdate')}</button>}
    {offer?.version&&offer.installable&&ready&&<button type="button" disabled={working} onClick={()=>void run('install')}>{translate(locale,'settings.saveAndUpdate')}</button>}
    {offer?.version&&!offer.installable&&<button type="button" disabled={working} onClick={()=>void open()}>{translate(locale,'settings.openReleases')}</button>}
@@ -163,6 +173,8 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
   key==='settings.hostEdition'&&Object.hasOwn(editionLabels,value)?translate(locale,editionLabels[value as keyof typeof editionLabels]):value;
  const routeText=describeRoute(route,locale);
  const summary=rows?[...rows,...(routeText?[['settings.updateRoute',routeText] as Row]:[]),['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n'):'';
+ const version=rows?.find(([key])=>key==='settings.softwareVersion')?.[1];
+ const preview=rows?.some(([key,value])=>key==='settings.releaseChannel'&&value==='preview');
  const copy=async()=>{
   if(!summary)return;
   try{
@@ -184,19 +196,41 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
   window.setTimeout(()=>URL.revokeObjectURL(url),1000);
  };
  const openLogs=window.reeflat?.application?.openLogs;
- return <>
-  {rows?.map(([key,value])=><div key={key} data-rf-part="setting-row" data-rf-layout="settings-diagnostic"><span>{translate(locale,key)}</span><span dir="auto">{displayValue(key,value)}</span></div>)}
-  {failed&&<p role="alert">{translate(locale,'settings.diagnosticsUnavailable')}</p>}
-  {(tauriHost||mobileHost)&&<UpdateControls locale={locale} onRoute={setRoute}/>}
-  {routeText&&<div data-rf-part="setting-row" data-rf-layout="settings-diagnostic"><span>{translate(locale,'settings.updateRoute')}</span><span>{routeText}</span></div>}
-  <div data-rf-part="settings-actions">
-   <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
-   <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} content={<>
-    <textarea data-rf-part="diagnostic-preview" rows={10} readOnly value={summary} aria-label={translate(locale,'settings.previewDiagnostics')}/>
-    <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
-   </>}>{translate(locale,'settings.previewDiagnostics')}</DialogTrigger>
-   <DialogTrigger label={translate(locale,'settings.licenses')} content={()=> <LicenseIndex locale={locale}/>}>{translate(locale,'settings.licenses')}</DialogTrigger>
-   {openLogs&&<button type="button" onClick={()=>void openLogs().then(reply=>{if(!reply.ok)throw Error('logs_unavailable');}).catch(()=>notify(translate(locale,'settings.openLogsFailed'),{tone:'error',key:'open-logs'}))}>{translate(locale,'settings.openLogsFolder')}</button>}
-  </div>
- </>;
+ return <div data-rf-part="about-content">
+  <section aria-labelledby="about-product-name">
+   <header data-rf-part="about-brand">
+    <Icon name="reeflat-logo" size={36} defaultOnly/>
+    <div><h2 id="about-product-name">Reeflat</h2><p>{translate(locale,'settings.aboutDescription')}</p></div>
+   </header>
+   {version&&<p data-rf-part="about-version"><span>{translate(locale,'settings.softwareVersion')} {version}</span>{preview&&<span data-rf-ui="badge" data-rf-size="sm">{translate(locale,'settings.releasePreview')}</span>}</p>}
+   {(tauriHost||mobileHost)&&<UpdateControls locale={locale} onRoute={setRoute}/>}
+  </section>
+  <section aria-labelledby="about-resources">
+   <h3 id="about-resources">{translate(locale,'settings.aboutResources')}</h3>
+   <ul data-rf-part="about-links">
+    {productLinks.map(link=>{
+     const contents=<><span>{translate(locale,link.label)}</span><Icon name="reeflat-external-link"/></>;
+     return <li key={link.target}>{tauriHost||mobileHost
+      ?<button type="button" data-rf-variant="ghost" onClick={()=>void openProductLink(link).catch(()=>notify(translate(locale,'settings.productLinkUnavailable'),{tone:'error',key:'product-link'}))}>{contents}</button>
+      :<a href={link.href} target="_blank" rel="noopener noreferrer">{contents}</a>}
+     </li>;
+    })}
+    <li><DialogTrigger variant="ghost" label={translate(locale,'settings.licenses')} content={()=> <LicenseIndex locale={locale}/>}>
+     <span>{translate(locale,'settings.licenses')}</span><Icon name="reeflat-chevron-right"/>
+    </DialogTrigger></li>
+   </ul>
+  </section>
+  <section aria-labelledby="about-support">
+   <h3 id="about-support">{translate(locale,'settings.aboutSupport')}</h3>
+   {failed&&<p role="alert">{translate(locale,'settings.diagnosticsUnavailable')}</p>}
+   <div data-rf-part="settings-actions">
+    <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
+    <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} options={{initialFocus:'textarea'}} content={<>
+     <textarea data-rf-part="diagnostic-preview" rows={10} readOnly value={summary} aria-label={translate(locale,'settings.previewDiagnostics')}/>
+     <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
+    </>}>{translate(locale,'settings.previewDiagnostics')}</DialogTrigger>
+    {openLogs&&<button type="button" onClick={()=>void openLogs().then(reply=>{if(!reply.ok)throw Error('logs_unavailable');}).catch(()=>notify(translate(locale,'settings.openLogsFailed'),{tone:'error',key:'open-logs'}))}>{translate(locale,'settings.openLogsFolder')}</button>}
+   </div>
+  </section>
+ </div>;
 }

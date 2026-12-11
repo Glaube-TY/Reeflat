@@ -5,7 +5,7 @@ import type {PageControl} from '../../../sdk/plugin/page.js';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {settingsTabs,type SettingsTab} from './SettingsWindow';
 
-const groups=['settings.app','settings.dataAndSync','settings.accessAndApi'] as const;
+const groups=['settings.app','settings.dataAndSync','settings.accessAndApi','settings.product'] as const;
 
 export function MobileSettings({open,onOpenChange,onPresenceChange,tab,onTabChange,locale,control,beforeClose,feedback,children}:{open:boolean;onOpenChange:(open:boolean)=>void;onPresenceChange:(present:boolean)=>void;tab:SettingsTab|null;onTabChange:(tab:SettingsTab|null)=>void;locale:'zh'|'en';control:RefObject<PageControl|null>;beforeClose:()=>Promise<boolean>;feedback:ReactNode;children:ReactNode}){
  const [detailOpen,setDetailOpen]=useState(false),[detailPresent,setDetailPresent]=useState(false),zh=locale==='zh';

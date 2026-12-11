@@ -280,6 +280,9 @@ pub async fn dispatch(
         "update.check" | "update.download" | "update.install" | "update.open" => {
             crate::updates::dispatch(&host, &window, action).await
         }
+        "application.open-product-link" => {
+            crate::updates::open_product_link(&window, input["target"].as_str().unwrap_or_default())
+        }
         "application.open-logs" => {
             let logs = host.installation.profile.join("logs");
             if std::fs::create_dir_all(&logs).is_ok()
