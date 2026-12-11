@@ -4,9 +4,16 @@ import {copyText,notify} from '../../../sdk/plugin/ui.js';
 import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
 import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileApplicationUpdate,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
 import {tauriCall,tauriHost} from './tauri-host';
-import type {ApplicationUpdate} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic} from './native';
 
 type Row=[MessageKey,string];
+const routeStages={ok:'settings.networkComplete',connect:'settings.networkConnect',trust:'settings.networkTrust',http:'settings.networkHttp',response:'settings.networkResponse',manifest:'settings.networkManifest',conflict:'settings.networkConflict',stale:'settings.networkStale','proxy-auth':'settings.networkProxyAuth'} as const;
+function describeRoute(route:NetworkDiagnostic|undefined,locale:Language){
+ if(route?.purpose!=='update'||!Object.hasOwn(routeStages,route.stage)||!Number.isFinite(route.elapsedMs)||route.elapsedMs<0||route.elapsedMs>600000)return;
+ const source=route.source==='r2'?'R2':route.source==='github'?'GitHub':undefined;
+ const line=route.route==='proxy'?translate(locale,'settings.networkSystemProxy'):route.route==='direct'?translate(locale,'settings.proxyDirect'):undefined;
+ return [source,line,translate(locale,routeStages[route.stage as keyof typeof routeStages]),Math.round(route.elapsedMs)+' ms'].filter(Boolean).join(' · ');
+}
 const editionLabels={development:'settings.editionDevelopment',installed:'settings.editionInstalled',portable:'settings.editionPortable'} as const;
 const versionNumber=(value:unknown)=>typeof value==='string'&&/^\d{1,6}(?:\.\d{1,8}){0,3}$/.test(value)?value:undefined;
 const webViewPackage=(value:unknown)=>typeof value==='string'&&value.length<=96&&/^(?:[a-z][a-z0-9_]*\.)+[a-z][a-z0-9_]*$/i.test(value)?value:undefined;
@@ -56,7 +63,7 @@ async function readDiagnostics(){
   add('settings.systemVersion',browserSystem());
   add('settings.browserRuntime',browserRuntime());
  }
- return rows;
+ return {rows,route:desktop?.result?.network??mobile?.network};
 }
 
 function LicenseIndex({locale}:{locale:Language}){
@@ -95,7 +102,7 @@ function LicenseIndex({locale}:{locale:Language}){
  </>;
 }
 
-function UpdateControls({locale}:{locale:Language}){
+function UpdateControls({locale,onRoute}:{locale:Language;onRoute:(diagnostic:NetworkDiagnostic|undefined)=>void}){
  const [offer,setOffer]=useState<ApplicationUpdate>(),[ready,setReady]=useState(false);
  const [working,setWorking]=useState(false),[status,setStatus]=useState<MessageKey>();
  const call=async(action:'check'|'download'|'install')=>{
@@ -112,7 +119,8 @@ function UpdateControls({locale}:{locale:Language}){
    const reply=await call(action);
    if(action==='check'){
     setOffer(reply);
-    setStatus(reply?.version?undefined:'settings.updateCurrent');
+    onRoute(reply?.diagnostic);
+    setStatus(reply?.unavailable?'settings.updateUnavailable':reply?.version?undefined:'settings.updateCurrent');
    }else if(action==='download'){
     setReady(true);
     setStatus('settings.updateReady');
@@ -145,15 +153,16 @@ function UpdateControls({locale}:{locale:Language}){
 }
 
 export default function AboutDiagnostics({locale,preference}:{locale:Language;preference:LanguagePreference}){
- const [rows,setRows]=useState<Row[]>(),[failed,setFailed]=useState(false);
+ const [rows,setRows]=useState<Row[]>(),[failed,setFailed]=useState(false),[route,setRoute]=useState<NetworkDiagnostic>();
  useEffect(()=>{
   let current=true;
-  void readDiagnostics().then(value=>{if(current)setRows(value);}).catch(()=>{if(current)setFailed(true);});
+  void readDiagnostics().then(value=>{if(current){setRows(value.rows);setRoute(previous=>previous??value.route);}}).catch(()=>{if(current)setFailed(true);});
   return()=>{current=false;};
  },[]);
  const displayValue=(key:MessageKey,value:string)=>key==='settings.releaseChannel'&&value==='preview'?translate(locale,'settings.releasePreview'):
   key==='settings.hostEdition'&&Object.hasOwn(editionLabels,value)?translate(locale,editionLabels[value as keyof typeof editionLabels]):value;
- const summary=rows?[...rows,['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n'):'';
+ const routeText=describeRoute(route,locale);
+ const summary=rows?[...rows,...(routeText?[['settings.updateRoute',routeText] as Row]:[]),['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n'):'';
  const copy=async()=>{
   if(!summary)return;
   try{
@@ -178,7 +187,8 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
  return <>
   {rows?.map(([key,value])=><div key={key} data-rf-part="setting-row" data-rf-layout="settings-diagnostic"><span>{translate(locale,key)}</span><span dir="auto">{displayValue(key,value)}</span></div>)}
   {failed&&<p role="alert">{translate(locale,'settings.diagnosticsUnavailable')}</p>}
-  {(tauriHost||mobileHost)&&<UpdateControls locale={locale}/>}
+  {(tauriHost||mobileHost)&&<UpdateControls locale={locale} onRoute={setRoute}/>}
+  {routeText&&<div data-rf-part="setting-row" data-rf-layout="settings-diagnostic"><span>{translate(locale,'settings.updateRoute')}</span><span>{routeText}</span></div>}
   <div data-rf-part="settings-actions">
    <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
    <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} content={<>

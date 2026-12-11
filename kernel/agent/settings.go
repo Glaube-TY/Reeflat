@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	openaimodel "github.com/cloudwego/eino-ext/components/model/openai"
@@ -66,12 +67,15 @@ type Service struct {
 	decisions            map[string]bool
 	clientApprovalSecret string
 	modelContextCatalogs sync.Map
+	network              atomic.Pointer[providerNetwork]
 	contextMeterHistory  *contextMeterHistory
 	contextHistoryEpoch  uint64
 }
 
 func New(store storage.AgentDeviceStore, secrets platform.SecretProtector, domain Domain, contextID string) *Service {
-	return &Service{store: store, secrets: secrets, domain: domain, contextID: contextID, runs: map[string]*run{}, finished: map[string]*run{}, decisions: map[string]bool{}, clientApprovalSecret: rand.Text()}
+	service := &Service{store: store, secrets: secrets, domain: domain, contextID: contextID, runs: map[string]*run{}, finished: map[string]*run{}, decisions: map[string]bool{}, clientApprovalSecret: rand.Text()}
+	service.ConfigureOutbound("", platform.SystemNetworkProxy())
+	return service
 }
 
 func (s *Service) Close() {
@@ -82,6 +86,7 @@ func (s *Service) Close() {
 	}
 	s.mutex.Unlock()
 	s.workers.Wait()
+	s.network.Load().router.Close()
 }
 
 type storedRecord[T any] struct {
@@ -242,6 +247,7 @@ type Model struct {
 	BaseURL              string        `json:"baseUrl"`
 	ModelID              string        `json:"modelId"`
 	ProxyURL             string        `json:"proxyUrl,omitempty"`
+	ProxyMode            string        `json:"proxyMode,omitempty"`
 	TimeoutSeconds       int           `json:"timeoutSeconds"`
 	Temperature          *float32      `json:"temperature,omitempty"`
 	KeyMask              string        `json:"keyMask"`
@@ -256,6 +262,7 @@ type ModelChange struct {
 	BaseURL        string       `json:"baseUrl"`
 	ModelID        string       `json:"modelId"`
 	ProxyURL       *string      `json:"proxyUrl,omitempty"`
+	ProxyMode      *string      `json:"proxyMode,omitempty"`
 	TimeoutSeconds int          `json:"timeoutSeconds,omitempty"`
 	Temperature    *float32     `json:"temperature,omitempty"`
 	APIKey         *string      `json:"apiKey,omitempty"`
@@ -378,6 +385,21 @@ func (s *Service) SaveModel(ctx context.Context, change ModelChange) (Model, err
 			proxyURL = endpoint.String()
 		}
 	}
+	proxyMode := effectiveProxyMode(previous.Model)
+	if change.ProxyMode != nil {
+		proxyMode = *change.ProxyMode
+	} else if change.ProxyURL != nil {
+		proxyMode = effectiveProxyMode(Model{ProxyURL: proxyURL})
+	}
+	switch proxyMode {
+	case "inherit", "auto", "direct":
+	case "manual":
+		if proxyURL == "" {
+			return Model{}, invalid
+		}
+	default:
+		return Model{}, invalid
+	}
 	modelOptions := previous.Model.Models
 	sameCatalogue := previous.Model.BaseURL == baseURL && previous.Model.ProxyURL == proxyURL && change.APIKey == nil
 	var remoteWindows map[string]int
@@ -452,7 +474,7 @@ func (s *Service) SaveModel(ctx context.Context, change ModelChange) (Model, err
 		return Model{}, invalid
 	}
 	saved := previous
-	saved.Model = Model{ID: change.ID, Revision: previous.Model.Revision + 1, Name: name, BaseURL: baseURL, ProxyURL: proxyURL, ModelID: modelID, TimeoutSeconds: timeout, Temperature: change.Temperature, KeyMask: previous.Model.KeyMask, Models: modelOptions}
+	saved.Model = Model{ID: change.ID, Revision: previous.Model.Revision + 1, Name: name, BaseURL: baseURL, ProxyURL: proxyURL, ProxyMode: proxyMode, ModelID: modelID, TimeoutSeconds: timeout, Temperature: change.Temperature, KeyMask: previous.Model.KeyMask, Models: modelOptions}
 	if change.APIKey != nil {
 		saved.Secret, saved.Kind, saved.Model.KeyMask = nil, "", ""
 		if key != "" {
@@ -534,16 +556,24 @@ func (s *Service) providerConnection(ctx context.Context, record storedModel) (*
 	if timeout <= 0 {
 		timeout = 45 * time.Second
 	}
-	transport := http.DefaultTransport
-	if record.Model.ProxyURL != "" {
-		proxy, err := modelProxyURL(record.Model.ProxyURL)
-		if err != nil || proxy == nil {
+	mode := effectiveProxyMode(record.Model)
+	var manual *url.URL
+	if mode == "manual" {
+		var err error
+		manual, err = modelProxyURL(record.Model.ProxyURL)
+		if err != nil || manual == nil {
 			return nil, "", modelUnavailable
 		}
-		proxied := http.DefaultTransport.(*http.Transport).Clone()
-		proxied.Proxy = http.ProxyURL(proxy)
-		transport = proxied
 	}
+	network := s.network.Load()
+	if network == nil {
+		network = &providerNetwork{router: platform.NewNetworkRouter(platform.SystemNetworkProxy())}
+		if !s.network.CompareAndSwap(nil, network) {
+			network.router.Close()
+			network = s.network.Load()
+		}
+	}
+	transport := providerTransport{network: network, mode: mode, manual: manual, revision: record.Model.Revision}
 	client := &http.Client{
 		Transport:     modelTransport{transport: transport, first: max(timeout, time.Minute), idle: timeout, total: min(10*time.Minute, max(2*time.Minute, 4*timeout))},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },

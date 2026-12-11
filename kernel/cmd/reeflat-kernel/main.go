@@ -304,6 +304,7 @@ func run() error {
 		return err
 	}
 	defer catalogHost.Close()
+	catalogHost.ConfigureOutbound(*installationDirectory, platform.SystemNetworkProxy())
 	if bridge != nil {
 		if *initialNotificationPolicy != "" {
 			var policy storage.NotificationPolicy

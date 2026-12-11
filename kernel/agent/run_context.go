@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 )
 
 var contextWindowExceeded = errors.New("agent_context_limit")
+var modelContextRejected = fmt.Errorf("model context rejected: %w", contextWindowExceeded)
 
 func isContextLimitCode(code string) bool {
 	switch strings.ToLower(code) {
@@ -47,16 +49,16 @@ func isModelContextLimit(err error) bool {
 type runTokenCount func([]*schema.Message, []*schema.ToolInfo) int
 
 type runContextMiddleware struct {
-	adk.BaseChatModelAgentMiddleware
-	budget       int
-	count        runTokenCount
-	instruction  string
-	observed     func(int, int)
-	summarizer   *summarization.TypedMiddleware[*schema.Message]
-	provider     model.BaseChatModel
 	nonStreaming atomic.Bool
-	persist      func(context.Context, []*schema.Message, bool) error
-	correction   func() string
+	provider     model.BaseChatModel
+	adk.BaseChatModelAgentMiddleware
+	budget      int
+	count       runTokenCount
+	instruction string
+	observed    func(int, int)
+	summarizer  *summarization.TypedMiddleware[*schema.Message]
+	persist     func(context.Context, []*schema.Message, bool) error
+	correction  func() string
 }
 
 func runTextWithin(text string, maximum int, count runTokenCount) string {
@@ -227,15 +229,7 @@ func lastToolRound(messages []*schema.Message, start int) int {
 
 func (middleware *runContextMiddleware) summarize(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 	ctx = context.WithValue(ctx, reasoningTraceKey{}, struct{}{})
-	for attempt := 0; ; attempt++ {
-		summary, err := middleware.summarizer.Summarize(ctx, &adk.ChatModelAgentState{Messages: messages})
-		if err == nil || !waitForModelRetry(ctx, err, attempt, false) {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return summary, err
-		}
-	}
+	return middleware.summarizer.Summarize(ctx, &adk.ChatModelAgentState{Messages: messages})
 }
 
 func (middleware *runContextMiddleware) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
@@ -339,7 +333,6 @@ func (backend *contextMeasuredModel) emergencyInput(ctx context.Context, message
 type modelAttempt struct {
 	input     []*schema.Message
 	compacted bool
-	retries   int
 }
 
 func (backend *contextMeasuredModel) compactAttempt(ctx context.Context, attempt *modelAttempt, failure error) error {
@@ -367,21 +360,12 @@ func (backend *contextMeasuredModel) modelInput(ctx context.Context, messages []
 	return messages
 }
 
-func (backend *contextMeasuredModel) retry(ctx context.Context, attempt *modelAttempt, failure error, sent bool) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
+func modelRefusedContext(err error) bool {
+	if errors.Is(err, modelContextRejected) {
+		return true
 	}
-	if !sent && isModelContextLimit(failure) {
-		return backend.compactAttempt(ctx, attempt, failure)
-	}
-	if waitForModelRetry(ctx, failure, attempt.retries, sent) {
-		attempt.retries++
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return normalizeModelError(failure)
+	_, _, status := modelAPIErrorDetails(err)
+	return (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity) && isModelContextLimit(err)
 }
 
 func (backend *contextMeasuredModel) Generate(ctx context.Context, messages []*schema.Message, options ...model.Option) (*schema.Message, error) {
@@ -398,7 +382,10 @@ func (backend *contextMeasuredModel) Generate(ctx context.Context, messages []*s
 			backend.observe(reply, backend.middleware.count(input, backend.tools))
 			return reply, nil
 		}
-		if err = backend.retry(ctx, &attempt, err, false); err != nil {
+		if !modelRefusedContext(err) || ctx.Err() != nil {
+			return nil, normalizeModelError(err)
+		}
+		if err = backend.compactAttempt(ctx, &attempt, err); err != nil {
 			return nil, err
 		}
 	}
@@ -435,14 +422,17 @@ func (backend *contextMeasuredModel) Stream(ctx context.Context, messages []*sch
 		for {
 			input := backend.modelInput(ctx, attempt.input)
 			stream, err := backend.requestStream(ctx, input, options...)
-			sent := false
 			if err == nil {
-				sent, err = backend.forwardModelStream(stream, writer, backend.middleware.count(input, backend.tools))
-			}
-			if errors.Is(err, io.EOF) {
+				if err = backend.forwardModelStream(stream, writer, backend.middleware.count(input, backend.tools)); !errors.Is(err, io.EOF) {
+					writer.Send(nil, normalizeModelError(err))
+				}
 				return
 			}
-			if err = backend.retry(ctx, &attempt, err, sent); err != nil {
+			if !modelRefusedContext(err) || ctx.Err() != nil {
+				writer.Send(nil, normalizeModelError(err))
+				return
+			}
+			if err = backend.compactAttempt(ctx, &attempt, err); err != nil {
 				writer.Send(nil, err)
 				return
 			}
@@ -451,21 +441,19 @@ func (backend *contextMeasuredModel) Stream(ctx context.Context, messages []*sch
 	return reader, nil
 }
 
-func (backend *contextMeasuredModel) forwardModelStream(stream *schema.StreamReader[*schema.Message], target *schema.StreamWriter[*schema.Message], estimate int) (bool, error) {
+func (backend *contextMeasuredModel) forwardModelStream(stream *schema.StreamReader[*schema.Message], target *schema.StreamWriter[*schema.Message], estimate int) error {
 	defer stream.Close()
-	sent := false
 	for {
 		chunk, err := stream.Recv()
 		if err != nil {
-			return sent, err
+			return err
 		}
 		if chunk == nil {
-			return sent, modelInvalidResponse
+			return modelInvalidResponse
 		}
-		sent = sent || chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) != 0
 		backend.observe(chunk, estimate)
 		if target.Send(chunk, nil) {
-			return sent, io.EOF
+			return io.EOF
 		}
 	}
 }

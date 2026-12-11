@@ -30,6 +30,7 @@ type Host struct {
 	installationDirectory string
 	workbenchReady        func(*catalog.Host)
 	notifications         Notifications
+	network               NetworkProxy
 	modules               []*contract.PackageEnvelope
 	plans                 []*storage.ModulePlan
 	life                  context.Context
@@ -53,6 +54,10 @@ func OpenWithDeviceName(directory, temporary, deviceName string, secrets Secrets
 }
 
 func OpenWithNotifications(directory, temporary, deviceName string, secrets Secrets, notifications Notifications) (*Host, error) {
+	return OpenWithNetwork(directory, temporary, deviceName, secrets, notifications, nil)
+}
+
+func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, notifications Notifications, network NetworkProxy) (*Host, error) {
 	if !filepath.IsAbs(directory) || !filepath.IsAbs(temporary) || temporary == directory || strings.HasPrefix(temporary, directory+string(filepath.Separator)) || secrets == nil || secrets.Kind() != "android-keystore" {
 		return nil, platform.ErrInvalid
 	}
@@ -67,7 +72,7 @@ func OpenWithNotifications(directory, temporary, deviceName string, secrets Secr
 	if err := os.Setenv("SQLITE_TMPDIR", temporary); err != nil {
 		return nil, err
 	}
-	return openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications)
+	return openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network)
 }
 
 func OpenHosted(directory, installationDirectory, deviceName string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host)) (*Host, error) {
@@ -75,7 +80,7 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 		secrets == nil || secrets.Kind() != "aes256-gcm" {
 		return nil, platform.ErrInvalid
 	}
-	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil)
+	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +91,7 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 	return host, nil
 }
 
-func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications) (*Host, error) {
+func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy) (*Host, error) {
 	modules, err := builtin.Modules()
 	if err != nil {
 		return nil, err
@@ -96,7 +101,7 @@ func openOwnedHost(directory, installationDirectory, deviceName, backend, fronte
 		return nil, err
 	}
 	life, cancel := context.WithCancel(platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend))
-	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, modules: modules, plans: plans, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
+	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, modules: modules, plans: plans, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
 	if entries, err := os.ReadDir(h.dir); errors.Is(err, os.ErrNotExist) || err == nil && len(entries) == 0 {
 		if backend != "android" {
 			cancel()
@@ -223,6 +228,7 @@ func (h *Host) attach(root *storage.Root) error {
 		root.Close()
 		return err
 	}
+	plugins.ConfigureOutbound(h.installationDirectory, mobileSystemProxy(h.network))
 	h.root, h.plugins, h.api = root, plugins, plugins.API(nil, true)
 	h.active.Store(plugins)
 	h.trackNotificationPolicy(plugins)

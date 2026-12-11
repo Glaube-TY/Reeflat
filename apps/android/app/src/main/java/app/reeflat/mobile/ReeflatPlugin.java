@@ -35,7 +35,7 @@ public class ReeflatPlugin extends Plugin {
     private final ThreadPoolExecutor executor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32));
     private final ThreadPoolExecutor preferencesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8));
     private final ThreadPoolExecutor updatesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1));
-    private final ReeflatUpdates updates = new ReeflatUpdates();
+    private ReeflatUpdates updates;
     private final CompletableFuture<Host> ready = new CompletableFuture<>();
     private volatile boolean closed;
     private ReeflatNotifications reminders;
@@ -68,6 +68,8 @@ public class ReeflatPlugin extends Plugin {
     }
 
     @Override public void load() {
+        AndroidNetworkProxy system = new AndroidNetworkProxy(getContext());
+        updates = new ReeflatUpdates(system);
         reminders = new ReeflatNotifications(getContext(), () -> getActivity().runOnUiThread(() -> {
             if (!closed) notifyListeners("notificationsChanged", new JSObject());
         }));
@@ -76,7 +78,7 @@ public class ReeflatPlugin extends Plugin {
             try {
                 File root = new File(getContext().getFilesDir(), "reeflat-root").getCanonicalFile();
                 reminders.apply(new JSONObject(Mobile.applicationNotifications(getContext().getFilesDir().getCanonicalPath(), "")));
-                Host host = Mobile.openWithNotifications(root.getAbsolutePath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, new AndroidSecrets(root.exists()), reminders);
+                Host host = Mobile.openWithNetwork(root.getAbsolutePath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, new AndroidSecrets(root.exists()), reminders, system);
                 try { host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), "", null), ""); }
                 catch (Exception error) { ReeflatAlarmScheduler.report(error); }
                 ready.complete(host);
@@ -292,6 +294,25 @@ public class ReeflatPlugin extends Plugin {
         ReeflatAlarmScheduler.pause(reminders);
     }
 
+    @PluginMethod public void applicationNetworkProxyMode(PluginCall call) {
+        if (closed) { call.reject("capability_unavailable"); return; }
+        String mode = call.getString("mode", "");
+        if (!mode.isEmpty() && !"auto".equals(mode) && !"direct".equals(mode)) {
+            call.reject("invalid_argument"); return;
+        }
+        try {
+            preferencesExecutor.execute(() -> {
+                if (closed) { call.reject("capability_unavailable"); return; }
+                try {
+                    String selected = Mobile.applicationNetworkProxyMode(getContext().getFilesDir().getCanonicalPath(), mode);
+                    JSObject result = new JSObject();
+                    result.put("mode", selected);
+                    call.resolve(result);
+                } catch (Exception error) { call.reject("capability_unavailable"); }
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
+    }
+
     @PluginMethod public void applicationDiagnostics(PluginCall call) {
         android.content.pm.PackageInfo provider = WebViewCompat.getCurrentWebViewPackage(getContext());
         JSObject result = new JSObject();
@@ -299,6 +320,7 @@ public class ReeflatPlugin extends Plugin {
         try { result.put("version", getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0).versionName); }
         catch (android.content.pm.PackageManager.NameNotFoundException error) { call.reject("capability_unavailable"); return; }
         result.put("kernelVersion", Mobile.applicationVersion());
+        result.put("network", updates.diagnostic());
         if (provider != null && WebViewGate.isSupported(provider.versionName)) {
             result.put("webViewPackage", provider.packageName);
             result.put("webViewVersion", provider.versionName);
@@ -426,6 +448,7 @@ public class ReeflatPlugin extends Plugin {
         closed = true;
         preferencesExecutor.shutdownNow();
         updatesExecutor.shutdownNow();
+        if (updates != null) updates.close();
         if (reminders != null) {
             ReeflatAlarmScheduler.pause(reminders);
             reminders.pause(true);

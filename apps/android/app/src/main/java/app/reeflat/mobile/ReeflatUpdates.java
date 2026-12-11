@@ -11,17 +11,21 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
+import app.reeflat.kernel.mobile.Mobile;
+import app.reeflat.kernel.mobile.UpdateNetwork;
 import com.getcapacitor.JSObject;
 import org.json.JSONObject;
 
 import javax.net.ssl.HttpsURLConnection;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
+import java.net.SocketTimeoutException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -30,25 +34,43 @@ import java.util.zip.ZipFile;
 
 final class ReeflatUpdates {
     private static final String APK_TYPE = "application/vnd.android.package-archive";
+    private final UpdateNetwork network;
+    private final AtomicReference<HttpsURLConnection> active = new AtomicReference<>();
+    private volatile JSONObject diagnostic;
+    private volatile boolean closed;
     private Offer offer;
     private File verified;
 
-    private record Offer(String version, int versionCode, String url, long size, String sha256) {}
+    private record Offer(String version, int versionCode, long size, String sha256, String source, boolean preferProxy) {}
+    private static final class SourceUnavailable extends IOException {}
+
+    ReeflatUpdates(AndroidNetworkProxy system) {
+        network = Mobile.newUpdateNetwork(system);
+    }
+
+    JSONObject diagnostic() {
+        return diagnostic;
+    }
+
+    void close() {
+        closed = true;
+        network.close();
+        HttpsURLConnection connection = active.getAndSet(null);
+        if (connection != null) connection.disconnect();
+    }
 
     JSObject check(Context context) throws Exception {
         offer = null;
         verified = null;
-        HttpsURLConnection connection = connect(ReleaseUpdate.FEED, 10000);
-        JSONObject payload;
-        try (InputStream input = connection.getInputStream(); ByteArrayOutputStream body = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[4096];
-            for (int received; (received = input.read(buffer)) != -1;) {
-                if (body.size() + received > 64 * 1024) throw new IOException();
-                body.write(buffer, 0, received);
-            }
-            payload = new JSONObject(new String(body.toByteArray(), StandardCharsets.UTF_8));
-        } finally {
-            connection.disconnect();
+        JSONObject checked = new JSONObject(network.check(context.getFilesDir().getCanonicalPath(), BuildConfig.VERSION_NAME));
+        diagnostic = checked.optJSONObject("diagnostic");
+        JSObject result = new JSObject();
+        result.put("diagnostic", diagnostic);
+        result.put("installable", !BuildConfig.DEBUG);
+        JSONObject payload = checked.optJSONObject("manifest");
+        if (payload == null) {
+            result.put("unavailable", true);
+            return result;
         }
         JSONObject reeflat = payload.getJSONObject("reeflat");
         if (reeflat.getInt("schema") != 1 || !"preview".equals(reeflat.getString("channel"))) throw new IOException();
@@ -62,13 +84,13 @@ final class ReeflatUpdates {
             || !Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")
             || versionCode <= 0 || versionCode > 2100000000
             || comparison < 0 || (comparison == 0 && versionCode != BuildConfig.VERSION_CODE)) throw new IOException();
-        JSObject result = new JSObject();
-        result.put("installable", !BuildConfig.DEBUG);
         if (comparison == 0) return result;
         String url = android.getString("url"), sha256 = android.getString("sha256");
         long size = android.getLong("size");
         if (versionCode <= BuildConfig.VERSION_CODE || !ReleaseUpdate.validAsset(version, url, size, sha256)) throw new IOException();
-        offer = new Offer(version, versionCode, url, size, sha256);
+        String source = diagnostic.optString("source");
+        if (!"github".equals(source) && !"r2".equals(source)) throw new IOException();
+        offer = new Offer(version, versionCode, size, sha256, source, "proxy".equals(diagnostic.optString("route")));
         result.put("version", version);
         return result;
     }
@@ -80,10 +102,32 @@ final class ReeflatUpdates {
         if (!directory.isDirectory() && !directory.mkdir()) throw new IOException();
         File partial = new File(directory, "reeflat-download.apk");
         File complete = new File(directory, "reeflat.apk");
-        HttpsURLConnection connection = connect(offer.url(), 20000);
+        long started = android.os.SystemClock.elapsedRealtime();
+        String alternate = "r2".equals(offer.source()) ? "github" : "r2";
+        for (String source : new String[]{offer.source(), alternate}) {
+            try {
+                downloadFrom(context, partial, complete, source, started);
+                return;
+            } catch (SourceUnavailable | ConnectException | UnknownHostException | SocketTimeoutException failure) {
+                if (closed || source.equals(alternate)) throw failure;
+            }
+        }
+        throw new IOException();
+    }
+
+    private void downloadFrom(Context context, File partial, File complete, String source, long started) throws Exception {
+        String address = ReleaseUpdate.assetURL(source, offer.version());
+        String proxy;
+        try {
+            proxy = network.downloadProxy(context.getFilesDir().getCanonicalPath(), address,
+                source.equals(offer.source()) && offer.preferProxy());
+        } catch (Exception failure) {
+            if ("update_connection_unavailable".equals(failure.getMessage())) throw new SourceUnavailable();
+            throw failure;
+        }
+        HttpsURLConnection connection = connect(source, address, proxy, 20000);
         try {
             long count = 0;
-            long started = android.os.SystemClock.elapsedRealtime();
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream input = connection.getInputStream(); FileOutputStream output = new FileOutputStream(partial)) {
                 byte[] buffer = new byte[64 * 1024];
@@ -99,7 +143,7 @@ final class ReeflatUpdates {
             if (!partial.renameTo(complete)) throw new IOException();
             verified = complete;
         } finally {
-            connection.disconnect();
+            disconnect(connection);
             partial.delete();
         }
     }
@@ -148,10 +192,18 @@ final class ReeflatUpdates {
         return new HashSet<>(Arrays.asList(signers));
     }
 
-    private static HttpsURLConnection connect(String address, int timeout) throws IOException {
+    private void disconnect(HttpsURLConnection connection) {
+        active.compareAndSet(connection, null);
+        connection.disconnect();
+    }
+
+    private HttpsURLConnection connect(String source, String address, String proxy, int timeout) throws IOException {
         URI target = URI.create(address);
         for (int redirect = 0; redirect < 4; redirect++) {
-            HttpsURLConnection connection = (HttpsURLConnection) target.toURL().openConnection();
+            if (closed || Thread.currentThread().isInterrupted()) throw new IOException();
+            HttpsURLConnection connection = (HttpsURLConnection) target.toURL().openConnection(AndroidNetworkProxy.connectionProxy(proxy));
+            active.set(connection);
+            if (closed) { disconnect(connection); throw new IOException(); }
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
@@ -159,15 +211,16 @@ final class ReeflatUpdates {
             try {
                 int status = connection.getResponseCode();
                 if (status == 200) return connection;
+                if (status == 404 || status == 410 || (status >= 500 && status < 600)) throw new SourceUnavailable();
                 String location = connection.getHeaderField("Location");
                 if (status < 300 || status >= 400 || location == null) throw new IOException();
                 target = target.resolve(location);
-                if (!ReleaseUpdate.validRedirect(target)) throw new IOException();
+                if (!"github".equals(source) || !ReleaseUpdate.validRedirect(target)) throw new IOException();
             } catch (IOException | RuntimeException error) {
-                connection.disconnect();
+                disconnect(connection);
                 throw error;
             }
-            connection.disconnect();
+            disconnect(connection);
         }
         throw new IOException();
     }

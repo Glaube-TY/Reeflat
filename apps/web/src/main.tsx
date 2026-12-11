@@ -68,6 +68,7 @@ const recoveryMessages={
  next:"workbench.anotherRetainedChangeNeedsAttentionYourInputWas",
  kept:"workbench.cannotConfirmTheOriginalResultYourInputIs",
 } as const;
+const NetworkProxySettings=lazy(()=>import('./NetworkProxySettings'));
 const AboutDiagnostics=lazy(()=>import('./AboutDiagnostics'));
 const ExternalFileAccess=lazy(()=>import('./ExternalFileAccess'));
 const NetworkServiceSettings=lazy(()=>import('./NetworkServiceSettings'));
@@ -839,6 +840,7 @@ function App({space}:{space?:DataSpaceState}) {
         <label data-rf-part="setting-toggle"><span>{translate(zh, "workbench.showPanelHeaders")}</span><input type="checkbox" role="switch" checked={preferenceDraft.panelHeadersVisible??workbench?.preferences.panelHeadersVisible??true} disabled={busy||!workbench||preferencesBlocked} onChange={event=>void savePreferences({panelHeadersVisible:event.target.checked})}/></label>
         {workbench?.preferences.panelHeadersVisible===false&&<div data-rf-part="setting-row"><span>{translate(zh, "workbench.panelsInThisWorkspace")}</span><div data-rf-part="settings-actions"><DialogTrigger label={translate(zh, "workbench.manageWorkspacePanels")} options={{width:560}} content={<section data-rf-part="settings-editor" data-rf-settings-editor><h3>{translate(zh, "workbench.panelsInThisWorkspace")}</h3><section data-rf-part="panel-management" aria-label={translate(zh, "workbench.panels")}>{workbench.panels.filter(panel=>panel.workspaceId===workspaceId).map(panel=>{const row=records.find(row=>row.key===panel.moduleKey),title=row?.views.find(view=>view.key===panel.viewKey)?.title[locale]??row?.name[locale]??panel.moduleKey;return <div key={panel.panelId}><span>{title}</span><button type="button" disabled={busy||mutationsBlocked} onClick={()=>void removePanel(panel).catch(()=>{})}>{(translate(zh, "workbench.remove"))+title}</button></div>;})}</section></section>}>{translate(zh, "workbench.manage")}</DialogTrigger></div></div>}
        </SettingsGroup>}
+       {settings&&settingsTab==='general'&&(tauriHost||mobileHost)&&<Suspense fallback={null}><NetworkProxySettings locale={locale}/></Suspense>}
        {settings&&settingsTab==='general'&&<SettingsGroup title={translate(locale,'settings.aboutDiagnostics')}>
         <Suspense fallback={null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>
        </SettingsGroup>}

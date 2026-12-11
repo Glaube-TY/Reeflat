@@ -77,6 +77,9 @@ func NewClient(service string, provided *http.Client) (*Client, error) {
 		return nil, ErrUnavailable
 	}
 	cloned := transport.Clone()
+	if reeflat {
+		cloned.Proxy = nil
+	}
 	cloned.MaxResponseHeaderBytes = 65536
 	client := &http.Client{Transport: cloned, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if provided != nil && provided.Timeout > 0 && provided.Timeout < client.Timeout {

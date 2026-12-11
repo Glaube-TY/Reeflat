@@ -249,6 +249,32 @@ func validAppearanceMode(value string) bool {
 	return value == "system" || value == "light" || value == "dark"
 }
 
+func validNetworkProxyMode(mode string) bool {
+	return mode == "auto" || mode == "direct"
+}
+
+func (settings *ApplicationSettings) ReadNetworkProxyMode(ctx context.Context) (string, error) {
+	value, err := readApplicationPreference(ctx, settings, "network-proxy-mode", "auto", validNetworkProxyMode)
+	return value.Value, err
+}
+
+func (settings *ApplicationSettings) SetNetworkProxyMode(ctx context.Context, mode string) (string, error) {
+	value, err := setApplicationPreference(ctx, settings, "network-proxy-mode", "auto", mode, validNetworkProxyMode, nil)
+	return value.Value, err
+}
+
+func ReadInstallationNetworkProxy(ctx context.Context, directory string) (string, error) {
+	if directory == "" {
+		return "auto", nil
+	}
+	settings, err := OpenApplicationSettings(directory)
+	if err != nil {
+		return "", err
+	}
+	defer settings.Close()
+	return settings.ReadNetworkProxyMode(ctx)
+}
+
 func (settings *ApplicationSettings) ReadAppearanceMode(ctx context.Context) (string, error) {
 	value, err := readApplicationPreference(ctx, settings, "appearance-mode", "system", validAppearanceMode)
 	return value.Value, err

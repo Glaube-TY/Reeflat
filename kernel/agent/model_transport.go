@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -180,7 +179,7 @@ func (transport modelTransport) RoundTrip(request *http.Request) (*http.Response
 	if streaming && strings.HasPrefix(contentType, "application/json") {
 		response.Body.Close()
 		stop()
-		return nil, modelStreamingUnsupported
+		return nil, modelInvalidResponse
 	}
 	response.Body = &modelResponseBody{
 		ReadCloser: response.Body, ctx: ctx, stop: stop, clock: clock, progress: progress, streaming: streaming,
@@ -372,8 +371,8 @@ func isStreamingUnsupported(err error) bool {
 	if errors.Is(err, modelStreamingUnsupported) {
 		return true
 	}
-	code, parameter, _ := modelAPIErrorDetails(err)
-	return streamingUnsupported(code, parameter)
+	code, parameter, status := modelAPIErrorDetails(err)
+	return (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && streamingUnsupported(code, parameter)
 }
 
 func modelAPIErrorDetails(err error) (string, string, int) {
@@ -404,39 +403,5 @@ func streamingUnsupported(code, parameter string) bool {
 		return parameter == "stream"
 	default:
 		return false
-	}
-}
-
-const modelRetryLimit = 4
-
-func retryableModelError(err error, sent bool) bool {
-	if sent {
-		return false
-	}
-	for _, failure := range []error{modelConnectionFailed, modelRateLimited, modelProviderFailed, modelFirstResponseTimeout, modelStreamInterrupted, modelStreamIdle} {
-		if errors.Is(err, failure) {
-			return true
-		}
-	}
-	return false
-}
-
-func waitForModelRetry(ctx context.Context, err error, attempt int, sent bool) bool {
-	if attempt >= modelRetryLimit || !retryableModelError(normalizeModelError(err), sent) {
-		return false
-	}
-	base := time.Second << attempt
-	delay := base + rand.N(base/4)
-	var limited *modelRetryAfter
-	if errors.As(err, &limited) && limited.delay >= 0 {
-		delay = limited.delay
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
 	}
 }

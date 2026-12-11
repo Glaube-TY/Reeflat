@@ -4,7 +4,7 @@ import java.net.URI;
 
 final class ReleaseUpdate {
     static final String RELEASES = "https://github.com/Glaube-TY/Reeflat/releases";
-    static final String FEED = RELEASES + "/download/preview/latest.json";
+    static final String MIRROR = "https://dl.reeflat.cn/releases";
     static final long MAX_APK = 256L * 1024 * 1024;
 
     static int compareVersions(String offered, String installed) {
@@ -25,8 +25,14 @@ final class ReleaseUpdate {
         return new int[]{Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])};
     }
 
+    static String assetURL(String source, String version) {
+        versionParts(version);
+        String base = "r2".equals(source) ? MIRROR : RELEASES + "/download";
+        return base + "/v" + version + "/Reeflat_" + version + "_arm64-v8a.apk";
+    }
+
     static boolean validAsset(String version, String url, long size, String sha256) {
-        return url.equals(RELEASES + "/download/v" + version + "/Reeflat_" + version + "_arm64-v8a.apk")
+        return url.equals(assetURL("github", version))
             && size > 0 && size <= MAX_APK && sha256.matches("[0-9a-f]{64}");
     }
 

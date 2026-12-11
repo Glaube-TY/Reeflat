@@ -13,8 +13,10 @@ export type StartupBehavior='restore-last'|'choose-space';
 export interface WindowPreferences {minimizeToTray:boolean;startupBehavior:StartupBehavior;state:string}
 export interface UIZoomPreference {value:number;state:string}
 export interface LoginItemState {supported:boolean;requested:boolean;enabled:boolean}
-export interface DesktopDiagnostics {version:string;tauri?:string;webview2?:string;system:string;edition?:'development'|'installed'|'portable'}
-export interface ApplicationUpdate {version?:string|null;installable:boolean;permission?:boolean}
+export type NetworkProxyMode='auto'|'direct';
+export interface NetworkDiagnostic {purpose:string;source:string;route:string;stage:string;elapsedMs:number}
+export interface DesktopDiagnostics {version:string;tauri?:string;webview2?:string;system:string;edition?:'development'|'installed'|'portable';network?:NetworkDiagnostic}
+export interface ApplicationUpdate {version?:string|null;installable:boolean;permission?:boolean;unavailable?:boolean;diagnostic?:NetworkDiagnostic}
 export interface WindowChromeState {title:string;maximized:boolean;fullscreen:boolean;focused:boolean}
 export interface LocalAPIInfo {enabled:boolean;remoteEnabled:boolean;url:string;error:string;port:number}
 export interface DataSpaceState {opening?:'index'|'root';current:{path:string;name:string;spaceId?:string}|null;items:{path:string;spaceId:string;name:string;openedAt:number;savedAt:string;running:boolean;recovery?:boolean}[];error:string|null}

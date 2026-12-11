@@ -9,6 +9,7 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
@@ -43,6 +44,67 @@ func serveNotificationInstallation(directory string) error {
 		return strings.HasPrefix(op.OperationID, "platform.application.notifications.")
 	})
 	return serve(context.Background(), os.Stdin, os.Stdout, api.Handle)
+}
+
+func applicationNetworkDefinitions(settings *storage.ApplicationSettings, router *platform.NetworkRouter) []broker.Definition {
+	return []broker.Definition{
+		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.read", DomainOperationKey: "read"},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				if string(input) != "{}" {
+					return nil, platform.ErrInvalid
+				}
+				return settings.ReadNetworkProxyMode(ctx)
+			}},
+		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.configure", DomainOperationKey: "write"},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Mode string `json:"mode"`
+				}
+				if len(input) > 80 || contract.Decode(input, &request) != nil {
+					return nil, platform.ErrInvalid
+				}
+				return settings.SetNetworkProxyMode(ctx, request.Mode)
+			}},
+		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.preview", DomainOperationKey: "read"},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Version string `json:"version"`
+				}
+				if len(input) > 100 || contract.Decode(input, &request) != nil {
+					return nil, platform.ErrInvalid
+				}
+				mode, err := settings.ReadNetworkProxyMode(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return router.CheckPreview(ctx, mode, request.Version), nil
+			}},
+		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.download", DomainOperationKey: "read"},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Asset       string `json:"asset"`
+					PreferProxy bool   `json:"preferProxy"`
+				}
+				if len(input) > 500 || contract.Decode(input, &request) != nil {
+					return nil, platform.ErrInvalid
+				}
+				mode, err := settings.ReadNetworkProxyMode(ctx)
+				if err != nil {
+					return nil, err
+				}
+				route, err := router.PreviewDownloadProxy(ctx, mode, request.Asset, request.PreferProxy)
+				if errors.Is(err, platform.ErrUpdateConnection) {
+					return nil, errors.New("unavailable")
+				}
+				if err != nil {
+					return nil, err
+				}
+				if route.Proxy == nil {
+					return "", nil
+				}
+				return route.Proxy.String(), nil
+			}},
+	}
 }
 
 func serveWorkspaceIndex(directory string) error {
@@ -84,6 +146,9 @@ func serveWorkspaceIndex(directory string) error {
 		}})
 	}
 	definitions = append(definitions, applicationNotificationDefinitions(index.ApplicationSettings)...)
+	router := platform.NewNetworkRouter(platform.SystemNetworkProxy())
+	defer router.Close()
+	definitions = append(definitions, applicationNetworkDefinitions(index.ApplicationSettings, router)...)
 	definitions = append(definitions,
 		broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.application.appearance-mode.read", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			if string(input) != "{}" {
@@ -168,7 +233,8 @@ func serveWorkspaceIndex(directory string) error {
 	api := d.Bind(nil, func(op broker.Descriptor) bool {
 		return strings.HasPrefix(op.OperationID, "platform.data-spaces.") || strings.HasPrefix(op.OperationID, "platform.application.window.") ||
 			strings.HasPrefix(op.OperationID, "platform.application.language.") || strings.HasPrefix(op.OperationID, "platform.application.window-geometry.") ||
-			strings.HasPrefix(op.OperationID, "platform.application.appearance-mode.") || strings.HasPrefix(op.OperationID, "platform.application.ui-zoom.") || strings.HasPrefix(op.OperationID, "platform.application.notifications.")
+			strings.HasPrefix(op.OperationID, "platform.application.appearance-mode.") || strings.HasPrefix(op.OperationID, "platform.application.ui-zoom.") || strings.HasPrefix(op.OperationID, "platform.application.notifications.") ||
+			strings.HasPrefix(op.OperationID, "platform.application.network-proxy.")
 	})
 	return serve(context.Background(), os.Stdin, os.Stdout, api.Handle)
 }

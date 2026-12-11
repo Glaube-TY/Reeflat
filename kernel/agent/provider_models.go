@@ -183,6 +183,7 @@ func conversationModel(provider Model, id string, modalities []string) bool {
 }
 
 func publicProvider(provider Model) Model {
+	provider.ProxyMode = effectiveProxyMode(provider)
 	provider.Models = slices.Clone(provider.Models)
 	if provider.ModelID != "" && !slices.ContainsFunc(provider.Models, func(entry ModelOption) bool { return entry.ID == provider.ModelID }) {
 		provider.Models = append(provider.Models, ModelOption{ID: provider.ModelID})

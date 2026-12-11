@@ -151,7 +151,7 @@ func (m *responsesModel) request(ctx context.Context, messages []*schema.Message
 			}
 			if body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10)); err == nil && json.Unmarshal(body, &failure) == nil {
 				if isContextLimitCode(failure.Error.Code) {
-					return nil, contextWindowExceeded
+					return nil, modelContextRejected
 				}
 				if streaming && streamingUnsupported(failure.Error.Code, failure.Error.Param) {
 					return nil, modelStreamingUnsupported

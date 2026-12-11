@@ -258,9 +258,23 @@ pub async fn dispatch(
             }
             reply
         }
+        "network.proxy.read" => {
+            host.index
+                .invoke("platform.application.network-proxy.read", json!({}))
+                .await
+        }
+        "network.proxy.write" => {
+            host.index
+                .invoke(
+                    "platform.application.network-proxy.configure",
+                    json!({"mode":input["mode"]}),
+                )
+                .await
+        }
         "application.diagnostics" => accepted(
             json!({"version":window.app_handle().package_info().version.to_string(),
             "tauri":tauri::VERSION,"webview2":tauri::webview_version().unwrap_or_default(),"system":native::system_version(),
+            "network":host.updates.diagnostic(),
             "edition":if crate::app_id()==crate::DEV_APP_ID {"development"} else if native::installed() {"installed"} else {"portable"}}),
         ),
         "update.check" | "update.download" | "update.install" | "update.open" => {

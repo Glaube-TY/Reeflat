@@ -103,6 +103,10 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 	return h, nil
 }
 
+func (h *Host) ConfigureOutbound(directory string, system platform.NetworkProxy) {
+	h.agent.ConfigureOutbound(directory, system)
+}
+
 func New(ctx context.Context, root *storage.Root, device string, bundled ...*contract.PackageEnvelope) (*Host, error) {
 	return NewWithSystem(ctx, root, device, nil, bundled...)
 }

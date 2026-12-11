@@ -46,11 +46,11 @@ async function writePreview(windows,android,destination,notesFile){
  const [desktop,mobile]=await Promise.all([windows,android].map(async directory=>JSON.parse(await readFile(join(directory,'manifest.json'),'utf8'))));
  if(desktop.platform!=='windows-release'||desktop.identifier!=='app.reeflat.desktop'||mobile.platform!=='android-release'||mobile.release!==true||
     desktop.version!==version||mobile.version!==version||desktop.channel!==channel||mobile.channel!==channel||mobile.versionCode!==androidVersionCode||
-    !/^[0-9a-f]{40}$/.test(desktop.sourceCommit)||desktop.sourceCommit!==mobile.sourceCommit)throw Error('Expected matching Windows and Android release builds');
+    desktop.sourceDirty!==false||mobile.sourceDirty!==false||!/^[0-9a-f]{40}$/.test(desktop.sourceCommit)||desktop.sourceCommit!==mobile.sourceCommit)throw Error('Expected matching Windows and Android release builds');
  const setup='Reeflat_'+version+'_x64-setup.exe';
  const portable='Reeflat_'+version+'_x64-portable.zip';
  const apk='Reeflat_'+version+'_arm64-v8a.apk';
- const [signature,zip,androidPackage]=await Promise.all([
+ const [signature,zip,androidPackage,installer]=await Promise.all([
   verifiedArtifact(windows,setup+'.sig',desktop.sha256[setup+'.sig']),
   verifiedArtifact(windows,portable,desktop.sha256[portable]),
   verifiedArtifact(android,'reeflat.apk',mobile.sha256['reeflat.apk']),
@@ -61,9 +61,16 @@ async function writePreview(windows,android,destination,notesFile){
  const manifest={version,notes,pub_date:new Date().toISOString(),
   platforms:{'windows-x86_64':{url:prefix+setup,signature:signature.bytes.toString('utf8').trim()}},
   reeflat:{schema:1,channel,commit:desktop.sourceCommit,
+   windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};
- await writeFile(destination,JSON.stringify(manifest,null,2)+'\n',{flag:'wx'});
+ const contents=JSON.stringify(manifest,null,2)+'\n';
+ const sums=[
+  [setup,installer.sha256], [setup+'.sig',signature.sha256], [portable,zip.sha256], [apk,androidPackage.sha256],
+  ['latest.json',createHash('sha256').update(contents).digest('hex')],
+ ];
+ await writeFile(destination,contents,{flag:'wx'});
+ await writeFile(join(dirname(destination),'SHA256SUMS.txt'),sums.map(([name,digest])=>digest+'  '+name).join('\n')+'\n',{flag:'wx'});
 }
 
 const args=process.argv.slice(2);

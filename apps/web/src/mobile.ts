@@ -1,7 +1,7 @@
 import {Capacitor,registerPlugin} from '@capacitor/core';
 import type {Language,LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {layerState} from '../../../sdk/plugin/ui.js';
-import type {ApplicationUpdate,Reply,NotificationPolicy} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy} from './native';
 import {initializeAppearanceMode,type AppearanceMode} from './appearance-mode';
 import {freezeWindowInput} from './overlays';
 
@@ -13,12 +13,13 @@ const bridge=registerPlugin<{
  state():Promise<{response:string}>;
  applicationLanguage(input:{preference?:LanguagePreference;legacy?:Language}):Promise<{preference:LanguagePreference;languages:string}>;
  applicationAppearanceMode(input:{mode?:AppearanceMode}):Promise<{mode:AppearanceMode}>;
+ applicationNetworkProxyMode(input:{mode?:NetworkProxyMode}):Promise<{mode:NetworkProxyMode}>;
  applicationNotifications(input?:Partial<Pick<NotificationPolicy,'state'|'enabled'|'showPreview'>>):Promise<NotificationPolicy>;
  requestNotificationPermission():Promise<{permissionState:string}>;
  openNotificationSettings():Promise<void>;
  openExactAlarmSettings():Promise<void>;
  addListener(event:'notificationsChanged'|'notificationActivate',handler:(value:{token:string})=>void):Promise<{remove():Promise<void>}>;
- applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string}>;
+ applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string;network?:NetworkDiagnostic}>;
  applicationUpdate(input:{action:'check'|'download'|'install'}):Promise<ApplicationUpdate>;
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
  setSurfaceBackground(input:{rgb:number}):Promise<void>;
@@ -29,6 +30,7 @@ const bridge=registerPlugin<{
  releaseDocument(input:{id:string}):Promise<void>;
 }>('Reeflat');
 export const appearanceModeReady=Promise.resolve().then(()=>initializeAppearanceMode(mobileHost?async mode=>(await bridge.applicationAppearanceMode(mode===undefined?{}:{mode})).mode:undefined));
+export const mobileNetworkProxyMode=(mode?:NetworkProxyMode)=>bridge.applicationNetworkProxyMode(mode?{mode}:{});
 export const mobileApplicationLanguage=(input:{preference?:LanguagePreference;legacy?:Language})=>bridge.applicationLanguage(input);
 export const readMobileNotificationPolicy=async()=>({ok:true,result:await bridge.applicationNotifications({})});
 export const writeMobileNotificationPolicy=async(input:Pick<NotificationPolicy,'state'|'enabled'|'showPreview'>)=>({ok:true,result:await bridge.applicationNotifications(input)});

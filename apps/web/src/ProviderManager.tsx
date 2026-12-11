@@ -6,12 +6,13 @@ import {Icon} from '../../../sdk/plugin/icons-react';
 import type {AssistantBridge} from '../../../sdk/plugin/assistant-react';
 import {effortLabel,effortLevels} from '../../../plugins/assistant/src/EffortSlider';
 import {ModelPicker,selectAvailableModel} from '../../../plugins/assistant/src/ModelPicker';
-import type {AgentLocale,Model,ModelOption,ModelSelection} from '../../../plugins/assistant/src/types';
+import type {AgentLocale,Model,ModelOption,ModelSelection,ProviderProxyMode} from '../../../plugins/assistant/src/types';
 
 const newProvider:Model={id:'',revision:0,name:'',baseUrl:'',modelId:'',timeoutSeconds:45,keyMask:''};
 type Request=AssistantBridge['request'];
 type SaveOnClose=RefObject<(()=>Promise<void>)|null>;
 type ModelChoice=Pick<ModelOption,'id'|'name'|'efforts'|'effortsConfigured'|'contextWindowOverride'>&{selected:boolean};
+const proxyModes={inherit:'settings.proxyInherit',auto:'settings.proxyAuto',direct:'settings.proxyDirect',manual:'settings.proxyManual'} as const;
 const effortPresets=[[],['low','medium','high'],['none','low','medium','high','xhigh'],['none','low','medium','high','xhigh','max']];
 const contextWindowSourceLabels={override:'settings.contextWindowSourceOverride',remote:'settings.contextWindowSourceRemote','built-in':'settings.contextWindowSourceBuiltIn',default:'settings.contextWindowSourceDefault'} as const;
 const maximumContextWindow=16777216;
@@ -125,15 +126,16 @@ function ProviderEditor({current,request,locale,changed,saveOnClose}:{current:Mo
  const [busy,setBusy]=useState(false);
  const chosen=selectAvailableModel([draft],selection);
  const modelCount=draft.models?.length??0;
+ const proxyMode=draft.proxyMode??(draft.proxyUrl?'manual':'inherit');
  const update=(key:'name'|'baseUrl'|'proxyUrl'|'timeoutSeconds'|'temperature',value:string|number|undefined)=>setDraft(old=>({...old,[key]:value}));
  const saveFailed=()=>setStatus(translate(zh, "settings.settingsDidNotSaveCheckTheFields"));
 
  function accept(provider:Model){saved.current=provider;setDraft(provider);changed(provider);}
- async function saveDraft(clear=false,choice?:ModelChoice){
+ async function saveDraft(clear=false,choice?:ModelChoice,configured=draft){
   const apiKey=clear?'':secret.current?.value||undefined;
-  const {keyMask,models,...fields}={...draft,id:saved.current.id,revision:saved.current.revision};
+  const {keyMask,models,...fields}={...configured,id:saved.current.id,revision:saved.current.revision};
   if(!fields.name.trim()||!fields.baseUrl.trim())return;
-  if(apiKey===undefined&&!choice&&JSON.stringify(draft)===JSON.stringify(saved.current))return saved.current;
+  if(apiKey===undefined&&!choice&&JSON.stringify(configured)===JSON.stringify(saved.current))return saved.current;
   const provider=await request<Model>('models.save',{...fields,...(apiKey===undefined?{}:{apiKey}),...(choice?{choice}:{})});
   accept(provider);
   if(secret.current)secret.current.value='';
@@ -147,10 +149,10 @@ function ProviderEditor({current,request,locale,changed,saveOnClose}:{current:Mo
   saving.current=pending;
   return pending;
  }
- const persist=(clear=false)=>{
-  if(!draft.name.trim()||!draft.baseUrl.trim()||!clear&&!secret.current?.value&&JSON.stringify(draft)===JSON.stringify(saved.current))return saving.current??Promise.resolve();
+ const persist=(clear=false,configured=draft)=>{
+  if(!configured.name.trim()||!configured.baseUrl.trim()||configured.proxyMode==='manual'&&!configured.proxyUrl?.trim()||!clear&&!secret.current?.value&&JSON.stringify(configured)===JSON.stringify(saved.current))return saving.current??Promise.resolve();
   return perform(async()=>{
-   try{await saveDraft(clear);}
+   try{await saveDraft(clear,undefined,configured);}
    catch{saveFailed();}
   });
  };
@@ -190,7 +192,12 @@ function ProviderEditor({current,request,locale,changed,saveOnClose}:{current:Mo
   <label>{translate(zh, 'settings.providerBaseUrl')}<input type="url" value={draft.baseUrl} disabled={busy} placeholder="https://api.openai.com/v1" onChange={event=>update('baseUrl',event.target.value)} onBlur={()=>void persist()}/></label>
   <label>{translate(zh, 'settings.providerApiKey')}<input type="password" autoComplete="new-password" disabled={busy} ref={secret} placeholder={draft.keyMask||translate(zh, "settings.enterKey")} onBlur={()=>void persist()} maxLength={4096}/></label>
   <details><summary>{translate(zh, "settings.connectionOptions")}</summary>
-   <label>{translate(zh, "settings.proxyUrl")}<input type="url" maxLength={2048} disabled={busy} value={draft.proxyUrl??''} placeholder={translate(zh, "settings.leaveEmptyToUseDefaultNetworking")} onChange={event=>update('proxyUrl',event.target.value)} onBlur={()=>void persist()}/></label>
+   <label>{translate(zh,'settings.networkProxyMode')}<select value={proxyMode} disabled={busy} onChange={event=>{
+    const next={...draft,proxyMode:event.target.value as ProviderProxyMode};
+    setDraft(next);
+    void persist(false,next);
+   }}>{Object.entries(proxyModes).map(([mode,label])=><option key={mode} value={mode}>{translate(zh,label)}</option>)}</select></label>
+   {proxyMode==='manual'&&<label>{translate(zh,'settings.proxyUrl')}<input type="url" maxLength={2048} disabled={busy} value={draft.proxyUrl??''} onChange={event=>update('proxyUrl',event.target.value)} onBlur={()=>void persist()}/></label>}
    <label>{translate(zh, "settings.timeoutSeconds")}<input type="number" min={5} max={600} disabled={busy} value={draft.timeoutSeconds||''} onChange={event=>update('timeoutSeconds',event.target.valueAsNumber||0)} onBlur={()=>void persist()}/></label>
    <label>{translate(zh, "settings.temperature")}<input type="number" min={0} max={2} step={0.1} disabled={busy} value={draft.temperature??''} onChange={event=>update('temperature',Number.isFinite(event.target.valueAsNumber)?event.target.valueAsNumber:undefined)} onBlur={()=>void persist()}/></label>
    {draft.keyMask&&<button type="button" data-rf-variant="text" disabled={busy} onClick={()=>void persist(true)}>{translate(zh, "settings.clearKey")}</button>}
