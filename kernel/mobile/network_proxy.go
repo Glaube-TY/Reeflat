@@ -54,12 +54,12 @@ func (network *UpdateNetwork) Close() {
 	network.router.Close()
 }
 
-func (network *UpdateNetwork) Check(directory, current string) (string, error) {
+func (network *UpdateNetwork) Check(directory, current, channel string) (string, error) {
 	mode, err := storage.ReadInstallationNetworkProxy(network.life, directory)
 	if err != nil {
 		return "", err
 	}
-	body, err := json.Marshal(network.router.CheckPreview(network.life, mode, current))
+	body, err := json.Marshal(network.router.CheckRelease(network.life, mode, current, channel))
 	return string(body), err
 }
 
@@ -68,7 +68,7 @@ func (network *UpdateNetwork) DownloadProxy(directory, asset string, preferProxy
 	if err != nil {
 		return "", err
 	}
-	route, err := network.router.PreviewDownloadProxy(network.life, mode, asset, preferProxy)
+	route, err := network.router.ReleaseDownloadProxy(network.life, mode, asset, preferProxy)
 	if err != nil {
 		return "", err
 	}

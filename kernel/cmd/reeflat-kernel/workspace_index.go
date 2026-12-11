@@ -65,10 +65,11 @@ func applicationNetworkDefinitions(settings *storage.ApplicationSettings, router
 				}
 				return settings.SetNetworkProxyMode(ctx, request.Mode)
 			}},
-		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.preview", DomainOperationKey: "read"},
+		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.update", DomainOperationKey: "read"},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 				var request struct {
 					Version string `json:"version"`
+					Channel string `json:"channel"`
 				}
 				if len(input) > 100 || contract.Decode(input, &request) != nil {
 					return nil, platform.ErrInvalid
@@ -77,7 +78,7 @@ func applicationNetworkDefinitions(settings *storage.ApplicationSettings, router
 				if err != nil {
 					return nil, err
 				}
-				return router.CheckPreview(ctx, mode, request.Version), nil
+				return router.CheckRelease(ctx, mode, request.Version, request.Channel), nil
 			}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.application.network-proxy.download", DomainOperationKey: "read"},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
@@ -92,7 +93,7 @@ func applicationNetworkDefinitions(settings *storage.ApplicationSettings, router
 				if err != nil {
 					return nil, err
 				}
-				route, err := router.PreviewDownloadProxy(ctx, mode, request.Asset, request.PreferProxy)
+				route, err := router.ReleaseDownloadProxy(ctx, mode, request.Asset, request.PreferProxy)
 				if errors.Is(err, platform.ErrUpdateConnection) {
 					return nil, errors.New("unavailable")
 				}

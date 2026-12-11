@@ -4,6 +4,7 @@ import {readFile,realpath,writeFile} from 'node:fs/promises';
 import {dirname,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {appVersion} from './app-version.mjs';
+import {releaseAssetNames} from './release-version.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const {version,channel,androidVersionCode}=appVersion;
@@ -41,15 +42,13 @@ async function verifiedArtifact(directory,name,expected){
  return {sha256,size:bytes.length,bytes};
 }
 
-async function writePreview(windows,android,destination,notesFile){
- if(!destination||!notesFile||channel!=='preview')throw Error('Use <windows-release> <android-release> <latest.json> <release-notes>');
+async function writeRelease(windows,android,destination,notesFile){
+ if(!destination||!notesFile)throw Error('Use <windows-release> <android-release> <latest.json> <release-notes>');
  const [desktop,mobile]=await Promise.all([windows,android].map(async directory=>JSON.parse(await readFile(join(directory,'manifest.json'),'utf8'))));
  if(desktop.platform!=='windows-release'||desktop.identifier!=='app.reeflat.desktop'||mobile.platform!=='android-release'||mobile.release!==true||
     desktop.version!==version||mobile.version!==version||desktop.channel!==channel||mobile.channel!==channel||mobile.versionCode!==androidVersionCode||
     desktop.sourceDirty!==false||mobile.sourceDirty!==false||!/^[0-9a-f]{40}$/.test(desktop.sourceCommit)||desktop.sourceCommit!==mobile.sourceCommit)throw Error('Expected matching Windows and Android release builds');
- const setup='Reeflat_'+version+'_x64-setup.exe';
- const portable='Reeflat_'+version+'_x64-portable.zip';
- const apk='Reeflat_'+version+'_arm64-v8a.apk';
+ const {setup,portable,apk}=releaseAssetNames(version);
  const [signature,zip,androidPackage,installer]=await Promise.all([
   verifiedArtifact(windows,setup+'.sig',desktop.sha256[setup+'.sig']),
   verifiedArtifact(windows,portable,desktop.sha256[portable]),
@@ -60,7 +59,7 @@ async function writePreview(windows,android,destination,notesFile){
  if(Buffer.byteLength(notes)>16000)throw Error('Release notes exceed 16 KB');
  const manifest={version,notes,pub_date:new Date().toISOString(),
   platforms:{'windows-x86_64':{url:prefix+setup,signature:signature.bytes.toString('utf8').trim()}},
-  reeflat:{schema:1,channel,commit:desktop.sourceCommit,
+  reeflat:{schema:2,channel,commit:desktop.sourceCommit,
    windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};
@@ -71,9 +70,12 @@ async function writePreview(windows,android,destination,notesFile){
  ];
  await writeFile(destination,contents,{flag:'wx'});
  await writeFile(join(dirname(destination),'SHA256SUMS.txt'),sums.map(([name,digest])=>digest+'  '+name).join('\n')+'\n',{flag:'wx'});
+ for(const [name,artifact] of [[setup,installer],[setup+'.sig',signature],[portable,zip],[apk,androidPackage]]){
+  await writeFile(join(dirname(destination),name),artifact.bytes,{flag:'wx'});
+ }
 }
 
 const args=process.argv.slice(2);
 if(args[0]==='--key'&&args.length===2)await createKey(args[1]);
-else if(args.length===4)await writePreview(...args);
+else if(args.length===4)await writeRelease(...args);
 else throw Error('Use --key <path> or <windows-release> <android-release> <latest.json> <release-notes>');

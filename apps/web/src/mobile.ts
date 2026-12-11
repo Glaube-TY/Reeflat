@@ -1,7 +1,7 @@
 import {Capacitor,registerPlugin} from '@capacitor/core';
 import type {Language,LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {layerState} from '../../../sdk/plugin/ui.js';
-import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy,ReleaseChannel} from './native';
 import {initializeAppearanceMode,type AppearanceMode} from './appearance-mode';
 import {freezeWindowInput} from './overlays';
 
@@ -20,7 +20,7 @@ const bridge=registerPlugin<{
  openExactAlarmSettings():Promise<void>;
  addListener(event:'notificationsChanged'|'notificationActivate',handler:(value:{token:string})=>void):Promise<{remove():Promise<void>}>;
  applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string;network?:NetworkDiagnostic}>;
- applicationUpdate(input:{action:'check'|'download'|'install'}):Promise<ApplicationUpdate>;
+ applicationUpdate(input:{action:'check'|'download'|'install';channel:ReleaseChannel;version?:string}):Promise<ApplicationUpdate>;
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
  setSurfaceBackground(input:{rgb:number}):Promise<void>;
  finish():Promise<void>;
@@ -69,12 +69,12 @@ export async function mobileInvoke<T>(operationId:string,input:unknown):Promise<
 let beforeClose:(()=>Promise<boolean>)|undefined,closing=false;
 export const mobileLifecycle={onClose(handler:()=>Promise<boolean>){beforeClose=handler;return()=>{if(beforeClose===handler)beforeClose=undefined;};}};
 export const prepareInlineDeparture=()=>Promise.resolve().then(()=>beforeClose?.()??true);
-export async function mobileApplicationUpdate(action:'check'|'download'|'install'){
- if(action!=='install')return bridge.applicationUpdate({action});
+export async function mobileApplicationUpdate(action:'check'|'download'|'install',channel:ReleaseChannel,version?:string){
+ if(action!=='install')return bridge.applicationUpdate({action,channel,version});
  const resume=freezeWindowInput();
  try{
   if(!await prepareInlineDeparture())throw Error('update_drafts_pending');
-  return await bridge.applicationUpdate({action});
+  return await bridge.applicationUpdate({action,channel,version});
  }finally{resume();}
 }
 export async function openMobileLink(uri:string){

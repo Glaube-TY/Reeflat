@@ -278,7 +278,7 @@ pub async fn dispatch(
             "edition":if crate::app_id()==crate::DEV_APP_ID {"development"} else if native::installed() {"installed"} else {"portable"}}),
         ),
         "update.check" | "update.download" | "update.install" | "update.open" => {
-            crate::updates::dispatch(&host, &window, action).await
+            crate::updates::dispatch(&host, &window, action, &input).await
         }
         "application.open-product-link" => {
             crate::updates::open_product_link(&window, input["target"].as_str().unwrap_or_default())

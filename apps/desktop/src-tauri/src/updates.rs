@@ -21,6 +21,7 @@ const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
 
 struct Pending {
     update: Update,
+    channel: String,
     bytes: Option<Vec<u8>>,
     size: usize,
     sha256: String,
@@ -46,11 +47,28 @@ impl Updates {
     }
 }
 
-fn admit(current: &Version, version: &str, metadata: &Value, url: &Url) -> bool {
-    Version::parse(version).is_ok_and(|version| {
-        version > *current && version.pre.is_empty() && version.build.is_empty()
-    }) && metadata["reeflat"]["schema"] == 1
-        && metadata["reeflat"]["channel"] == "preview"
+fn release_channel(version: &Version) -> Option<&'static str> {
+    if !version.build.is_empty()
+        || [version.major, version.minor, version.patch]
+            .iter()
+            .any(|part| *part > 999_999_999)
+    {
+        return None;
+    }
+    if version.pre.is_empty() {
+        return Some("stable");
+    }
+    let number = version.pre.as_str().strip_prefix("rc.")?;
+    let ordinal: u32 = number.parse().ok()?;
+    (ordinal > 0 && ordinal < 1_000_000_000 && ordinal.to_string() == number).then_some("preview")
+}
+
+fn admit(current: &Version, version: &str, channel: &str, metadata: &Value, url: &Url) -> bool {
+    Version::parse(version)
+        .is_ok_and(|version| version > *current && release_channel(&version) == Some(channel))
+        && release_channel(current).is_some()
+        && metadata["reeflat"]["schema"] == 2
+        && metadata["reeflat"]["channel"] == channel
         && url.as_str() == format!("{RELEASES}/download/v{version}/Reeflat_{version}_x64-setup.exe")
 }
 
@@ -149,7 +167,12 @@ pub(crate) fn open_product_link(window: &WebviewWindow, target: &str) -> Value {
     }
 }
 
-pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) -> Value {
+pub async fn dispatch(
+    host: &Arc<Host>,
+    window: &WebviewWindow,
+    action: &str,
+    input: &Value,
+) -> Value {
     let app = window.app_handle();
     let installed = native::installed();
     if action == "update.open" {
@@ -163,20 +186,32 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
     }
     if action == "update.check" {
         pending.take();
+        let channel = match input.get("channel") {
+            None => "stable",
+            Some(value) => match value.as_str() {
+                Some("stable") => "stable",
+                Some("preview") => "preview",
+                _ => return rejected("invalid_argument"),
+            },
+        };
         let reply = host
             .index
             .invoke(
-                "platform.application.network-proxy.preview",
-                json!({"version":app.package_info().version.to_string()}),
+                "platform.application.network-proxy.update",
+                json!({"version":app.package_info().version.to_string(),"channel":channel}),
             )
             .await;
         let diagnostic = reply["result"]["diagnostic"].clone();
         *host.updates.diagnostic.lock().unwrap() = diagnostic.clone();
         let metadata = reply["result"]["manifest"].clone();
         if reply["ok"] != true || metadata.is_null() {
-            return accepted(
-                json!({"unavailable":true,"installable":installed,"diagnostic":diagnostic}),
-            );
+            let state = match diagnostic["stage"].as_str() {
+                Some("stale") => "ahead",
+                Some("empty") => "empty",
+                _ => "unavailable",
+            };
+            return accepted(json!({"unavailable":state=="unavailable","state":state,
+                "channel":channel,"installable":installed,"diagnostic":diagnostic}));
         }
         let updater = app
             .updater_builder()
@@ -208,6 +243,7 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
                 if admit(
                     &app.package_info().version,
                     &update.version,
+                    channel,
                     &update.raw_json,
                     &update.download_url,
                 ) =>
@@ -237,6 +273,7 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
                 update.download_url = asset_url(source, &version);
                 *pending = Some(Pending {
                     update,
+                    channel: channel.into(),
                     bytes: None,
                     size,
                     sha256,
@@ -244,12 +281,12 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
                     prefer_proxy: diagnostic["route"] == "proxy",
                 });
                 return accepted(
-                    json!({"version":version,"installable":installed,"diagnostic":diagnostic}),
+                    json!({"version":version,"channel":channel,"installable":installed,"diagnostic":diagnostic}),
                 );
             }
             Ok(None) => {
                 return accepted(
-                    json!({"version":null,"installable":installed,"diagnostic":diagnostic}),
+                    json!({"version":null,"channel":channel,"installable":installed,"diagnostic":diagnostic}),
                 )
             }
             _ => return rejected("update_unavailable"),
@@ -261,6 +298,11 @@ pub async fn dispatch(host: &Arc<Host>, window: &WebviewWindow, action: &str) ->
     let Some(update) = pending.as_mut() else {
         return rejected("update_unavailable");
     };
+    if input["channel"].as_str() != Some(update.channel.as_str())
+        || input["version"].as_str() != Some(update.update.version.as_str())
+    {
+        return rejected("update_unavailable");
+    }
     if action == "update.download" {
         update.bytes = None;
         let alternate = if update.source == "r2" {
@@ -361,22 +403,56 @@ mod tests {
     }
 
     #[test]
-    fn update_requires_newer_version_and_preview_asset() {
-        let current = Version::new(0, 0, 1);
-        let metadata = json!({"reeflat":{"schema":1,"channel":"preview"}});
+    fn update_requires_newer_version_in_requested_channel() {
+        let stable = json!({"reeflat":{"schema":2,"channel":"stable"}});
+        let preview = json!({"reeflat":{"schema":2,"channel":"preview"}});
         let asset = |version: &str| {
             Url::parse(&format!(
                 "{RELEASES}/download/v{version}/Reeflat_{version}_x64-setup.exe"
             ))
             .unwrap()
         };
-        assert!(admit(&current, "0.0.2", &metadata, &asset("0.0.2")));
-        assert!(!admit(&current, "0.0.1", &metadata, &asset("0.0.1")));
-        assert!(!admit(&current, "0.0.0", &metadata, &asset("0.0.0")));
-        assert!(!admit(&current, "0.0.2", &metadata, &asset("0.0.1")));
+        for (current, candidate, channel, expected) in [
+            ("0.0.1", "0.0.2", "stable", true),
+            ("0.0.2", "0.0.2", "stable", false),
+            ("0.0.3-rc.2", "0.0.3", "stable", true),
+            ("0.0.3-rc.2", "0.0.2", "stable", false),
+            ("0.0.3-rc.2", "0.0.3-rc.10", "preview", true),
+            ("0.0.3-rc.10", "0.0.3-rc.2", "preview", false),
+            ("0.0.1", "0.0.3-rc.1", "stable", false),
+            ("0.0.1", "0.0.3-rc.01", "preview", false),
+            ("0.0.1", "0.0.3-rc.0", "preview", false),
+            ("0.0.1", "0.0.3-rc.1000000000", "preview", false),
+            ("0.0.1", "0.0.2+extra", "stable", false),
+        ] {
+            let metadata = if channel == "stable" {
+                &stable
+            } else {
+                &preview
+            };
+            assert_eq!(
+                admit(
+                    &Version::parse(current).unwrap(),
+                    candidate,
+                    channel,
+                    metadata,
+                    &asset(candidate)
+                ),
+                expected,
+                "{current} => {candidate} on {channel}"
+            );
+        }
         assert!(!admit(
-            &current,
+            &Version::new(0, 0, 1),
             "0.0.2",
+            "stable",
+            &stable,
+            &asset("0.0.1")
+        ));
+        assert!(!admit(
+            &Version::new(0, 0, 1),
+            "0.0.2",
+            "stable",
             &json!({"reeflat":{"schema":1,"channel":"stable"}}),
             &asset("0.0.2")
         ));

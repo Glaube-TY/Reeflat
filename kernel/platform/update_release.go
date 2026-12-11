@@ -21,54 +21,73 @@ import (
 const GitHubRelease = "https://github.com/Glaube-TY/Reeflat/releases"
 const MirrorRelease = "https://dl.reeflat.cn"
 const MaxUpdateSize = 256 << 20
-const previewCheckBudget = 7 * time.Second
+const releaseCheckBudget = 7 * time.Second
+const githubStableFeed = GitHubRelease + "/latest/download/latest.json"
+const githubPreviewList = "https://api.github.com/repos/Glaube-TY/Reeflat/releases"
 
 var ErrUpdateConnection = errors.New("update_connection_unavailable")
 
-var previewSources = []struct {
-	name string
-	feed string
-}{
-	{"r2", MirrorRelease + "/updates/preview/latest.json"},
-	{"github", GitHubRelease + "/download/preview/latest.json"},
+var releaseFeeds = map[string][2]string{
+	"stable":  {MirrorRelease + "/updates/v2/stable/latest.json", githubStableFeed},
+	"preview": {MirrorRelease + "/updates/v2/preview/latest.json", githubPreviewList},
 }
 
-var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+var releaseSources = [2]string{"r2", "github"}
+var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-rc\.([1-9][0-9]{0,8}))?$`)
 var releaseCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var releaseDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type NetworkDiagnostic struct {
 	Purpose   string `json:"purpose"`
+	Channel   string `json:"channel,omitempty"`
 	Source    string `json:"source"`
 	Route     string `json:"route"`
 	Stage     string `json:"stage"`
 	ElapsedMS int64  `json:"elapsedMs"`
 }
 
-type PreviewResult struct {
+type ReleaseResult struct {
 	Manifest   json.RawMessage   `json:"manifest,omitempty"`
 	Diagnostic NetworkDiagnostic `json:"diagnostic"`
 }
 
-type previewArtifact struct {
+type releaseArtifact struct {
 	URL    string `json:"url"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
 }
 
-func validPreviewArtifact(value previewArtifact, expected string) bool {
-	return value.URL == expected && value.Size > 0 && value.Size <= MaxUpdateSize && releaseDigest.MatchString(value.SHA256)
+func validReleaseArtifact(value releaseArtifact, expected string) bool {
+	return expected != "" && value.URL == expected && value.Size > 0 && value.Size <= MaxUpdateSize && releaseDigest.MatchString(value.SHA256)
+}
+
+func releaseChannel(version string) string {
+	parts := releaseVersion.FindStringSubmatch(version)
+	if parts == nil {
+		return ""
+	}
+	if parts[4] != "" {
+		return "preview"
+	}
+	return "stable"
 }
 
 func CompareReleaseVersions(left, right string) (int, bool) {
-	if !releaseVersion.MatchString(left) || !releaseVersion.MatchString(right) {
+	leftMatch, rightMatch := releaseVersion.FindStringSubmatch(left), releaseVersion.FindStringSubmatch(right)
+	if leftMatch == nil || rightMatch == nil {
 		return 0, false
 	}
-	leftParts := releaseVersion.FindStringSubmatch(left)[1:]
-	rightParts := releaseVersion.FindStringSubmatch(right)[1:]
-	for index, leftPart := range leftParts {
-		first, _ := strconv.Atoi(leftPart)
-		second, _ := strconv.Atoi(rightParts[index])
+	for _, index := range []int{1, 2, 3, 5} {
+		first, _ := strconv.Atoi(leftMatch[index])
+		second, _ := strconv.Atoi(rightMatch[index])
+		if index == 5 {
+			if first == 0 {
+				first = 1000000000
+			}
+			if second == 0 {
+				second = 1000000000
+			}
+		}
 		if first < second {
 			return -1, true
 		}
@@ -79,7 +98,7 @@ func CompareReleaseVersions(left, right string) (int, bool) {
 	return 0, true
 }
 
-func PreviewAsset(source, version, platform string) string {
+func ReleaseAsset(source, version, platform string) string {
 	if !releaseVersion.MatchString(version) {
 		return ""
 	}
@@ -89,6 +108,8 @@ func PreviewAsset(source, version, platform string) string {
 		name = "Reeflat_" + version + "_x64-setup.exe"
 	case "android":
 		name = "Reeflat_" + version + "_arm64-v8a.apk"
+	case "portable":
+		name = "Reeflat_" + version + "_x64-portable.zip"
 	default:
 		return ""
 	}
@@ -101,7 +122,7 @@ func PreviewAsset(source, version, platform string) string {
 	return ""
 }
 
-func approvedPreviewAsset(raw string) bool {
+func approvedReleaseAsset(raw string) bool {
 	address, err := url.Parse(raw)
 	if err != nil || address.Scheme != "https" || address.Hostname() == "" || address.User != nil ||
 		address.Port() != "" || address.RawQuery != "" || address.Fragment != "" {
@@ -112,9 +133,9 @@ func approvedPreviewAsset(raw string) bool {
 		if !versioned {
 			continue
 		}
-		for _, source := range previewSources {
+		for _, source := range releaseSources {
 			for _, target := range []string{"windows", "android"} {
-				if raw == PreviewAsset(source.name, version, target) {
+				if raw == ReleaseAsset(source, version, target) {
 					return true
 				}
 			}
@@ -123,20 +144,21 @@ func approvedPreviewAsset(raw string) bool {
 	return false
 }
 
-func validatePreview(body []byte, current string) (string, error) {
-	var preview struct {
+func validateRelease(body []byte, channel string) (string, error) {
+	var manifest struct {
 		Version   string `json:"version"`
 		Platforms map[string]struct {
 			URL       string `json:"url"`
 			Signature string `json:"signature"`
 		} `json:"platforms"`
 		Reeflat struct {
-			Schema  int              `json:"schema"`
-			Channel string           `json:"channel"`
-			Commit  string           `json:"commit"`
-			Windows *previewArtifact `json:"windowsSetup"`
-			Android struct {
-				previewArtifact
+			Schema   int             `json:"schema"`
+			Channel  string          `json:"channel"`
+			Commit   string          `json:"commit"`
+			Windows  releaseArtifact `json:"windowsSetup"`
+			Portable releaseArtifact `json:"windowsPortable"`
+			Android  struct {
+				releaseArtifact
 				PackageID   string `json:"packageId"`
 				VersionCode int64  `json:"versionCode"`
 				ABI         string `json:"abi"`
@@ -144,41 +166,45 @@ func validatePreview(body []byte, current string) (string, error) {
 			} `json:"android"`
 		} `json:"reeflat"`
 	}
-	if err := json.Unmarshal(body, &preview); err != nil {
+	if err := json.Unmarshal(body, &manifest); err != nil {
 		return "", ErrInvalid
 	}
-	comparison, valid := CompareReleaseVersions(preview.Version, current)
-	if !valid || preview.Reeflat.Schema != 1 || preview.Reeflat.Channel != "preview" || !releaseCommit.MatchString(preview.Reeflat.Commit) {
+	if channel == "" || releaseChannel(manifest.Version) != channel || manifest.Reeflat.Schema != 2 ||
+		manifest.Reeflat.Channel != channel || !releaseCommit.MatchString(manifest.Reeflat.Commit) {
 		return "", ErrInvalid
 	}
-	windows := preview.Platforms["windows-x86_64"]
-	android := preview.Reeflat.Android
-	if windows.URL != PreviewAsset("github", preview.Version, "windows") || len(windows.Signature) == 0 ||
-		!validPreviewArtifact(android.previewArtifact, PreviewAsset("github", preview.Version, "android")) ||
+	windows := manifest.Platforms["windows-x86_64"]
+	android := manifest.Reeflat.Android
+	if windows.URL != ReleaseAsset("github", manifest.Version, "windows") || len(windows.Signature) == 0 ||
+		!validReleaseArtifact(manifest.Reeflat.Windows, windows.URL) ||
+		!validReleaseArtifact(manifest.Reeflat.Portable, ReleaseAsset("github", manifest.Version, "portable")) ||
+		!validReleaseArtifact(android.releaseArtifact, ReleaseAsset("github", manifest.Version, "android")) ||
 		android.PackageID != "app.reeflat.mobile" || android.VersionCode <= 0 || android.VersionCode > 2100000000 ||
 		android.ABI != "arm64-v8a" || android.MinSDK < 24 {
 		return "", ErrInvalid
 	}
-	if preview.Reeflat.Windows != nil {
-		if !validPreviewArtifact(*preview.Reeflat.Windows, windows.URL) {
-			return "", ErrInvalid
-		}
-	} else if comparison > 0 {
-		return "", ErrInvalid
+	return manifest.Version, nil
+}
+
+func releaseRedirect(source, address string, target *url.URL, hops int) bool {
+	if source != "github" || hops >= 4 || target.Scheme != "https" || target.User != nil || target.Fragment != "" ||
+		strings.HasPrefix(address, githubPreviewList+"?") {
+		return false
 	}
-	return preview.Version, nil
+	if target.Host == "release-assets.githubusercontent.com" {
+		return true
+	}
+	const prefix = GitHubRelease + "/download/v"
+	version, found := strings.CutPrefix(target.String(), prefix)
+	version, exact := strings.CutSuffix(version, "/latest.json")
+	return address == githubStableFeed && hops == 1 && found && exact && releaseChannel(version) == "stable"
 }
 
-func previewRedirect(source string, target *url.URL, hops int) bool {
-	return source == "github" && hops < 4 && target.Scheme == "https" && target.Host == "release-assets.githubusercontent.com" &&
-		target.User == nil && target.Fragment == ""
-}
-
-func previewHTTPTerminal(status int) bool {
+func releaseHTTPTerminal(status int) bool {
 	return status != http.StatusNotFound && status != http.StatusGone && status < http.StatusInternalServerError
 }
 
-type previewAttempt struct {
+type releaseAttempt struct {
 	body       []byte
 	route      Route
 	source     string
@@ -186,10 +212,12 @@ type previewAttempt struct {
 	connect    bool
 	unknownDNS bool
 	terminal   bool
+	status     int
+	morePages  bool
 }
 
-func (router *NetworkRouter) previewAttempt(ctx context.Context, source, address string, route Route) previewAttempt {
-	result := previewAttempt{source: source, route: route}
+func (router *NetworkRouter) releaseRequest(ctx context.Context, source, address string, route Route, limit int64) releaseAttempt {
+	result := releaseAttempt{source: source, route: route}
 	var connected atomic.Bool
 	var connection sync.Mutex
 	var timer *time.Timer
@@ -234,7 +262,7 @@ func (router *NetworkRouter) previewAttempt(ctx context.Context, source, address
 	}
 	request.Header.Set("Accept", "application/json")
 	client := &http.Client{Transport: router.Transport(route), CheckRedirect: func(next *http.Request, visited []*http.Request) error {
-		if !previewRedirect(source, next.URL, len(visited)) {
+		if !releaseRedirect(source, address, next.URL, len(visited)) {
 			return ErrInvalid
 		}
 		return nil
@@ -247,7 +275,7 @@ func (router *NetworkRouter) previewAttempt(ctx context.Context, source, address
 		if errors.Is(err, ErrProxyAuthentication) {
 			result.stage, result.terminal = "proxy-auth", true
 		} else if errors.As(err, &status) {
-			result.stage, result.terminal = "http", previewHTTPTerminal(int(status))
+			result.stage, result.terminal = "http", releaseHTTPTerminal(int(status))
 		} else if errors.Is(err, ErrInvalid) {
 			result.stage, result.terminal = "trust", true
 		} else if !connected.Load() && (ConnectionFailure(err) || errors.Is(context.Cause(attempt), context.DeadlineExceeded)) {
@@ -259,37 +287,60 @@ func (router *NetworkRouter) previewAttempt(ctx context.Context, source, address
 		return result
 	}
 	defer response.Body.Close()
+	result.status = response.StatusCode
 	if response.StatusCode != http.StatusOK {
 		result.stage = "http"
-		result.terminal = previewHTTPTerminal(response.StatusCode)
+		result.terminal = releaseHTTPTerminal(response.StatusCode)
 		return result
 	}
-	result.body, err = io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
+	result.morePages = strings.Contains(response.Header.Get("Link"), `rel="next"`)
+	result.body, err = io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		result.body, result.stage = nil, "response"
-	} else if len(result.body) > 64*1024 || len(result.body) == 0 {
+	} else if int64(len(result.body)) > limit || len(result.body) == 0 {
 		result.body, result.stage, result.terminal = nil, "manifest", true
 	}
 	return result
 }
 
-func (router *NetworkRouter) CheckPreview(parent context.Context, mode, current string) PreviewResult {
+func (router *NetworkRouter) CheckRelease(parent context.Context, mode, current, channel string) ReleaseResult {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(parent, previewCheckBudget)
+	ctx, cancel := context.WithTimeout(parent, releaseCheckBudget)
 	defer cancel()
-	result := PreviewResult{Diagnostic: NetworkDiagnostic{Purpose: "update"}}
-	var selected previewAttempt
+	if channel == "" {
+		channel = "stable"
+	}
+	feeds, validChannel := releaseFeeds[channel]
+	result := ReleaseResult{Diagnostic: NetworkDiagnostic{Purpose: "update"}}
+	if !validChannel || releaseChannel(current) == "" {
+		result.Diagnostic.Stage = "manifest"
+		return result
+	}
+	result.Diagnostic.Channel = channel
+	var selected releaseAttempt
 	var version string
 	var queued []int
-	accept := func(attempt previewAttempt) bool {
+	var empty [2]bool
+	probe := func(ctx context.Context, index int, route Route) releaseAttempt {
+		if index == 1 && channel == "preview" {
+			return router.githubPreview(ctx, mode, feeds[index], route)
+		}
+		attempt := router.releaseRequest(ctx, releaseSources[index], feeds[index], route, 64*1024)
+		if attempt.status == http.StatusNotFound || attempt.status == http.StatusGone {
+			attempt.stage = "empty"
+		}
+		return attempt
+	}
+	accept := func(index int, attempt releaseAttempt) bool {
 		result.Diagnostic = NetworkDiagnostic{
-			Purpose: "update", Source: attempt.source, Route: attempt.route.Name(),
+			Purpose: "update", Channel: channel, Source: attempt.source, Route: attempt.route.Name(),
 			Stage: attempt.stage, ElapsedMS: time.Since(started).Milliseconds(),
 		}
 		if attempt.body == nil {
+			empty[index] = attempt.stage == "empty"
 			return !attempt.terminal || version != "" && attempt.stage == "http"
 		}
-		candidate, err := validatePreview(attempt.body, current)
+		candidate, err := validateRelease(attempt.body, channel)
 		if err != nil {
 			result.Diagnostic.Stage = "manifest"
 			return false
@@ -308,24 +359,27 @@ func (router *NetworkRouter) CheckPreview(parent context.Context, mode, current 
 		}
 		return true
 	}
-	for index, source := range previewSources {
-		target, _ := url.Parse(source.feed)
+	for index, feed := range feeds {
+		if index == 1 && channel == "preview" && version != "" {
+			break
+		}
+		target, _ := url.Parse(feed)
 		key := router.Key(target, "update")
 		if mode == "auto" && router.DirectFailed(key) {
 			queued = append(queued, index)
 			continue
 		}
-		budget := previewCheckBudget
+		budget := releaseCheckBudget
 		if index == 0 {
 			budget /= 2
 		}
 		attemptContext, stop := context.WithTimeout(ctx, budget)
-		attempt := router.previewAttempt(attemptContext, source.name, source.feed, Route{})
+		attempt := probe(attemptContext, index, Route{})
 		stop()
-		if !accept(attempt) {
+		if !accept(index, attempt) {
 			return result
 		}
-		if attempt.body != nil {
+		if attempt.body != nil && attempt.route.Proxy == nil {
 			router.Remember(key, Route{})
 		} else if mode == "auto" && attempt.connect {
 			router.RememberFailure(key)
@@ -338,35 +392,37 @@ func (router *NetworkRouter) CheckPreview(parent context.Context, mode, current 
 	}
 	if version == "" && mode == "auto" {
 		if len(queued) == 2 {
-			first, _ := url.Parse(previewSources[queued[0]].feed)
+			first, _ := url.Parse(feeds[queued[0]])
 			if remembered, ok := router.Known(router.Key(first, "update")); !ok || remembered.Proxy == nil {
-				second, _ := url.Parse(previewSources[queued[1]].feed)
+				second, _ := url.Parse(feeds[queued[1]])
 				if remembered, ok := router.Known(router.Key(second, "update")); ok && remembered.Proxy != nil {
 					queued[0], queued[1] = queued[1], queued[0]
 				}
 			}
 		}
 		for _, index := range queued {
-			source := previewSources[index]
-			budget := previewCheckBudget
-			if source.name == "r2" && len(queued) > 1 {
+			budget := releaseCheckBudget
+			if index == 0 && len(queued) > 1 {
 				budget = 3 * time.Second
 			}
 			attemptContext, stop := context.WithTimeout(ctx, budget)
-			target, _ := url.Parse(source.feed)
+			target, _ := url.Parse(feeds[index])
 			key := router.Key(target, "update")
 			route, err := router.Proxy(attemptContext, target)
 			if err != nil || route.Proxy == nil {
 				stop()
 				continue
 			}
-			attempt := router.previewAttempt(attemptContext, source.name, source.feed, route)
+			attempt := probe(attemptContext, index, route)
 			stop()
-			if !accept(attempt) {
+			if !accept(index, attempt) {
 				return result
 			}
 			if attempt.body != nil {
 				router.Remember(key, route)
+				if channel == "preview" {
+					break
+				}
 			}
 		}
 	}
@@ -378,7 +434,11 @@ func (router *NetworkRouter) CheckPreview(parent context.Context, mode, current 
 		} else {
 			result.Manifest = selected.body
 		}
-		result.Diagnostic = NetworkDiagnostic{Purpose: "update", Source: selected.source, Route: selected.route.Name(), Stage: stage, ElapsedMS: time.Since(started).Milliseconds()}
+		result.Diagnostic = NetworkDiagnostic{Purpose: "update", Channel: channel, Source: selected.source, Route: selected.route.Name(), Stage: stage, ElapsedMS: time.Since(started).Milliseconds()}
+	} else if empty[0] && empty[1] {
+		result.Diagnostic.Stage = "empty"
+	} else if result.Diagnostic.Stage == "empty" {
+		result.Diagnostic.Stage = "response"
 	}
 	if result.Diagnostic.Stage == "" {
 		result.Diagnostic.Stage = "connect"
@@ -386,8 +446,8 @@ func (router *NetworkRouter) CheckPreview(parent context.Context, mode, current 
 	return result
 }
 
-func (router *NetworkRouter) PreviewDownloadProxy(parent context.Context, mode, asset string, preferredProxy bool) (Route, error) {
-	if !approvedPreviewAsset(asset) {
+func (router *NetworkRouter) ReleaseDownloadProxy(parent context.Context, mode, asset string, preferredProxy bool) (Route, error) {
+	if !approvedReleaseAsset(asset) {
 		return Route{}, ErrInvalid
 	}
 	if mode != "auto" {

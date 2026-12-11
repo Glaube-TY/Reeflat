@@ -330,19 +330,21 @@ public class ReeflatPlugin extends Plugin {
 
     @PluginMethod public void applicationUpdate(PluginCall call) {
         String action = call.getString("action", "");
+        String channel = call.getString("channel", "stable");
+        String version = call.getString("version", "");
         if (closed) { call.reject("update_unavailable"); return; }
         try {
             updatesExecutor.execute(() -> {
                 if (closed) { call.reject("update_unavailable"); return; }
                 try {
                     if ("check".equals(action)) {
-                        call.resolve(updates.check(getContext()));
+                        call.resolve(updates.check(getContext(), channel));
                     } else if ("download".equals(action)) {
-                        updates.download(getContext());
+                        updates.download(getContext(), channel, version);
                         call.resolve();
                     } else if ("install".equals(action)) {
                         Activity activity = getActivity();
-                        Intent intent = updates.installation(activity);
+                        Intent intent = updates.installation(activity, channel, version);
                         activity.runOnUiThread(() -> {
                             if (closed) { call.reject("update_unavailable"); return; }
                             try {

@@ -41,7 +41,7 @@ final class ReeflatUpdates {
     private Offer offer;
     private File verified;
 
-    private record Offer(String version, int versionCode, long size, String sha256, String source, boolean preferProxy) {}
+    private record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy) {}
     private static final class SourceUnavailable extends IOException {}
 
     ReeflatUpdates(AndroidNetworkProxy system) {
@@ -59,23 +59,29 @@ final class ReeflatUpdates {
         if (connection != null) connection.disconnect();
     }
 
-    JSObject check(Context context) throws Exception {
+    JSObject check(Context context, String channel) throws Exception {
         offer = null;
         verified = null;
-        JSONObject checked = new JSONObject(network.check(context.getFilesDir().getCanonicalPath(), BuildConfig.VERSION_NAME));
+        if (!"stable".equals(channel) && !"preview".equals(channel)) throw new IOException();
+        JSONObject checked = new JSONObject(network.check(context.getFilesDir().getCanonicalPath(), BuildConfig.VERSION_NAME, channel));
         diagnostic = checked.optJSONObject("diagnostic");
         JSObject result = new JSObject();
         result.put("diagnostic", diagnostic);
         result.put("installable", !BuildConfig.DEBUG);
+        result.put("channel", channel);
         JSONObject payload = checked.optJSONObject("manifest");
         if (payload == null) {
-            result.put("unavailable", true);
+            String stage = diagnostic.optString("stage");
+            if ("stale".equals(stage)) result.put("state", "ahead");
+            else if ("empty".equals(stage)) result.put("state", "empty");
+            else result.put("unavailable", true);
             return result;
         }
         JSONObject reeflat = payload.getJSONObject("reeflat");
-        if (reeflat.getInt("schema") != 1 || !"preview".equals(reeflat.getString("channel"))) throw new IOException();
+        if (reeflat.getInt("schema") != 2 || !channel.equals(reeflat.getString("channel"))) throw new IOException();
         JSONObject android = reeflat.getJSONObject("android");
         String version = payload.getString("version");
+        if (!channel.equals(ReleaseUpdate.channel(version))) throw new IOException();
         int comparison = ReleaseUpdate.compareVersions(version, BuildConfig.VERSION_NAME);
         int versionCode = android.getInt("versionCode");
         if (!context.getPackageName().equals(android.getString("packageId"))
@@ -90,13 +96,17 @@ final class ReeflatUpdates {
         if (versionCode <= BuildConfig.VERSION_CODE || !ReleaseUpdate.validAsset(version, url, size, sha256)) throw new IOException();
         String source = diagnostic.optString("source");
         if (!"github".equals(source) && !"r2".equals(source)) throw new IOException();
-        offer = new Offer(version, versionCode, size, sha256, source, "proxy".equals(diagnostic.optString("route")));
+        offer = new Offer(version, channel, versionCode, size, sha256, source, "proxy".equals(diagnostic.optString("route")));
         result.put("version", version);
         return result;
     }
 
-    void download(Context context) throws Exception {
-        if (BuildConfig.DEBUG || offer == null) throw new IOException();
+    private boolean matchesOffer(String channel, String version) {
+        return offer != null && offer.channel().equals(channel) && offer.version().equals(version);
+    }
+
+    void download(Context context, String channel, String version) throws Exception {
+        if (BuildConfig.DEBUG || !matchesOffer(channel, version)) throw new IOException();
         verified = null;
         File directory = new File(context.getCacheDir(), "updates");
         if (!directory.isDirectory() && !directory.mkdir()) throw new IOException();
@@ -148,8 +158,8 @@ final class ReeflatUpdates {
         }
     }
 
-    Intent installation(Activity activity) throws Exception {
-        if (BuildConfig.DEBUG || offer == null || verified == null || !verified.isFile() || verified.length() != offer.size()) throw new IOException();
+    Intent installation(Activity activity, String channel, String version) throws Exception {
+        if (BuildConfig.DEBUG || !matchesOffer(channel, version) || verified == null || !verified.isFile() || verified.length() != offer.size()) throw new IOException();
         validatePackage(activity, verified);
         if (Build.VERSION.SDK_INT >= 26 && !activity.getPackageManager().canRequestPackageInstalls()) {
             return new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName()));

@@ -17,6 +17,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build:web": "npm run build --workspace apps/web",
+    "release": "node tool/release.mjs",
     "build:windows": "node tool/build-windows.mjs",
     "build:android": "node tool/build-android.mjs"
   },

@@ -21,7 +21,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwQkVDMTk0REFEN0I1MTAKUldRUXRkZmFsTUcrRUJ1ellHb1pVcWJzdUl0dGhkSDROQ051ZU5xTVhCQWlrdzkvbzc3bjB1TGYK",
       "requireSignedVersion": true,
-      "endpoints": ["https://github.com/Glaube-TY/Reeflat/releases/download/preview/latest.json"],
+      "endpoints": ["https://github.com/Glaube-TY/Reeflat/releases/latest/download/latest.json"],
       "windows": { "installMode": "passive" }
     }
   }

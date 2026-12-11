@@ -55,6 +55,7 @@ type NetworkRouter struct {
 	health     map[string]routeHealth
 	transports map[string]*http.Transport
 	probes     singleflight.Group
+	preview    previewDiscovery
 }
 
 var nativeNetworkProxy NetworkProxy

@@ -40,21 +40,24 @@ npm run build:android
 
 开发 APK 位于 `build/android/reeflat.apk`，采用调试签名。它只含 arm64-v8a，要求 Android API 24 及有效的 Chromium 114 或更高版本 WebView。用相同包名和签名覆盖安装以保留应用数据。
 
-## 抢先版发行
+## 发版
 
 `tool/app-version.json` 定义产品版本、Android 版本号与发布频道。修改后运行 `node tool/app-version.mjs --write` 同步各宿主与锁文件。正式构建从干净的同一提交执行。
 
 ```powershell
-npm run build:windows -- --release
-npm run build:android -- --release
+npm run release
+npm run release -- --dry-run --channel stable --version 0.0.2
+npm run release -- --channel stable --version 0.0.2 --summary "更新摘要" --notes-file public-notes.md --publish
+npm run release -- --resume v0.0.2
 ```
 
-- **Windows**。在进程环境提供 `TAURI_SIGNING_PRIVATE_KEY` 的仓库外绝对路径与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。Tauri 配置使用配套 Minisign 公钥。输出到 `build/windows-release/`，包含当前用户 NSIS、更新签名和便携 ZIP。
-- **Android**。提供 `REEFLAT_ANDROID_KEYSTORE` 的外部绝对路径、`REEFLAT_ANDROID_STORE_PASSWORD`、`REEFLAT_ANDROID_KEY_ALIAS` 和 `REEFLAT_ANDROID_KEY_PASSWORD`。输出到 `build/android-release/`。发布前核对包名、版本代码、ABI、R8 与签名证书。mapping 由发行方私有保存。
-- **清单**。以 `node tool/release-preview.mjs build/windows-release build/android-release latest.json release-notes.md` 生成频道清单。脚本要求两端使用同一干净源码提交。脚本同时生成 `SHA256SUMS.txt`。先核对安装包、签名、APK 和 ZIP 的摘要。
-- **分发**。GitHub 发布版本资产与 `preview/latest.json` 后，执行 `node tool/release-r2.mjs -- <已发布资产目录> --env-file <仓库外配置>` 同步 R2。脚本核对 GitHub 摘要与清单字节。版本对象经公开下载校验后，再更新 R2 的 `/updates/preview/latest.json`。加 `--verify` 可复核公网镜像。凭据可通过进程环境提供。
+交互式发版默认选择正式版。无后缀版本设为 GitHub Latest。带 `-rc.N` 的版本设为 Prerelease。Android 版本码跨渠道递增。脚本复用 Windows 和 Android 发行构建。指定 `REEFLAT_RELEASE_EDITOR` 可选择更新说明编辑器。
 
-已发布安装版使用同一签名身份续发。Windows 的 Minisign 用于验证更新包。0.0.1 的安装器可能显示 SmartScreen 提示。新版本须高于已装版本，才能由应用提供更新。便携版、开发版和同号重发使用手动下载。
+发版前准备 Windows 与 Android 工具链，并登录有 Reeflat 发布权限的 GitHub CLI。正式签名材料及 R2 配置放在用户目录的 `.reeflat-release-keys`。使用已有的 `windows-release.key`、配套公钥和口令文件、`android-release.jks`、Android 口令文件与 `r2.env`。R8 映射保存在本机构建目录。Windows 系统可能提示 SmartScreen。
+
+从与远端对齐的干净 `main` 启动。脚本固定提交并验签，随后上传 GitHub 草稿与 R2 版本资产。GitHub 发布后按条件切换 R2 活动清单。清单使用 schema 2。正式版与预览版各用 `updates/v2/<渠道>/latest.json`。复核两源字节后返回完成。
+
+发版计划和摘要位于忽略的 `build/release-staging/`。失败时保留原资产，用同标签续跑。若中断留下锁，先核实锁中的进程已退出，再清除锁文件。镜像诊断可用 `node tool/release-r2.mjs -- <资产目录> --verify`。开发版与便携版通过下载页更新。早期安装可从[正式发布页](https://github.com/Glaube-TY/Reeflat/releases/latest)手动覆盖。
 
 ## Docker 与贡献
 

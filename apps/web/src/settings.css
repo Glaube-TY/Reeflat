@@ -57,6 +57,8 @@
 [data-rf-part=about-brand] p,[data-rf-part=about-version]{color:var(--rf-text-muted)}
 [data-rf-part=about-version]{flex-wrap:wrap;font-variant-numeric:tabular-nums}
 [data-rf-part=about-content] [data-rf-part=settings-actions]{justify-content:flex-start}
+[data-rf-layout=about-update]{flex-wrap:wrap}
+[data-rf-layout=about-update] > button{min-block-size:var(--rf-control-hit-size);max-inline-size:100%;white-space:normal}
 [data-rf-part=about-links]{list-style:none;margin:0;padding:0}
 [data-rf-part=about-links] > li + li{border-block-start:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft)}
 [data-rf-part=about-links] > li > :is(a,button){

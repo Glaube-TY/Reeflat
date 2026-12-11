@@ -1,5 +1,5 @@
 {
   "version": "0.0.1",
   "androidVersionCode": 3,
-  "channel": "preview"
+  "channel": "stable"
 }

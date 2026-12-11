@@ -1,11 +1,11 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {translate,type MessageKey,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {copyText,notify} from '../../../sdk/plugin/ui.js';
-import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
+import {DialogTrigger,type DialogControl} from '../../../sdk/plugin/dialog-react';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileApplicationUpdate,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
 import {tauriCall,tauriHost} from './tauri-host';
-import type {ApplicationUpdate,NetworkDiagnostic} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic,ReleaseChannel} from './native';
 
 type Row=[MessageKey,string];
 const releasePage={target:'releases',label:'settings.releasePage',href:'https://github.com/Glaube-TY/Reeflat/releases'} as const;
@@ -20,15 +20,17 @@ async function openProductLink(link:typeof productLinks[number]){
  else if(!(await tauriCall('application.open-product-link',{target:link.target})).ok)throw Error('link_unavailable');
 }
 
-const routeStages={ok:'settings.networkComplete',connect:'settings.networkConnect',trust:'settings.networkTrust',http:'settings.networkHttp',response:'settings.networkResponse',manifest:'settings.networkManifest',conflict:'settings.networkConflict',stale:'settings.networkStale','proxy-auth':'settings.networkProxyAuth'} as const;
+const routeStages={ok:'settings.networkComplete',empty:'settings.networkEmpty',connect:'settings.networkConnect',trust:'settings.networkTrust',http:'settings.networkHttp',response:'settings.networkResponse',manifest:'settings.networkManifest',conflict:'settings.networkConflict',stale:'settings.networkStale','proxy-auth':'settings.networkProxyAuth','rate-limit':'settings.networkRateLimit','page-limit':'settings.networkResponse'} as const;
 function describeRoute(route:NetworkDiagnostic|undefined,locale:Language){
  if(route?.purpose!=='update'||!Object.hasOwn(routeStages,route.stage)||!Number.isFinite(route.elapsedMs)||route.elapsedMs<0||route.elapsedMs>600000)return;
  const source=route.source==='r2'?'R2':route.source==='github'?'GitHub':undefined;
  const line=route.route==='proxy'?translate(locale,'settings.networkSystemProxy'):route.route==='direct'?translate(locale,'settings.proxyDirect'):undefined;
- return [source,line,translate(locale,routeStages[route.stage as keyof typeof routeStages]),Math.round(route.elapsedMs)+' ms'].filter(Boolean).join(' · ');
+ const channel=route.channel==='stable'||route.channel==='preview'?route.channel:undefined;
+ return [channel,source,line,translate(locale,routeStages[route.stage as keyof typeof routeStages]),Math.round(route.elapsedMs)+' ms'].filter(Boolean).join(' · ');
 }
 const editionLabels={development:'settings.editionDevelopment',installed:'settings.editionInstalled',portable:'settings.editionPortable'} as const;
 const versionNumber=(value:unknown)=>typeof value==='string'&&/^\d{1,6}(?:\.\d{1,8}){0,3}$/.test(value)?value:undefined;
+const releaseVersion=(value:unknown)=>typeof value==='string'&&/^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}(?:-rc\.[1-9]\d{0,8})?$/.test(value)?value:undefined;
 const webViewPackage=(value:unknown)=>typeof value==='string'&&value.length<=96&&/^(?:[a-z][a-z0-9_]*\.)+[a-z][a-z0-9_]*$/i.test(value)?value:undefined;
 function browserRuntime(){
  for(const [token,name] of [['Edg','Edge'],['Chrome','Chromium'],['Firefox','Firefox'],['Version','Safari']]){
@@ -57,8 +59,9 @@ async function readDiagnostics(){
  const rows:Row[]=[];
  const add=(key:MessageKey,value:string|undefined)=>{if(value)rows.push([key,value]);};
  add('settings.diagnosticPlatform',application?'Windows':mobileHost?'Android':'NAS Docker');
- add('settings.softwareVersion',versionNumber(desktop?.result?.version??mobile?.version??build?.version));
- add('settings.releaseChannel',build?.channel==='preview'?'preview':undefined);
+ const version=releaseVersion(desktop?.result?.version??mobile?.version??build?.version);
+ add('settings.softwareVersion',version);
+ add('settings.releaseChannel',version?.includes('-rc.')?'preview':undefined);
  add('settings.hostEdition',desktop?.result?.edition&&Object.hasOwn(editionLabels,desktop.result.edition)?desktop.result.edition:undefined);
  add('settings.buildCommit',typeof build?.commit==='string'&&/^[a-f0-9]{12}$/.test(build.commit)?build.commit:undefined);
  const go=typeof build?.kernel==='string'&&/^go\d+\.\d+\.\d+$/.test(build.kernel)?build.kernel:undefined;
@@ -118,22 +121,26 @@ function LicenseIndex({locale}:{locale:Language}){
 function UpdateControls({locale,onRoute}:{locale:Language;onRoute:(diagnostic:NetworkDiagnostic|undefined)=>void}){
  const [offer,setOffer]=useState<ApplicationUpdate>(),[ready,setReady]=useState(false);
  const [working,setWorking]=useState(false),[status,setStatus]=useState<MessageKey>();
- const call=async(action:'check'|'download'|'install')=>{
-  if(mobileHost)return mobileApplicationUpdate(action);
-  const reply=await tauriCall<ApplicationUpdate>('update.'+action);
+ const confirmation=useRef<DialogControl|null>(null);
+ const call=async(action:'check'|'download'|'install',channel:ReleaseChannel,version?:string)=>{
+  if(mobileHost)return mobileApplicationUpdate(action,channel,version);
+  const reply=await tauriCall<ApplicationUpdate>('update.'+action,{channel,version});
   if(!reply.ok)throw Error(reply.code);
   return reply.result;
  };
- const run=async(action:'check'|'download'|'install')=>{
+ const run=async(action:'check'|'download'|'install',channel:ReleaseChannel)=>{
+  if(working)return;
   setWorking(true);
   setStatus(action==='check'?'settings.updateChecking':action==='download'?'settings.updateDownloading':'settings.updateSaving');
   if(action==='check'){setOffer(undefined);setReady(false);}
   try{
-   const reply=await call(action);
+   const reply=await call(action,channel,action==='check'?undefined:offer?.version??undefined);
    if(action==='check'){
     setOffer(reply);
     onRoute(reply?.diagnostic);
-    setStatus(reply?.unavailable?'settings.updateUnavailable':reply?.version?undefined:'settings.updateCurrent');
+    setStatus(reply?.unavailable?'settings.updateUnavailable':reply?.version?undefined:
+     channel==='preview'?'settings.updateNoPreview':reply?.state==='ahead'?'settings.updateNoNewerStable':
+     reply?.state==='empty'?'settings.updateNoStable':'settings.updateCurrent');
    }else if(action==='download'){
     setReady(true);
     setStatus('settings.updateReady');
@@ -150,14 +157,21 @@ function UpdateControls({locale,onRoute}:{locale:Language;onRoute:(diagnostic:Ne
   try{await openProductLink(releasePage);}
   catch{setStatus('settings.productLinkUnavailable');}
  };
+ const channel=offer?.channel??'stable',preview=channel==='preview'&&Boolean(offer?.version);
  return <>
-  <div data-rf-part="settings-actions">
-   <button type="button" data-rf-variant="primary" disabled={working} onClick={()=>void run('check')}>{translate(locale,'settings.checkUpdates')}</button>
-   {offer?.version&&offer.installable&&!ready&&<button type="button" disabled={working} onClick={()=>void run('download')}>{translate(locale,'settings.downloadUpdate')}</button>}
-   {offer?.version&&offer.installable&&ready&&<button type="button" disabled={working} onClick={()=>void run('install')}>{translate(locale,'settings.saveAndUpdate')}</button>}
-   {offer?.version&&!offer.installable&&<button type="button" disabled={working} onClick={()=>void open()}>{translate(locale,'settings.openReleases')}</button>}
+   <div data-rf-part="settings-actions" data-rf-layout="about-update">
+    <button type="button" data-rf-variant="primary" disabled={working} onClick={()=>void run('check','stable')}>{translate(locale,'settings.checkUpdates')}</button>
+    <button type="button" data-rf-variant="ghost" disabled={working} onClick={()=>void run('check','preview')}>{translate(locale,'settings.checkPreview')}</button>
+    {offer?.version&&!ready&&(preview?<DialogTrigger control={confirmation} disabled={working} label={translate(locale,offer.installable?'settings.downloadPreview':'settings.openReleases')} content={<>
+     <p>{translate(locale,'settings.updatePreviewRisk')}</p>
+     <div data-rf-part="settings-actions"><button type="button" onClick={()=>confirmation.current?.close()}>{translate(locale,'settings.updateCancel')}</button>
+      <button type="button" onClick={()=>{confirmation.current?.close();void (offer.installable?run('download','preview'):open());}}>{translate(locale,offer.installable?'settings.downloadUpdate':'settings.openReleases')}</button></div>
+    </>}/>:
+     <button type="button" disabled={working} onClick={()=>void (offer.installable?run('download','stable'):open())}>{translate(locale,offer.installable?'settings.downloadUpdate':'settings.openReleases')}</button>)}
+    {offer?.version&&offer.installable&&ready&&<button type="button" disabled={working} onClick={()=>void run('install',channel)}>{translate(locale,'settings.saveAndUpdate')}</button>}
   </div>
-  {offer?.version&&<p role="status">{translate(locale,'settings.updateAvailable')} {offer.version}</p>}
+  {offer?.version&&<p role="status">{translate(locale,preview?'settings.updatePreviewAvailable':'settings.updateAvailable')} {offer.version}</p>}
+  {preview&&<p>{translate(locale,'settings.updatePreviewRisk')}</p>}
   {status&&<p role="status">{translate(locale,status)}</p>}
  </>;
 }

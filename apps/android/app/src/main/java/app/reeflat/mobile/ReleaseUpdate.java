@@ -1,11 +1,13 @@
 package app.reeflat.mobile;
 
 import java.net.URI;
+import java.util.regex.Pattern;
 
 final class ReleaseUpdate {
     static final String RELEASES = "https://github.com/Glaube-TY/Reeflat/releases";
     static final String MIRROR = "https://dl.reeflat.cn/releases";
     static final long MAX_APK = 256L * 1024 * 1024;
+    private static final Pattern VERSION = Pattern.compile("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-rc\\.([1-9][0-9]{0,8}))?");
 
     static int compareVersions(String offered, String installed) {
         int[] candidate = versionParts(offered);
@@ -18,11 +20,16 @@ final class ReleaseUpdate {
     }
 
     private static int[] versionParts(String version) {
-        if (!version.matches("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})")) {
+        var match = VERSION.matcher(version);
+        if (!match.matches()) {
             throw new IllegalArgumentException("update_unavailable");
         }
-        String[] parts = version.split("\\.");
-        return new int[]{Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])};
+        return new int[]{Integer.parseInt(match.group(1)), Integer.parseInt(match.group(2)), Integer.parseInt(match.group(3)),
+            match.group(4) == null ? 1000000000 : Integer.parseInt(match.group(4))};
+    }
+
+    static String channel(String version) {
+        return versionParts(version)[3] == 1000000000 ? "stable" : "preview";
     }
 
     static String assetURL(String source, String version) {
