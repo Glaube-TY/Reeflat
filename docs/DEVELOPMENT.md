@@ -52,7 +52,7 @@ npm run build:android -- --release
 - **Windows**。在进程环境提供 `TAURI_SIGNING_PRIVATE_KEY` 的仓库外绝对路径与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。Tauri 配置使用配套 Minisign 公钥。输出到 `build/windows-release/`，包含当前用户 NSIS、更新签名和便携 ZIP。
 - **Android**。提供 `REEFLAT_ANDROID_KEYSTORE` 的外部绝对路径、`REEFLAT_ANDROID_STORE_PASSWORD`、`REEFLAT_ANDROID_KEY_ALIAS` 和 `REEFLAT_ANDROID_KEY_PASSWORD`。输出到 `build/android-release/`。发布前核对包名、版本代码、ABI、R8 与签名证书。mapping 由发行方私有保存。
 - **清单**。以 `node tool/release-preview.mjs build/windows-release build/android-release latest.json release-notes.md` 生成频道清单。脚本要求两端使用同一干净源码提交。脚本同时生成 `SHA256SUMS.txt`。先核对安装包、签名、APK 和 ZIP 的摘要。
-- **分发**。GitHub Releases 保留原版本资产路径。R2 上线后，将同一批资产上传至 `https://dl.reeflat.cn/releases/v{version}/`。两端资产就绪后再发布同字节清单。GitHub 使用 `preview/latest.json`，R2 使用 `/updates/preview/latest.json`。
+- **分发**。GitHub 发布版本资产与 `preview/latest.json` 后，执行 `node tool/release-r2.mjs -- <已发布资产目录> --env-file <仓库外配置>` 同步 R2。脚本核对 GitHub 摘要与清单字节。版本对象经公开下载校验后，再更新 R2 的 `/updates/preview/latest.json`。加 `--verify` 可复核公网镜像。凭据可通过进程环境提供。
 
 已发布安装版使用同一签名身份续发。Windows 的 Minisign 用于验证更新包。0.0.1 的安装器可能显示 SmartScreen 提示。新版本须高于已装版本，才能由应用提供更新。便携版、开发版和同号重发使用手动下载。
 
