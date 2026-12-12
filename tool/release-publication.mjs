@@ -67,35 +67,50 @@ const destination={
  verify:verifyR2Release,
 };
 
+async function readPublication(plan,artifacts,remote,step){
+ for(const delay of [0,1000,2000,4000,8000,15000]){
+  if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+  const release=remote.read(plan.tag);
+  if(!release){
+   if(step==='initial'&&plan.draftId==null&&plan.phase!=='draft-requested')return;
+   continue;
+  }
+  if(!Number.isSafeInteger(release.id)||release.id<=0||plan.draftId!=null&&plan.draftId!==release.id||
+     typeof release.draft!=='boolean'||release.name!==plan.title||release.body?.trim()!==plan.notes){
+   throw Error('GitHub release differs from the approved plan');
+  }
+  if(step==='initial'){
+   if(plan.phase==='draft-requested'&&plan.draftId==null&&!release.draft)throw Error('Expected a GitHub draft');
+   return release;
+  }
+  if(missingReleaseAssets(artifacts,release).length||step==='published'&&release.draft)continue;
+  verifyGitHubAssets(artifacts,release);
+  return release;
+ }
+ throw Error('Timed out confirming GitHub release '+plan.tag+' ('+step+'). Check GitHub before using --resume '+plan.tag);
+}
+
 export async function publishArtifacts(plan,artifacts,directory,notesFile,configuration,save,remote=destination){
- let release=remote.read(plan.tag);
+ let release=await readPublication(plan,artifacts,remote,'initial');
  if(!release){
-  if(plan.draftId)throw Error('The saved GitHub release is missing');
   remote.create(plan,notesFile);
-  release=remote.read(plan.tag);
-  if(!release?.draft)throw Error('GitHub draft creation could not be verified');
+  plan.phase='draft-requested';
+  await save();
+  release=await readPublication(plan,artifacts,remote,'initial');
  }
- if(!Number.isSafeInteger(release.id)||plan.draftId&&plan.draftId!==release.id||
-    release.name!==plan.title||release.body?.trim()!==plan.notes){
-  throw Error('GitHub release differs from the approved plan');
- }
+ const missing=missingReleaseAssets(artifacts,release);
  plan.draftId=release.id;
  await save();
- const missing=missingReleaseAssets(artifacts,release);
  if(missing.length){
   if(!release.draft)throw Error('Published release is missing planned assets');
   remote.upload(plan.tag,directory,missing);
  }
- release=remote.read(plan.tag);
- if(release?.id!==plan.draftId)throw Error('GitHub draft changed during upload');
- verifyGitHubAssets(artifacts,release);
+ release=await readPublication(plan,artifacts,remote,'uploaded');
  await remote.stage(artifacts,configuration);
  plan.phase='mirrored';
  await save();
  if(release.draft)remote.publish(plan);
- release=remote.read(plan.tag);
- if(release?.id!==plan.draftId||release.draft!==false)throw Error('GitHub publish could not be verified');
- verifyGitHubAssets(artifacts,release);
+ await readPublication(plan,artifacts,remote,'published');
  plan.phase='github-published';
  await save();
  await remote.activate(artifacts,configuration,plan.previousChannel);
