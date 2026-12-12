@@ -169,7 +169,7 @@ export function metadataEdits(note: Note, changes: Record<string, Value>, update
   }
   edits.sort((a, b) => a.start - b.start);
   let changed = note.source;
-  for (const edit of edits.toReversed()) changed = changed.slice(0, edit.start) + edit.text + changed.slice(edit.end);
+  for (const edit of [...edits].reverse()) changed = changed.slice(0, edit.start) + edit.text + changed.slice(edit.end);
   const after = parseNote(changed);
   if (after.fields.id !== note.fields.id || after.body !== note.body ||
       timestamp(after.fields.created) !== timestamp(note.fields.created)) invalid();
@@ -182,7 +182,7 @@ export function metadataEdits(note: Note, changes: Record<string, Value>, update
 }
 export function applyEdits(source: string, edits: Edit[]) {
   let result = source;
-  for (const edit of edits.toReversed()) {
+  for (const edit of [...edits].reverse()) {
     const start = utf16Offset(result, edit.start), end = utf16Offset(result, edit.end);
     if (end < start) invalid();
     wellFormed(edit.text);

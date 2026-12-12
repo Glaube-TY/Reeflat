@@ -87,7 +87,7 @@ export function registerLayer(element,options={}){
  if(state.stack.some(layer=>layer.element===element))throw new Error('layer_already_registered');
  const layer={element,options,closing:false},oldZ=element.style.zIndex;
  if(options.modal){element.setAttribute('aria-modal','true');element.setAttribute('closedby','none');element.showModal();}
- else if(options.topLayer){element.setAttribute('popover','manual');element.showPopover();}
+ else if(options.topLayer&&element.showPopover){element.setAttribute('popover','manual');element.showPopover();}
  if(options.modal&&options.dismissAnchoredLayers){
   for(const previousLayer of [...state.stack].reverse()){
    if(!anchored(previousLayer.options)||previousLayer.element.contains(options.anchor??null))break;
@@ -160,7 +160,7 @@ export function registerLayer(element,options={}){
   for(const [name,value,priority] of originalPosition){
    if(value)element.style.setProperty(name,value,priority);else element.style.removeProperty(name);
   }
-  if(options.modal&&element.open)element.close();else if(options.topLayer&&element.matches(':popover-open'))element.hidePopover();
+  if(options.modal&&element.open)element.close();else if(options.topLayer&&element.hidePopover&&element.matches(':popover-open'))element.hidePopover();
   state.changed();
   const nextTop=state.stack.at(-1);
   if(wasTop&&options.returnFocus!==false)queueMicrotask(()=>{
@@ -237,6 +237,11 @@ function notices(doc){
  const entries=[];
  const manager={entries,place(raise=false){
   const container=layerContainer(doc);
+  if(!region.showPopover){
+   if(!entries.length)region.remove();
+   else if(region.parentElement!==container)container.append(region);
+   return;
+  }
   if(region.matches(':popover-open')&&(raise||!entries.length||region.parentElement!==container))region.hidePopover();
   if(region.parentElement!==container)container.append(region);
   if(entries.length&&!region.matches(':popover-open'))region.showPopover();

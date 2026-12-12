@@ -21,7 +21,7 @@ export function dominantMood(entries: readonly Entry[]) {
 }
 
 export function moodSequence(entries: readonly Entry[]) {
- const chronological = entries.toSorted((left, right) => latestEntryFirst(right, left)).flatMap(entry => entry.mood ? [entry.mood] : []);
+ const chronological = [...entries].sort((left, right) => latestEntryFirst(right, left)).flatMap(entry => entry.mood ? [entry.mood] : []);
  return chronological.filter((mood, index) => mood !== chronological[index - 1]);
 }
 

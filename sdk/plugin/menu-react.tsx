@@ -33,10 +33,10 @@ export function ContextMenu({menu,onClose}:{menu:MenuState;onClose:(dismissed?:b
  useLayoutEffect(()=>{
   const node=submenu.current,anchor=parent.current;if(!node||!anchor)return;
   // A submenu shares its root's interaction layer, including outside click and Escape.
-  node.showPopover();const rect=node.getBoundingClientRect(),at=anchor.getBoundingClientRect();let x=at.right+6;if(x+rect.width>innerWidth-4)x=at.left-rect.width-6;
+  node.showPopover?.();const rect=node.getBoundingClientRect(),at=anchor.getBoundingClientRect();let x=at.right+6;if(x+rect.width>innerWidth-4)x=at.left-rect.width-6;
   node.style.left=Math.max(4,Math.min(x,innerWidth-rect.width-4))+'px';node.style.top=Math.max(4,Math.min(at.top,innerHeight-rect.height-4))+'px';
   if(focusChild.current)node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({preventScroll:true});
-  return()=>{if(node.matches(':popover-open'))node.hidePopover();};
+  return()=>{if('hidePopover' in node&&node.matches(':popover-open'))node.hidePopover();};
  },[expanded]);
  useEffect(()=>{
   const dismiss=()=>onClose(),scroll=(event:Event)=>{if(!root.current?.contains(event.target as Node))onClose();};

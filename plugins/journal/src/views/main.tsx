@@ -109,7 +109,7 @@ export default function Journal({invoke, saveAttachment, locale, lifecycle, cont
  const monthPage = months.get(month);
  const monthItems = monthPage?.items ?? noEntries;
  const monthDates = useMemo(() => groupEntries(monthItems, item => item.day), [monthItems]);
- const overviewDates = useMemo(() => groupEntries(monthItems.filter(item => !moodFilter || item.mood === moodFilter).toSorted(latestFirst), item => item.day),
+ const overviewDates = useMemo(() => groupEntries(monthItems.filter(item => !moodFilter || item.mood === moodFilter).sort(latestFirst), item => item.day),
   [monthItems, moodFilter]);
  const streamDates = useMemo(() => {
   if (viewMode !== 'stream' || toolMode) return new Map<number, Entry[]>();
