@@ -109,6 +109,8 @@ func (r *Root) ConfigureSyncBinding(ctx context.Context, binding SyncBinding) er
 }
 
 func (r *Root) SyncDomains() map[string]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	domains := map[string]int{"platform": 1, "notes": 1, "calendar": 1, "accounting": 1}
 	for _, adapter := range r.sharedRows {
 		domain, _, _ := strings.Cut(adapter.wireType, ":")

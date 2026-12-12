@@ -30,6 +30,7 @@ type BackupMetadata struct {
 	FilesCount   int    `json:"filesCount"`
 	ObjectsCount int    `json:"objectsCount"`
 	ManifestHash string `json:"manifestHash,omitempty"`
+	Snapshot     bool   `json:"snapshot,omitempty"`
 }
 
 // CreateBackup captures committed SQLite pages and their files under the Root write lock.
@@ -89,7 +90,7 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 	}()
 
 	zw := zip.NewWriter(archive.file)
-	meta := &BackupMetadata{Format: 1, BackupID: id, DataSpaceID: r.spaceID, CreatedAt: time.Now().Unix()}
+	meta := &BackupMetadata{Format: 1, BackupID: id, DataSpaceID: r.spaceID, CreatedAt: time.Now().Unix(), Snapshot: snapshot}
 	add := func(name string, input io.Reader) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -357,7 +358,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 	var meta BackupMetadata
 	err = json.NewDecoder(io.LimitReader(metaFile, 4096)).Decode(&meta)
-	if err := errors.Join(err, metaFile.Close()); err != nil || meta.Format != 1 || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
+	if err := errors.Join(err, metaFile.Close()); err != nil || meta.Format != 1 || meta.Snapshot != (recovery.record != nil) || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, err)
 	}
 
@@ -412,6 +413,13 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 
 	root, err := openRoot(filepath.Join(parentPath, stage), false, secrets, false, true, plans...)
+	if len(plans) == 0 && !meta.Snapshot && errors.Is(err, errStateLayout) {
+		legacy, planErr := formatTwoPlans()
+		if planErr != nil {
+			return BackupMetadata{}, planErr
+		}
+		root, err = openRoot(filepath.Join(parentPath, stage), false, secrets, false, true, legacy...)
+	}
 	if err != nil {
 		return BackupMetadata{}, fmt.Errorf("validate restored workspace: %w", err)
 	}

@@ -45,7 +45,7 @@ func (r *Root) requirePluginStorage(declaration *contract.PluginDeclaration) err
 		}
 	}
 	approved := r.definition.modules[declaration.Key]
-	if approved != nil && plan != nil && !bytes.Equal(approved.canonical, plan.canonical) {
+	if approved != nil && (r.definition.universal && plan == nil || plan != nil && !bytes.Equal(approved.canonical, plan.canonical)) {
 		return contract.ErrUnsupportedDeclaration
 	}
 	if !r.definition.universal && approved == nil && plan != nil && slices.ContainsFunc(declaration.Views, func(view contract.PluginView) bool { return view.Kind == "component" }) {

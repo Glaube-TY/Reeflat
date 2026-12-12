@@ -171,6 +171,16 @@ func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginD
 	if err != nil {
 		return err
 	}
+	session := Session{owner: plan.key}
+	for kind := range plan.rows {
+		var fileBacked bool
+		if err := r.db["state"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM managed_files WHERE module_key='platform' AND instr(logical_path,?)=1)", session.flexibleTypePrefix(kind)).Scan(&fileBacked); err != nil {
+			return err
+		}
+		if fileBacked {
+			return nil
+		}
+	}
 	epoch, err := contract.NewID()
 	if err != nil {
 		return err
@@ -238,11 +248,18 @@ func (p *RowPlan) encodedFields(row map[string]any) (string, error) {
 	return string(encoded), err
 }
 
+func (p *RowPlan) referenceTarget(field string) string {
+	if p.spec.reference != nil && field == "targetId" {
+		return p.spec.reference.target
+	}
+	return p.spec.fields[field].target
+}
+
 func (p *RowPlan) constraints(row map[string]any) (map[int]string, map[string]string, error) {
 	keys := map[int]string{}
 	targets := map[string]string{}
-	for field, spec := range p.spec.fields {
-		if target, ok := row[sqlField(field)].(string); ok && spec.target != "" {
+	for field := range p.spec.fields {
+		if target, ok := row[sqlField(field)].(string); ok && p.referenceTarget(field) != "" {
 			targets[field] = target
 		}
 	}
@@ -310,7 +327,7 @@ func (p *RowPlan) save(ctx context.Context, tx *sql.Tx, row map[string]any, prio
 		}
 	}
 	for field, target := range targets {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)", p.module, p.spec.key, id, field, p.spec.fields[field].target, target); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)", p.module, p.spec.key, id, field, p.referenceTarget(field), target); err != nil {
 			return err
 		}
 	}
@@ -381,7 +398,7 @@ func (r *Root) verifyRecordConstraints(db sqlQueryer) error {
 				}
 				for field, target := range edges {
 					k := linkKey{id, field}
-					if targets[k] != [2]string{p.spec.fields[field].target, target} {
+					if targets[k] != [2]string{p.referenceTarget(field), target} {
 						return ErrIncompatible
 					}
 					delete(targets, k)

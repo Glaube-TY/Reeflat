@@ -21,6 +21,8 @@ import (
 var ErrPeerRootNotEmpty = errors.New("peer_root_not_empty")
 
 func (r *Root) CheckRelayRoot(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if binding, err := r.ReadSyncBinding(ctx); err != nil {
 		return err
 	} else if binding != nil {

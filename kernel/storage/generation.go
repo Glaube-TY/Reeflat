@@ -32,6 +32,23 @@ func (r *Root) storeVersion() int {
 }
 
 const generationFolder = "database/generations"
+const generationFloor = "database/format-3"
+
+func (r *Root) rememberGenerationFormat() error {
+	if r.generation == nil {
+		return nil
+	}
+	if _, err := r.dir.Lstat(generationFloor); errors.Is(err, os.ErrNotExist) {
+		return r.exclusiveWrite(generationFloor, []byte(rootFormat))
+	} else if err != nil {
+		return err
+	}
+	marker, err := r.read(generationFloor, 256)
+	if err != nil || string(marker) != rootFormat {
+		return errors.Join(ErrGroupUnproven, err)
+	}
+	return nil
+}
 
 type storeGeneration struct {
 	Format      string `json:"format"`
@@ -147,7 +164,10 @@ func (r *Root) chooseGeneration(source []byte) error {
 		return ErrIncompatible
 	}
 	if manifest.Version != currentFormat {
-		if r.generation != nil {
+		if r.generation != nil || manifest.Generation != "" || manifest.Group != "" || manifest.Seal != nil || manifest.JoinReceipt != "" {
+			return ErrGroupUnproven
+		}
+		if _, err := r.dir.Lstat(generationFloor); !errors.Is(err, os.ErrNotExist) {
 			return ErrGroupUnproven
 		}
 		return nil

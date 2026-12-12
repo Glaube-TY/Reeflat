@@ -438,6 +438,9 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 	if err := root.admitPlatform(); err != nil {
 		return nil, err
 	}
+	if err := root.rememberGenerationFormat(); err != nil {
+		return nil, err
+	}
 	if err := root.loadSyncSwitch(context.Background()); err != nil {
 		return nil, err
 	}

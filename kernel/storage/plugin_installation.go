@@ -150,11 +150,11 @@ func (r *Root) selectPlugin(ctx context.Context, device string, descriptor []byt
 	if err != nil || !pluginDevicePattern.MatchString(device) || !bareHashPattern.MatchString(digest) || source != PluginBundled && source != PluginUser {
 		return nil, ErrForbidden
 	}
-	if _, err := compilePluginStorage(declaration); err != nil {
-		return nil, err
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.requirePluginStorage(declaration); err != nil {
+		return nil, err
+	}
 	if err := r.pluginRegistryCurrent(); err != nil {
 		return nil, err
 	}
