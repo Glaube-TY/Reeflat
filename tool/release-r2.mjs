@@ -4,6 +4,7 @@ import {homedir} from 'node:os';
 import {isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {parseArgs,parseEnv} from 'node:util';
+import {httpFailure,retryRead} from './release-transaction.mjs';
 import {execFileSync} from 'node:child_process';
 import {compareReleaseVersions,parseReleaseVersion,releaseAssetNames} from './release-version.mjs';
 
@@ -18,16 +19,16 @@ const hmac=(key,value)=>createHmac('sha256',key).update(value).digest();
 
 async function request(url,label,options={}){
  try{
-  return await fetch(url,{redirect:'error',signal:AbortSignal.timeout(180000),...options});
- }catch{
-  throw Error(label+': request failed');
+  return await fetch(url,{redirect:'error',signal:AbortSignal.timeout(options.method==='PUT'?900000:180000),...options});
+ }catch(cause){
+  throw Object.assign(Error(label+': request failed'),{cause,code:cause.name==='TimeoutError'?'ETIMEDOUT':cause.cause?.code,unknown:true});
  }
 }
 
 async function readManifest(response,label){
  if(response.status!==200){
   await response.body?.cancel();
-  throw Error(label+': HTTP '+response.status);
+  throw httpFailure(label,response);
  }
  const chunks=[];
  let size=0;
@@ -57,10 +58,11 @@ async function githubRelease(tag,latest=false){
  });
  if(reply.status!==200){
   await reply.body?.cancel();
-  throw Error('GitHub '+tag+': HTTP '+reply.status);
+  if(reply.status===404)return;
+  throw httpFailure('GitHub '+tag,reply);
  }
  const release=await reply.json();
- if(release.tag_name!==tag||release.draft!==false)throw Error('Invalid published GitHub release '+tag);
+ if(release.draft!==false)throw Error('Invalid published GitHub release '+tag);
  return release;
 }
 
@@ -110,15 +112,27 @@ export async function readReleaseArtifacts(directory){
  return {assets,active,channel,version,tag,versionCode:android.versionCode,commit:metadata.reeflat.commit};
 }
 
-export function verifyGitHubAssets(plan,release){
- if(release?.tag_name!==plan.tag||release.prerelease!==(plan.channel==='preview')||
-    !Array.isArray(release.assets)||release.assets.length!==plan.assets.length)throw Error('Unexpected GitHub release status or asset count');
- for(const asset of plan.assets){
-  const published=release.assets.find(item=>item.name===asset.name);
-  if(published?.state!=='uploaded'||published.size!==asset.bytes.length||published.digest!=='sha256:'+asset.sha256){
-   throw Error(asset.name+': local and GitHub asset size or SHA-256 differ');
-  }
+export function missingReleaseAssets(artifacts,release){
+ if(release.tag_name!==artifacts.tag||release.prerelease!==(artifacts.channel==='preview')||!Array.isArray(release.assets)){
+  throw Error('GitHub release metadata differs from the plan');
  }
+ const existing=new Set();
+ let pending=false;
+ for(const asset of release.assets){
+  const planned=artifacts.assets.find(file=>file.name===asset.name);
+  if(!planned||existing.has(asset.name)||!['uploaded','starter'].includes(asset.state)||
+      asset.state==='uploaded'&&asset.size!==planned.bytes.length||asset.digest!=null&&asset.digest!=='sha256:'+planned.sha256){
+   throw Error('Conflicting GitHub asset: '+asset.name);
+  }
+  if(asset.state==='starter'||asset.digest==null)pending=true;
+  existing.add(asset.name);
+ }
+ if(pending)return;
+ return artifacts.assets.filter(asset=>!existing.has(asset.name)).map(asset=>asset.name);
+}
+
+export function verifyGitHubAssets(plan,release){
+ if(!release||missingReleaseAssets(plan,release)?.length!==0)throw Error('Unexpected GitHub release status or asset count');
 }
 
 export async function r2Credentials(file){
@@ -176,14 +190,12 @@ function cacheMatches(value,expected){
 
 async function verifyPublic(asset){
  const active=asset.key.startsWith('updates/');
- const delays=active?[0,1000,3000,7000,15000,34000]:[0,1000,3000,7000];
- for(const delay of delays){
-  if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+ return retryRead('Public '+asset.name,async()=>{
   const response=await request(mirror+'/'+asset.key,'Public '+asset.name,{headers:{'accept-encoding':'identity'}});
   if(response.status!==200){
    await response.body?.cancel();
-   if(delay!==delays.at(-1)&&(response.status===404||response.status>=500))continue;
-   throw Error('Public '+asset.name+': HTTP '+response.status);
+   if(response.status===404)return;
+   throw httpFailure('Public '+asset.name,response);
   }
   const cacheControl=response.headers.get('cache-control');
   const contentType=response.headers.get('content-type');
@@ -200,14 +212,18 @@ async function verifyPublic(asset){
   }
   const sha256=hash.digest('hex');
   if(size!==asset.bytes.length||sha256!==asset.sha256){
-   if(active&&delay!==delays.at(-1))continue;
+   if(active)return;
    throw Error('Public '+asset.name+': bytes differ from GitHub');
   }
   return {key:asset.key,status:200,size,sha256,cacheControl,contentType};
- }
+ },active?[1000,3000,7000,15000,34000]:[1000,3000,7000,15000]);
 }
 
-export async function readR2Channel(configuration,channel){
+export function readR2Channel(configuration,channel){
+ return retryRead('R2 '+channel,()=>readChannel(configuration,channel));
+}
+
+async function readChannel(configuration,channel){
  if(channel!=='stable'&&channel!=='preview')throw Error('Invalid update channel');
  const asset={name:'latest.json',key:'updates/v2/'+channel+'/latest.json'};
  const response=await signedRequest(configuration,'GET',asset);
@@ -222,37 +238,78 @@ export async function readR2Channel(configuration,channel){
  return {etag,version:metadata.version,sha256:digest(bytes)};
 }
 
-export async function stageR2Release(plan,configuration){
+async function putObject(configuration,asset,condition){
+ const response=await signedRequest(configuration,'PUT',asset,condition);
+ await response.body?.cancel();
+ if(response.status!==200&&response.status!==412)throw httpFailure('Upload '+asset.name,response);
+}
+
+async function writeAndConfirm(operation,expected,write,confirm){
+ await write();
+ return confirm();
+}
+
+export async function stageR2Release(plan,configuration,journal=writeAndConfirm){
  const verified=[];
  for(const asset of plan.assets){
-  const result=await signedRequest(configuration,'PUT',asset,{'if-none-match':'*'});
-  await result.body?.cancel();
-  if(result.status!==200&&result.status!==412)throw Error('Upload '+asset.name+': HTTP '+result.status);
-  verified.push(await verifyPublic(asset));
+  const status=await retryRead('R2 '+asset.key,async()=>{
+   const result=await signedRequest(configuration,'HEAD',asset);
+   if(result.status!==200&&result.status!==404)throw httpFailure('R2 '+asset.name,result);
+   return result.status;
+  });
+  const proof=await journal('r2.stage:'+asset.key,{absent:asset.key,sha256:asset.sha256},()=>{
+   if(status===404)return putObject(configuration,asset,{'if-none-match':'*'});
+  },async()=>{
+   await retryRead('R2 origin '+asset.name,async()=>{
+    const head=await signedRequest(configuration,'HEAD',asset);
+    if(head.status===404)return;
+    if(head.status!==200)throw httpFailure('R2 '+asset.name,head);
+    if(Number(head.headers.get('content-length'))!==asset.bytes.length)throw Error('R2 object length differs: '+asset.name);
+    return true;
+   });
+   return verifyPublic(asset);
+  });
+  verified.push(proof);
   console.log('Verified '+asset.key);
  }
  return verified;
 }
 
-export async function activateR2Release(plan,configuration,expected){
+export async function activateR2Release(plan,configuration,expected,journal=writeAndConfirm){
  await verifyPublishedRelease(plan);
- const previous=await readR2Channel(configuration,plan.channel);
- if(previous?.version===plan.version){
-  if(previous.sha256!==plan.active.sha256)throw Error('R2 channel already serves different bytes for this version');
+ const readCurrent=async()=>{
+  const current=await readR2Channel(configuration,plan.channel);
+  if(current?.version===plan.version){
+   if(current.sha256!==plan.active.sha256)throw Error('R2 channel already serves different bytes for this version');
+   return true;
+  }
+  if(current&&compareReleaseVersions(current.version,plan.version)>0)throw Error('R2 channel already serves a newer release');
+  if((current?.etag??null)!==(expected?.etag??null))throw Error('R2 channel advanced after the release was planned');
+  return false;
+ };
+ const active=await readCurrent();
+ const condition=expected?{'if-match':expected.etag}:{'if-none-match':'*'};
+ return journal('r2.activate',{key:plan.active.key,condition,sha256:plan.active.sha256},async()=>{
+  if(!active)await putObject(configuration,plan.active,condition);
+ },async()=>{
+  await retryRead('R2 channel update',async()=>await readCurrent()||undefined);
   return verifyPublic(plan.active);
- }
- if(previous&&compareReleaseVersions(previous.version,plan.version)>0)throw Error('R2 channel already serves a newer release');
- if((previous?.etag??null)!==(expected?.etag??null))throw Error('R2 channel advanced after the release was planned');
- const condition=previous?{'if-match':previous.etag}:{'if-none-match':'*'};
- const result=await signedRequest(configuration,'PUT',plan.active,condition);
- await result.body?.cancel();
- if(result.status!==200)throw Error('Commit R2 channel: HTTP '+result.status+'; read back before retrying');
- return verifyPublic(plan.active);
+ });
 }
 
 export async function verifyPublishedRelease(plan){
- verifyGitHubAssets(plan,await githubRelease(plan.tag));
- if(plan.channel==='stable')verifyGitHubAssets(plan,await githubRelease(plan.tag,true));
+ for(const latest of plan.channel==='stable'?[false,true]:[false]){
+  await retryRead(latest?'GitHub Latest':'GitHub '+plan.tag,async()=>{
+   const release=await githubRelease(plan.tag,latest);
+   if(!release)return;
+   if(release.tag_name!==plan.tag){
+    const version=release.tag_name?.slice(1);
+    if(latest&&parseReleaseVersion(version)?.channel==='stable'&&compareReleaseVersions(version,plan.version)<0)return;
+    throw Error('Invalid published GitHub release '+plan.tag);
+   }
+   if(missingReleaseAssets(plan,release)?.length===0)return true;
+  });
+ }
 }
 
 export async function verifyR2Release(plan){

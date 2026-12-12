@@ -59,7 +59,7 @@ async function writeRelease(windows,android,destination,notesFile){
  if(Buffer.byteLength(notes)>16000)throw Error('Release notes exceed 16 KB');
  const manifest={version,notes,pub_date:new Date().toISOString(),
   platforms:{'windows-x86_64':{url:prefix+setup,signature:signature.bytes.toString('utf8').trim()}},
-  reeflat:{schema:2,channel,commit:desktop.sourceCommit,
+  reeflat:{schema:2,channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
    windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};

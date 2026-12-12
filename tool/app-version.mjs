@@ -15,9 +15,11 @@ export {appVersion};
 
 const packageVersion=/^(\s*"version": ")[^"]+(")/m;
 const minimumVersion=/^(\s*"minAppVersion": ")[^"]+(")/m;
+const compiledMinimum=/(\\"minAppVersion\\":\\")[^"\\]+(\\")/g;
 const projections=[
  ...Object.keys(bundledPlugins).map(key=>['plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
  ...bundledAppearances.map(({directory})=>['themes/'+directory+'/plugin.json',[[minimumVersion,'version']]]),
+ ['kernel/builtin/registry_gen.go',[[compiledMinimum,'version',Object.keys(bundledPlugins).length+bundledAppearances.length]]],
  ['kernel/contract/extension_version.go',[[/^(const developmentAppVersion = ")[^"]+(")/m,'version']]],
  ['sdk/theme/pack.mjs',[[/^(const defaultMinimum = ")[^"]+(")/m,'version']]],
  ['apps/desktop/src-tauri/tauri.conf.json',[[packageVersion,'version']]],
@@ -46,9 +48,13 @@ export function projectAppVersion(name,original,release){
  const fields=projections.find(([path])=>path===name)?.[1];
  if(!fields)throw Error('Unknown version projection: '+name);
  let projected=original;
- for(const [pattern,field] of fields){
-  if(!pattern.test(projected))throw Error('Missing application version in '+name);
-  projected=projected.replace(pattern,(_,prefix,suffix)=>prefix+release[field]+suffix);
+ for(const [pattern,field,count=1] of fields){
+  let matched=0;
+  projected=projected.replace(pattern,(_,prefix,suffix)=>{
+   matched++;
+   return prefix+release[field]+suffix;
+  });
+  if(matched!==count)throw Error('Unexpected application version field count in '+name);
  }
  return projected;
 }

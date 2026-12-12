@@ -8,6 +8,7 @@ import {stdin,stdout} from 'node:process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {appVersion,appVersionFiles,projectAppVersion} from './app-version.mjs';
+import {releaseJournal,retryRead} from './release-transaction.mjs';
 import {gh,githubReleases,publishArtifacts,repository} from './release-publication.mjs';
 import {readR2Channel,readReleaseArtifacts,r2Credentials} from './release-r2.mjs';
 import {buildReleasePackages,releaseSigning,verifyReleaseSignatures} from './release-signing.mjs';
@@ -19,7 +20,7 @@ const commitPattern=/^[0-9a-f]{40}$/;
 const digest=text=>createHash('sha256').update(text).digest('hex');
 const readJSON=async path=>JSON.parse(await readFile(path,'utf8'));
 const git=(...args)=>execFileSync('git',['--no-optional-locks',...args],
- {cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],windowsHide:true,maxBuffer:8*1024*1024});
+ {cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:180000,maxBuffer:8*1024*1024});
 const normalize=text=>text.replaceAll('\r\n','\n');
 
 function gitEnvironment(){
@@ -149,7 +150,7 @@ function existingGitHubRelease(tag){
 
 function savePlan(directory,plan){
  const pending=join(directory,'plan-'+process.pid+'.tmp');
- return writeFile(pending,JSON.stringify(plan,null,2)+'\n',{flag:'wx'}).then(()=>rename(pending,join(directory,'plan.json')));
+ return writeFile(pending,JSON.stringify(plan,null,2)+'\n',{flag:'wx',flush:true}).then(()=>rename(pending,join(directory,'plan.json')));
 }
 
 function readHead(){
@@ -206,8 +207,10 @@ async function releaseCommit(plan,write){
  return committed;
 }
 
-function pushRelease(plan){
- const remote=snapshotRefs(true);
+const remoteRefs=()=>retryRead('origin refs',()=>snapshotRefs(true));
+
+async function pushRelease(plan,save){
+ const remote=await remoteRefs();
  checkCandidate(plan.version,plan.channel,plan.androidVersionCode,publishedVersions(remote,plan.tag));
  const local=snapshotRefs();
  const remoteTag=tagCommit(remote,plan.tag);
@@ -216,9 +219,16 @@ function pushRelease(plan){
  if(![plan.base,plan.revision].includes(main)||remoteTag&&remoteTag!==plan.revision||
     localTag&&localTag!==plan.revision||readHead()!==plan.revision||!cleanWorktree())throw Error('Git refs changed during the release');
  if(!localTag)git('tag','-a',plan.tag,plan.revision,'-m',plan.title);
- if(main!==plan.revision||!remoteTag)git('push','--atomic','origin',plan.revision+':refs/heads/main','refs/tags/'+plan.tag);
- const observed=snapshotRefs(true);
- if(observed.get('refs/heads/main')!==plan.revision||tagCommit(observed,plan.tag)!==plan.revision)throw Error('The release refs were not confirmed on origin');
+ await releaseJournal(plan,save)('git.push',{main,remoteTag:remoteTag??null},()=>{
+  if(main===plan.revision&&remoteTag)return;
+  try{git('push','--atomic','origin',plan.revision+':refs/heads/main','refs/tags/'+plan.tag);}
+  catch{throw Object.assign(Error('Cannot confirm atomic push'),{unknown:true});}
+ },()=>retryRead('release refs on origin',()=>{
+  const observed=snapshotRefs(true);
+  const head=observed.get('refs/heads/main'),tag=tagCommit(observed,plan.tag);
+  if(head===plan.revision&&tag===plan.revision)return true;
+  if(head!==plan.base&&head!==plan.revision||tag&&tag!==plan.revision)throw Error('Conflicting refs on origin');
+ }));
 }
 
 function inventory(artifacts){
@@ -233,6 +243,7 @@ async function checkedArtifacts(directory,plan){
   throw Error('Saved release assets differ from signed inventory');
  }
  const metadata=JSON.parse(artifacts.active.bytes);
+ if(metadata.reeflat.sourceDirty!==false||metadata.reeflat.androidVersionCode!==plan.androidVersionCode)throw Error('Invalid release build provenance');
  if(metadata.notes!==plan.notes)throw Error('Saved release notes differ from the manifest');
  return artifacts;
 }
@@ -255,7 +266,7 @@ async function execute(plan,directory,signing,configuration){
   if(error.code!=='EEXIST'||await readFile(notesFile,'utf8')!==plan.notes+'\n')throw error;
  }
  if(!plan.assets){
-  if(tagCommit(snapshotRefs(true),plan.tag)||existingGitHubRelease(plan.tag))throw Error('Public release exists without a saved asset inventory');
+  if(tagCommit(await remoteRefs(),plan.tag)||await retryRead('GitHub release',()=>existingGitHubRelease(plan.tag)))throw Error('Public release exists without a saved asset inventory');
   buildReleasePackages(signing);
   const stage=await mkdtemp(join(directory,'assets-'));
   execFileSync(process.execPath,['tool/release-manifest.mjs','build/windows-release','build/android-release',
@@ -267,7 +278,7 @@ async function execute(plan,directory,signing,configuration){
   await savePlan(directory,plan);
  }
  const artifacts=await checkedArtifacts(directory,plan);
- pushRelease(plan);
+ await pushRelease(plan,()=>savePlan(directory,plan));
  const proof=await publishArtifacts(plan,artifacts,join(directory,plan.artifactDirectory),notesFile,configuration,()=>savePlan(directory,plan));
  console.log(JSON.stringify({tag:plan.tag,channel:plan.channel,commit:plan.revision,objects:proof},null,2));
 }
@@ -285,8 +296,8 @@ async function main(){
  try{
   if(!prompt&&!request.publish&&!request['dry-run'])throw Error('Non-interactive release requires --publish');
   if(!prompt&&request.publish&&!request.resume&&(!request.version||!request['notes-file']))throw Error('Supply --version and --notes-file for non-interactive publishing');
-  gitEnvironment();
-  const remote=snapshotRefs(true), local=snapshotRefs(), base=readHead();
+  await retryRead('GitHub access',()=>{gitEnvironment();return true;});
+  const remote=await remoteRefs(), local=snapshotRefs(), base=readHead();
   let plan, directory;
   const versions=publishedVersions(remote,request.resume);
   if(request.resume){
@@ -306,7 +317,7 @@ async function main(){
    const tag='v'+version;
    const androidVersionCode=Math.max(appVersion.androidVersionCode,...versions.map(item=>item.code))+1;
    checkCandidate(version,channel,androidVersionCode,versions);
-   if(tagCommit(remote,tag)||tagCommit(local,tag)||existingGitHubRelease(tag))throw Error('Release tag already exists');
+   if(tagCommit(remote,tag)||tagCommit(local,tag)||await retryRead('GitHub release',()=>existingGitHubRelease(tag)))throw Error('Release tag already exists');
    const summary=(request.summary??(prompt&&!request['dry-run']?await prompt.question('Release summary: '):'')).trim();
    if(summary.length>120||/[\r\n\0]|抢先版/.test(summary))throw Error('Use a single current release summary of at most 120 characters');
    const notes=request['notes-file']?releaseNotes(await readFile(resolve(request['notes-file']),'utf8')):
@@ -337,7 +348,7 @@ async function main(){
   await writeFile(lock,JSON.stringify({pid:process.pid,tag:plan.tag})+'\n',{flag:'wx'});
   try{
    if(!request.resume){
-    if(!cleanWorktree()||readHead()!==plan.base||snapshotRefs(true).get('refs/heads/main')!==plan.base)throw Error('Release baseline changed after confirmation');
+    if(!cleanWorktree()||readHead()!==plan.base||(await remoteRefs()).get('refs/heads/main')!==plan.base)throw Error('Release baseline changed after confirmation');
     await mkdir(directory);
     await savePlan(directory,plan);
    }
