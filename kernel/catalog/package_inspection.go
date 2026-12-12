@@ -113,17 +113,19 @@ func (h *Host) inspectPackage(ctx context.Context, input json.RawMessage) (any, 
 	if err := checkUserPackageSelection(declaration, previous); err != nil {
 		return nil, err
 	}
+	stored, versionErr := h.root.CheckPluginVersion(ctx, declaration)
+	issue := versionFailure(declaration, versionErr)
 	var revision *int64
 	selected := false
 	if previous != nil {
 		value := previous.Revision()
 		revision = &value
 		selected = previous.Installed() && previous.Digest() == pkg.Digest()
-		if selected {
+		if selected && issue == nil {
 			if _, err := h.root.LoadPluginPackage(ctx, previous); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return map[string]any{"kind": declaration.ExtensionKind(), "key": declaration.Key, "name": declaration.Name, "version": declaration.Version, "digest": pkg.Digest(), "requiredCapabilities": declaration.RequiredCapabilities, "environments": declaration.Environments, "activationAvailable": supported(declaration) == nil && h.supports(ctx, declaration.Environments), "expectedRevision": revision, "selected": selected, "installed": previous != nil && previous.Installed(), "context": h.catalogContext}, nil
+	return map[string]any{"format": declaration.Format, "minAppVersion": declaration.MinAppVersion, "dataSchemaVersion": declaration.DataSchemaVersion, "storedDataSchemaVersion": stored, "issue": issue, "kind": declaration.ExtensionKind(), "key": declaration.Key, "name": declaration.Name, "version": declaration.Version, "digest": pkg.Digest(), "requiredCapabilities": declaration.RequiredCapabilities, "environments": declaration.Environments, "activationAvailable": h.activated.Load() && issue == nil && supported(declaration) == nil && h.supports(ctx, declaration.Environments), "expectedRevision": revision, "selected": selected, "installed": previous != nil && previous.Installed(), "context": h.catalogContext}, nil
 }

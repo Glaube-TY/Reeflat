@@ -434,25 +434,28 @@ func (r *Root) RecoverPluginJobs(ctx context.Context, device string) error {
 		return err
 	}
 	for _, record := range records {
-		_, err = r.changePluginJobs(ctx, record, nil, func(jobs []*PluginJob) (any, bool, error) {
-			changed := false
-			for _, job := range jobs {
-				if job.State == "running" {
-					if job.Revision >= maxJobRevision {
-						return nil, false, ErrIncompatible
-					}
-					code := "plugin_outcome_unknown"
-					job.State = "unknown"
-					job.Error = &code
-					job.Revision++
-					changed = true
-				}
-			}
-			return nil, changed, nil
-		})
-		if err != nil {
+		if err := r.RecoverInstallationJobs(ctx, record); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+func (r *Root) RecoverInstallationJobs(ctx context.Context, record *PluginInstallation) error {
+	_, err := r.changePluginJobs(ctx, record, nil, func(jobs []*PluginJob) (any, bool, error) {
+		changed := false
+		for _, job := range jobs {
+			if job.State == "running" {
+				if job.Revision >= maxJobRevision {
+					return nil, false, ErrIncompatible
+				}
+				code := "plugin_outcome_unknown"
+				job.State = "unknown"
+				job.Error = &code
+				job.Revision++
+				changed = true
+			}
+		}
+		return nil, changed, nil
+	})
+	return err
 }

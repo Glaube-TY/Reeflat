@@ -33,6 +33,9 @@ func (r *Root) requirePluginStorage(declaration *contract.PluginDeclaration) err
 	if r.closed.Load() || declaration == nil {
 		return ErrForbidden
 	}
+	if issue := declaration.CompatibilityIssue(); issue != "" {
+		return errors.New(issue)
+	}
 	plan, err := compilePluginStorage(declaration)
 	if err != nil {
 		return err

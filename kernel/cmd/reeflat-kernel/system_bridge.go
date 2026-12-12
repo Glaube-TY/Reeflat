@@ -33,6 +33,7 @@ type systemBridge struct {
 	closed                  bool
 	workerCalls             map[string]context.CancelFunc
 	applyNotificationPolicy func(storage.NotificationPolicy) error
+	cleanExit               bool
 }
 
 func (b *systemBridge) Notify(ctx context.Context, notification platform.Notification) error {
@@ -132,6 +133,13 @@ func (b *systemBridge) receive(packet []byte) (bool, error) {
 	var header map[string]json.RawMessage
 	if json.Unmarshal(packet, &header) != nil {
 		return false, nil
+	}
+	if _, ok := header["nativeExit"]; ok {
+		if len(header) != 2 || string(header["format"]) != "1" || string(header["nativeExit"]) != "true" {
+			return true, platform.ErrInvalid
+		}
+		b.cleanExit = true
+		return true, nil
 	}
 	if _, ok := header["notificationPolicy"]; ok {
 		var frame struct {

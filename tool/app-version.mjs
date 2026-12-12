@@ -2,6 +2,7 @@ import {readFile,writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import appVersion from './app-version.json' with {type:'json'};
+import {bundledPlugins,bundledAppearances} from './builtin-extensions.mjs';
 import {parseReleaseVersion} from './release-version.mjs';
 
 const {version,androidVersionCode,channel}=appVersion;
@@ -13,7 +14,12 @@ export const goVersionFlags='-X '+buildInfoPackage+'.Version='+version+' -X '+bu
 export {appVersion};
 
 const packageVersion=/^(\s*"version": ")[^"]+(")/m;
+const minimumVersion=/^(\s*"minAppVersion": ")[^"]+(")/m;
 const projections=[
+ ...Object.keys(bundledPlugins).map(key=>['plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
+ ...bundledAppearances.map(({directory})=>['themes/'+directory+'/plugin.json',[[minimumVersion,'version']]]),
+ ['kernel/contract/extension_version.go',[[/^(const developmentAppVersion = ")[^"]+(")/m,'version']]],
+ ['sdk/theme/pack.mjs',[[/^(const defaultMinimum = ")[^"]+(")/m,'version']]],
  ['apps/desktop/src-tauri/tauri.conf.json',[[packageVersion,'version']]],
  ['apps/desktop/package.json',[[packageVersion,'version']]],
  ['apps/web/package.json',[[packageVersion,'version']]],

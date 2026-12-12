@@ -66,8 +66,8 @@ func (h *Host) reconcileExtensions(ctx context.Context) error {
 	}
 	h.mu.Lock()
 	refresh := changed || len(h.extensionIssues) > 0
-	h.extensionIssues = extensionIssueCodes(issues)
 	h.mu.Unlock()
+	h.updateExtensionIssues(issues)
 	blocked := false
 	for key, issue := range issues {
 		if !errors.Is(issue, storage.ErrExtensionUpgrade) {

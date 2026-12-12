@@ -414,6 +414,7 @@ pub fn close_root(app: &AppHandle, scope: Arc<Workspace>, window: Option<Webview
                     .invoke("platform.application.window-geometry.save", geometry)
                     .await;
             }
+            scope.kernel.control(&json!({"format":1,"nativeExit":true}));
             desktop::wait_for_kernel(scope.kernel.clone()).await;
         }
         native::retire_notifications(&scope.label);

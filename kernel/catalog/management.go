@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -24,27 +25,32 @@ type managedView struct {
 	PreferredHeight float64                      `json:"preferredHeight"`
 }
 type managedPlugin struct {
-	SyncError            string                       `json:"syncError,omitempty"`
-	Available            bool                         `json:"available"`
-	Environments         *contract.EnvironmentSupport `json:"environments,omitempty"`
-	Kind                 string                       `json:"kind"`
-	Key                  string                       `json:"key"`
-	InstallationID       string                       `json:"installationId"`
-	Revision             int64                        `json:"revision"`
-	Name                 map[string]string            `json:"name"`
-	Version              string                       `json:"version,omitempty"`
-	Installed            bool                         `json:"installed"`
-	Enabled              bool                         `json:"enabled"`
-	TrustedBuiltin       bool                         `json:"trustedBuiltin"`
-	Registered           bool                         `json:"registered"`
-	Views                []managedView                `json:"views"`
-	MaxInstances         *int64                       `json:"maxInstances"`
-	Context              string                       `json:"context"`
-	Configurable         bool                         `json:"configurable"`
-	Appearance           *contract.PluginAppearance   `json:"appearance"`
-	RequiredCapabilities []string                     `json:"requiredCapabilities"`
-	Description          map[string]string            `json:"description,omitempty"`
-	Bundled              bool                         `json:"bundled"`
+	Format                  int                          `json:"format"`
+	MinAppVersion           string                       `json:"minAppVersion"`
+	DataSchemaVersion       int64                        `json:"dataSchemaVersion"`
+	StoredDataSchemaVersion int64                        `json:"storedDataSchemaVersion"`
+	Issue                   *extensionFailure            `json:"issue,omitempty"`
+	SyncError               string                       `json:"syncError,omitempty"`
+	Available               bool                         `json:"available"`
+	Environments            *contract.EnvironmentSupport `json:"environments,omitempty"`
+	Kind                    string                       `json:"kind"`
+	Key                     string                       `json:"key"`
+	InstallationID          string                       `json:"installationId"`
+	Revision                int64                        `json:"revision"`
+	Name                    map[string]string            `json:"name"`
+	Version                 string                       `json:"version,omitempty"`
+	Installed               bool                         `json:"installed"`
+	Enabled                 bool                         `json:"enabled"`
+	TrustedBuiltin          bool                         `json:"trustedBuiltin"`
+	Registered              bool                         `json:"registered"`
+	Views                   []managedView                `json:"views"`
+	MaxInstances            *int64                       `json:"maxInstances"`
+	Context                 string                       `json:"context"`
+	Configurable            bool                         `json:"configurable"`
+	Appearance              *contract.PluginAppearance   `json:"appearance"`
+	RequiredCapabilities    []string                     `json:"requiredCapabilities"`
+	Description             map[string]string            `json:"description,omitempty"`
+	Bundled                 bool                         `json:"bundled"`
 }
 type managementCursor struct {
 	Kind     string `json:"kind"`
@@ -74,34 +80,93 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 	}
 	// The retained registry is the query epoch; no second writable catalog is introduced.
 	sum := sha256.New()
-	visible := []*storage.PluginInstallation{}
-	registeredByKey := map[string]bool{}
+	visible := []managedPlugin{}
+	h.mu.Lock()
+	unavailable := maps.Clone(h.unavailable)
+	h.mu.Unlock()
+	selected := map[string]*storage.PluginInstallation{}
 	for _, record := range records {
 		if record.Source() == storage.PluginBundled && !slices.Contains(builtinKeys, record.Key()) {
 			continue
 		}
-		declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
-		if err != nil {
-			return nil, err
+		selected[record.Key()] = record
+	}
+	for key := range unavailable {
+		if selected[key] == nil {
+			selected[key] = nil
 		}
-		if request.Kind != "" && request.Kind != declaration.ExtensionKind() {
+	}
+	for _, key := range slices.Sorted(maps.Keys(selected)) {
+		record := selected[key]
+		declaration := unavailable[key]
+		row := managedPlugin{Key: key, Context: h.catalogContext, Views: []managedView{}, RequiredCapabilities: []string{}, Kind: "plugin", Name: map[string]string{"en": key, "zh": key}}
+		h.mu.Lock()
+		b := h.bindings[key]
+		row.SyncError = h.extensionIssues[key]
+		issue, failed := h.faults[key]
+		h.mu.Unlock()
+		if record != nil {
+			row.InstallationID = record.ID()
+			row.Revision = record.Revision()
+			row.Installed = record.Installed()
+			row.Enabled = record.Enabled()
+			row.Bundled = record.Source() == storage.PluginBundled
+			if declaration == nil {
+				declaration, _ = contract.DecodePluginDeclaration(record.Descriptor())
+			}
+			row.Issue = h.activationIssue(record)
+		} else {
+			row.Bundled = slices.Contains(builtinKeys, key)
+			row.Installed = true
+			if failed {
+				row.Issue = &issue
+			}
+		}
+		if declaration != nil {
+			row.Kind = declaration.ExtensionKind()
+			row.Format = declaration.Format
+			row.MinAppVersion = declaration.MinAppVersion
+			row.DataSchemaVersion = declaration.DataSchemaVersion
+			row.Environments = declaration.Environments
+			if len(declaration.Name) > 0 {
+				row.Name = declaration.Name
+			}
+			if !row.Bundled {
+				row.Version = declaration.Version
+			}
+			row.Description = declaration.Description
+			row.MaxInstances = declaration.MaxInstances
+			row.RequiredCapabilities = append(row.RequiredCapabilities, declaration.RequiredCapabilities...)
+			stored, err := h.root.CheckPluginVersion(ctx, declaration)
+			row.StoredDataSchemaVersion = stored
+			if row.Issue == nil {
+				row.Issue = versionFailure(declaration, err)
+			}
+			if row.Issue == nil && record != nil {
+				row.Available = h.available(record) && h.supports(ctx, declaration.Environments)
+				row.TrustedBuiltin = row.Bundled && row.Available
+				row.Registered = row.Available && b != nil && b.current(ctx) == nil
+				row.Configurable = row.Registered && len(declaration.Configuration) > 0
+				if row.Available {
+					row.Appearance = declaration.Appearance
+				}
+				for _, view := range declaration.Views {
+					row.Views = append(row.Views, managedView{row.Available && h.supports(ctx, declaration.Environments, view.Environments), view.Environments, view.Key, view.Kind, view.Title, view.MaxInstances, view.PreferredWidth, view.PreferredHeight})
+				}
+			}
+		} else {
+			row.Issue = &extensionFailure{Stage: "parse", Code: "invalid_manifest"}
+			row.Installed = true
+		}
+		if request.Kind != "" && request.Kind != row.Kind {
 			continue
 		}
-		source, err := record.MarshalJSON()
+		encoded, err := json.Marshal(row)
 		if err != nil {
 			return nil, err
 		}
-		sum.Write(source)
-		h.mu.Lock()
-		binding := h.bindings[record.Key()]
-		h.mu.Unlock()
-		registeredByKey[record.Key()] = binding != nil && binding.current(ctx) == nil
-		if registeredByKey[record.Key()] {
-			sum.Write([]byte{1})
-		} else {
-			sum.Write([]byte{0})
-		}
-		visible = append(visible, record)
+		sum.Write(encoded)
+		visible = append(visible, row)
 	}
 	registry := hex.EncodeToString(sum.Sum(nil))
 	offset := 0
@@ -117,27 +182,7 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		offset = cursor.Offset
 	}
 	end := min(offset+request.Limit, len(visible))
-	items := []managedPlugin{}
-	for _, record := range visible[offset:end] {
-		declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
-		if err != nil {
-			return nil, err
-		}
-		registered := registeredByKey[record.Key()]
-		views := []managedView{}
-		for _, view := range declaration.Views {
-			views = append(views, managedView{h.supports(ctx, declaration.Environments, view.Environments), view.Environments, view.Key, view.Kind, view.Title, view.MaxInstances, view.PreferredWidth, view.PreferredHeight})
-		}
-		h.mu.Lock()
-		syncError := h.extensionIssues[record.Key()]
-		h.mu.Unlock()
-		bundled := record.Source() == storage.PluginBundled
-		version := ""
-		if !bundled {
-			version = declaration.Version
-		}
-		items = append(items, managedPlugin{syncError, h.available(record) && h.supports(ctx, declaration.Environments), declaration.Environments, declaration.ExtensionKind(), record.Key(), record.ID(), record.Revision(), declaration.Name, version, record.Installed(), record.Enabled(), bundled && h.available(record), registered, views, declaration.MaxInstances, h.catalogContext, len(declaration.Configuration) > 0, declaration.Appearance, declaration.RequiredCapabilities, declaration.Description, bundled})
-	}
+	items := visible[offset:end]
 	next := ""
 	if end < len(visible) {
 		raw, err := contract.MarshalJSON(managementCursor{request.Kind, h.catalogContext, registry, end})

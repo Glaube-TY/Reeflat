@@ -25,6 +25,11 @@ import (
 type Host struct {
 	agent             *agent.Service
 	backend           string
+	safety            *launchSafety
+	loadBuiltins      func() []*contract.PackageEnvelope
+	activated         atomic.Bool
+	faults            map[string]extensionFailure
+	unavailable       map[string]*contract.PluginDeclaration
 	extensionIssues   map[string]string
 	extensionStamp    string
 	system            platform.System
@@ -92,6 +97,9 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 		backend = runtime.GOOS
 	}
 	h := &Host{backend: backend, root: root, device: device, system: system, secrets: secrets, account: accountClient, directory: broker.NewDirectory(), bindings: make(map[string]*binding), bundled: make(map[string]*contract.PackageEnvelope), catalogContext: current, syncWake: make(chan struct{}, 1), relay: &relayRuntime{}}
+	h.safety = launchSafetyFrom(ctx)
+	h.faults = make(map[string]extensionFailure)
+	h.unavailable = make(map[string]*contract.PluginDeclaration)
 	h.agent = agent.New(root.AgentStorage(device), secrets, agentDomain{h}, current)
 	h.background = newBackgroundHub(h)
 	h.lanLife, h.lanCancel = context.WithCancel(context.Background())
@@ -137,33 +145,16 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 		host.Close()
 		return nil, err
 	}
-	if _, issues, err := root.ReconcileExtensions(ctx, device); err != nil {
-		host.Close()
-		return nil, err
-	} else {
-		host.extensionIssues = extensionIssueCodes(issues)
-	}
-	records, err := root.PluginInstallations(ctx, device)
-	if err != nil {
-		host.Close()
-		return nil, err
-	}
-	records, err = host.registerBundled(ctx, records, bundled)
-	if err != nil {
-		host.Close()
-		return nil, err
-	}
-	if err := root.RecoverPluginJobs(ctx, device); err != nil {
-		host.Close()
-		return nil, err
-	}
+	host.SetBuiltinLoader(func() []*contract.PackageEnvelope { return bundled })
 	if err := host.registerControl(); err != nil {
 		host.Close()
 		return nil, err
 	}
-	if err := host.refresh(ctx, records, ""); err != nil {
-		host.Close()
-		return nil, err
+	if host.safety == nil {
+		if err := host.ActivateExtensions(ctx); err != nil {
+			host.Close()
+			return nil, err
+		}
 	}
 	if err := host.background.start(); err != nil {
 		host.Close()
@@ -195,7 +186,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "identity.allocate" || d.OperationID == "system.status" || d.OperationID == "system.environment" {
 			return manage
 		}
-		if agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
+		if strings.HasPrefix(d.OperationID, "platform.safety.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.settings.shared.") || strings.HasPrefix(d.OperationID, "platform.ui.") || strings.HasPrefix(d.OperationID, "platform.storage.") || strings.HasPrefix(d.OperationID, "platform.local-api.") || strings.HasPrefix(d.OperationID, "platform.account.") || strings.HasPrefix(d.OperationID, "platform.sync.") || strings.HasPrefix(d.OperationID, "platform.system.actions.") || strings.HasPrefix(d.OperationID, "platform.events.") || strings.HasPrefix(d.OperationID, "platform.notifications.") || strings.HasPrefix(d.OperationID, "platform.plugins.") || strings.HasPrefix(d.OperationID, "platform.views.") || strings.HasPrefix(d.OperationID, "platform.dialogs.") || strings.HasPrefix(d.OperationID, "platform.workspaces.") || strings.HasPrefix(d.OperationID, "platform.backup.") {
@@ -218,6 +209,12 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	}
 	pkg, declaration, err := decodeUserPackage(source)
 	if err != nil {
+		return nil, err
+	}
+	if !h.activated.Load() {
+		return nil, storage.ErrForbidden
+	}
+	if _, err := h.root.CheckPluginVersion(ctx, declaration); err != nil {
 		return nil, err
 	}
 	if expectedKey != "" && declaration.Key != expectedKey {
@@ -248,6 +245,9 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	selected, err := h.selected(ctx, declaration.Key)
 	if err != nil {
 		return nil, err
+	}
+	if selected == nil {
+		return nil, storage.ErrConflict
 	}
 	h.detach(selected.Key())
 	return selected, h.refreshAfterMutation(ctx, selected.Key())
@@ -280,7 +280,7 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 	if err != nil {
 		return nil, err
 	}
-	if record == nil || record.Revision() != revision || !record.Installed() || !h.available(record) {
+	if record == nil || record.Revision() != revision || !record.Installed() || enabled && !h.available(record) {
 		return nil, storage.ErrConflict
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
@@ -288,6 +288,9 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 		return nil, err
 	}
 	if enabled {
+		if _, err := h.root.CheckPluginVersion(ctx, declaration); err != nil {
+			return nil, err
+		}
 		if err := supported(declaration); err != nil {
 			return nil, err
 		}
@@ -346,6 +349,9 @@ func (h *Host) Uninstall(ctx context.Context, key string, revision int64) (*stor
 	return selected, h.refreshAfterMutation(ctx, selected.Key())
 }
 func supported(declaration *contract.PluginDeclaration) error {
+	if issue := declaration.CompatibilityIssue(); issue != "" {
+		return errors.New(issue)
+	}
 	for _, capability := range declaration.RequiredCapabilities {
 		if capability != "system.desktop.read" && capability != "system.desktop.open" && capability != "system.desktop.context-menu" && capability != "system.programs.select" && capability != "system.programs.read" && capability != "system.programs.open" && capability != "system.programs.context-menu" && capability != "system.links.icon" && capability != "system.resources.context-menu" && capability != "system.resources.open" && capability != "system.resources.select" && capability != "system.resources.read" && capability != "system.applications.read" && capability != "system.applications.open" && capability != "system.links.open" && capability != "system.files.open" && capability != "notifications.publish" && capability != "entities.publish" && capability != "entities.read" && capability != "entities.open" && capability != "data.own.read" && capability != "data.own.write" && capability != "files.own.read" && capability != "files.own.write" && capability != "files.own.search" && capability != "api.changes.publish" && capability != "calendar.sources.read" && capability != "jobs.own" && capability != "ui.dialog" {
 			return runner.ErrUnavailable
@@ -439,7 +445,7 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	return nil
 }
 func (b *binding) current(ctx context.Context) error {
-	if b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
+	if !b.host.activated.Load() || b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
 		return storage.ErrForbidden
 	}
 	if err := b.session.Current(); err != nil {
@@ -452,7 +458,13 @@ func (b *binding) current(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
-func (b *binding) invoke(ctx context.Context, key string, input json.RawMessage) (any, error) {
+func (b *binding) invoke(ctx context.Context, key string, input json.RawMessage) (result any, failure error) {
+	defer func() {
+		if recover() != nil {
+			b.failRuntime()
+			result, failure = nil, runner.ErrExecution
+		}
+	}()
 	ctx = broker.WithTransport(ctx, "")
 	op, ok := b.declaration.Operation(key)
 	if !ok || !b.host.supports(ctx, b.declaration.Environments, op.Environments) {
@@ -484,7 +496,7 @@ func (b *binding) invoke(ctx context.Context, key string, input json.RawMessage)
 	}
 	service, err := b.runtime(ctx)
 	if err != nil {
-		if errors.Is(err, runner.ErrExecution) && ctx.Err() == nil && b.record.Source() != storage.PluginBundled {
+		if ctx.Err() == nil && (errors.Is(err, runner.ErrExecution) || errors.Is(err, runner.ErrLimit) || errors.Is(err, context.DeadlineExceeded)) {
 			b.failRuntime()
 		}
 		return nil, err
@@ -506,15 +518,7 @@ func (b *binding) settleRuntime(service *runner.Service) {
 	if service == nil || !service.Closed() {
 		return
 	}
-	if b.record.Source() != storage.PluginBundled {
-		b.failRuntime()
-		return
-	}
-	b.mu.Lock()
-	if b.service == service {
-		b.service = nil
-	}
-	b.mu.Unlock()
+	b.failRuntime()
 }
 func (b *binding) runtime(parent context.Context) (*runner.Service, error) {
 	if b.declaration.Runtime != "ecmascript" {
@@ -681,6 +685,8 @@ func (h *Host) registerControl() error {
 		return err
 	}
 	definitions := h.apiDefinitions()
+	definitions = append(definitions, h.safetyDefinitions()...)
+	definitions = append(definitions, h.extensionHealthDefinitions()...)
 	definitions = append(definitions, h.agentDefinitions()...)
 	definitions = append(definitions, h.calendarDefinitions()...)
 	definitions = append(definitions, h.subscriptionDefinitions()...)

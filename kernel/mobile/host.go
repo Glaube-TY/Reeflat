@@ -159,6 +159,18 @@ func (h *Host) Dispatch(request string, reply Reply) {
 	}
 }
 
+func (h *Host) SetBackground(background bool) {
+	if active := h.active.Load(); active != nil {
+		active.SetLaunchBackground(background)
+	}
+}
+
+func (h *Host) ServiceReady() {
+	if active := h.active.Load(); active != nil && h.backend == "docker" {
+		go active.MonitorService(h.life)
+	}
+}
+
 func (h *Host) Close() error {
 	h.closed.Store(true)
 	h.StopServing()
@@ -179,6 +191,7 @@ func (h *Host) retire() error {
 	h.active.Store(nil)
 	var err error
 	if h.plugins != nil {
+		h.plugins.FinishLaunch(true)
 		err = h.plugins.Close()
 	}
 	if h.root != nil {
@@ -214,7 +227,12 @@ func (h *Host) attach(root *storage.Root) error {
 	if h.notifications != nil {
 		system = notificationSystem{System: platform.NewSystem(), bridge: h.notifications}
 	}
-	plugins, err := catalog.NewWithAccount(h.life, root, root.DeviceID(), system, h.secrets, client, builtin.Available()...)
+	markerDirectory := h.installationDirectory
+	if h.backend == "docker" {
+		markerDirectory = filepath.Dir(h.dir)
+	}
+	launch := catalog.WithLaunchSafety(h.life, markerDirectory, root)
+	plugins, err := catalog.NewWithAccount(launch, root, root.DeviceID(), system, h.secrets, client)
 	h.mode = "workbench"
 	if err != nil {
 		if client != nil {
@@ -223,6 +241,7 @@ func (h *Host) attach(root *storage.Root) error {
 		root.Close()
 		return err
 	}
+	plugins.SetBuiltinLoader(builtin.Available)
 	plugins.ConfigureOutbound(h.installationDirectory, mobileSystemProxy(h.network))
 	h.root, h.plugins, h.api = root, plugins, plugins.API(nil, true)
 	h.active.Store(plugins)

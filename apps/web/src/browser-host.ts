@@ -1,4 +1,4 @@
-import {hostInvoke,readPlugins,type NativeView,type NativeNavigation,type NativeDialogState,type ViewPresentationSettings} from './native';
+import {hostInvoke,type NativeView,type NativeNavigation,type NativeDialogState,type ViewPresentationSettings} from './native';
 import type {Reply} from './native';
 import {mobileHost,mobileLifecycle,prepareInlineDeparture} from './mobile';
 import type {ViewConflictPrompt} from './SyncConflicts';
@@ -28,7 +28,7 @@ if(inlineHost){
  const dialogStates=new Set<(state:NativeDialogState)=>void>();
  const dirtyViews=new Set<string>();
  const pendingViews=new Map<string,number>();
- let checking=false,readingCatalog=false,retiring=false,revision=0,lastDialogs='',lastCatalog='';
+ let checking=false,retiring=false,revision=0,lastDialogs='';
  let viewTimer:number|undefined;
  const dialogs:NativeDialogState={revision:0,items:[],confirmations:[],conflict:null};
  const publishDialogs=()=>{dialogs.revision=++revision;dialogStates.forEach(handler=>handler({...dialogs}));};
@@ -47,14 +47,7 @@ if(inlineHost){
    signal.addEventListener('abort',dismiss,{once:true});publishDialogs();
   });
  };
- const refreshCatalog=async()=>{
-  if(readingCatalog||retiring)return;
-  readingCatalog=true;
-  try{
-   const rows=await readPlugins(),key=JSON.stringify(rows);
-   if(lastCatalog!==key){lastCatalog=key;window.dispatchEvent(new CustomEvent('reeflat-catalog',{detail:rows}));}
-  }catch{}finally{readingCatalog=false;}
- };
+ const refreshCatalog=()=>window.dispatchEvent(new Event('reeflat-catalog-invalidated'));
  const schedule=(delay:number)=>{
   if(retiring||viewTimer!==undefined)return;
   viewTimer=window.setTimeout(()=>{
@@ -98,7 +91,7 @@ if(inlineHost){
   if(id&&views.has(id)){pendingViews.set(id,(pendingViews.get(id)??0)+1);schedule(250);}
   try{
    const result=await hostInvoke<T>(operationId,input);
-   if(result.ok&&['platform.plugins.install','platform.plugins.enable','platform.plugins.uninstall'].includes(operationId))void refreshCatalog();
+   if(result.ok&&['platform.plugins.install','platform.plugins.enable','platform.plugins.uninstall','platform.plugins.report-failure'].includes(operationId))refreshCatalog();
    return result;
   }finally{
    if(id&&pendingViews.has(id)){

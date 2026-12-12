@@ -1,7 +1,8 @@
 import {useEffect,useLayoutEffect,useMemo,useState} from 'react';
 import {SystemBars,SystemBarsStyle} from '@capacitor/core';
 import {mobileHost,setMobileSurfaceBackground} from './mobile';
-import type {PluginRow} from './native';
+import {isolateExtension,type PluginRow} from './native';
+import {trackExtensionLoad} from './extension-loading';
 import {browserTheme,browserIcons} from './browser-appearance';
 import {applyIconPack} from '../../../sdk/plugin/icons.js';
 import {createViewPresentation} from './view-presentation';
@@ -16,7 +17,16 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
  const iconRow=rows.find(row=>row.key===iconKey&&row.installed&&row.enabled&&row.registered&&row.available!==false&&row.kind==='icons');
  const [icons,setWebIcons]=useState<Record<string,string>>({}),[webIconsFailed,setWebIconsFailed]=useState(false),[webIconsLoading,setWebIconsLoading]=useState(false);
  const iconsFailed=webIconsFailed||iconKey!==defaultTheme&&!iconRow?.appearance;
- useEffect(()=>{let current=true;setWebIcons({});setWebIconsFailed(false);setWebIconsLoading(!!iconRow);if(iconRow)void browserIcons(iconRow).then(value=>{if(current)setWebIcons(value);}).catch(()=>{if(current)setWebIconsFailed(true);}).finally(()=>{if(current)setWebIconsLoading(false);});return()=>{current=false;};},[iconRow?.context,iconRow?.installationId,iconRow?.revision,iconRow?.registered]);
+ useEffect(()=>{
+  setWebIcons({});setWebIconsFailed(false);setWebIconsLoading(!!iconRow);
+  if(!iconRow)return;
+  let current=true;
+  const complete=trackExtensionLoad(()=>{current=false;setWebIconsFailed(true);setWebIconsLoading(false);isolateExtension(iconRow,'extension_timeout');});
+  void browserIcons(iconRow).then(value=>{if(current)setWebIcons(value);}).catch(()=>{
+   if(current){setWebIconsFailed(true);isolateExtension(iconRow,'load_failed');}
+  }).finally(()=>{complete();if(current)setWebIconsLoading(false);});
+  return()=>{current=false;complete();};
+ },[iconRow?.context,iconRow?.installationId,iconRow?.revision,iconRow?.registered]);
  useLayoutEffect(()=>{document.documentElement.dataset.rfMode=mode;return()=>{delete document.documentElement.dataset.rfMode;};},[mode]);
  useLayoutEffect(()=>{
   if(!mobileHost)return;
@@ -46,7 +56,18 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
   setFailed(false);setLoading(false);
   if(key===defaultTheme)return;
   if(!row?.appearance?.entry){setFailed(true);return;}
-  let current=true,settled=false;const style=document.createElement('style');style.dataset.rfTheme=key;const finish=(ok:boolean)=>{if(!current||settled)return;settled=true;clearTimeout(timer);setLoading(false);setFailed(!ok);if(!ok)style.remove();window.dispatchEvent(new Event('reeflat-appearance'));};const timer=setTimeout(()=>finish(false),10000);style.onload=()=>finish(true);style.onerror=()=>finish(false);setLoading(true);void browserTheme(row).then(css=>{if(!current)return;style.textContent=css;document.head.append(style);}).catch(()=>finish(false));return()=>{current=false;clearTimeout(timer);style.onload=null;style.onerror=null;style.remove();window.dispatchEvent(new Event('reeflat-appearance'));};
+  let settled=false;
+  const style=document.createElement('style');style.dataset.rfTheme=key;
+  const finish=(failure?:'extension_timeout'|'load_failed')=>{
+   if(settled)return;
+   settled=true;complete();setLoading(false);setFailed(!!failure);
+   if(failure){style.remove();isolateExtension(row,failure);}
+   window.dispatchEvent(new Event('reeflat-appearance'));
+  };
+  const complete=trackExtensionLoad(()=>finish('extension_timeout'),10000);
+  style.onload=()=>finish();style.onerror=()=>finish('load_failed');setLoading(true);
+  void browserTheme(row).then(css=>{if(settled)return;style.textContent=css;document.head.append(style);}).catch(()=>finish('load_failed'));
+  return()=>{settled=true;complete();style.onload=null;style.onerror=null;style.remove();window.dispatchEvent(new Event('reeflat-appearance'));};
  },[key,row?.context,row?.installationId,row?.revision,row?.registered]);
  useEffect(()=>{applyIconPack({id:JSON.stringify(icons),names:Object.keys(icons),resolve:name=>Object.hasOwn(icons,name)?icons[name]:undefined});},[icons]);
  useEffect(()=>()=>applyIconPack(null),[]);
@@ -63,8 +84,8 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
   };
  },[viewPresentation]);
  useLayoutEffect(()=>{
-  viewPresentation?.configure({language:locale,icons:iconRow?{key:iconRow.key,installationId:iconRow.installationId,revision:iconRow.revision}:null});
- },[viewPresentation,locale,iconRow?.key,iconRow?.installationId,iconRow?.revision,key,mode,row?.installationId,row?.revision]);
+  viewPresentation?.configure({language:locale,icons:iconRow&&!webIconsFailed&&!webIconsLoading?{key:iconRow.key,installationId:iconRow.installationId,revision:iconRow.revision}:null});
+ },[viewPresentation,locale,webIconsLoading,webIconsFailed,iconRow?.key,iconRow?.installationId,iconRow?.revision,key,mode,row?.installationId,row?.revision]);
  useEffect(()=>{
   if(!viewPresentation||!row)return;
   // A custom theme can change public variables through viewport media queries.

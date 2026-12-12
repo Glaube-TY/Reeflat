@@ -1,0 +1,30 @@
+{
+  "format": 2,
+  "minAppVersion": "0.0.2",
+  "dataSchemaVersion": null,
+  "key": "kestrel-web",
+  "version": "1.0.0",
+  "sdk": 1,
+  "name": {
+    "zh": "Reeflat 默认主题",
+    "en": "Reeflat default theme"
+  },
+  "runtime": "static",
+  "entry": null,
+  "maxInstances": null,
+  "operations": [],
+  "providedApis": [],
+  "apiDependencies": [],
+  "requiredCapabilities": [],
+  "defaultViewKey": null,
+  "views": [],
+  "configuration": [],
+  "intervals": [],
+  "storage": null,
+  "dependencies": [],
+  "appearance": {
+    "entry": "theme.css",
+    "resources": ["theme.css", "tokens.css"],
+    "icons": {}
+  }
+}

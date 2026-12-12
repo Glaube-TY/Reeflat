@@ -91,6 +91,11 @@ type PluginInterval struct {
 
 // PluginDeclaration is metadata, never a principal. Hosts decode their own copy from protected package bytes.
 type PluginDeclaration struct {
+	Format                       int
+	MinAppVersion                string
+	DataSchemaVersion            int64
+	invalidMinimum               bool
+	invalidDataSchema            bool
 	Key, Version, Entry, Runtime string
 	Name                         map[string]string
 	Description                  map[string]string
@@ -132,10 +137,11 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 		return nil, ErrPluginDeclaration
 	}
 	required := []string{"format", "key", "version", "sdk", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "environments", "description", "collections"}) || !pluginIntegerEqual(raw["format"], 1) || !pluginIntegerEqual(raw["sdk"], 1) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
+	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion"}) || !pluginIntegerEqual(raw["sdk"], 1) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
 	p := &PluginDeclaration{Runtime: raw["runtime"].(string)}
+	p.decodeExtensionVersions(raw)
 	var ok bool
 	if value, exists := raw["environments"]; exists {
 		p.Environments, ok = decodeEnvironment(value)

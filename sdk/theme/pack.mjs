@@ -4,11 +4,14 @@ import {lstat,mkdir,readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
+const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-rc\.([1-9][0-9]{0,8}))?$/;
+const defaultMinimum = "0.0.2";
+
 export async function init(directory,kind='theme') {
  const root=path.resolve(directory),key=path.basename(root);
  if(!/^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key)||key.length>64||key==='reeflat-default'||!['theme','icons'].includes(kind))throw Error('Invalid extension identity');
  const icons=kind==='icons';
- const manifest={format:1,key,version:'1.0.0',sdk:1,name:{en:key,zh:key},runtime:'static',entry:null,maxInstances:null,operations:[],providedApis:[],apiDependencies:[],requiredCapabilities:[],defaultViewKey:null,views:[],configuration:[],intervals:[],storage:null,dependencies:[],appearance:{entry:icons?null:'theme.css',resources:[icons?'reeflat-settings.svg':'theme.css'],icons:icons?{'reeflat-settings':'reeflat-settings.svg'}:{}}};
+ const manifest={format:2,minAppVersion:defaultMinimum,dataSchemaVersion:null,key,version:'1.0.0',sdk:1,name:{en:key,zh:key},runtime:'static',entry:null,maxInstances:null,operations:[],providedApis:[],apiDependencies:[],requiredCapabilities:[],defaultViewKey:null,views:[],configuration:[],intervals:[],storage:null,dependencies:[],appearance:{entry:icons?null:'theme.css',resources:[icons?'reeflat-settings.svg':'theme.css'],icons:icons?{'reeflat-settings':'reeflat-settings.svg'}:{}}};
  await mkdir(root);
  await writeFile(path.join(root,'plugin.json'),JSON.stringify(manifest,null,2)+'\n',{flag:'wx'});
  await writeFile(path.join(root,icons?'reeflat-settings.svg':'theme.css'),icons?'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>':':root { --rf-accent: #39745a; }\n',{flag:'wx'});
@@ -33,6 +36,8 @@ export async function appearanceEnvelope(directory) {
   return bytes;
  }
  const manifest=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read('plugin.json'))),appearance=manifest.appearance;
+ if(manifest.format!==2||manifest.sdk!==1||manifest.dataSchemaVersion!=null)throw Error('Expected a format 2, sdk 1 static extension without data');
+ if(typeof manifest.minAppVersion!=='string'||versionPattern.exec(manifest.minAppVersion)?.[0]!==manifest.minAppVersion)throw Error('Expected minAppVersion in x.y.z or x.y.z-rc.N format');
  const limit=256;
  if(manifest.runtime!=='static'||manifest.entry!==null||!appearance||!Array.isArray(appearance.resources)||!appearance.resources.length||appearance.resources.length>limit||!appearance.icons||typeof appearance.icons!=='object'||Array.isArray(appearance.icons))throw Error('Expected an inert extension manifest');
  const kind=typeof appearance.entry==='string'&&appearance.entry.endsWith('.css')?'theme':appearance.entry===null?'icons':undefined;

@@ -267,7 +267,7 @@ func (r *Root) extensionKeys(ctx context.Context) ([]string, error) {
 		name, ok := row.(map[string]any)["logical_path"].(string)
 		key := strings.TrimSuffix(strings.TrimPrefix(name, "extensions/"), "/selection.json")
 		if !ok || !extensionKey(key) || extensionPath(key) != name {
-			return nil, ErrIncompatible
+			continue
 		}
 		keys = append(keys, key)
 	}
@@ -296,11 +296,20 @@ func (r *Root) ReconcileExtensions(ctx context.Context, device string) (bool, ma
 	issues := map[string]error{}
 	for _, key := range keys {
 		previous := selected[key]
-		if previous != nil && previous.source == PluginBundled {
+		if previous != nil && (previous.source == PluginBundled || len(previous.descriptor) == 0) {
 			continue
 		}
 		value, pkg, file, err := r.readExtension(ctx, key, r.publishedExtensionFile)
 		if err == nil && value != nil {
+			declaration, decodeErr := contract.DecodePluginDeclaration(pkg.Declaration())
+			if decodeErr != nil {
+				issues[key] = decodeErr
+				continue
+			}
+			if _, issue := r.CheckPluginVersion(ctx, declaration); issue != nil && value.Installed {
+				issues[key] = &ExtensionVersionIssue{declaration, issue}
+				continue
+			}
 			if value.Installed {
 				err = r.StorePluginPackage(ctx, pkg)
 			}

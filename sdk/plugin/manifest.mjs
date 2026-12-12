@@ -2,6 +2,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const manifestDirectory = 'manifest';
+const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-rc\.([1-9][0-9]{0,8}))?$/;
 
 const sections = {
   'views.json': ['views', 'defaultViewKey', 'maxInstances'],
@@ -94,6 +95,13 @@ function checkReferences(manifest) {
 
 export async function readPluginManifest(root) {
   const manifest = await readObject(join(root, 'plugin.json'));
+  if (manifest.format !== 2 || manifest.sdk !== 1) throw new Error('plugin.json: expected format 2 and sdk 1');
+  if (typeof manifest.minAppVersion !== 'string' || versionPattern.exec(manifest.minAppVersion)?.[0] !== manifest.minAppVersion) {
+    throw new Error('plugin.json: expected minAppVersion in x.y.z or x.y.z-rc.N format');
+  }
+  if (Object.hasOwn(manifest, 'dataSchemaVersion') && (!Number.isSafeInteger(manifest.dataSchemaVersion) || manifest.dataSchemaVersion < 1)) {
+    throw new Error('plugin.json: expected a positive integer dataSchemaVersion');
+  }
   const directory = join(root, manifestDirectory);
   const stat = await lstat(directory).catch(error => {
     if (error.code !== 'ENOENT') throw error;

@@ -161,22 +161,42 @@ func (h *Host) refresh(ctx context.Context, records []*storage.PluginInstallatio
 			h.detach(key)
 		}
 	}
-	var failures []error
+	if !h.activated.Load() {
+		return nil
+	}
+	pending := make(map[string]*storage.PluginInstallation)
 	for _, record := range records {
-		if !h.available(record) || !record.Installed() || !record.Enabled() {
-			continue
-		}
-		h.mu.Lock()
-		present := h.bindings[record.Key()] != nil
-		h.mu.Unlock()
-		if present {
-			continue
-		}
-		if err := h.attach(ctx, record); err != nil && !errors.Is(err, runner.ErrUnavailable) {
-			failures = append(failures, err)
+		if record.Installed() && record.Enabled() {
+			pending[record.Key()] = record
 		}
 	}
-	return errors.Join(failures...)
+	var activate func(string)
+	activate = func(key string) {
+		record := pending[key]
+		delete(pending, key)
+		if record == nil || !h.available(record) {
+			return
+		}
+		h.mu.Lock()
+		present := h.bindings[key] != nil
+		h.mu.Unlock()
+		if present {
+			return
+		}
+		if declaration, err := contract.DecodePluginDeclaration(record.Descriptor()); err == nil {
+			for _, dependency := range declaration.Dependencies {
+				activate(dependency.Key)
+			}
+			for _, dependency := range declaration.APIDependencies {
+				activate(dependency.Provider)
+			}
+		}
+		h.activateOne(ctx, record)
+	}
+	for _, record := range records {
+		activate(record.Key())
+	}
+	return ctx.Err()
 }
 func (h *Host) refreshAfterMutation(ctx context.Context, changed string) error {
 	defer h.background.invalidate(nil)
@@ -204,6 +224,7 @@ func (b *binding) failRuntime() {
 	affected := map[string]bool{}
 	if h.bindings[b.record.Key()] == b {
 		affected[b.record.Key()] = true
+		h.faults[b.record.Key()] = extensionFailure{Stage: "run", Code: "runtime_failed", digest: b.record.Digest()}
 	}
 	for {
 		added := false
@@ -222,6 +243,7 @@ func (b *binding) failRuntime() {
 		if source == b || !affected[key] {
 			continue
 		}
+		h.faults[key] = extensionFailure{Stage: "load", Code: "dependency_unavailable", digest: source.record.Digest()}
 		source.backgroundFailed.Store(true)
 		source.session.RevokeAdmission()
 		if !source.failureHandled.Swap(true) {

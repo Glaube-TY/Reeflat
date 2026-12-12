@@ -38,7 +38,7 @@ func (r *Root) BindIsolated(owner string, read, write bool) (*Session, error) {
 		}
 	}
 	descriptor, err := contract.CanonicalJSON(map[string]any{
-		"format": 1, "key": owner, "version": "1.0.0", "sdk": 1, "name": map[string]any{"en": "Isolated fixture", "zh": "隔离样本"}, "runtime": "ecmascript", "entry": "main.js", "maxInstances": nil,
+		"format": 2, "minAppVersion": contract.CurrentAppVersion(), "dataSchemaVersion": 1, "key": owner, "version": "1.0.0", "sdk": 1, "name": map[string]any{"en": "Isolated fixture", "zh": "隔离样本"}, "runtime": "ecmascript", "entry": "main.js", "maxInstances": nil,
 		"operations": []any{}, "providedApis": []any{}, "apiDependencies": []any{}, "requiredCapabilities": []any{"files.own.read", "files.own.write"}, "defaultViewKey": nil, "views": []any{}, "configuration": []any{}, "intervals": []any{}, "storage": schema, "dependencies": []any{}, "files": map[string]any{"main.js": map[string]any{"size": 0, "sha256": hex.EncodeToString(hash[:])}},
 	})
 	if err != nil {

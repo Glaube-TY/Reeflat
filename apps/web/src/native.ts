@@ -1,3 +1,4 @@
+import {extensionCompatibility,type ExtensionManifest,type ExtensionIssue} from './extension-compatibility';
 import type {AppearanceMode} from './appearance-mode';
 import type {ApplicationLanguage,LanguagePreference,MessageKey} from '../../../packages/i18n/messages.mts';
 import {OperationError} from '@reeflat/contracts';
@@ -7,7 +8,7 @@ export interface NativeView {entry?:string;resources?:string[];clientCapabilitie
 export interface NativeNavigation {surfaceId:string;id:string;workspaceId:string;moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string}}
 export type NativeContextMenu = {workspaceId:string;panelId:string;x:number;y:number;surfaceId?:string;id?:string;closed?:false;items?:{key:string;title:{en:string;zh:string};group:string;disabled:boolean}[]}|{surfaceId:string;id:string;closed:true};
 export type ExtensionKind='plugin'|'theme'|'icons';
-export interface PluginRow {syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:{available?:boolean;key:string;kind:string;title:{en:string;zh:string};preferredWidth:number;preferredHeight:number;maxInstances:number|null}[]}
+export interface PluginRow extends ExtensionManifest {syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:{available?:boolean;key:string;kind:string;title:{en:string;zh:string};preferredWidth:number;preferredHeight:number;maxInstances:number|null}[]}
 export interface NotificationPolicy {state:string;enabled:boolean;showPreview:boolean;version:number;enabledAt:number;permissionState?:string;backgroundMode?:'exact'|'inexact'|'while-running';exactAlarmState?:'granted'|'denied'|'not-applicable';backgroundPlanExpired?:boolean}
 export type StartupBehavior='restore-last'|'choose-space';
 export interface WindowPreferences {minimizeToTray:boolean;startupBehavior:StartupBehavior;state:string}
@@ -60,11 +61,27 @@ export async function nativeInvoke<T=unknown>(operationId:string,input:unknown):
  return reply.result as T;
 }
 
+const isolated=new Map<string,ExtensionIssue>();
+const installation=(row:PluginRow)=>row.context+'/'+row.key+'/'+row.installationId+'/'+row.revision;
+export function isolateExtension(row:PluginRow,code:'runtime_failed'|'load_failed'|'extension_timeout') {
+ const id=installation(row);
+ if(isolated.has(id)||row.issue)return;
+ const stage=code==='runtime_failed'?'run':'load';
+ isolated.set(id,{stage,code});
+ window.dispatchEvent(new Event('reeflat-isolated'));
+ void nativeInvoke('platform.plugins.report-failure',{key:row.key,installationId:row.installationId,revision:row.revision,stage,code}).catch(()=>{});
+}
+
+export function gateExtension(row:PluginRow):PluginRow {
+ const issue=extensionCompatibility(row)??isolated.get(installation(row));
+ return issue?{...row,issue,available:false,registered:false,views:row.views??[],name:row.name??{zh:row.key,en:row.key}}:row;
+}
+
 export async function readPlugins(kind?:ExtensionKind):Promise<PluginRow[]>{
  let cursor='',all:PluginRow[]=[];
  for(let page=0;page<8;page++){
   const result=await nativeInvoke<{items:PluginRow[];nextCursor:string}>('platform.plugins.list',{limit:16,...(kind?{kind}:{}),...(cursor?{cursor}:{})});
-  all=all.concat(result.items);cursor=result.nextCursor;if(!cursor)return all;
+  all=all.concat(result.items);cursor=result.nextCursor;if(!cursor)return all.map(gateExtension);
  }
  throw new Error('Invalid catalog cursor');
 }

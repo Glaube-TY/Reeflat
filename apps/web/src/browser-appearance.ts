@@ -2,7 +2,7 @@ import {hostInvoke,type PluginRow} from './native';
 import {browserResources,resourceData,type BrowserResource} from './browser-resources';
 
 export async function browserAppearanceResource(row:PluginRow,path:string):Promise<BrowserResource> {
- if(!row.appearance?.resources.includes(path))throw Error('appearance_unavailable');
+ if(!row.registered||row.issue||!row.appearance?.resources.includes(path))throw Error('appearance_unavailable');
  const reply=await hostInvoke<{mime:string;base64:string}>('platform.plugins.resources.read',{context:row.context,key:row.key,installationId:row.installationId,installationRevision:row.revision,path});
  if(!reply.ok||!reply.result)throw Error(reply.code);
  return {mime:reply.result.mime,bytes:Uint8Array.from(atob(reply.result.base64),char=>char.charCodeAt(0))};

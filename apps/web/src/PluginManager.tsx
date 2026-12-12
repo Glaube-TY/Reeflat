@@ -4,7 +4,9 @@ import {Component,createContext,useCallback,useContext,useEffect,useLayoutEffect
 import {type Invoke,type ViewLifecycle} from '@reeflat/contracts';
 import type {PanelDetailHandler} from '../../../sdk/plugin/browser.js';
 import {confirm,notify} from '../../../sdk/plugin/ui.js';
-import {nativeInvoke,readPlugins,type NativeView,type PluginRow} from './native';
+import {nativeInvoke,isolateExtension,type NativeView,type PluginRow} from './native';
+import {extensionIssueMessage} from './extension-compatibility';
+import {trackExtensionLoad} from './extension-loading';
 import {setInlineViewActivity} from './browser-host';
 import {mobileHost,saveMobileAttachment} from './mobile';
 import {BrowserPluginView} from './BrowserPluginView';
@@ -36,15 +38,18 @@ const bundledIcons=new Map([
 ]);
 export const moduleIcon=(key:string)=>'reeflat-'+(bundledIcons.get(key)??'component');
 export interface PanelEntry {moduleKey:string;viewKey:string;workspaceId:string;panelId:string;conflicted?:boolean}
-export function PluginManager({active,locale,onRecords}:{active:boolean;locale:'zh'|'en';onRecords:(rows:PluginRow[])=>void}){
- const [rows,setRows]=useState<PluginRow[]>([]),[error,setError]=useState(''),[busy,setBusy]=useState(false),[retained,setRetained]=useState<PluginRow[]>([]),[query,setQuery]=useState(''),[loaded,setLoaded]=useState(false);
- const configurationID=(row:PluginRow)=>row.context+'/'+row.installationId+'/'+row.revision;
+export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{active:boolean;locale:'zh'|'en';rows:PluginRow[];safeMode:boolean;refreshCatalog:()=>Promise<void>}){
+ const [error,setError]=useState(''),[busy,setBusy]=useState(false),[retained,setRetained]=useState<PluginRow[]>([]),[query,setQuery]=useState('');
+ const configurationID=(row:PluginRow)=>row.context+'/'+row.key+'/'+row.installationId+'/'+row.revision;
  const protection=useCallback((row:PluginRow,keep:boolean)=>setRetained(old=>{const id=configurationID(row),exists=old.some(item=>configurationID(item)===id);return keep?(exists?old:[...old,row]):exists?old.filter(item=>configurationID(item)!==id):old;}),[]);
  const installer=useRef<PackagePicker>(null),working=useRef(false),zh=locale==='zh';
- const refresh=async()=>{const [all,sync]=await Promise.all([readPlugins(),nativeInvoke<{pendingRequests:string[];issues:Record<string,string>}>('platform.plugins.sync-status',{})]);setRows(all);setLoaded(true);onRecords(all);if(sync.pendingRequests.length||Object.keys(sync.issues).length)setError(translate(zh, "workbench.extensionSyncOrAnOriginalInstallRequestNeeds"));};
+ const refresh=async()=>{const [,sync]=await Promise.all([refreshCatalog(),nativeInvoke<{pendingRequests:string[];issues:Record<string,string>}>('platform.plugins.sync-status',{})]);if(sync.pendingRequests.length||Object.keys(sync.issues).length)setError(translate(zh, "workbench.extensionSyncOrAnOriginalInstallRequestNeeds"));};
  useEffect(()=>{if(active)void refresh().catch(()=>setError(translate(zh, "workbench.cannotReadPluginsReopenSettings")));},[active]);
+ const blocked=(row:PluginRow)=>safeMode
+  ?!row.enabled||row.issue?.stage==='parse'||row.issue?.stage==='migrate'
+  :!!row.issue||!!row.syncError||row.available===false;
  const enable=async(row:PluginRow)=>{
-  if(working.current)return;working.current=true;setBusy(true);setError('');
+  if(working.current||blocked(row))return;working.current=true;setBusy(true);setError('');
   try{await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:!row.enabled});await refresh();}
   catch{setError(translate(zh, "workbench.theChangeIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
@@ -56,39 +61,38 @@ export function PluginManager({active,locale,onRecords}:{active:boolean;locale:'
   catch{setError(translate(zh, "workbench.uninstallIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
  };
- const installed=rows.filter(row=>row.installed&&row.kind==='plugin'),listed=[...installed,...retained.filter(row=>!installed.some(item=>configurationID(item)===configurationID(row)))];
- const matches=(row:PluginRow)=>retained.some(item=>configurationID(item)===configurationID(row))||(row.name[locale]+' '+(row.description?.[locale]??'')).toLocaleLowerCase().includes(query.toLocaleLowerCase());
+ const installed=rows.filter(row=>row.installed&&row.kind==='plugin').sort((a,b)=>Number(!!b.issue)-Number(!!a.issue)),listed=[...installed,...retained.filter(row=>!installed.some(item=>configurationID(item)===configurationID(row)))];
+ const matches=(row:PluginRow)=>retained.some(item=>configurationID(item)===configurationID(row))||(row.key+' '+row.name[locale]+' '+(row.description?.[locale]??'')).toLocaleLowerCase().includes(query.toLocaleLowerCase());
  return <section data-rf-part="plugin-manager" aria-label={translate(zh, "workbench.plugins")}>
   <div data-rf-part="extension-toolbar">
    <label data-rf-part="extension-search"><Icon name="reeflat-search" size={16}/><input type="search" value={query} onChange={event=>setQuery(event.target.value)} aria-label={translate(zh, "workbench.searchPlugins")} placeholder={translate(zh, "workbench.searchPlugins")}/></label>
-   <button type="button" disabled={busy} onClick={()=>installer.current?.choose()}><Icon name="reeflat-upload" size={16}/>{translate(zh, "workbench.installFromFile")}</button>
+   <button type="button" disabled={busy||safeMode} onClick={()=>installer.current?.choose()}><Icon name="reeflat-upload" size={16}/>{translate(zh, "workbench.installFromFile")}</button>
   </div>
   <PackageInstaller ref={installer} locale={locale} onInstalled={refresh} busy={busy} setBusy={setBusy}/>
   {error&&<div data-rf-part="settings-feedback">
    <p role="alert">{error}</p>
    <div data-rf-part="settings-actions"><button type="button" disabled={busy} onClick={()=>void refresh().then(()=>setError('')).catch(()=>{})}>{translate(zh, "workbench.checkState")}</button></div>
   </div>}
-  {!loaded&&!error&&<p role="status">{translate(zh, "workbench.loadingPlugins")}</p>}
   {retained.length>=8&&<p role="status">{translate(zh, "workbench.resolveARetainedSettingsDraftBeforeEditingAnother")}</p>}
   <ul data-rf-part="extension-grid" aria-label={translate(zh, "workbench.installedPlugins")}>{listed.map(row=>{
    const id=configurationID(row),kept=retained.some(item=>configurationID(item)===id),available=installed.some(item=>configurationID(item)===id);
-   const issue=row.syncError?(translate(zh, "workbench.extensionSyncNeedsAttention")):row.available===false?(translate(zh, "workbench.unavailableOnThisDevice3")):undefined;
-   const status=!available?(translate(zh, "workbench.inputKeptForTheOriginalVersion")):(row.bundled?(translate(zh, "workbench.builtIn2")):row.version)+(row.enabled?(row.registered||row.available===false?'':(translate(zh, "workbench.inactive"))):(translate(zh, "workbench.disabled")));
+   const issue=row.syncError?(translate(zh, "workbench.extensionSyncNeedsAttention")):!safeMode&&row.available===false?(translate(zh, "workbench.unavailableOnThisDevice3")):undefined;
+   const status=!available?(translate(zh, "workbench.inputKeptForTheOriginalVersion")):(row.bundled?(translate(zh, "workbench.builtIn2")):row.version)+(safeMode&&row.enabled?' · '+translate(zh,'extension.paused'):row.enabled?(row.registered||row.available===false?'':(translate(zh, "workbench.inactive"))):(translate(zh, "workbench.disabled")));
    const symbol=moduleIcon(row.key);
    return <ExtensionCard key={id} hidden={!matches(row)} row={row} name={row.name[locale]} description={row.description?.[locale]} icon={<Icon name={symbol}/>} locale={locale} status={status} issue={issue} controls={<>
-    {(row.configurable||kept)&&<PluginConfiguration row={row} locale={locale} disabled={busy||row.available===false||!!row.syncError||!row.enabled&&!kept||retained.length>=8&&!kept} available={available&&row.enabled} onProtectionChange={protection}/>}
-    {available&&!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept} aria-label={(translate(zh, "workbench.update2"))+row.name[locale]} title={translate(zh, "workbench.updatePackage")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept} aria-label={(translate(zh, "workbench.uninstall"))+row.name[locale]} title={translate(zh, "workbench.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
-    {available&&<input type="checkbox" role="switch" disabled={busy||kept||row.available===false||!!row.syncError} aria-label={(translate(zh, "workbench.enable"))+row.name[locale]} checked={row.enabled} onChange={()=>void enable(row)}/>}
+    {(row.configurable||kept)&&<PluginConfiguration row={row} locale={locale} disabled={busy||safeMode||row.available===false||!!row.syncError||!row.enabled&&!kept||retained.length>=8&&!kept} available={available&&!safeMode&&!row.issue&&row.enabled} onProtectionChange={protection}/>}
+    {available&&!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.update2"))+row.name[locale]} title={translate(zh, "workbench.updatePackage")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.uninstall"))+row.name[locale]} title={translate(zh, "workbench.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
+    {available&&<input type="checkbox" role="switch" disabled={busy||kept||blocked(row)} aria-label={(translate(zh, "workbench.enable"))+row.name[locale]} checked={row.enabled} onChange={()=>void enable(row)}/>}
    </>}/>;
   })}</ul>
-  {loaded&&!listed.some(matches)&&<p data-rf-ui="empty">{translate(zh, "workbench.noMatchingPlugins")}</p>}
+  {!listed.some(matches)&&<p data-rf-ui="empty">{translate(zh, "workbench.noMatchingPlugins")}</p>}
  </section>;
 }
 const panelRetirements=new Map<string,Promise<void>>();
-class PanelErrorBoundary extends Component<{children:ReactNode;label:string;retry:string;id:string},{failed:boolean}>{
+export class PanelErrorBoundary extends Component<{children:ReactNode;row?:PluginRow;label:string;retry:string;id:string},{failed:boolean}>{
  state={failed:false};
  static getDerivedStateFromError(){return {failed:true};}
- componentDidCatch(){notify(this.props.label,{tone:'error',duration:4500,key:'panel-render-'+this.props.id});}
+ componentDidCatch(){if(this.props.row)isolateExtension(this.props.row,'runtime_failed');notify(this.props.label,{tone:'error',duration:4500,key:'panel-render-'+this.props.id});}
  render(){return this.state.failed
   ? <div data-rf-ui="empty" role="status">{this.props.label}<button type="button" data-rf-variant="text" onClick={()=>this.setState({failed:false})}>{this.props.retry}</button></div>
   : this.props.children;}
@@ -109,13 +113,13 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
  const mayOpen=!delayed||shown||visible;
  if(visible&&view)displayedRevision.current=view.contentRevision??0;
  useEffect(()=>{
-  if(!Builtin)return;
+  if(!Builtin||row?.issue)return;
   const domains=entry.moduleKey==='calendar'?['calendar','tasks','journal']:[entry.moduleKey];
   return subscribeEntityChanges(domains,changes=>{
    if(visible){setEntityChanges(changes);setRemoteRevision(value=>value+1);return;}
    pendingChanges.current=pendingChanges.current?[{kind:'query.changed',domain:entry.moduleKey,spaceId:changes[0].spaceId}]:changes;
   });
- },[Builtin,entry.moduleKey,visible]);
+ },[Builtin,entry.moduleKey,visible,row?.issue]);
  useEffect(()=>{
   if(visible&&pendingChanges.current){setEntityChanges(pendingChanges.current);setRemoteRevision(value=>value+1);pendingChanges.current=undefined;}
  },[visible]);
@@ -140,6 +144,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
  useEffect(()=>{
   if(!mayOpen||!row?.enabled||!row.registered||row.available===false||declaration?.available===false){setView(undefined);return;}
   let mounted=true,id='';setError(false);
+  const complete=trackExtensionLoad(()=>{if(mounted){setError(true);isolateExtension(row,'extension_timeout');void close().catch(()=>{});}});
   const views=window.reeflat!.views,panelId=entry.panelId;
   const loadBuiltin=builtinViews.get(entry.moduleKey+'/'+entry.viewKey);
   const loading=row.trustedBuiltin&&declaration?.kind==='component'?loadBuiltin?.().catch(()=>undefined):undefined;
@@ -152,7 +157,14 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
   const opened=(panelRetirements.get(panelId)??Promise.resolve()).then(async()=>{
    if(!mounted)return;
    const response=await views.open({key:entry.moduleKey,viewKey:entry.viewKey,workspaceId:entry.workspaceId,panelId});
-   if(!response.ok||!response.result)throw Error('View unavailable');
+   if(!response.ok||!response.result){
+    if(mounted){
+     setError(true);
+     if(response.code==='deadline_exceeded')isolateExtension(row,'extension_timeout');
+     if(response.code==='load_failed')isolateExtension(row,'load_failed');
+    }
+    return;
+   }
    id=response.result.surfaceId;
    if(!mounted)return;
    if(response.result.moduleKey!==entry.moduleKey||response.result.viewKey!==entry.viewKey||response.result.panelId!==panelId||response.result.workspaceId!==entry.workspaceId||response.result.kind==='component'&&!response.result.trustedBuiltin)throw Error('View identity changed');
@@ -163,10 +175,10 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
     setBuiltin(()=>View);
    }
    lease.current=id;setView(response.result);
-  }).catch(async()=>{if(mounted)setError(true);await close().catch(()=>{});});
+  }).catch(async()=>{if(mounted){setError(true);isolateExtension(row,'load_failed');}await close().catch(()=>{});}).finally(complete);
   const off=views.onState(state=>{if(!mounted||state.surfaceId!==id)return;if(state.state==='closed'){id='';lease.current='';setView(undefined);setError(true);}else setView(previous=>previous&&state.sessionId===previous.sessionId&&state.generation===previous.generation?state:previous);});
   return()=>{
-   mounted=false;off();lease.current='';setView(undefined);
+   mounted=false;complete();off();lease.current='';setView(undefined);
    const retiring=opened.then(close).catch(()=>{});
    panelRetirements.set(panelId,retiring);
    void retiring.then(()=>{if(panelRetirements.get(panelId)===retiring)panelRetirements.delete(panelId);});
@@ -182,8 +194,9 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
   <div data-rf-part="panel-content">
    {Builtin&&active&&!row?.enabled&&<p role="status" data-rf-part="panel-unavailable">{translate(zh, "workbench.pluginDisabledInputKept")}</p>}
    {Builtin&&active&&error&&!view&&<button type="button" data-rf-variant="text" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.reloadPanel")}</button>}
-   <PanelErrorBoundary label={unavailable} retry={translate(zh, "workbench.retry")} id={entry.panelId}>
-   {Builtin?<Builtin invoke={invoke} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
+   <PanelErrorBoundary row={row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={entry.panelId}>
+   {row?.issue?<p role="status" data-rf-part="panel-unavailable">{extensionIssueMessage(locale,row)}</p>
+   :Builtin?<Builtin invoke={invoke} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
      available={available} readOnly={readOnly} active={active} visible={visible} mobile={mobileHost}
      version={(view?.surfaceId??'')+'/'+(displayedRevision.current+remoteRevision)} openDetail={(viewKey,operation,input,focus)=>openDetail(entry,viewKey,operation,input,focus)}
      gettingStarted={entry.moduleKey==='welcome'?gettingStarted:undefined}
@@ -191,7 +204,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    :row?.available===false||declaration?.available===false?<p role="status">{translate(zh, "workbench.thisComponentIsUnavailableOnThisDeviceData")}</p>
    :row&&!row.enabled?<p>{row.installed===false?(translate(zh, "workbench.pluginUninstalledDataKept")):(translate(zh, "workbench.pluginDisabled"))}</p>
    :error?<p role="alert">{translate(zh, "workbench.theComponentIsUnavailable")}<button type="button" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.retry")}</button></p>
-   :view?.kind==='web'?<BrowserPluginView view={view} locale={locale} visible={showWebView}/>
+   :view?.kind==='web'&&row?<BrowserPluginView key={view.surfaceId+'/'+view.generation} row={row} view={view} locale={locale} visible={showWebView}/>
    :mayOpen?<p role="status">{translate(zh, "workbench.opening")}</p>:null}
    </PanelErrorBoundary>
   </div>

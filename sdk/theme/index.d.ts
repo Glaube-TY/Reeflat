@@ -1,6 +1,8 @@
 export type LocalizedText = Readonly<{zh:string; en:string}>;
 export interface StaticExtensionManifest {
- readonly format:1;
+ readonly format:2;
+ readonly minAppVersion:string;
+ readonly dataSchemaVersion?:null;
  readonly key:string;
  readonly version:string;
  readonly sdk:1;

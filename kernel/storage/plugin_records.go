@@ -156,9 +156,9 @@ func (r *Root) registerRecordPlan(plan *ModulePlan) {
 	}
 }
 
-func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginDeclaration) error {
-	if !r.definition.universal || declaration.StorageJSON() == nil || r.definition.modules[declaration.Key] != nil {
-		return nil
+func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginDeclaration, commitVersion func(stateWriter) error) error {
+	if declaration.StorageJSON() == nil || r.definition.modules[declaration.Key] != nil {
+		return commitVersion(r.db["state"])
 	}
 	if len(r.definition.modules) >= 128 {
 		return ErrDeclaration
@@ -178,7 +178,7 @@ func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginD
 			return err
 		}
 		if fileBacked {
-			return nil
+			return commitVersion(r.db["state"])
 		}
 	}
 	epoch, err := contract.NewID()
@@ -197,6 +197,9 @@ func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginD
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO domain_query_states VALUES(?,?,0)", plan.key, epoch); err != nil {
+		return err
+	}
+	if err = commitVersion(tx); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

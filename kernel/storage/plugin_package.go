@@ -169,6 +169,9 @@ func (r *Root) LoadPluginPackage(ctx context.Context, expected *PluginInstallati
 	if err != nil {
 		return nil, err
 	}
+	if _, err := r.CheckPluginVersion(ctx, declaration); err != nil {
+		return nil, err
+	}
 	relative, err := r.pluginPackageDirectory(declaration)
 	if err != nil {
 		return nil, err

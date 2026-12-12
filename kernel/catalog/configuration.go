@@ -36,7 +36,7 @@ func (h *Host) configurationBinding(ctx context.Context, request configurationTa
 	if err != nil {
 		return nil, nil, err
 	}
-	if record == nil || record.ID() != request.InstallationID || record.Revision() != request.InstallationRevision {
+	if record == nil || !h.available(record) || record.ID() != request.InstallationID || record.Revision() != request.InstallationRevision {
 		return nil, nil, storage.ErrConflict
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())

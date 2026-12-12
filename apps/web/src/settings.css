@@ -353,9 +353,17 @@ input[data-rf-part=service-port]{flex:0 0 13ch;inline-size:13ch;min-inline-size:
 [data-rf-part=setting-row][data-rf-layout=api-connect] > [data-rf-part=settings-actions]{margin-inline-start:auto}
 [data-rf-part=setting-row][data-rf-layout=api-connect]:has(+ [data-rf-layout=api-endpoints]){padding-block-end:0}
 
+[data-rf-part=safe-mode]{
+ display:flex;align-items:center;flex-wrap:wrap;gap:calc(var(--rf-space) * 2);
+ padding:calc(var(--rf-space) * 3) calc(var(--rf-space) * 4);
+ background:var(--rf-accent-soft);color:var(--rf-text);border-block-end:var(--rf-border-width) solid var(--rf-border);
+}
+[data-rf-part=safe-mode] span{flex:1 1 14rem}
+[data-rf-part=mobile-pages] > [data-rf-part=safe-mode]{padding-block-start:calc(var(--rf-safe-top) + var(--rf-space) * 3)}
+[data-rf-part=extension-compatibility]{font-size:var(--rf-type-size-small);color:var(--rf-text-secondary);overflow-wrap:anywhere}
 [data-rf-part=extension-settings]{container:extension-settings / inline-size;gap:calc(var(--rf-space) * 4)}
 [data-rf-part=extension-navigation]{
- display:flex;align-items:center;justify-content:space-between;gap:calc(var(--rf-space) * 3);
+ display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:calc(var(--rf-space) * 3);
  padding-block-end:calc(var(--rf-space) * 2);border-block-end:var(--rf-border-width) solid var(--rf-border-soft);
 }
 [data-rf-part=extension-navigation] > [data-rf-ui=tabs]{border:0;background:transparent}
@@ -388,6 +396,7 @@ input[data-rf-part=service-port]{flex:0 0 13ch;inline-size:13ch;min-inline-size:
 [data-rf-part=mobile-settings-content] [data-rf-part=extension-navigation] > [data-rf-ui=tabs] button{min-block-size:var(--rf-control-hit-size)}
 @container extension-settings (width <= 540px){
  [data-rf-part=extension-navigation]{align-items:stretch;flex-direction:column}
+ [data-rf-part=extension-navigation] > button{align-self:flex-start}
  [data-rf-part=extension-navigation] [data-rf-part=settings-segmented]{
   display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
  }

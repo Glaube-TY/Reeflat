@@ -1,5 +1,7 @@
 {
-  "format": 1,
+  "format": 2,
+  "minAppVersion": "0.0.2",
+  "dataSchemaVersion": 1,
   "key": "capsules",
   "sdk": 1,
   "name": {

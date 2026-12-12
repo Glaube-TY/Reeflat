@@ -127,7 +127,9 @@ func (hub *backgroundHub) start() error {
 				}
 				if generic || extensions {
 					hub.host.mutation.Lock()
-					_ = hub.host.reconcileExtensions(hub.life)
+					if hub.host.activated.Load() {
+						_ = hub.host.reconcileExtensions(hub.life)
+					}
 					hub.host.mutation.Unlock()
 				}
 			case <-reconcile.C:

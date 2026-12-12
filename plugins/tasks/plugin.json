@@ -17,7 +17,9 @@
       "service"
     ]
   },
-  "format": 1,
+  "format": 2,
+  "minAppVersion": "0.0.2",
+  "dataSchemaVersion": 1,
   "key": "tasks",
   "sdk": 1,
   "description": {

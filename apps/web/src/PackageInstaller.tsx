@@ -1,5 +1,6 @@
 import {translate, type MessageKey} from '../../../packages/i18n/messages.mts';
 import {useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
+import {extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
 import {nativeInvoke,type ExtensionKind} from './native';
 const messages={
  invalid:"workbench.cannotValidateThisPackageCheckTheFileAnd",
@@ -11,7 +12,7 @@ const messages={
  unavailable:"workbench.cannotConfirmTheCurrentStateThePackageIs",
 } as const;
 export interface PackagePicker {choose(key?:string):void}
-interface Inspection {kind:ExtensionKind;key:string;name:{en:string;zh:string};version:string;digest:string;requiredCapabilities:string[];activationAvailable:boolean;expectedRevision:number|null;selected:boolean;installed:boolean;context:string}
+interface Inspection extends ExtensionManifest {kind:ExtensionKind;key:string;name:{en:string;zh:string};version:string;digest:string;requiredCapabilities:string[];activationAvailable:boolean;expectedRevision:number|null;selected:boolean;installed:boolean;context:string}
 interface Selection {packageBase64:string;inspection:Inspection;blocked:boolean;requestId?:string}
 function readPackage(file:File):Promise<string>{return new Promise((resolve,reject)=>{
  const reader=new FileReader();reader.onerror=()=>reject(Error('unreadable'));
@@ -35,8 +36,9 @@ export function PackageInstaller({ref,locale,onInstalled,busy,setBusy,kind='plug
   }catch{if(current===sequence.current)setMessage('invalid');}
   finally{if(current===sequence.current)setBusy(false);}
  };
+ const issue=selection&&extensionIssueMessage(locale,selection.inspection);
  const install=async()=>{
-  if(!selection||busy||selection.blocked)return;setBusy(true);setMessage('');
+  if(!selection||busy||selection.blocked||issue)return;setBusy(true);setMessage('');
   const {inspection,packageBase64}=selection;
   try{
    const reply=await window.reeflat!.invoke('platform.plugins.install',{kind,packageBase64,key:inspection.key,context:inspection.context,...(inspection.expectedRevision===null?{}:{expectedRevision:inspection.expectedRevision})});
@@ -64,10 +66,11 @@ export function PackageInstaller({ref,locale,onInstalled,busy,setBusy,kind='plug
   <input type="file" hidden ref={picker} accept={suffix} aria-label={label} onChange={event=>{const file=event.target.files?.[0];event.target.value='';void select(file);}}/>
   {(message||busy)&&<p role="status">{message?translate(zh,messages[message]):(translate(zh, "workbench.processing"))}</p>}
   {selection&&<section aria-labelledby={reviewId} data-rf-part="package-review"><h3 id={reviewId} tabIndex={-1} ref={title}>{selection.inspection.name[locale]} <span>{selection.inspection.version}</span></h3>
-   {kind==='plugin'&&<p>{translate(zh, "workbench.thePluginStaysDisabledAfterInstallationUpdatingCloses")}</p>}
-   {!!selection.inspection.requiredCapabilities.length&&<ul aria-label={translate(zh, "workbench.requestedCapabilities")}>{selection.inspection.requiredCapabilities.map(key=><li key={key}>{translate(zh,capabilities[key]??"workbench.capabilityNotCurrentlySupported")}</li>)}</ul>}
-   {!selection.inspection.activationAvailable&&<p>{translate(zh, "workbench.thisBuildCannotEnableThisExtension")}</p>}
-   <div><button type="button" disabled={busy||selection.blocked} onClick={()=>void install()}>{selection.inspection.expectedRevision===null?(translate(zh, "workbench.install")):selection.inspection.installed?(kind==='plugin'?(translate(zh, "workbench.updateAndDisable")):(translate(zh, "workbench.update"))):(translate(zh, "workbench.reinstall"))}</button>
+   {issue?<p role="alert">{issue}</p>:<p>{translate(locale,'extension.compatible',[selection.inspection.minAppVersion])}</p>}
+   {!issue&&kind==='plugin'&&<p>{translate(zh, "workbench.thePluginStaysDisabledAfterInstallationUpdatingCloses")}</p>}
+   {!!selection.inspection.requiredCapabilities?.length&&<ul aria-label={translate(zh, "workbench.requestedCapabilities")}>{selection.inspection.requiredCapabilities.map(key=><li key={key}>{translate(zh,capabilities[key]??"workbench.capabilityNotCurrentlySupported")}</li>)}</ul>}
+   {!issue&&!selection.inspection.activationAvailable&&<p>{translate(zh, "workbench.thisBuildCannotEnableThisExtension")}</p>}
+   <div><button type="button" disabled={busy||selection.blocked||!!issue} onClick={()=>void install()}>{selection.inspection.expectedRevision===null?(translate(zh, "workbench.install")):selection.inspection.installed?(kind==='plugin'?(translate(zh, "workbench.updateAndDisable")):(translate(zh, "workbench.update"))):(translate(zh, "workbench.reinstall"))}</button>
     {selection.blocked&&<button type="button" disabled={busy} onClick={()=>void observe()}>{translate(zh, "workbench.checkInstallationState")}</button>}
     <button type="button" disabled={busy} onClick={()=>{sequence.current++;setSelection(undefined);setMessage('');}}>{translate(zh, "workbench.cancel")}</button></div>
   </section>}

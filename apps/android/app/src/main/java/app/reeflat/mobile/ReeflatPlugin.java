@@ -38,6 +38,7 @@ public class ReeflatPlugin extends Plugin {
     private ReeflatUpdates updates;
     private final CompletableFuture<Host> ready = new CompletableFuture<>();
     private volatile boolean closed;
+    private volatile boolean background;
     private ReeflatNotifications reminders;
     private final java.util.Map<String, byte[]> documents = new java.util.HashMap<>();
     private int documentBytes;
@@ -292,12 +293,21 @@ public class ReeflatPlugin extends Plugin {
 
     @Override protected void handleOnNewIntent(Intent intent) { activateNotification(intent); }
 
+    private void updateBackground(boolean paused) {
+        background = paused;
+        ready.thenAcceptAsync(host -> {
+            if (!closed) host.setBackground(background);
+        }, preferencesExecutor);
+    }
+
     @Override protected void handleOnResume() {
+        updateBackground(false);
         ReeflatAlarmScheduler.resume(reminders);
         restoreAlarms("");
     }
 
     @Override protected void handleOnPause() {
+        updateBackground(true);
         ReeflatAlarmScheduler.pause(reminders);
     }
 

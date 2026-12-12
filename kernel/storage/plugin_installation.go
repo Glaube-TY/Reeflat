@@ -36,15 +36,20 @@ type PluginInstallation struct {
 	installed, enabled      bool
 }
 
-func (p *PluginInstallation) ID() string                   { return p.id }
-func (p *PluginInstallation) Key() string                  { return p.key }
-func (p *PluginInstallation) Digest() string               { return p.digest }
-func (p *PluginInstallation) Revision() int64              { return p.revision }
-func (p *PluginInstallation) Source() PluginSource         { return p.source }
-func (p *PluginInstallation) Installed() bool              { return p.installed }
-func (p *PluginInstallation) Enabled() bool                { return p.enabled }
-func (p *PluginInstallation) Descriptor() []byte           { return bytes.Clone(p.descriptor) }
-func (p *PluginInstallation) MarshalJSON() ([]byte, error) { return bytes.Clone(p.encoded), nil }
+func (p *PluginInstallation) ID() string           { return p.id }
+func (p *PluginInstallation) Key() string          { return p.key }
+func (p *PluginInstallation) Digest() string       { return p.digest }
+func (p *PluginInstallation) Revision() int64      { return p.revision }
+func (p *PluginInstallation) Source() PluginSource { return p.source }
+func (p *PluginInstallation) Installed() bool      { return p.installed }
+func (p *PluginInstallation) Enabled() bool        { return p.enabled }
+func (p *PluginInstallation) Descriptor() []byte   { return bytes.Clone(p.descriptor) }
+func (p *PluginInstallation) MarshalJSON() ([]byte, error) {
+	if len(p.descriptor) == 0 {
+		return nil, ErrIncompatible
+	}
+	return bytes.Clone(p.encoded), nil
+}
 
 func decodeInstallation(device, key string, source []byte) (*PluginInstallation, error) {
 	var raw struct {
@@ -103,24 +108,26 @@ func (r *Root) pluginInstallations(ctx context.Context, device string) ([]*Plugi
 	}
 	defer rows.Close()
 	result := make([]*PluginInstallation, 0)
-	seen := map[string]bool{}
+	seen := map[string]*PluginInstallation{}
 	for rows.Next() {
 		var key string
 		var source sql.NullString
 		if err := rows.Scan(&key, &source); err != nil {
 			return nil, err
 		}
-		if !source.Valid || !strings.HasPrefix(key, installationPrefix) || len(result) >= 128 {
-			return nil, ErrIncompatible
+		name := strings.TrimPrefix(key, installationPrefix)
+		if !strings.HasPrefix(key, installationPrefix) || !contract.PluginKey(name) {
+			continue
 		}
-		item, err := decodeInstallation(device, strings.TrimPrefix(key, installationPrefix), []byte(source.String))
-		if err != nil {
-			return nil, ErrIncompatible
+		item, issue := decodeInstallation(device, name, []byte(source.String))
+		if issue != nil {
+			item = &PluginInstallation{device: device, key: name, encoded: []byte(source.String)}
+		} else if duplicate := seen[item.id]; duplicate != nil {
+			duplicate.descriptor, duplicate.enabled = nil, false
+			item.descriptor, item.enabled = nil, false
+		} else {
+			seen[item.id] = item
 		}
-		if seen[item.id] {
-			return nil, ErrIncompatible
-		}
-		seen[item.id] = true
 		result = append(result, item)
 	}
 	return result, rows.Err()
@@ -153,6 +160,9 @@ func (r *Root) selectPlugin(ctx context.Context, device string, descriptor []byt
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.requirePluginStorage(declaration); err != nil {
+		return nil, err
+	}
+	if _, err := r.CheckPluginVersion(ctx, declaration); err != nil {
 		return nil, err
 	}
 	if err := r.pluginRegistryCurrent(); err != nil {
@@ -229,6 +239,15 @@ func (r *Root) SetPluginState(ctx context.Context, expected *PluginInstallation,
 	}
 	if !sameInstallation(current, expected) || current.revision == math.MaxInt64 {
 		return nil, ErrConflict
+	}
+	if enabled {
+		declaration, err := contract.DecodePluginDeclaration(current.descriptor)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = r.CheckPluginVersion(ctx, declaration); err != nil {
+			return nil, err
+		}
 	}
 	return r.storeInstallation(ctx, current.device, current.key, current.id, current.revision+1, current.descriptor, current.digest, current.source, installed, enabled, current)
 }
@@ -318,7 +337,7 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 	if err := r.requirePluginStorage(declaration); err != nil {
 		return nil, err
 	}
-	if err := r.bindRecordPlan(ctx, declaration); err != nil {
+	if err := r.bindPluginVersion(ctx, declaration); err != nil {
 		return nil, err
 	}
 	approvedPlan := r.definition.modules[current.key]

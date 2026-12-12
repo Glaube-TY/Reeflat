@@ -18,7 +18,25 @@
 
 ## 作者声明文件
 
-作者目录必须有 `plugin.json`。其中声明 `format`、`sdk`、`key`、`version`、`name`、`description`、`runtime`、`entry`、`environments`、`requiredCapabilities` 和插件级 `dependencies`。主题及图标包的 `appearance` 也在主声明。
+内置插件和第三方插件都使用 `plugin.json`。清单采用 `format: 2`。当前接口沿用 `sdk: 1`。声明示例只列出版本字段。
+
+```json
+{
+  "format": 2,
+  "sdk": 1,
+  "version": "1.0.0",
+  "minAppVersion": "0.0.2",
+  "dataSchemaVersion": 1
+}
+```
+
+`version` 标识插件发布版本。`minAppVersion` 指定最低软件版本。三类扩展都必须显式声明此字段。格式为 `x.y.z` 或 `x.y.z-rc.N`。各段最多九位数字。非零数字不能带前导零。`N` 从 1 开始。正式版高于同版本预览版。
+
+低于最低版本时，宿主保留安装记录和数据。宿主禁止加载与激活该扩展。旧清单、缺少最低版本或版本非法时也禁止加载。打包前请更新清单，勿直接修改已安装的包。
+
+`dataSchemaVersion` 独立标识插件数据格式。请声明正整数，省略时按 1 处理。空间中已有较高版本时，宿主禁止降级写入。`storage.format` 仍表示存储声明本身的格式。
+
+主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments`、`requiredCapabilities` 和 `dependencies`。主题及图标包另含 `appearance`。
 
 - `manifest/views.json` 持有 `views`、`defaultViewKey`、`maxInstances`。组件 key 在插件内唯一，更新中保持稳定。
 - `manifest/api.json` 持有 `operations`、`providedApis`、`apiDependencies`。各传输使用同一操作定义和处理器。

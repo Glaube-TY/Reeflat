@@ -1,7 +1,8 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {browserResources,type BrowserResource} from './browser-resources';
-import {hostInvoke,type Reply,type NativeView} from './native';
+import {hostInvoke,isolateExtension,type PluginRow,type Reply,type NativeView} from './native';
+import {trackExtensionLoad} from './extension-loading';
 import {browserPresentation,emptyBrowserPresentation,onBrowserPresentation,openBrowserConflictDialog} from './browser-host';
 import {notify} from '../../../sdk/plugin/ui.js';
 import {mobileHost,openMobileLink,renderMobileDocument,releaseMobileDocument} from './mobile';
@@ -74,6 +75,10 @@ async function documentFor(view:NativeView,signal:AbortSignal){
     return()=>listeners.delete(handler);
    }
   });
+  const reportFailure=()=>globalThis.reeflatView.send('reeflat-runtime-failed');
+  addEventListener('load',()=>globalThis.reeflatView.send('reeflat-mounted'),{once:true});
+  addEventListener('error',reportFailure);
+  addEventListener('unhandledrejection',reportFailure);
   addEventListener('message',event=>{
    if(event.source!==parent||event.data!=='reeflat-connect'||port||!event.ports[0])return;
    port=event.ports[0];port.onmessage=event=>emit(event.data);
@@ -87,14 +92,22 @@ async function documentFor(view:NativeView,signal:AbortSignal){
  return '<!doctype html>'+document.documentElement.outerHTML;
 }
 
-export function BrowserPluginView({view,locale,visible}:{view:NativeView;locale:'zh'|'en';visible:boolean}){
+export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:NativeView;locale:'zh'|'en';visible:boolean}){
  const frame=useRef<HTMLIFrameElement>(null),[document,setDocument]=useState(''),[failed,setFailed]=useState(false),menu=useContextMenu(),latest=useRef(view),localeRef=useRef(locale),menuRef=useRef(menu);latest.current=view;localeRef.current=locale;menuRef.current=menu;
+ const complete=useRef<(()=>void)|undefined>(undefined);
  const publishState=useRef<(()=>void)|null>(null),updatePresentation=useRef<(()=>void)|null>(null),showing=useRef(visible);
  useLayoutEffect(()=>{showing.current=visible;if(visible)updatePresentation.current?.();},[visible]);
- useEffect(()=>{const controller=new AbortController();setFailed(false);setDocument('');void documentFor(view,controller.signal).then(value=>{if(!controller.signal.aborted)setDocument(value);}).catch(()=>{if(!controller.signal.aborted)setFailed(true);});return()=>controller.abort();},[view.surfaceId,view.generation]);
+ useEffect(()=>{
+  const controller=new AbortController();
+  setFailed(false);setDocument('');
+  complete.current=trackExtensionLoad(()=>{controller.abort();setFailed(true);isolateExtension(row,'extension_timeout');});
+  void documentFor(view,controller.signal).then(value=>{if(!controller.signal.aborted)setDocument(value);}).catch(()=>{if(!controller.signal.aborted)setFailed(true);});
+  return()=>{complete.current?.();controller.abort();};
+ },[view.surfaceId,view.generation]);
+ useEffect(()=>{if(failed){complete.current?.();isolateExtension(row,'load_failed');}},[failed]);
  useLayoutEffect(()=>{
   const conflictLifetime=new AbortController();let conflictPending=false;
-  let port:MessagePort|undefined,sequence=0,pending=0,closed=false,menuPending=false;let menuTimer:ReturnType<typeof setTimeout>|undefined;const handshake=document?setTimeout(()=>{if(!port)setFailed(true);},15000):undefined;const notices=new Map<string,ReturnType<typeof notify>>(),iconResources=new Map<string,{mime:string;bytes:Uint8Array}>();let iconSelection='',iconBytes=0;
+  let port:MessagePort|undefined,sequence=0,pending=0,closed=false,menuPending=false;let menuTimer:ReturnType<typeof setTimeout>|undefined;const notices=new Map<string,ReturnType<typeof notify>>(),iconResources=new Map<string,{mime:string;bytes:Uint8Array}>();let iconSelection='',iconBytes=0;
   const send=(value:unknown)=>{const text=JSON.stringify(value);if(!closed&&bounded(text,viewFrameBudget))port?.postMessage(text);};
   let appearance=showing.current?browserPresentation():emptyBrowserPresentation;
   const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
@@ -148,9 +161,19 @@ export function BrowserPluginView({view,locale,visible}:{view:NativeView;locale:
     else {const result={requestId,result:reply.result??null};if(bounded(JSON.stringify(result),viewFrameBudget))send(result);else send({requestId,error:writing?'plugin_outcome_unknown':'body_too_large',...(writing?{outcome:'unknown'}:{})});}
    }catch{send({requestId,error:writing?'plugin_outcome_unknown':'view_unavailable',...(writing?{outcome:'unknown'}:{})});}finally{pending--;}
   };
-  const connect=(event:MessageEvent)=>{if(event.source!==frame.current?.contentWindow||event.origin!=='null'||event.ports.length||event.data!=='reeflat-ready'||port)return;clearTimeout(handshake);const channel=new MessageChannel();port=channel.port1;port.onmessage=event=>void receive(event.data);frame.current.contentWindow!.postMessage('reeflat-connect','*',[channel.port2]);publish();};
+  const connect=(event:MessageEvent)=>{
+   if(event.source!==frame.current?.contentWindow||event.origin!=='null'||event.ports.length||event.data!=='reeflat-ready'||port)return;
+   const channel=new MessageChannel();port=channel.port1;
+   port.onmessage=event=>{
+    if(closed)return;
+    if(event.data==='reeflat-mounted')complete.current?.();
+    else if(event.data==='reeflat-runtime-failed')isolateExtension(row,'runtime_failed');
+    else void receive(event.data);
+   };
+   frame.current.contentWindow!.postMessage('reeflat-connect','*',[channel.port2]);publish();
+  };
   window.addEventListener('message',connect);const off=onBrowserPresentation(refreshAppearance);
-  return()=>{closed=true;conflictLifetime.abort();publishState.current=null;updatePresentation.current=null;clearTimeout(handshake);clearTimeout(menuTimer);if(menuPending)menuRef.current.close();window.removeEventListener('message',connect);off();port?.close();for(const notice of notices.values())notice.close();};
+  return()=>{closed=true;conflictLifetime.abort();publishState.current=null;updatePresentation.current=null;clearTimeout(menuTimer);if(menuPending)menuRef.current.close();window.removeEventListener('message',connect);off();port?.close();for(const notice of notices.values())notice.close();};
  },[view.surfaceId,view.generation,document]);
  useEffect(()=>publishState.current?.(),[view.contentRevision,view.readOnly]);
  useLayoutEffect(()=>{if(visible)publishState.current?.();},[locale,visible]);

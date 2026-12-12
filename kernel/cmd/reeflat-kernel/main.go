@@ -306,11 +306,33 @@ func run() error {
 	if !slices.Contains(contract.Backends, *backend) {
 		return errors.New("invalid backend")
 	}
-	catalogHost, err = catalog.NewWithAccount(platform.WithBackend(context.Background(), *backend), root, device, system, secrets, accountClient, builtin.Available()...)
+	launch := platform.WithBackend(context.Background(), *backend)
+	var immediate []*contract.PackageEnvelope
+	managedLaunch := ordinary && !*readOnly
+	if managedLaunch {
+		markerDirectory := *installationDirectory
+		if markerDirectory == "" {
+			markerDirectory = filepath.Join(*directory, "database")
+		}
+		launch = catalog.WithLaunchSafety(launch, markerDirectory, root)
+	} else {
+		immediate = builtin.Available()
+	}
+	catalogHost, err = catalog.NewWithAccount(launch, root, device, system, secrets, accountClient, immediate...)
 	if err != nil {
 		return err
 	}
 	defer catalogHost.Close()
+	if managedLaunch {
+		catalogHost.SetBuiltinLoader(builtin.Available)
+		if !*useBridge {
+			serviceLife, stopService := context.WithCancel(launch)
+			defer stopService()
+			if err := catalogHost.StartHeadless(serviceLife); err != nil {
+				return err
+			}
+		}
+	}
 	catalogHost.ConfigureOutbound(*installationDirectory, platform.SystemNetworkProxy())
 	if bridge != nil {
 		if *initialNotificationPolicy != "" {
@@ -345,7 +367,9 @@ func run() error {
 		}
 		options.CancelSync = catalogHost.CancelSyncTransfers
 		options.CancelEvents = catalogHost.CloseSubscriptions
-		return listenHTTP(newHTTPServer(options))
+		err = listenHTTP(newHTTPServer(options))
+		catalogHost.FinishLaunch(err == nil)
+		return err
 	}
 	root.TrackWrites()
 	handle := func(ctx context.Context, source []byte) broker.Response {
@@ -364,6 +388,7 @@ func run() error {
 		beforeDrain = append([]func(){service.close}, beforeDrain...)
 	}
 	err = serveWithSystem(ctx, os.Stdin, os.Stdout, handle, bridge, beforeDrain...)
+	catalogHost.FinishLaunch(err == nil && (bridge == nil || bridge.cleanExit))
 	catalogHost.Close()
 	err = errors.Join(err, root.Close())
 	if ordinary && *useBridge {

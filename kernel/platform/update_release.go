@@ -11,11 +11,12 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
 const GitHubRelease = "https://github.com/Glaube-TY/Reeflat/releases"
@@ -33,7 +34,6 @@ var releaseFeeds = map[string][2]string{
 }
 
 var releaseSources = [2]string{"r2", "github"}
-var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-rc\.([1-9][0-9]{0,8}))?$`)
 var releaseCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var releaseDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -62,44 +62,15 @@ func validReleaseArtifact(value releaseArtifact, expected string) bool {
 }
 
 func releaseChannel(version string) string {
-	parts := releaseVersion.FindStringSubmatch(version)
-	if parts == nil {
-		return ""
-	}
-	if parts[4] != "" {
-		return "preview"
-	}
-	return "stable"
+	return contract.ReleaseChannel(version)
 }
 
 func CompareReleaseVersions(left, right string) (int, bool) {
-	leftMatch, rightMatch := releaseVersion.FindStringSubmatch(left), releaseVersion.FindStringSubmatch(right)
-	if leftMatch == nil || rightMatch == nil {
-		return 0, false
-	}
-	for _, index := range []int{1, 2, 3, 5} {
-		first, _ := strconv.Atoi(leftMatch[index])
-		second, _ := strconv.Atoi(rightMatch[index])
-		if index == 5 {
-			if first == 0 {
-				first = 1000000000
-			}
-			if second == 0 {
-				second = 1000000000
-			}
-		}
-		if first < second {
-			return -1, true
-		}
-		if first > second {
-			return 1, true
-		}
-	}
-	return 0, true
+	return contract.CompareReleaseVersions(left, right)
 }
 
 func ReleaseAsset(source, version, platform string) string {
-	if !releaseVersion.MatchString(version) {
+	if releaseChannel(version) == "" {
 		return ""
 	}
 	var name string

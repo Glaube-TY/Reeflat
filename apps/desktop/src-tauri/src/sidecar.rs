@@ -369,7 +369,10 @@ impl Sidecar {
             "platform.views.invoke" | "platform.views.menu.invoke" => 135,
             "native.programs.choose" | "native.resources.choose" | "native.resources.menu" => 125,
             "platform.storage.describe" | "platform.backup.recover" => 900,
-            "platform.workspaces.read" | "platform.backup.snapshots" => 60,
+            "platform.workspaces.read"
+            | "platform.backup.snapshots"
+            | "platform.safety.heartbeat"
+            | "platform.safety.change" => 60,
             _ => 15,
         };
         match timeout(Duration::from_secs(duration), response).await {
@@ -412,6 +415,9 @@ impl Sidecar {
     pub fn shutdown_clean(&self, require_root: bool) -> io::Result<()> {
         let mut gate = self.state.gate.lock().unwrap();
         gate.accepting = false;
+        if require_root {
+            gate.send(&json!({"format":1,"nativeExit":true}));
+        }
         gate.writes.take();
         drop(gate);
         if !self.child.wait(Duration::from_secs(50))? || self.child.exit_code()? != 0 {

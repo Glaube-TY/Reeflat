@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Glaube-TY/Reeflat/kernel/catalog"
@@ -62,7 +65,13 @@ func serveHostedDocker(directory, installationDirectory, address, webDirectory, 
 	defer runtime.Close()
 	options.Handle = runtime.Handle
 	options.CancelSync = runtime.StopServing
-	return listen(newHTTPServer(options))
+	server := newHTTPServer(options)
+	var ready sync.Once
+	server.BaseContext = func(net.Listener) context.Context {
+		ready.Do(runtime.ServiceReady)
+		return context.Background()
+	}
+	return listen(server)
 }
 
 func dockerHubEndpoint(certificatePath string, listeners ...string) (string, string) {

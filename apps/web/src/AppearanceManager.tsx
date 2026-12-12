@@ -1,12 +1,15 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useEffect,useRef,useState} from 'react';
 import {confirm} from '../../../sdk/plugin/ui.js';
-import {nativeInvoke,readPlugins,type PluginRow} from './native';
+import {nativeInvoke,type PluginRow} from './native';
 import {PackageInstaller,type PackagePicker} from './PackageInstaller';
 import {defaultTheme,Icon} from './appearance';
 import {browserAppearanceResource} from './browser-appearance';
 import {resourceData} from './browser-resources';
 import {ExtensionCard} from './ExtensionCard';
+import {extensionCompatibility} from './extension-compatibility';
+import themeManifest from '../../../themes/kestrel-web/plugin.json' with {type:'json'};
+import iconsManifest from '../../../themes/reeflat-icons/plugin.json' with {type:'json'};
 
 const defaultSwatches=[
  'var(--rf-p-light-surface)',
@@ -20,14 +23,14 @@ function AppearanceIcon({row,path}:{row:PluginRow;path:string}){
  return source?<img src={source} width="24" height="24" alt="" onError={()=>setSource('')}/>:<Icon name="reeflat-icons"/>;
 }
 
-export function AppearanceManager({kind,active,locale,selected,blocked,loading,failed,onRecords,onSelect}:{kind:'theme'|'icons';active:boolean;locale:'zh'|'en';selected:string;blocked:boolean;loading:boolean;failed:boolean;onRecords:(rows:PluginRow[])=>void;onSelect:(key:string)=>Promise<boolean>}){
- const [rows,setRows]=useState<PluginRow[]>([]),[working,setBusy]=useState(false),[query,setQuery]=useState(''),[error,setError]=useState(''),[loaded,setLoaded]=useState(false);
+export function AppearanceManager({kind,active,locale,selected,blocked,loading,failed,rows,refresh,onSelect}:{kind:'theme'|'icons';active:boolean;locale:'zh'|'en';selected:string;blocked:boolean;loading:boolean;failed:boolean;rows:PluginRow[];refresh:()=>Promise<void>;onSelect:(key:string)=>Promise<boolean>}){
+ const [working,setBusy]=useState(false),[query,setQuery]=useState(''),[error,setError]=useState('');
  const installer=useRef<PackagePicker>(null),zh=locale==='zh',busy=blocked||working;
  const title=kind==='theme'?(translate(zh, "settings.themes")):(translate(zh, "settings.icons")),label=kind==='theme'?(translate(zh, "settings.theme")):(translate(zh, "settings.iconPack"));
- const refresh=async()=>{const all=await readPlugins();setRows(all.filter(row=>row.kind===kind&&row.installed));setLoaded(true);onRecords(all);};
+ const manifest=kind==='theme'?themeManifest:iconsManifest,defaultBlocked=!!extensionCompatibility(manifest);
  useEffect(()=>{if(active)void refresh().catch(()=>setError(translate(zh, "settings.cannotReadExtensionsReopenThisPage")));},[active]);
  const use=async(row?:PluginRow)=>{
-  if(busy)return;setBusy(true);setError('');
+  if(busy||(row?!!row.issue:defaultBlocked))return;setBusy(true);setError('');
   try{if(row&&!row.enabled){await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:true});await refresh();}await onSelect(row?.key??defaultTheme);}
   catch{setError(translate(zh, "settings.changeUnconfirmedReopenThisPageToCheck"));}
   finally{setBusy(false);}
@@ -38,9 +41,9 @@ export function AppearanceManager({kind,active,locale,selected,blocked,loading,f
   catch{setError(translate(zh, "settings.uninstallUnconfirmedReopenThisPageToCheck"));}
   finally{setBusy(false);}
  };
- const available=rows.filter(row=>(row.name[locale]+' '+(row.description?.[locale]??'')).toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+ const available=rows.filter(row=>row.kind===kind&&row.installed&&(row.key+' '+row.name[locale]+' '+(row.description?.[locale]??'')).toLocaleLowerCase().includes(query.toLocaleLowerCase()));
  const state=(key:string,ready=true)=>selected===key&&ready?(translate(zh, "settings.inUse")):(translate(zh, "settings.use"));
- const usingDefault=selected===defaultTheme;
+ const usingDefault=selected===defaultTheme&&!defaultBlocked;
  const defaultName=kind==='icons'?(translate(zh, "settings.reeflatLinear")):(translate(zh, "settings.reeflatDefaultSlate"));
  const description=kind==='icons'?(translate(zh, "settings.linearIconsForTheWorkbenchSettingsAndBuilt")):(translate(zh, "settings.coolStonePaperWhiteAndSlateCobalt"));
  const showDefault=(defaultName+' '+description).toLocaleLowerCase().includes(query.toLocaleLowerCase());
@@ -51,18 +54,17 @@ export function AppearanceManager({kind,active,locale,selected,blocked,loading,f
   </div>
   <PackageInstaller ref={installer} kind={kind} locale={locale} busy={busy} setBusy={setBusy} onInstalled={refresh}/>
   {error&&<div data-rf-part="settings-feedback"><p role="alert">{error}</p></div>}
-  {!loaded&&!error&&<p role="status">{translate(zh, "settings.loadingExtensions")}</p>}
   {loading&&<p role="status">{translate(zh, "settings.loading", [label])}</p>}
   {failed&&<div data-rf-part="settings-feedback"><p role="alert">{translate(zh, "settings.theIsUnavailableUsingTheDefaultYourSelection", [label])}</p></div>}
   <ul data-rf-part="extension-grid" aria-label={title}>
-   {showDefault&&<ExtensionCard name={defaultName} description={description} swatches={kind==='theme'?defaultSwatches:undefined} icon={<Icon name={kind==='icons'?'reeflat-icons':'reeflat-theme'} defaultOnly/>} locale={locale} status={translate(zh, "settings.builtIn")} current={usingDefault} controls={<button type="button"
+   {showDefault&&<ExtensionCard manifest={manifest} name={defaultName} description={description} swatches={kind==='theme'?defaultSwatches:undefined} icon={<Icon name={kind==='icons'?'reeflat-icons':'reeflat-theme'} defaultOnly/>} locale={locale} status={translate(zh, "settings.builtIn")} current={usingDefault} controls={<button type="button"
     data-rf-ui={usingDefault?'settings-pill':undefined} data-rf-tone={usingDefault?'info':undefined} data-rf-variant={usingDefault?'ghost':undefined}
-    disabled={busy||usingDefault} aria-pressed={usingDefault} onClick={()=>void use()}>{state(defaultTheme)}</button>}>
+    disabled={busy||usingDefault||defaultBlocked} aria-pressed={usingDefault} onClick={()=>void use()}>{state(defaultTheme,!defaultBlocked)}</button>}>
     {kind==='icons'&&<div data-rf-part="icon-pack-preview">{['settings','add','sidebar-collapse','notes','tasks','logo'].map(name=><Icon key={name} name={'reeflat-'+name} defaultOnly/>)}</div>}
    </ExtensionCard>}
    {available.map(row=>{
-    const ready=row.enabled&&row.registered,current=selected===row.key&&ready,issue=row.available===false?(translate(zh, "settings.unavailableHere")):row.syncError?(translate(zh, "settings.syncNeedsAttention")):undefined;
-    return <ExtensionCard key={row.installationId} row={row} name={row.name[locale]} description={row.description?.[locale]} icon={kind==='icons'&&ready&&row.appearance?.icons['reeflat-settings']?<AppearanceIcon row={row} path={row.appearance.icons['reeflat-settings']}/>:<Icon name={kind==='icons'?'reeflat-icons':'reeflat-theme'}/>} locale={locale} status={row.bundled?(translate(zh, "settings.builtIn")):row.version??''} issue={issue} current={current} controls={<>
+    const ready=row.enabled&&row.registered&&!row.issue&&row.available!==false,current=selected===row.key&&ready,issue=row.available===false?(translate(zh, "settings.unavailableHere")):row.syncError?(translate(zh, "settings.syncNeedsAttention")):undefined;
+    return <ExtensionCard key={row.key} row={row} name={row.name[locale]} description={row.description?.[locale]} icon={kind==='icons'&&ready&&row.appearance?.icons['reeflat-settings']?<AppearanceIcon row={row} path={row.appearance.icons['reeflat-settings']}/>:<Icon name={kind==='icons'?'reeflat-icons':'reeflat-theme'}/>} locale={locale} status={row.bundled?(translate(zh, "settings.builtIn")):row.version??''} issue={issue} current={current} controls={<>
      {!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy} aria-label={(translate(zh, "settings.update"))+row.name[locale]} title={translate(zh, "settings.update2")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button>
      <button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy} aria-label={(translate(zh, "settings.uninstall"))+row.name[locale]} title={translate(zh, "settings.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
      <button type="button"
@@ -71,6 +73,6 @@ export function AppearanceManager({kind,active,locale,selected,blocked,loading,f
     </>}/>;
    })}
   </ul>
-  {loaded&&!showDefault&&!available.length&&<p data-rf-ui="empty">{translate(locale, "settings.noMatchingExtensionsByKind", [zh?label:title.toLowerCase()])}</p>}
+  {!showDefault&&!available.length&&<p data-rf-ui="empty">{translate(locale, "settings.noMatchingExtensionsByKind", [zh?label:title.toLowerCase()])}</p>}
  </section>;
 }

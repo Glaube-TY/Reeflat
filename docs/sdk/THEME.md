@@ -4,6 +4,10 @@
 
 ## 契约
 
+内置和第三方外观都使用 `plugin.json`。清单采用 `format: 2` 和 `sdk: 1`。请显式填写 `"minAppVersion": "0.0.2"`。版本规则见[插件 SDK](../PLUGIN_SDK.md#作者声明文件)。静态包不保存插件数据，`dataSchemaVersion` 填 `null`。请将主题和图标分别打包。
+
+宿主会拦截缺失或非法的最低版本。软件版本过低时也会拦截。管理页保留安装记录。宿主回退到默认主题或默认图标。默认资源的清单分别位于 [kestrel-web](../../themes/kestrel-web/plugin.json) 和 [reeflat-icons](../../themes/reeflat-icons/plugin.json)。
+
 默认主题位于 themes/kestrel-web/；主题、图标包的实际清单及资源字段以当前声明、sdk/theme/index.d.ts、pack.mjs和宿主消费者为准。受控包使用统一安装身份和资源校验，不创建另一套注册库。
 
 主题可以控制宿主颜色、字体、间距、圆角、线条、阴影、布局与动效；公共变量和稳定部件是默认适配入口，不限制普通Web CSS的表达能力。插件仍负责自身布局，按需消费主题变量。

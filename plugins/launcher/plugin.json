@@ -1,6 +1,8 @@
 {
   "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
-  "format": 1,
+  "format": 2,
+  "minAppVersion": "0.0.2",
+  "dataSchemaVersion": 1,
   "key": "launcher",
   "sdk": 1,
   "description": {
