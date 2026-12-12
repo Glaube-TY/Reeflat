@@ -685,7 +685,7 @@ async fn spaces_action(
         Ok(false) => return accepted(json!({"focused":true})),
         Err(error) => return rejected(workspace_error(error.as_ref())),
     }
-    let Ok(kernel) = host.workspace_kernel(&path, selected) else {
+    let Ok(kernel) = host.workspace_kernel(&path, selected).await else {
         return rejected("workspace_unavailable");
     };
     let mut description = kernel.invoke("platform.storage.describe", json!({})).await;

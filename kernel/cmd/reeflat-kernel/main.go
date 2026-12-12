@@ -113,6 +113,7 @@ func run() error {
 	installationDirectory := flag.String("account-installation-dir", "", "private account installation directory")
 	create := flag.Bool("create", false, "initialize a new empty workspace")
 	autoCreate := flag.Bool("auto-create", false, "open a provisioned workspace; first use requires --create")
+	expectedSpace := flag.String("indexed-space", "", "workspace identity reported by the desktop index")
 	selection := flag.String("directory-selection", "", "explicit desktop folder selection")
 	owner := flag.String("fixture-owner", "", "trusted fixture caller binding; not a guest identity field")
 	readOnly := flag.Bool("read-only", false, "bind a read-only fixture caller")
@@ -259,7 +260,7 @@ func run() error {
 	}
 	var root *storage.Root
 	if ordinary {
-		root, err = openProductWorkspace(*directory, *installationDirectory, secrets, createMode, *selection != "", *useBridge && *desktopLocalAPI, pendingKey)
+		root, err = openProductWorkspace(*directory, *expectedSpace, secrets, createMode, *selection != "", *useBridge && *desktopLocalAPI, pendingKey)
 	} else {
 		plans, planErr := builtin.StoragePlans(builtin.Available()...)
 		if planErr != nil {

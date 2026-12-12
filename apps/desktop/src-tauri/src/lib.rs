@@ -392,13 +392,24 @@ impl Host {
         Ok(true)
     }
 
-    fn workspace_kernel(&self, root: &Path, selected: bool) -> io::Result<Arc<Sidecar>> {
+    async fn workspace_kernel(&self, root: &Path, selected: bool) -> io::Result<Arc<Sidecar>> {
+        let identity = self
+            .index
+            .invoke("platform.data-spaces.expected", json!({"path":root}))
+            .await;
+        let expected = match identity["result"].as_str() {
+            Some("") => "unregistered",
+            Some(id) => id,
+            None => return Err(io::Error::other("workspace_identity_lost")),
+        };
         let policy = self.policy.lock().unwrap().to_string();
         let mut arguments = vec![
             OsStr::new("--root"),
             root.as_os_str(),
             OsStr::new("--system-bridge"),
             OsStr::new("--desktop-http"),
+            OsStr::new("--indexed-space"),
+            OsStr::new(expected),
             OsStr::new("--account-installation-dir"),
             self.installation.profile.as_os_str(),
         ];
@@ -428,7 +439,7 @@ impl Host {
         }
         let kernel = match prepared {
             Some(kernel) => kernel,
-            None => self.workspace_kernel(&root, false)?,
+            None => tauri::async_runtime::block_on(self.workspace_kernel(&root, false))?,
         };
         let scope = self.add_window(app, root, kernel, startup, None)?;
         native::receive(self.clone(), scope.clone(), app.clone());

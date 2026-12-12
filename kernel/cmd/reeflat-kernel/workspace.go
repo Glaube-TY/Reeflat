@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 
@@ -34,19 +32,14 @@ func confirmWorkspace(reason string) bool {
 	return writer.Encode(map[string]any{"id": request.ID, "ok": true}) == nil
 }
 
-func openProductWorkspace(directory, profile string, secrets platform.SecretProtector, initialize, selected, desktop bool, key []byte) (*storage.Root, error) {
+func openProductWorkspace(directory, expected string, secrets platform.SecretProtector, initialize, selected, desktop bool, key []byte) (*storage.Root, error) {
 	intent := storage.WorkspaceIntent{Selected: selected, Initialize: initialize, ServerKey: key, Welcome: builtin.Included()}
 	if desktop {
-		if profile == "" {
+		if expected == "" {
 			return nil, storage.ErrIdentityLost
 		}
-		index, err := storage.OpenWorkspaceIndex(profile)
-		if err != nil {
-			return nil, err
-		}
-		intent.ExpectedID, err = index.ExpectedID(context.Background(), directory)
-		if err := errors.Join(err, index.Close()); err != nil {
-			return nil, err
+		if expected != "unregistered" {
+			intent.ExpectedID = expected
 		}
 		if selected {
 			intent.Confirm = confirmWorkspace

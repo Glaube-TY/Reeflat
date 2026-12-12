@@ -116,9 +116,9 @@ func serveWorkspaceIndex(directory string) error {
 	defer index.Close()
 	d := broker.NewDirectory()
 	definitions := []broker.Definition{}
-	for _, action := range []string{"list", "remember", "saved", "forget"} {
+	for _, action := range []string{"list", "expected", "remember", "saved", "forget"} {
 		effect := "write"
-		if action == "list" {
+		if action == "list" || action == "expected" {
 			effect = "read"
 		}
 		definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.data-spaces." + action, DomainOperationKey: effect}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
@@ -136,6 +136,8 @@ func serveWorkspaceIndex(directory string) error {
 					return nil, errors.New("invalid_argument")
 				}
 				return index.List(ctx)
+			case "expected":
+				return index.ExpectedID(ctx, args.Path)
 			case "remember":
 				return nil, index.Remember(ctx, args.Path, args.SpaceID)
 			case "saved":
