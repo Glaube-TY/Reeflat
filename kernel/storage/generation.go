@@ -39,12 +39,12 @@ func (r *Root) rememberGenerationFormat() error {
 		return nil
 	}
 	if _, err := r.dir.Lstat(generationFloor); errors.Is(err, os.ErrNotExist) {
-		return r.exclusiveWrite(generationFloor, []byte(rootFormat))
+		return r.exclusiveWrite(generationFloor, nil)
 	} else if err != nil {
 		return err
 	}
 	marker, err := r.read(generationFloor, 256)
-	if err != nil || string(marker) != rootFormat {
+	if err != nil || len(marker) != 0 && string(marker) != rootFormat {
 		return errors.Join(ErrGroupUnproven, err)
 	}
 	return nil
