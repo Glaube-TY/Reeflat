@@ -1,7 +1,7 @@
 {
   "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
   "format": 3,
-  "minAppVersion": "0.0.3",
+  "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "notes",
   "sdk": 2,

@@ -1,7 +1,7 @@
 {
   "environments": {"backends":["windows"],"frontends":["desktop"],"capabilities":["system.resources.read"]},
   "format": 3,
-  "minAppVersion": "0.0.3",
+  "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "files",
   "sdk": 2,

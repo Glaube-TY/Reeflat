@@ -18,7 +18,7 @@
     ]
   },
   "format": 3,
-  "minAppVersion": "0.0.3",
+  "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "tasks",
   "sdk": 2,
