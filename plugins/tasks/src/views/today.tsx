@@ -5,16 +5,23 @@ import {decodeTaskPage} from '../client';
 import {collectionWindow,localDay} from '../collections';
 
 export default function TodayTasks(props:SummaryViewProps){
- const {invoke,locale,visible,openDetail}=props,zh=locale==='zh';
- const [day,setDay]=useState(localDay);
+ const {invoke,locale,visible,available,openDetail}=props,zh=locale==='zh';
+ const [,setDay]=useState(localDay);
+ const day=localDay();
  useEffect(()=>{
-  if(!visible)return;
-  const refresh=()=>setDay(localDay());
+  if(!visible||!available)return;
+  let timer:number;
+  const refresh=()=>{
+   clearTimeout(timer);
+   if(document.hidden)return;
+   const now=new Date(),tomorrow=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);
+   setDay(localDay(now));
+   timer=window.setTimeout(refresh,tomorrow.getTime()-now.getTime()+20);
+  };
   refresh();
-  const now=new Date(),tomorrow=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);
-  const timer=window.setTimeout(refresh,tomorrow.getTime()-now.getTime()+20);
-  return()=>clearTimeout(timer);
- },[visible,day]);
+  document.addEventListener('visibilitychange',refresh);
+  return()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
+ },[visible,available]);
  const load=useCallback(async()=>{
   const now=new Date();
   const {items}=decodeTaskPage(await invoke('query',{collection:'today',...collectionWindow('today',now),sort:'due',limit:5}));

@@ -92,7 +92,8 @@ async function documentFor(view:NativeView,signal:AbortSignal){
  return '<!doctype html>'+document.documentElement.outerHTML;
 }
 
-export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:NativeView;locale:'zh'|'en';visible:boolean}){
+export function BrowserPluginView({row,view,locale,visible,size,onCardFailure}:{size?:'S'|'W';onCardFailure:()=>void;row:PluginRow;view:NativeView;locale:'zh'|'en';visible:boolean}){
+ const card=view.mount==='mobileBento';
  const frame=useRef<HTMLIFrameElement>(null),[document,setDocument]=useState(''),[failed,setFailed]=useState(false),menu=useContextMenu(),latest=useRef(view),localeRef=useRef(locale),menuRef=useRef(menu);latest.current=view;localeRef.current=locale;menuRef.current=menu;
  const complete=useRef<(()=>void)|undefined>(undefined);
  const publishState=useRef<(()=>void)|null>(null),updatePresentation=useRef<(()=>void)|null>(null),showing=useRef(visible);
@@ -100,17 +101,17 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
  useEffect(()=>{
   const controller=new AbortController();
   setFailed(false);setDocument('');
-  complete.current=trackExtensionLoad(()=>{controller.abort();setFailed(true);isolateExtension(row,'extension_timeout');});
+  complete.current=trackExtensionLoad(()=>{controller.abort();setFailed(true);if(!card)isolateExtension(row,'extension_timeout');});
   void documentFor(view,controller.signal).then(value=>{if(!controller.signal.aborted)setDocument(value);}).catch(()=>{if(!controller.signal.aborted)setFailed(true);});
   return()=>{complete.current?.();controller.abort();};
  },[view.surfaceId,view.generation]);
- useEffect(()=>{if(failed){complete.current?.();isolateExtension(row,'load_failed');}},[failed]);
+ useEffect(()=>{if(failed){complete.current?.();if(card)onCardFailure();else isolateExtension(row,'load_failed');}},[failed]);
  useLayoutEffect(()=>{
   const conflictLifetime=new AbortController();let conflictPending=false;
   let port:MessagePort|undefined,sequence=0,pending=0,closed=false,menuPending=false;let menuTimer:ReturnType<typeof setTimeout>|undefined;const notices=new Map<string,ReturnType<typeof notify>>(),iconResources=new Map<string,{mime:string;bytes:Uint8Array}>();let iconSelection='',iconBytes=0;
   const send=(value:unknown)=>{const text=JSON.stringify(value);if(!closed&&bounded(text,viewFrameBudget))port?.postMessage(text);};
   let appearance=showing.current?browserPresentation():emptyBrowserPresentation;
-  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,visible:showing.current,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
+  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,size,visible:showing.current,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
   const publish=()=>send({type:'view.state',result:state()});
   const refreshAppearance=()=>{
    const next=browserPresentation();
@@ -124,7 +125,8 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
    if(pending>=8){send({requestId,error:'limit_exceeded'});return;}pending++;
    try{
     const surfaceId=view.surfaceId,args=input.arguments;let reply:Reply|undefined;
-    if(input.operation==='view.describe'&&args===undefined)reply={ok:true,result:state()};
+    if(card&&['view.menu','view.notification','view.conflicts'].includes(String(input.operation))&&(!showing.current||window.document.activeElement!==frame.current||!navigator.userActivation.isActive))reply={ok:false,code:'view_unavailable'};
+    else if(input.operation==='view.describe'&&args===undefined)reply={ok:true,result:state()};
     else if(input.operation==='api.discover'&&args===undefined)reply=await hostInvoke('platform.views.discover',{surfaceId});
     else if(input.operation==='api.invoke'&&object(args)&&Object.keys(args).length===2&&typeof args.operationId==='string'&&Object.hasOwn(args,'input'))reply=await window.reeflat!.invoke('platform.views.invoke',{surfaceId,operationId:args.operationId,input:args.input});
     else if(input.operation==='view.conflicts'&&object(args)){
@@ -160,7 +162,7 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
      if(!opened.ok||!opened.result)reply=opened;else{const value=opened.result,rect=frame.current!.getBoundingClientRect();reply=await new Promise<Reply>(resolve=>{menuPending=true;let selected=false;const finish=(reply:Reply)=>{clearTimeout(menuTimer);menuPending=false;resolve(reply);};menuTimer=setTimeout(()=>menuRef.current.close(),55000);menuRef.current({x:rect.left+Math.max(0,Math.min(rect.width,args.x as number)),y:rect.top+Math.max(0,Math.min(rect.height,args.y as number)),returnFocus:frame.current!,label:translate(localeRef.current, "workbench.componentMenu"),actions:value.items.map(item=>({key:item.key,label:item.title[localeRef.current],group:item.group,disabled:item.disabled,run:()=>{selected=true;void hostInvoke('platform.views.menu.invoke',{surfaceId,id:value.id,key:item.key}).then(finish,()=>finish({ok:false,code:'plugin_outcome_unknown'}));}})),onDismiss:()=>{if(!selected)void hostInvoke('platform.views.menu.close',{surfaceId,id:value.id}).finally(()=>finish({ok:true,result:null}));}});});}
     }else reply={ok:false,code:'invalid_argument'};
     if(closed)return;
-    if(reply?.ok&&object(reply.result)&&reply.result.state==='client-required'&&typeof reply.result.uri==='string'&&view.clientCapabilities?.includes('system.links.open')){const url=new URL(reply.result.uri);if(!showing.current||!['https:','http:'].includes(url.protocol)||url.username||url.password||!navigator.userActivation.isActive)reply={ok:false,code:'plugin_ui_unavailable'};else{if(mobileHost)await openMobileLink(url.href);else window.open(url.href,'_blank','noopener,noreferrer');reply={ok:true,result:{state:'requested'}};}}
+    if(reply?.ok&&object(reply.result)&&reply.result.state==='client-required'&&typeof reply.result.uri==='string'&&view.clientCapabilities?.includes('system.links.open')){const url=new URL(reply.result.uri);if(card||!showing.current||!['https:','http:'].includes(url.protocol)||url.username||url.password||!navigator.userActivation.isActive)reply={ok:false,code:'plugin_ui_unavailable'};else{if(mobileHost)await openMobileLink(url.href);else window.open(url.href,'_blank','noopener,noreferrer');reply={ok:true,result:{state:'requested'}};}}
     if(!reply?.ok)send({requestId,error:reply?.code??'capability_unavailable',...(reply?.code==='unknown'||reply?.code==='plugin_outcome_unknown'?{outcome:'unknown'}:{})});
     else {const result={requestId,result:reply.result??null};if(bounded(JSON.stringify(result),viewFrameBudget))send(result);else send({requestId,error:writing?'plugin_outcome_unknown':'body_too_large',...(writing?{outcome:'unknown'}:{})});}
    }catch{send({requestId,error:writing?'plugin_outcome_unknown':'view_unavailable',...(writing?{outcome:'unknown'}:{})});}finally{pending--;}
@@ -171,7 +173,7 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
    port.onmessage=event=>{
     if(closed)return;
     if(event.data==='reeflat-mounted')complete.current?.();
-    else if(event.data==='reeflat-runtime-failed')isolateExtension(row,'runtime_failed');
+    else if(event.data==='reeflat-runtime-failed'){if(card)setFailed(true);else isolateExtension(row,'runtime_failed');}
     else void receive(event.data);
    };
    frame.current.contentWindow!.postMessage('reeflat-connect','*',[channel.port2]);publish();

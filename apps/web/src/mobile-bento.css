@@ -1,0 +1,18 @@
+[data-rf-part=mobile-bento] {
+ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:calc(var(--rf-space) * 3);
+}
+[data-rf-part=mobile-card] {
+ min-inline-size:0; block-size:158px; background:var(--rf-surface); overflow:hidden;
+ border-radius:var(--rf-mobile-card-radius); border:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);
+}
+[data-rf-part=mobile-card][data-size=W] {grid-column:1 / -1; block-size:206px}
+@container mobile-home (width < 316px) {
+ [data-rf-part=mobile-card] {grid-column:1 / -1}
+}
+[data-rf-part=mobile-card] > [data-rf-part=panel] {
+ display:block; block-size:100%; background:transparent; border:0; border-radius:0; box-shadow:none;
+}
+[data-rf-part=mobile-card] [data-rf-part=panel-title] {display:none}
+[data-rf-part=mobile-card] [data-rf-part=panel-content] {block-size:100%; min-block-size:0}
+[data-rf-part=mobile-card] :is([role=alert],[role=status]) {text-align:center; color:var(--rf-text-secondary)}
+[data-rf-part=mobile-card] :is([role=alert],[role=status]) button {min-block-size:48px}

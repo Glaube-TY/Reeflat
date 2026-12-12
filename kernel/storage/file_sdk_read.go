@@ -225,10 +225,16 @@ func (s *Session) RecentFiles(ctx context.Context, request RecentFileRequest) ([
 	return page.Items, err
 }
 
+type FileDisplayCursor struct {
+	At     string `json:"at,omitempty"`
+	FileID string `json:"fileId,omitempty"`
+}
+
 type FileDisplayFilter struct {
-	Title string `json:"title,omitempty"`
-	Tag   string `json:"tag,omitempty"`
-	MIME  string `json:"mime"`
+	Title     string             `json:"title,omitempty"`
+	Tag       string             `json:"tag,omitempty"`
+	MIME      string             `json:"mime"`
+	ScanAfter *FileDisplayCursor `json:"scanAfter,omitempty"`
 }
 
 type FilteredFileRequest struct {
@@ -248,7 +254,8 @@ func (s *Session) FilteredFileDisplays(ctx context.Context, request FilteredFile
 	}
 	filter := request.Filter
 	if filter.MIME == "" || len(filter.MIME) > 128 || len(filter.Title) > 640 || len(filter.Tag) > 256 ||
-		!utf8.ValidString(filter.Title) || !utf8.ValidString(filter.Tag) {
+		!utf8.ValidString(filter.Title) || !utf8.ValidString(filter.Tag) ||
+		filter.ScanAfter != nil && (request.Offset != 0 || request.AscendingWindow != 0) {
 		return FilteredFilePage{}, errors.New("invalid_argument")
 	}
 	request.IncludeDisplay = true
@@ -350,6 +357,16 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 			"(?='' OR EXISTS (SELECT 1 FROM json_each(" + payload + ",'$.tags') t WHERE t.type='text' AND t.value=?)))) "
 		args = append(args, filter.Title, filter.Tag, maxFileDisplayPayload, filter.Tag)
 	}
+	scanning := filter != nil && filter.ScanAfter != nil
+	if scanning && *filter.ScanAfter != (FileDisplayCursor{}) {
+		cursor := filter.ScanAfter
+		at, err := time.Parse(time.RFC3339, cursor.At)
+		if err != nil || at.Nanosecond() != 0 || at.UTC().Format(time.RFC3339) != cursor.At || !contract.IsID(cursor.FileID) {
+			return FilteredFilePage{}, errors.New("invalid_argument")
+		}
+		query += "AND (f." + column + ",f.file_id)<(?,?) "
+		args = append(args, at.Unix(), cursor.FileID)
+	}
 	query += "ORDER BY f." + column + " DESC,f.file_id DESC"
 	limit, offset := request.Limit, request.Offset
 	if matchDisplay {
@@ -398,10 +415,11 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 		entries = entries[min(request.Offset, len(entries)):min(request.Offset+request.Limit, len(entries))]
 	}
 	page.Items = entries
-	if len(misses) != 0 {
+	if len(misses) != 0 && !scanning {
 		page.Items = entries[:0]
 		entries = misses
 	}
+	missingIndex := 0
 	for i := range entries {
 		entry := &entries[i]
 		if request.IncludeDisplay {
@@ -413,6 +431,10 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 			entry.Source = &RecentFileSource{
 				VersionID: file.VersionID, ContentHash: file.ContentHash,
 				Revision: file.ExpectedRevision + 1, Display: s.readFileDisplay(ctx, file),
+			}
+			if scanning && missingIndex < len(misses) && misses[missingIndex].FileID == entry.FileID {
+				misses[missingIndex].Source = entry.Source
+				missingIndex++
 			}
 			continue
 		}

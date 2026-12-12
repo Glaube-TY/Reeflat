@@ -20,7 +20,7 @@ export default function FavoriteNotes(props:NoteSummaryProps){
  const {invoke,locale,openDetail,visible,version}=props,zh=locale==='zh';
  const {preferences,disabled,choose}=useNoteListPreferences(props,'favorite',defaults,readPreferences);
  const {sortBy,sortOrder}=preferences??defaults;
- const load=useCallback(async(_publish:unknown,signal:AbortSignal)=>{
+ const load=useCallback(async(signal:AbortSignal)=>{
   async function read(after:string|undefined,signal:AbortSignal):Promise<SummaryPage>{
    signal.throwIfAborted();
    const page=await invoke('favorites-page',{sortBy,sortOrder,...(after?{cursor:after}:{})}) as FavoritePage;
@@ -39,7 +39,7 @@ export default function FavoriteNotes(props:NoteSummaryProps){
   return read(undefined,signal);
  },[invoke,sortBy,sortOrder]);
  return <SummaryList {...props} labels={noteSummaryLabels(props.locale)} readOnly={false} visible={visible&&!!preferences} version={version+'/'+sortBy+'/'+sortOrder}
-  title={translate(zh, "notes.favoriteNotes")} empty={translate(zh, "notes.rightClickANoteInTheDocumentTree")}
+  title={translate(zh, "notes.favoriteNotes")} empty={props.openPrimary?translate(zh,"notes.noFavoriteNotes"):translate(zh, "notes.rightClickANoteInTheDocumentTree")}
   menu={dismiss=>[noteSortMenu(locale,fields,{sortBy,sortOrder},disabled,change=>choose(change,dismiss))]}
   load={load} onOpen={id=>openDetail('main','open-source-note',{id},true)}
   renderPreview={(item,protect,open)=><Suspense fallback={<p role="status">{translate(zh, "notes.loading2")}</p>}>

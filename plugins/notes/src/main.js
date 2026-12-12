@@ -645,33 +645,19 @@ registerView('recent');
 registerView('favorites');
 registerView('topic');
 const recentCounts=[5,10,15,20,50],recentFields=['updated','created'],favoriteFields=['favorited',...recentFields],sortOrders=['desc','asc'];
-async function displayNotes(files,repair=false){
- const missing=[];
- const items=await Promise.all(files.map(async ({fileId,versionId,contentHash,revision,display:cachedDisplay})=>{
-  let display=cachedDisplay;
-  if(repair||!display||!isDocumentIcon(display.icon)){
-   const cached=noteSummaries.get(fileId);
-   let value=cached?.value;
-   if(value?.versionId!==versionId||value.revision!==revision||cached.contentHash!==contentHash){
-    const header=await readNoteHeader(fileId,revision);
-    if(header.file.versionId!==versionId||header.file.contentHash!==contentHash)rejectOperation('conflict');
-    value=rememberSummary(header.file,header.fields);
-   }
-   display={title:value.title,icon:value.icon};
-   missing.push({fileId,versionId,contentHash,...display,tags:value.tags});
-  }
-  return {fileId,...display};
+async function displayNote({fileId,versionId,contentHash,revision,display},requireTags=false){
+ if(!requireTags&&typeof display?.title==='string'&&isDocumentIcon(display.icon))return display;
+ const cached=noteSummaries.get(fileId);
+ if(cached?.value.versionId===versionId&&cached.value.revision===revision&&cached.contentHash===contentHash)return cached.value;
+ const header=await readNoteHeader(fileId,revision);
+ if(header.file.revision!==revision||header.file.versionId!==versionId||header.file.contentHash!==contentHash)rejectOperation('conflict');
+ return rememberSummary(header.file,header.fields);
+}
+async function displayNotes(files){
+ return Promise.all(files.map(async file=>{
+  const {title,icon}=await displayNote(file);
+  return {fileId:file.fileId,title,icon};
  }));
- // An unavailable projection leaves verified summaries usable.
- if(missing.length){
-  const cache=async()=>{
-   if(utf8Length(JSON.stringify(missing))<14*1024)await cacheFileDisplays(missing);
-   else for(const item of missing)await cacheFileDisplays([item]);
-  };
-  if(repair)await cache();
-  else await cache().catch(()=>{});
- }
- return items;
 }
 async function recentNotes(options){
  const files=await recentFiles({pathPrefix:'docs',fileExtension:'md',...options,includeDisplay:true});
@@ -779,21 +765,54 @@ registerNotes('set-topic-preferences',async patch=>{
  if(Object.keys(before).every(key=>before[key]===next[key]))return before;
  return topicPreferences((await setViewState({...value,topic:next},state)).value);
 });
+const topicScans=new Map();
+const foldedTitle=value=>value.replace(/[A-Z]/g,letter=>letter.toLowerCase());
 registerNotes('topic-page',async input=>{
  const {offset,state,count=5,sortBy='updated',sortOrder='desc'}=input;
  if(!recentCounts.includes(count)||!recentFields.includes(sortBy)||!sortOrders.includes(sortOrder)||
     !Number.isInteger(offset)||offset<0||offset>=count||offset%5!==0||offset>0&&state===undefined)rejectOperation('invalid_argument');
  const {folder,keyword,tag}=topicFilters(input);
  if(!folder&&!keyword&&!tag)return {items:[],state:'unfiltered',pending:false};
- const page=await filteredFileDisplays({pathPrefix:folder?'docs/'+folder:'docs',fileExtension:'md',limit:5,offset,sortBy,
-  ascendingWindow:sortOrder==='asc'?count:0,filter:{title:keyword,tag,mime:'text/markdown'}});
- const snapshot=JSON.stringify([page.state,count,sortBy,sortOrder,folder,keyword,tag]);
- if(state!==undefined&&state!==snapshot)rejectOperation('conflict');
- if(page.missing.length){
-  await displayNotes(displaySources(page.missing),true);
-  return {items:[],state:snapshot,pending:true};
+ const request={pathPrefix:folder?'docs/'+folder:'docs',fileExtension:'md',limit:5,sortBy};
+ const filter={title:keyword,tag,mime:'text/markdown'};
+ const snapshot=version=>{
+  const key=JSON.stringify([version,count,sortBy,sortOrder,folder,keyword,tag]);
+  if(state!==undefined&&state!==key)rejectOperation('conflict');
+  return key;
+ };
+ if(!keyword&&!tag){
+  const page=await filteredFileDisplays({...request,offset,ascendingWindow:sortOrder==='asc'?count:0,filter});
+  return {state:snapshot(page.state),items:await datedNotes(page.items),pending:false};
  }
- return {items:await datedNotes(page.items),state:snapshot,pending:false};
+ const ascending=sortOrder==='asc',needed=ascending?count:offset+5;
+ let scan=topicScans.get(state);
+ if(state!==undefined&&!scan)rejectOperation('conflict');
+ if(!scan||!scan.done&&scan.items.length<needed){
+  const page=await filteredFileDisplays({...request,filter:{...filter,scanAfter:scan?.after??{}}});
+  const key=snapshot(page.state);
+  if(!scan&&topicScans.has(key))return topicResult(key,topicScans.get(key));
+  const missing=new Set(page.missing.map(row=>row.fileId));
+  const rows=await Promise.all(page.items.map(async({fileId,source,updatedAt,createdAt})=>{
+   const verify=missing.has(fileId);
+   const {title,icon,tags}=await displayNote({fileId,...source},verify);
+   if(verify&&(!foldedTitle(title).includes(foldedTitle(keyword))||tag&&!tags.includes(tag)))return null;
+   return {fileId,title,icon,updated:updatedAt,created:createdAt};
+  }));
+  const items=[...(scan?.items??[]),...rows.filter(Boolean)].slice(0,count);
+  const last=page.items[page.items.length-1];
+  scan={items,done:page.items.length<5||items.length===count,
+   after:last&&{at:sortBy==='created'?last.createdAt:last.updatedAt,fileId:last.fileId}};
+  topicScans.delete(key);
+  topicScans.set(key,scan);
+  if(topicScans.size>8)topicScans.delete(topicScans.keys().next().value);
+  return topicResult(key,scan);
+ }
+ return topicResult(snapshot((await listFiles({limit:1,fileExtension:'md'})).state),scan);
+ function topicResult(key,scan){
+  const pending=!scan.done&&scan.items.length<needed;
+  const ordered=ascending?pending?[]:scan.items.slice().reverse():scan.items;
+  return {items:ordered.slice(offset,offset+5),state:key,pending};
+ }
 });
 registerNotes('allocate',async()=>{const [noteId,requestId]=await Promise.all([newId(),newId()]);return {noteId,requestId};});
 registerNotes('create',createNote);

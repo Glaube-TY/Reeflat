@@ -108,8 +108,30 @@ func (b *Broker) current(ctx context.Context) error {
 	}
 	return contextCurrent(ctx)
 }
+
+type viewQueryKey struct{}
+
+func WithViewQuery(ctx context.Context) context.Context {
+	return context.WithValue(contract.WithReadOnly(ctx), viewQueryKey{}, true)
+}
+
+func viewQueryAllowed(id string) bool {
+	switch id {
+	case "ui.view.context", "ui.view.state.read", "identity.allocate", "system.status", "system.environment",
+		"data.get", "data.list", "config.read", "files.list", "files.lookup", "files.recent", "files.read", "files.read.chunk",
+		"files.search", "files.index.filtered", "files.index.branch", "files.index.references", "files.index.summaries",
+		"files.conflicts.list", "files.conflicts.versions", "files.conflicts.read", "files.conflicts.outcome",
+		"entities.list", "entities.resolve", "entities.describe", "api.discover", "api.invoke", "api.calendar.sources", "api.calendar.items":
+		return true
+	}
+	return false
+}
+
 func (b *Broker) allowed(ctx context.Context, descriptor Descriptor) bool {
 	if b.permit == nil || !b.permit(descriptor) || contract.IsReadOnly(ctx) && descriptor.DomainOperationKey == "write" {
+		return false
+	}
+	if descriptor.Provider == "" && ctx.Value(viewQueryKey{}) != nil && !viewQueryAllowed(descriptor.OperationID) {
 		return false
 	}
 	if transport := Transport(ctx); transport != "" && descriptor.Provider != "" && (descriptor.APIContractKey == "" || !slices.Contains(descriptor.Transports, transport)) {

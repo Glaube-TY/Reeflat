@@ -229,6 +229,9 @@ func (lease *ViewLease) Resource(ctx context.Context, name string) (string, []by
 	return contract.WebResourceMIME(name), content, nil
 }
 func (lease *ViewLease) context(ctx context.Context) context.Context {
+	return lease.interactionContext(lease.surface.queryContext(ctx))
+}
+func (lease *ViewLease) interactionContext(ctx context.Context) context.Context {
 	ctx = broker.WithTransport(ctx, "")
 	if lease.surface.readOnly {
 		ctx = contract.WithReadOnly(ctx)
@@ -284,6 +287,38 @@ func (h *Host) clientView(ctx context.Context, id string) (*ViewLease, error) {
 	}
 	lease.lastSeen.Store(time.Now().UnixNano())
 	return lease, nil
+}
+
+type viewInvocation struct {
+	SurfaceID   string          `json:"surfaceId"`
+	OperationID string          `json:"operationId"`
+	Input       json.RawMessage `json:"input"`
+}
+
+func (h *Host) invokeView(ctx context.Context, request viewInvocation, generation int64) (any, error) {
+	if request.Input == nil || !contract.IsID(request.SurfaceID) {
+		return nil, errors.New("invalid_argument")
+	}
+	lease, err := h.clientView(ctx, request.SurfaceID)
+	if err != nil {
+		return nil, err
+	}
+	source := lease.surface.source
+	key := source.record.Key()
+	operation, declared := source.declaration.Operation(strings.TrimPrefix(request.OperationID, key+"/"))
+	owned := declared && request.OperationID == operationID(key, operation.Key)
+	var value any
+	if generation != 0 {
+		if lease.generation != generation || lease.surface.identity.Mount() != "mobileBento" || lease.surface.readOnly ||
+			lease.declaration.Kind != "component" || source.record.Source() != storage.PluginBundled || !h.available(source.record) ||
+			!owned || !slices.Contains(lease.declaration.Operations, operation.Key) {
+			return nil, storage.ErrForbidden
+		}
+		value, err = lease.api().Invoke(lease.interactionContext(ctx), request.OperationID, request.Input)
+	} else {
+		value, err = lease.Invoke(ctx, request.OperationID, request.Input)
+	}
+	return broker.CallEffect{Value: value, MayWrite: owned && operation.DomainOperationKey == "write", Current: lease.surface.current}, err
 }
 
 func (h *Host) viewDefinitions() []broker.Definition {
@@ -401,23 +436,21 @@ func (h *Host) viewDefinitions() []broker.Definition {
 			return map[string]any{"mime": mime, "offset": request.Offset, "totalBytes": len(body), "nextOffset": next, "contentBase64": base64.StdEncoding.EncodeToString(body[request.Offset:end])}, nil
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.views.invoke", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-			var request struct {
-				SurfaceID   string          `json:"surfaceId"`
-				OperationID string          `json:"operationId"`
-				Input       json.RawMessage `json:"input"`
-			}
-			if contract.Decode(input, &request) != nil || request.Input == nil {
+			var request viewInvocation
+			if contract.Decode(input, &request) != nil {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.clientView(ctx, request.SurfaceID)
-			if err != nil {
-				return nil, err
+			return h.invokeView(ctx, request, 0)
+		}},
+		{Descriptor: broker.Descriptor{OperationID: "platform.views.interact", DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+			var request struct {
+				viewInvocation
+				Generation int64 `json:"generation"`
 			}
-			value, err := lease.Invoke(ctx, request.OperationID, request.Input)
-			key := lease.surface.source.record.Key()
-			operation, ok := lease.surface.source.declaration.Operation(strings.TrimPrefix(request.OperationID, key+"/"))
-			mayWrite := ok && request.OperationID == operationID(key, operation.Key) && operation.DomainOperationKey == "write"
-			return broker.CallEffect{Value: value, MayWrite: mayWrite, Current: lease.surface.current}, err
+			if contract.Decode(input, &request) != nil || request.Generation < 1 {
+				return nil, errors.New("invalid_argument")
+			}
+			return h.invokeView(ctx, request.viewInvocation, request.Generation)
 		}},
 	}...)
 }

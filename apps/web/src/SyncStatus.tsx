@@ -8,7 +8,7 @@ const metrics=['received','materialized','pendingMaterialization','conflicts','v
 type Progress=Record<typeof metrics[number],number>;
 type SyncStatus=Progress&{protocol:1|2;owners?:(Pick<Progress,'received'|'pendingMaterialization'|'conflicts'>&{key:string})[]};
 
-export function SyncOverview({context,locale,active}:{context:string;locale:'zh'|'en';active:boolean}){
+export function useSyncStatus(context:string,active:boolean){
  const [status,setStatus]=useState<SyncStatus>(),[failed,setFailed]=useState(false),[revision,setRevision]=useState(0);
  useEffect(()=>{
   if(!active)return;
@@ -27,8 +27,13 @@ export function SyncOverview({context,locale,active}:{context:string;locale:'zh'
   const timer=window.setInterval(()=>void refresh(),3000);
   return()=>{current=false;clearInterval(timer);};
  },[active,context,revision]);
- const owners=status?.owners?.filter(owner=>owner.pendingMaterialization||owner.conflicts);
  const retry=()=>setRevision(value=>value+1);
+ return {status,failed,retry};
+}
+
+export function SyncOverview({context,locale,active}:{context:string;locale:'zh'|'en';active:boolean}){
+ const {status,failed,retry}=useSyncStatus(context,active);
+ const owners=status?.owners?.filter(owner=>owner.pendingMaterialization||owner.conflicts);
  return <SettingsGroup title={translate(locale,'sync.overview')}>
   <div data-rf-part="setting-row" data-sync-protocol={status?.protocol}>
    {failed?<span role="alert">{translate(locale,'sync.statusUnavailable')}</span>:status?<strong>Sync v{status.protocol}</strong>:<span role="status">{translate(locale,'sync.loading')}</span>}

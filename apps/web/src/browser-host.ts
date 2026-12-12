@@ -108,7 +108,7 @@ if(inlineHost){
   }
  };
  const invoke=async<T,>(operationId:string,input:unknown):Promise<Reply<T>>=>{
-  const id=operationId==='platform.views.invoke'&&input&&typeof input==='object'&&'surfaceId' in input&&typeof input.surfaceId==='string'?input.surfaceId:undefined;
+  const id=(operationId==='platform.views.invoke'||operationId==='platform.views.interact')&&input&&typeof input==='object'&&'surfaceId' in input&&typeof input.surfaceId==='string'?input.surfaceId:undefined;
   if(id&&views.has(id)){pendingViews.set(id,(pendingViews.get(id)??0)+1);schedule(250);}
   try{
    const result=await hostInvoke<T>(operationId,input);

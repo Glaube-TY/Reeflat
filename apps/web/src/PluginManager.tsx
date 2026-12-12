@@ -6,6 +6,7 @@ import type {PanelDetailHandler} from '../../../sdk/plugin/browser.js';
 import {confirm,notify} from '../../../sdk/plugin/ui.js';
 import {nativeInvoke,isolateExtension,type NativeView,type PluginRow} from './native';
 import {extensionIssueMessage} from './extension-compatibility';
+import {reserveCardOpen} from './mobile-home';
 import {trackExtensionLoad} from './extension-loading';
 import {setInlineViewActivity} from './browser-host';
 import {mobileHost,saveMobileAttachment} from './mobile';
@@ -104,13 +105,13 @@ const panelRetirements=new Map<string,Promise<void>>();
 export class PanelErrorBoundary extends Component<{children:ReactNode;row?:PluginRow;label:string;retry:string;id:string},{failed:boolean}>{
  state={failed:false};
  static getDerivedStateFromError(){return {failed:true};}
- componentDidCatch(){if(this.props.row)isolateExtension(this.props.row,'runtime_failed');notify(this.props.label,{tone:'error',duration:4500,key:'panel-render-'+this.props.id});}
+ componentDidCatch(){if(!this.props.row)return;isolateExtension(this.props.row,'runtime_failed');notify(this.props.label,{tone:'error',duration:4500,key:'panel-render-'+this.props.id});}
  render(){return this.state.failed
   ? <div data-rf-ui="empty" role="status">{this.props.label}<button type="button" data-rf-variant="text" onClick={()=>this.setState({failed:false})}>{this.props.retry}</button></div>
   : this.props.children;}
 }
 
-export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard}:{active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:ViewEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
+export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard,openPrimary,size}:{size?:BuiltinProps['size'];openPrimary?:BuiltinProps['openPrimary'];active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:ViewEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
  const identity=viewIdentity(entry),mobile='mount' in entry,mount=mobile?entry.mount:'desktop';
  const workspaceId=mobile?undefined:entry.workspaceId,panelId=mobile?undefined:entry.panelId,cardId=mobile&&entry.mount==='mobileBento'?entry.cardId:undefined;
  const [view,setView]=useState<NativeView>(),[error,setError]=useState(false),[retry,setRetry]=useState(0);
@@ -124,10 +125,12 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
  const delayed=declaration?.kind==='component';
  const [shown,setShown]=useState(visible);
  useLayoutEffect(()=>{if(delayed&&visible&&!shown)setShown(true);},[delayed,visible,shown]);
- const mayOpen=mobile?active:!delayed||shown||visible;
+ const [deferred,setDeferred]=useState(false);
+ const mayOpen=mobile?active&&(!deferred||visible):!delayed||shown||visible;
  if(visible&&view)displayedRevision.current=view.contentRevision??0;
  useEffect(()=>{
   if(!Builtin||row?.issue)return;
+  if(cardId&&!visible){setRemoteRevision(value=>value+1);return;}
   const domains=entry.moduleKey==='calendar'?['calendar','tasks','journal']:[entry.moduleKey];
   return subscribeEntityChanges(domains,changes=>{
    if(visible){setEntityChanges(changes);setRemoteRevision(value=>value+1);return;}
@@ -154,33 +157,47 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    return ()=>{if(panelCreation.get(node)===handler)panelCreation.delete(node);};
   },
  }),[identity,registerGuard]);
- const invoke=useMemo<Invoke>(()=>async(operationId,input)=>{
+ const showing=useRef(visible);
+ showing.current=visible;
+ const operation=useCallback((generation?:number):Invoke=>async(operationId,input)=>{
   const surfaceId=lease.current;
-  if(!surfaceId)throw new OperationError('view_unavailable');
-  const result=await nativeInvoke('platform.views.invoke',{surfaceId,operationId:entry.moduleKey+'/'+operationId,input});
+  if(!surfaceId||generation&&!showing.current)throw new OperationError('view_unavailable');
+  const result=await nativeInvoke(generation?'platform.views.interact':'platform.views.invoke',{surfaceId,generation,operationId:entry.moduleKey+'/'+operationId,input});
   if(lease.current!==surfaceId)throw new OperationError('plugin_outcome_unknown');
   return result;
  },[entry.moduleKey]);
+ const invoke=useMemo(()=>operation(),[operation]);
+ const interact=useMemo(()=>cardId&&view?.generation?operation(view.generation):undefined,[cardId,view?.generation,operation]);
  useEffect(()=>{
   if(!mayOpen||!row?.enabled||!row.registered||row.available===false||!declaration||declaration.available===false){setView(undefined);return;}
   let mounted=true,id='';setError(false);
-  const complete=trackExtensionLoad(()=>{if(mounted){mounted=false;setError(true);isolateExtension(row,'extension_timeout');void close().catch(()=>{});}});
+  let finish:(()=>void)|undefined,release:(()=>void)|undefined;
+  const complete=()=>{finish?.();release?.();};
   const views=window.reeflat!.views;
   const loadBuiltin=builtinViews.get(entry.moduleKey+'/'+entry.viewKey);
-  const loading=row.trustedBuiltin&&declaration?.kind==='component'?loadBuiltin?.().catch(()=>undefined):undefined;
   const close=async()=>{
    if(!id)return;
    const surfaceId=id;id='';
    await views.close(surfaceId);
   };
   const opened=(panelRetirements.get(identity)??Promise.resolve()).then(async()=>{
+   if(cardId&&mounted)release=await reserveCardOpen();
    if(!mounted)return;
+   if(cardId&&!showing.current){setDeferred(true);return;}
+   setDeferred(false);
+   finish=trackExtensionLoad(()=>{
+    if(!mounted)return;
+    mounted=false;setError(true);release?.();
+    if(!cardId)isolateExtension(row,'extension_timeout');
+    void close().catch(()=>{});
+   });
+   const loading=row.trustedBuiltin&&declaration.kind==='component'?loadBuiltin?.().catch(()=>undefined):undefined;
    const response=await views.open({viewKey:entry.viewKey,mount,...(mobile?{pluginKey:entry.moduleKey,...(cardId?{cardId}:{})}:{key:entry.moduleKey,workspaceId,panelId})});
    if(!response.ok||!response.result){
     if(mounted){
      setError(true);
-     if(response.code==='deadline_exceeded')isolateExtension(row,'extension_timeout');
-     if(response.code==='load_failed')isolateExtension(row,'load_failed');
+     if(!cardId&&response.code==='deadline_exceeded')isolateExtension(row,'extension_timeout');
+     if(!cardId&&response.code==='load_failed')isolateExtension(row,'load_failed');
     }
     return;
    }
@@ -194,28 +211,28 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
     setBuiltin(()=>View);
    }
    lease.current=id;setView(response.result);
-  }).catch(async()=>{if(mounted){setError(true);isolateExtension(row,'load_failed');}await close().catch(()=>{});}).finally(complete);
+  }).catch(async()=>{if(mounted){setError(true);if(!cardId)isolateExtension(row,'load_failed');}await close().catch(()=>{});}).finally(complete);
   const off=views.onState(state=>{if(!mounted||state.surfaceId!==id)return;if(state.state==='closed'){id='';lease.current='';setView(undefined);setError(true);}else setView(previous=>previous&&state.sessionId===previous.sessionId&&state.generation===previous.generation?state:previous);});
   return()=>{
-   mounted=false;complete();off();lease.current='';setView(undefined);
+   mounted=false;finish?.();release?.();off();lease.current='';setView(undefined);
    const retiring=opened.then(close).catch(()=>{});
    panelRetirements.set(identity,retiring);
    void retiring.then(()=>{if(panelRetirements.get(identity)===retiring)panelRetirements.delete(identity);});
   };
  },[identity,mount,workspaceId,row?.context,row?.installationId,row?.revision,row?.enabled,row?.registered,row?.available,row?.trustedBuiltin,declaration?.available,declaration?.kind,mayOpen,retry]);
- useEffect(()=>{if(view?.surfaceId)setInlineViewActivity(view.surfaceId,active);},[view?.surfaceId,active]);
+ useEffect(()=>{if(view?.surfaceId)setInlineViewActivity(view.surfaceId,cardId?visible:active);},[view?.surfaceId,active,cardId,visible]);
  const unavailable=translate(zh, "workbench.unableToLoadThePanel");
  useEffect(()=>{
-  if(active&&error)notify(unavailable,{tone:'error',duration:4500,key:'panel-load-'+identity});
+  if(!cardId&&active&&error)notify(unavailable,{tone:'error',duration:4500,key:'panel-load-'+identity});
  },[active,error,unavailable,identity]);
  return <article ref={article} inert={editing} aria-hidden={editing||undefined} data-rf-part="panel" data-plugin-key={entry.moduleKey} data-panel-id={panelId} data-mobile-view={mobile?identity:undefined} data-surface-id={view?.surfaceId} data-view-generation={view?.generation} data-view-geometry={view?.kind==='web'?(showWebView?'applied':'hidden'):undefined}>
   <header data-rf-part="panel-title"><span>{declaration?.title[locale]??row?.name[locale]}</span></header>
   <div data-rf-part="panel-content">
    {Builtin&&active&&!row?.enabled&&<p role="status" data-rf-part="panel-unavailable">{translate(zh, "workbench.pluginDisabledInputKept")}</p>}
-   {Builtin&&active&&error&&!view&&<button type="button" data-rf-variant="text" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.reloadPanel")}</button>}
-   <PanelErrorBoundary row={row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={identity}>
+   {!cardId&&Builtin&&active&&error&&!view&&<button type="button" data-rf-variant="text" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.reloadPanel")}</button>}
+   <PanelErrorBoundary row={cardId?undefined:row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={identity}>
    {row?.issue?<p role="status" data-rf-part="panel-unavailable">{extensionIssueMessage(locale,row)}</p>
-   :Builtin?<Builtin invoke={invoke} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
+   :Builtin&&!(cardId&&error)?<Builtin invoke={invoke} interact={interact} openPrimary={openPrimary} size={size} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
      available={available} readOnly={readOnly} active={active} visible={visible} mobile={mobile}
      version={(view?.surfaceId??'')+'/'+(displayedRevision.current+remoteRevision)} openDetail={(viewKey,operation,input,focus)=>openDetail(entry,viewKey,operation,input,focus)}
      gettingStarted={entry.moduleKey==='welcome'?gettingStarted:undefined}
@@ -223,7 +240,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    :row?.available===false||declaration?.available===false?<p role="status">{translate(zh, "workbench.thisComponentIsUnavailableOnThisDeviceData")}</p>
    :row&&!row.enabled?<p>{row.installed===false?(translate(zh, "workbench.pluginUninstalledDataKept")):(translate(zh, "workbench.pluginDisabled"))}</p>
    :error?<p role="alert">{translate(zh, "workbench.theComponentIsUnavailable")}<button type="button" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.retry")}</button></p>
-   :view?.kind==='web'&&row?<BrowserPluginView key={view.surfaceId+'/'+view.generation} row={row} view={view} locale={locale} visible={showWebView}/>
+   :view?.kind==='web'&&row?<BrowserPluginView key={view.surfaceId+'/'+view.generation} row={row} view={view} locale={locale} visible={showWebView} size={size} onCardFailure={()=>setError(true)}/>
    :mayOpen?<p role="status">{translate(zh, "workbench.opening")}</p>:null}
    </PanelErrorBoundary>
   </div>

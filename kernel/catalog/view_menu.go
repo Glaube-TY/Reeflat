@@ -49,7 +49,7 @@ func (lease *ViewLease) OpenMenu(ctx context.Context, keys []string, input json.
 		}
 		selected[key] = true
 	}
-	available := lease.menuAPI().Discover(lease.context(ctx))
+	available := lease.menuAPI().Discover(lease.interactionContext(ctx))
 	id, err := contract.NewID()
 	if err != nil {
 		return ViewMenuDescription{}, err
@@ -91,7 +91,7 @@ func (lease *ViewLease) InvokeMenu(ctx context.Context, id, key string) (any, er
 			continue
 		}
 		operation, _ := lease.surface.source.declaration.Operation(declaration.OperationKey)
-		value, err := lease.menuAPI().Invoke(lease.context(ctx), operationID(lease.surface.source.record.Key(), operation.Key), menu.input)
+		value, err := lease.menuAPI().Invoke(lease.interactionContext(ctx), operationID(lease.surface.source.record.Key(), operation.Key), menu.input)
 		return broker.CallEffect{Value: map[string]any{"key": key, "result": value}, MayWrite: operation.DomainOperationKey == "write", Current: lease.surface.current}, err
 	}
 	return nil, errors.New("invalid_argument")

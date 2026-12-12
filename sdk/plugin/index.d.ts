@@ -432,7 +432,7 @@ export function recentFiles(options: {
 /** Requires files.own.search. Matches display title and exact tag within the own live path and MIME scope.
  * Populate missing projections for their returned source versions before retrying the same page. State identifies the file collection snapshot. */
 export function filteredFileDisplays(options:Parameters<typeof recentFiles>[0]&{
- filter:{title?:string;tag?:string;mime:string};
+ filter:{title?:string;tag?:string;mime:string;scanAfter?:{at?:never;fileId?:never}|{at:string;fileId:string}};
 }):Promise<{items:Awaited<ReturnType<typeof recentFiles>>;missing:Awaited<ReturnType<typeof recentFiles>>;state:string}>;
 /** Rebuildable display metadata for up to five current own versions, under files.own.search. */
 export function cacheFileDisplays(items:readonly (FileDisplaySource&FileDisplay&{fileId:string;tags?:readonly string[];branch?:{parentId:string;updated:string}})[]):Promise<void>;

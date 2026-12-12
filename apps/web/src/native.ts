@@ -151,6 +151,5 @@ export async function httpInvoke<T=unknown>(operationId:string,input:unknown,kee
 export async function hostInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false):Promise<Reply<T>>{
  if(tauriHost)return tauriInvoke<T>(operationId,input);
  const reply=await (mobileHost?mobileInvoke<T>(operationId,input):httpInvoke<T>(operationId,input,keepalive));
- if(reply.ok&&operationId==='platform.ui.mobile.write')window.dispatchEvent(new Event('reeflat-mobile-navigation'));
  return reply;
 }

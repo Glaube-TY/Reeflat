@@ -2,6 +2,7 @@ import {translate} from '../../i18n/messages.mts';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {OperationError,type Invoke} from '@reeflat/contracts';
 import {DocumentIcon} from '../../../sdk/plugin/emoji-react.js';
+import {Icon} from '../../../sdk/plugin/icons-react.js';
 import type {DocumentIconValue} from '../../../sdk/plugin/document-icon.js';
 import {useHoverPreview,type PreviewProtection} from '../../../sdk/plugin/hover-react';
 import {notify} from '../../../sdk/plugin/ui.js';
@@ -9,6 +10,9 @@ import {useContextMenu,type MenuAction} from '../../../sdk/plugin/menu-react';
 
 export interface SummaryViewProps {
  invoke:Invoke;
+ interact?:Invoke;
+ openPrimary?:()=>Promise<unknown>;
+ size?:'W'|'S';
  locale:'zh'|'en';
  visible:boolean;
  available:boolean;
@@ -19,9 +23,9 @@ export interface SummaryViewProps {
 export interface SummaryItem {id:string;title:string;detail?:string;icon?:DocumentIconValue;due?:'today'|'overdue'}
 export interface SummaryPage {items:SummaryItem[];next?:(signal:AbortSignal)=>Promise<SummaryPage>}
 
-export function SummaryList({title,locale,available,visible,readOnly,version,load,onOpen,empty,limit,menu,renderPreview,controls,queryScope,labels}:{
+export function SummaryList({title,locale,available,visible,readOnly,version,load,onOpen,openPrimary,empty,limit,menu,renderPreview,controls,queryScope,labels}:{
  title:string;locale:'zh'|'en';available:boolean;visible:boolean;readOnly:boolean;version:string;
- load:(publish:(items:SummaryItem[])=>void,signal:AbortSignal)=>Promise<SummaryItem[]|SummaryPage>;onOpen:(id:string)=>Promise<unknown>;empty:string;
+ load:(signal:AbortSignal)=>Promise<SummaryItem[]|SummaryPage>;onOpen:(id:string)=>Promise<unknown>;openPrimary?:SummaryViewProps['openPrimary'];empty:string;
  limit?:number;menu?:(dismissPreview:()=>Promise<boolean>)=>MenuAction[];
  controls?:ReactNode;queryScope?:string;
  labels?:{more:string;loadMoreFailed:string;previewOpenFailed:string};
@@ -31,8 +35,6 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
  const [readError,setReadError]=useState(false),[openError,setOpenError]=useState(''),[opening,setOpening]=useState(false);
  const contextMenu=useContextMenu(),menuScope=useRef<HTMLElement|null>(null),action=useRef(false),key=locale+'/'+version+'/'+attempt;
  const [next,setNext]=useState<SummaryPage['next']>(),[paging,setPaging]=useState(false),pageRequest=useRef<AbortController|undefined>(undefined);
- const loadedPages=useRef(1);
- useEffect(()=>{loadedPages.current=1;},[load]);
  const [shownScope,setShownScope]=useState(queryScope);
  const rows=shownScope!==queryScope?[]:limit===undefined?items:items.slice(0,limit);
  useEffect(()=>()=>pageRequest.current?.abort(),[available,visible,key]);
@@ -40,7 +42,7 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
   visible:visible&&available,
   selector:'button[data-rf-summary-item]',
   identify:anchor=>rows.find(item=>item.id===anchor.dataset.rfSummaryItem),
-  render:renderPreview?(item,protect)=>renderPreview(item,protect,open):undefined,
+  render:renderPreview&&!openPrimary?(item,protect)=>renderPreview(item,protect,open):undefined,
   contextMenuScope:menuScope,
  });
  useLayoutEffect(()=>{
@@ -64,20 +66,8 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
   if(!available||!visible||hover.active||loaded===key)return;
   const controller=new AbortController(),signal=controller.signal;
   setReadError(false);
-  void (async()=>{
-   const first=await load(value=>{
-    if(!signal.aborted){setItems(old=>shownScope!==queryScope||value.length>old.length?value:old);setShownScope(queryScope);}
-   },signal);
-   if(Array.isArray(first))return {items:first,next:undefined};
-   const items=[...first.items];
-   let next=first.next;
-   for(let index=1;index<loadedPages.current&&next;index++){
-    signal.throwIfAborted();
-    const page=await next(signal);
-    items.push(...page.items);next=page.next;
-   }
-   return {items,next};
-  })().then(page=>{
+  void load(signal).then(first=>{
+   const page=Array.isArray(first)?{items:first,next:undefined}:first;
    if(!signal.aborted){setItems(page.items);setShownScope(queryScope);setNext(()=>page.next);setLoaded(key);}
   },()=>{
    if(!signal.aborted)setReadError(true);
@@ -85,22 +75,26 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
   return()=>controller.abort();
  },[available,visible,hover.active,loaded,key,load,queryScope]);
  async function loadNext(){
-  if(!next||pageRequest.current||loaded!==key)return;
+  if(!available||!visible||!next||pageRequest.current||loaded!==key)return;
   const request=new AbortController(),signal=request.signal;
   pageRequest.current=request;setPaging(true);
   try{
    const page=await next(signal);
-   if(!signal.aborted){loadedPages.current++;setItems(items=>[...items,...page.items]);setNext(()=>page.next);}
+   if(!signal.aborted){setItems(items=>[...items,...page.items]);setNext(()=>page.next);}
   }catch(error){
    if(signal.aborted)return;
    if(error instanceof OperationError&&error.code==='conflict')setAttempt(value=>value+1);
    else notify(labels?.loadMoreFailed??translate(zh, "sdk.unableToLoad"),{key:'summary-next-page',tone:'error',duration:4500});
   }finally{pageRequest.current=undefined;setPaging(false);}
  }
- async function open(id:string){
-  if(action.current||readOnly)return;
+ async function open(id?:string){
+  if(!available||!visible||action.current||id!==undefined&&readOnly)return;
   action.current=true;setOpening(true);setOpenError('');
-  try{if(await hover.dismiss())await onOpen(id);}
+  try{
+   if(!await hover.dismiss())return;
+   if(id===undefined)await openPrimary?.();
+   else await onOpen(id);
+  }
   catch(error){
    if(error instanceof Error&&error.message==='main_view_required'){
     notify(translate(zh, "sdk.addTheMainPanelForThisPluginFirst"),{key:'summary-main-required',tone:'info'});
@@ -110,11 +104,19 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
   }finally{action.current=false;setOpening(false);}
  }
  return <>{available&&<section ref={hover.scope} {...hover.triggers} data-rf-ui="summary" aria-label={title} aria-busy={loaded!==key&&!readError||opening} tabIndex={menu?-1:undefined}>
-  <h2>{title}</h2>
+  {openPrimary?<header data-rf-part="summary-header">
+   <h2><button type="button" data-rf-variant="ghost" disabled={opening} onClick={()=>void open()}>{title}<Icon name="reeflat-chevron-right" size={16}/></button></h2>
+   {menu&&<button type="button" data-rf-variant="ghost" aria-label={translate(zh,'workbench.componentMenu')} aria-haspopup="menu" disabled={opening||!visible}
+    onClick={event=>{
+     const anchor=event.currentTarget,bounds=anchor.getBoundingClientRect();
+     contextMenu({label:title,x:bounds.left,y:bounds.bottom,anchor,returnFocus:anchor,actions:menu(hover.dismiss)});
+    }}><Icon name="reeflat-more" size={18}/></button>}
+  </header>:<h2>{title}</h2>}
+  <div data-rf-part="summary-content">
   {controls}
   {!!rows.length&&<ul>{rows.map(item=><li key={item.id}><button type="button" data-rf-variant="ghost" disabled={opening} aria-disabled={readOnly||undefined} tabIndex={readOnly?-1:undefined} title={item.title} onClick={()=>void open(item.id)}
-   data-rf-summary-item={renderPreview?item.id:undefined} aria-haspopup={renderPreview?'dialog':undefined}
-   aria-keyshortcuts={renderPreview?'Alt+ArrowDown':undefined} aria-controls={hover.active===item.id?hover.id:undefined}>
+   data-rf-summary-item={item.id} aria-haspopup={renderPreview&&!openPrimary?'dialog':undefined}
+   aria-keyshortcuts={renderPreview&&!openPrimary?'Alt+ArrowDown':undefined} aria-controls={hover.active===item.id?hover.id:undefined}>
    {item.icon!==undefined&&<DocumentIcon value={item.icon}/>}
    <span data-rf-part="summary-item-title">{item.title}</span>{item.detail&&<small data-rf-due={item.due}>{item.detail}</small>}
   </button></li>)}</ul>}
@@ -123,5 +125,6 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
   {next&&loaded===key&&<button type="button" data-rf-variant="text" disabled={paging} aria-busy={paging}
    onClick={()=>void loadNext()}>{labels?.more??translate(zh, "sdk.loadMore")}</button>}
   {openError&&<p role="status">{openError}</p>}
+  </div>
  </section>}{hover.layer}</>;
 }

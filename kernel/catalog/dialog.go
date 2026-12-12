@@ -91,7 +91,7 @@ func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity sto
 		return nil, err
 	}
 	life, cancel := context.WithCancel(source.life)
-	surface := &DialogSurface{clientID: client, frontend: frontend, source: source, identity: identity, readOnly: readOnly || identity.Mount() == "mobileBento", present: present, life: life, cancel: cancel}
+	surface := &DialogSurface{clientID: client, frontend: frontend, source: source, identity: identity, readOnly: readOnly, present: present, life: life, cancel: cancel}
 	attached := false
 	defer func() {
 		if !attached {
@@ -101,7 +101,7 @@ func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity sto
 	hub := h.background
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	if hub.closed || len(hub.surfaces) >= 16 {
+	if hub.closed || len(hub.surfaces) >= 16 || identity.Mount() == "mobileBento" && len(hub.surfaces) >= 15 {
 		return nil, errUIUnavailable
 	}
 	for existing := range hub.surfaces {
@@ -140,6 +140,12 @@ func (surface *DialogSurface) current(ctx context.Context) error {
 	}
 	return nil
 }
+func (surface *DialogSurface) queryContext(ctx context.Context) context.Context {
+	if surface.identity.Mount() == "mobileBento" {
+		return broker.WithViewQuery(ctx)
+	}
+	return ctx
+}
 func (surface *DialogSurface) Invoke(ctx context.Context, key string, input json.RawMessage) (any, error) {
 	if err := surface.current(ctx); err != nil {
 		return nil, err
@@ -147,7 +153,7 @@ func (surface *DialogSurface) Invoke(ctx context.Context, key string, input json
 	if surface.readOnly {
 		ctx = contract.WithReadOnly(ctx)
 	}
-	ctx = broker.WithCurrent(context.WithValue(ctx, dialogSurfaceKey{}, surface), surface.current)
+	ctx = broker.WithCurrent(context.WithValue(surface.queryContext(ctx), dialogSurfaceKey{}, surface), surface.current)
 	api := surface.source.host.directory.Bind(surface.source.session, func(d broker.Descriptor) bool { return d.Provider == surface.source.record.Key() })
 	return api.Invoke(ctx, operationID(surface.source.record.Key(), key), input)
 }
@@ -432,7 +438,7 @@ func (content *DialogContent) process() {
 	}
 }
 func (surface *DialogSurface) open(ctx context.Context, request json.RawMessage) (any, error) {
-	if surface.present == nil || surface.identity.Mount() == "mobileBento" {
+	if surface.present == nil || surface.identity.Mount() == "mobileBento" && surface.readOnly {
 		return nil, errUIUnavailable
 	}
 	source := surface.source

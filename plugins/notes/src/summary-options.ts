@@ -37,7 +37,7 @@ function matches<T extends object>(current:T,change:Partial<T>){
 }
 
 export function useNoteListPreferences<T extends object>(
- {invoke,locale,available,visible,readOnly,lifecycle}:NoteSummaryProps,
+ {invoke,interact,locale,available,visible,readOnly,lifecycle}:NoteSummaryProps,
  kind:'recent'|'favorite'|'topic',defaults:T,parse:(value:unknown)=>T,
 ){
  const [preferences,setPreferences]=useState<T>(),[saving,setSaving]=useState(false);
@@ -58,7 +58,7 @@ export function useNoteListPreferences<T extends object>(
   const task=(async()=>{
    try{
     if(!await dismiss())return false;
-    const saved=parse(await invoke('set-'+operation,change));
+    const saved=parse(await (interact??invoke)('set-'+operation,change));
     if(!matches(saved,change))throw Error('Note list preferences were not confirmed');
     setPreferences(saved);
     return true;

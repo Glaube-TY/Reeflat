@@ -187,6 +187,9 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "identity.allocate" || d.OperationID == "system.status" || d.OperationID == "system.environment" {
 			return manage
 		}
+		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" {
+			return manage && session == nil
+		}
 		if strings.HasPrefix(d.OperationID, "platform.safety.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
 			return manage && session == nil
 		}

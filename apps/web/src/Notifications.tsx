@@ -168,9 +168,11 @@ function useNotificationChanges(handler:()=>void){
  },[]);
 }
 
-export function NotificationCenterControl({locale,ready,compact=false,navigate}:{locale:Locale;ready:boolean;compact?:boolean;navigate:(route:NotificationRoute)=>Promise<void>}){
+export function NotificationCenterControl({locale,ready,compact=false,navigate,reveal}:{locale:Locale;ready:boolean;compact?:boolean;navigate:(route:NotificationRoute)=>Promise<void>;reveal?:()=>Promise<void>}){
  const [feed,setFeed]=useState<Page>(),[error,setError]=useState(false),[revision,retry]=useState(0),[refreshCount,refresh]=useState(0),[highlight,setHighlight]=useState('');
  const entry=useRef<HTMLSpanElement>(null),dialog=useRef<DialogControl>(null),language=useRef(locale),navigation=useRef(navigate);
+ const revealBell=useRef(reveal);
+ revealBell.current=reveal;
  language.current=locale;
  navigation.current=navigate;
  const action=useRef<(input:{jobId:string}|{token:string})=>Promise<void>>(async()=>{});
@@ -204,7 +206,8 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate}:
     }
    }
   }catch(cause){
-   if(compact&&!(cause instanceof Error&&cause.message==='protected_input'))showCenter.current?.();
+   if(cause instanceof Error&&cause.message==='protected_input')return;
+   if(compact)showCenter.current?.();
    notify(translate(language.current,'workbench.notificationTargetUnavailable'),{key:'reminder-target-unavailable'});
   }
  };
@@ -263,15 +266,20 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate}:
    if(!pending)return;
    const bell=entry.current?.querySelector('button');
    if(!bell||!canAnchorLayer(bell))return;
-   if(!bell.getClientRects().length){sidebarOpener()?.click();return;}
+   if(!bell.getClientRects().length){if(!revealBell.current)sidebarOpener()?.click();return;}
    pending=false;
    dialog.current?.open();
   };
-  showCenter.current=()=>{pending=true;open();};
+  showCenter.current=()=>{
+   pending=true;
+   if(revealBell.current&&!entry.current?.querySelector('button')?.getClientRects().length){
+    void revealBell.current().then(()=>requestAnimationFrame(open)).catch(()=>{pending=false;});
+   }else open();
+  };
   const unobserve=observeLayers(open);
   const activate=(token:string)=>void action.current({token});
   const stop=mobileHost?onMobileNotificationActivate(activate):window.reeflat?.notifications?.onActivate(activate);
-  return()=>{stop?.();unobserve();showCenter.current=null;};
+  return()=>{pending=false;stop?.();unobserve();showCenter.current=null;};
  },[ready]);
  const count=feed?.unreadCount??0;
  const label=translate(locale,'workbench.notifications')+(count?translate(locale,'workbench.unreadNotifications',[count]):'');

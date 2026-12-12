@@ -1,7 +1,7 @@
 import {translate} from '../../i18n/messages.mts';
 import {lazy,Suspense,useCallback,type ReactNode} from 'react';
-import {OperationError,isReeflatId} from '@reeflat/contracts';
-import {SummaryList,type SummaryItem} from '../../../../packages/ui/src/summary-react';
+import {isReeflatId} from '@reeflat/contracts';
+import {SummaryList,type SummaryPage} from '../../../../packages/ui/src/summary-react';
 import {isDocumentIcon,type DocumentIconValue} from '../../../../sdk/plugin/document-icon.js';
 import {noteSortMenu,noteSummaryLabels,sortOrders,useNoteListPreferences,type NoteSummaryProps,type NoteSortOrder} from '../summary-options';
 
@@ -33,40 +33,28 @@ export function DatedNotes({preferences,disabled,choose,filters,controls,openFil
  const {folder='',keyword='',tag=''}=filters??{};
  const topic=filters!==undefined,configured=!!(folder||keyword||tag);
  const scope=topic?JSON.stringify([folder,keyword,tag]):undefined;
- const load=useCallback(async(publish:(items:SummaryItem[])=>void,signal:AbortSignal)=>{
+ const load=useCallback(async(signal:AbortSignal)=>{
   if(topic&&!configured)return [];
   const time=new Intl.DateTimeFormat(locale==='zh'?'zh-CN':'en',{month:'short',day:'numeric'});
-  for(let attempt=0;;attempt++){
-   const items:SummaryItem[]=[],seen=new Set<string>();
-   let state:string|undefined;
-   try{
-    for(let offset=0;offset<limit;offset+=5){
-     signal.throwIfAborted();
-     const order={offset,count:limit,sortBy,sortOrder};
-     let page;
-     do{
-      signal.throwIfAborted();
-      page=await invoke(topic?'topic-page':'recent-page',{
-       ...order,...(topic?{folder,keyword,tag}:{}),...(state===undefined?{}:{state}),
-      }) as {items:RecentRow[];state:string;pending?:boolean};
-      signal.throwIfAborted();
-      if(!Array.isArray(page?.items)||page.items.length>5||typeof page.state!=='string'||!page.state||page.state.length>4096||
-         state!==undefined&&state!==page.state||topic&&typeof page.pending!=='boolean')throw Error('Invalid notes page');
-      state=page.state;
-     }while(page.pending);
-     for(const row of page.items){
-      if(!isReeflatId(row?.fileId)||seen.has(row.fileId)||typeof row.title!=='string'||!isDocumentIcon(row.icon)||!Number.isFinite(Date.parse(row[sortBy])))throw Error('Invalid recent note');
-      seen.add(row.fileId);
-      items.push({id:row.fileId,title:row.title,icon:row.icon,detail:time.format(new Date(row[sortBy]))});
-     }
-     if(page.items.length<5||items.length===limit)return items;
-     publish(items.slice());
-    }
-    return items;
-   }catch(error){
-    if(signal.aborted||attempt>0||!(error instanceof OperationError)||error.code!=='conflict')throw error;
-   }
+  const seen=new Set<string>();
+  async function read(signal:AbortSignal,offset:number,state?:string,shown=0):Promise<SummaryPage>{
+   signal.throwIfAborted();
+   const page=await invoke(topic?'topic-page':'recent-page',{
+    offset,count:limit,sortBy,sortOrder,...(topic?{folder,keyword,tag}:{}),...(state===undefined?{}:{state}),
+   }) as {items:RecentRow[];state:string;pending?:boolean};
+   signal.throwIfAborted();
+   if(!Array.isArray(page?.items)||page.items.length>5||page.items.length<shown||typeof page.state!=='string'||!page.state||page.state.length>4096||
+      state!==undefined&&state!==page.state||topic&&typeof page.pending!=='boolean')throw Error('Invalid notes page');
+   const items=page.items.slice(shown).map(row=>{
+    if(!isReeflatId(row?.fileId)||seen.has(row.fileId)||typeof row.title!=='string'||!isDocumentIcon(row.icon)||!Number.isFinite(Date.parse(row[sortBy])))throw Error('Invalid recent note');
+    seen.add(row.fileId);
+    return {id:row.fileId,title:row.title,icon:row.icon,detail:time.format(new Date(row[sortBy]))};
+   });
+   const next=page.pending?offset:offset+5;
+   return {items,next:page.pending||page.items.length===5&&next<limit?
+    signal=>read(signal,next,page.state,page.pending?page.items.length:0):undefined};
   }
+  return read(signal,0);
  },[invoke,limit,locale,sortBy,sortOrder,topic,configured,folder,keyword,tag]);
  const title=topic?(translate(zh, "notes.topicNotes")):(translate(zh, "notes.recentNotes"));
  const empty=topic?(configured?(translate(zh, "notes.noMatchingNotes")):(translate(zh, "notes.setFiltersToShowNotes"))):(translate(zh, "notes.noNotesYet"));

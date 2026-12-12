@@ -2,7 +2,7 @@ import type {JsonValue,Environment,DataFileOptions,DataSaveOptions,ConflictResol
 export {isConflictError,isUnknownOutcomeError,recoverWriteFailure} from './index.js';
 export type ViewState = import('./index.js').ViewMount & {
   readonly surfaceId:string;readonly sessionId:string;
-  readonly moduleKey:string;readonly viewKey:string;readonly visible:boolean;
+  readonly moduleKey:string;readonly viewKey:string;readonly visible:boolean;readonly size?:import('./index.js').BentoSize;
   readonly generation:number;readonly state:'active'|'closed';
   /** Coalesced invalidation hint. Reread through authorized APIs; never use this as a business CAS revision. */
   readonly contentRevision:number;
