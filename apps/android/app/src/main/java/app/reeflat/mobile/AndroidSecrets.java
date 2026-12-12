@@ -15,11 +15,13 @@ final class AndroidSecrets implements Secrets {
     private static final String ALIAS = "app.reeflat.mobile.secrets.v1";
     private final SecretKey key;
 
-    AndroidSecrets(boolean existingRoot) throws Exception {
+    AndroidSecrets(String directory) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (!store.containsAlias(ALIAS)) {
-            if (existingRoot) throw new IllegalStateException("capability_unavailable");
+        boolean hasKey = store.containsAlias(ALIAS);
+        boolean initialize = app.reeflat.kernel.mobile.Mobile.androidFirstUse(directory, hasKey);
+        if (!hasKey) {
+            if (!initialize) throw new IllegalStateException("workspace_identity_lost");
             KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
             generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -27,6 +29,7 @@ final class AndroidSecrets implements Secrets {
             generator.generateKey();
         }
         key = (SecretKey) store.getKey(ALIAS, null);
+        if (key == null) throw new IllegalStateException("workspace_identity_lost");
     }
 
     @Override public String kind() { return "android-keystore"; }

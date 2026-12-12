@@ -16,7 +16,6 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/builtin"
 	"github.com/Glaube-TY/Reeflat/kernel/catalog"
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
@@ -31,8 +30,6 @@ type Host struct {
 	workbenchReady        func(*catalog.Host)
 	notifications         Notifications
 	network               NetworkProxy
-	modules               []*contract.PackageEnvelope
-	plans                 []*storage.ModulePlan
 	life                  context.Context
 	cancel                context.CancelFunc
 	mode                  string
@@ -75,6 +72,23 @@ func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, n
 	return openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network)
 }
 
+func AndroidFirstUse(directory string, hasKey bool) (bool, error) {
+	probe, err := storage.ProbeWorkspace(directory)
+	if err != nil {
+		return false, err
+	}
+	if !probe.Missing && !probe.Empty {
+		return false, nil
+	}
+	if hasKey {
+		return false, storage.ErrIdentityLost
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(directory), "account-installation.key")); !errors.Is(err, os.ErrNotExist) {
+		return false, storage.ErrIdentityLost
+	}
+	return true, nil
+}
+
 func OpenHosted(directory, installationDirectory, deviceName string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host)) (*Host, error) {
 	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !filepath.IsAbs(installationDirectory) ||
 		secrets == nil || secrets.Kind() != "aes256-gcm" {
@@ -92,35 +106,8 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 }
 
 func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy) (*Host, error) {
-	modules, err := builtin.Modules()
-	if err != nil {
-		return nil, err
-	}
-	plans, err := builtin.StoragePlans(modules...)
-	if err != nil {
-		return nil, err
-	}
 	life, cancel := context.WithCancel(platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend))
-	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, modules: modules, plans: plans, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
-	if entries, err := os.ReadDir(h.dir); errors.Is(err, os.ErrNotExist) || err == nil && len(entries) == 0 {
-		if backend != "android" {
-			cancel()
-			return nil, storage.ErrIncompatible
-		}
-		root, err := storage.Open(h.dir, true, secrets, plans...)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		if err := h.attach(root); err != nil {
-			cancel()
-			return nil, err
-		}
-		return h, nil
-	} else if err != nil {
-		cancel()
-		return nil, err
-	}
+	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
 	if err := h.open(); err != nil {
 		h.Close()
 		return nil, err
@@ -194,7 +181,15 @@ func (h *Host) retire() error {
 }
 
 func (h *Host) open() error {
-	root, err := storage.Open(h.dir, false, h.secrets, h.plans...)
+	initialize := false
+	if h.backend == "android" {
+		var err error
+		initialize, err = AndroidFirstUse(h.dir, false)
+		if err != nil {
+			return err
+		}
+	}
+	root, err := storage.OpenWorkspace(h.dir, h.secrets, storage.WorkspaceIntent{Initialize: initialize, Welcome: builtin.Included()})
 	if err != nil {
 		return err
 	}
@@ -219,7 +214,7 @@ func (h *Host) attach(root *storage.Root) error {
 	if h.notifications != nil {
 		system = notificationSystem{System: platform.NewSystem(), bridge: h.notifications}
 	}
-	plugins, err := catalog.NewWithAccount(h.life, root, root.DeviceID(), system, h.secrets, client, h.modules...)
+	plugins, err := catalog.NewWithAccount(h.life, root, root.DeviceID(), system, h.secrets, client, builtin.Available()...)
 	h.mode = "workbench"
 	if err != nil {
 		if client != nil {

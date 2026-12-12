@@ -30,6 +30,7 @@ type cleanStartupSeal struct {
 	Digests                            [4]string
 	Modified                           [4]int64
 	Manifest                           string
+	Original                           []byte
 }
 
 func (r *Root) cleanAdmissionScope() string {
@@ -93,34 +94,42 @@ func (r *Root) cleanStoreUnchanged(name string, files []inspectionFile) bool {
 	return false
 }
 
-func (r *Root) consumeCleanAdmission() bool {
+func (r *Root) cleanProof() (cleanStartupSeal, []inspectionFile, bool) {
+	var admission cleanStartupSeal
 	if r.nativeSecrets == nil {
-		return false
+		return admission, nil, false
 	}
 	seal, err := r.read(cleanAdmissionPath, 4096)
-	if err != nil || r.dir.Remove(cleanAdmissionPath) != nil || r.synchronizeDirectory("files/.platform") != nil {
-		return false
+	if err != nil {
+		return admission, nil, false
 	}
 	plain, err := r.nativeSecrets.Unprotect(context.Background(), seal, r.cleanAdmissionScope())
 	defer clear(plain)
-	var admission cleanStartupSeal
 	if err != nil || contract.Decode(plain, &admission) != nil ||
 		!contract.IsID(admission.CoreID) || !contract.IsID(admission.StateID) ||
 		!contract.IsID(admission.SpaceID) || !contract.IsID(admission.DeviceID) {
-		return false
+		return admission, nil, false
 	}
 	_, dirty, err := r.databaseInspectionFiles()
 	if err != nil || dirty {
-		return false
+		return admission, nil, false
 	}
 	files, digests, err := r.cleanDatabaseImages()
 	if err != nil || digests != admission.Digests {
-		return false
+		return admission, nil, false
 	}
 	for index, file := range files {
 		if file.info.ModTime().UnixNano() != admission.Modified[index] {
-			return false
+			return admission, nil, false
 		}
+	}
+	return admission, files, true
+}
+
+func (r *Root) consumeCleanAdmission() bool {
+	admission, files, ok := r.cleanProof()
+	if !ok {
+		return false
 	}
 	manifest, err := r.read("reeflat.json", 4096)
 	if err != nil || digest(manifest) != admission.Manifest {
@@ -176,6 +185,7 @@ func (r *Root) saveCleanAdmission(admission cleanStartupSeal) {
 		return
 	}
 	admission.Manifest = digest(manifest)
+	admission.Original = manifest
 	plain, err := json.Marshal(admission)
 	if err != nil {
 		return

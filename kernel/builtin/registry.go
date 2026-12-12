@@ -6,14 +6,31 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
+func Included() bool { return len(compiledModules) > 0 }
+
+func Available() []*contract.PackageEnvelope {
+	modules := make([]*contract.PackageEnvelope, 0, len(compiledModules))
+	for _, source := range compiledModules {
+		pkg, err := decodeModule(source)
+		if err == nil {
+			modules = append(modules, pkg)
+		}
+	}
+	return modules
+}
+
+func decodeModule(source string) (*contract.PackageEnvelope, error) {
+	normalized, err := contract.NormalizeJSON([]byte(source))
+	if err != nil {
+		return nil, err
+	}
+	return contract.DecodePackageEnvelope(normalized)
+}
+
 func Modules() ([]*contract.PackageEnvelope, error) {
 	modules := make([]*contract.PackageEnvelope, 0, len(compiledModules))
 	for _, source := range compiledModules {
-		normalized, err := contract.NormalizeJSON([]byte(source))
-		if err != nil {
-			return nil, err
-		}
-		pkg, err := contract.DecodePackageEnvelope(normalized)
+		pkg, err := decodeModule(source)
 		if err != nil {
 			return nil, err
 		}

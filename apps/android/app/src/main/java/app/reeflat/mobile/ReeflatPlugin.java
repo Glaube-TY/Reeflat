@@ -76,9 +76,11 @@ public class ReeflatPlugin extends Plugin {
         activateNotification(getActivity().getIntent());
         executor.execute(() -> {
             try {
-                File root = new File(getContext().getFilesDir(), "reeflat-root").getCanonicalFile();
-                reminders.apply(new JSONObject(Mobile.applicationNotifications(getContext().getFilesDir().getCanonicalPath(), "")));
-                Host host = Mobile.openWithNetwork(root.getAbsolutePath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, new AndroidSecrets(root.exists()), reminders, system);
+                File installation = getContext().getFilesDir().getCanonicalFile();
+                File root = new File(installation, "reeflat-root");
+                AndroidSecrets secrets = new AndroidSecrets(root.getPath());
+                reminders.apply(new JSONObject(Mobile.applicationNotifications(installation.getPath(), "")));
+                Host host = Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system);
                 try { host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), "", null), ""); }
                 catch (Exception error) { ReeflatAlarmScheduler.report(error); }
                 ready.complete(host);

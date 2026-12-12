@@ -261,7 +261,7 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 		return err
 	}
 	stagePath := filepath.Join(r.path, filepath.FromSlash(spaceJoinStage))
-	candidate, err := openRootWithIdentity(stagePath, true, r.nativeSecrets, false, false, &plan, modules...)
+	candidate, err := openRootWithOptions(stagePath, r.nativeSecrets, rootOpenOptions{create: true, identity: &plan}, modules...)
 	if err != nil {
 		return err
 	}

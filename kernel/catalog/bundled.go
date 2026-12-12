@@ -33,6 +33,12 @@ func (h *Host) registerBundled(ctx context.Context, records []*storage.PluginIns
 		if err := supported(declaration); err != nil {
 			return nil, err
 		}
+		if err := h.root.RequirePluginStorage(declaration); err != nil {
+			if errors.Is(err, contract.ErrUnsupportedDeclaration) {
+				continue
+			}
+			return nil, err
+		}
 		h.bundled[declaration.Key] = pkg
 	}
 	selectionChanged := false

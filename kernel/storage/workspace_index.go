@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"runtime"
@@ -70,6 +71,23 @@ func (index *WorkspaceIndex) List(ctx context.Context) ([]WorkspaceLocation, err
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (index *WorkspaceIndex) ExpectedID(ctx context.Context, path string) (string, error) {
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if err := index.pin.verify(); err != nil {
+		return "", err
+	}
+	var id string
+	err := index.db.QueryRowContext(ctx, "SELECT space_id FROM workspaces WHERE path_key=?", workspacePathKey(path)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil || !contract.IsID(id) {
+		return "", ErrIdentityLost
+	}
+	return id, nil
 }
 
 func (index *WorkspaceIndex) Remember(ctx context.Context, path, spaceID string) error {

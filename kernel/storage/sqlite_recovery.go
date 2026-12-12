@@ -7,13 +7,12 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/serdes"
 )
@@ -54,7 +53,7 @@ func (r *Root) databaseInspectionFiles() ([]string, bool, error) {
 	}
 	return files, dirty, nil
 }
-func (r *Root) copyInspectionFile(source, target string, remaining int64) (inspectionFile, error) {
+func (r *Root) copyInspectionFile(destination *os.Root, source, target string, remaining int64) (inspectionFile, error) {
 	var proof inspectionFile
 	if err := r.check(source, false); err != nil {
 		return proof, err
@@ -68,7 +67,7 @@ func (r *Root) copyInspectionFile(source, target string, remaining int64) (inspe
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > remaining {
 		return proof, errors.Join(ErrBodyTooLarge, err)
 	}
-	output, err := r.dir.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	output, err := destination.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return proof, err
 	}
@@ -134,78 +133,52 @@ func (r *Root) inspectDatabases() (resultErr error) {
 		}
 		return nil
 	}
-	id, err := contract.NewID()
+	path, err := os.MkdirTemp("", "reeflat-inspect-")
 	if err != nil {
 		return err
 	}
-	directory := "files/.platform/recovery/sqlite-inspection-" + id
-	if err = r.dir.Mkdir(directory, 0700); err != nil {
+	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(path)) }()
+	dir, err := os.OpenRoot(path)
+	if err != nil {
 		return err
 	}
-	pins := []*directoryPin{}
-	defer func() {
-		for index := len(pins) - 1; index >= 0; index-- {
-			resultErr = errors.Join(resultErr, pins[index].close())
-		}
-		if resultErr == nil {
-			resultErr = r.dir.RemoveAll(directory)
-		}
-	}()
-	for _, name := range []string{directory, directory + "/source", directory + "/source/database", directory + "/database"} {
-		if err = r.ensureDirectory(name); err != nil {
-			return err
-		}
-		pin, err := pinDirectory(filepath.Join(r.path, filepath.FromSlash(name)), true)
-		if err != nil {
-			return err
-		}
-		pins = append(pins, pin)
+	shadow := &Root{path: path, dir: dir, db: make(map[string]*sql.DB), definition: r.definition}
+	defer func() { resultErr = errors.Join(resultErr, shadow.Close()) }()
+	shadow.rootPin, err = pinDirectory(path, true)
+	if err != nil {
+		return err
+	}
+	if err := dir.Mkdir("database", 0700); err != nil {
+		return err
+	}
+	shadow.databasePin, err = pinDirectory(filepath.Join(path, "database"), true)
+	if err != nil {
+		return err
 	}
 	proofs := []inspectionFile{}
 	remaining := maxSQLiteInspectionBytes
-	for _, path := range files {
-		proof, err := r.copyInspectionFile(path, directory+"/source/"+path, remaining)
+	for _, source := range files {
+		target := source
+		if strings.HasSuffix(source, "-shm") {
+			target = filepath.Base(source)
+		}
+		proof, err := r.copyInspectionFile(dir, source, target, remaining)
 		if err != nil {
 			return err
 		}
 		proofs = append(proofs, proof)
 		remaining -= proof.Bytes
 	}
-	if err = r.synchronizeDirectory(directory + "/source/database"); err != nil {
+	if err := r.recheckInspectionFiles(proofs); err != nil {
 		return err
-	}
-	if err = r.synchronizeDirectory("files/.platform/recovery"); err != nil {
-		return err
-	}
-	if err = r.recheckInspectionFiles(proofs); err != nil {
-		return err
-	}
-	manifest, err := json.Marshal(map[string]any{"format": 1, "kind": "sqlite-recovery-inspection", "files": proofs, "completeArchive": false})
-	if err != nil {
-		return err
-	}
-	if err = r.exclusiveWrite(directory+"/captured.json", manifest); err != nil {
-		return err
-	}
-	for _, proof := range proofs {
-		name := filepath.Base(proof.Path)
-		if filepath.Ext(name) == ".sqlite" || len(name) > 4 && name[len(name)-4:] == "-wal" {
-			copied, err := r.copyInspectionFile(directory+"/source/"+proof.Path, directory+"/database/"+name, proof.Bytes)
-			if err != nil {
-				return err
-			}
-			if copied.Bytes != proof.Bytes || copied.SHA256 != proof.SHA256 {
-				return ErrExternal
-			}
-		}
 	}
 	for _, name := range databaseNames {
-		wal, err := r.dir.Open(directory + "/database/" + name + ".sqlite-wal")
+		wal, err := dir.Open("database/" + name + ".sqlite-wal")
 		if err == nil {
 			info, statErr := wal.Stat()
 			if statErr == nil {
 				var index []byte
-				index, statErr = readWALIndex(r.dir, directory+"/source/database/"+name+".sqlite-shm")
+				index, statErr = readWALIndex(dir, name+".sqlite-shm")
 				if statErr == nil {
 					statErr = validateInspectionWAL(wal, info.Size(), index)
 				}
@@ -218,21 +191,6 @@ func (r *Root) inspectDatabases() (resultErr error) {
 			return err
 		}
 	}
-	path := filepath.Join(r.path, filepath.FromSlash(directory))
-	dir, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-	shadow := &Root{path: path, dir: dir, db: make(map[string]*sql.DB), definition: r.definition}
-	defer func() { resultErr = errors.Join(resultErr, shadow.Close()) }()
-	shadow.rootPin, err = pinDirectory(path, true)
-	if err != nil {
-		return err
-	}
-	shadow.databasePin, err = pinDirectory(filepath.Join(path, "database"), true)
-	if err != nil {
-		return err
-	}
 	for _, name := range databaseNames {
 		if err = shadow.openDatabase(name, false); err != nil {
 			return err
@@ -242,17 +200,7 @@ func (r *Root) inspectDatabases() (resultErr error) {
 			return err
 		}
 	}
-	if err = r.recheckInspectionFiles(proofs); err != nil {
-		return err
-	}
-	verified, err := json.Marshal(map[string]any{"format": 1, "kind": "sqlite-recovery-inspection", "schemaShapeFingerprint": r.definition.State.Fingerprint, "stateDatabaseId": r.stateID, "dataSpaceId": r.spaceID, "deviceId": r.localDeviceID, "sourceUnchanged": true, "completeArchive": false})
-	if err != nil {
-		return err
-	}
-	if err = r.exclusiveWrite(directory+"/verified.json", verified); err != nil {
-		return err
-	}
-	return r.synchronizeDirectory(directory)
+	return r.recheckInspectionFiles(proofs)
 }
 
 // Digest the committed SQLite image, including WAL pages, through SQLite itself.

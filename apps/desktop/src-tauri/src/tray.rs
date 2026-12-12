@@ -126,7 +126,7 @@ pub fn open_instance(app: &AppHandle, arguments: &[String]) {
         let _ = dispatcher.run_on_main_thread(move || {
             let error = if !launch.choose {
                 if let Some(root) = launch.workspace {
-                    match host.open(&app, root, false, &startup) {
+                    match host.open(&app, root, None, &startup) {
                         Ok(_) => return,
                         Err(error) => Some(desktop::workspace_error(error.as_ref())),
                     }

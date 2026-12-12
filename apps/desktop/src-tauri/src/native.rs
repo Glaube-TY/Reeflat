@@ -281,7 +281,7 @@ pub async fn choose(host: &Host, window: &WebviewWindow, operation: &str, title:
     reply
 }
 
-async fn confirm(scope: &Workspace, prompt: Value) -> bool {
+pub(super) async fn confirm(scope: &Workspace, prompt: Value) -> bool {
     let id = Uuid::new_v4().to_string();
     let (sender, receiver) = oneshot::channel();
     {

@@ -96,6 +96,7 @@ struct Gate {
     native: Option<mpsc::Sender<Value>>,
     worker: bool,
     clean_root: bool,
+    workspace_error: Option<&'static str>,
     reader_done: bool,
 }
 
@@ -165,6 +166,21 @@ impl PipeState {
             return false;
         }
         let mut gate = self.gate.lock().unwrap();
+        if id == "workspace-open-error" && reply["ok"] == false {
+            gate.workspace_error = Some(match reply["code"].as_str() {
+                Some("directory_confirmation_required") => "directory_confirmation_required",
+                Some("workspace_identity_lost") => "workspace_identity_lost",
+                Some("workspace_group_unproven") => "workspace_group_unproven",
+                Some("workspace_name_conflict") => "workspace_name_conflict",
+                Some("workspace_changed") => "workspace_changed",
+                Some("unsupported_format") => "unsupported_format",
+                Some("workspace_incomplete") => "workspace_incomplete",
+                Some("root_in_use") => "root_in_use",
+                Some("unsafe_path") => "unsafe_path",
+                _ => "workspace_unavailable",
+            });
+            return true;
+        }
         if id == "workspace-final-save" {
             gate.clean_root = reply["ok"] == true
                 && reply["spaceId"]
@@ -232,6 +248,7 @@ impl Sidecar {
                 native: Some(native),
                 worker: arguments.contains(&OsStr::new("--system-worker")),
                 clean_root: false,
+                workspace_error: None,
                 reader_done: false,
             }),
             drained: Condvar::new(),
@@ -273,6 +290,10 @@ impl Sidecar {
             child,
             frames: Mutex::new(Some(calls)),
         })
+    }
+
+    pub fn workspace_error(&self) -> Option<&'static str> {
+        self.state.gate.lock().unwrap().workspace_error
     }
 
     pub fn native_frames(&self) -> Option<mpsc::Receiver<Value>> {
@@ -345,7 +366,7 @@ impl Sidecar {
         let duration = match operation {
             "platform.views.invoke" | "platform.views.menu.invoke" => 135,
             "native.programs.choose" | "native.resources.choose" | "native.resources.menu" => 125,
-            "platform.workspaces.read" => 60,
+            "platform.workspaces.read" | "platform.storage.describe" => 60,
             _ => 15,
         };
         match timeout(Duration::from_secs(duration), response).await {

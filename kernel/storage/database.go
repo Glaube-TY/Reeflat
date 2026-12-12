@@ -9,10 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 func sqliteURI(file, mode string) string {
@@ -114,20 +117,7 @@ func (r *Root) openDatabaseConnection(name string, create bool) (_ *sql.DB, resu
 		}
 	}
 	if create {
-		tx, err := db.Begin()
-		if err != nil {
-			return nil, err
-		}
-		defer tx.Rollback()
-		for _, statement := range r.definition.Stores[name].Statements {
-			if _, err := tx.Exec(statement); err != nil {
-				return nil, err
-			}
-		}
-		if _, err := tx.Exec("PRAGMA user_version=1"); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := r.initializeStore(db, name); err != nil {
 			return nil, err
 		}
 	}
@@ -143,18 +133,42 @@ func (r *Root) openDatabaseConnection(name string, create bool) (_ *sql.DB, resu
 	return db, nil
 }
 
+func (r *Root) initializeStore(db *sql.DB, name string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, statement := range r.definition.Stores[name].Statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("PRAGMA user_version=" + strconv.Itoa(storeUserVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (r *Root) verifyStore(db *sql.DB, name string) error {
 	if err := requireOpenStore(db); err != nil {
 		return err
 	}
+	return r.verifyStoreContents(db, name)
+}
+
+func (r *Root) verifyStoreContents(db *sql.DB, name string) error {
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 1 {
+	if version != storeUserVersion {
 		return ErrIncompatible
 	}
 	description, err := schemaDescription(db)
+	if err == nil && name == "state" && !bytes.Equal(description, r.definition.Stores[name].canonical) {
+		return errStateLayout
+	}
 	if err != nil || !bytes.Equal(description, r.definition.Stores[name].canonical) {
 		return errors.Join(ErrIncompatible, err)
 	}
@@ -212,20 +226,62 @@ func (r *Root) initializePlatform(welcome bool) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if _, err := r.db["index"].Exec("INSERT INTO index_metadata VALUES('index',1,?,?,'bound',?)", stateID, r.definition.State.Fingerprint, seconds); err != nil {
+	if err := r.bindIndex(r.db["index"], stateID, seconds); err != nil {
 		return err
 	}
 	if _, err := r.db["runtime"].Exec("INSERT INTO runtime_metadata VALUES('runtime',1,?,0,'ready',NULL,?)", stateID, seconds); err != nil {
 		return err
 	}
+	if err := r.initializeDeviceIdentity(seconds); err != nil {
+		return err
+	}
+	return r.writeManifest(now)
+}
+
+func (r *Root) bindIndex(db *sql.DB, stateID string, seconds int64) error {
+	_, err := db.Exec("INSERT INTO index_metadata VALUES('index',1,?,?,'bound',?)", stateID, r.definition.State.Fingerprint, seconds)
+	return err
+}
+
+func (r *Root) missingIndexImage() ([]byte, error) {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if _, err := r.dir.Lstat("database/index.sqlite" + suffix); !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.Join(ErrIncompatible, err)
+		}
+	}
+	for _, name := range []string{"core", "state", "runtime"} {
+		db, err := r.inspectDatabaseConnection(name)
+		if err != nil {
+			return nil, err
+		}
+		if err := errors.Join(r.verifyStoreMetadata(db, name), db.Close()); err != nil {
+			return nil, err
+		}
+	}
+	index, err := driver.Open(":memory:", fts5.Register)
+	if err != nil {
+		return nil, err
+	}
+	defer index.Close()
+	index.SetMaxOpenConns(1)
+	if err := r.initializeStore(index, "index"); err != nil {
+		return nil, err
+	}
+	if err := r.bindIndex(index, r.stateID, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	if err := r.verifyStoreContents(index, "index"); err != nil {
+		return nil, err
+	}
+	return sqliteImage(index)
+}
+
+func (r *Root) writeManifest(now time.Time) error {
 	manifest, err := json.Marshal(map[string]any{
-		"format": "reeflat-data-root", "formatVersion": 2,
+		"format": rootFormat, "formatVersion": rootFormatVersion,
 		"createdAt": now.Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z"),
 	})
 	if err != nil {
-		return err
-	}
-	if err := r.initializeDeviceIdentity(seconds); err != nil {
 		return err
 	}
 	return r.exclusiveWrite("reeflat.json", manifest)
@@ -337,6 +393,10 @@ func (r *Root) admitPlatform() error {
 	if err := r.inspectManifest(); err != nil {
 		return err
 	}
+	return r.admitPlatformStores()
+}
+
+func (r *Root) admitPlatformStores() error {
 	if startup := r.startupAdmission; startup != nil && startup.cleanFiles != nil {
 		db := r.db["state"]
 		if err := r.verifyImmutableFileClosure(db); err != nil {
@@ -376,10 +436,30 @@ func (r *Root) inspectManifest() error {
 	if err != nil {
 		return err
 	}
+	return validateManifest(manifest)
+}
+
+func validateManifest(manifest []byte) error {
 	var value map[string]any
-	if contract.Decode(manifest, &value) != nil || len(value) != 3 ||
-		value["format"] != "reeflat-data-root" || value["formatVersion"] != json.Number("2") {
+	if contract.Decode(manifest, &value) != nil || value["format"] != rootFormat {
 		return ErrIncompatible
+	}
+	version, ok := value["formatVersion"].(json.Number)
+	if !ok {
+		return ErrIncompatible
+	}
+	format, err := version.Int64()
+	if err != nil || format < 1 {
+		return ErrIncompatible
+	}
+	if format != rootFormatVersion {
+		return ErrUnsupportedFormat
+	}
+	if features, present := value["requiredFeatures"]; present {
+		list, ok := features.([]any)
+		if !ok || len(list) > 0 {
+			return ErrUnsupportedFormat
+		}
 	}
 	created, ok := value["createdAt"].(string)
 	if !ok {

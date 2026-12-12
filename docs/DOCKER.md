@@ -13,6 +13,13 @@ Dockerfile 从源码生成 Web 资源和内置注册表。最终镜像包含静�
 用 Compose 部署 reeflat 服务。
 
     docker compose build reeflat
+
+仅首次部署时，先核对挂载和密钥。确认卷为全新空卷后，执行一次初始化。
+
+    docker compose run --rm --no-deps reeflat --backend=docker --root=/data/root --create
+
+已有空间直接运行以下命令。
+
     docker compose up -d --no-build reeflat
     docker compose ps
 
@@ -53,7 +60,7 @@ Web 密码只用于同源 POST /api/auth/login 校验，成功后浏览器在当
 
 ## 数据与更新
 
-卷持久化 /data。Root 位于 /data/root。中枢日志、游标、检查点和对象均随该 Root 保存。显式 `--auto-create` 允许首次创建空目录。未知或损坏目录保留并拒绝写入。
+卷持久化 /data。Root 位于 /data/root。中枢日志、游标、检查点和对象均随该 Root 保存。常规启动即使带有 `--auto-create` 也拒绝重建空卷。请检查卷和原密钥。未知或损坏目录保留并拒绝写入。
 
 先核验有效 Root 与 TLS 密钥。在容器工作台登录同一账号后启用数据中枢。客户端从设备列表或通过地址与公钥指纹绑定。中枢管理员批准经过验证的成员。新客户端经检查点与增量恢复，保留设备身份。同步传输范围与回执见 [同步设计](SYNCHRONIZATION.md)。
 

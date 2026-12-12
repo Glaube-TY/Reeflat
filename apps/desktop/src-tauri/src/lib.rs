@@ -356,36 +356,23 @@ impl Host {
         }
     }
 
-    fn open(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        root: PathBuf,
-        create: bool,
-        startup: &desktop::Startup,
-    ) -> Result<bool, Failure> {
+    fn needs_window(&self, app: &AppHandle, root: &Path) -> Result<bool, Failure> {
         if self.updates.draining() {
             return Err("update_in_progress".into());
         }
-        let root = checked_directory(&root).map_err(|_| "unsafe_path")?;
-        if !self.root_allowed(&root) {
+        if !self.root_allowed(root) {
             return Err("protected_path".into());
-        }
-        if !create {
-            match std::fs::symlink_metadata(root.join("reeflat.json")) {
-                Ok(info) if info.is_file() => (),
-                Ok(_) => return Err("unsafe_path".into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err("missing_manifest".into());
-                }
-                Err(error) => return Err(error.into()),
-            }
         }
         let existing = self
             .windows
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, scope)| !scope.root.as_os_str().is_empty() && overlaps(&scope.root, &root))
+            .find(|(_, scope)| {
+                !scope.root.as_os_str().is_empty()
+                    && overlaps(&scope.root, root)
+                    && scope.kernel.workspace_error().is_none()
+            })
             .map(|(label, _)| label.clone());
         if let Some(label) = existing {
             let existing = self.scope(&label).ok_or("workspace_unavailable")?;
@@ -402,6 +389,10 @@ impl Host {
         if self.windows.lock().unwrap().len() >= 8 {
             return Err("window limit reached".into());
         }
+        Ok(true)
+    }
+
+    fn workspace_kernel(&self, root: &Path, selected: bool) -> io::Result<Arc<Sidecar>> {
         let policy = self.policy.lock().unwrap().to_string();
         let mut arguments = vec![
             OsStr::new("--root"),
@@ -414,10 +405,31 @@ impl Host {
         if policy != "null" {
             arguments.extend([OsStr::new("--notification-policy"), OsStr::new(&policy)]);
         }
-        if create {
-            arguments.push(OsStr::new("--create"));
+        if selected {
+            arguments.push(OsStr::new("--directory-selection=selected"));
         }
-        let kernel = Arc::new(Sidecar::spawn(&self.executable, &arguments)?);
+        Sidecar::spawn(&self.executable, &arguments).map(Arc::new)
+    }
+
+    fn open(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        root: PathBuf,
+        prepared: Option<Arc<Sidecar>>,
+        startup: &desktop::Startup,
+    ) -> Result<bool, Failure> {
+        let canonical = checked_directory(&root).map_err(|_| "unsafe_path")?;
+        if prepared.is_some() && canonical != root {
+            return Err("unsafe_path".into());
+        }
+        let root = canonical;
+        if !self.needs_window(app, &root)? {
+            return Ok(false);
+        }
+        let kernel = match prepared {
+            Some(kernel) => kernel,
+            None => self.workspace_kernel(&root, false)?,
+        };
         let scope = self.add_window(app, root, kernel, startup, None)?;
         native::receive(self.clone(), scope.clone(), app.clone());
         let index_host = self.clone();
@@ -445,7 +457,10 @@ impl Host {
                         .lock()
                         .unwrap()
                         .values()
-                        .find(|scope| scope.root.as_os_str().is_empty())
+                        .find(|scope| {
+                            scope.root.as_os_str().is_empty()
+                                || scope.kernel.workspace_error().is_some()
+                        })
                         .cloned();
                     if let Some(picker) = picker {
                         let window = active.get_webview_window(&picker.label);
@@ -632,6 +647,7 @@ async fn host_call(
             action.as_str(),
             "spaces.state"
                 | "spaces.action"
+                | "dialogs.confirm"
                 | "language.read"
                 | "language.write"
                 | "appearance.read"
@@ -804,7 +820,7 @@ fn run_desktop() -> Result<(), Failure> {
                 }
             }
             tray::trace(&host.installation, "host.index_ready", None);
-            let opened = target.map(|root| host.open(app.handle(), root, false, &startup));
+            let opened = target.map(|root| host.open(app.handle(), root, None, &startup));
             match opened {
                 Some(Ok(_)) => (),
                 Some(Err(error)) => host.picker(

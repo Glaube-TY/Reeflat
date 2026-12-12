@@ -1,19 +1,11 @@
-import {translate, type LanguagePreference, type MessageKey} from '../../../packages/i18n/messages.mts';
+import {translate, type LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {Icon} from '../../../sdk/plugin/icons-react.js';
 import {useEffect,useRef,useState} from 'react';
-import type {DataSpaceState} from './native';
+import {workspaceErrorMessage,type DataSpaceState} from './native';
+import {DialogHost} from './DialogHost';
 import {languageOptions, setLanguage, useLanguage, useLanguagePreference} from './language';
 import './data-spaces.css';
 
-const messages:Record<string,MessageKey>={
- missing_manifest:"workbench.workspaceManifestMissing",
- directory_not_empty:"workbench.chooseAnEmptyFolderToCreateAWorkspace",
- protected_path:"workbench.chooseADataFolderOutsideTheApplicationAnd",
- unsafe_path:"workbench.thisLocationCannotBeOpenedSafelyChooseA",
- root_in_use:"workbench.anotherApplicationInstanceIsUsingThisWorkspaceClose",
- workspace_unavailable:"workbench.cannotOpenThisWorkspaceCheckTheFolderPermissions",
- index_unavailable:"workbench.cannotReadTheWorkspaceListCheckAccessTo",
-};
 function Folder(){return <Icon name="reeflat-files" size={24}/>;}
 export default function DataSpacePicker({state,onOpened,onReload}:{state:DataSpaceState;onOpened:()=>Promise<void>;onReload:()=>Promise<void>}){
  const locale=useLanguage(),preference=useLanguagePreference(),[busy,setBusy]=useState(false),[error,setError]=useState(state.error??'');
@@ -27,8 +19,9 @@ export default function DataSpacePicker({state,onOpened,onReload}:{state:DataSpa
    if(kind==='forget')await onReload();else if(!reply.result?.cancelled)await onOpened();
   }catch{setError('workspace_unavailable');}finally{inFlight.current=false;setBusy(false);}
  };
- const message=translate(locale, messages[error]??"workbench.theActionCouldNotCompleteTryAgain");
+ const message=translate(locale,workspaceErrorMessage(error));
  return <main data-rf-part="data-space-picker" aria-busy={busy}>
+  <DialogHost/>
   <header><span data-rf-part="brand"><Icon name="reeflat-logo" size={24}/>Reeflat</span><select aria-label={translate(zh, "workbench.language")} value={preference} disabled={busy} onChange={event=>setLanguage(event.target.value as LanguagePreference)}>{languageOptions(locale).map(({value,label})=><option key={value} value={value}>{label}</option>)}</select></header>
   <div data-rf-part="data-space-layout">
    <section data-rf-part="data-space-actions">

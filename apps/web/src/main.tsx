@@ -6,7 +6,7 @@ import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState} fro
 import { createRoot } from 'react-dom/client';
 import {createPortal} from 'react-dom';
 import {newReeflatId,OperationError} from '@reeflat/contracts';
-import { nativeInvoke, readPlugins, canAddPanel, type PluginRow, type NativeNavigation } from './native';
+import { nativeInvoke, readPlugins, canAddPanel, workspaceErrorMessage, type PluginRow, type NativeNavigation } from './native';
 import {CanvasPanel,initialLayout,type CurrentLayout,type GeometryChange,type LayoutControl,type LayoutSnapshot,type PanelLayout} from './Canvas';
 import {geometry,sameGeometry,tilePanels} from './layout';
 import {ContextMenu,ContextMenuProvider,type MenuState} from '../../../sdk/plugin/menu-react';
@@ -246,11 +246,9 @@ function App({space}:{space?:DataSpaceState}) {
    catch{if(current){setRecoveryUnavailable(true);setError('unavailable');}}
    finally{performance.mark('reeflat:recovery-read');}
   });
-  const catalogRead=readPlugins().then(plugins=>{performance.mark('reeflat:catalog-read');if(current)setRecords(plugins);});
-  void Promise.allSettled([layoutRead,catalogRead]).then(results=>{
-   if(!current)return;
-   if(results.some(result=>result.status==='rejected')){performance.mark('reeflat:startup-failed');setWorkspaceChecked(false);setError('unavailable');}
-   setRecovering(false);
+  void readPlugins().then(plugins=>{performance.mark('reeflat:catalog-read');if(current)setRecords(plugins);}).catch(()=>{if(current)setError('unavailable');});
+  void layoutRead.catch(()=>{if(current){performance.mark('reeflat:startup-failed');setWorkspaceChecked(false);setError('unavailable');}}).finally(()=>{
+   if(current)setRecovering(false);
   });return()=>{current=false;};},[]);
 
  useEffect(()=>{if(inlineEditing){nameInput.current?.focus({preventScroll:true});nameInput.current?.select();nameInput.current?.scrollIntoView({block:'nearest'});}},[editing,editTarget]);
@@ -856,7 +854,7 @@ function App({space}:{space?:DataSpaceState}) {
          </div>
          {space?.current&&<div data-rf-part="settings-actions">
           <button type="button" onClick={()=>void window.reeflat?.dataSpaces?.action('reveal')}>{translate(zh, "workbench.showInFileManager")}</button>
-          <button type="button" onClick={()=>void window.reeflat?.dataSpaces?.action('manage')}>{translate(zh, "workbench.openAnotherWorkspace")}</button>
+          <button type="button" onClick={()=>void window.reeflat?.dataSpaces?.action('manage').then(reply=>{if(!reply.ok)notify(translate(zh,workspaceErrorMessage(reply.code)),{tone:'error'});})}>{translate(zh, "workbench.openAnotherWorkspace")}</button>
          </div>}
         </div>
        </SettingsGroup>

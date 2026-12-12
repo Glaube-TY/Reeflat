@@ -57,6 +57,8 @@ func resolveServerSecret(dir string, createMode bool) (platform.SecretProtector,
 		}
 		p, err := platform.NewAESSecretProtector(data)
 		return p, nil, err
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
 	}
 	if !createMode {
 		return nil, nil, fmt.Errorf("server secret key missing for existing root at %s; refusing to generate new identity", keyPath)
@@ -79,13 +81,39 @@ func main() {
 	}
 }
 
+func workspaceOpenError(err error) string {
+	switch {
+	case errors.Is(err, storage.ErrIdentityLost):
+		return "workspace_identity_lost"
+	case errors.Is(err, storage.ErrGroupUnproven):
+		return "workspace_group_unproven"
+	case errors.Is(err, storage.ErrNameConflict):
+		return "workspace_name_conflict"
+	case errors.Is(err, storage.ErrExternal):
+		return "workspace_changed"
+	case errors.Is(err, storage.ErrDirectoryConfirmationRequired):
+		return "directory_confirmation_required"
+	case errors.Is(err, storage.ErrUnsupportedFormat):
+		return "unsupported_format"
+	case errors.Is(err, storage.ErrUnsafePath):
+		return "unsafe_path"
+	case errors.Is(err, storage.ErrRootInUse):
+		return "root_in_use"
+	case errors.Is(err, storage.ErrIncompatible), errors.Is(err, os.ErrNotExist):
+		return "workspace_incomplete"
+	default:
+		return "workspace_unavailable"
+	}
+}
+
 func run() error {
 	directory := flag.String("isolated-root", "", "explicit isolated validation Root")
 	productRoot := flag.String("root", "", "explicit user-selected workspace directory")
 	indexDirectory := flag.String("workspace-index", "", "private desktop workspace location index")
 	installationDirectory := flag.String("account-installation-dir", "", "private account installation directory")
-	create := flag.Bool("create", false, "create only in an empty fixture directory")
-	autoCreate := flag.Bool("auto-create", false, "create only if directory is empty; otherwise open existing")
+	create := flag.Bool("create", false, "initialize a new empty workspace")
+	autoCreate := flag.Bool("auto-create", false, "open a provisioned workspace; first use requires --create")
+	selection := flag.String("directory-selection", "", "explicit desktop folder selection")
 	owner := flag.String("fixture-owner", "", "trusted fixture caller binding; not a guest identity field")
 	readOnly := flag.Bool("read-only", false, "bind a read-only fixture caller")
 	worker := flag.Bool("system-worker", false, "private main-owned native worker; no Data Root")
@@ -104,6 +132,10 @@ func run() error {
 	notificationInstallation := flag.String("notification-installation", "", "private installation notification management over stdin")
 	showVersion := flag.Bool("version", false, "show the release version and channel")
 	flag.Parse()
+	if *selection != "" && (runtime.GOOS != "windows" || !*useBridge || !*desktopLocalAPI || *productRoot == "" ||
+		*create || *autoCreate || *readOnly || *owner != "" || *selection != "selected") {
+		return errors.New("invalid desktop folder selection")
+	}
 	if *showVersion {
 		if flag.NFlag() != 1 || flag.NArg() != 0 {
 			return errors.New("version cannot open a runtime")
@@ -191,42 +223,31 @@ func run() error {
 			}
 		}()
 	}
-	modules, err := builtin.Modules()
-	if err != nil {
-		return err
-	}
-	plans, err := builtin.StoragePlans(modules...)
-	if err != nil {
-		return err
-	}
-
 	createMode := *create
 	if *autoCreate && !createMode {
-		entries, err := os.ReadDir(*directory)
+		probe, err := storage.ProbeWorkspace(*directory)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				createMode = true
-			}
-		} else if len(entries) == 0 {
-			createMode = true
+			return err
+		}
+		if probe.Missing || probe.Empty {
+			return storage.ErrIdentityLost
 		}
 	}
-
 	secrets, pendingKey, err := resolveServerSecret(*directory, createMode)
 	if err != nil {
 		return err
 	}
 	if runtime.GOOS == "linux" && *backend == "docker" && *directory == "/data/root" && *httpAddr != "" &&
 		ordinary && !*readOnly && !*useBridge && *owner == "" {
+		if err := os.Setenv("TMPDIR", filepath.Dir(*directory)); err != nil {
+			return err
+		}
 		if createMode {
-			initial, err := storage.Open(*directory, true, secrets, plans...)
+			initial, err := openProductWorkspace(*directory, "", secrets, true, false, false, pendingKey)
 			if err != nil {
 				return err
 			}
-			if len(pendingKey) != 0 {
-				err = os.WriteFile(filepath.Join(*directory, "files", ".platform", "server.key"), pendingKey, 0600)
-			}
-			if err := errors.Join(err, initial.Close()); err != nil {
+			if err := initial.Close(); err != nil {
 				return err
 			}
 		}
@@ -238,15 +259,25 @@ func run() error {
 	}
 	var root *storage.Root
 	if ordinary {
-		root, err = storage.Open(*directory, createMode, secrets, plans...)
+		root, err = openProductWorkspace(*directory, *installationDirectory, secrets, createMode, *selection != "", *useBridge && *desktopLocalAPI, pendingKey)
 	} else {
+		plans, planErr := builtin.StoragePlans(builtin.Available()...)
+		if planErr != nil {
+			return planErr
+		}
 		root, err = storage.OpenIsolatedWithNative(*directory, createMode, secrets, plans...)
 	}
 	if err != nil {
+		if ordinary && *useBridge && *desktopLocalAPI {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"id": "workspace-open-error", "ok": false, "code": workspaceOpenError(err)})
+		}
 		return err
 	}
+	if ordinary && *backend == "docker" && createMode && *httpAddr == "" && !*useBridge {
+		return root.Close()
+	}
 	defer root.Close()
-	if len(pendingKey) > 0 {
+	if !ordinary && len(pendingKey) > 0 {
 		keyPath := filepath.Join(*directory, "files", ".platform", "server.key")
 		if err := os.WriteFile(keyPath, pendingKey, 0600); err != nil {
 			return fmt.Errorf("failed to persist server secret key: %w", err)
@@ -299,7 +330,7 @@ func run() error {
 	if !slices.Contains(contract.Backends, *backend) {
 		return errors.New("invalid backend")
 	}
-	catalogHost, err = catalog.NewWithAccount(platform.WithBackend(context.Background(), *backend), root, device, system, secrets, accountClient, modules...)
+	catalogHost, err = catalog.NewWithAccount(platform.WithBackend(context.Background(), *backend), root, device, system, secrets, accountClient, builtin.Available()...)
 	if err != nil {
 		return err
 	}

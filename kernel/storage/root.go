@@ -25,6 +25,10 @@ var (
 	ErrNotFound     = errors.New("not_found")
 	ErrUnknown      = errors.New("unknown")
 	ErrExternal     = errors.New("external_change")
+	ErrRootInUse    = errors.New("root_in_use")
+
+	ErrDirectoryConfirmationRequired = errors.New("directory_confirmation_required")
+	ErrUnsupportedFormat             = fmt.Errorf("unsupported_format: %w", ErrIncompatible)
 )
 
 const fixtureMarker = "Reeflat isolated Go migration fixture; format 1\n"
@@ -92,11 +96,18 @@ func Open(directory string, create bool, secrets platform.SecretProtector, modul
 	return openRoot(directory, create, secrets, false, false, modules...)
 }
 
-func openRoot(directory string, create bool, secrets platform.SecretProtector, fixture, inspectOnly bool, modules ...*ModulePlan) (*Root, error) {
-	return openRootWithIdentity(directory, create, secrets, fixture, inspectOnly, nil, modules...)
+type rootOpenOptions struct {
+	create, fixture, inspectOnly bool
+	workspace                    *WorkspaceIntent
+	identity                     *spaceJoinPlan
 }
 
-func openRootWithIdentity(directory string, create bool, secrets platform.SecretProtector, fixture, inspectOnly bool, identity *spaceJoinPlan, modules ...*ModulePlan) (_ *Root, resultErr error) {
+func openRoot(directory string, create bool, secrets platform.SecretProtector, fixture, inspectOnly bool, modules ...*ModulePlan) (*Root, error) {
+	return openRootWithOptions(directory, secrets, rootOpenOptions{create: create, fixture: fixture, inspectOnly: inspectOnly}, modules...)
+}
+
+func openRootWithOptions(directory string, secrets platform.SecretProtector, options rootOpenOptions, modules ...*ModulePlan) (_ *Root, resultErr error) {
+	create, fixture, inspectOnly, identity := options.create, options.fixture, options.inspectOnly, options.identity
 	definition, err := modulePlatform(modules)
 	if err != nil {
 		return nil, err
@@ -171,10 +182,20 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			return nil, err
 		}
 	}
+	var snapshot string
+	selected := options.workspace != nil && options.workspace.Selected
 	if create {
-		entries, err := os.ReadDir(absolute)
-		if err != nil || len(entries) != 0 {
-			return nil, ErrIncompatible
+		snapshot, err = root.newDirectorySnapshot(selected)
+		if err != nil {
+			return nil, err
+		}
+		if snapshot != "" {
+			if err := root.approve(options.workspace, "initialize"); err != nil {
+				return nil, err
+			}
+			if current, err := root.newDirectorySnapshot(selected); err != nil || current != snapshot {
+				return nil, errors.Join(ErrExternal, err)
+			}
 		}
 		if fixture {
 			if err := root.exclusiveWrite(".reeflat-migration-fixture", []byte(fixtureMarker)); err != nil {
@@ -182,6 +203,7 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			}
 		}
 	}
+	repairManifest := false
 	if fixture {
 		marker, err := root.read(".reeflat-migration-fixture", 1024)
 		if err != nil || string(marker) != fixtureMarker {
@@ -192,30 +214,74 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			return nil, ErrIncompatible
 		}
 		if err := root.inspectManifest(); err != nil {
-			return nil, err
+			if inspectOnly || !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if !selected {
+				return nil, ErrGroupUnproven
+			}
+			if _, dirty, err := root.databaseInspectionFiles(); err != nil || dirty {
+				return nil, ErrGroupUnproven
+			}
+			repairManifest = true
+			root.startupAdmission = nil
+		}
+	}
+	if !create && !fixture {
+		if _, err := dir.Lstat(".reeflat-creating"); !errors.Is(err, os.ErrNotExist) {
+			return nil, ErrIncompatible
 		}
 	}
 	if err := root.check(".kernel.lock", true); err != nil {
 		return nil, err
 	}
-	root.lock, err = dir.OpenFile(".kernel.lock", os.O_CREATE|os.O_RDWR, 0600)
+	lockFlags := os.O_RDWR
+	if create {
+		lockFlags |= os.O_CREATE | os.O_EXCL
+	} else if !repairManifest {
+		if _, err := dir.Lstat(".kernel.lock"); errors.Is(err, os.ErrNotExist) {
+			if _, dirty, err := root.databaseInspectionFiles(); err != nil || dirty {
+				return nil, ErrIncompatible
+			}
+			if err := root.inspectDatabases(); err != nil {
+				return nil, err
+			}
+			if options.workspace != nil && options.workspace.ExpectedID != "" && options.workspace.ExpectedID != root.spaceID {
+				return nil, ErrIdentityLost
+			}
+			root.startupAdmission = &startupAdmission{}
+			lockFlags |= os.O_CREATE | os.O_EXCL
+		}
+	}
+	root.lock, err = dir.OpenFile(".kernel.lock", lockFlags, 0600)
 	if err != nil {
+		if create && errors.Is(err, os.ErrExist) {
+			return nil, ErrRootInUse
+		}
 		return nil, err
 	}
 	if err := singleLink(root.lock); err != nil {
 		return nil, err
 	}
 	if err := lockFile(root.lock); err != nil {
-		return nil, fmt.Errorf("root_in_use: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrRootInUse, err)
 	}
-	if !create && !inspectOnly {
+	if create && !fixture {
+		if current, err := root.newDirectorySnapshot(selected); err != nil || current != snapshot {
+			return nil, errors.Join(ErrExternal, err)
+		}
+		if err := root.exclusiveWrite(".reeflat-creating", []byte(rootFormat)); err != nil {
+			return nil, err
+		}
+	}
+	if !create && !inspectOnly && !repairManifest {
 		if err := root.rollbackInterruptedSpaceJoin(); err != nil {
 			return nil, err
 		}
 	}
 	for _, name := range []string{"database", "plugins", "themes", "files", "files/.platform", "files/.platform/recovery", "files/.platform/transfers"} {
 		if create {
-			if err := root.ensureDirectory(name); err != nil {
+			if err := root.dir.Mkdir(name, 0700); err != nil {
 				return nil, err
 			}
 		}
@@ -241,20 +307,52 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 		}
 	}
 	if !create {
+		if repairManifest {
+			if err := root.recoverManifest(options.workspace); err != nil {
+				return nil, err
+			}
+		}
 		if err := root.inspectManifest(); err != nil {
 			return nil, err
 		}
 		// Inspect all stores before allowing any writable connection or journal change.
-		if inspectOnly || !root.consumeCleanAdmission() {
+		var indexImage []byte
+		if inspectOnly || repairManifest || !root.consumeCleanAdmission() {
 			if err := root.inspectDatabases(); err != nil {
-				return nil, err
+				if inspectOnly || repairManifest || fixture || !errors.Is(err, os.ErrNotExist) {
+					return nil, err
+				}
+				root.startupAdmission = nil
+				indexImage, err = root.missingIndexImage()
+				if err != nil {
+					return nil, err
+				}
 			}
+		}
+		if options.workspace != nil && options.workspace.ExpectedID != "" && options.workspace.ExpectedID != root.spaceID {
+			return nil, ErrIdentityLost
 		}
 		if inspectOnly {
 			return root, nil
 		}
 		if !fixture {
 			if err := root.acquireDeviceUse(); err != nil {
+				return nil, err
+			}
+		}
+		if !fixture && root.startupAdmission != nil && root.startupAdmission.cleanFiles != nil {
+			if err := root.dir.Remove(cleanAdmissionPath); err != nil {
+				return nil, err
+			}
+			if err := root.synchronizeDirectory("files/.platform"); err != nil {
+				return nil, err
+			}
+		}
+		if indexImage != nil {
+			if err := root.exclusiveWrite("database/index.sqlite", indexImage); err != nil {
+				return nil, err
+			}
+			if err := root.inspectDatabases(); err != nil {
 				return nil, err
 			}
 		}
@@ -265,7 +363,12 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 				return nil, err
 			}
 		}
-		if err := root.initializePlatform(!fixture && identity == nil && definition.modules["tasks"] != nil); err != nil {
+		if options.workspace != nil && len(options.workspace.ServerKey) > 0 {
+			if err := root.installServerKey(options.workspace.ServerKey); err != nil {
+				return nil, err
+			}
+		}
+		if err := root.initializePlatform(!fixture && identity == nil && options.workspace != nil && options.workspace.Welcome); err != nil {
 			return nil, err
 		}
 		root.joinIdentity = nil
@@ -319,6 +422,14 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			return nil, err
 		}
 	}
+	if create && !fixture {
+		if err := dir.Remove(".reeflat-creating"); err != nil {
+			return nil, err
+		}
+		if err := root.synchronizeDirectory("."); err != nil {
+			return nil, err
+		}
+	}
 	root.sealOnClose = !fixture && root.nativeSecrets != nil
 	return root, nil
 }
@@ -326,7 +437,7 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 func (r *Root) acquireDeviceUse() error {
 	use, err := lockDevice(digest([]byte(r.spaceID + "\n" + r.localDeviceID)))
 	if err != nil {
-		return fmt.Errorf("root_in_use: %w", err)
+		return fmt.Errorf("%w: %w", ErrRootInUse, err)
 	}
 	r.deviceUse = use
 	return nil

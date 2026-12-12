@@ -1,5 +1,5 @@
 import type {AppearanceMode} from './appearance-mode';
-import type {ApplicationLanguage,LanguagePreference} from '../../../packages/i18n/messages.mts';
+import type {ApplicationLanguage,LanguagePreference,MessageKey} from '../../../packages/i18n/messages.mts';
 import {OperationError} from '@reeflat/contracts';
 import {mobileHost,mobileInvoke,openMobileLink} from './mobile';
 import {tauriHost,tauriInvoke} from './tauri-host';
@@ -67,6 +67,23 @@ export async function readPlugins(kind?:ExtensionKind):Promise<PluginRow[]>{
   all=all.concat(result.items);cursor=result.nextCursor;if(!cursor)return all;
  }
  throw new Error('Invalid catalog cursor');
+}
+
+const workspaceErrors:Record<string,MessageKey>={
+ workspace_identity_lost:"workbench.workspaceIdentityLost",
+ workspace_group_unproven:"workbench.workspaceGroupUnproven",
+ workspace_name_conflict:"workbench.workspaceNameConflict",
+ workspace_changed:"workbench.workspaceChanged",
+ unsupported_format:"workbench.workspaceFormatUnsupported",
+ workspace_incomplete:"workbench.workspaceIncomplete",
+ protected_path:"workbench.chooseADataFolderOutsideTheApplicationAnd",
+ unsafe_path:"workbench.thisLocationCannotBeOpenedSafelyChooseA",
+ root_in_use:"workbench.anotherApplicationInstanceIsUsingThisWorkspaceClose",
+ workspace_unavailable:"workbench.cannotOpenThisWorkspaceCheckTheFolderPermissions",
+ index_unavailable:"workbench.cannotReadTheWorkspaceListCheckAccessTo",
+};
+export function workspaceErrorMessage(code?:string):MessageKey {
+ return workspaceErrors[code??'workspace_unavailable']??"workbench.theActionCouldNotCompleteTryAgain";
 }
 
 export function canAddPanel(row:PluginRow|undefined,panels:{moduleKey:string;viewKey:string}[],viewKey:string):boolean {

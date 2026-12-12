@@ -566,10 +566,11 @@ async fn spaces_state(host: &Host, scope: &Workspace) -> Value {
                 .and_then(|name| name.to_str())
                 .unwrap_or(path));
             let running = windows.values().any(|scope| {
-                scope
-                    .root
-                    .as_os_str()
-                    .eq_ignore_ascii_case(Path::new(path).as_os_str())
+                scope.kernel.workspace_error().is_none()
+                    && scope
+                        .root
+                        .as_os_str()
+                        .eq_ignore_ascii_case(Path::new(path).as_os_str())
             });
             item["name"] = name;
             item["running"] = json!(running);
@@ -578,43 +579,46 @@ async fn spaces_state(host: &Host, scope: &Workspace) -> Value {
     let current = description["result"]["spaceId"].as_str().map(|space| {
         json!({"path":scope.root,"name":scope.root.file_name().and_then(|name|name.to_str()),"spaceId":space})
     });
-    let error = scope.startup_error.or_else(|| {
-        (!scope.root.as_os_str().is_empty() && current.is_none()).then_some(
-            match description["code"].as_str() {
-                Some("root_in_use") => "root_in_use",
-                _ => "workspace_unavailable",
-            },
-        )
-    });
+    let error = scope
+        .startup_error
+        .or_else(|| scope.kernel.workspace_error())
+        .or_else(|| {
+            (!scope.root.as_os_str().is_empty() && current.is_none())
+                .then_some("workspace_unavailable")
+        });
     accepted(json!({"current":current,"items":items,"error":error}))
 }
 
 pub fn workspace_error(error: &dyn std::error::Error) -> &'static str {
     match error.to_string().as_str() {
         "protected_path" => "protected_path",
-        "missing_manifest" => "missing_manifest",
         "unsafe_path" => "unsafe_path",
-        "directory_not_empty" => "directory_not_empty",
         _ => "workspace_unavailable",
     }
 }
 
-fn should_initialize_workspace(
-    path: &Path,
-    create: bool,
-    selected_folder: bool,
-) -> Result<bool, &'static str> {
-    if !create && !selected_folder {
-        return Ok(false);
-    }
-    let empty = std::fs::read_dir(path)
-        .and_then(|mut entries| entries.next().transpose())
-        .map_err(|_| "workspace_unavailable")?
-        .is_none();
-    if create && !empty {
-        return Err("directory_not_empty");
-    }
-    Ok(empty)
+async fn confirm_directory(host: &Host, scope: &Workspace, path: &Path, restore: bool) -> bool {
+    let preference = host
+        .index
+        .invoke("platform.application.language.read", json!({}))
+        .await;
+    let zh = language(&preference["result"])["resolved"] == "zh";
+    let (title, message, confirm) = match (zh, restore) {
+        (true, true) => ("恢复空间清单？", "已核对四库和设备身份。将备份四库，再恢复原清单。", "备份并恢复"),
+        (false, true) => ("Restore workspace manifest?", "The four databases and device identity match. Back up the databases and restore the original manifest.", "Back up and restore"),
+        (true, false) => ("在此创建数据空间？", "将保留原文件。新建 reeflat.json、database、files、plugins、themes 和 .kernel.lock。", "创建并打开"),
+        (false, false) => ("Create a workspace here?", "Existing files will stay in place. Reeflat will add reeflat.json, database, files, plugins, themes and .kernel.lock.", "Create and open"),
+    };
+    native::confirm(
+        scope,
+        json!({
+            "title":title,
+            "message":format!("{message}\n{}", path.display()),
+            "confirmLabel":confirm,
+            "cancelLabel":if zh{"取消"}else{"Cancel"}
+        }),
+    )
+    .await
 }
 
 async fn spaces_action(
@@ -674,20 +678,49 @@ async fn spaces_action(
     let Ok(path) = checked_directory(Path::new(&path)) else {
         return rejected("forbidden");
     };
-    if !host.root_allowed(&path) {
-        return rejected("protected_path");
-    }
-    let create = match should_initialize_workspace(&path, create, input["value"].is_null()) {
-        Ok(initialize) => initialize,
-        Err(code) => return rejected(code),
-    };
-    let startup = Startup::read(&host.index).await;
     let app = window.app_handle().clone();
+    let selected = input["value"].is_null();
+    match host.needs_window(&app, &path) {
+        Ok(true) => (),
+        Ok(false) => return accepted(json!({"focused":true})),
+        Err(error) => return rejected(workspace_error(error.as_ref())),
+    }
+    let Ok(kernel) = host.workspace_kernel(&path, selected) else {
+        return rejected("workspace_unavailable");
+    };
+    let mut description = kernel.invoke("platform.storage.describe", json!({})).await;
+    if selected && description["code"] == "directory_confirmation_required" {
+        let restore = match description["reason"].as_str() {
+            Some("restore_manifest") => true,
+            Some("initialize") => false,
+            _ => return rejected("workspace_unavailable"),
+        };
+        if !confirm_directory(&host, &scope, &path, restore).await {
+            return accepted(json!({"cancelled":true}));
+        }
+        if !checked_directory(&path).is_ok_and(|canonical| canonical == path) {
+            return rejected("unsafe_path");
+        }
+        let reply = kernel
+            .invoke(
+                "platform.storage.confirm",
+                json!({"ticket":description["ticket"]}),
+            )
+            .await;
+        if reply["ok"] != true {
+            return rejected("workspace_changed");
+        }
+        description = kernel.invoke("platform.storage.describe", json!({})).await;
+    }
+    if !description["result"]["spaceId"].is_string() {
+        return rejected(kernel.workspace_error().unwrap_or("workspace_unavailable"));
+    }
+    let startup = Startup::read(&host.index).await;
     let (sender, receiver) = oneshot::channel();
     if app
         .clone()
         .run_on_main_thread(move || {
-            let result = host.open(&app, path, create, &startup);
+            let result = host.open(&app, path, Some(kernel), &startup);
             let _ = sender.send(match result {
                 Ok(true) => accepted(json!({"opened":true})),
                 Ok(false) => accepted(json!({"focused":true})),
