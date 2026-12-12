@@ -246,8 +246,12 @@ function App({space}:{space?:DataSpaceState}) {
    catch{if(current){setRecoveryUnavailable(true);setError('unavailable');}}
    finally{performance.mark('reeflat:recovery-read');}
   });
-  void readPlugins().then(plugins=>{performance.mark('reeflat:catalog-read');if(current)setRecords(plugins);}).catch(()=>{if(current)setError('unavailable');});
-  void layoutRead.catch(()=>{if(current){performance.mark('reeflat:startup-failed');setWorkspaceChecked(false);setError('unavailable');}}).finally(()=>{
+  void readPlugins().then(plugins=>{performance.mark('reeflat:catalog-read');if(current)setRecords(plugins);}).catch(()=>{if(current)setError(previous=>previous||'unavailable');});
+  void layoutRead.catch(reason=>{
+   if(!current)return;
+   performance.mark('reeflat:startup-failed');setWorkspaceChecked(false);
+   setError(mobileHost?translate(locale,workspaceErrorMessage(reason?.code)):'unavailable');
+  }).finally(()=>{
    if(current)setRecovering(false);
   });return()=>{current=false;};},[]);
 
@@ -881,6 +885,7 @@ function App({space}:{space?:DataSpaceState}) {
     </>;
  const settingsWindow=!mobileShell&&<SettingsWindow open={settings} locale={locale} tab={settingsTab??'general'} onTabChange={setSettingsTab} onClose={()=>setSettings(false)} feedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>}>{settingsContent}</SettingsWindow>;
  if(recovering&&!workbench)return <StartupScreen><p role="status">{translate(zh, "workbench.readingWorkspace")}</p></StartupScreen>;
+ if(mobileHost&&!workbench&&error)return <StartupScreen busy={false}><p role="alert">{workspaceError}</p></StartupScreen>;
  const openExtensions=()=>{setSettingsTab('extensions');setSettings(true);};
  const emptyShell=workbench?.panels.length===0&&!records.some(row=>row.kind==='plugin'&&row.registered&&row.enabled);
  if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} compact/>} panels={workbench.panels} records={records} locale={locale} blocked={busy||recovering} addBlocked={mutationsBlocked} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareSwitch} onWorkspace={id=>select(id)} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onAdd={addPanel} feedback={<>{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;

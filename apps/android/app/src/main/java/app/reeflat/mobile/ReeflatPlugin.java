@@ -80,7 +80,7 @@ public class ReeflatPlugin extends Plugin {
                 File root = new File(installation, "reeflat-root");
                 AndroidSecrets secrets = new AndroidSecrets(root.getPath());
                 reminders.apply(new JSONObject(Mobile.applicationNotifications(installation.getPath(), "")));
-                Host host = Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system);
+                Host host = Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system, secrets.initialize);
                 try { host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), "", null), ""); }
                 catch (Exception error) { ReeflatAlarmScheduler.report(error); }
                 ready.complete(host);
@@ -123,6 +123,11 @@ public class ReeflatPlugin extends Plugin {
                             JSObject result = new JSObject(); result.put("response", response); call.resolve(result);
                         }
                     });
+                } catch (java.util.concurrent.ExecutionException error) {
+                    String message = error.getCause().getMessage();
+                    String code = message == null ? "" : message.split(":", 2)[0];
+                    if (!code.matches("workspace_[a-z_]+|unsupported_format|unsafe_path|root_in_use")) code = "workspace_unavailable";
+                    call.reject("workspace_unavailable", code);
                 } catch (Exception error) { call.reject("unknown"); }
             });
         } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }

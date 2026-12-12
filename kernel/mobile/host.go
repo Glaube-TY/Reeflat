@@ -51,10 +51,14 @@ func OpenWithDeviceName(directory, temporary, deviceName string, secrets Secrets
 }
 
 func OpenWithNotifications(directory, temporary, deviceName string, secrets Secrets, notifications Notifications) (*Host, error) {
-	return OpenWithNetwork(directory, temporary, deviceName, secrets, notifications, nil)
+	initialize, err := AndroidFirstUse(directory, false)
+	if err != nil {
+		return nil, err
+	}
+	return OpenWithNetwork(directory, temporary, deviceName, secrets, notifications, nil, initialize)
 }
 
-func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, notifications Notifications, network NetworkProxy) (*Host, error) {
+func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, notifications Notifications, network NetworkProxy, initialize bool) (*Host, error) {
 	if !filepath.IsAbs(directory) || !filepath.IsAbs(temporary) || temporary == directory || strings.HasPrefix(temporary, directory+string(filepath.Separator)) || secrets == nil || secrets.Kind() != "android-keystore" {
 		return nil, platform.ErrInvalid
 	}
@@ -69,7 +73,11 @@ func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, n
 	if err := os.Setenv("SQLITE_TMPDIR", temporary); err != nil {
 		return nil, err
 	}
-	return openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network)
+	host, err := openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network, initialize)
+	if err != nil {
+		return nil, errors.New(storage.WorkspaceErrorCode(err))
+	}
+	return host, nil
 }
 
 func AndroidFirstUse(directory string, hasKey bool) (bool, error) {
@@ -94,7 +102,7 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 		secrets == nil || secrets.Kind() != "aes256-gcm" {
 		return nil, platform.ErrInvalid
 	}
-	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil, nil)
+	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -105,10 +113,10 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 	return host, nil
 }
 
-func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy) (*Host, error) {
+func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy, initialize bool) (*Host, error) {
 	life, cancel := context.WithCancel(platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend))
 	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
-	if err := h.open(); err != nil {
+	if err := h.open(initialize); err != nil {
 		h.Close()
 		return nil, err
 	}
@@ -180,15 +188,7 @@ func (h *Host) retire() error {
 	return err
 }
 
-func (h *Host) open() error {
-	initialize := false
-	if h.backend == "android" {
-		var err error
-		initialize, err = AndroidFirstUse(h.dir, false)
-		if err != nil {
-			return err
-		}
-	}
+func (h *Host) open(initialize bool) error {
 	root, err := storage.OpenWorkspace(h.dir, h.secrets, storage.WorkspaceIntent{Initialize: initialize, Welcome: builtin.Included()})
 	if err != nil {
 		return err

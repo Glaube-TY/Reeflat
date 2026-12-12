@@ -81,31 +81,6 @@ func main() {
 	}
 }
 
-func workspaceOpenError(err error) string {
-	switch {
-	case errors.Is(err, storage.ErrIdentityLost):
-		return "workspace_identity_lost"
-	case errors.Is(err, storage.ErrGroupUnproven):
-		return "workspace_group_unproven"
-	case errors.Is(err, storage.ErrNameConflict):
-		return "workspace_name_conflict"
-	case errors.Is(err, storage.ErrExternal):
-		return "workspace_changed"
-	case errors.Is(err, storage.ErrDirectoryConfirmationRequired):
-		return "directory_confirmation_required"
-	case errors.Is(err, storage.ErrUnsupportedFormat):
-		return "unsupported_format"
-	case errors.Is(err, storage.ErrUnsafePath):
-		return "unsafe_path"
-	case errors.Is(err, storage.ErrRootInUse):
-		return "root_in_use"
-	case errors.Is(err, storage.ErrIncompatible), errors.Is(err, os.ErrNotExist):
-		return "workspace_incomplete"
-	default:
-		return "workspace_unavailable"
-	}
-}
-
 func run() error {
 	directory := flag.String("isolated-root", "", "explicit isolated validation Root")
 	productRoot := flag.String("root", "", "explicit user-selected workspace directory")
@@ -270,7 +245,7 @@ func run() error {
 	}
 	if err != nil {
 		if ordinary && *useBridge && *desktopLocalAPI {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"id": "workspace-open-error", "ok": false, "code": workspaceOpenError(err)})
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"id": "workspace-open-error", "ok": false, "code": storage.WorkspaceErrorCode(err)})
 		}
 		return err
 	}

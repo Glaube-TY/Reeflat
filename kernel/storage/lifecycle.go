@@ -21,6 +21,31 @@ var (
 	errStateLayout   = fmt.Errorf("state_layout: %w", ErrIncompatible)
 )
 
+func WorkspaceErrorCode(err error) string {
+	switch {
+	case errors.Is(err, ErrIdentityLost):
+		return "workspace_identity_lost"
+	case errors.Is(err, ErrGroupUnproven):
+		return "workspace_group_unproven"
+	case errors.Is(err, ErrNameConflict):
+		return "workspace_name_conflict"
+	case errors.Is(err, ErrExternal):
+		return "workspace_changed"
+	case errors.Is(err, ErrDirectoryConfirmationRequired):
+		return "directory_confirmation_required"
+	case errors.Is(err, ErrUnsupportedFormat):
+		return "unsupported_format"
+	case errors.Is(err, ErrUnsafePath):
+		return "unsafe_path"
+	case errors.Is(err, ErrRootInUse):
+		return "root_in_use"
+	case errors.Is(err, ErrIncompatible), errors.Is(err, os.ErrNotExist):
+		return "workspace_incomplete"
+	default:
+		return "workspace_unavailable"
+	}
+}
+
 type WorkspaceIntent struct {
 	Selected   bool
 	Initialize bool

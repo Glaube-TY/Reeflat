@@ -14,12 +14,13 @@ import app.reeflat.kernel.mobile.Secrets;
 final class AndroidSecrets implements Secrets {
     private static final String ALIAS = "app.reeflat.mobile.secrets.v1";
     private final SecretKey key;
+    final boolean initialize;
 
     AndroidSecrets(String directory) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         boolean hasKey = store.containsAlias(ALIAS);
-        boolean initialize = app.reeflat.kernel.mobile.Mobile.androidFirstUse(directory, hasKey);
+        initialize = app.reeflat.kernel.mobile.Mobile.androidFirstUse(directory, hasKey);
         if (!hasKey) {
             if (!initialize) throw new IllegalStateException("workspace_identity_lost");
             KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
