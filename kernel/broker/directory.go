@@ -111,6 +111,25 @@ func (b *Broker) current(ctx context.Context) error {
 
 type viewQueryKey struct{}
 
+type searchQueryKey struct{}
+
+func WithSearchQuery(ctx context.Context, binding contract.PluginEntityBinding) context.Context {
+	return context.WithValue(contract.WithReadOnly(ctx), searchQueryKey{}, binding)
+}
+
+func searchQueryAllowed(binding contract.PluginEntityBinding, descriptor Descriptor) bool {
+	if descriptor.Provider != "" || descriptor.DomainOperationKey != "read" {
+		return false
+	}
+	switch descriptor.OperationID {
+	case "data.get", "data.list":
+		return binding.Kind == "records"
+	case "files.list", "files.lookup", "files.read", "files.read.chunk", "files.index.filtered", "files.index.summaries", "files.search":
+		return binding.Kind == "files"
+	}
+	return false
+}
+
 func WithViewQuery(ctx context.Context) context.Context {
 	return context.WithValue(contract.WithReadOnly(ctx), viewQueryKey{}, true)
 }
@@ -132,6 +151,9 @@ func (b *Broker) allowed(ctx context.Context, descriptor Descriptor) bool {
 		return false
 	}
 	if descriptor.Provider == "" && ctx.Value(viewQueryKey{}) != nil && !viewQueryAllowed(descriptor.OperationID) {
+		return false
+	}
+	if binding, ok := ctx.Value(searchQueryKey{}).(contract.PluginEntityBinding); ok && !searchQueryAllowed(binding, descriptor) {
 		return false
 	}
 	if transport := Transport(ctx); transport != "" && descriptor.Provider != "" && (descriptor.APIContractKey == "" || !slices.Contains(descriptor.Transports, transport)) {
@@ -223,6 +245,14 @@ func (b *Broker) Invoke(ctx context.Context, id string, input json.RawMessage) (
 	}
 	if !b.allowed(ctx, operation.definition.Descriptor) {
 		return nil, storage.ErrForbidden
+	}
+	if binding, ok := ctx.Value(searchQueryKey{}).(contract.PluginEntityBinding); ok && binding.Kind == "records" {
+		var request struct {
+			TypeKey string `json:"typeKey"`
+		}
+		if json.Unmarshal(input, &request) != nil || request.TypeKey != binding.TypeKey {
+			return nil, storage.ErrForbidden
+		}
 	}
 	if err := operation.registration.check(ctx); err != nil {
 		return nil, err

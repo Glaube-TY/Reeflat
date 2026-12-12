@@ -1819,6 +1819,12 @@
           "query": {
             "type": "string"
           },
+          "entityId": {
+            "type": "string"
+          },
+          "locale": {
+            "type": "string"
+          },
           "from": {
             "type": "string"
           },
@@ -1866,13 +1872,11 @@
             "type": "string"
           }
         },
-        "required": [
-          "collection"
-        ],
+        "required": [],
         "additionalProperties": false
       },
       "outputSchema": {},
-      "description": "Read tasks headlessly. Collections inbox (no project), today (plan or scheduled), plan (manual planDay), upcoming, all, completed, someday, deferred and trash. day=YYYY-MM-DD; today/upcoming require from/until UTC boundaries (max 32 days); deferred requires from. Optional AND filters projectId/sectionId/parentId nullable UUID, tagId UUID, priority nullable, status, dueFrom/dueUntil UTC. sort=created/manual/title/due/priority/completed and descending boolean; null sort values last. viewId loads a saved filter by stable ID. Title substring query <=512. limit=1..5; identical cursor parameters and data revision required. Optional group=project|section|priority|date groups in the server order. Optional asOf pins defer visibility for today/upcoming (default from). Manual drag swaps distinct sortKey positions."
+      "description": "Read tasks headlessly. Collections inbox (no project), today (plan or scheduled), plan (manual planDay), upcoming, all, completed, someday, deferred and trash. day=YYYY-MM-DD; today/upcoming require from/until UTC boundaries (max 32 days); deferred requires from. Optional AND filters projectId/sectionId/parentId nullable UUID, tagId UUID, priority nullable, status, dueFrom/dueUntil UTC. sort=created/manual/title/due/priority/completed and descending boolean; null sort values last. viewId loads a saved filter by stable ID. Title substring query <=512. limit=1..5; identical cursor parameters and data revision required. Optional group=project|section|priority|date groups in the server order. Optional asOf pins defer visibility for today/upcoming (default from). Manual drag swaps distinct sortKey positions. Without collection, provide a nonblank query <=256 and limit 1..20 for title search across live tasks. Optional locale en or zh and either cursor or entityId. Returns up to 5 results with id, title, field, version and snippet per page."
     },
     {
       "key": "preferences",

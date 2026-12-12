@@ -47,6 +47,7 @@ function MoreBranch({index,busy,enabled,zh,load}:{index:number;busy:boolean;enab
 }
 
 export interface NotesProps {
+ returnFromDetail?:()=>Promise<void>;
  syncPolicy?:'local'|'hub-authoritative';invoke:Invoke;locale:'zh'|'en';available:boolean;visible?:boolean;active?:boolean;readOnly?:boolean;lifecycle:ViewLifecycle;contentRevision?:number;entityChanges?:readonly EntityChange[];
  compact?:{id:string;protect:PreviewProtection;open:(id:string)=>Promise<void>};
 }
@@ -73,7 +74,7 @@ function LinkedNotePreview({target,api,view,sourceId,protect,open}:{
   :<p role="status">{translate(zh, "notes.loading2")}</p>;
 }
 
-export default function NotesView({syncPolicy='local',invoke,locale,available,visible=true,active=true,readOnly=false,lifecycle,contentRevision=0,entityChanges,compact}:NotesProps){
+export default function NotesView({syncPolicy='local',invoke,locale,available,visible=true,active=true,readOnly=false,lifecycle,contentRevision=0,entityChanges,compact,returnFromDetail}:NotesProps){
  const compactId=compact?.id;
  const assistant=useAssistantNavigation();
  const api=useMemo(()=>createNotesClient(invoke,syncPolicy),[invoke,syncPolicy]),authority=syncPolicy==='hub-authoritative',zh=locale==='zh',bodyEditor=useRef<MarkdownHandle|null>(null);
@@ -613,8 +614,8 @@ export default function NotesView({syncPolicy='local',invoke,locale,available,vi
   </div></li>;
  }}/>;
  async function showTag(tag:string){if(!await saveRef.current())return;setSidebarTag(old=>({tag,serial:(old?.serial??0)+1}));setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
- async function showNavigation(){if(!await saveRef.current())return;setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
- useEffect(()=>{const node=documentPane.current;if(node)return bindBackNavigation(node,showNavigation,()=>available&&!!current&&!navigation);},[available,current,navigation]);
+ async function showNavigation(){if(returnFromDetail){await returnFromDetail().catch(()=>{});return;}if(!await saveRef.current())return;setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
+ useEffect(()=>{const node=documentPane.current;if(node)return bindBackNavigation(node,showNavigation,()=>available&&!!current&&!navigation);},[available,current,navigation,returnFromDetail]);
  function showDocument(){setNavigation(false);requestAnimationFrame(()=>documentPane.current?.focus({preventScroll:true}));}
  useEffect(()=>{if(!preview)return;const frame=requestAnimationFrame(()=>documentPane.current?.querySelector<HTMLElement>('.cm-content')?.focus({preventScroll:true}));return()=>cancelAnimationFrame(frame);},[preview?.file.fileId]);
  const viewGeneration=generation.current;

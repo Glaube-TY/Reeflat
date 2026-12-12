@@ -17,6 +17,7 @@ import {PackageInstaller,type PackagePicker} from './PackageInstaller';
 import {ExtensionCard} from './ExtensionCard';
 import {Icon} from '../../../sdk/plugin/icons-react.js';
 type BuiltinProps=import('../../../packages/ui/src/summary-react').SummaryViewProps & {
+ returnFromDetail?:()=>Promise<void>;
  active:boolean; mobile:boolean; lifecycle:ViewLifecycle; contentRevision:number; entityChanges?:readonly EntityChange[];
  saveAttachment?:typeof saveMobileAttachment;
  gettingStarted?:(action:GettingStartedAction)=>Promise<void>;
@@ -111,7 +112,7 @@ export class PanelErrorBoundary extends Component<{children:ReactNode;row?:Plugi
   : this.props.children;}
 }
 
-export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard,openPrimary,size,options}:{size?:BuiltinProps['size'];options?:BuiltinProps['options'];openPrimary?:BuiltinProps['openPrimary'];active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:ViewEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
+export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard,openPrimary,size,options,returnFromDetail}:{returnFromDetail?:BuiltinProps['returnFromDetail'];size?:BuiltinProps['size'];options?:BuiltinProps['options'];openPrimary?:BuiltinProps['openPrimary'];active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:ViewEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
  const identity=viewIdentity(entry),mobile='mount' in entry,mount=mobile?entry.mount:'desktop';
  const workspaceId=mobile?undefined:entry.workspaceId,panelId=mobile?undefined:entry.panelId,cardId=mobile&&entry.mount==='mobileBento'?entry.cardId:undefined;
  const [view,setView]=useState<NativeView>(),[error,setError]=useState(false),[retry,setRetry]=useState(0);
@@ -232,7 +233,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    {!cardId&&Builtin&&active&&error&&!view&&<button type="button" data-rf-variant="text" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.reloadPanel")}</button>}
    <PanelErrorBoundary row={cardId?undefined:row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={identity}>
    {row?.issue?<p role="status" data-rf-part="panel-unavailable">{extensionIssueMessage(locale,row)}</p>
-   :Builtin&&!(cardId&&error)?<Builtin invoke={invoke} interact={interact} openPrimary={openPrimary} size={size} options={cardId?options:undefined} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
+   :Builtin&&!(cardId&&error)?<Builtin invoke={invoke} interact={interact} returnFromDetail={returnFromDetail} openPrimary={openPrimary} size={size} options={cardId?options:undefined} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
      available={available} readOnly={readOnly} active={active} visible={visible} mobile={mobile}
      version={(view?.surfaceId??'')+'/'+(displayedRevision.current+remoteRevision)} openDetail={(viewKey,operation,input,focus)=>openDetail(entry,viewKey,operation,input,focus)}
      gettingStarted={entry.moduleKey==='welcome'?gettingStarted:undefined}

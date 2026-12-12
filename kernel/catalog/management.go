@@ -60,7 +60,7 @@ type managedPlugin struct {
 	Description             map[string]string            `json:"description,omitempty"`
 	Bundled                 bool                         `json:"bundled"`
 
-	SearchSources []contract.PluginSearchSource `json:"searchSources,omitempty"`
+	SearchSources []managedSearchSource `json:"searchSources,omitempty"`
 }
 type managementCursor struct {
 	Kind     string `json:"kind"`
@@ -162,7 +162,17 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 					row.Appearance = declaration.Appearance
 				}
 				row.DefaultViewKey = declaration.DefaultViewKey
-				row.SearchSources = declaration.SearchSources
+				if !mobileFrontend(ctx) {
+					for _, source := range declaration.SearchSources {
+						row.SearchSources = append(row.SearchSources, managedSearchSource{PluginSearchSource: source})
+					}
+				} else if row.Registered && row.Enabled && row.Installed && b.record.ID() == row.InstallationID && b.record.Revision() == row.Revision {
+					for _, source := range declaration.SearchSources {
+						if projection, _, err := b.searchSource(ctx, source.Key, "", nil); err == nil {
+							row.SearchSources = append(row.SearchSources, projection)
+						}
+					}
+				}
 				for _, view := range declaration.Views {
 					row.Views = append(row.Views, managedView{
 						Available:    row.Available && h.supports(ctx, declaration.Environments, view.Environments),

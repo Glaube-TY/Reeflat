@@ -8,7 +8,7 @@ export interface NativeView {entry?:string;resources?:string[];clientCapabilitie
 export interface NativeNavigation {surfaceId:string;id:string;workspaceId?:string;moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string}}
 export type NativeContextMenu = {workspaceId?:string;panelId?:string;x:number;y:number;surfaceId?:string;id?:string;closed?:false;items?:{key:string;title:{en:string;zh:string};group:string;disabled:boolean}[]}|{surfaceId:string;id:string;closed:true};
 export type ExtensionKind='plugin'|'theme'|'icons';
-export interface PluginRow extends ExtensionManifest {defaultViewKey?:string;searchSources?:import('../../../sdk/plugin/index.js').SearchSourceDeclaration[];syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:(import('../../../sdk/plugin/index.js').ViewDeclaration&{available?:boolean})[]}
+export interface PluginRow extends ExtensionManifest {defaultViewKey?:string;searchSources?:(import('../../../sdk/plugin/index.js').SearchSourceDeclaration&{grant:string;enabled:boolean;defaultEnabled:boolean})[];syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:(import('../../../sdk/plugin/index.js').ViewDeclaration&{available?:boolean})[]}
 export interface NotificationPolicy {state:string;enabled:boolean;showPreview:boolean;version:number;enabledAt:number;permissionState?:string;backgroundMode?:'exact'|'inexact'|'while-running';exactAlarmState?:'granted'|'denied'|'not-applicable';backgroundPlanExpired?:boolean}
 export type StartupBehavior='restore-last'|'choose-space';
 export interface WindowPreferences {minimizeToTray:boolean;startupBehavior:StartupBehavior;state:string}
@@ -130,7 +130,7 @@ export async function closeBrowserViews(){
 }
 export async function httpInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,renew=true):Promise<Reply<T>>{
  const request=input&&typeof input==='object'?input:null;
- const opening=operationId==='platform.views.open'&&request&&'mount' in request&&(request.mount==='mobilePrimary'||request.mount==='mobileBento');
+ const opening=operationId.startsWith('platform.search.')||operationId==='platform.views.open'&&request&&'mount' in request&&(request.mount==='mobilePrimary'||request.mount==='mobileBento');
  if(opening)viewClient??=createViewClient();
  const bound=request&&('surfaceId' in request||opening)?viewClient:undefined;
  const headers={'Content-Type':'application/json',...accessHeaders()} as Record<string,string>;

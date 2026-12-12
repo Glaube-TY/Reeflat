@@ -29,7 +29,7 @@ export function DatedNotes({preferences,disabled,choose,filters,controls,openFil
  preferences?:RecentPreferences;disabled:boolean;choose?:(change:Partial<RecentPreferences>,dismiss:()=>Promise<boolean>)=>Promise<boolean>;
  filters?:TopicFilters;controls?:ReactNode;openFilters?:()=>void;
 }){
- const {invoke,locale,openDetail,visible,version}=props,zh=locale==='zh';
+ const {invoke,locale,openDetail,visible,version}=props,zh=locale==='zh',mobile=!!props.openPrimary;
  const {count:limit,sortBy,sortOrder}=preferences??defaults;
  const {folder='',keyword='',tag=''}=filters??{};
  const topic=filters!==undefined,invalidFolder=topic&&!validTopicFolder(folder),configured=!invalidFolder&&!!(folder||keyword||tag);
@@ -55,8 +55,10 @@ export function DatedNotes({preferences,disabled,choose,filters,controls,openFil
    return {items,next:page.pending||page.items.length===5&&next<limit?
     signal=>read(signal,next,page.state,page.pending?page.items.length:0):undefined};
   }
-  return read(signal,0);
- },[invoke,limit,locale,sortBy,sortOrder,topic,configured,folder,keyword,tag]);
+  let page=await read(signal,0);
+  for(let step=0;mobile&&topic&&!page.items.length&&page.next&&step<3;step++)page=await page.next(signal);
+  return page;
+ },[invoke,limit,locale,sortBy,sortOrder,topic,configured,folder,keyword,tag,mobile]);
  const title=topic?(translate(zh, "notes.topicNotes")):(translate(zh, "notes.recentNotes"));
  const empty=translate(zh,invalidFolder?'notes.invalidTopicFolder':!topic?'notes.noNotesYet':configured?'notes.noMatchingNotes':'notes.setFiltersToShowNotes');
  return <SummaryList {...props} labels={noteSummaryLabels(props.locale)} readOnly={false} visible={visible&&!!preferences} version={version+'/'+limit+'/'+sortBy+'/'+sortOrder+'/'+(scope??'')} limit={limit}

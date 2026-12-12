@@ -6,7 +6,7 @@ import {
 } from '@reeflat/plugin';
 import {validateTaskValues as values,previewNext,seriesModel} from './model.ts';
 import {taskQuery,taskCollections} from './collections.ts';
-import {organizationDefaults} from './validation.ts';
+import {integer,organizationDefaults,uuid} from './validation.ts';
 import {registerOrganization,writableTask,taskSystem,taskDependencies,taskCommit} from './organization-service.js';
 import {registerContent} from './content.js';
 registerOrganization(registerTask,{query:taskQuery});
@@ -191,7 +191,34 @@ registerTask('create', create);
 registerTask('update', update);
 registerTask('read', ({ taskId, includeDeleted = false }) => task(taskId, includeDeleted));
 registerTask('list', list);
-registerTask('query', async input=>{let query=input;if(input.viewId){const view=await getRecord('saved-view',input.viewId);if(!view)rejectOperation('not_found');query={...JSON.parse(view.query),...input};delete query.viewId;}return listRecords('task',taskQuery(query));});
+async function searchTasks(input) {
+  const {query,limit,cursor,entityId,locale='en'}=input;
+  if(Object.keys(input).some(key=>!['query','limit','cursor','entityId','locale'].includes(key))||
+    typeof query!=='string'||!query.trim()||query.length>256||!['en','zh'].includes(locale)||
+    entityId!==undefined&&cursor!==undefined)rejectOperation('invalid_argument');
+  const request=taskQuery({collection:'all',query,limit:Math.min(integer(limit,1,20),5),cursor});
+  if(entityId!==undefined)request.filters.push({field:'taskId',op:'eq',value:uuid(entityId)});
+  const {items,nextCursor}=await listRecords('task',request);
+  return {items:items.map(record=>{
+    const {taskId,title,revision,completedAt,dueAt,planDay,startAt,createdAt}=record;
+    const [date,label]=completedAt?[completedAt]:dueAt?[dueAt,'tasks.due2']:
+      planDay?[planDay,'tasks.planned2']:startAt?[startAt,'tasks.start']:[createdAt,'tasks.created'];
+    const stamp=date.length===10?date:date.slice(0,16).replace('T',' ')+' UTC';
+    const snippet=taskSubtitle(record,locale)+' · '+(label?translate(locale,label)+' ':'')+stamp;
+    return {id:taskId,title,field:'title',version:String(revision),snippet};
+  }),...(nextCursor?{nextCursor}:{})};
+}
+registerTask('query', async input=>{
+  if(input.collection===undefined)return searchTasks(input);
+  let query=input;
+  if(input.viewId){
+    const view=await getRecord('saved-view',input.viewId);
+    if(!view)rejectOperation('not_found');
+    query={...JSON.parse(view.query),...input};
+    delete query.viewId;
+  }
+  return listRecords('task',taskQuery(query));
+});
 registerTask('preferences',input=>getViewState(input.panel?{panel:input.panel}:{}));
 registerTask('set-preferences',input=>{if(!input.value||Object.keys(input.value).length!==1||!taskCollections.includes(input.value.collection))rejectOperation('invalid_argument');return setViewState(input.value,input.state,input.panel?{panel:input.panel}:{});});
 registerTask('delete', input => changeDeleted(input, true));

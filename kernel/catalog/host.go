@@ -3,6 +3,7 @@ package catalog
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"runtime"
@@ -62,6 +63,7 @@ type Host struct {
 	bindings          map[string]*binding
 	bundled           map[string]*contract.PackageEnvelope
 	catalogContext    string
+	searchKey         string
 	engineMu          sync.Mutex
 	engine            *runner.Engine
 	closed            atomic.Bool
@@ -97,6 +99,7 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 		backend = runtime.GOOS
 	}
 	h := &Host{backend: backend, root: root, device: device, system: system, secrets: secrets, account: accountClient, directory: broker.NewDirectory(), bindings: make(map[string]*binding), bundled: make(map[string]*contract.PackageEnvelope), catalogContext: current, syncWake: make(chan struct{}, 1), relay: &relayRuntime{}}
+	h.searchKey = rand.Text()
 	h.safety = launchSafetyFrom(ctx)
 	h.faults = make(map[string]extensionFailure)
 	h.unavailable = make(map[string]*contract.PluginDeclaration)
@@ -187,7 +190,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "identity.allocate" || d.OperationID == "system.status" || d.OperationID == "system.environment" {
 			return manage
 		}
-		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" {
+		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" || strings.HasPrefix(d.OperationID, "platform.search.") {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.safety.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
@@ -723,6 +726,7 @@ func (h *Host) registerControl() error {
 	definitions = append(definitions, h.jobDefinitions()...)
 	definitions = append(definitions, h.dialogDefinitions()...)
 	definitions = append(definitions, h.viewDefinitions()...)
+	definitions = append(definitions, h.searchDefinitions()...)
 	definitions = append(definitions, h.dialogTransportDefinitions()...)
 	definitions = append(definitions, []broker.Definition{
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.list", DomainOperationKey: "read",

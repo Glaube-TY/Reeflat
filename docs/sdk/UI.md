@@ -204,6 +204,12 @@ import {Icon} from '@reeflat/plugin/icons-react';
 
 平台共享 TextMergeReview（packages/markdown/src/MergeReview.tsx）接收 base/local/remote、locale、canApply 与异步 onApply。重叠区域复用 @reeflat/plugin/sync 的比较计划，最终正文复用共享 Editor 的源码输入配置；业务只提供属性选择、最新版本核对和原保存入口。使用 DialogTrigger 的持久内容节点承载，关闭/返回由平台层栈处理；原输入和已编辑结果在本次挂载期间保留。比较预览与结果编辑区域共用公开主题变量 --rf-merge-height；结果编辑区受视口高度限制并在内部滚动，不另造编辑器或提交处理器。
 
+## 移动全局搜索
+
+清单的 `searchSources[]` 关联已有的实体来源和只读 `readOperation`。额外来源需用户在本设备启用。宿主传入 `query`、`locale`（`zh` 或 `en`）与 `limit`（1 至 5）。续读时附带 `cursor`。点击复核时改传 `entityId`，仅返回仍可读且匹配的实体。
+
+返回 `items` 数组。每项含 `id`、`title`、`field`（`title` 或 `body`）、字符串 `version` 和可选 `snippet`。文件使用内容版本 ID，记录使用十进制修订号。还有结果时返回 `nextCursor`。分块准备未结束时同时返回 `preparing: true`。游标须校验查询与来源版本。宿主会丢弃过时的批次。检索不得写入数据或重建索引。点击复核通过后，宿主使用实体来源声明的详情操作打开主组件。
+
 ## 移动手势与返回
 
 @reeflat/plugin/gestures 的 bindHorizontalSwipe(element,onSwipe,available,options?) 统一识别左右滑动。options 的 onStart(direction) 可拒绝本次手势，onMove(dx) 在拖动中连续提供位移，onEnd({dx,velocityX,cancelled}) 提供释放或取消，速度单位为 px/ms；不传 options 时保留松手触发的 onSwipe。编辑控件、链接、系统边缘、多指和原生横向滚动保留自己的输入。具有独立水平交互的区域使用 data-rf-horizontal-gestures，底部滚动入口使用 data-rf-ui=scroll-tabs；内层区域可绑定同一能力，不触发外层导航。返回值用于卸载清理。

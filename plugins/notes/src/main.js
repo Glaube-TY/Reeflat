@@ -4,14 +4,13 @@ import {isReeflatId} from '@reeflat/contracts';
 import {mergeNote} from './merge.ts';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
 import {notePaths,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
+import {isNoteFile,matchBodyChunk,searchNotePage} from './search.js';
 import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
 import {resolveWiki} from '../../../packages/markdown/src/wikilinks.ts';
 import {markdownHeadings} from '../../../packages/markdown/src/structure.ts';
 import {parseNote,parseNotePrefix,createNote as buildNote,editNote,metadataEdits,formatTimestamp,utf8Length} from './markdown.ts';
 
-// A committed source upload is a note before publish assigns its readable docs/ path.
-const isNoteFile=file=>file.fileExtension==='md'&&file.mime==='text/markdown';
 function noteFields(note) {
   return {id:note.fields.id,title:note.fields.title,tags:note.fields.tags,parentId:note.fields.parentId ?? null,icon:note.fields.icon ?? null,
     updated:formatTimestamp(note.fields.updated),
@@ -235,6 +234,7 @@ async function listNotes(input) {
   return { items, nextCursor: page.nextCursor };
 }
 async function searchNotes(input) {
+  if (input.locale !== undefined || input.entityId !== undefined) return searchNotePage(input);
   const limit = input.limit ?? 5;
   if (limit < 1 || limit > 5) throw new Error('notes_page_limit');
   const page = await searchFiles({ ...input, limit, literal: /\p{Script=Han}/u.test(input.query) });
@@ -1020,16 +1020,9 @@ registerNotes('workspace', async input => {
         if (!matches) build.body = {offset:header.fields.bodyOffset,tail:''};
       }
       if (build.body) {
-        // Stream literal matches: the shared word index cannot find Chinese substrings.
-        const chunk = await readTextFileChunk(node.fileId,{revision:node.revision,offset:build.body.offset});
-        if (chunk.offset !== build.body.offset || chunk.revision !== node.revision || typeof chunk.text !== 'string') rejectOperation('conflict');
-        const text = build.body.tail+chunk.text.toLowerCase();
-        matches = text.includes(needle);
-        if (!matches && chunk.nextOffset !== null) {
-          if (!Number.isSafeInteger(chunk.nextOffset) || chunk.nextOffset <= chunk.offset || chunk.nextOffset >= chunk.size) rejectOperation('capability_unavailable');
-          build.body = {offset:chunk.nextOffset,tail:text.slice(-needle.length)};
-          advance = false;
-        }
+        const result = await matchBodyChunk(node,build.body,needle);
+        matches = result.snippet !== undefined;
+        if (result.next) {build.body = result.next;advance = false;}
       }
     }
     if (matches) {build.items.push(node);build.matches.add(node.fileId);}
