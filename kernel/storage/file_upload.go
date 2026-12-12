@@ -195,6 +195,9 @@ func (s *Session) beginFileWrite(ctx context.Context, request FileBeginRequest) 
 		}
 		c.RelativePath = current.control.RelativePath
 	}
+	if c.isMobileHome() {
+		return nil, ErrForbidden
+	}
 	if c.validate() != nil {
 		return nil, errors.New("invalid_argument")
 	}
@@ -355,6 +358,9 @@ func (s *Session) commitFileUpload(ctx context.Context, request FileCommitReques
 	}
 	if u.revision != request.Revision || int64(len(u.body)) != u.total {
 		return fileWriteResult{}, false, ErrConflict
+	}
+	if u.control.isMobileHome() {
+		return fileWriteResult{}, false, ErrForbidden
 	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=? AND revision=?", request.RequestID, s.installation, s.owner, request.Revision)
 	if err != nil {

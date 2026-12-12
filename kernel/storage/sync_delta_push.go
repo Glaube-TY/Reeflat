@@ -273,7 +273,7 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 				return reject("invalid_domain_change")
 			}
 		}
-		if err := r.installSyncEntity(ctx, tx, adapter, next, change.Op, peer); err != nil {
+		if err := r.installSyncEntity(ctx, tx, adapter, next, false, peer); err != nil {
 			if errors.Is(err, ErrConflict) || errors.Is(err, ErrIncompatible) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrTypedRow) || errors.Is(err, ErrBodyTooLarge) {
 				return reject("invalid_domain_change")
 			}
@@ -350,7 +350,7 @@ func syncRowRank(wire string) int {
 		return 4
 	}
 }
-func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter sharedRowAdapter, entity syncv1.Entity, _ string, peer syncv1.Peer) error {
+func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter sharedRowAdapter, entity syncv1.Entity, baseline bool, peer syncv1.Peer) error {
 	if adapter.table != "entity_ownerships" {
 		var domain, kind, classes string
 		var container, purged sql.NullString
@@ -403,6 +403,21 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 	}
 	if row[adapter.primaryKey] != entity.ID {
 		return ErrForbidden
+	}
+	if adapter.table == "managed_files" && row["module_key"] == "platform" {
+		path, _ := row["logical_path"].(string)
+		if strings.EqualFold(path, mobileHomePath) && (!baseline || path != mobileHomePath || entity.Deleted || row["deleted_at"] != nil || row["file_extension"] != "json") {
+			return ErrForbidden
+		}
+	}
+	if adapter.table == "managed_file_versions" && !baseline {
+		var home bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM managed_files WHERE file_id=? AND module_key='platform' AND logical_path=? COLLATE NOCASE)", row["file_id"], mobileHomePath).Scan(&home); err != nil {
+			return err
+		}
+		if home {
+			return ErrForbidden
+		}
 	}
 	if deleted, ok := row["deleted_at"].(int64); ok {
 		if updated, _ := sqlInteger(row["updated_at"]); deleted > updated {

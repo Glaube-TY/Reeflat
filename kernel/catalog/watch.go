@@ -100,7 +100,7 @@ func (hub *backgroundHub) start() error {
 					return
 				}
 
-				generic, extensions, localNotes := len(changes) == 0, false, false
+				generic, extensions, localNotes, localFile := len(changes) == 0, false, false, false
 				domains := map[string]bool{}
 				var published []storage.SyncStateEvent
 				for _, change := range changes {
@@ -109,12 +109,13 @@ func (hub *backgroundHub) start() error {
 						continue
 					}
 					localNotes = localNotes || change.Origin == "local" && change.Domain == "notes"
+					localFile = localFile || change.Origin == "local" && change.Domain == "platform" && change.Type == "managed-file"
 					domains[change.Domain] = true
 					published = append(published, change)
 					extensions = extensions || change.Domain == "platform" && (change.Type == "plugin-installation" || change.Type == "" || change.Type == "plugin-setting")
 				}
 				hub.publishEntities(published)
-				if generic || localNotes {
+				if generic || localNotes || localFile {
 					hub.host.wakeSync()
 				}
 				if generic {

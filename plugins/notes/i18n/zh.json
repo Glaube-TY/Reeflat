@@ -65,6 +65,7 @@
   "notes.filtersWereNotSavedCheckTheValues": "未保存，请检查筛选条件。",
   "notes.foldAll": "全部折叠",
   "notes.folderIncludingSubfolders": "目录（含子目录）",
+  "notes.invalidTopicFolder": "请核对目录名。路径不能超过 507 字节。",
   "notes.icon": "图标",
   "notes.imagesAndAttachments": "图片与附件",
   "notes.importFiles": "导入文件",

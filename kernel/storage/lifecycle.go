@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -143,11 +144,11 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 		}
 		root, err = openRootWithOptions(directory, secrets, options, plans...)
 	}
-	if err != nil || !create {
-		if err == nil {
-			root.startSnapshots()
-		}
-		return root, err
+	if err != nil {
+		return nil, err
+	}
+	if !create {
+		return root.readyWorkspace()
 	}
 	space, device := root.SpaceID(), root.DeviceID()
 	if err := root.Close(); err != nil {
@@ -161,8 +162,15 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 	if root.DeviceID() != device {
 		return nil, errors.Join(ErrIdentityLost, root.Close())
 	}
-	root.startSnapshots()
-	return root, nil
+	return root.readyWorkspace()
+}
+
+func (r *Root) readyWorkspace() (*Root, error) {
+	if err := r.ensureMobileHome(context.Background()); err != nil {
+		return nil, errors.Join(err, r.Close())
+	}
+	r.startSnapshots()
+	return r, nil
 }
 
 func (r *Root) newDirectorySnapshot(selected bool) (string, error) {

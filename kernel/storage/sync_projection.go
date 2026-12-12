@@ -26,6 +26,9 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 		}
 		return original, receipt, nil, false, nil
 	}
+	if fileID := mobileHomeFileID(unit); fileID != "" {
+		return r.projectMobileHome(ctx, tx, unit, fileID)
+	}
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT sync_unit"); err != nil {
 		return original, receipt, nil, false, err
 	}

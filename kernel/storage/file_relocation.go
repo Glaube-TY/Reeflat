@@ -12,6 +12,9 @@ import (
 )
 
 func (s *Session) checkPresentationPath(ctx context.Context, fileID, location string) error {
+	if s.owner == "platform" && strings.EqualFold(location, mobileHomePath) {
+		return ErrForbidden
+	}
 	if !validDataPath(location) {
 		return errors.New("invalid_argument")
 	}
@@ -65,6 +68,9 @@ func (s *Session) checkPresentationPath(ctx context.Context, fileID, location st
 }
 
 func (s *Session) relocateFile(ctx context.Context, control fileControl, location string) error {
+	if control.isMobileHome() {
+		return ErrForbidden
+	}
 	p, err := s.projection(ctx, control.FileID)
 	if err != nil {
 		return err

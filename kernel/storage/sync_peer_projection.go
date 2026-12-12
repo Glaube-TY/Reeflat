@@ -189,7 +189,7 @@ func (peer *PeerSync) materialize(ctx context.Context, op syncpeer.Operation) (b
 			return err
 		}
 		resolved = record.State != "waiting"
-		if record.State != "applied" {
+		if record.State != "applied" && !(record.State == "conflict" && mobileHomeFileID(record.Unit) != "") {
 			return nil
 		}
 		entry := syncv1.Entry{RequestID: op.RequestID, WriterID: op.Writer, Units: []syncv1.CommittedUnit{projected}}

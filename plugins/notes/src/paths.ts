@@ -10,6 +10,11 @@ export function noteNameError(title:string):NoteNameError|null {
  try{if(bytes(title+'.md')>128)return 'long';}catch{return 'invalid';}
  return null;
 }
+export function validTopicFolder(folder:string){
+ if(!folder)return true;
+ if(folder.split('/').some(part=>noteNameError(part)))return false;
+ return bytes('docs/'+folder)<=512;
+}
 export function notePaths(nodes:Map<string,NotePathNode>):Map<string,string> {
  const paths=new Map<string,string>(),visiting=new Set<string>(),siblings=new Set<string>();
  for(const node of nodes.values()){

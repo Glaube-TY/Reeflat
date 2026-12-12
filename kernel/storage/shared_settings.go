@@ -12,15 +12,18 @@ import (
 const maxSharedSettingValue = 4096
 
 type SharedSetting struct {
-	Value json.RawMessage `json:"value"`
-	State string          `json:"state"`
+	Value    json.RawMessage        `json:"value"`
+	State    string                 `json:"state"`
+	FileID   string                 `json:"fileId,omitempty"`
+	Conflict *SharedSettingConflict `json:"conflict,omitempty"`
 }
 
 type SharedSettingChange struct {
-	Key       string          `json:"key"`
-	RequestID string          `json:"requestId"`
-	State     string          `json:"state"`
-	Value     json.RawMessage `json:"value"`
+	Key        string                   `json:"key"`
+	RequestID  string                   `json:"requestId"`
+	State      string                   `json:"state"`
+	Value      json.RawMessage          `json:"value"`
+	Resolution *SharedSettingResolution `json:"resolution,omitempty"`
 }
 
 type sharedSettingDocument struct {
@@ -58,6 +61,9 @@ func (r *Root) sharedSettingFiles() *Session {
 }
 
 func (r *Root) sharedSettingState(path, version string) string {
+	if path == mobileHomePath {
+		return digest([]byte(path + "\x00" + version))
+	}
 	return digest([]byte(r.spaceID + "\x00" + path + "\x00" + version))
 }
 
@@ -77,7 +83,7 @@ func (r *Root) sharedSettingValue(control fileControl) (SharedSetting, error) {
 	if err != nil {
 		return SharedSetting{}, ErrIncompatible
 	}
-	return SharedSetting{value, r.sharedSettingState(control.RelativePath, control.VersionID)}, nil
+	return SharedSetting{Value: value, State: r.sharedSettingState(control.RelativePath, control.VersionID)}, nil
 }
 
 func (r *Root) findSharedSetting(ctx context.Context, files *Session, path string) (*fileRecord, error) {
@@ -87,6 +93,9 @@ func (r *Root) findSharedSetting(ctx context.Context, files *Session, path strin
 	}
 	if err != nil {
 		return nil, err
+	}
+	if path == mobileHomePath {
+		return current, nil
 	}
 	if err := r.requireConflictFile(ctx, r.db["state"], files.owner, current.control.FileID); err != nil {
 		return nil, err
@@ -118,21 +127,42 @@ func (r *Root) ReadSharedSetting(ctx context.Context, key string, initial json.R
 		return SharedSetting{}, err
 	}
 	if current == nil {
-		return SharedSetting{value, r.sharedSettingState(path, "")}, nil
+		return SharedSetting{Value: value, State: r.sharedSettingState(path, "")}, nil
+	}
+	if path == mobileHomePath {
+		snapshot, err := r.mobileHomeSnapshot(ctx, current.control)
+		snapshot.FileID = current.control.FileID
+		return snapshot, err
 	}
 	if IsAgentMemorySetting(key) && current.control.ContentDeleted {
-		return SharedSetting{value, r.sharedSettingState(path, current.control.VersionID)}, nil
+		return SharedSetting{Value: value, State: r.sharedSettingState(path, current.control.VersionID)}, nil
 	}
 	return r.sharedSettingValue(current.control)
 }
 
 func (r *Root) ChangeSharedSetting(ctx context.Context, change SharedSettingChange) (SharedSetting, error) {
+	return r.changeSharedSetting(ctx, change, "")
+}
+
+func (r *Root) changeSharedSetting(ctx context.Context, change SharedSettingChange, initialFileID string) (SharedSetting, error) {
 	if contract.IsReadOnly(ctx) {
 		return SharedSetting{}, ErrForbidden
 	}
 	path, err := sharedSettingPath(change.Key)
 	if err != nil || !contract.IsID(change.RequestID) || !bareHashPattern.MatchString(change.State) {
 		return SharedSetting{}, errors.New("invalid_argument")
+	}
+	home := path == mobileHomePath
+	if change.Resolution != nil && (!home || !change.Resolution.valid(change.State)) {
+		return SharedSetting{}, ErrConflict
+	}
+	var layout mobileLayout
+	if home {
+		request, encodeErr := contract.MarshalJSON(change)
+		layout, err = decodeMobileLayout(change.Value)
+		if err != nil || encodeErr != nil || len(request) > 8192 {
+			return SharedSetting{}, errors.New("invalid_argument")
+		}
 	}
 	value, err := normalizeSharedSetting(change.Value)
 	if err != nil {
@@ -157,7 +187,7 @@ func (r *Root) ChangeSharedSetting(ctx context.Context, change SharedSettingChan
 	files := r.sharedSettingFiles()
 	agentMemory := IsAgentMemorySetting(change.Key)
 	withdraw := agentMemory && bytes.Equal(value, []byte("null"))
-	input := PutRequest{RequestID: change.RequestID, RelativePath: &path, Extension: "json", Content: body}
+	input := PutRequest{mobileHome: home, initialFileID: initialFileID, RequestID: change.RequestID, RelativePath: &path, Extension: "json", Content: body}
 	if pending, err := files.protectedInput(ctx, change.RequestID); err == nil && pending != nil {
 		input.FileID, input.ExpectedRevision = pending.control.FileID, pending.control.ExpectedRevision
 	} else if err != nil && !errors.Is(err, ErrNotFound) {
@@ -172,15 +202,27 @@ func (r *Root) ChangeSharedSetting(ctx context.Context, change SharedSettingChan
 			return SharedSetting{}, err
 		}
 		if current != nil {
-			if r.sharedSettingState(path, current.control.VersionID) != change.State {
+			if home {
+				ctx, err = r.mobileHomeWriteContext(ctx, current.control, change)
+				if err != nil {
+					return SharedSetting{}, err
+				}
+				if err := r.validateMobilePlacement(ctx, layout); err != nil {
+					return SharedSetting{}, err
+				}
+			} else if r.sharedSettingState(path, current.control.VersionID) != change.State {
 				return SharedSetting{}, ErrConflict
 			}
-			if !agentMemory || !current.control.ContentDeleted {
+			if change.Resolution == nil && (!agentMemory || !current.control.ContentDeleted) {
 				previous, err := r.sharedSettingValue(current.control)
 				if err != nil {
 					return SharedSetting{}, err
 				}
 				if bytes.Equal(previous.Value, value) {
+					if home {
+						previous.FileID = current.control.FileID
+						previous.State = change.State
+					}
 					return previous, nil
 				}
 			}
@@ -190,9 +232,14 @@ func (r *Root) ChangeSharedSetting(ctx context.Context, change SharedSettingChan
 				return SharedSetting{}, ErrConflict
 			}
 			if withdraw {
-				return SharedSetting{value, change.State}, nil
+				return SharedSetting{Value: value, State: change.State}, nil
 			}
-			if agentMemory {
+			if home {
+				if !contract.IsID(initialFileID) || change.Resolution != nil {
+					return SharedSetting{}, ErrConflict
+				}
+				input.FileID = initialFileID
+			} else if agentMemory {
 				input.FileID = change.Key[len(agentMemoryKeyPrefix):]
 			} else {
 				input.FileID, err = contract.NewID()
@@ -209,5 +256,9 @@ func (r *Root) ChangeSharedSetting(ctx context.Context, change SharedSettingChan
 	if outcome.control == nil || outcome.Status != "committed" {
 		return SharedSetting{}, ErrUnknown
 	}
-	return SharedSetting{value, r.sharedSettingState(path, outcome.control.VersionID)}, nil
+	result := SharedSetting{Value: value, State: r.sharedSettingState(path, outcome.control.VersionID)}
+	if home {
+		result.FileID = outcome.control.FileID
+	}
+	return result, nil
 }

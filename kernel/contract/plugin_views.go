@@ -2,9 +2,16 @@ package contract
 
 import "slices"
 
+type PluginBentoOption struct {
+	Key       string            `json:"key"`
+	MaxLength int               `json:"maxLength"`
+	Label     map[string]string `json:"label"`
+}
+
 type PluginBento struct {
-	Sizes       []string `json:"sizes"`
-	DefaultSize string   `json:"defaultSize"`
+	Options     []PluginBentoOption `json:"options,omitempty"`
+	Sizes       []string            `json:"sizes"`
+	DefaultSize string              `json:"defaultSize"`
 }
 
 type PluginSearchSource struct {
@@ -42,8 +49,8 @@ func (view *PluginView) decodePlacement(item map[string]any) bool {
 	if !hasBento {
 		return true
 	}
-	options, ok := pluginObject(bento, []string{"sizes", "defaultSize"})
-	if !ok {
+	options, ok := bento.(map[string]any)
+	if !ok || !objectFields(options, []string{"sizes", "defaultSize"}, []string{"options"}) {
 		return false
 	}
 	sizes, ok := pluginStrings(options["sizes"], 2)
@@ -52,6 +59,24 @@ func (view *PluginView) decodePlacement(item map[string]any) bool {
 		return false
 	}
 	view.Bento = &PluginBento{Sizes: sizes, DefaultSize: preferred}
+	if fields, declared := options["options"]; declared {
+		items, valid := pluginList(fields, 8)
+		if !valid || len(items) == 0 {
+			return false
+		}
+		seen := make(map[string]bool)
+		for _, item := range items {
+			field, ok := pluginObject(item, []string{"key", "label", "maxLength"})
+			key, _ := field["key"].(string)
+			names, labeled := pluginNames(field["label"])
+			limit, bounded := pluginInteger(field["maxLength"])
+			if !ok || !PluginKey(key) || seen[key] || !labeled || !bounded || limit < 1 || limit > 1024 {
+				return false
+			}
+			seen[key] = true
+			view.Bento.Options = append(view.Bento.Options, PluginBentoOption{Key: key, Label: names, MaxLength: int(limit)})
+		}
+	}
 	return true
 }
 

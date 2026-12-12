@@ -13,6 +13,7 @@ export interface SummaryViewProps {
  interact?:Invoke;
  openPrimary?:()=>Promise<unknown>;
  size?:'W'|'S';
+ options?:Readonly<Record<string,string>>;
  locale:'zh'|'en';
  visible:boolean;
  available:boolean;

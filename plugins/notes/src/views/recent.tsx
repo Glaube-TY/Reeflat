@@ -3,6 +3,7 @@ import {lazy,Suspense,useCallback,type ReactNode} from 'react';
 import {isReeflatId} from '@reeflat/contracts';
 import {SummaryList,type SummaryPage} from '../../../../packages/ui/src/summary-react';
 import {isDocumentIcon,type DocumentIconValue} from '../../../../sdk/plugin/document-icon.js';
+import {validTopicFolder} from '../paths';
 import {noteSortMenu,noteSummaryLabels,sortOrders,useNoteListPreferences,type NoteSummaryProps,type NoteSortOrder} from '../summary-options';
 
 const PreviewEditor=lazy(()=>import('./main'));
@@ -25,13 +26,13 @@ export default function RecentNotes(props:NoteSummaryProps){
 
 export type TopicFilters={folder:string;keyword:string;tag:string};
 export function DatedNotes({preferences,disabled,choose,filters,controls,openFilters,...props}:NoteSummaryProps&{
- preferences?:RecentPreferences;disabled:boolean;choose:(change:Partial<RecentPreferences>,dismiss:()=>Promise<boolean>)=>Promise<boolean>;
+ preferences?:RecentPreferences;disabled:boolean;choose?:(change:Partial<RecentPreferences>,dismiss:()=>Promise<boolean>)=>Promise<boolean>;
  filters?:TopicFilters;controls?:ReactNode;openFilters?:()=>void;
 }){
  const {invoke,locale,openDetail,visible,version}=props,zh=locale==='zh';
  const {count:limit,sortBy,sortOrder}=preferences??defaults;
  const {folder='',keyword='',tag=''}=filters??{};
- const topic=filters!==undefined,configured=!!(folder||keyword||tag);
+ const topic=filters!==undefined,invalidFolder=topic&&!validTopicFolder(folder),configured=!invalidFolder&&!!(folder||keyword||tag);
  const scope=topic?JSON.stringify([folder,keyword,tag]):undefined;
  const load=useCallback(async(signal:AbortSignal)=>{
   if(topic&&!configured)return [];
@@ -57,16 +58,16 @@ export function DatedNotes({preferences,disabled,choose,filters,controls,openFil
   return read(signal,0);
  },[invoke,limit,locale,sortBy,sortOrder,topic,configured,folder,keyword,tag]);
  const title=topic?(translate(zh, "notes.topicNotes")):(translate(zh, "notes.recentNotes"));
- const empty=topic?(configured?(translate(zh, "notes.noMatchingNotes")):(translate(zh, "notes.setFiltersToShowNotes"))):(translate(zh, "notes.noNotesYet"));
+ const empty=translate(zh,invalidFolder?'notes.invalidTopicFolder':!topic?'notes.noNotesYet':configured?'notes.noMatchingNotes':'notes.setFiltersToShowNotes');
  return <SummaryList {...props} labels={noteSummaryLabels(props.locale)} readOnly={false} visible={visible&&!!preferences} version={version+'/'+limit+'/'+sortBy+'/'+sortOrder+'/'+(scope??'')} limit={limit}
   title={title} empty={empty} controls={controls} queryScope={scope}
-  menu={dismiss=>[
+  menu={choose?dismiss=>[
    ...(openFilters?[{key:'topic-filters',label:translate(zh, "notes.filters"),disabled,run:async()=>{if(await dismiss())openFilters();}}]:[]),
    {key:'recent-note-count',label:translate(zh, "notes.numberOfNotes"),children:counts.map(count=>({
     key:String(count),label:translate(zh, "notes.notes2", [count]),checked:count===limit,disabled,run:()=>choose({count},dismiss),
    }))},
    noteSortMenu(locale,fields,{sortBy,sortOrder},disabled,change=>choose(change,dismiss)),
-  ]}
+  ]:undefined}
   load={load} onOpen={id=>openDetail('main','open-source-note',{id},true)}
   renderPreview={(item,protect,open)=><Suspense fallback={<p role="status">{translate(zh, "notes.loading2")}</p>}>
    <PreviewEditor key={item.id} {...props} compact={{id:item.id,protect,open}}/>

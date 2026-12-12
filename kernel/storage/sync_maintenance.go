@@ -159,10 +159,16 @@ func (r *Root) ReviewSyncMaintenance(ctx context.Context) (SyncMaintenanceReview
 	return result, nil
 }
 
-func (r *Root) mutateSyncDecision(ctx context.Context, role, epoch string, work func(*sql.Tx, *SyncMaintenance, SyncSwitchReview) error) error {
+func (r *Root) mutateSyncDecision(ctx context.Context, role, epoch string, work func(*sql.Tx, *SyncMaintenance, SyncSwitchReview) error) (result error) {
 	if contract.IsReadOnly(ctx) || r.recoveryOffline || !contract.IsID(epoch) {
 		return ErrForbidden
 	}
+	var activated bool
+	defer func() {
+		if result == nil && activated {
+			result = r.ensureMobileHome(ctx)
+		}
+	}()
 	if err := r.beginSharedWrite(ctx); err != nil {
 		return err
 	}
@@ -196,6 +202,7 @@ func (r *Root) mutateSyncDecision(ctx context.Context, role, epoch string, work 
 		return ErrIncompatible
 	}
 	decision.Role = role
+	previousStage := decision.Stage
 	previous, _ := json.Marshal(decision)
 	if err := work(tx, &decision, review); err != nil {
 		return err
@@ -207,6 +214,7 @@ func (r *Root) mutateSyncDecision(ctx context.Context, role, epoch string, work 
 	if err := writeSyncDecision(ctx, tx, decision); err != nil {
 		return err
 	}
+	activated = role == "hub" && previousStage != "active" && decision.Stage == "active"
 	return r.commitSharedState(tx)
 }
 

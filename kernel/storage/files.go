@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path"
 	"sync/atomic"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -112,6 +113,8 @@ type PutRequest struct {
 	ExpectedState    *string "json:\"expectedState,omitempty\""
 	MIME             *string "json:\"mime,omitempty\""
 	presentationPath string
+	mobileHome       bool
+	initialFileID    string
 }
 type Outcome struct {
 	RequestID string "json:\"requestId\""
@@ -277,6 +280,9 @@ func (s *Session) put(ctx context.Context, request PutRequest, reuse *fileContro
 		validateFileState(request.ExpectedState, s.owner) != nil {
 		return fileWriteResult{}, false, errors.New("invalid_argument")
 	}
+	if request.initialFileID != "" && (!request.mobileHome || request.FileID != request.initialFileID || request.ExpectedRevision != 0) {
+		return fileWriteResult{}, false, ErrConflict
+	}
 	retained, err := s.protectedInput(ctx, request.RequestID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return fileWriteResult{}, false, err
@@ -284,6 +290,18 @@ func (s *Session) put(ctx context.Context, request PutRequest, reuse *fileContro
 	if retained != nil {
 		if !sameFileInput(retained.control, request, deleted) || reuse != nil && retained.control.ObjectID != reuse.ObjectID {
 			return fileWriteResult{}, false, ErrConflict
+		}
+		if request.initialFileID != "" && retained.control.isMobileHome() {
+			current, err := r.mobileHomeFile(ctx)
+			if err != nil {
+				return fileWriteResult{}, false, err
+			}
+			if current == "" {
+				return s.publishFile(ctx, retained.control, retained.body, nil, "")
+			}
+			if current != request.FileID {
+				return fileWriteResult{}, false, ErrConflict
+			}
 		}
 		outcome, err := s.observe(ctx, request.RequestID, "")
 		return outcome, false, err
@@ -345,6 +363,14 @@ func (s *Session) newFileControl(ctx context.Context, request PutRequest, reuse 
 			control.RelativePath = existing.control.RelativePath
 		}
 	}
+	if control.isMobileHome() {
+		if !request.mobileHome || control.RelativePath != mobileHomePath || control.Extension != "json" || deleted || reuse != nil {
+			return fileControl{}, ErrForbidden
+		}
+		if _, err := decodeMobileHomeDocument(request.Content); err != nil {
+			return fileControl{}, err
+		}
+	}
 	if err := control.validate(); err != nil {
 		return fileControl{}, err
 	}
@@ -397,7 +423,15 @@ func (s *Session) publishFile(ctx context.Context, control fileControl, body []b
 	if reuse == nil {
 		objectPath := "files/" + objectRelativePath(s.owner, objectID)
 		if err := r.exclusiveWrite(objectPath, request.Content); err != nil {
-			return unknown, false, ErrUnknown
+			if !control.isMobileHome() || control.ExpectedRevision != 0 || !errors.Is(err, os.ErrExist) {
+				return unknown, false, ErrUnknown
+			}
+			if _, err := r.fileObjectBytes(&control); err != nil {
+				return unknown, false, errors.Join(ErrUnknown, err)
+			}
+			if err := r.synchronizeDirectory(path.Dir(objectPath)); err != nil {
+				return unknown, false, errors.Join(ErrUnknown, err)
+			}
 		}
 	} else if current == nil || current.control.ObjectID != reuse.ObjectID ||
 		current.control.ContentHash != control.ContentHash || current.control.Size != control.Size ||

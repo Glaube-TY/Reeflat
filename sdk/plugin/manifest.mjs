@@ -120,7 +120,18 @@ function checkPlacement(manifest) {
         ('entitySourceKey' in view && (!validKey(view.entitySourceKey) || entityTarget(view.entitySourceKey) !== view.targetViewKey))) invalid();
     if (view.hosts.includes('mobileBento')) {
       const bento = view.bento;
-      if (!validChoices(bento?.sizes, ['S', 'W']) || !bento.sizes.includes(bento.defaultSize) || Object.keys(bento).length !== 2) invalid();
+      if (!validChoices(bento?.sizes, ['S', 'W']) || !bento.sizes.includes(bento.defaultSize) || Object.keys(bento).some(key => !['sizes', 'defaultSize', 'options'].includes(key))) invalid();
+      if ('options' in bento) {
+        if (!Array.isArray(bento.options) || !bento.options.length || bento.options.length > 8) invalid();
+        const fields = new Set();
+        for (const field of bento.options) {
+          if (!validKey(field?.key) || fields.has(field.key) || Object.keys(field).length !== 3 ||
+              !Number.isInteger(field.maxLength) || field.maxLength < 1 || field.maxLength > 1024 ||
+              !field.label || Object.keys(field.label).length !== 2 ||
+              !['zh', 'en'].every(locale => typeof field.label[locale] === 'string' && field.label[locale].length && field.label[locale].length <= 128)) invalid();
+          fields.add(field.key);
+        }
+      }
     } else if ('bento' in view) invalid();
   }
   declarationKeys(entitySources, 'integrations.json: entitySources');

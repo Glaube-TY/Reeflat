@@ -210,7 +210,7 @@ func (peer *PeerSync) installBasis(ctx context.Context, base *peerBasis, generat
 			return ErrConflict
 		}
 		advanced := map[string]bool{}
-		if err := r.installCommittedSyncUnit(ctx, tx, epoch, 0, unit, advanced); err != nil {
+		if err := r.installCommittedSyncUnit(ctx, tx, epoch, 0, unit, advanced, true); err != nil {
 			return err
 		}
 		if err := peer.writeBasis(ctx, tx, base); err != nil {

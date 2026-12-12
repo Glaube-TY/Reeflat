@@ -15,7 +15,7 @@ func (h *Host) sharedSettingDefinitions() []broker.Definition {
 		{Descriptor: broker.Descriptor{OperationID: "platform.settings.shared.read", DomainOperationKey: "read",
 			Description:  "Read an extensible workspace setting with its default and compare-and-set token.",
 			InputSchema:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"defaultValue":{}},"required":["key","defaultValue"],"additionalProperties":false}`),
-			OutputSchema: json.RawMessage(`{"type":"object","properties":{"value":{},"state":{"type":"string"}},"required":["value","state"],"additionalProperties":false}`)},
+			OutputSchema: json.RawMessage(`{"type":"object","properties":{"value":{},"state":{"type":"string"},"fileId":{"type":"string"},"conflict":{"type":"object"}},"required":["value","state"],"additionalProperties":false}`)},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 				var request struct {
 					Key          string          `json:"key"`
@@ -31,8 +31,8 @@ func (h *Host) sharedSettingDefinitions() []broker.Definition {
 			}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.settings.shared.change", DomainOperationKey: "write",
 			Description:  "Set one workspace setting by key and state. Reuse the original request ID when observing an uncertain result.",
-			InputSchema:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"requestId":{"type":"string","format":"uuid"},"state":{"type":"string"},"value":{}},"required":["key","requestId","state","value"],"additionalProperties":false}`),
-			OutputSchema: json.RawMessage(`{"type":"object","properties":{"value":{},"state":{"type":"string"}},"required":["value","state"],"additionalProperties":false}`)},
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"},"requestId":{"type":"string","format":"uuid"},"state":{"type":"string"},"value":{},"resolution":{"type":"object","properties":{"heads":{"type":"array","items":{"type":"string"}},"fingerprint":{"type":"string"}},"required":["heads","fingerprint"],"additionalProperties":false}},"required":["key","requestId","state","value"],"additionalProperties":false}`),
+			OutputSchema: json.RawMessage(`{"type":"object","properties":{"value":{},"state":{"type":"string"},"fileId":{"type":"string"}},"required":["value","state"],"additionalProperties":false}`)},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 				var request storage.SharedSettingChange
 				if len(input) > 8192 || contract.Decode(input, &request) != nil {

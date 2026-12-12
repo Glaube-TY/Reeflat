@@ -50,7 +50,7 @@ export interface ViewDeclaration {
   readonly key:string; readonly kind:'component'|'web'; readonly title:{en:string;zh:string};
   readonly role:'primary'|'secondary'; readonly hosts:readonly ViewHost[]; readonly iconKey:string;
   readonly preferredWidth:number; readonly preferredHeight:number; readonly maxInstances:number|null;
-  readonly bento?:{readonly sizes:readonly BentoSize[];readonly defaultSize:BentoSize};
+  readonly bento?:{readonly sizes:readonly BentoSize[];readonly defaultSize:BentoSize;readonly options?:readonly {readonly key:string;readonly maxLength:number;readonly label:{readonly en:string;readonly zh:string}}[]};
   readonly targetViewKey?:string; readonly entitySourceKey?:string;
   readonly environments?:EnvironmentSupport; readonly operations?:readonly string[];
   readonly entry?:string; readonly resources?:readonly string[];

@@ -10,7 +10,8 @@ import type {PageControl} from '../../../sdk/plugin/page.js';
 import {MobileSettings} from './MobileSettings';
 import {useSyncStatus} from './SyncStatus';
 import {MobileBento} from './MobileBento';
-import {mobileHome} from './mobile-home';
+import {useMobileHome} from './useMobileHome';
+import {MobileHomeEditor} from './MobileHomeEditor';
 import type {SettingsTab} from './SettingsWindow';
 import {bindBackNavigation} from '../../../sdk/plugin/gestures.js';
 import './mobile-more.css';
@@ -69,7 +70,7 @@ function useHomeReturn(away:boolean){
  const origin=useRef<{button:HTMLElement;cardId?:string;item?:string;scrollTop:number;listTop?:number}>(null);
  const remember=(event:MouseEvent<HTMLElement>)=>{
   const button=event.target instanceof Element&&event.target.closest<HTMLElement>('button');
-  if(button&&button.closest('[data-rf-part=mobile-home-icons],[data-card-id],[data-rf-part=mobile-home-search]')){
+  if(button&&button.closest('[data-rf-part=mobile-home-icons],[data-card-id],[data-rf-part=mobile-home-search],[data-rf-part=home-edit]')){
    origin.current={button,cardId:button.closest<HTMLElement>('[data-card-id]')?.dataset.cardId,item:button.dataset.rfSummaryItem,scrollTop:event.currentTarget.scrollTop,listTop:button.closest('[data-rf-part=summary-content]')?.scrollTop};
   }
  };
@@ -121,15 +122,16 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
  const root=useRef<HTMLElement>(null),settingsPage=useRef<PageControl|null>(null),visited=useRef(new Map<string,PrimaryEntry>()),flight=useRef(false);
  const entries=paused?[]:primaryEntries(records);
  const ordered=(keys:readonly string[])=>keys.flatMap(key=>entries.find(entry=>entry.route===key)??[]);
- const tabs=ordered(mobileHome.tabs).slice(0,3);
- const icons=ordered(mobileHome.icons).slice(0,9);
+ const home=useMobileHome(locale,registerGuard,beforeChange);
+ const tabs=ordered(home.layout?.tabs??[]);
+ const icons=ordered(home.layout?.icons??[]);
  const selected=paused&&trail.at(-1)!==directory?undefined:trail.at(-1);
  const isTab=(route:string)=>tabs.some(entry=>entry.route===route);
  const secondary=!!selected&&!isTab(selected);
- const homeVisible=!selected&&!settingsPresent;
- const homeReturn=useHomeReturn(!!selected);
+ const homeVisible=!selected&&!settingsPresent&&!home.editor;
+ const homeReturn=useHomeReturn(!!selected||!!home.editor);
  const navigate=async(next:string[],handoff=false)=>{
-  if(flight.current||blocked||modalOpen||settingsPresent||held)throw Error('navigation_unavailable');
+  if(home.editor||flight.current||blocked||modalOpen||settingsPresent||held)throw Error('navigation_unavailable');
   const id=next.at(-1),entry=entries.find(item=>item.route===id);
   if(id&&id!==directory&&!entry)throw Error('component_unavailable');
   if(selected===id)return;
@@ -150,16 +152,19 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
  const showComponents=()=>navigate([directory]);
  const go=(route:string)=>void (route===directory?showComponents():route?select(route):showHome()).catch(()=>{});
  useLayoutEffect(()=>{controller.current={select,finishNavigation:()=>setHeld(undefined),showHome,showComponents};return()=>{controller.current=null;};});
- useBrowserBack(!!selected||settingsPresent);
+ useBrowserBack(!!selected||settingsPresent||!!home.editor);
  useLayoutEffect(()=>{
   const node=root.current;
-  if(!node||settingsPresent||!selected)return;
+  if(!node||settingsPresent)return;
+  if(home.editor)return bindBackNavigation(node,home.cancel,()=>true);
+  if(!selected)return;
   return bindBackNavigation(node,()=>navigate(isTab(selected)?[]:trail.slice(0,-1).filter(route=>entries.some(entry=>entry.route===route))),()=>true);
  });
  const title=selected===directory?translate(locale,'workbench.mobileComponents'):selected&&visited.current.get(selected)?.title[locale];
+ const editHome=<button type="button" data-rf-part="home-edit" data-rf-variant={home.attention?undefined:'ghost'} disabled={blocked} onClick={home.start}>{home.label}</button>;
  const homeLabel=translate(locale,'workbench.mobileHome'),moreLabel=translate(locale,'workbench.more');
  return <section {...mobilePressFeedback} ref={root} data-rf-ui="mobile-shell" data-panel-headers="hidden" aria-label={translate(locale,'workbench.mobileWorkbench')}>
-  <div data-rf-part="mobile-page-base" inert={settingsPresent||undefined}>
+  <div data-rf-part="mobile-page-base" inert={settingsPresent||!!home.editor||undefined}>
    <div data-rf-part="mobile-pages" data-secondary={secondary||undefined}>
     {secondary&&<header data-rf-ui="mobile-page-header">
      <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'workbench.mobileBack')} onClick={()=>window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true}))}><Icon name="reeflat-chevron-left"/></button>
@@ -175,13 +180,15 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
       <SyncEntry context={context} locale={locale} active={homeVisible} onSync={onSync}/>
       <div data-rf-part="mobile-notifications">{notifications}</div>
      </header>
+     {home.attention&&editHome}
      <nav data-rf-part="mobile-home-icons" aria-label={translate(locale,'workbench.mobileComponents')}>
       {icons.map(entry=><button key={entry.route} type="button" data-rf-variant="ghost" disabled={blocked} onClick={()=>go(entry.route)}>
        <Icon name={entry.iconKey}/><span>{entry.title[locale]}</span>
       </button>)}
       <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><Icon name="reeflat-more"/><span>{moreLabel}</span></button>
      </nav>
-     {!paused&&entries.length>0&&<MobileBento records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
+     {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
+     {!home.attention&&editHome}
     </section>
     {selected===directory&&<MobileLibrary entries={entries} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
     {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" hidden={entry.route!==selected}>
@@ -198,6 +205,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
    </nav>}
    <div data-rf-part="mobile-page-shade" aria-hidden="true"/>
   </div>
+  {home.editor&&<MobileHomeEditor locale={locale} records={records} {...home.editor}/>}
   <MobileSettings open={settingsOpen} onOpenChange={onSettingsChange} onPresenceChange={setSettingsPresent} tab={settingsTab} onTabChange={onSettingsTab} locale={locale} control={settingsPage} beforeClose={()=>Promise.resolve(true)} feedback={settingsFeedback}>
    <BeforePluginStop value={key=>beforeChange([...visited.current.keys()].filter(route=>route.startsWith(key+'/')))}>{settingsContent}</BeforePluginStop>
   </MobileSettings>

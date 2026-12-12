@@ -65,6 +65,7 @@
   "notes.filtersWereNotSavedCheckTheValues": "Filters were not saved. Check the values.",
   "notes.foldAll": "Fold all",
   "notes.folderIncludingSubfolders": "Folder (including subfolders)",
+  "notes.invalidTopicFolder": "Check the folder names and keep the path within 507 bytes.",
   "notes.icon": "Icon",
   "notes.imagesAndAttachments": "Images and attachments",
   "notes.importFiles": "Import files",

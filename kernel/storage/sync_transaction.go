@@ -65,7 +65,7 @@ func entityDependencies(unit syncv1.Unit) map[string]bool {
 	return keys
 }
 
-func graphValue(ctx context.Context, tx *sql.Tx, key string, target any) (bool, error) {
+func graphValue(ctx context.Context, tx stateReader, key string, target any) (bool, error) {
 	var source string
 	err := tx.QueryRowContext(ctx, "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key=?", key).Scan(&source)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -124,6 +124,9 @@ func (r *Root) prepareTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 		dep := syncv1.Dependency{Key: key, Write: keys[key], Head: head.Writer}
 		if dep.Write {
 			dep.Readers = head.Readers
+		}
+		if len(dep.Readers) > 0 && dep.Key == mobileHomeDependency(mobileHomeFileID(*unit)) && ctx.Value(mobileHomeBasis{}) != mobileHomeFingerprint(mobileHomeParents(dep)) {
+			return ErrConflict
 		}
 		t.Dependencies = append(t.Dependencies, dep)
 	}
@@ -203,6 +206,9 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 		}
 	}
 	record := transactionRecord{Unit: unit, State: "waiting"}
+	if fileID := mobileHomeFileID(unit); fileID != "" {
+		return r.receiveMobileHome(ctx, tx, record, fileID)
+	}
 	owner := transactionOwner(unit)
 	waiting := !r.projectionAvailable(owner)
 	branches := map[string]bool{}
@@ -294,6 +300,9 @@ func (r *Root) markTransaction(ctx context.Context, tx *sql.Tx, id, state string
 	}
 	if state == "applied" {
 		t := record.Unit.Transaction
+		if fileID := mobileHomeFileID(record.Unit); fileID != "" {
+			return saveMobileHomeHeads(ctx, tx, record, fileID, []string{id}, false)
+		}
 		for _, dep := range t.Dependencies {
 			key := headName(t.Epoch, dep.Key)
 			head := dependencyHead{Writer: id}

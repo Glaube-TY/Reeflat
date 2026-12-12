@@ -92,12 +92,13 @@ async function documentFor(view:NativeView,signal:AbortSignal){
  return '<!doctype html>'+document.documentElement.outerHTML;
 }
 
-export function BrowserPluginView({row,view,locale,visible,size,onCardFailure}:{size?:'S'|'W';onCardFailure:()=>void;row:PluginRow;view:NativeView;locale:'zh'|'en';visible:boolean}){
+export function BrowserPluginView({row,view,locale,visible,size,options,onCardFailure}:{size?:'S'|'W';options?:Readonly<Record<string,string>>;onCardFailure:()=>void;row:PluginRow;view:NativeView;locale:'zh'|'en';visible:boolean}){
  const card=view.mount==='mobileBento';
+ const layout=useRef({size,options});
  const frame=useRef<HTMLIFrameElement>(null),[document,setDocument]=useState(''),[failed,setFailed]=useState(false),menu=useContextMenu(),latest=useRef(view),localeRef=useRef(locale),menuRef=useRef(menu);latest.current=view;localeRef.current=locale;menuRef.current=menu;
  const complete=useRef<(()=>void)|undefined>(undefined);
  const publishState=useRef<(()=>void)|null>(null),updatePresentation=useRef<(()=>void)|null>(null),showing=useRef(visible);
- useLayoutEffect(()=>{showing.current=visible;if(visible)updatePresentation.current?.();},[visible]);
+ useLayoutEffect(()=>{layout.current={size,options};showing.current=visible;if(visible)updatePresentation.current?.();},[visible,size,options]);
  useEffect(()=>{
   const controller=new AbortController();
   setFailed(false);setDocument('');
@@ -111,7 +112,7 @@ export function BrowserPluginView({row,view,locale,visible,size,onCardFailure}:{
   let port:MessagePort|undefined,sequence=0,pending=0,closed=false,menuPending=false;let menuTimer:ReturnType<typeof setTimeout>|undefined;const notices=new Map<string,ReturnType<typeof notify>>(),iconResources=new Map<string,{mime:string;bytes:Uint8Array}>();let iconSelection='',iconBytes=0;
   const send=(value:unknown)=>{const text=JSON.stringify(value);if(!closed&&bounded(text,viewFrameBudget))port?.postMessage(text);};
   let appearance=showing.current?browserPresentation():emptyBrowserPresentation;
-  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,size,visible:showing.current,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
+  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,...(card?layout.current:{}),visible:showing.current,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
   const publish=()=>send({type:'view.state',result:state()});
   const refreshAppearance=()=>{
    const next=browserPresentation();
@@ -182,7 +183,7 @@ export function BrowserPluginView({row,view,locale,visible,size,onCardFailure}:{
   return()=>{closed=true;conflictLifetime.abort();publishState.current=null;updatePresentation.current=null;clearTimeout(menuTimer);if(menuPending)menuRef.current.close();window.removeEventListener('message',connect);off();port?.close();for(const notice of notices.values())notice.close();};
  },[view.surfaceId,view.generation,document]);
  useEffect(()=>publishState.current?.(),[view.contentRevision,view.readOnly]);
- useLayoutEffect(()=>{publishState.current?.();},[locale,visible]);
+ useLayoutEffect(()=>{publishState.current?.();},[locale,visible,size,options]);
  useEffect(()=>{
   if(!document||!frame.current)return;
   if(tauriHost){

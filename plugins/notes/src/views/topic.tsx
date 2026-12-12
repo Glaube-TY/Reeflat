@@ -13,7 +13,20 @@ function readTopicPreferences(value:unknown):TopicPreferences{
  return preferences;
 }
 
+function cleanFilters({folder='',keyword='',tag=''}:Partial<TopicFilters>){
+ return {
+  folder:folder.trim().replaceAll('\\','/').replace(/\/$/,''),
+  keyword:keyword.trim(),
+  tag:tag.trim().replace(/^#/,'').trim(),
+ };
+}
+
 export default function TopicNotes(props:NoteSummaryProps){
+ if(props.openPrimary)return <DatedNotes {...props} preferences={defaults} disabled filters={cleanFilters(props.options??{})}/>;
+ return <DesktopTopic {...props}/>;
+}
+
+function DesktopTopic(props:NoteSummaryProps){
  const zh=props.locale==='zh',id=useId(),label=translate(zh, "notes.filters");
  const settings=useNoteListPreferences(props,'topic',topicDefaults,readTopicPreferences);
  const dialog=useRef<DialogControl|null>(null),composing=useRef(false);
@@ -27,11 +40,7 @@ export default function TopicNotes(props:NoteSummaryProps){
   if(composing.current||!editing||attempted.current===editing)return flight.current;
   if(flight.current)return flight.current;
   attempted.current=editing;
-  const cleaned={
-   folder:editing.folder.trim().replaceAll('\\','/').replace(/\/$/,''),
-   keyword:editing.keyword.trim(),
-   tag:editing.tag.trim().replace(/^#/,'').trim(),
-  };
+  const cleaned=cleanFilters(editing);
   flight.current=settings.choose(cleaned,async()=>true).then(saved=>{
    if(draft.current!==editing)return;
    setFailed(!saved);

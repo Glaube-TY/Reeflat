@@ -316,6 +316,10 @@ func (r *Root) persistLocalSyncUnit(ctx context.Context, tx *sql.Tx, binding Syn
 }
 
 func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock syncv1.TimeStamp, inputs []journalRow) (syncv1.Unit, syncv1.CommittedUnit, error) {
+	return r.buildWriterSyncUnit(ctx, tx, rule, r.localDeviceID, clock, inputs)
+}
+
+func (r *Root) buildWriterSyncUnit(ctx context.Context, tx *sql.Tx, rule, writer string, clock syncv1.TimeStamp, inputs []journalRow) (syncv1.Unit, syncv1.CommittedUnit, error) {
 	unit := syncv1.Unit{Kind: "transaction", Rule: rule}
 	seen := map[[2]string]bool{}
 	committed := syncv1.CommittedUnit{Kind: unit.Kind, Rule: unit.Rule}
@@ -360,7 +364,8 @@ func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock
 			before = input.before.Payload()
 		}
 		for name, value := range payload {
-			if current != nil && equalDataValue(before[name], value) && !(rule == syncv1.WorkspaceOrderRule && name == "sortOrder") {
+			homePath := input.wire == "platform:managed-file" && name == "path" && value == mobileHomePath && payload["moduleKey"] == "platform"
+			if current != nil && equalDataValue(before[name], value) && !homePath && !(rule == syncv1.WorkspaceOrderRule && name == "sortOrder") {
 				continue
 			}
 			encoded, err := contract.CanonicalJSON(value)
@@ -372,11 +377,11 @@ func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock
 				base = &field.Clock
 			}
 			change.Fields[name] = syncv1.FieldChange{Value: encoded, Base: base, Clock: clock}
-			entity.Fields[name] = syncv1.Field{Value: encoded, Clock: syncv1.Stamp{TimeStamp: clock, Writer: r.localDeviceID}}
+			entity.Fields[name] = syncv1.Field{Value: encoded, Clock: syncv1.Stamp{TimeStamp: clock, Writer: writer}}
 		}
 		if after.Operation() == "delete" {
 			change.Op, change.Fields, change.Clock = "delete", map[string]syncv1.FieldChange{}, &clock
-			tombstone := syncv1.Stamp{TimeStamp: clock, Writer: r.localDeviceID}
+			tombstone := syncv1.Stamp{TimeStamp: clock, Writer: writer}
 			entity.Deleted, entity.Tombstone = true, &tombstone
 		} else if current != nil && current.Deleted {
 			change.Op = "restore"
@@ -405,7 +410,7 @@ func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock
 				base = &body.Clock
 			}
 			change.Fields["body"] = syncv1.FieldChange{Value: encoded, Base: base, Clock: clock}
-			entity.Fields["body"] = syncv1.Field{Value: encoded, Clock: syncv1.Stamp{TimeStamp: clock, Writer: r.localDeviceID}}
+			entity.Fields["body"] = syncv1.Field{Value: encoded, Clock: syncv1.Stamp{TimeStamp: clock, Writer: writer}}
 			blob := syncv1.BlobRef{SHA256: ref.SHA256, Bytes: ref.Bytes}
 			change.Blobs, entity.Blobs = []syncv1.BlobRef{blob}, []syncv1.BlobRef{blob}
 		}

@@ -374,7 +374,6 @@ func (s *Session) writeFileMutation(ctx context.Context, tx *sql.Tx, control fil
 }
 
 func (s *Session) writeFileMutationAt(ctx context.Context, tx *sql.Tx, control fileControl, current *fileRecord, batch *[]journalRow, now int64) error {
-	r := s.root
 	if current != nil && now < current.created {
 		now = current.created
 	}
@@ -382,6 +381,14 @@ func (s *Session) writeFileMutationAt(ctx context.Context, tx *sql.Tx, control f
 	if err != nil {
 		return err
 	}
+	if err := s.insertFileMutation(ctx, tx, control, current, now); err != nil {
+		return err
+	}
+	return s.appendFileJournal(ctx, tx, control, now, inputs, batch)
+}
+
+func (s *Session) insertFileMutation(ctx context.Context, tx *sql.Tx, control fileControl, current *fileRecord, now int64) error {
+	r := s.root
 	reuseObject := current != nil && current.control.ObjectID == control.ObjectID
 	if reuseObject {
 		if current.control.ContentHash != control.ContentHash || current.control.Size != control.Size ||
@@ -450,7 +457,7 @@ func (s *Session) writeFileMutationAt(ctx context.Context, tx *sql.Tx, control f
 	if err != nil || storedHash != hash || !sameText(stored.previous, previous) {
 		return errors.Join(ErrIncompatible, err)
 	}
-	return s.appendFileJournal(ctx, tx, control, now, inputs, batch)
+	return nil
 }
 
 func (s *Session) commitFile(ctx context.Context, control fileControl, current *fileRecord) error {
@@ -497,8 +504,8 @@ func (s *Session) commitFile(ctx context.Context, control fileControl, current *
 		return err
 	}
 	r.advanceLocalWriteProof(ctx, admission)
-	if current == nil && control.ModuleKey == "notes" && control.Extension == "md" {
-		r.publishNoteCreation(ctx, control)
+	if control.isMobileHome() || current == nil && control.ModuleKey == "notes" && control.Extension == "md" {
+		r.publishFileChange(ctx, control)
 	} else {
 		r.publishState()
 	}

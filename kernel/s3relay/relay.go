@@ -32,6 +32,7 @@ type Relay struct {
 	local       syncpeer.SignedMember
 	confirmed   map[string]bool
 	readBatches map[string]bool
+	homeReady   bool
 	fetchLAN    LANFetch
 	onPublish   func(string)
 }
@@ -346,6 +347,11 @@ func (relay *Relay) Sync(ctx context.Context, now time.Time) error {
 	pullErr := relay.pull(ctx, members, now)
 	if pullErr != nil && !errors.Is(pullErr, syncpeer.ErrWaiting) {
 		return pullErr
+	}
+	if pullErr == nil {
+		if err := relay.ensureMobileHome(ctx, now); err != nil {
+			return err
+		}
 	}
 	pending, err := relay.peer.Pending(ctx, now)
 	if err != nil {

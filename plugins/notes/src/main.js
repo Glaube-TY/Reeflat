@@ -3,7 +3,7 @@ import {registerOperation,registerView,registerEntitySource,invokeApi,openEntity
 import {isReeflatId} from '@reeflat/contracts';
 import {mergeNote} from './merge.ts';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
-import {noteNameError,notePaths,proposedPaths,titleKey} from './paths.ts';
+import {notePaths,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
 import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
 import {resolveWiki} from '../../../packages/markdown/src/wikilinks.ts';
@@ -746,8 +746,7 @@ registerNotes('recent-preferences',readRecentPreferences);
 registerNotes('set-recent-preferences',writeRecentPreferences);
 function topicFilters({folder='',keyword='',tag=''}){
  if(typeof folder!=='string'||typeof keyword!=='string'||typeof tag!=='string'||
-    keyword.length>160||tag.length>64||utf8Length('docs/'+folder)>512||
-    folder&&folder.split('/').some(part=>noteNameError(part)))rejectOperation('invalid_argument');
+    Array.from(keyword).length>160||Array.from(tag).length>64||!validTopicFolder(folder))rejectOperation('invalid_argument');
  return {folder,keyword,tag};
 }
 function topicPreferences(value){

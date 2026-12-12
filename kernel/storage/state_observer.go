@@ -87,27 +87,30 @@ func (r *Root) ReconcileState(ctx context.Context, previous string) (string, err
 // Called only with the Root writer held and after its actual State commit.
 func (r *Root) publishState() { r.publishStateEvents(nil) }
 
-func (r *Root) publishNoteCreation(ctx context.Context, control fileControl) {
-	version := r.stateQueryVersion(ctx, "platform")
+func (r *Root) publishFileChange(ctx context.Context, control fileControl) {
+	version, revision := r.stateQueryVersion(ctx, "platform")
 	if version == "" {
 		r.publishState()
 		return
 	}
+	key := syncv1.EntityKey{Domain: control.ModuleKey, Type: "managed-file", ID: control.FileID}
+	if control.ModuleKey == "notes" {
+		key.Type, revision = "document", 1
+	}
 	r.publishStateEvents([]SyncStateEvent{{
 		Kind: "entity.changed", SpaceID: r.spaceID,
-		EntityKey: syncv1.EntityKey{Domain: "notes", Type: "document", ID: control.FileID},
-		Revision:  1, QueryVersion: version, Origin: "local", RequestID: control.RequestID,
+		EntityKey: key, Revision: revision, QueryVersion: version, Origin: "local", RequestID: control.RequestID,
 	}})
 }
 
-func (r *Root) stateQueryVersion(ctx context.Context, domain string) string {
+func (r *Root) stateQueryVersion(ctx context.Context, domain string) (string, syncv1.Sequence) {
 	var epoch string
 	var revision int64
 	if err := r.db["state"].QueryRowContext(ctx, "SELECT context_epoch,revision FROM domain_query_states WHERE domain_key=?", domain).Scan(&epoch, &revision); err != nil {
-		return ""
+		return "", 0
 	}
 	source, _ := json.Marshal([]any{r.spaceID, domain, epoch, revision})
-	return digest(source)
+	return digest(source), syncv1.Sequence(revision)
 }
 
 func (r *Root) publishStateEvents(events []SyncStateEvent) {
@@ -169,11 +172,19 @@ func (r *Root) publishSyncState(ctx context.Context, entry syncv1.Entry) {
 	}
 	var events []SyncStateEvent
 	versions := map[string]string{}
+	var platformRevision syncv1.Sequence
 	add := func(key syncv1.EntityKey, authority, workspaceID string, revision syncv1.Sequence) {
 		queryVersion, known := versions[authority]
 		if !known {
-			queryVersion = r.stateQueryVersion(ctx, authority)
+			var current syncv1.Sequence
+			queryVersion, current = r.stateQueryVersion(ctx, authority)
+			if authority == "platform" {
+				platformRevision = current
+			}
 			versions[authority] = queryVersion
+		}
+		if revision == 0 && key.Domain == "platform" && key.Type == "managed-file" {
+			revision = platformRevision
 		}
 		if queryVersion != "" {
 			events = append(events, SyncStateEvent{Kind: "entity.changed", SpaceID: r.spaceID, EntityKey: key, Revision: revision,
@@ -181,8 +192,18 @@ func (r *Root) publishSyncState(ctx context.Context, entry syncv1.Entry) {
 		}
 	}
 	for _, unit := range entry.Units {
+		homeID := ""
+		if unit.Original != nil {
+			homeID = mobileHomeFileID(*unit.Original)
+			if homeID != "" {
+				add(syncv1.EntityKey{Domain: "platform", Type: "managed-file", ID: homeID}, "platform", "", 0)
+			}
+		}
 		for _, change := range unit.Changes {
 			key := change.EntityKey
+			if key.ID == homeID && key.Wire() == "platform:managed-file" {
+				continue
+			}
 			var workspaceID string
 			if key.Domain == "platform" {
 				switch key.Type {

@@ -3,6 +3,7 @@
  background:var(--rf-canvas); container:mobile-home / inline-size;
  padding:calc(var(--rf-safe-top) + var(--rf-space) * 2) max(calc(var(--rf-space) * 4), (100% - 600px) / 2) calc(var(--rf-space) * 5);
 }
+[data-rf-part=home-edit] {display:flex; inline-size:fit-content; min-block-size:48px; margin:calc(var(--rf-space) * 3) auto 0; color:var(--rf-accent)}
 [data-rf-part=mobile-home][hidden] {display:none}
 [data-rf-part=mobile-pages]:not(:has(+ [data-rf-ui=mobile-nav])) {padding-block-end:var(--rf-safe-bottom)}
 [data-rf-part=mobile-pages]:has(> [data-rf-part=mobile-home]:not([hidden]), > [data-rf-part=mobile-library-scroll]) {background:var(--rf-canvas)}

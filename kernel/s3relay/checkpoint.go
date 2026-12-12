@@ -40,9 +40,51 @@ func checkpointPage(id string, index int) string {
 	return fmt.Sprintf("checkpoints/%s/%05d.enc", id, index)
 }
 
+func (relay *Relay) mobileHomeBaseline(ctx context.Context, proposal []byte) ([]byte, error) {
+	const name = "checkpoints/mobile-home.enc"
+	var winner bytes.Buffer
+	err := relay.read(ctx, checkpointKind, name, &winner, 16384)
+	if !errors.Is(err, ErrMissing) {
+		return winner.Bytes(), err
+	}
+	var sealed bytes.Buffer
+	if err := relay.keys.seal(ctx, checkpointKind, name, bytes.NewReader(proposal), &sealed, int64(len(proposal)), sha256.Sum256(proposal)); err != nil {
+		return nil, err
+	}
+	writeErr := relay.client.put(ctx, name, &sealed, int64(sealed.Len()), syncpeer.Digest(sealed.Bytes()), true)
+	if err := relay.read(ctx, checkpointKind, name, &winner, 16384); err != nil {
+		return nil, errors.Join(writeErr, err)
+	}
+	return winner.Bytes(), nil
+}
+
+func (relay *Relay) ensureMobileHome(ctx context.Context, now time.Time) error {
+	if relay.homeReady || !relay.trust.IsAdministrator(relay.local) {
+		return nil
+	}
+	proposal, err := relay.peer.MobileHomeCheckpoint(ctx, now)
+	if err != nil {
+		return err
+	}
+	if proposal != nil {
+		baseline, err := relay.mobileHomeBaseline(ctx, proposal)
+		if err != nil {
+			return err
+		}
+		if err := relay.peer.InstallMobileHomeCheckpoint(ctx, baseline, now); err != nil {
+			return err
+		}
+	}
+	relay.homeReady = true
+	return nil
+}
+
 func (relay *Relay) WriteCheckpoint(ctx context.Context, now time.Time) (string, error) {
 	if !relay.trust.IsAdministrator(relay.local) {
 		return "", syncpeer.ErrDenied
+	}
+	if err := relay.ensureMobileHome(ctx, now); err != nil {
+		return "", err
 	}
 	header, pages, err := relay.peer.Checkpoint(ctx, 128, now)
 	if err != nil {

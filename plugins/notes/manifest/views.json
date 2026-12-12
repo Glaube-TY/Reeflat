@@ -83,7 +83,11 @@
       "iconKey": "reeflat-tag",
       "targetViewKey": "main",
       "entitySourceKey": "note",
-      "bento": {"sizes": ["W", "S"], "defaultSize": "W"},
+      "bento": {"sizes": ["W", "S"], "defaultSize": "W", "options": [
+        {"key":"folder","maxLength":507,"label":{"zh":"文件夹","en":"Folder"}},
+        {"key":"tag","maxLength":64,"label":{"zh":"标签","en":"Tag"}},
+        {"key":"keyword","maxLength":160,"label":{"zh":"标题关键词","en":"Title keyword"}}
+      ]},
       "title": {"en": "Topic notes", "zh": "专题文档"},
       "preferredWidth": 0.34,
       "preferredHeight": 0.32,

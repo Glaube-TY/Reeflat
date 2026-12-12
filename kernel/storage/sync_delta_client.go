@@ -404,7 +404,7 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 			blockSyncUnit(unit, blocked)
 			continue
 		}
-		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Seq, unit, advanced); err != nil {
+		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Seq, unit, advanced, baseline); err != nil {
 			return err
 		}
 		committed = append(committed, unit)
@@ -496,7 +496,7 @@ func (r *Root) ReplayHeldSyncEntries(ctx context.Context, epoch string, domains 
 			retained = append(retained, entry)
 			continue
 		}
-		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Sequence, unit, advanced); err != nil {
+		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Sequence, unit, advanced, false); err != nil {
 			return err
 		}
 		committed = append(committed, unit)
@@ -539,7 +539,7 @@ func syncUnitUnavailable(unit syncv1.CommittedUnit, domains map[string]int, bloc
 		})
 }
 
-func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch string, sequence syncv1.Sequence, unit syncv1.CommittedUnit, advanced map[string]bool) error {
+func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch string, sequence syncv1.Sequence, unit syncv1.CommittedUnit, advanced map[string]bool, baseline bool) error {
 	if unit.WorkspaceClear != nil || unit.Rule == syncv1.WorkspaceClearRule {
 		if unit.Kind != "transaction" || unit.Rule != syncv1.WorkspaceClearRule || len(unit.Changes) != 0 || unit.WorkspaceClear == nil {
 			return ErrIncompatible
@@ -556,7 +556,7 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 		if !known || adapter.table == "shared_state_schema_identity" || !change.EntityKey.Valid() {
 			return ErrIncompatible
 		}
-		if err := r.installSyncEntity(ctx, tx, adapter, change.Entity, change.Op, syncv1.Peer{Epoch: epoch}); err != nil {
+		if err := r.installSyncEntity(ctx, tx, adapter, change.Entity, baseline, syncv1.Peer{Epoch: epoch}); err != nil {
 			return err
 		}
 		if err := writeSyncEntity(ctx, tx, change.Entity); err != nil {
@@ -568,6 +568,9 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 			}
 		}
 		advanced[change.Domain] = true
+	}
+	if baseline {
+		return r.validateMobileHomeBaseline(ctx, tx)
 	}
 	return nil
 }
