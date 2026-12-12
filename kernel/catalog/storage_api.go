@@ -21,7 +21,7 @@ func (h *Host) storageAPIDefinitions() []broker.Definition {
 		if string(input) != "{}" {
 			return nil, errors.New("invalid_argument")
 		}
-		return map[string]any{"spaceId": h.root.SpaceID(), "deviceId": h.root.DeviceID(), "storage": "sqlite", "syncPolicy": storage.SyncStoragePolicy()}, nil
+		return map[string]any{"spaceId": h.root.SpaceID(), "deviceId": h.root.DeviceID(), "storage": "sqlite", "formatVersion": h.root.FormatVersion(), "syncPolicy": storage.SyncStoragePolicy()}, nil
 	}}}
 	definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "system.status", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 		if string(input) != "{}" {

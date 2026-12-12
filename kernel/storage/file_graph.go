@@ -89,7 +89,11 @@ func controlFromVersion(file, version, object map[string]any) (fileControl, erro
 func objectRelativePath(module, id string) string { return module + "/.reeflat/versions/" + id }
 
 func tableRecords(db sqlQueryer, table, idColumn string) (map[string]map[string]any, error) {
-	rows, err := schemaRows(db, "SELECT * FROM "+quoteSQL(table))
+	return projectedRecords(db, quoteSQL(table), idColumn)
+}
+
+func projectedRecords(db sqlQueryer, source, idColumn string) (map[string]map[string]any, error) {
+	rows, err := schemaRows(db, "SELECT * FROM "+source)
 	if err != nil {
 		return nil, err
 	}

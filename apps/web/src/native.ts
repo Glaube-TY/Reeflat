@@ -70,6 +70,8 @@ export async function readPlugins(kind?:ExtensionKind):Promise<PluginRow[]>{
 }
 
 const workspaceErrors:Record<string,MessageKey>={
+ insufficient_storage:"workbench.insufficientStorage",
+ workspace_upgrade_failed:"workbench.workspaceUpgradeFailed",
  workspace_identity_lost:"workbench.workspaceIdentityLost",
  workspace_group_unproven:"workbench.workspaceGroupUnproven",
  workspace_name_conflict:"workbench.workspaceNameConflict",

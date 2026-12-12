@@ -236,7 +236,7 @@ func (r *Root) validateModuleGraph(db sqlQueryer, ownerships map[string]map[stri
 	for _, plan := range r.definition.modules {
 		for _, typeKey := range plan.order {
 			rowPlan := plan.rows[typeKey]
-			rows, err := tableRecords(db, rowPlan.table, sqlField(rowPlan.spec.idKey))
+			rows, err := projectedRecords(db, rowPlan.source(), sqlField(rowPlan.spec.idKey))
 			if err != nil {
 				return 0, err
 			}

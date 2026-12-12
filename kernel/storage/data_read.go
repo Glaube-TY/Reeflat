@@ -24,6 +24,12 @@ func compilePluginStorage(declaration *contract.PluginDeclaration) (*ModulePlan,
 }
 
 func (r *Root) RequirePluginStorage(declaration *contract.PluginDeclaration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.requirePluginStorage(declaration)
+}
+
+func (r *Root) requirePluginStorage(declaration *contract.PluginDeclaration) error {
 	if r.closed.Load() || declaration == nil {
 		return ErrForbidden
 	}
@@ -42,7 +48,7 @@ func (r *Root) RequirePluginStorage(declaration *contract.PluginDeclaration) err
 	if approved != nil && plan != nil && !bytes.Equal(approved.canonical, plan.canonical) {
 		return contract.ErrUnsupportedDeclaration
 	}
-	if approved == nil && plan != nil && slices.ContainsFunc(declaration.Views, func(view contract.PluginView) bool { return view.Kind == "component" }) {
+	if !r.definition.universal && approved == nil && plan != nil && slices.ContainsFunc(declaration.Views, func(view contract.PluginView) bool { return view.Kind == "component" }) {
 		return contract.ErrUnsupportedDeclaration
 	}
 	return nil
@@ -68,7 +74,7 @@ func (s *Session) dataRowPlan(key string) (*RowPlan, error) {
 
 // Ownership is filtered before count, predicates, ordering and keyset pagination.
 func (s *Session) dataSource(plan *RowPlan) (string, []any) {
-	return quoteSQL(plan.table) + " r JOIN entity_ownerships o ON o.entity_id=r." + quoteSQL(sqlField(plan.spec.idKey)) +
+	return plan.source() + " r JOIN entity_ownerships o ON o.entity_id=r." + quoteSQL(sqlField(plan.spec.idKey)) +
 		" AND o.data_class='module' AND o.owner_domain_key=? AND o.entity_type_key=? AND o.container_entity_id IS NULL AND o.purged_at IS NULL", []any{s.owner, plan.spec.key}
 }
 

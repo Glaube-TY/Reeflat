@@ -440,7 +440,7 @@ func (r *Root) admitNewPanel(ctx context.Context, tx *sql.Tx, device, workspace,
 			if view.Key != viewKey {
 				continue
 			}
-			if err := r.RequirePluginStorage(declaration); err != nil {
+			if err := r.requirePluginStorage(declaration); err != nil {
 				return err
 			}
 			if err := validatePanelCapacity(ctx, tx, workspace, declaration, view); err != nil {

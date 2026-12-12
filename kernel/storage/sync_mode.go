@@ -72,6 +72,9 @@ func (r *Root) loadSyncSwitch(ctx context.Context) error {
 }
 
 func (r *Root) guardSyncEpoch(ctx context.Context, epoch string) error {
+	if r.recoveryOffline {
+		return ErrForbidden
+	}
 	if r.syncSwitch.Load() != nil {
 		return ErrSyncSwitchPending
 	}
@@ -174,6 +177,9 @@ func (r *Root) saveSyncSwitch(ctx context.Context, plan SyncSwitchPlan) error {
 }
 
 func (r *Root) SealSyncSwitch(ctx context.Context, plan SyncSwitchPlan) error {
+	if r.recoveryOffline {
+		return ErrForbidden
+	}
 	if contract.IsReadOnly(ctx) || !plan.valid() {
 		return ErrForbidden
 	}

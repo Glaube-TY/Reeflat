@@ -21,6 +21,7 @@ import {NotificationCenterControl,NotificationSettings,type NotificationRoute} f
 import {SettingsWindow,type SettingsTab} from './SettingsWindow';
 import {SettingSelect} from './SettingSelect';
 import {SettingsGroup} from './SettingsGroup';
+import {SnapshotSettings} from './SnapshotSettings';
 import {DialogTrigger,type DialogControl} from '../../../sdk/plugin/dialog-react';
 import {AssistantNavigation,type AssistantBridge,type AssistantReference} from '../../../sdk/plugin/assistant-react';
 import {AgentDrawer} from './AgentDrawer';
@@ -862,6 +863,7 @@ function App({space}:{space?:DataSpaceState}) {
          </div>}
         </div>
        </SettingsGroup>
+       {settings&&settingsTab==='data'&&workbench&&<SnapshotSettings key={workbench.context} context={workbench.context} locale={locale}/>}
       </div>
      </section>
      <section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby="settings-tab-extensions" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">

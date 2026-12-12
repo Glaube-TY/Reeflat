@@ -189,7 +189,7 @@ func (h *Host) retire() error {
 }
 
 func (h *Host) open(initialize bool) error {
-	root, err := storage.OpenWorkspace(h.dir, h.secrets, storage.WorkspaceIntent{Initialize: initialize, Welcome: builtin.Included()})
+	root, err := storage.OpenWorkspace(h.dir, h.secrets, storage.WorkspaceIntent{Initialize: initialize, Welcome: builtin.Included(), AllowLegacyFallback: true})
 	if err != nil {
 		return err
 	}

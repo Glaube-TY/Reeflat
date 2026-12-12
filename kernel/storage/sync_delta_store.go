@@ -29,7 +29,7 @@ type SyncBinding struct {
 }
 
 func (r *Root) ReadSyncBinding(ctx context.Context) (*SyncBinding, error) {
-	if r.syncSwitch.Load() != nil {
+	if r.recoveryOffline || r.syncSwitch.Load() != nil {
 		return nil, nil
 	}
 	return r.readSyncBinding(ctx)
@@ -59,7 +59,7 @@ func validSyncBinding(binding SyncBinding) bool {
 }
 
 func (r *Root) ConfigureSyncBinding(ctx context.Context, binding SyncBinding) error {
-	if contract.IsReadOnly(ctx) || !validSyncBinding(binding) {
+	if r.recoveryOffline || contract.IsReadOnly(ctx) || !validSyncBinding(binding) {
 		return ErrForbidden
 	}
 	r.mu.Lock()

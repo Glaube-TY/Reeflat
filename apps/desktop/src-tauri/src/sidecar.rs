@@ -169,6 +169,8 @@ impl PipeState {
         if id == "workspace-open-error" && reply["ok"] == false {
             gate.workspace_error = Some(match reply["code"].as_str() {
                 Some("directory_confirmation_required") => "directory_confirmation_required",
+                Some("insufficient_storage") => "insufficient_storage",
+                Some("workspace_upgrade_failed") => "workspace_upgrade_failed",
                 Some("workspace_identity_lost") => "workspace_identity_lost",
                 Some("workspace_group_unproven") => "workspace_group_unproven",
                 Some("workspace_name_conflict") => "workspace_name_conflict",
@@ -366,7 +368,8 @@ impl Sidecar {
         let duration = match operation {
             "platform.views.invoke" | "platform.views.menu.invoke" => 135,
             "native.programs.choose" | "native.resources.choose" | "native.resources.menu" => 125,
-            "platform.workspaces.read" | "platform.storage.describe" => 60,
+            "platform.storage.describe" | "platform.backup.recover" => 900,
+            "platform.workspaces.read" | "platform.backup.snapshots" => 60,
             _ => 15,
         };
         match timeout(Duration::from_secs(duration), response).await {

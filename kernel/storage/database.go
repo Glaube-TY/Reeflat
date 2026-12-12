@@ -27,7 +27,7 @@ func (r *Root) databasePath(name string) (string, error) {
 	if r.definition.Stores[name] == nil {
 		return "", ErrIncompatible
 	}
-	relative := "database/" + name + ".sqlite"
+	relative := r.storeFile(name)
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		if err := r.check(relative+suffix, true); err != nil {
 			return "", err
@@ -43,7 +43,7 @@ func (r *Root) inspectDatabaseConnection(name string) (*sql.DB, error) {
 	}
 	// Dirty stores are admitted only through inspectDatabases and its protected recovery copy.
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := r.dir.Lstat("database/" + name + ".sqlite" + suffix); !errors.Is(err, os.ErrNotExist) {
+		if _, err := r.dir.Lstat(r.storeFile(name) + suffix); !errors.Is(err, os.ErrNotExist) {
 			return nil, errors.Join(ErrIncompatible, err)
 		}
 	}
@@ -144,7 +144,7 @@ func (r *Root) initializeStore(db *sql.DB, name string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec("PRAGMA user_version=" + strconv.Itoa(storeUserVersion)); err != nil {
+	if _, err := tx.Exec("PRAGMA user_version=" + strconv.Itoa(r.storeVersion())); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -162,7 +162,7 @@ func (r *Root) verifyStoreContents(db *sql.DB, name string) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != storeUserVersion {
+	if version != r.storeVersion() {
 		return ErrIncompatible
 	}
 	description, err := schemaDescription(db)
@@ -218,6 +218,13 @@ func (r *Root) initializePlatform(welcome bool) error {
 			return err
 		}
 	}
+	if r.definition.universal {
+		for _, plan := range r.definition.modules {
+			if _, err := tx.Exec("INSERT INTO plugin_contracts VALUES(?,?)", plan.key, string(plan.canonical)); err != nil {
+				return err
+			}
+		}
+	}
 	if welcome {
 		if err := initializeWelcomeWorkspace(tx, seconds); err != nil {
 			return err
@@ -235,6 +242,9 @@ func (r *Root) initializePlatform(welcome bool) error {
 	if err := r.initializeDeviceIdentity(seconds); err != nil {
 		return err
 	}
+	if r.generation != nil {
+		return r.initializeGeneration(now, coreID, stateID)
+	}
 	return r.writeManifest(now)
 }
 
@@ -245,7 +255,7 @@ func (r *Root) bindIndex(db *sql.DB, stateID string, seconds int64) error {
 
 func (r *Root) missingIndexImage() ([]byte, error) {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		if _, err := r.dir.Lstat("database/index.sqlite" + suffix); !errors.Is(err, os.ErrNotExist) {
+		if _, err := r.dir.Lstat(r.storeFile("index") + suffix); !errors.Is(err, os.ErrNotExist) {
 			return nil, errors.Join(ErrIncompatible, err)
 		}
 	}
@@ -270,6 +280,11 @@ func (r *Root) missingIndexImage() ([]byte, error) {
 	if err := r.bindIndex(index, r.stateID, time.Now().Unix()); err != nil {
 		return nil, err
 	}
+	if r.generation != nil {
+		if err := r.generation.bind(index, "index", 1); err != nil {
+			return nil, err
+		}
+	}
 	if err := r.verifyStoreContents(index, "index"); err != nil {
 		return nil, err
 	}
@@ -288,6 +303,11 @@ func (r *Root) writeManifest(now time.Time) error {
 }
 
 func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
+	if r.generation != nil {
+		if err := r.generation.verify(db, name); err != nil {
+			return err
+		}
+	}
 	switch name {
 	case "core":
 		if startup := r.startupAdmission; startup != nil && db == r.db["core"] && startup.writableCoreMatches {
@@ -307,6 +327,9 @@ func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
 		r.coreID = id
 		if err := r.readDeviceIdentity(db); err != nil {
 			return err
+		}
+		if g := r.generation; g != nil && (g.Core != id || g.Space != r.spaceID || g.Device != r.localDeviceID) {
+			return ErrGroupUnproven
 		}
 		if err := validateDeviceLayouts(db); err != nil {
 			return err
@@ -328,6 +351,17 @@ func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
 			return ErrIncompatible
 		}
 		r.stateID = id
+		if g := r.generation; g != nil {
+			if g.State != id {
+				return ErrGroupUnproven
+			}
+			if err := r.loadRecordContracts(db); err != nil {
+				return err
+			}
+			if err := r.verifyRecordConstraints(db); err != nil {
+				return err
+			}
+		}
 		identity, err := schemaRows(db, "SELECT * FROM shared_state_schema_identity")
 		if err != nil || len(identity) != 1 {
 			return ErrIncompatible
@@ -436,7 +470,7 @@ func (r *Root) inspectManifest() error {
 	if err != nil {
 		return err
 	}
-	return validateManifest(manifest)
+	return r.chooseGeneration(manifest)
 }
 
 func validateManifest(manifest []byte) error {
@@ -452,7 +486,7 @@ func validateManifest(manifest []byte) error {
 	if err != nil || format < 1 {
 		return ErrIncompatible
 	}
-	if format != rootFormatVersion {
+	if format != rootFormatVersion && format != currentFormat {
 		return ErrUnsupportedFormat
 	}
 	if features, present := value["requiredFeatures"]; present {

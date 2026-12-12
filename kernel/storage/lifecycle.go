@@ -23,6 +23,10 @@ var (
 
 func WorkspaceErrorCode(err error) string {
 	switch {
+	case errors.Is(err, ErrInsufficientStorage):
+		return "insufficient_storage"
+	case errors.Is(err, ErrUpgradeFailed):
+		return "workspace_upgrade_failed"
 	case errors.Is(err, ErrIdentityLost):
 		return "workspace_identity_lost"
 	case errors.Is(err, ErrGroupUnproven):
@@ -47,12 +51,13 @@ func WorkspaceErrorCode(err error) string {
 }
 
 type WorkspaceIntent struct {
-	Selected   bool
-	Initialize bool
-	ExpectedID string
-	Confirm    func(string) bool
-	ServerKey  []byte
-	Welcome    bool
+	AllowLegacyFallback bool
+	Selected            bool
+	Initialize          bool
+	ExpectedID          string
+	Confirm             func(string) bool
+	ServerKey           []byte
+	Welcome             bool
 }
 
 type WorkspaceProbe struct {
@@ -120,14 +125,14 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 	}
 	options := rootOpenOptions{create: create, workspace: &intent}
 	var plans []*ModulePlan
-	if intent.Welcome {
+	if !create && !probe.Manifest && intent.Welcome {
 		plans, err = formatTwoPlans()
 		if err != nil {
 			return nil, err
 		}
 	}
 	root, err := openRootWithOptions(directory, secrets, options, plans...)
-	if !create && (errors.Is(err, errStateLayout) || intent.Selected && errors.Is(err, ErrGroupUnproven)) {
+	if !create && !errors.Is(err, ErrUpgradeFailed) && (errors.Is(err, errStateLayout) || intent.Selected && errors.Is(err, ErrGroupUnproven)) {
 		if len(plans) == 0 {
 			plans, err = formatTwoPlans()
 			if err != nil {
@@ -139,6 +144,9 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 		root, err = openRootWithOptions(directory, secrets, options, plans...)
 	}
 	if err != nil || !create {
+		if err == nil {
+			root.startSnapshots()
+		}
 		return root, err
 	}
 	space, device := root.SpaceID(), root.DeviceID()
@@ -153,6 +161,7 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 	if root.DeviceID() != device {
 		return nil, errors.Join(ErrIdentityLost, root.Close())
 	}
+	root.startSnapshots()
 	return root, nil
 }
 
@@ -231,7 +240,7 @@ func (r *Root) recoverManifest(intent *WorkspaceIntent) error {
 		return err
 	}
 	for index, name := range databaseNames {
-		proof, err := r.copyInspectionFile(r.dir, "database/"+name+".sqlite", backup+"/"+name+".sqlite", maxSQLiteInspectionBytes)
+		proof, err := r.copyInspectionFile(r.dir, r.storeFile(name), backup+"/"+name+".sqlite", maxSQLiteInspectionBytes)
 		if err != nil || proof.SHA256 != admission.Digests[index] {
 			return errors.Join(ErrExternal, err)
 		}

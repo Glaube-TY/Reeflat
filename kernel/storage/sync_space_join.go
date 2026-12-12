@@ -69,7 +69,7 @@ func (r *Root) checkEmptyForSpaceJoinLocked(ctx context.Context) error {
 		if wire == "platform:schema-identity" || defaultPreferences && wire == "platform:user-preferences" {
 			continue
 		}
-		rows := quoteSQL(adapter.table)
+		rows := adapter.source()
 		var parameters []any
 		if defaultPreferences && adapter.table == "entity_ownerships" {
 			rows += " WHERE entity_id<>? OR data_class<>'platform' OR owner_domain_key<>'platform' OR entity_type_key<>'user-preferences' OR container_entity_id IS NOT NULL OR purged_at IS NOT NULL"
@@ -130,7 +130,7 @@ func (r *Root) validSpaceJoin(plan spaceJoinPlan) bool {
 
 func (r *Root) AdoptEmptySpace(ctx context.Context, spaceID, deviceID, origin string, binding SyncBinding) error {
 	plan := spaceJoinPlan{spaceID, deviceID, origin, binding}
-	if contract.IsReadOnly(ctx) || r.nativeSecrets == nil || !r.validSpaceJoin(plan) {
+	if r.recoveryOffline || contract.IsReadOnly(ctx) || r.nativeSecrets == nil || !r.validSpaceJoin(plan) {
 		return ErrForbidden
 	}
 	r.peerWork.Lock()
@@ -236,6 +236,12 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 	if r.nativeSecrets == nil {
 		return ErrForbidden
 	}
+	if r.generation != nil && r.generation.JoinReceipt == digest(sealed) {
+		if err := r.removeSpaceJoinJournal(); err != nil {
+			return err
+		}
+		return r.cleanSpaceJoin()
+	}
 	body, err := r.nativeSecrets.Unprotect(ctx, sealed, r.spaceJoinScope())
 	var plan spaceJoinPlan
 	if err != nil || contract.Decode(body, &plan) != nil || !r.validSpaceJoin(plan) {
@@ -261,7 +267,7 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 		return err
 	}
 	stagePath := filepath.Join(r.path, filepath.FromSlash(spaceJoinStage))
-	candidate, err := openRootWithOptions(stagePath, r.nativeSecrets, rootOpenOptions{create: true, identity: &plan}, modules...)
+	candidate, err := openRootWithOptions(stagePath, r.nativeSecrets, rootOpenOptions{create: true, identity: &plan, universal: r.generation != nil}, modules...)
 	if err != nil {
 		return err
 	}
@@ -289,6 +295,18 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 	}
 	if err := r.closeSpaceJoinStores(); err != nil {
 		return err
+	}
+	if r.generation != nil {
+		if err := r.installJoinedGeneration(candidate, sealed); err != nil {
+			if errors.Is(err, ErrUnknown) {
+				return err
+			}
+			return errors.Join(err, r.closeSpaceJoinStores(), r.removeSpaceJoinJournal(), r.cleanSpaceJoin())
+		}
+		if err := r.removeSpaceJoinJournal(); err != nil {
+			return err
+		}
+		return r.cleanSpaceJoin()
 	}
 	if err := r.dir.Rename("database", spaceJoinPrevious); err != nil {
 		return err
@@ -326,9 +344,49 @@ func (r *Root) installSpaceJoinStores() error {
 	if err := errors.Join(r.synchronizeDirectory("."), r.synchronizeDirectory(spaceJoinStage)); err != nil {
 		return err
 	}
-	var err error
-	r.databasePin, err = pinDirectory(filepath.Join(r.path, "database"), true)
+	if err := r.openJoinedStores(); err != nil {
+		return err
+	}
+	return r.inspectManifest()
+}
+
+func (r *Root) installJoinedGeneration(candidate *Root, journal []byte) error {
+	previous, err := r.read("reeflat.json", 4096)
 	if err != nil {
+		return err
+	}
+	if err := r.chooseGeneration(previous); err != nil {
+		return err
+	}
+	candidate.generation.JoinReceipt = digest(journal)
+	next, err := candidate.encodeGeneration()
+	if err != nil {
+		return err
+	}
+	if r.fail != nil {
+		if err := r.fail("before-space-join-promote"); err != nil {
+			return err
+		}
+	}
+	name := candidate.storeDirectory()
+	if err := r.dir.Rename(spaceJoinStage+"/"+name, name); err != nil {
+		return err
+	}
+	if err := errors.Join(r.synchronizeDirectory(generationFolder), r.synchronizeDirectory(spaceJoinStage+"/"+generationFolder)); err != nil {
+		return err
+	}
+	r.generation = nil
+	if err := r.chooseGeneration(next); err != nil {
+		return err
+	}
+	if err := r.openJoinedStores(); err != nil {
+		return err
+	}
+	return r.publishGeneration(previous, next)
+}
+
+func (r *Root) openJoinedStores() error {
+	if err := r.pinStores(); err != nil {
 		return err
 	}
 	r.startupAdmission = &startupAdmission{}
@@ -343,7 +401,7 @@ func (r *Root) installSpaceJoinStores() error {
 			return err
 		}
 	}
-	return r.admitPlatform()
+	return r.admitPlatformStores()
 }
 
 func (r *Root) closeSpaceJoinStores() error {

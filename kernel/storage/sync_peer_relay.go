@@ -42,7 +42,7 @@ func (r *Root) checkEmptyPeerRoot(ctx context.Context, db stateReader) error {
 			continue
 		}
 		var used bool
-		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+quoteSQL(adapter.table)+")").Scan(&used); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+adapter.source()+")").Scan(&used); err != nil {
 			return err
 		}
 		if used {

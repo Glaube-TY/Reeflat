@@ -315,12 +315,15 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 	if err != nil || read && !slices.Contains(declaration.RequiredCapabilities, "files.own.read") || write && !slices.Contains(declaration.RequiredCapabilities, "files.own.write") {
 		return nil, ErrForbidden
 	}
-	if err := r.RequirePluginStorage(declaration); err != nil {
+	if err := r.requirePluginStorage(declaration); err != nil {
+		return nil, err
+	}
+	if err := r.bindRecordPlan(ctx, declaration); err != nil {
 		return nil, err
 	}
 	approvedPlan := r.definition.modules[current.key]
 	declaredStorage := declaration.StorageJSON() != nil
-	if current.source == PluginBundled && declaredStorage != (approvedPlan != nil) {
+	if !r.definition.universal && current.source == PluginBundled && declaredStorage != (approvedPlan != nil) {
 		return nil, contract.ErrUnsupportedDeclaration
 	}
 	if !declaredStorage {

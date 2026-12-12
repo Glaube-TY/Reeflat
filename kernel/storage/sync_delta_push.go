@@ -590,7 +590,7 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 	}
 	if current != nil {
 		for _, column := range adapter.columns {
-			immutable := adapter.table == "file_objects" || adapter.table == "managed_file_versions" ||
+			immutable := adapter.plan != nil && (column.name == "created_at" || adapter.plan.spec.reference != nil && column.field != "" && column.name != "updated_at" && column.name != "deleted_at" && column.name != "revision") || adapter.table == "file_objects" || adapter.table == "managed_file_versions" ||
 				adapter.table == "managed_files" && (column.name == "module_key" || column.name == "logical_path" || column.name == "file_extension") ||
 				adapter.table == "workspace_panels" && (column.name == "workspace_id" || column.name == "module_key" || column.name == "view_key")
 			if !immutable {
@@ -654,6 +654,16 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 				}
 			}
 		}
+	}
+	if adapter.plan != nil {
+		if current == nil {
+			return adapter.plan.save(ctx, tx, row, nil)
+		}
+		revision, ok := wireInteger(prior["revision"])
+		if !ok {
+			return ErrTypedRow
+		}
+		return adapter.plan.save(ctx, tx, row, revision)
 	}
 	columns, values, updates := []string{}, []any{}, []string{}
 	for _, column := range adapter.columns {

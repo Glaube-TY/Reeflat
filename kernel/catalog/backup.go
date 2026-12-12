@@ -12,11 +12,73 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/agent"
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
+func (h *Host) snapshotAccess(ctx context.Context) bool {
+	if agent.InvocationRequestID(ctx) != "" || agent.ExternalTransport(ctx) != "" {
+		return false
+	}
+	transport, frontend := broker.Transport(ctx), platform.Frontend(ctx)
+	return transport == "" || transport == "http" && h.backend == "docker" &&
+		(frontend == "browser-desktop" || frontend == "browser-mobile")
+}
+
 func (h *Host) backupDefinitions() []broker.Definition {
 	return []broker.Definition{
+		{
+			Descriptor: broker.Descriptor{OperationID: "platform.backup.snapshots", DomainOperationKey: "read", Available: h.snapshotAccess},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Context string `json:"context"`
+				}
+				if contract.Decode(input, &request) != nil || request.Context != h.catalogContext {
+					return nil, storage.ErrForbidden
+				}
+				if err := h.current(ctx); err != nil {
+					return nil, err
+				}
+				snapshots, lastFailure, err := h.root.Snapshots()
+				if err != nil {
+					return nil, err
+				}
+				items := make([]map[string]any, 0, len(snapshots))
+				for _, snapshot := range snapshots {
+					items = append(items, map[string]any{"id": snapshot.ID, "kind": snapshot.Kind, "createdAt": snapshot.Created})
+				}
+				return map[string]any{
+					"formatVersion": h.root.FormatVersion(),
+					"offline":       h.root.RecoveryOffline(),
+					"lastFailure":   lastFailure,
+					"items":         items,
+				}, nil
+			},
+		},
+		{
+			Descriptor: broker.Descriptor{OperationID: "platform.backup.recover", DomainOperationKey: "write", Available: h.snapshotAccess},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Context string `json:"context"`
+					ID      string `json:"id"`
+					Created int64  `json:"createdAt"`
+				}
+				if contract.Decode(input, &request) != nil || !contract.IsID(request.ID) || request.Created <= 0 {
+					return nil, errors.New("invalid_argument")
+				}
+				if request.Context != h.catalogContext {
+					return nil, storage.ErrForbidden
+				}
+				if err := h.write(ctx); err != nil {
+					return nil, err
+				}
+				target, err := h.root.RestoreSnapshot(ctx, request.ID, request.Created)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]string{"targetDir": target}, nil
+			},
+		},
 		{
 			Descriptor: broker.Descriptor{OperationID: "platform.backup.list", DomainOperationKey: "read",
 				Description: "List archives in this workspace's backup directory.", InputSchema: json.RawMessage(agentEmpty)},

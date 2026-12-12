@@ -11,6 +11,7 @@ import (
 )
 
 type sharedRowAdapter struct {
+	plan                        *RowPlan
 	wireType, table, primaryKey string
 	columns                     []rowColumn
 }
@@ -70,6 +71,14 @@ func platformSharedAdapters(definition *platformDefinition) ([]sharedRowAdapter,
 	if len(byTable) != 0 {
 		return nil, ErrIncompatible
 	}
+	if definition.universal {
+		for _, key := range definition.moduleKeys() {
+			module := definition.modules[key]
+			for _, kind := range module.order {
+				result = append(result, module.rows[kind].adapter())
+			}
+		}
+	}
 	return result, nil
 }
 func captureSharedRows(ctx context.Context, db sqlQueryer, adapters []sharedRowAdapter) ([]contract.Mutation, error) {
@@ -97,7 +106,7 @@ func (adapter sharedRowAdapter) captureRows(ctx context.Context, db sqlQueryer) 
 	for i, column := range adapter.columns {
 		names[i] = quoteSQL(column.name)
 	}
-	return queryRows(ctx, db, "SELECT "+strings.Join(names, ",")+" FROM "+quoteSQL(adapter.table)+" ORDER BY "+quoteSQL(adapter.primaryKey))
+	return queryRows(ctx, db, "SELECT "+strings.Join(names, ",")+" FROM "+adapter.source()+" ORDER BY "+quoteSQL(adapter.primaryKey))
 }
 
 func (adapter sharedRowAdapter) mutation(row map[string]any) (contract.Mutation, error) {
@@ -161,7 +170,7 @@ func (r *Root) captureJournalRow(ctx context.Context, db sqlQueryer, wire, id st
 	for i, column := range adapter.columns {
 		columns[i] = quoteSQL(column.name)
 	}
-	rows, err := queryRows(ctx, db, "SELECT "+strings.Join(columns, ",")+" FROM "+quoteSQL(adapter.table)+" WHERE "+quoteSQL(adapter.primaryKey)+"=? LIMIT 1", id)
+	rows, err := queryRows(ctx, db, "SELECT "+strings.Join(columns, ",")+" FROM "+adapter.source()+" WHERE "+quoteSQL(adapter.primaryKey)+"=? LIMIT 1", id)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}

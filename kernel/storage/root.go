@@ -35,9 +35,11 @@ const fixtureMarker = "Reeflat isolated Go migration fixture; format 1\n"
 
 // Root is private storage authority, never a plugin SDK object.
 type Root struct {
-	mu           sync.Mutex
-	sharedWrites sync.Mutex
-	peerWork     sync.Mutex
+	rotation        snapshotRotation
+	recoveryOffline bool
+	mu              sync.Mutex
+	sharedWrites    sync.Mutex
+	peerWork        sync.Mutex
 
 	path        string
 	dir         *os.Root
@@ -50,6 +52,7 @@ type Root struct {
 	trackWrites atomic.Bool
 	savedAt     atomic.Int64
 
+	generation    *storeGeneration
 	definition    *platformDefinition
 	coreID        string
 	stateID       string
@@ -97,7 +100,9 @@ func Open(directory string, create bool, secrets platform.SecretProtector, modul
 }
 
 type rootOpenOptions struct {
+	fail                         func(string) error
 	create, fixture, inspectOnly bool
+	universal                    bool
 	workspace                    *WorkspaceIntent
 	identity                     *spaceJoinPlan
 }
@@ -108,7 +113,14 @@ func openRoot(directory string, create bool, secrets platform.SecretProtector, f
 
 func openRootWithOptions(directory string, secrets platform.SecretProtector, options rootOpenOptions, modules ...*ModulePlan) (_ *Root, resultErr error) {
 	create, fixture, inspectOnly, identity := options.create, options.fixture, options.inspectOnly, options.identity
-	definition, err := modulePlatform(modules)
+	var definition *platformDefinition
+	var err error
+	modern := create && (options.workspace != nil || options.universal)
+	if modern {
+		definition, err = universalDefinition(modules)
+	} else {
+		definition, err = modulePlatform(modules)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +166,7 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 	if err != nil {
 		return nil, err
 	}
-	root := &Root{path: absolute, dir: dir, db: make(map[string]*sql.DB), definition: definition, sharedRows: make(map[string]sharedRowAdapter), nativeSecrets: secrets, joinIdentity: identity}
+	root := &Root{fail: options.fail, path: absolute, dir: dir, db: make(map[string]*sql.DB), nativeSecrets: secrets, joinIdentity: identity}
 	root.startupAdmission = &startupAdmission{}
 	defer func() {
 		root.startupAdmission = nil
@@ -162,12 +174,8 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			root.Close()
 		}
 	}()
-	adapters, err := platformSharedAdapters(definition)
-	if err != nil {
+	if err := root.useSchema(definition); err != nil {
 		return nil, err
-	}
-	for _, adapter := range adapters {
-		root.sharedRows[adapter.wireType] = adapter
 	}
 	root.rootPin, err = pinDirectory(absolute, true)
 	if err != nil {
@@ -219,6 +227,9 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			}
 			if !selected {
 				return nil, ErrGroupUnproven
+			}
+			if err := root.missingGeneration(); err != nil {
+				return nil, err
 			}
 			if _, dirty, err := root.databaseInspectionFiles(); err != nil || dirty {
 				return nil, ErrGroupUnproven
@@ -295,8 +306,24 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			return nil, ErrIncompatible
 		}
 	}
-	root.databasePin, err = pinDirectory(filepath.Join(absolute, "database"), true)
-	if err != nil {
+	if _, err := root.dir.Lstat(recoveryMarker); err == nil {
+		if err := root.check(recoveryMarker, false); err != nil {
+			return nil, err
+		}
+		root.recoveryOffline = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if modern {
+		root.generation, err = newGeneration()
+		if err != nil {
+			return nil, err
+		}
+		if err = root.newGenerationDirectory(); err != nil {
+			return nil, err
+		}
+	}
+	if err = root.pinStores(); err != nil {
 		return nil, err
 	}
 	if create {
@@ -340,19 +367,33 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 				return nil, err
 			}
 		}
+		if indexImage != nil {
+			if err := root.exclusiveWrite(root.storeFile("index"), indexImage); err != nil {
+				return nil, err
+			}
+			if err := root.inspectDatabases(); err != nil {
+				return nil, err
+			}
+		}
+		if options.workspace != nil && root.generation == nil {
+			if err := root.upgradeWorkspace(); err != nil {
+				if !options.workspace.AllowLegacyFallback || errors.Is(err, ErrUnknown) || errors.Is(err, ErrExternal) || root.generation != nil {
+					return nil, errors.Join(ErrUpgradeFailed, err)
+				}
+				space, device := root.spaceID, root.localDeviceID
+				if check := root.inspectManifest(); check != nil || root.generation != nil {
+					return nil, errors.Join(ErrUpgradeFailed, err, check)
+				}
+				if check := root.inspectDatabases(); check != nil || root.spaceID != space || root.localDeviceID != device {
+					return nil, errors.Join(ErrUpgradeFailed, err, check)
+				}
+			}
+		}
 		if !fixture && root.startupAdmission != nil && root.startupAdmission.cleanFiles != nil {
 			if err := root.dir.Remove(cleanAdmissionPath); err != nil {
 				return nil, err
 			}
 			if err := root.synchronizeDirectory("files/.platform"); err != nil {
-				return nil, err
-			}
-		}
-		if indexImage != nil {
-			if err := root.exclusiveWrite("database/index.sqlite", indexImage); err != nil {
-				return nil, err
-			}
-			if err := root.inspectDatabases(); err != nil {
 				return nil, err
 			}
 		}
@@ -400,7 +441,7 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 	if err := root.loadSyncSwitch(context.Background()); err != nil {
 		return nil, err
 	}
-	if !create && !inspectOnly {
+	if !create && !inspectOnly && !root.recoveryOffline {
 		if err := root.applyPendingSpaceJoin(context.Background(), modules...); err != nil {
 			return nil, err
 		}
@@ -456,6 +497,12 @@ func (r *Root) SpaceID() string {
 }
 
 func (r *Root) Close() error {
+	if r.rotation.cancel != nil {
+		r.rotation.cancel()
+		<-r.rotation.stopped
+	}
+	r.rotation.mu.Lock()
+	defer r.rotation.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed.Swap(true) {
@@ -602,11 +649,12 @@ func (r *Root) verifyDirectoryPins() error {
 		return ErrUnsafePath
 	}
 	if r.databasePin != nil {
-		if len(pin.nodes) < 2 || !os.SameFile(held, pin.nodes[len(pin.nodes)-2].identity) {
+		depth := 2 + strings.Count(r.storeDirectory(), "/")
+		if len(pin.nodes) < depth || !os.SameFile(held, pin.nodes[len(pin.nodes)-depth].identity) {
 			return ErrUnsafePath
 		}
 		held, err = pin.file().Stat()
-		current, currentErr = r.dir.Stat("database")
+		current, currentErr = r.dir.Stat(r.storeDirectory())
 		if err != nil || currentErr != nil || !os.SameFile(held, current) {
 			return ErrUnsafePath
 		}

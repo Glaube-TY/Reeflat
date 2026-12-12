@@ -31,6 +31,7 @@ type cleanStartupSeal struct {
 	Modified                           [4]int64
 	Manifest                           string
 	Original                           []byte
+	SnapshotPending                    bool `json:",omitempty"`
 }
 
 func (r *Root) cleanAdmissionScope() string {
@@ -48,7 +49,7 @@ func (r *Root) cleanDatabaseImages() ([]inspectionFile, [4]string, error) {
 	var digests [4]string
 	files := make([]inspectionFile, 0, len(databaseNames))
 	for index, name := range databaseNames {
-		path := "database/" + name + ".sqlite"
+		path := r.storeFile(name)
 		if err := r.check(path, false); err != nil {
 			return nil, digests, err
 		}
@@ -84,7 +85,7 @@ func unchangedAdmissionFile(before, after os.FileInfo) bool {
 }
 
 func (r *Root) cleanStoreUnchanged(name string, files []inspectionFile) bool {
-	path := "database/" + name + ".sqlite"
+	path := r.storeFile(name)
 	for _, file := range files {
 		if file.Path == path {
 			info, err := r.dir.Lstat(path)
@@ -94,20 +95,28 @@ func (r *Root) cleanStoreUnchanged(name string, files []inspectionFile) bool {
 	return false
 }
 
-func (r *Root) cleanProof() (cleanStartupSeal, []inspectionFile, bool) {
+func (r *Root) readCleanSeal() (cleanStartupSeal, bool) {
 	var admission cleanStartupSeal
 	if r.nativeSecrets == nil {
-		return admission, nil, false
+		return admission, false
 	}
 	seal, err := r.read(cleanAdmissionPath, 4096)
 	if err != nil {
-		return admission, nil, false
+		return admission, false
 	}
 	plain, err := r.nativeSecrets.Unprotect(context.Background(), seal, r.cleanAdmissionScope())
 	defer clear(plain)
 	if err != nil || contract.Decode(plain, &admission) != nil ||
 		!contract.IsID(admission.CoreID) || !contract.IsID(admission.StateID) ||
 		!contract.IsID(admission.SpaceID) || !contract.IsID(admission.DeviceID) {
+		return admission, false
+	}
+	return admission, true
+}
+
+func (r *Root) cleanProof() (cleanStartupSeal, []inspectionFile, bool) {
+	admission, ok := r.readCleanSeal()
+	if !ok {
 		return admission, nil, false
 	}
 	_, dirty, err := r.databaseInspectionFiles()
@@ -127,6 +136,12 @@ func (r *Root) cleanProof() (cleanStartupSeal, []inspectionFile, bool) {
 }
 
 func (r *Root) consumeCleanAdmission() bool {
+	if r.generation != nil {
+		if _, dirty, err := r.databaseInspectionFiles(); dirty || err != nil {
+			r.rotation.writes.Add(1)
+		}
+		return false
+	}
 	admission, files, ok := r.cleanProof()
 	if !ok {
 		return false
@@ -166,7 +181,7 @@ func (r *Root) prepareCleanAdmission() *cleanStartupSeal {
 			return nil
 		}
 	}
-	return &cleanStartupSeal{CoreID: r.coreID, StateID: r.stateID, SpaceID: r.spaceID, DeviceID: r.localDeviceID, Digests: digests}
+	return &cleanStartupSeal{CoreID: r.coreID, StateID: r.stateID, SpaceID: r.spaceID, DeviceID: r.localDeviceID, Digests: digests, SnapshotPending: r.rotation.writes.Load() != r.rotation.saved}
 }
 
 func (r *Root) saveCleanAdmission(admission cleanStartupSeal) {

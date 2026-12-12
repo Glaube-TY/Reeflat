@@ -259,6 +259,9 @@ func (r *Root) SignSyncHandshake(ctx context.Context, request syncv1.Handshake, 
 }
 
 func (r *Root) signSyncBytes(ctx context.Context, body []byte) ([]byte, error) {
+	if r.recoveryOffline {
+		return nil, ErrForbidden
+	}
 	if r.nativeSecrets == nil {
 		return nil, ErrForbidden
 	}

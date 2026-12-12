@@ -47,7 +47,7 @@ func (s *Session) writeRecordPlan(key string) (*RowPlan, error) {
 }
 
 func (s *Session) ownedDataRow(ctx context.Context, db sqlQueryer, plan *RowPlan, id string) (map[string]any, error) {
-	rows, err := queryRows(ctx, db, "SELECT * FROM "+quoteSQL(plan.table)+" WHERE "+quoteSQL(sqlField(plan.spec.idKey))+"=? LIMIT 1", id)
+	rows, err := queryRows(ctx, db, "SELECT * FROM "+plan.source()+" WHERE "+quoteSQL(sqlField(plan.spec.idKey))+"=? LIMIT 1", id)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -173,14 +173,20 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 		if _, err := tx.ExecContext(ctx, "INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)", command.EntityID, s.owner, command.TypeKey); err != nil {
 			return nil, false, dataConstraint(err)
 		}
-		names, marks, arguments := []string{}, []string{}, []any{}
-		for _, column := range plan.columns {
-			names = append(names, quoteSQL(column.name))
-			marks = append(marks, "?")
-			arguments = append(arguments, row[column.name])
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO "+quoteSQL(plan.table)+" ("+strings.Join(names, ",")+") VALUES ("+strings.Join(marks, ",")+")", arguments...); err != nil {
-			return nil, false, dataConstraint(err)
+		if plan.generic {
+			if err := plan.save(ctx, tx, row, nil); err != nil {
+				return nil, false, err
+			}
+		} else {
+			names, marks, arguments := []string{}, []string{}, []any{}
+			for _, column := range plan.columns {
+				names = append(names, quoteSQL(column.name))
+				marks = append(marks, "?")
+				arguments = append(arguments, row[column.name])
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT INTO "+quoteSQL(plan.table)+" ("+strings.Join(names, ",")+") VALUES ("+strings.Join(marks, ",")+")", arguments...); err != nil {
+				return nil, false, dataConstraint(err)
+			}
 		}
 		return map[string]any{plan.spec.idKey: command.EntityID, "revision": int64(1)}, true, nil
 	}
@@ -245,21 +251,27 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 	if err := s.requireDataReferences(ctx, tx, plan, row, false); err != nil {
 		return nil, false, err
 	}
-	sets, arguments := []string{}, []any{}
-	for _, column := range plan.columns {
-		if column.name == idColumn || column.name == "created_at" {
-			continue
+	if plan.generic {
+		if err := plan.save(ctx, tx, row, revision); err != nil {
+			return nil, false, err
 		}
-		sets = append(sets, quoteSQL(column.name)+"=?")
-		arguments = append(arguments, row[column.name])
-	}
-	arguments = append(arguments, command.EntityID, revision)
-	result, err := tx.ExecContext(ctx, "UPDATE "+quoteSQL(plan.table)+" SET "+strings.Join(sets, ",")+" WHERE "+quoteSQL(idColumn)+"=? AND revision=?", arguments...)
-	if err != nil {
-		return nil, false, dataConstraint(err)
-	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return nil, false, errors.Join(ErrConflict, err)
+	} else {
+		sets, arguments := []string{}, []any{}
+		for _, column := range plan.columns {
+			if column.name == idColumn || column.name == "created_at" {
+				continue
+			}
+			sets = append(sets, quoteSQL(column.name)+"=?")
+			arguments = append(arguments, row[column.name])
+		}
+		arguments = append(arguments, command.EntityID, revision)
+		result, err := tx.ExecContext(ctx, "UPDATE "+quoteSQL(plan.table)+" SET "+strings.Join(sets, ",")+" WHERE "+quoteSQL(idColumn)+"=? AND revision=?", arguments...)
+		if err != nil {
+			return nil, false, dataConstraint(err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return nil, false, errors.Join(ErrConflict, err)
+		}
 	}
 	ack["revision"] = revision + 1
 	return ack, true, nil
@@ -407,7 +419,7 @@ func (r *Root) referenceTupleCount(ctx context.Context, db *sql.Tx, row map[stri
 				continue
 			}
 			var count int64
-			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+quoteSQL(plan.table)+" WHERE source_kind=? AND lower(source_id)=lower(?) AND relation_type_key=? AND target_kind=? AND lower(target_id)=lower(?)",
+			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+plan.source()+" WHERE source_kind=? AND lower(source_id)=lower(?) AND relation_type_key=? AND target_kind=? AND lower(target_id)=lower(?)",
 				row["source_kind"], row["source_id"], row["relation_type_key"], row["target_kind"], row["target_id"]).Scan(&count); err != nil {
 				return 0, err
 			}
@@ -424,7 +436,7 @@ func (r *Root) requireCompatibleReferenceOwnership(ctx context.Context, tx *sql.
 				continue
 			}
 			var mismatched bool
-			if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+quoteSQL(plan.table)+
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+plan.source()+
 				" WHERE (lower(source_id)=lower(?) AND (source_domain_key<>? OR source_entity_type_key<>?))"+
 				" OR (lower(target_id)=lower(?) AND (target_domain_key<>? OR target_entity_type_key<>?)))",
 				id, domain, entityType, id, domain, entityType).Scan(&mismatched); err != nil || mismatched {

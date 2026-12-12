@@ -11,6 +11,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func availableStorage(path string) (uint64, error) {
+	var volume unix.Statfs_t
+	if err := unix.Statfs(path, &volume); err != nil {
+		return 0, err
+	}
+	return uint64(volume.Bavail) * uint64(volume.Bsize), nil
+}
+
 type directoryNode struct {
 	path     string
 	file     *os.File

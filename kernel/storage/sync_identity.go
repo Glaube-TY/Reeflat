@@ -77,6 +77,9 @@ func (r *Root) proveSyncIdentity(ctx context.Context, material *localSyncMateria
 
 // SyncDeviceIdentity is trusted host composition; it never returns a seed, secret or signing capability.
 func (r *Root) SyncDeviceIdentity(ctx context.Context, protector platform.SecretProtector, challenge string, create bool) (_ *contract.SyncDeviceIdentity, resultErr error) {
+	if r.recoveryOffline {
+		return nil, ErrForbidden
+	}
 	if create && contract.IsReadOnly(ctx) {
 		return nil, ErrForbidden
 	}

@@ -36,7 +36,7 @@ func (r *Root) databaseInspectionFiles() ([]string, bool, error) {
 			return nil, false, err
 		}
 		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-			path := "database/" + name + ".sqlite" + suffix
+			path := r.storeFile(name) + suffix
 			_, err := r.dir.Lstat(path)
 			if errors.Is(err, os.ErrNotExist) && suffix != "" {
 				continue
@@ -158,7 +158,7 @@ func (r *Root) inspectDatabases() (resultErr error) {
 	proofs := []inspectionFile{}
 	remaining := maxSQLiteInspectionBytes
 	for _, source := range files {
-		target := source
+		target := "database/" + filepath.Base(source)
 		if strings.HasSuffix(source, "-shm") {
 			target = filepath.Base(source)
 		}

@@ -33,7 +33,11 @@ type BackupMetadata struct {
 }
 
 // CreateBackup captures committed SQLite pages and their files under the Root write lock.
-func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMetadata, resultErr error) {
+func (r *Root) CreateBackup(ctx context.Context, destPath string) (*BackupMetadata, error) {
+	return r.createBackup(ctx, destPath, false)
+}
+
+func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool) (_ *BackupMetadata, resultErr error) {
 	if contract.IsReadOnly(ctx) {
 		return nil, ErrForbidden
 	}
@@ -42,7 +46,11 @@ func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMeta
 		return nil, errors.Join(ErrUnsafePath, err)
 	}
 	relative, err := filepath.Rel(r.path, destination)
-	if err == nil && (relative == "." || backupRootEntry(strings.ToLower(filepath.ToSlash(relative)))) {
+	if snapshot {
+		if filepath.Dir(destination) != filepath.Join(r.path, snapshotDirectory) {
+			return nil, ErrUnsafePath
+		}
+	} else if err == nil && (relative == "." || backupRootEntry(strings.ToLower(filepath.ToSlash(relative)))) {
 		return nil, ErrUnsafePath
 	}
 
@@ -86,7 +94,11 @@ func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMeta
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entry, err := zw.Create(name)
+		method := uint16(zip.Deflate)
+		if snapshot {
+			method = zip.Store
+		}
+		entry, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 		if err != nil {
 			return err
 		}
@@ -97,11 +109,6 @@ func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMeta
 		return nil
 	}
 
-	for _, name := range databaseNames {
-		if err := r.backupDatabase(ctx, parentPath, name, add); err != nil {
-			return nil, err
-		}
-	}
 	addRootFile := func(name string) error {
 		if err := r.check(name, false); err != nil {
 			return err
@@ -111,6 +118,24 @@ func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMeta
 			return err
 		}
 		return errors.Join(add(name, file), file.Close())
+	}
+	if snapshot && r.generation == nil {
+		files, _, err := r.databaseInspectionFiles()
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range files {
+			if err := addRootFile(name); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		for _, name := range databaseNames {
+			if err := r.backupDatabase(ctx, parentPath, name, add); err != nil {
+				return nil, err
+			}
+		}
+
 	}
 	if _, err := r.dir.Lstat("database/manifest.json"); err == nil {
 		if err := addRootFile("database/manifest.json"); err != nil {
@@ -122,7 +147,11 @@ func (r *Root) CreateBackup(ctx context.Context, destPath string) (_ *BackupMeta
 	if err := addRootFile("reeflat.json"); err != nil {
 		return nil, err
 	}
-	for _, directory := range []string{"files", "plugins", "themes"} {
+	for _, directory := range []string{"files", "plugins", "themes", "icons"} {
+		if _, err := r.dir.Lstat(directory); errors.Is(err, os.ErrNotExist) && directory != "files" {
+			continue
+		}
+
 		err := fs.WalkDir(r.dir.FS(), directory, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -201,12 +230,12 @@ func (r *Root) backupDatabase(ctx context.Context, parent, name string, add func
 	if err != nil {
 		return err
 	}
-	return errors.Join(add("database/"+name+".sqlite", image), image.Close())
+	return errors.Join(add(r.storeFile(name), image), image.Close())
 }
 
 func backupRootEntry(name string) bool {
 	top, _, _ := strings.Cut(name, "/")
-	return name == "reeflat.json" || top == "database" || top == "files" || top == "plugins" || top == "themes"
+	return name == "reeflat.json" || top == "database" || top == "files" || top == "plugins" || top == "themes" || top == "icons"
 }
 
 // PrepareBackupRestore publishes an offline copy; opening it still requires the device-use lock.
@@ -252,28 +281,39 @@ func (r *Root) PrepareManagedBackupRestore(ctx context.Context, backupName, requ
 	return meta, target, err
 }
 
+func (r *Root) restoreServerKey() ([]byte, error) {
+	key, err := r.read(serverKeyPath, 32)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || len(key) != 32 {
+		clear(key)
+		return nil, errors.Join(ErrIncompatible, err)
+	}
+	return key, nil
+}
+
 func (r *Root) prepareBackup(ctx context.Context, targetDir string, openArchive func() (*zip.Reader, func() error, error)) (result BackupMetadata, resultErr error) {
 	if contract.IsReadOnly(ctx) {
 		return BackupMetadata{}, ErrForbidden
 	}
-	plans := make([]*ModulePlan, 0, len(r.definition.modules))
-	for _, key := range r.definition.moduleKeys() {
-		plans = append(plans, r.definition.modules[key])
+	var plans []*ModulePlan
+	if !r.definition.universal {
+		for _, key := range r.definition.moduleKeys() {
+			plans = append(plans, r.definition.modules[key])
+		}
 	}
-	key, err := r.read(serverKeyPath, 32)
-	defer clear(key)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	key, err := r.restoreServerKey()
+	if err != nil {
 		return BackupMetadata{}, err
 	}
-	if err == nil && len(key) != 32 {
-		return BackupMetadata{}, ErrIncompatible
-	}
+	defer clear(key)
 	archive, closeArchive, err := openArchive()
 	if err != nil {
 		return BackupMetadata{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeArchive()) }()
-	return prepareBackupRestoreArchive(ctx, archive, targetDir, r.nativeSecrets, key, plans...)
+	return prepareBackupRestoreArchive(ctx, archive, targetDir, r.nativeSecrets, key, snapshotRestore{}, plans...)
 }
 
 // RestoreBackup opens a prepared recovery copy using the original native protector when needed.
@@ -293,10 +333,10 @@ func prepareBackupRestore(ctx context.Context, backupPath, targetDir string, sec
 		return BackupMetadata{}, err
 	}
 	defer archive.Close()
-	return prepareBackupRestoreArchive(ctx, &archive.Reader, targetDir, secrets, key, plans...)
+	return prepareBackupRestoreArchive(ctx, &archive.Reader, targetDir, secrets, key, snapshotRestore{}, plans...)
 }
 
-func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targetDir string, secrets platform.SecretProtector, key []byte, plans ...*ModulePlan) (_ BackupMetadata, resultErr error) {
+func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targetDir string, secrets platform.SecretProtector, key []byte, recovery snapshotRestore, plans ...*ModulePlan) (_ BackupMetadata, resultErr error) {
 	if contract.IsReadOnly(ctx) {
 		return BackupMetadata{}, ErrForbidden
 	}
@@ -317,7 +357,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 	var meta BackupMetadata
 	err = json.NewDecoder(io.LimitReader(metaFile, 4096)).Decode(&meta)
-	if err := errors.Join(err, metaFile.Close()); err != nil || meta.Format != 1 || !contract.IsID(meta.DataSpaceID) {
+	if err := errors.Join(err, metaFile.Close()); err != nil || meta.Format != 1 || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, err)
 	}
 
@@ -363,7 +403,10 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	if err != nil {
 		return BackupMetadata{}, err
 	}
-	err = unpackBackup(ctx, archive, dir)
+	err = unpackBackup(ctx, archive, dir, !recovery.verifyOnly)
+	if err == nil {
+		err = dir.WriteFile(".kernel.lock", nil, 0600)
+	}
 	if err = errors.Join(err, dir.Close()); err != nil {
 		return BackupMetadata{}, fmt.Errorf("unpack backup: %w", err)
 	}
@@ -372,7 +415,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	if err != nil {
 		return BackupMetadata{}, fmt.Errorf("validate restored workspace: %w", err)
 	}
-	if root.SpaceID() != meta.DataSpaceID {
+	if root.SpaceID() != meta.DataSpaceID || !recovery.matches(root) {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, root.Close())
 	}
 	if len(key) != 0 {
@@ -380,18 +423,25 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 			return BackupMetadata{}, errors.Join(err, root.Close())
 		}
 	}
-	err = fs.WalkDir(root.dir.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	if recovery.record != nil && !recovery.verifyOnly && !root.recoveryOffline {
+		if err := root.exclusiveWrite(recoveryMarker, []byte(recovery.record.ID)); err != nil {
+			return BackupMetadata{}, errors.Join(err, root.Close())
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return root.synchronizeDirectory(name)
-		}
-		return nil
-	})
+	}
+	if !recovery.verifyOnly {
+		err = fs.WalkDir(root.dir.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				return root.synchronizeDirectory(name)
+			}
+			return nil
+		})
+	}
 	if err := errors.Join(err, root.Close()); err != nil {
 		return BackupMetadata{}, err
 	}
@@ -448,13 +498,19 @@ func emptyRestoreTarget(target string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root) error {
+func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root, durable bool) error {
 	for _, name := range []string{"database", "plugins", "themes", "files/.platform/recovery", "files/.platform/transfers"} {
 		if err := dir.MkdirAll(name, 0700); err != nil {
 			return err
 		}
 	}
+	seen := make(map[string]bool)
 	for _, entry := range zr.File {
+		key := strings.ToLower(entry.Name)
+		if seen[key] || entry.UncompressedSize64 > 1<<40 {
+			return ErrUnsafePath
+		}
+		seen[key] = true
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -474,7 +530,7 @@ func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root) error {
 			if err := dir.MkdirAll(name, 0700); err != nil {
 				return err
 			}
-		} else if err := unpackBackupFile(ctx, dir, name, entry); err != nil {
+		} else if err := unpackBackupFile(ctx, dir, name, entry, durable); err != nil {
 			return err
 		}
 	}
@@ -493,7 +549,7 @@ func (r backupReader) Read(dst []byte) (int, error) {
 	return r.Reader.Read(dst)
 }
 
-func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip.File) error {
+func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip.File, durable bool) error {
 	if !entry.Mode().IsRegular() {
 		return ErrUnsafePath
 	}
@@ -509,7 +565,7 @@ func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip
 		return errors.Join(err, in.Close())
 	}
 	_, err = io.Copy(out, backupReader{ctx, in})
-	if err == nil {
+	if err == nil && durable {
 		err = out.Sync()
 	}
 	return errors.Join(err, in.Close(), out.Close())

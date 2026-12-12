@@ -195,7 +195,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "identity.allocate" || d.OperationID == "system.status" || d.OperationID == "system.environment" {
 			return manage
 		}
-		if agentOperationID(d.OperationID) {
+		if agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.settings.shared.") || strings.HasPrefix(d.OperationID, "platform.ui.") || strings.HasPrefix(d.OperationID, "platform.storage.") || strings.HasPrefix(d.OperationID, "platform.local-api.") || strings.HasPrefix(d.OperationID, "platform.account.") || strings.HasPrefix(d.OperationID, "platform.sync.") || strings.HasPrefix(d.OperationID, "platform.system.actions.") || strings.HasPrefix(d.OperationID, "platform.events.") || strings.HasPrefix(d.OperationID, "platform.notifications.") || strings.HasPrefix(d.OperationID, "platform.plugins.") || strings.HasPrefix(d.OperationID, "platform.views.") || strings.HasPrefix(d.OperationID, "platform.dialogs.") || strings.HasPrefix(d.OperationID, "platform.workspaces.") || strings.HasPrefix(d.OperationID, "platform.backup.") {

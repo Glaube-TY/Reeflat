@@ -57,9 +57,10 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 				return err
 			}
 		}
-		if name == "core" || name == "state" {
+		if r.generation != nil || name == "core" || name == "state" {
 			connection.WALHook(func(conn *sqlite3.Conn, schema string, pages int) error {
-				if r.trackWrites.Load() {
+				r.rotation.writes.Add(1)
+				if r.trackWrites.Load() && (name == "core" || name == "state") {
 					r.savedAt.Store(time.Now().UnixNano())
 				}
 				if pages >= 1000 {
@@ -85,7 +86,7 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 		}
 		return connection.CreateFunction("reeflat_root_file_unchanged", 0, sqlite3.DIRECTONLY,
 			func(ctx sqlite3.Context, _ ...sqlite3.Value) {
-				relative := "database/" + name + ".sqlite"
+				relative := r.storeFile(name)
 				if err := r.verifyDirectoryPins(); err != nil {
 					ctx.ResultBool(false)
 					return

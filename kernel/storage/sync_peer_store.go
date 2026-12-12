@@ -99,6 +99,9 @@ func readPeerBinding(ctx context.Context, db stateReader, space string) (*peerBi
 func (peer *PeerSync) namespace() string { return "peer:" + peer.binding.Trust.ModeEpoch }
 
 func (r *Root) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syncpeer.SignedMember, proof *account.Proof, now time.Time, accounting func(context.Context, *SyncAccountingLedger, bool) error) (*PeerSync, error) {
+	if r.recoveryOffline {
+		return nil, ErrForbidden
+	}
 	if r.syncSwitch.Load() != nil {
 		return nil, ErrSyncSwitchPending
 	}

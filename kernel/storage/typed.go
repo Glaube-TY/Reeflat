@@ -24,6 +24,7 @@ type rowColumn struct {
 }
 
 type RowPlan struct {
+	generic       bool
 	module, table string
 	spec          storageType
 	columns       []rowColumn
