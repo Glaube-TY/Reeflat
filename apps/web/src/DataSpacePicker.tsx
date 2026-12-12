@@ -6,7 +6,7 @@ import {languageOptions, setLanguage, useLanguage, useLanguagePreference} from '
 import './data-spaces.css';
 
 const messages:Record<string,MessageKey>={
- unsupported_format:"workbench.thisFolderIsNotAWorkspaceForThis",
+ missing_manifest:"workbench.workspaceManifestMissing",
  directory_not_empty:"workbench.chooseAnEmptyFolderToCreateAWorkspace",
  protected_path:"workbench.chooseADataFolderOutsideTheApplicationAnd",
  unsafe_path:"workbench.thisLocationCannotBeOpenedSafelyChooseA",

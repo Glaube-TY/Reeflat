@@ -370,8 +370,15 @@ impl Host {
         if !self.root_allowed(&root) {
             return Err("protected_path".into());
         }
-        if !create && !root.join("reeflat.json").is_file() {
-            return Err("unsupported_format".into());
+        if !create {
+            match std::fs::symlink_metadata(root.join("reeflat.json")) {
+                Ok(info) if info.is_file() => (),
+                Ok(_) => return Err("unsafe_path".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err("missing_manifest".into());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         let existing = self
             .windows

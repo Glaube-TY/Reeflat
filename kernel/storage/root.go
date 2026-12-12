@@ -119,8 +119,14 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			break
 		}
 	}
+	createdDirectory := false
 	if create {
-		if err := os.Mkdir(absolute, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		if _, err := os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
+			if err := os.Mkdir(absolute, 0700); err != nil {
+				return nil, err
+			}
+			createdDirectory = true
+		} else if err != nil {
 			return nil, err
 		}
 	}
@@ -156,7 +162,7 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 	if err != nil {
 		return nil, err
 	}
-	if create {
+	if createdDirectory {
 		parent, err := pinDirectory(filepath.Dir(absolute), true)
 		if err != nil {
 			return nil, err
@@ -164,6 +170,8 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 		if err := errors.Join(parent.synchronize(), parent.close()); err != nil {
 			return nil, err
 		}
+	}
+	if create {
 		entries, err := os.ReadDir(absolute)
 		if err != nil || len(entries) != 0 {
 			return nil, ErrIncompatible
@@ -212,6 +220,9 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 			}
 		}
 		if err := root.check(name, false); err != nil {
+			if !create && !inspectOnly && (name == "plugins" || name == "themes") && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, err
 		}
 		if info, err := dir.Stat(name); err != nil || !info.IsDir() {
@@ -301,6 +312,9 @@ func openRootWithIdentity(directory string, create bool, secrets platform.Secret
 		}
 	}
 	for _, directory := range []string{"plugins", "themes"} {
+		if err := root.ensureDirectory(directory); err != nil {
+			return nil, err
+		}
 		if err := root.unmarkSharedDirectory(directory); err != nil {
 			return nil, err
 		}

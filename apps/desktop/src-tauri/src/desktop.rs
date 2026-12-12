@@ -592,11 +592,29 @@ async fn spaces_state(host: &Host, scope: &Workspace) -> Value {
 pub fn workspace_error(error: &dyn std::error::Error) -> &'static str {
     match error.to_string().as_str() {
         "protected_path" => "protected_path",
-        "unsupported_format" => "unsupported_format",
+        "missing_manifest" => "missing_manifest",
         "unsafe_path" => "unsafe_path",
         "directory_not_empty" => "directory_not_empty",
         _ => "workspace_unavailable",
     }
+}
+
+fn should_initialize_workspace(
+    path: &Path,
+    create: bool,
+    selected_folder: bool,
+) -> Result<bool, &'static str> {
+    if !create && !selected_folder {
+        return Ok(false);
+    }
+    let empty = std::fs::read_dir(path)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|_| "workspace_unavailable")?
+        .is_none();
+    if create && !empty {
+        return Err("directory_not_empty");
+    }
+    Ok(empty)
 }
 
 async fn spaces_action(
@@ -659,14 +677,10 @@ async fn spaces_action(
     if !host.root_allowed(&path) {
         return rejected("protected_path");
     }
-    if create {
-        let Ok(mut entries) = std::fs::read_dir(&path) else {
-            return rejected("workspace_unavailable");
-        };
-        if entries.next().is_some() {
-            return rejected("directory_not_empty");
-        }
-    }
+    let create = match should_initialize_workspace(&path, create, input["value"].is_null()) {
+        Ok(initialize) => initialize,
+        Err(code) => return rejected(code),
+    };
     let startup = Startup::read(&host.index).await;
     let app = window.app_handle().clone();
     let (sender, receiver) = oneshot::channel();
