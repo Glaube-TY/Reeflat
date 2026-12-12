@@ -46,7 +46,7 @@ export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',
    sending=true;
    try{
     const state=await heartbeat(safety.context,'active');
-    if(current&&state.context!==safety.context&&!closing.current&&await canRestart.current())location.reload();
+    if(current&&(state.context!==safety.context||state.safeMode!==safety.safeMode)&&!closing.current&&await canRestart.current())location.reload();
    }catch{}finally{sending=false;}
   };
   const timer=window.setInterval(()=>void pulse(),2000);

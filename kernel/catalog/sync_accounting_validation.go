@@ -41,7 +41,7 @@ func (h *Host) validateLedger(ctx context.Context, ledger *storage.SyncAccountin
 	pkg := h.bundled["accounting"]
 	selected := h.bindings["accounting"]
 	h.mu.Unlock()
-	if !h.activated.Load() || pkg == nil || selected == nil || selected.closed.Load() || selected.backgroundFailed.Load() {
+	if !h.activated.Load() || h.SafeMode() || pkg == nil || selected == nil || selected.closed.Load() || selected.backgroundFailed.Load() {
 		return storage.ErrForbidden
 	}
 	declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())

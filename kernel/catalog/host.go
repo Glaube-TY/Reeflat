@@ -211,7 +211,7 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	if err != nil {
 		return nil, err
 	}
-	if !h.activated.Load() {
+	if !h.activated.Load() || h.SafeMode() {
 		return nil, storage.ErrForbidden
 	}
 	if _, err := h.root.CheckPluginVersion(ctx, declaration); err != nil {
@@ -445,7 +445,7 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	return nil
 }
 func (b *binding) current(ctx context.Context) error {
-	if !b.host.activated.Load() || b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
+	if !b.host.activated.Load() || b.host.SafeMode() || b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
 		return storage.ErrForbidden
 	}
 	if err := b.session.Current(); err != nil {

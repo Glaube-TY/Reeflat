@@ -53,14 +53,18 @@ func (h *Host) shellReady(ctx context.Context, instance string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return storage.ErrConflict
 	}
 	s.mounted = true
 	s.record.Activation = &activationMark{Attempt: instance, Stage: "restore"}
 	s.save()
 	s.watch()
+	s.mu.Unlock()
+	if h.SafeMode() && h.activated.Load() {
+		return h.restartExtensions(ctx, true)
+	}
 	return nil
 }
 

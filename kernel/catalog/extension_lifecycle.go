@@ -216,7 +216,7 @@ func (h *Host) extensionHealthDefinitions() []broker.Definition {
 			result := map[string]any{"appVersion": contract.CurrentAppVersion()}
 			if request.Minimum != nil {
 				result["issue"] = contract.CheckAppVersion(contract.CurrentAppVersion(), *request.Minimum)
-			} else if h.activated.Load() {
+			} else if h.activated.Load() && !h.SafeMode() {
 				result["builtins"] = builtin.Diagnostics()
 			}
 			return result, nil

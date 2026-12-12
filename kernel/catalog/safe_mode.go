@@ -172,8 +172,15 @@ func (s *launchSafety) persist() error {
 	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if err := dir.Rename(stage, name); err != nil {
-		return err
+	for retry := 0; ; retry++ {
+		err = dir.Rename(stage, name)
+		if err == nil {
+			break
+		}
+		if runtime.GOOS != "windows" || retry >= 8 {
+			return err
+		}
+		time.Sleep(time.Millisecond << retry)
 	}
 	if runtime.GOOS == "windows" {
 		return nil

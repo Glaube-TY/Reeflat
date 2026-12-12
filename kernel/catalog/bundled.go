@@ -95,7 +95,7 @@ func (h *Host) registerBundled(ctx context.Context, records []*storage.PluginIns
 	return h.root.PluginInstallations(ctx, h.device)
 }
 func (h *Host) available(record *storage.PluginInstallation) bool {
-	if !h.activated.Load() || h.extensionBlocked(record.Key()) || h.activationIssue(record) != nil {
+	if !h.activated.Load() || h.SafeMode() || h.extensionBlocked(record.Key()) || h.activationIssue(record) != nil {
 		return false
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
