@@ -180,6 +180,7 @@ function signedRequest(configuration,method,asset,condition={}){
  const signingKey=[day,'auto','s3','aws4_request'].reduce((key,part)=>hmac(key,part),'AWS4'+secret);
  const signature=hmac(signingKey,['AWS4-HMAC-SHA256',date,scope,digest(canonicalRequest)].join('\n')).toString('hex');
  headers.authorization='AWS4-HMAC-SHA256 Credential='+access+'/'+scope+',SignedHeaders='+names.join(';')+',Signature='+signature;
+ if(!payload)headers['accept-encoding']='identity';
  return request(new URL(path,endpoint),'R2 '+asset.name,{method,headers,body:payload});
 }
 
