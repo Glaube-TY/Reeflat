@@ -7,7 +7,7 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/internal/buildinfo"
 )
 
-const developmentAppVersion = "0.0.2"
+const developmentAppVersion = "0.0.3"
 
 var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-rc\.([1-9][0-9]{0,8}))?$`)
 

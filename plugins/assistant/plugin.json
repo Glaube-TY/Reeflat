@@ -1,6 +1,6 @@
 {
   "format": 2,
-  "minAppVersion": "0.0.2",
+  "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "key": "assistant",
   "sdk": 1,

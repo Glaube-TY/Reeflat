@@ -5,7 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-rc\.([1-9][0-9]{0,8}))?$/;
-const defaultMinimum = "0.0.2";
+const defaultMinimum = "0.0.3";
 
 export async function init(directory,kind='theme') {
  const root=path.resolve(directory),key=path.basename(root);
