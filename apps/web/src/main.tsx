@@ -32,7 +32,8 @@ import {SidebarResizeHandle} from '../../../sdk/plugin/sidebar-react.js';
 import type {DataSpaceState,Reply} from './native';
 import './data-spaces.css';
 import {appearanceModeReady,mobileHost,mobileShell,saveMobileAttachment} from './mobile';
-import {waitForInlineViewIdle} from './browser-host';
+import {setInlineViewActivity,waitForInlineViewIdle} from './browser-host';
+import {waitForSearchDialog} from './mobile-search';
 import {MobileWorkbench,type MobileController} from './MobileWorkbench';
 import {useExtensionSession} from './extension-session';
 import {ExtensionSettings} from './ExtensionSettings';
@@ -929,7 +930,13 @@ function App({space}:{space?:DataSpaceState}) {
  if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench key={workbench.context} context={workbench.context} refresh={extensions.refresh} onSearchResult={async route=>{
   if(navigationBusy.current||opening.current||busy||settings||modalOpen)throw Error('navigation_unavailable');
   navigationBusy.current=true;
-  try{await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);}
+  try{
+   const {destination,result}=await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);
+   if(!route.focus&&result&&typeof result==='object'&&'requestId' in result&&typeof result.requestId==='string'){
+    const {surfaceId}=destination;
+    await waitForSearchDialog(surfaceId,result.requestId,()=>setInlineViewActivity(surfaceId,true));
+   }
+  }
   finally{navigationBusy.current=false;}
  }} paused={safeMode} notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
  return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}>{assistantReady&&titlebarActions&&createPortal(assistantDrawer,titlebarActions)}<div ref={shell} data-compact={compact} data-layout-editing={layoutEditing||undefined} onContextMenu={event=>{if(event.defaultPrevented||modalOpen||settings||managing)return;event.preventDefault();contextual(event.clientX,event.clientY,'canvas',workspaceId,event.target as HTMLElement);}} data-rf-part="workbench" data-sidebar={sidebarHidden?'hidden':'shown'} data-panel-headers={workbench?.preferences.panelHeadersVisible===false?'hidden':'shown'}>

@@ -5,6 +5,26 @@ export type SearchRoute={moduleKey:string;viewKey:string;detail:{operationKey:st
 export type SearchGroup={items:SearchItem[];visible:number;cursor?:string;loading:boolean;failed:boolean};
 export type SearchRequest=SearchSource&{query:string;locale:'zh'|'en';cursor?:string;limit:number};
 
+export function waitForSearchDialog(surfaceId:string,requestId:string,refresh:()=>void){
+ const dialogs=window.reeflat?.dialogs;
+ if(!dialogs)throw Error('navigation_unavailable');
+ return new Promise<void>((resolve,reject)=>{
+  let shown=false;
+  const deadline=setTimeout(()=>{unsubscribe();reject(Error('navigation_unavailable'));},8000);
+  const observe=(state:import('./native').NativeDialogState)=>{
+   if(state.items.some(item=>item.surfaceId===surfaceId&&item.requestId===requestId)){
+    shown=true;
+    clearTimeout(deadline);
+   }else if(shown){
+    unsubscribe();resolve();
+   }
+  };
+  const unsubscribe=dialogs.onState(observe);
+  void dialogs.state().then(reply=>{if(reply.ok&&reply.result)observe(reply.result);}).catch(()=>{});
+  refresh();
+ });
+}
+
 export function matchEntries<T extends {route:string;labels:string[]}>(entries:T[],query:string){
  const term=query.trim().toLowerCase();
  return entries.map(entry=>{
