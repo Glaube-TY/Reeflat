@@ -1,14 +1,13 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
-	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +17,7 @@ import (
 
 func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string) (syncv1.Receipt, error) {
 	reply := syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}
-	if !contract.IsID(peer.DeviceID) || !syncv1.ValidDigest(hash) || batch.Epoch != peer.Epoch || batch.Validate() != nil {
+	if len(batch.Units) != 1 || !contract.IsID(peer.DeviceID) || !syncv1.ValidDigest(hash) || batch.Epoch != peer.Epoch || batch.Validate() != nil {
 		return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_request"}
 	}
 	binding, err := r.ReadSyncBinding(ctx)
@@ -40,8 +39,15 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 	}
 	var blobs []syncv1.BlobRef
 	for _, unit := range batch.Units {
+		if err := r.verifyTransaction(r.spaceID, batch.Epoch, peer.DeviceID, batch.RequestID, unit); err != nil {
+			return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_transaction"}
+		}
+		member, err := r.SyncMember(ctx, peer.DeviceID)
+		if err != nil || !bytes.Equal(member.PublicKey, unit.Transaction.PublicKey) {
+			return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
+		}
 		if choice := unit.FileResolution; choice != nil {
-			if peer.Domains["platform"] != 1 || peer.Domains["notes"] != 1 {
+			if peer.Domains["platform"] != 1 || peer.Domains["content"] != 1 {
 				return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied", RequestID: &batch.RequestID}
 			}
 			reply.Resolution = choice
@@ -53,7 +59,7 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 			return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied", RequestID: &batch.RequestID}
 		}
 		for _, change := range unit.Changes {
-			if peer.Domains[change.Domain] != 1 {
+			if !syncAllowed(peer.Domains, change.Domain) {
 				return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied", RequestID: &batch.RequestID}
 			}
 			if change.Wire() == "platform:managed-file" {
@@ -64,7 +70,7 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 				} else if err != nil {
 					return reply, err
 				}
-				if syncFileDomain(owner) && (unit.Rule != owner || peer.Domains[owner] != 1) {
+				if syncFileDomain(owner) && (unit.Rule != owner || !syncAllowed(peer.Domains, owner)) {
 					return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied", RequestID: &batch.RequestID}
 				}
 			}
@@ -82,17 +88,6 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 		return reply, err
 	}
 	if err := r.stageSyncFileObjects(ctx, batch); err != nil {
-		return reply, err
-	}
-	markdown, err := r.prepareSyncMarkdown(ctx, batch)
-	if errors.Is(err, ErrTypedRow) || errors.Is(err, ErrForbidden) {
-		return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_file_change"}
-	}
-	if err != nil {
-		return reply, err
-	}
-	accounting, err := r.prepareSyncAccounting(ctx, batch)
-	if err != nil {
 		return reply, err
 	}
 	if err := r.beginSharedWrite(ctx); err != nil {
@@ -113,7 +108,7 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 			return reply, &syncv1.ProtocolError{Status: 401, Code: "unauthenticated"}
 		}
 	}
-	return r.commitSyncPush(ctx, peer, batch, hash, reply, markdown, accounting)
+	return r.commitSyncPush(ctx, peer, batch, hash, reply)
 }
 
 func syncPendingError(id string, err error) error {
@@ -143,7 +138,7 @@ func (r *Root) syncReceipt(ctx context.Context, db stateReader, writer, request,
 	return receipt, nil
 }
 
-func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, reply syncv1.Receipt, markdown map[string]syncMarkdownEdit, accounting map[int]syncAccountingCheck) (syncv1.Receipt, error) {
+func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, reply syncv1.Receipt) (syncv1.Receipt, error) {
 	tx, err := r.db["state"].BeginTx(ctx, nil)
 	if err != nil {
 		return reply, err
@@ -164,47 +159,17 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 	units := make([]syncv1.CommittedUnit, 0, len(batch.Units))
 	domains := make(map[string]bool)
 	pendingFiles := false
-	for index, unit := range batch.Units {
-		if _, err = tx.ExecContext(ctx, "SAVEPOINT sync_unit"); err != nil {
-			return reply, err
-		}
-		check, isLedger := accounting[index]
-		if isLedger {
-			err := r.verifySyncAccounting(ctx, tx, check, true)
-			if errors.Is(err, ErrConflict) {
-				reply.Results = append(reply.Results, syncv1.Result{State: "rejected", Code: "invalid_domain_change", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}})
-				if _, err = tx.ExecContext(ctx, "RELEASE sync_unit"); err != nil {
-					return reply, err
-				}
-				continue
-			}
-			if err != nil {
-				return reply, err
-			}
-		}
-		accepted, result, changed, hasFiles, err := r.mergeSyncUnit(ctx, tx, peer, unit, markdown)
-		if err == nil && isLedger && result.State != "rejected" {
-			err = r.verifySyncAccounting(ctx, tx, check, false)
-			if errors.Is(err, ErrConflict) || errors.Is(err, sql.ErrNoRows) {
-				result = syncv1.Result{State: "rejected", Code: "invalid_domain_change", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}}
-				err = nil
-			}
-		}
+	if err := r.checkSyncWrite(ctx, tx, peer.Epoch); err != nil {
+		return reply, err
+	}
+	for _, unit := range batch.Units {
+		accepted, result, changed, files, err := r.projectTransaction(ctx, tx, peer, batch.RequestID, unit)
 		if err != nil {
 			return reply, err
 		}
-		if result.State == "rejected" {
-			if _, err = tx.ExecContext(ctx, "ROLLBACK TO sync_unit"); err != nil {
-				return reply, err
-			}
-		} else if len(accepted.Changes) > 0 || accepted.WorkspaceClear != nil {
-			units = append(units, accepted)
-			maps.Copy(domains, changed)
-			pendingFiles = pendingFiles || hasFiles
-		}
-		if _, err = tx.ExecContext(ctx, "RELEASE sync_unit"); err != nil {
-			return reply, err
-		}
+		units = append(units, accepted)
+		maps.Copy(domains, changed)
+		pendingFiles = pendingFiles || files
 		reply.Results = append(reply.Results, result)
 	}
 	if len(units) > 0 {
@@ -239,7 +204,7 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 	return reply, nil
 }
 
-func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, unit syncv1.Unit, markdown map[string]syncMarkdownEdit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
+func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
 
 	if unit.FileResolution != nil {
 		accepted, hasFiles, err := r.applyFileResolution(ctx, tx, peer.Epoch, *unit.FileResolution)
@@ -271,19 +236,7 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 	}
 	changes := slices.Clone(unit.Changes)
 	slices.SortStableFunc(changes, func(x, y syncv1.Change) int { return syncRowRank(x.Wire()) - syncRowRank(y.Wire()) })
-	replacedVersions := make(map[string]bool)
 	for _, change := range changes {
-		if change.Wire() == "platform:managed-file-version" {
-			var fileID string
-			if json.Unmarshal(change.Fields["fileId"].Value, &fileID) == nil {
-				_, replacedVersions[change.ID] = markdown[fileID]
-			}
-		}
-	}
-	for _, change := range changes {
-		if replacedVersions[change.ID] && (change.Wire() == "platform:managed-file-version" || change.Wire() == "platform:entity-ownership") {
-			continue
-		}
 		adapter, ok := r.sharedRows[change.Wire()]
 		if !ok || adapter.table == "shared_state_schema_identity" {
 			return reject("invalid_domain_change")
@@ -302,27 +255,8 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 		if unit.Rule == syncv1.WorkspaceOrderRule && (current == nil || current.Deleted) {
 			return reject("stale_revision")
 		}
-		strong := strongSyncType(change.EntityKey)
-		if change.Wire() == "tasks:task" {
-			for _, name := range []string{"seriesId", "recurrencePhaseId", "occurrenceKey"} {
-				field := change.Fields[name].Value
-				if len(field) > 0 && string(field) != "null" {
-					strong = true
-				}
-			}
-			strong = strong || current != nil && syncRecurringTask(*current)
-		}
-		if strong && unit.Kind != "transaction" {
-			return reject("transaction_required")
-		}
-		_, markdownBody := change.Fields["body"]
-		rebasedTask := false
-		if (strong || unit.Kind == "transaction") && current != nil && (change.BaseRevision == nil || *change.BaseRevision != current.Revision) && !markdownBody &&
-			(change.Op != "delete" || change.Wire() == "platform:managed-file") {
-			rebasedTask = !strong && unit.Rule == "tasks" && canRebaseTaskFields(*current, change)
-			if !rebasedTask {
-				return reject("stale_revision")
-			}
+		if (current == nil) != (change.BaseRevision == nil) || current != nil && *change.BaseRevision != current.Revision {
+			return reject("stale_revision")
 		}
 		known := func(name string) bool {
 			return change.Wire() == "platform:managed-file" && name == "body" || slices.ContainsFunc(adapter.columns, func(column rowColumn) bool { return column.field == name })
@@ -331,42 +265,8 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 		if err != nil {
 			return reject(err.Error())
 		}
-		if edit, exists := markdown[change.ID]; exists && change.Wire() == "platform:managed-file" {
-			committed, branch, err := r.commitSyncMarkdown(ctx, tx, peer.Epoch, edit, change, current)
-			if err != nil {
-				return accepted, result, domains, false, err
-			}
-			accepted.Changes = append(accepted.Changes, committed...)
-			domains["platform"] = true
-			if branch != "" {
-				result.State = "conflict"
-				result.ConflictIDs = append(result.ConflictIDs, branch)
-			} else {
-				hasFiles = true
-				if result.State != "conflict" {
-					result.State = "merged"
-				}
-			}
-			for _, change := range committed {
-				version := syncv1.EntityVersion{EntityKey: change.EntityKey, Revision: change.Revision, Clocks: map[string]syncv1.Stamp{}}
-				for name, field := range change.Fields {
-					version.Clocks[name] = field.Clock
-				}
-				result.Entities = append(result.Entities, version)
-			}
-			continue
-		}
 		if outcome == "unchanged" {
 			continue
-		}
-		if rebasedTask {
-			if err := r.stampMergedTask(ctx, tx, peer.Epoch, *current, &next); err != nil {
-				if errors.Is(err, ErrTypedRow) {
-					return reject("invalid_domain_change")
-				}
-				return accepted, result, domains, false, err
-			}
-			outcome = "merged"
 		}
 		if change.Wire() == "platform:managed-file" && change.Op == "delete" {
 			if err := syncFileDeletion(&next, unit); err != nil {
@@ -408,48 +308,6 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 	return accepted, result, domains, hasFiles, nil
 }
 
-func canRebaseTaskFields(current syncv1.Entity, change syncv1.Change) bool {
-	if change.Wire() != "tasks:task" || change.Op != "upsert" || current.Deleted || change.BaseRevision == nil ||
-		*change.BaseRevision > current.Revision || len(change.Blobs) != 0 {
-		return false
-	}
-	changed := false
-	for name, field := range change.Fields {
-		switch name {
-		case "revision", "updatedAt":
-			continue
-		case "title", "priorityKey", "priorityOrder":
-			prior, found := current.Fields[name]
-			if !found || field.Base == nil || *field.Base != prior.Clock {
-				return false
-			}
-			changed = true
-		default:
-			return false
-		}
-	}
-	return changed
-}
-
-func (r *Root) stampMergedTask(ctx context.Context, tx *sql.Tx, epoch string, previous syncv1.Entity, merged *syncv1.Entity) error {
-	var revision int64
-	if json.Unmarshal(previous.Fields["revision"].Value, &revision) != nil || revision < 1 || revision == math.MaxInt64 {
-		return ErrTypedRow
-	}
-	units := []syncv1.CommittedUnit{{Changes: []syncv1.CommittedChange{{Entity: *merged}}}}
-	if err := r.observeSyncStamps(ctx, tx, epoch, units); err != nil {
-		return err
-	}
-	clock, err := r.nextSyncClock(ctx, tx, epoch)
-	if err != nil {
-		return err
-	}
-	stamp := syncv1.Stamp{TimeStamp: clock, Writer: r.localDeviceID}
-	merged.Fields["revision"] = syncv1.Field{Value: strconv.AppendInt(nil, revision+1, 10), Clock: stamp}
-	merged.Fields["updatedAt"] = syncv1.Field{Value: strconv.AppendQuote(nil, formatSQLTime(int64(clock.Millis)/1000)), Clock: stamp}
-	return nil
-}
-
 func syncFileDeletion(entity *syncv1.Entity, unit syncv1.Unit) error {
 	if entity.Tombstone == nil {
 		return ErrTypedRow
@@ -478,18 +336,6 @@ func syncFileDeletion(entity *syncv1.Entity, unit syncv1.Unit) error {
 	return ErrConflict
 }
 
-func syncRecurringTask(entity syncv1.Entity) bool {
-	if entity.Wire() != "tasks:task" {
-		return false
-	}
-	for _, name := range []string{"seriesId", "recurrencePhaseId", "occurrenceKey"} {
-		if raw := entity.Fields[name].Value; len(raw) > 0 && string(raw) != "null" {
-			return true
-		}
-	}
-	return false
-}
-
 func syncRowRank(wire string) int {
 	switch wire {
 	case "platform:entity-ownership":
@@ -504,21 +350,6 @@ func syncRowRank(wire string) int {
 		return 4
 	}
 }
-func strongSyncType(key syncv1.EntityKey) bool {
-	switch key.Domain {
-	case "accounting", "calendar":
-		return true
-	case "tasks":
-		return key.Type == "series" || key.Type == "phase" || key.Type == "series-reminder"
-	case "platform":
-		switch key.Type {
-		case "workspace", "workspace-panel", "user-preferences", "entity-ownership", "managed-file", "managed-file-version", "file-object":
-			return true
-		}
-	}
-	return false
-}
-
 func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter sharedRowAdapter, entity syncv1.Entity, _ string, peer syncv1.Peer) error {
 	if adapter.table != "entity_ownerships" {
 		var domain, kind, classes string
@@ -686,11 +517,6 @@ func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Uni
 		}
 	}
 	for _, change := range accepted {
-		if change.Domain == "tasks" && !change.Deleted {
-			if err := r.validateSyncRecurrence(ctx, tx, change.Entity); err != nil {
-				return err
-			}
-		}
 		if change.Wire() == "platform:entity-ownership" {
 			var domain, kind string
 			if json.Unmarshal(change.Fields["ownerDomainKey"].Value, &domain) != nil || json.Unmarshal(change.Fields["entityTypeKey"].Value, &kind) != nil {
@@ -718,18 +544,9 @@ func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Uni
 		if head.control.ContentDeleted != change.Deleted {
 			return ErrConflict
 		}
-		if owner == "calendar" && !change.Deleted {
-			body, err := r.fileObjectBytes(&head.control)
-			if err != nil {
-				return err
-			}
-			if err := validateSyncCalendar(head.control, body); err != nil {
-				return err
-			}
-		}
 		if field, exists := change.Fields["body"]; exists {
 			var ref syncv1.TextRef
-			if owner != "notes" || head.control.Extension != "md" || syncv1.Decode(field.Value, &ref) != nil ||
+			if head.control.Extension != "md" || syncv1.Decode(field.Value, &ref) != nil ||
 				head.control.ContentHash != ref.SHA256 || head.control.Size != int64(ref.Bytes) {
 				return ErrConflict
 			}
@@ -737,64 +554,6 @@ func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Uni
 	}
 	if workspace {
 		return r.validateManagedGraph(tx)
-	}
-	return nil
-}
-
-func validateSyncCalendar(control fileControl, body []byte) error {
-	if control.Extension != "json" || control.MIME == nil || *control.MIME != "application/json" || control.Size > 16<<10 {
-		return ErrTypedRow
-	}
-	var event struct {
-		EventID, Title, StartAt, EndAt string
-		ReminderAt                     *string
-	}
-	if syncv1.Decode(body, &event) != nil || event.EventID != control.FileID || strings.TrimSpace(event.Title) == "" || len([]rune(event.Title)) > 160 {
-		return ErrConflict
-	}
-	start, first := contract.ParseUTCTime(event.StartAt)
-	end, last := contract.ParseUTCTime(event.EndAt)
-	if first != nil || last != nil || len(event.StartAt) != 24 || len(event.EndAt) != 24 || !start.Before(end) {
-		return ErrConflict
-	}
-	if event.ReminderAt != nil {
-		reminder, err := contract.ParseUTCTime(*event.ReminderAt)
-		if err != nil || len(*event.ReminderAt) != 24 || reminder.UnixMilli() < 0 {
-			return ErrConflict
-		}
-	}
-	return nil
-}
-
-func (r *Root) validateSyncRecurrence(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) error {
-	var seriesID, phaseID, occurrence string
-	switch entity.Type {
-	case "task":
-		if json.Unmarshal(entity.Fields["seriesId"].Value, &seriesID) != nil ||
-			json.Unmarshal(entity.Fields["recurrencePhaseId"].Value, &phaseID) != nil ||
-			json.Unmarshal(entity.Fields["occurrenceKey"].Value, &occurrence) != nil {
-			return ErrTypedRow
-		}
-		if seriesID == "" && phaseID == "" && occurrence == "" {
-			return nil
-		}
-		if _, err := time.Parse("2006-01-02T15:04", occurrence); err != nil {
-			return ErrConflict
-		}
-	case "series":
-		seriesID = entity.ID
-		if json.Unmarshal(entity.Fields["activeRecurrencePhaseId"].Value, &phaseID) != nil {
-			return ErrTypedRow
-		}
-	default:
-		return nil
-	}
-	if !contract.IsID(seriesID) || !contract.IsID(phaseID) {
-		return ErrConflict
-	}
-	phase, err := r.captureJournalRow(ctx, tx, "tasks:phase", phaseID)
-	if err != nil || phase == nil || phase.Operation() == "delete" || phase.Payload()["seriesId"] != seriesID {
-		return errors.Join(ErrConflict, err)
 	}
 	return nil
 }

@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -36,13 +35,6 @@ func (peer *PeerSync) Checkpoint(ctx context.Context, pageSize int, now time.Tim
 			return syncpeer.Checkpoint{}, nil, syncpeer.ErrFork
 		}
 	}
-	waits, err := peerRows(ctx, peer.root.db["state"], peer.namespace(), "waiting")
-	if err != nil {
-		return syncpeer.Checkpoint{}, nil, err
-	}
-	if len(waits) != 0 {
-		return syncpeer.Checkpoint{}, nil, syncpeer.ErrWaiting
-	}
 	stored, err := peerRows(ctx, peer.root.db["state"], peer.namespace(), "")
 	if err != nil {
 		return syncpeer.Checkpoint{}, nil, err
@@ -54,7 +46,7 @@ func (peer *PeerSync) Checkpoint(ctx context.Context, pageSize int, now time.Tim
 			if heads[row.Key].Sequence == 0 {
 				continue
 			}
-		case row.Kind == "entity", row.Kind == "note", row.Kind == "decision", row.Kind == "base":
+		case row.Kind == "base":
 		case strings.HasPrefix(row.Kind, "batch:"):
 			stream := strings.TrimPrefix(row.Kind, "batch:")
 			if row.Key > peerSequence(heads[stream].Sequence) {
@@ -109,7 +101,6 @@ func (peer *PeerSync) RestoreCheckpoint(ctx context.Context, checkpoint syncpeer
 	var mutations []syncpeer.Operation
 	var batches []syncpeer.SealedBatch
 	next := map[string]syncv1.Sequence{}
-	expected := map[string]json.RawMessage{}
 	baseRows := map[syncv1.EntityKey]syncv1.Entity{}
 	verifiedBlobs := map[syncv1.BlobRef]bool{}
 	digestBuffer := make([]byte, 64<<10)
@@ -152,8 +143,6 @@ func (peer *PeerSync) RestoreCheckpoint(ctx context.Context, checkpoint syncpeer
 				return syncpeer.ErrDenied
 			}
 			authors[row.Key] = author
-		case row.Kind == "entity", row.Kind == "note", row.Kind == "decision":
-			expected[key] = row.Body
 		case row.Kind == "base":
 			var entity syncv1.Entity
 			if !bytes.Equal(public, peer.binding.Trust.Administrator) || syncv1.Decode(row.Body, &entity) != nil ||
@@ -211,13 +200,6 @@ func (peer *PeerSync) RestoreCheckpoint(ctx context.Context, checkpoint syncpeer
 		return syncpeer.ErrFork
 	}
 	generation := peer.root.StateGeneration()
-	plans, err := peer.plan(ctx, mutations, nil, base)
-	if err != nil {
-		return err
-	}
-	if err := compareCheckpointPlans(plans, expected, base); err != nil {
-		return err
-	}
 	if len(base.rows) != 0 && len(current.rows) == 0 {
 		if err := peer.installBasis(ctx, base, generation); err != nil {
 			return err
@@ -263,62 +245,9 @@ func (peer *PeerSync) RestoreCheckpoint(ctx context.Context, checkpoint syncpeer
 				return err
 			}
 		}
-		if err := peer.storeMutations(ctx, tx, mutations); err != nil {
-			return err
-		}
-		return peer.commitPlans(ctx, tx, checkpoint.ModeEpoch, plans)
+		return peer.storeMutations(ctx, tx, mutations)
 	}); err != nil {
 		return err
 	}
-	return peer.flush(ctx)
-}
-
-func compareCheckpointPlans(plans []peerProjection, expected map[string]json.RawMessage, base *peerBasis) error {
-	compare := func(kind, key string, value any) error {
-		index := kind + "\x00" + key
-		raw, err := json.Marshal(value)
-		if err != nil || !bytes.Equal(expected[index], raw) {
-			return syncpeer.ErrInvalid
-		}
-		delete(expected, index)
-		return nil
-	}
-	for _, plan := range plans {
-		if plan.deferred != "" {
-			return syncpeer.ErrWaiting
-		}
-		for _, row := range plan.logical.Rows() {
-			if err := compare("entity", peerEntityKey(row.EntityKey), row); err != nil {
-				return err
-			}
-		}
-		for _, id := range slices.Sorted(maps.Keys(plan.logical.Notes)) {
-			if err := compare("note", id, plan.logical.Notes[id]); err != nil {
-				return err
-			}
-		}
-		for _, decision := range plan.logical.Decisions {
-			if err := compare("decision", decision.Operation, decision); err != nil {
-				return err
-			}
-		}
-	}
-	for key, row := range base.rows {
-		if _, found := expected["entity\x00"+peerEntityKey(key)]; found {
-			if err := compare("entity", peerEntityKey(key), row); err != nil {
-				return err
-			}
-		}
-		if note, ok := base.notes[key]; ok {
-			if _, found := expected["note\x00"+key.ID]; found {
-				if err := compare("note", key.ID, syncpeer.TextResult{Body: note.Body, Heads: []string{note.ID}}); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if len(expected) != 0 {
-		return syncpeer.ErrInvalid
-	}
-	return nil
+	return peer.retry(ctx)
 }

@@ -405,6 +405,16 @@ input[data-rf-part=service-port]{flex:0 0 13ch;inline-size:13ch;min-inline-size:
  }
 }
 
+[data-rf-part=sync-metrics]{
+ display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,7rem),1fr));
+ gap:calc(var(--rf-space) * 3);margin:0;padding:0 var(--settings-inset) calc(var(--rf-space) * 4);
+}
+[data-rf-part=sync-metrics] dt,[data-sync-owner] span:last-child{font-size:var(--rf-type-size-small);color:var(--rf-text-secondary)}
+[data-rf-part=sync-metrics] dd{margin:var(--rf-space) 0 0;font-size:var(--rf-type-size-heading);font-weight:var(--rf-type-weight-medium);font-variant-numeric:tabular-nums}
+[data-rf-part=sync-metrics] dd[data-attention]{color:var(--rf-warning)}
+[data-sync-owner] span{overflow-wrap:anywhere}
+[data-sync-member]{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:calc(var(--rf-space) * 2)}
+[data-sync-member] small{display:block;color:var(--rf-text-muted)}
 [data-rf-sync-controls] :is([data-rf-part=setting-copy], [data-rf-part=setting-path]){min-inline-size:0;overflow-wrap:anywhere}
 [data-rf-sync-controls] [data-rf-ui=disclosure] [data-rf-ui=field]>input{inline-size:100%;min-inline-size:0}
 [data-rf-sync-controls] [data-rf-part=merge-sides]{min-inline-size:0}

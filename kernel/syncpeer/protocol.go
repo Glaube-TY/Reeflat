@@ -16,8 +16,10 @@ import (
 )
 
 const MaxAuthors = 128
+const ProtocolVersion = 2
 
 var (
+	ErrProtocol    = errors.New("protocol_version")
 	ErrInvalid     = errors.New("invalid_peer_record")
 	ErrDenied      = errors.New("peer_access_denied")
 	ErrWaiting     = errors.New("peer_waiting_dependency")
@@ -26,14 +28,53 @@ var (
 	ErrEntitlement = errors.New("peer_entitlement_refresh_required")
 )
 
+type LegacyPolicy uint8
+
+const (
+	LegacyDisabled LegacyPolicy = iota + 1
+	LegacyEnabled
+)
+
+func (policy LegacyPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(policy == LegacyEnabled)
+}
+
+func (policy *LegacyPolicy) UnmarshalJSON(source []byte) error {
+	switch string(source) {
+	case "false":
+		*policy = LegacyDisabled
+	case "true":
+		*policy = LegacyEnabled
+	default:
+		return ErrInvalid
+	}
+	return nil
+}
+
 type Scope struct {
-	SpaceID        string `json:"spaceId"`
-	ModeEpoch      string `json:"modeEpoch"`
-	StrictBalances bool   `json:"strictBalances"`
+	Protocol     int          `json:"protocol,omitempty"`
+	SpaceID      string       `json:"spaceId"`
+	ModeEpoch    string       `json:"modeEpoch"`
+	LegacyPolicy LegacyPolicy `json:"strictBalances,omitempty"`
 }
 
 func (scope Scope) Valid() bool {
-	return contract.IsID(scope.SpaceID) && contract.IsID(scope.ModeEpoch) && scope.SpaceID != scope.ModeEpoch
+	legacy := scope.Protocol == 0 && (scope.LegacyPolicy == LegacyDisabled || scope.LegacyPolicy == LegacyEnabled)
+	return (legacy || scope.Protocol == ProtocolVersion && scope.LegacyPolicy == 0) && contract.IsID(scope.SpaceID) && contract.IsID(scope.ModeEpoch) && scope.SpaceID != scope.ModeEpoch
+}
+
+func (scope Scope) Current() bool {
+	return scope.Protocol == ProtocolVersion && scope.Valid()
+}
+
+func (scope Scope) signedBytes(kind string, value any) ([]byte, error) {
+	if scope.Protocol == 0 {
+		return signedBytes(kind, value)
+	}
+	if !scope.Current() {
+		return nil, ErrProtocol
+	}
+	return json.Marshal([]any{"reeflat-sync-peer-v2", kind, value})
 }
 
 type Mutation struct {
@@ -139,7 +180,15 @@ func (batch Batch) validate() error {
 			return ErrInvalid
 		}
 		requests[mutation.RequestID] = true
-		if err := validateText(mutation); err != nil {
+		if batch.Current() {
+			transaction := unit.Transaction
+			if transaction == nil || transaction.SpaceID != batch.SpaceID || transaction.Epoch != batch.ModeEpoch ||
+				transaction.WriterID != batch.Writer || transaction.RequestID != mutation.RequestID || len(mutation.Text) != 0 {
+				return ErrInvalid
+			}
+		} else if unit.Transaction != nil {
+			return ErrInvalid
+		} else if err := validateText(mutation); err != nil {
 			return err
 		}
 	}
@@ -151,10 +200,13 @@ func (batch Batch) validate() error {
 }
 
 func Seal(batch Batch, sign func([]byte) ([]byte, error)) ([]byte, error) {
+	if !batch.Current() {
+		return nil, ErrProtocol
+	}
 	if err := batch.validate(); err != nil {
 		return nil, err
 	}
-	body, err := signedBytes("batch", batch)
+	body, err := batch.Scope.signedBytes("batch", batch)
 	if err != nil || len(body) > syncv1.MaxBatchBytes {
 		return nil, ErrInvalid
 	}
@@ -182,9 +234,16 @@ func OpenBatch(wire []byte, scope Scope, author func(string, string) (ed25519.Pu
 	if err != nil {
 		return SealedBatch{}, err
 	}
-	body, err := signedBytes("batch", sealed.Batch)
+	body, err := scope.signedBytes("batch", sealed.Batch)
 	if err != nil || len(key) != ed25519.PublicKeySize || Digest(body) != sealed.Digest || !ed25519.Verify(key, body, sealed.Signature) {
 		return SealedBatch{}, ErrDenied
+	}
+	if scope.Current() {
+		for _, mutation := range sealed.Units {
+			if !bytes.Equal(mutation.Unit.Transaction.PublicKey, key) {
+				return SealedBatch{}, ErrDenied
+			}
+		}
 	}
 	return sealed, nil
 }

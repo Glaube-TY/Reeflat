@@ -240,43 +240,11 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 		return err
 	}
 	status := "terminal"
-	advanced := map[string]bool{}
-	frozen := map[syncv1.EntityKey]bool{}
-	type acknowledgement struct {
-		before syncv1.Change
-		after  syncv1.EntityVersion
-	}
-	confirmed := map[syncv1.EntityKey]acknowledgement{}
-	for index, result := range receipt.Results {
-		unit := sent.Units[index]
-		changes := unit.Changes
-		if clear := unit.WorkspaceClear; clear != nil {
-			changes = []syncv1.Change{{EntityKey: syncv1.EntityKey{Domain: "platform", Type: "workspace", ID: clear.WorkspaceID}, BaseRevision: &clear.WorkspaceRevision}}
-			for _, panel := range clear.Panels {
-				changes = append(changes, syncv1.Change{EntityKey: syncv1.EntityKey{Domain: "platform", Type: "workspace-panel", ID: panel.PanelID}, BaseRevision: &panel.Revision})
-			}
-		}
+	for _, result := range receipt.Results {
 		switch result.State {
-		case "conflict", "rejected":
+		case "accepted", "unchanged", "merged", "received", "conflict":
+		case "rejected":
 			status = "blocked"
-			for _, change := range changes {
-				frozen[change.EntityKey] = true
-				if result.State == "rejected" {
-					if err := r.preserveRejectedSyncCreation(ctx, tx, sent.Epoch, receipt.RequestID, change, advanced); err != nil {
-						return err
-					}
-				}
-			}
-		case "accepted", "merged", "unchanged":
-			versions := make(map[syncv1.EntityKey]syncv1.EntityVersion, len(result.Entities))
-			for _, version := range result.Entities {
-				versions[version.EntityKey] = version
-			}
-			for _, change := range changes {
-				if version, found := versions[change.EntityKey]; found {
-					confirmed[change.EntityKey] = acknowledgement{change, version}
-				}
-			}
 		default:
 			return ErrIncompatible
 		}
@@ -289,103 +257,7 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 			return err
 		}
 	}
-	queued, err := queryRows(ctx, tx, "SELECT request_id,body FROM sync_outbox WHERE epoch=? AND status='queued' ORDER BY local_order", sent.Epoch)
-	if err != nil {
-		return err
-	}
-	for _, item := range queued {
-		row := item.(map[string]any)
-		var candidate syncv1.Batch
-		if syncv1.Decode(row["body"].([]byte), &candidate) != nil {
-			return ErrIncompatible
-		}
-		changed, blocked := false, false
-		for _, unit := range candidate.Units {
-			if clear := unit.WorkspaceClear; clear != nil {
-				workbench := syncv1.EntityKey{Domain: "platform", Type: "workspace", ID: clear.WorkspaceID}
-				blocked = blocked || frozen[workbench]
-				if ack, open := confirmed[workbench]; open && clear.WorkspaceRevision == provisionalSyncRevision(ack.before) {
-					clear.WorkspaceRevision, changed = ack.after.Revision, true
-				}
-				for index := range clear.Panels {
-					panel := &clear.Panels[index]
-					key := syncv1.EntityKey{Domain: "platform", Type: "workspace-panel", ID: panel.PanelID}
-					blocked = blocked || frozen[key]
-					if ack, open := confirmed[key]; open && panel.Revision == provisionalSyncRevision(ack.before) {
-						panel.Revision, changed = ack.after.Revision, true
-					}
-				}
-			}
-			for index := range unit.Changes {
-				change := &unit.Changes[index]
-				if frozen[change.EntityKey] {
-					blocked = true
-				}
-				ack, ok := confirmed[change.EntityKey]
-				if !ok {
-					continue
-				}
-				if change.BaseRevision != nil && *change.BaseRevision == provisionalSyncRevision(ack.before) {
-					change.BaseRevision = &ack.after.Revision
-					changed = true
-				}
-				for name, field := range change.Fields {
-					prior, hadChange := ack.before.Fields[name]
-					terminal, retained := ack.after.Clocks[name]
-					if !hadChange || !retained || field.Base == nil || field.Base.Writer != r.localDeviceID || field.Base.TimeStamp != prior.Clock {
-						continue
-					}
-					field.Base = &terminal
-					change.Fields[name] = field
-					changed = true
-				}
-			}
-		}
-		if blocked {
-			for _, unit := range candidate.Units {
-				if clear := unit.WorkspaceClear; clear != nil {
-					frozen[syncv1.EntityKey{Domain: "platform", Type: "workspace", ID: clear.WorkspaceID}] = true
-					for _, panel := range clear.Panels {
-						frozen[syncv1.EntityKey{Domain: "platform", Type: "workspace-panel", ID: panel.PanelID}] = true
-					}
-				}
-				for _, change := range unit.Changes {
-					frozen[change.EntityKey] = true
-					if err := r.preserveRejectedSyncCreation(ctx, tx, candidate.Epoch, candidate.RequestID, change, advanced); err != nil {
-						return err
-					}
-				}
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE sync_outbox SET status='blocked' WHERE request_id=? AND status='queued'", candidate.RequestID); err != nil {
-				return err
-			}
-		} else if changed {
-			body, err := json.Marshal(candidate)
-			if err != nil || len(body) > syncv1.MaxBatchBytes {
-				return errors.Join(ErrBodyTooLarge, err)
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE sync_outbox SET body=?,body_sha256=? WHERE request_id=? AND status='queued'", body, digest(body), candidate.RequestID); err != nil {
-				return err
-			}
-		}
-	}
-	if err := advanceQueryDomains(ctx, tx, advanced); err != nil {
-		return err
-	}
-	if err := r.commitSharedState(tx); err != nil {
-		return err
-	}
-	if len(advanced) > 0 {
-		r.publishState()
-	}
-	return nil
-}
-
-func provisionalSyncRevision(change syncv1.Change) syncv1.Sequence {
-	if change.BaseRevision == nil {
-		return 1
-	}
-	return *change.BaseRevision + 1
+	return r.commitSharedState(tx)
 }
 
 func (r *Root) ApplySyncEntry(ctx context.Context, epoch string, raw []byte, domains map[string]int) error {
@@ -401,12 +273,12 @@ func (r *Root) ApplySyncBaseline(ctx context.Context, epoch string, sequence syn
 	deferred := map[string]string{}
 	if domains["platform"] == 1 {
 		for _, entity := range changes {
-			if domains[entity.Domain] != 1 {
+			if !syncAllowed(domains, entity.Domain) {
 				deferred[entity.ID] = entity.Domain
 			}
 			if entity.Wire() == "platform:managed-file" {
 				var owner string
-				if json.Unmarshal(entity.Fields["moduleKey"].Value, &owner) == nil && syncFileDomain(owner) && domains[owner] != 1 {
+				if json.Unmarshal(entity.Fields["moduleKey"].Value, &owner) == nil && syncFileDomain(owner) && !syncAllowed(domains, owner) {
 					deferred[entity.ID] = owner
 				}
 			}
@@ -505,6 +377,15 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 		}
 	}
 	for index, unit := range entry.Units {
+		if original := unit.Original; original != nil {
+			projected, _, domainsChanged, _, err := r.projectTransaction(ctx, tx, syncv1.Peer{DeviceID: entry.WriterID, Epoch: epoch, Domains: domains}, entry.RequestID, *original)
+			if err != nil {
+				return err
+			}
+			maps.Copy(advanced, domainsChanged)
+			committed = append(committed, projected)
+			continue
+		}
 		if clear := unit.WorkspaceClear; clear != nil && (clear.Stamp.Writer != entry.WriterID || len(entry.Units) != 1) {
 			return ErrIncompatible
 		}
@@ -532,9 +413,6 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 		if err := r.writeHeldSyncEntries(ctx, tx, epoch, held); err != nil {
 			return err
 		}
-	}
-	if err := r.replaySyncScalarIntents(ctx, tx, epoch, committed); err != nil {
-		return err
 	}
 	return r.commitSyncClientUnits(ctx, tx, epoch, entry.Seq, entry.RequestID, committed, advanced)
 }
@@ -633,9 +511,6 @@ func (r *Root) ReplayHeldSyncEntries(ctx context.Context, epoch string, domains 
 	if err := tx.QueryRowContext(ctx, "SELECT last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?", r.spaceID, epoch).Scan(&seq); err != nil {
 		return err
 	}
-	if err := r.replaySyncScalarIntents(ctx, tx, epoch, committed); err != nil {
-		return err
-	}
 	return r.commitSyncClientUnits(ctx, tx, epoch, seq, "", committed, advanced)
 }
 
@@ -657,9 +532,9 @@ func blockSyncUnit(unit syncv1.CommittedUnit, blocked map[string]bool) {
 func syncUnitUnavailable(unit syncv1.CommittedUnit, domains map[string]int, blocked map[string]bool) bool {
 	fileRule := syncFileDomain(unit.Rule)
 	return unit.WorkspaceClear != nil && (domains["platform"] != 1 || blocked["platform"]) ||
-		fileRule && (domains[unit.Rule] != 1 || blocked[unit.Rule]) ||
+		fileRule && (!syncAllowed(domains, unit.Rule) || blocked[unit.Rule]) ||
 		slices.ContainsFunc(unit.Changes, func(change syncv1.CommittedChange) bool {
-			return domains[change.Domain] != 1 || blocked[change.Domain] &&
+			return !syncAllowed(domains, change.Domain) || blocked[change.Domain] &&
 				change.Wire() != "platform:entity-ownership" && (!fileRule || change.Domain != "platform")
 		})
 }
@@ -687,8 +562,8 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 		if err := writeSyncEntity(ctx, tx, change.Entity); err != nil {
 			return err
 		}
-		if change.Wire() == "platform:managed-file" && string(change.Fields["moduleKey"].Value) == `"notes"` && len(change.Conflicts) == 0 {
-			if err := settleResolvedNoteRequests(ctx, tx, epoch, sequence, change.ID); err != nil {
+		if change.Wire() == "platform:managed-file" && len(change.Conflicts) == 0 {
+			if err := settleResolvedFileRequests(ctx, tx, epoch, sequence, change.ID); err != nil {
 				return err
 			}
 		}
@@ -697,10 +572,10 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 	return nil
 }
 
-func settleResolvedNoteRequests(ctx context.Context, tx *sql.Tx, epoch string, sequence syncv1.Sequence, fileID string) error {
+func settleResolvedFileRequests(ctx context.Context, tx *sql.Tx, epoch string, sequence syncv1.Sequence, fileID string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE sync_outbox SET status='terminal',server_seq=?1
 		WHERE epoch=?2 AND status='blocked' AND server_seq<?1 AND json_array_length(CAST(body AS TEXT),'$.units')=1
-		AND json_extract(CAST(body AS TEXT),'$.units[0].rule')='notes' AND EXISTS (
+		AND EXISTS (
 			SELECT 1 FROM json_each(CAST(body AS TEXT),'$.units[0].changes') c WHERE c.value->>'type'='managed-file' AND c.value->>'entityId'=?3
 		) AND NOT EXISTS (
 			SELECT 1 FROM json_each(CAST(body AS TEXT),'$.units[0].changes') c WHERE c.value->>'type'='managed-file' AND c.value->>'entityId'<>?3
@@ -785,6 +660,10 @@ func (r *Root) StageSyncBaseline(ctx context.Context, epoch string, entities []s
 func (r *Root) stageSyncCommitted(ctx context.Context, epoch string, units []syncv1.CommittedUnit) error {
 	stage := syncv1.Batch{Epoch: epoch}
 	for _, unit := range units {
+		if unit.Original != nil {
+			stage.Units = append(stage.Units, *unit.Original)
+			continue
+		}
 		input := syncv1.Unit{}
 		for _, change := range unit.Changes {
 			if change.Wire() != "platform:file-object" {

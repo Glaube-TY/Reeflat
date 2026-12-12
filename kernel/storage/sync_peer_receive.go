@@ -7,11 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"maps"
-	"slices"
 	"time"
 
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/syncpeer"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
@@ -40,6 +37,17 @@ func (peer *PeerSync) prepare(ctx context.Context, request string, units []syncp
 			return nil, syncpeer.ErrFork
 		}
 		return wire, nil
+	}
+	for index := range units {
+		mutation := &units[index]
+		if mutation.Unit.Transaction != nil {
+			continue
+		}
+		if err := peer.commit(ctx, func(tx *sql.Tx) error {
+			return peer.root.prepareTransaction(ctx, tx, peer.binding.Trust.ModeEpoch, writer, mutation.RequestID, &mutation.Unit)
+		}); err != nil {
+			return nil, err
+		}
 	}
 	heads, err := peer.Heads(ctx)
 	if err != nil {
@@ -120,6 +128,10 @@ func (peer *PeerSync) Receive(ctx context.Context, wire []byte, now time.Time) e
 		if err != nil || !found {
 			return err
 		}
+		var queued syncpeer.SealedBatch
+		if json.Unmarshal(next, &queued) != nil || queued.StreamID != batch.StreamID || queued.Seq != head.Sequence+1 {
+			return ErrIncompatible
+		}
 		if err := peer.receive(ctx, next, now, false); err != nil {
 			return err
 		}
@@ -161,38 +173,22 @@ func (peer *PeerSync) receive(ctx context.Context, wire []byte, now time.Time, l
 	if err := sealed.CheckClock(now); err != nil {
 		return err
 	}
-	var mutations []syncpeer.Operation
-	advanced := head
-	for count, sequence := 0, head.Sequence+1; count < syncv1.MaxChanges && sequence > 0; count, sequence = count+1, sequence+1 {
-		if sequence == sealed.Seq {
-			mutations = append(mutations, collectOperations(sealed)...)
-		} else {
-			source, exists, err := peer.nextBatch(ctx, stream, sequence)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				break
-			}
-			var prior syncpeer.SealedBatch
-			if json.Unmarshal(source, &prior) != nil {
-				return ErrIncompatible
-			}
-			mutations = append(mutations, collectOperations(prior)...)
-		}
-		advanced.Sequence = sequence
-	}
-	var plans []peerProjection
-	generation := peer.root.StateGeneration()
-	if len(mutations) > 0 {
-		plans, err = peer.plan(ctx, mutations, nil, nil)
-		if errors.Is(err, syncpeer.ErrFork) {
-			return peer.pauseFork(ctx, head, sealed, wire)
-		}
+	for _, ref := range sealed.Blobs {
+		location, err := peer.blobLocation(ctx, ref)
 		if err != nil {
 			return err
 		}
+		if err := verifyImmutableObject(peer.root.dir, location, int64(ref.Bytes), ref.SHA256, make([]byte, 64<<10)); err != nil {
+			return err
+		}
 	}
+	var mutations []syncpeer.Operation
+	advanced := head
+	if sealed.Seq == head.Sequence+1 {
+		mutations = collectOperations(sealed)
+		advanced.Sequence = sealed.Seq
+	}
+	generation := peer.root.StateGeneration()
 	if err := peer.commit(ctx, func(tx *sql.Tx) error {
 		if peer.root.stateGeneration != generation {
 			return ErrConflict
@@ -222,14 +218,14 @@ func (peer *PeerSync) receive(ctx context.Context, wire []byte, now time.Time, l
 				return err
 			}
 		}
-		if err := peer.storeMutations(ctx, tx, mutations); err != nil {
-			return err
-		}
-		return peer.commitPlans(ctx, tx, sealed.RequestID, plans)
+		return peer.storeMutations(ctx, tx, mutations)
 	}); err != nil {
+		if errors.Is(err, syncpeer.ErrFork) {
+			return peer.pauseFork(ctx, head, sealed, wire)
+		}
 		return err
 	}
-	return peer.flush(ctx)
+	return peer.retry(ctx)
 }
 
 func (peer *PeerSync) pauseFork(ctx context.Context, head PeerHead, batch syncpeer.SealedBatch, wire []byte) error {
@@ -252,7 +248,7 @@ func (peer *PeerSync) Pending(ctx context.Context, now time.Time) ([][]byte, err
 	if err := peer.checkAccess(ctx, now); err != nil {
 		return nil, err
 	}
-	if err := peer.flush(ctx); err != nil {
+	if err := peer.retry(ctx); err != nil {
 		return nil, err
 	}
 	if err := peer.drainDrafts(ctx, now); err != nil && !errors.Is(err, syncpeer.ErrWaiting) {
@@ -313,45 +309,35 @@ func (peer *PeerSync) ConfirmPublished(ctx context.Context, seq syncv1.Sequence,
 	return peer.commit(ctx, func(tx *sql.Tx) error { return peerRemove(ctx, tx, peer.namespace(), peer.outboxKind(), key) })
 }
 
-func scopeKeys(op syncpeer.Operation) []string {
-	keys := []string{}
-	if op.Unit.Rule == "accounting" {
-		keys = append(keys, "accounting")
-	}
-	if clear := op.Unit.WorkspaceClear; clear != nil {
-		keys = append(keys, "workbench", clear.WorkspaceID)
-		for _, panel := range clear.Panels {
-			keys = append(keys, panel.PanelID)
-		}
-	}
-	for _, change := range op.Unit.Changes {
-		keys = append(keys, change.ID)
-		if change.Wire() == "platform:workspace" || change.Wire() == "platform:workspace-panel" {
-			keys = append(keys, "workbench")
-		}
-		for _, name := range []string{"workspaceId", "seriesId", "recurrencePhaseId", "activeRecurrencePhaseId", "fileId", "objectId", "scheduleId"} {
-			if field, exists := change.Fields[name]; exists {
-				var id string
-				if json.Unmarshal(field.Value, &id) == nil && contract.IsID(id) {
-					keys = append(keys, id)
-				}
-			}
-		}
-	}
-	return uniquePeerKeys(keys)
-}
-
 func (peer *PeerSync) storeMutations(ctx context.Context, tx *sql.Tx, operations []syncpeer.Operation) error {
 	namespace := peer.namespace()
 	for _, operation := range operations {
 		id := operation.ID()
+		var previous syncpeer.Operation
+		found, err := peerGet(ctx, tx, namespace, "mutation", id, &previous)
+		if err != nil {
+			return err
+		}
+		if found {
+			prior, _ := json.Marshal(previous)
+			incoming, _ := json.Marshal(operation)
+			if !bytes.Equal(prior, incoming) {
+				return syncpeer.ErrFork
+			}
+			continue
+		}
+		if operation.Unit.Transaction == nil {
+			return syncpeer.ErrProtocol
+		}
+		state, err := peer.root.receiveTransaction(ctx, tx, peer.binding.Trust.ModeEpoch, operation.Writer, operation.RequestID, operation.Unit)
+		if err != nil {
+			return err
+		}
 		if err := peerPut(ctx, tx, namespace, "mutation", id, operation); err != nil {
 			return err
 		}
-		for _, key := range scopeKeys(operation) {
-			if err := peerPut(ctx, tx, namespace, "link:"+key, id, true); err != nil {
-				return err
-			}
+		if err := peer.recordProjectionState(ctx, tx, operation, state); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -364,105 +350,4 @@ func (peer *PeerSync) operation(ctx context.Context, id string) (syncpeer.Operat
 		err = ErrIncompatible
 	}
 	return operation, err
-}
-
-func (peer *PeerSync) neighbors(ctx context.Context, keys []string) ([]string, error) {
-	types := make([]string, len(keys))
-	for index, key := range keys {
-		types[index] = "link:" + key
-	}
-	raw, _ := json.Marshal(types)
-	rows, err := peer.root.db["state"].QueryContext(ctx, "SELECT DISTINCT entity_id FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type IN (SELECT value FROM json_each(?))", peer.namespace(), string(raw))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-func (peer *PeerSync) plan(ctx context.Context, operations []syncpeer.Operation, retry []string, basis *peerBasis) ([]peerProjection, error) {
-	pending := map[string]syncpeer.Operation{}
-	links := map[string][]string{}
-	for _, operation := range operations {
-		id := operation.ID()
-		var prior syncpeer.Operation
-		found, err := peerGet(ctx, peer.root.db["state"], peer.namespace(), "mutation", id, &prior)
-		if err != nil {
-			return nil, err
-		}
-		if duplicate, exists := pending[id]; exists {
-			found, prior = true, duplicate
-		}
-		if found {
-			saved, _ := json.Marshal(prior)
-			incoming, _ := json.Marshal(operation)
-			if !bytes.Equal(saved, incoming) {
-				return nil, syncpeer.ErrFork
-			}
-		}
-		pending[id] = operation
-		for _, key := range scopeKeys(operation) {
-			links[key] = append(links[key], id)
-		}
-	}
-	search := uniquePeerKeys(append(slices.Collect(maps.Keys(pending)), retry...))
-	seen := map[string]bool{}
-	var result []peerProjection
-	for _, start := range search {
-		if seen[start] {
-			continue
-		}
-		queue := []string{start}
-		keysSeen := map[string]bool{}
-		var group []syncpeer.Operation
-		for len(queue) > 0 {
-			var keys []string
-			for _, id := range queue {
-				if seen[id] {
-					continue
-				}
-				seen[id] = true
-				op, found := pending[id]
-				if !found {
-					var err error
-					op, err = peer.operation(ctx, id)
-					if err != nil {
-						return nil, err
-					}
-				}
-				group = append(group, op)
-				for _, key := range scopeKeys(op) {
-					if !keysSeen[key] {
-						keys = append(keys, key)
-						keysSeen[key] = true
-					}
-				}
-			}
-			if len(keys) == 0 {
-				break
-			}
-			var err error
-			queue, err = peer.neighbors(ctx, keys)
-			if err != nil {
-				return nil, err
-			}
-			for _, key := range keys {
-				queue = append(queue, links[key]...)
-			}
-		}
-		plan, err := peer.project(ctx, group, basis)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, plan)
-	}
-	return result, nil
 }

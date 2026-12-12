@@ -17,24 +17,23 @@ import (
 )
 
 type relayInput struct {
-	Context        string               `json:"context"`
-	Location       *s3relay.Location    `json:"location,omitempty"`
-	Credentials    *s3relay.Credentials `json:"credentials,omitempty"`
-	Paused         *bool                `json:"paused,omitempty"`
-	StrictBalances bool                 `json:"strictBalances,omitempty"`
-	Password       string               `json:"password,omitempty"`
-	Recovery       string               `json:"recovery,omitempty"`
-	Code           string               `json:"code,omitempty"`
-	FileID         string               `json:"fileId,omitempty"`
-	Fingerprint    string               `json:"fingerprint,omitempty"`
-	BranchID       string               `json:"branchId,omitempty"`
-	RequestID      string               `json:"requestId,omitempty"`
-	Mode           string               `json:"mode,omitempty"`
-	Enabled        *bool                `json:"enabled,omitempty"`
-	DeviceID       string               `json:"deviceId,omitempty"`
-	PeerAddress    *syncpeer.LANAddress `json:"peerAddress,omitempty"`
-	PlanID         string               `json:"planId,omitempty"`
-	SealPending    bool                 `json:"sealPending,omitempty"`
+	Context     string               `json:"context"`
+	Location    *s3relay.Location    `json:"location,omitempty"`
+	Credentials *s3relay.Credentials `json:"credentials,omitempty"`
+	Paused      *bool                `json:"paused,omitempty"`
+	Password    string               `json:"password,omitempty"`
+	Recovery    string               `json:"recovery,omitempty"`
+	Code        string               `json:"code,omitempty"`
+	FileID      string               `json:"fileId,omitempty"`
+	Fingerprint string               `json:"fingerprint,omitempty"`
+	BranchID    string               `json:"branchId,omitempty"`
+	RequestID   string               `json:"requestId,omitempty"`
+	Mode        string               `json:"mode,omitempty"`
+	Enabled     *bool                `json:"enabled,omitempty"`
+	DeviceID    string               `json:"deviceId,omitempty"`
+	PeerAddress *syncpeer.LANAddress `json:"peerAddress,omitempty"`
+	PlanID      string               `json:"planId,omitempty"`
+	SealPending bool                 `json:"sealPending,omitempty"`
 }
 
 type relayDeviceCode struct {
@@ -99,6 +98,12 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 	case "mode-review":
 		return h.modeReview(ctx)
 	case "mode-preflight":
+		manager.mu.Lock()
+		legacy := manager.settings.Phase != "" && !manager.settings.Admission.Trust.Current()
+		manager.mu.Unlock()
+		if legacy {
+			return nil, storage.ErrSyncSwitchUnsettled
+		}
 		if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
 			return nil, storage.ErrSyncSwitchPending
 		}
@@ -121,6 +126,9 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 		return nil, manager.loadErr
 	}
 	settings := manager.settings
+	if settings.Phase != "" && !settings.Admission.Trust.Current() && operation != "recovery" && !(operation == "pause" && request.Paused != nil && *request.Paused) {
+		return nil, syncpeer.ErrProtocol
+	}
 	if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
 		return nil, storage.ErrSyncSwitchPending
 	}
@@ -187,15 +195,7 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 			h.wakePeerSync()
 		}
 	case "resolve-note":
-		if settings.Phase != "ready" {
-			return nil, storage.ErrConflict
-		}
-		if manager.peer == nil {
-			if err := h.connectRelay(ctx, settings, nil, time.Now()); err != nil {
-				return nil, err
-			}
-		}
-		err = manager.peer.ResolveNote(ctx, request.FileID, request.Fingerprint, request.BranchID, request.RequestID, time.Now())
+		return nil, syncpeer.ErrProtocol
 	case "recovery":
 		master, err := h.relayMaster(ctx, settings)
 		if err != nil {
@@ -345,6 +345,9 @@ func (h *Host) activateRelay(ctx context.Context, request relayInput, phase stri
 	now := time.Now().UTC()
 	device := h.syncAccountDevice()
 	invite := s3relay.Invitation{}
+	if phase != "join" && request.Recovery != "" {
+		return syncpeer.ErrDenied
+	}
 	if phase == "join" {
 		if relayDecode(request.Code, &invite) != nil || !invite.Valid() ||
 			invite.Member.DeviceID != device.DeviceID || !bytes.Equal(public, invite.Member.PublicKey) {
@@ -402,7 +405,7 @@ func (h *Host) activateRelay(ctx context.Context, request relayInput, phase stri
 		if err != nil {
 			return err
 		}
-		invite.Trust = syncpeer.Trust{Scope: syncpeer.Scope{SpaceID: device.DataSpaceID, ModeEpoch: epoch, StrictBalances: request.StrictBalances}, AccountID: proof.Claims().AccountID,
+		invite.Trust = syncpeer.Trust{Scope: syncpeer.Scope{SpaceID: device.DataSpaceID, ModeEpoch: epoch, Protocol: syncpeer.ProtocolVersion}, AccountID: proof.Claims().AccountID,
 			Issuer: proof.Claims().Issuer, EntitlementKey: proof.TrustedKey(), Administrator: public}
 		member, err := newRelayMember(invite.Trust, device.DeviceID, public)
 		if err != nil {
@@ -449,7 +452,7 @@ func newRelayMember(trust syncpeer.Trust, device string, public []byte) (syncpee
 func (h *Host) approveRelayDevice(ctx context.Context, code string) (string, error) {
 	settings := h.relay.settings
 	invite := settings.Admission
-	if settings.Phase != "ready" || !bytes.Equal(invite.Trust.Administrator, invite.Member.PublicKey) {
+	if settings.Phase != "ready" || !invite.Trust.IsAdministrator(invite.Member) {
 		return "", storage.ErrForbidden
 	}
 	var target relayDeviceCode

@@ -1,4 +1,6 @@
 {
+  "accounting.negativeBalance": "Accounts with negative balances ({0}). Review the transactions.",
+  "accounting.reviewAccounts": "View accounts",
   "accounting.account": "Account",
   "accounting.accountForm": "Account form",
   "accounting.accounting": "Accounting",

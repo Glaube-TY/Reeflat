@@ -3,7 +3,6 @@ package catalog
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/account"
@@ -14,29 +13,11 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncpeer"
 )
 
-func (h *Host) validateSyncAccounting(ctx context.Context, ledger *storage.SyncAccountingLedger) error {
-	return h.validateLedger(ctx, ledger, false)
-}
-
 func (h *Host) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syncpeer.SignedMember, proof *account.Proof, now time.Time) (*storage.PeerSync, error) {
-	return h.root.OpenPeerSync(ctx, trust, local, proof, now, h.validatePeerAccounting)
+	return h.root.OpenPeerSync(ctx, trust, local, proof, now)
 }
 
-func (h *Host) validatePeerAccounting(ctx context.Context, ledger *storage.SyncAccountingLedger, strict bool) error {
-	err := h.validateLedger(ctx, ledger, strict)
-	if err == nil || errors.Is(err, syncpeer.ErrConstraint) {
-		return err
-	}
-	switch broker.ErrorCode(err) {
-	case "conflict", "invalid_argument", "not_found":
-		return syncpeer.ErrConstraint
-	case "execution_limit", "timeout", "busy", "cancelled":
-		return syncpeer.ErrWaiting
-	}
-	return err
-}
-
-func (h *Host) validateLedger(ctx context.Context, ledger *storage.SyncAccountingLedger, strict bool) error {
+func (h *Host) validateLedger(ctx context.Context, ledger *storage.ProjectionFiles, strict bool) error {
 	h.mu.Lock()
 	pkg := h.bundled["accounting"]
 	selected := h.bindings["accounting"]

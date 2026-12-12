@@ -58,6 +58,7 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 	// Mount Hub routes if Hub server is provided
 	if opts.SyncHandler != nil {
 		mux.Handle("/api/sync/v1/", opts.SyncHandler)
+		mux.Handle("/api/sync/v2/", opts.SyncHandler)
 	}
 	if opts.PeerHandler != nil {
 		mux.Handle("/api/sync/peer/v1/", opts.PeerHandler)

@@ -12,6 +12,8 @@ import (
 
 const (
 	Prefix             = "/api/sync/v1"
+	CurrentPrefix      = "/api/sync/v2"
+	CurrentProtocol    = 2
 	MaxBatchBytes      = 1 << 20
 	MaxPullBytes       = 4 << 20
 	MaxChanges         = 128
@@ -59,6 +61,9 @@ func (probe SpaceJoinProbe) SigningBytes(serverKey string) ([]byte, error) {
 	message, err := contract.CanonicalJSON(map[string]any{"serverKey": serverKey, "probe": fields})
 	if err != nil {
 		return nil, err
+	}
+	if probe.Protocol == CurrentProtocol {
+		return append([]byte("reeflat-sync-v2-space-join\n"), message...), nil
 	}
 	return append([]byte("reeflat-sync-v1-space-join\n"), message...), nil
 }
@@ -234,7 +239,26 @@ func (choice FileResolution) Valid() bool {
 		(choice.Blob == nil || choice.Blob.Valid() && choice.Blob.Bytes <= MaxMarkdownBytes)
 }
 
+type Dependency struct {
+	Key     string   `json:"key"`
+	Write   bool     `json:"write"`
+	Head    string   `json:"head,omitempty"`
+	Readers []string `json:"readers,omitempty"`
+}
+
+type Transaction struct {
+	ID           string       `json:"id"`
+	SpaceID      string       `json:"spaceId"`
+	Epoch        string       `json:"epoch"`
+	WriterID     string       `json:"writerId"`
+	RequestID    string       `json:"requestId"`
+	Dependencies []Dependency `json:"dependencies"`
+	PublicKey    []byte       `json:"publicKey"`
+	Signature    []byte       `json:"signature"`
+}
+
 type Unit struct {
+	Transaction    *Transaction    `json:"transaction,omitempty"`
 	Kind           string          `json:"kind"`
 	Rule           string          `json:"rule,omitempty"`
 	Changes        []Change        `json:"changes"`
@@ -364,6 +388,7 @@ type CommittedChange struct {
 	Op string `json:"op"`
 }
 type CommittedUnit struct {
+	Original       *Unit             `json:"original,omitempty"`
 	Kind           string            `json:"kind"`
 	Rule           string            `json:"rule,omitempty"`
 	Changes        []CommittedChange `json:"changes,omitempty"`

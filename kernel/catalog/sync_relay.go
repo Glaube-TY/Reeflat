@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -179,7 +178,7 @@ func (h *Host) relayTransfer(ctx context.Context, work func(context.Context) err
 }
 
 func relayCode(err error) string {
-	for _, candidate := range []error{s3relay.ErrConfig, s3relay.ErrRemote, s3relay.ErrUnlock, s3relay.ErrIntegrity, s3relay.ErrOccupied,
+	for _, candidate := range []error{syncpeer.ErrProtocol, s3relay.ErrConfig, s3relay.ErrRemote, s3relay.ErrUnlock, s3relay.ErrIntegrity, s3relay.ErrOccupied,
 		storage.ErrPeerRootNotEmpty, storage.ErrSyncSwitchPending, storage.ErrSyncSwitchUnsettled, syncpeer.ErrEntitlement, syncpeer.ErrDenied, syncpeer.ErrFork, syncpeer.ErrWaiting, lanpeer.ErrUnreachable, errServicePortUnavailable} {
 		if errors.Is(err, candidate) {
 			return candidate.Error()
@@ -200,7 +199,10 @@ func (h *Host) relayStatus(err error) relayStatus {
 	}
 	if settings.Phase != "" {
 		status.Mode = "s3"
-		status.Administrator = bytes.Equal(settings.Admission.Trust.Administrator, settings.Admission.Member.PublicKey)
+		status.Administrator = settings.Admission.Trust.IsAdministrator(settings.Admission.Member)
+		if !settings.Admission.Trust.Current() {
+			err = syncpeer.ErrProtocol
+		}
 		status.State = "waiting"
 		if settings.Paused {
 			status.State = "saved_local"
@@ -309,6 +311,9 @@ func (h *Host) relayMaster(ctx context.Context, settings relaySettings) ([]byte,
 
 func (h *Host) connectRelay(ctx context.Context, settings relaySettings, proof *account.Proof, now time.Time) error {
 	invite := settings.Admission
+	if !invite.Trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	master, err := h.relayMaster(ctx, settings)
 	if err != nil {
 		return err
@@ -354,6 +359,9 @@ func (h *Host) relayCheck(ctx context.Context, renew bool) error {
 	settings := manager.settings
 	now := time.Now().UTC()
 	invite := settings.Admission
+	if !invite.Trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	device := h.syncAccountDevice()
 	device.DataSpaceID = invite.Trust.SpaceID
 	if manager.peer == nil {

@@ -94,6 +94,7 @@ type PluginDeclaration struct {
 	Format                       int
 	MinAppVersion                string
 	DataSchemaVersion            int64
+	SyncDependencies             []SyncDependency
 	invalidMinimum               bool
 	invalidDataSchema            bool
 	Key, Version, Entry, Runtime string
@@ -137,7 +138,7 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 		return nil, ErrPluginDeclaration
 	}
 	required := []string{"format", "key", "version", "sdk", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion"}) || !pluginIntegerEqual(raw["sdk"], 1) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
+	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies"}) || !pluginIntegerEqual(raw["sdk"], 1) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
 	p := &PluginDeclaration{Runtime: raw["runtime"].(string)}
@@ -321,6 +322,11 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 	if value, exists := raw["collections"]; exists {
 		if err := p.decodeCollections(value, exportedOperations); err != nil {
 			return nil, errors.Join(ErrPluginDeclaration, err)
+		}
+	}
+	if value, exists := raw["syncDependencies"]; exists {
+		if err := p.decodeSyncDependencies(value, raw["storage"]); err != nil {
+			return nil, err
 		}
 	}
 	for _, operation := range p.Operations {

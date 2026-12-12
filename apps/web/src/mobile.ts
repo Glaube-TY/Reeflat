@@ -25,6 +25,7 @@ const bridge=registerPlugin<{
  setSurfaceBackground(input:{rgb:number}):Promise<void>;
  finish():Promise<void>;
  openLink(input:{uri:string}):Promise<void>;
+ saveSyncDifference(input:{id:string}):Promise<{saved:boolean}>;
  saveAttachment(input:{name:string;contentBase64:string}):Promise<{saved:boolean}>;
  renderDocument(input:{document:string}):Promise<{id:string;url:string}>;
  releaseDocument(input:{id:string}):Promise<void>;
@@ -84,6 +85,11 @@ export async function openMobileLink(uri:string){
 }
 export async function renderMobileDocument(document:string){return bridge.renderDocument({document});}
 export async function releaseMobileDocument(id:string){await bridge.releaseDocument({id});}
+export async function saveMobileSyncDifference(id:string){
+ if(!mobileHost||!navigator.userActivation.isActive)throw Error('plugin_ui_unavailable');
+ return (await bridge.saveSyncDifference({id})).saved;
+}
+
 export async function saveMobileAttachment(name:string,bytes:Uint8Array){
  if(!mobileHost||!navigator.userActivation.isActive||bytes.length>1024*1024)throw Error('plugin_ui_unavailable');
  const parts:string[]=[];

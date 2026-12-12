@@ -7,7 +7,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -32,9 +31,9 @@ type Decision struct {
 }
 
 type Projection struct {
-	Entities  map[syncv1.EntityKey]syncv1.Entity `json:"-"`
-	Notes     map[string]TextResult              `json:"notes,omitempty"`
-	Decisions []Decision                         `json:"decisions"`
+	Entities    map[syncv1.EntityKey]syncv1.Entity `json:"-"`
+	TextResults map[string]TextResult              `json:"texts,omitempty"`
+	Decisions   []Decision                         `json:"decisions"`
 }
 
 func EntityOrder(left, right syncv1.EntityKey) int {
@@ -64,11 +63,10 @@ func operationOrder(left, right Operation) int {
 }
 
 type Rules struct {
-	ReadBlob   func(syncv1.BlobRef) ([]byte, error)
-	HasBlob    func(syncv1.BlobRef) error
-	Accounting func(map[syncv1.EntityKey]syncv1.Entity) error
-	Baseline   map[syncv1.EntityKey]syncv1.Entity
-	TextRoots  map[syncv1.EntityKey]TextBranch
+	ReadBlob  func(syncv1.BlobRef) ([]byte, error)
+	HasBlob   func(syncv1.BlobRef) error
+	Baseline  map[syncv1.EntityKey]syncv1.Entity
+	TextRoots map[syncv1.EntityKey]TextBranch
 }
 
 type fieldVersion struct {
@@ -116,7 +114,7 @@ func conflictingFields(operations []Operation) (map[string]bool, error) {
 }
 
 func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rules) (Projection, error) {
-	output := Projection{Entities: map[syncv1.EntityKey]syncv1.Entity{}, Notes: map[string]TextResult{}, Decisions: []Decision{}}
+	output := Projection{Entities: map[syncv1.EntityKey]syncv1.Entity{}, TextResults: map[string]TextResult{}, Decisions: []Decision{}}
 	maps.Copy(output.Entities, rules.Baseline)
 	operations = slices.Clone(operations)
 	slices.SortFunc(operations, operationOrder)
@@ -124,7 +122,7 @@ func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rule
 	if err != nil {
 		return output, err
 	}
-	notes := map[syncv1.EntityKey][]TextBranch{}
+	texts := map[syncv1.EntityKey][]TextBranch{}
 	requests := map[string]bool{}
 	for _, op := range operations {
 		if err := ctx.Err(); err != nil {
@@ -139,7 +137,7 @@ func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rule
 		case invalid[op.ID()]:
 			err = ErrFork
 		default:
-			err = reduceOperation(scope, output.Entities, notes, op, rules)
+			err = reduceOperation(scope, output.Entities, texts, op, rules)
 		}
 		switch {
 		case errors.Is(err, ErrWaiting):
@@ -151,7 +149,7 @@ func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rule
 		}
 		output.Decisions = append(output.Decisions, decision)
 	}
-	for key, branches := range notes {
+	for key, branches := range texts {
 		if root, ok := rules.TextRoots[key]; ok {
 			branches = append(branches, root)
 		}
@@ -162,7 +160,7 @@ func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rule
 		if err != nil {
 			return output, err
 		}
-		output.Notes[key.ID] = result
+		output.TextResults[key.ID] = result
 		row := output.Entities[key]
 		row.Deleted = result.Body == nil
 		if !row.Deleted {
@@ -181,7 +179,7 @@ func Reduce(ctx context.Context, scope Scope, operations []Operation, rules Rule
 
 var ErrConstraint = errors.New("peer_domain_constraint")
 
-func reduceOperation(scope Scope, rows map[syncv1.EntityKey]syncv1.Entity, notes map[syncv1.EntityKey][]TextBranch, op Operation, rules Rules) error {
+func reduceOperation(scope Scope, rows map[syncv1.EntityKey]syncv1.Entity, texts map[syncv1.EntityKey][]TextBranch, op Operation, rules Rules) error {
 	if clear := op.Unit.WorkspaceClear; clear != nil {
 		return clearWorkspace(rows, *clear)
 	}
@@ -221,12 +219,9 @@ func reduceOperation(scope Scope, rows map[syncv1.EntityKey]syncv1.Entity, notes
 			}
 			branches[key] = branch
 		}
-		strict := strongUnit(op.Unit.Rule) && !text
+		strict := op.Unit.Rule == syncv1.WorkspaceOrderRule && !text
 		if strict {
 			for name, field := range change.Fields {
-				if key.Wire() == "tasks:task" && (name == "revision" || name == "updatedAt") {
-					continue
-				}
 				prior, exists := current.Fields[name]
 				if field.Base != nil && (!exists || prior.Clock != *field.Base) {
 					return ErrConstraint
@@ -263,21 +258,7 @@ func reduceOperation(scope Scope, rows map[syncv1.EntityKey]syncv1.Entity, notes
 			}
 		}
 		current.Revision++
-		if field, exists := current.Fields["revision"]; key.Wire() == "tasks:task" && exists {
-			field.Value = json.RawMessage(strconv.FormatInt(int64(current.Revision), 10))
-			current.Fields["revision"] = field
-		}
 		next[key] = current
-	}
-	if op.Unit.Rule == "accounting" {
-		if rules.Accounting == nil {
-			return ErrInvalid
-		}
-		ledger := maps.Clone(rows)
-		maps.Copy(ledger, next)
-		if err := rules.Accounting(ledger); err != nil {
-			return err
-		}
 	}
 	if topology {
 		if err := checkTopology(rows, next, op.Unit.Rule == syncv1.WorkspaceOrderRule); err != nil {
@@ -285,7 +266,7 @@ func reduceOperation(scope Scope, rows map[syncv1.EntityKey]syncv1.Entity, notes
 		}
 	}
 	for key, branch := range branches {
-		notes[key] = append(notes[key], branch)
+		texts[key] = append(texts[key], branch)
 	}
 	maps.Copy(rows, next)
 	return nil
@@ -340,10 +321,6 @@ func checkTopology(rows, next map[syncv1.EntityKey]syncv1.Entity, ordering bool)
 		return ErrConstraint
 	}
 	return nil
-}
-
-func strongUnit(rule string) bool {
-	return rule == "accounting" || rule == "calendar" || rule == "tasks" || rule == syncv1.WorkspaceOrderRule
 }
 
 func clearWorkspace(rows map[syncv1.EntityKey]syncv1.Entity, clear syncv1.WorkspaceClear) error {

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,6 +38,15 @@ func (r *Root) CheckRelayRoot(ctx context.Context) error {
 }
 
 func (r *Root) checkEmptyPeerRoot(ctx context.Context, db stateReader) error {
+	var retained bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND
+		(setting_key GLOB 'v2tx:*' OR setting_key GLOB 'v2head:*' OR setting_key GLOB 'v2request:*'))
+		OR EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain GLOB 'peer:*' AND type GLOB 'draft:*')`).Scan(&retained); err != nil {
+		return err
+	}
+	if retained {
+		return ErrPeerRootNotEmpty
+	}
 	for wire, adapter := range r.sharedRows {
 		if wire == "platform:schema-identity" {
 			continue
@@ -95,8 +103,21 @@ func (r *Root) OpenRelaySpool(epoch string) (*os.Root, error) {
 }
 
 func (r *Root) SignPeerMember(ctx context.Context, trust syncpeer.Trust, member syncpeer.Member, proof *account.Proof, now time.Time) (syncpeer.SignedMember, error) {
+	if !trust.Current() {
+		return syncpeer.SignedMember{}, syncpeer.ErrProtocol
+	}
 	if contract.IsReadOnly(ctx) || r.spaceID != trust.SpaceID {
 		return syncpeer.SignedMember{}, ErrForbidden
+	}
+	if member.DeviceID != r.localDeviceID || member.Revoked {
+		binding, err := readPeerBinding(ctx, r.db["state"], r.spaceID)
+		if err != nil {
+			return syncpeer.SignedMember{}, err
+		}
+		if binding == nil || !binding.Trust.IsAdministrator(binding.Local) || binding.Trust.Scope != trust.Scope ||
+			binding.Trust.AccountID != trust.AccountID || !bytes.Equal(binding.Trust.Administrator, trust.Administrator) {
+			return syncpeer.SignedMember{}, ErrForbidden
+		}
 	}
 	return trust.SignMember(member, proof, now, func(source []byte) ([]byte, error) {
 		return r.signSyncBytes(ctx, source)
@@ -189,7 +210,7 @@ func (peer *PeerSync) HaveBlob(ctx context.Context, ref syncv1.BlobRef) (bool, e
 
 func (peer *PeerSync) RelayState(ctx context.Context) (string, error) {
 	var blocked, waiting bool
-	query := "SELECT EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND ((type='decision' AND json_extract(body,'$.state')='needs_attention') OR (type='note' AND json_type(body,'$.conflict')='object') OR (type='head' AND json_extract(body,'$.paused')=1))), EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type IN ('waiting',?,?, 'publication'))"
+	query := "SELECT EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND ((type='decision' AND json_extract(body,'$.state')='needs_attention') OR (type='head' AND json_extract(body,'$.paused')=1))), EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type IN ('waiting',?,?, 'publication'))"
 	if err := peer.root.db["state"].QueryRowContext(ctx, query, peer.namespace(), peer.namespace(), peer.binding.draftKind(), peer.outboxKind()).Scan(&blocked, &waiting); err != nil {
 		return "", err
 	}
@@ -200,50 +221,4 @@ func (peer *PeerSync) RelayState(ctx context.Context) (string, error) {
 		return "waiting", nil
 	}
 	return "relayed", nil
-}
-
-func (peer *PeerSync) ResolveNote(ctx context.Context, fileID, fingerprint, branchID, requestID string, now time.Time) error {
-	if !contract.IsID(fileID) || !contract.IsID(requestID) || !syncv1.ValidDigest(branchID) {
-		return syncpeer.ErrInvalid
-	}
-	peer.root.peerWork.Lock()
-	defer peer.root.peerWork.Unlock()
-	if err := peer.checkAccess(ctx, now); err != nil {
-		return err
-	}
-	note, err := peer.Note(ctx, fileID)
-	if err != nil {
-		return err
-	}
-	if note.Conflict == nil || note.Conflict.Fingerprint != fingerprint || note.Body == nil {
-		return ErrConflict
-	}
-	branches := note.Conflict.Branches
-	index := slices.IndexFunc(branches, func(branch syncpeer.TextBranch) bool { return branch.ID == branchID })
-	if index < 0 {
-		return ErrConflict
-	}
-	var clock syncv1.TimeStamp
-	if err := peer.commit(ctx, func(tx *sql.Tx) error {
-		clock, err = peer.root.nextSyncClock(ctx, tx, peer.binding.Trust.ModeEpoch)
-		return err
-	}); err != nil {
-		return err
-	}
-	change := syncv1.Change{EntityKey: syncv1.EntityKey{Domain: "platform", Type: "managed-file", ID: fileID},
-		Op: "delete", Clock: &clock, Fields: map[string]syncv1.FieldChange{}}
-	if branch := branches[index]; branch.Body != nil {
-		body, err := syncv1.Encode(syncv1.TextRef{SHA256: branch.Body.SHA256, Bytes: branch.Body.Bytes, BaseSHA256: &note.Body.SHA256})
-		if err != nil {
-			return err
-		}
-		change.Op, change.Clock = "upsert", nil
-		change.Fields["body"] = syncv1.FieldChange{Value: body, Clock: clock}
-		change.Blobs = []syncv1.BlobRef{*branch.Body}
-	}
-	mutation := syncpeer.Mutation{RequestID: requestID,
-		Unit: syncv1.Unit{Kind: "transaction", Rule: "notes", Changes: []syncv1.Change{change}},
-		Text: map[string]syncpeer.TextEdit{fileID: {Parents: note.Heads, Base: note.Body, Resolves: fingerprint}}}
-	_, err = peer.prepare(ctx, requestID, []syncpeer.Mutation{mutation}, now)
-	return err
 }

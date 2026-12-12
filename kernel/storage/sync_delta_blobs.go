@@ -46,6 +46,7 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	err = db.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM sync_entity_clock e, json_each(CAST(e.blobs AS TEXT)) ref WHERE ref.value->>'sha256'=?1
 		UNION ALL SELECT 1 FROM sync_entity_clock e, json_each(CAST(e.conflicts AS TEXT)) branch, json_each(branch.value,'$.blobs') ref WHERE ref.value->>'sha256'=?1
+		UNION ALL SELECT 1 FROM plugin_metadata m, json_each(m.value,'$.Unit.changes') c, json_each(c.value,'$.blobs') ref WHERE m.plugin_key='platform' AND m.setting_key GLOB 'v2tx:*' AND ref.value->>'sha256'=?1
 		UNION ALL SELECT 1 FROM sync_outbox o WHERE o.status IN ('queued','sent','blocked') AND json_extract(CAST(o.body AS TEXT),'$.units[0].fileResolution.blob.sha256')=?1
 		UNION ALL SELECT 1 FROM hub_sync_log l, json_each(CAST(l.body AS TEXT),'$.units') unit, json_each(unit.value,'$.changes') entity, json_each(entity.value,'$.blobs') ref WHERE l.published=1 AND ref.value->>'sha256'=?1
 		UNION ALL SELECT 1 FROM hub_sync_log l, json_each(CAST(l.body AS TEXT),'$.units') unit, json_each(unit.value,'$.changes') entity, json_each(entity.value,'$.conflicts') branch, json_each(branch.value,'$.blobs') ref WHERE l.published=1 AND ref.value->>'sha256'=?1

@@ -105,7 +105,7 @@ func (plan SyncSwitchPlan) valid() bool {
 		return plan.Review.Mode == "hub" && contract.IsID(plan.Review.Epoch) && plan.Hub != nil && plan.Hub.Role == "client" &&
 			!plan.Hub.Paused && validSyncBinding(*plan.Hub) && plan.HubPreferences == nil && plan.Trust == nil && plan.Member == nil
 	case "s3":
-		return plan.Hub == nil && plan.Trust != nil && plan.Member != nil && plan.Trust.ModeEpoch == plan.ID && plan.Trust.VerifyMember(*plan.Member) == nil
+		return plan.Hub == nil && plan.Trust != nil && plan.Member != nil && plan.Trust.ModeEpoch == plan.ID && plan.Trust.IsAdministrator(*plan.Member)
 	}
 	return false
 }
@@ -151,9 +151,16 @@ func (r *Root) syncSwitchReview(ctx context.Context) (SyncSwitchReview, error) {
 	}
 	if peer != nil {
 		review.Mode, review.Epoch = "peer", peer.Trust.ModeEpoch
-		query := "SELECT count(*) FILTER (WHERE type IN (?,?)),count(*) FILTER (WHERE type='publication'),count(*) FILTER (WHERE type='waiting' OR type='note' AND json_type(body,'$.conflict')='object' OR type='decision' AND json_extract(body,'$.state')='needs_attention' OR type='head' AND json_extract(body,'$.paused')=1) FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=?"
+		query := `SELECT count(*) FILTER (WHERE type IN (?,?)),
+			count(*) FILTER (WHERE type='publication' OR type GLOB 'batch:*' AND CAST(entity_id AS INTEGER)>COALESCE(
+				(SELECT CAST(json_extract(h.body,'$.sequence') AS INTEGER) FROM hub_sync_checkpoint h WHERE h.checkpoint_seq=0 AND h.domain=p.domain AND h.type='head' AND h.entity_id=substr(p.type,7)),0)),
+			count(*) FILTER (WHERE type='waiting' OR type='decision' AND json_extract(body,'$.state')='needs_attention' OR type='head' AND json_extract(body,'$.paused')=1)
+			FROM hub_sync_checkpoint p WHERE checkpoint_seq=0 AND domain=?`
 		if err := state.QueryRowContext(ctx, query, peer.draftKind(), "outbox:"+peer.Local.StreamID, "peer:"+peer.Trust.ModeEpoch).Scan(&review.Pending, &review.Unknown, &review.Conflicts); err != nil {
 			return review, err
+		}
+		if !peer.Trust.Current() {
+			review.Unknown++
 		}
 	}
 	var localUnknown int
@@ -273,6 +280,9 @@ func (r *Root) PrepareSyncSwitch(ctx context.Context) error {
 	if peer, err := readPeerBinding(ctx, tx, r.spaceID); err != nil {
 		return err
 	} else if peer != nil {
+		if !peer.Trust.Current() {
+			return ErrSyncSwitchUnsettled
+		}
 		if err := peerPut(ctx, tx, scope, "switch", "peer", peer); err != nil {
 			return err
 		}

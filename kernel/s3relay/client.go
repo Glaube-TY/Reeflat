@@ -165,6 +165,9 @@ func sign(request *http.Request, keys Credentials, region, digest string, now ti
 	if keys.SessionToken != "" {
 		names = append(names, "x-amz-security-token")
 	}
+	if request.Header.Get("If-None-Match") != "" {
+		names = append(names, "if-none-match")
+	}
 	if request.Header.Get("Range") != "" {
 		names = append(names, "range")
 	}
@@ -195,7 +198,7 @@ func sign(request *http.Request, keys Credentials, region, digest string, now ti
 
 func (client *Client) Close() { client.http.CloseIdleConnections() }
 
-func (client *Client) request(ctx context.Context, method, key string, query url.Values, source io.Reader, length int64, digest string) (*http.Response, error) {
+func (client *Client) request(ctx context.Context, method, key string, query url.Values, source io.Reader, length int64, digest string, createOnly bool) (*http.Response, error) {
 	if client.gate != nil {
 		if err := client.gate(ctx); err != nil {
 			return nil, err
@@ -220,6 +223,9 @@ func (client *Client) request(ctx context.Context, method, key string, query url
 	request.ContentLength = length
 	if method == http.MethodPut {
 		request.Header.Set(sealedHashHeader, digest)
+		if createOnly {
+			request.Header.Set("If-None-Match", "*")
+		}
 	}
 	sign(request, client.keys, client.location.Region, digest, client.now())
 	response, err := client.http.Do(request)
@@ -245,7 +251,7 @@ func (client *Client) head(ctx context.Context, key string) (int64, string, erro
 	if key == "" {
 		return 0, "", ErrConfig
 	}
-	response, err := client.request(ctx, http.MethodHead, key, nil, nil, 0, emptyHash)
+	response, err := client.request(ctx, http.MethodHead, key, nil, nil, 0, emptyHash, false)
 	if err != nil {
 		return 0, "", err
 	}
@@ -273,7 +279,7 @@ func (client *Client) GetObject(ctx context.Context, key string) (io.ReadCloser,
 	if key == "" {
 		return nil, ErrConfig
 	}
-	response, err := client.request(ctx, http.MethodGet, key, nil, nil, 0, emptyHash)
+	response, err := client.request(ctx, http.MethodGet, key, nil, nil, 0, emptyHash, false)
 	if err != nil {
 		return nil, err
 	}
@@ -281,10 +287,14 @@ func (client *Client) GetObject(ctx context.Context, key string) (io.ReadCloser,
 }
 
 func (client *Client) PutObject(ctx context.Context, key string, source io.Reader, length int64, digest string) error {
+	return client.put(ctx, key, source, length, digest, false)
+}
+
+func (client *Client) put(ctx context.Context, key string, source io.Reader, length int64, digest string, createOnly bool) error {
 	if key == "" || source == nil || length <= 0 || length > MaxObjectBytes || !token(digest, 64, "0123456789abcdef") || len(digest) != 64 {
 		return ErrConfig
 	}
-	response, err := client.request(ctx, http.MethodPut, key, nil, source, length, digest)
+	response, err := client.request(ctx, http.MethodPut, key, nil, source, length, digest, createOnly)
 	if err != nil {
 		return err
 	}
@@ -295,7 +305,7 @@ func (client *Client) DeleteObject(ctx context.Context, key string, approved fun
 	if key == "" || approved == nil || !approved(key) {
 		return ErrConfig
 	}
-	response, err := client.request(ctx, http.MethodDelete, key, nil, nil, 0, emptyHash)
+	response, err := client.request(ctx, http.MethodDelete, key, nil, nil, 0, emptyHash, false)
 	if err != nil {
 		return err
 	}
@@ -316,7 +326,7 @@ func (client *Client) ListObjectsV2(ctx context.Context, folder string, visit fu
 	query := url.Values{"list-type": {"2"}, "prefix": {prefix}, "max-keys": {"1000"}, "encoding-type": {"url"}}
 	seen := map[string]bool{}
 	for {
-		response, err := client.request(ctx, http.MethodGet, "", query, nil, 0, emptyHash)
+		response, err := client.request(ctx, http.MethodGet, "", query, nil, 0, emptyHash, false)
 		if err != nil {
 			return err
 		}

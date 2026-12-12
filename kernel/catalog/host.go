@@ -146,6 +146,7 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 		return nil, err
 	}
 	host.SetBuiltinLoader(func() []*contract.PackageEnvelope { return bundled })
+	host.root.SetProjectionContract(&storage.ProjectionContract{Local: host.validateLocalProjection, Available: host.projectionAvailable, Describe: host.describeProjection})
 	if err := host.registerControl(); err != nil {
 		host.Close()
 		return nil, err

@@ -109,18 +109,15 @@ func (r *Root) ConfigureSyncBinding(ctx context.Context, binding SyncBinding) er
 }
 
 func (r *Root) SyncDomains() map[string]int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	domains := map[string]int{"platform": 1, "notes": 1, "calendar": 1, "accounting": 1}
-	for _, adapter := range r.sharedRows {
-		domain, _, _ := strings.Cut(adapter.wireType, ":")
-		domains[domain] = 1
-	}
-	return domains
+	return map[string]int{"platform": 1, "content": 1}
 }
 
 func syncFileDomain(key string) bool {
-	return key == "notes" || key == "calendar" || key == "accounting"
+	return key != "" && key != "platform" && key != "checkpoint" && key != syncv1.WorkspaceOrderRule && key != syncv1.WorkspaceClearRule && key != syncv1.FileResolutionRule
+}
+
+func syncAllowed(domains map[string]int, key string) bool {
+	return domains[key] == 1 || key != "platform" && domains["content"] == 1
 }
 
 func (r *Root) SyncWatermark(ctx context.Context, epoch string) (syncv1.Watermark, error) {
@@ -229,8 +226,11 @@ func (r *Root) observeSyncStamps(ctx context.Context, tx *sql.Tx, epoch string, 
 }
 
 func (r *Root) appendLocalJournal(ctx context.Context, tx *sql.Tx, command journalCommand, _ commandReceipt, inputs []journalRow) (*string, error) {
-	if len(inputs) == 0 || r.syncSwitch.Load() != nil {
+	if len(inputs) == 0 {
 		return &command.request, nil
+	}
+	if r.syncSwitch.Load() != nil {
+		return nil, ErrSyncSwitchPending
 	}
 	binding, err := r.ReadSyncBinding(ctx)
 	if err != nil {
@@ -244,6 +244,9 @@ func (r *Root) appendLocalJournal(ctx context.Context, tx *sql.Tx, command journ
 			return nil, err
 		}
 		if peer == nil {
+			if contract := r.projection.Load(); contract != nil && contract.Local != nil {
+				return &command.request, contract.Local(ctx, &ProjectionOperation{Owner: command.module, root: r, tx: tx})
+			}
 			return &command.request, nil
 		}
 		epoch = peer.Trust.ModeEpoch
@@ -273,6 +276,25 @@ func (r *Root) appendLocalJournal(ctx context.Context, tx *sql.Tx, command journ
 }
 
 func (r *Root) persistLocalSyncUnit(ctx context.Context, tx *sql.Tx, binding SyncBinding, request string, unit syncv1.Unit, committed syncv1.CommittedUnit) error {
+	if err := r.checkSyncWrite(ctx, tx, binding.Epoch); err != nil {
+		return err
+	}
+	if err := r.prepareTransaction(ctx, tx, binding.Epoch, r.localDeviceID, request, &unit); err != nil {
+		return err
+	}
+	if unit.FileResolution == nil {
+		state, err := r.receiveTransaction(ctx, tx, binding.Epoch, r.localDeviceID, request, unit)
+		if err != nil {
+			return err
+		}
+		if state != "ready" {
+			return ErrConflict
+		}
+		if err := r.markTransaction(ctx, tx, unit.Transaction.ID, "applied"); err != nil {
+			return err
+		}
+		committed.Original = &unit
+	}
 	batch := syncv1.Batch{Epoch: binding.Epoch, RequestID: request, Units: []syncv1.Unit{unit}}
 	if err := batch.Validate(); err != nil {
 		return err
@@ -360,14 +382,15 @@ func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock
 			change.Op = "restore"
 			entity.Deleted, entity.Tombstone = false, nil
 		}
-		if input.wire == "platform:managed-file" && payload["moduleKey"] == "notes" && payload["fileExtension"] == "md" && change.Op != "delete" {
-			record, err := r.managedFileRecord(ctx, tx, "notes", "f.file_id=? AND v.revision=f.revision", input.id)
+		if input.wire == "platform:managed-file" && payload["fileExtension"] == "md" && change.Op != "delete" {
+			owner, _ := payload["moduleKey"].(string)
+			record, err := r.managedFileRecord(ctx, tx, owner, "f.file_id=? AND v.revision=f.revision", input.id)
 			if err != nil {
 				return syncv1.Unit{}, syncv1.CommittedUnit{}, err
 			}
 			ref := syncv1.TextRef{SHA256: record.control.ContentHash, Bytes: syncv1.Sequence(record.control.Size)}
 			if record.previous != nil {
-				prior, err := r.managedFileRecord(ctx, tx, "notes", "v.version_id=?", *record.previous)
+				prior, err := r.managedFileRecord(ctx, tx, owner, "v.version_id=?", *record.previous)
 				if err != nil {
 					return syncv1.Unit{}, syncv1.CommittedUnit{}, err
 				}
@@ -404,10 +427,6 @@ func (r *Root) buildSyncUnit(ctx context.Context, tx *sql.Tx, rule string, clock
 		}
 		unit.Changes = append(unit.Changes, change)
 		committed.Changes = append(committed.Changes, syncv1.CommittedChange{Entity: entity, Op: change.Op})
-	}
-	if len(unit.Changes) == 1 && !strongSyncType(unit.Changes[0].EntityKey) && !syncRecurringTask(committed.Changes[0].Entity) {
-		unit.Kind, unit.Rule = "entity", ""
-		committed.Kind, committed.Rule = unit.Kind, unit.Rule
 	}
 	return unit, committed, nil
 }

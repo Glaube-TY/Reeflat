@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -247,7 +246,7 @@ func (h *Host) revokeRelayDevice(ctx context.Context, device string) error {
 	}
 	settings := manager.settings
 	trust := settings.Admission.Trust
-	if !bytes.Equal(trust.Administrator, settings.Admission.Member.PublicKey) {
+	if !trust.IsAdministrator(settings.Admission.Member) {
 		return storage.ErrForbidden
 	}
 	record, err := manager.peer.Member(ctx, device)

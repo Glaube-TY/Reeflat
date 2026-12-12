@@ -3,10 +3,14 @@ import {useEffect,useRef,useState} from 'react';
 import {newReeflatId,OperationError} from '@reeflat/contracts';
 import {DialogTrigger,type DialogControl} from '../../../sdk/plugin/dialog-react';
 import {TextMergeReview} from '../../../packages/markdown/src/MergeReview';
-import {parseNote,parseNotePrefix} from '../../../plugins/notes/src/markdown';
 import {SettingsGroup} from './SettingsGroup';
-import {nativeInvoke} from './native';
+import {nativeInvoke,type PluginRow} from './native';
 import type {ConflictResolution,ConflictResolverOptions} from '../../../sdk/plugin/index.js';
+
+interface ConflictAdapter {title(source:string,complete:boolean,id:string):string|undefined;validate(source:string,id:string):void}
+const adapters=new Map(Object.entries(import.meta.glob<ConflictAdapter>(
+ '../../../plugins/*/src/conflicts.ts',{import:'default'},
+)).map(([path,load])=>[path.split('/plugins/')[1].split('/')[0],load]));
 
 interface Version {transactionId:string;versionId:string;deviceId:string;local:boolean;revision:number;size:number;deleted:boolean}
 export interface SyncConflict {fingerprint:string;fileId:string;moduleKey:string;name:string;versions:Version[]}
@@ -15,7 +19,7 @@ interface Request {context:string;surfaceId?:string;requestId:string;fileId:stri
 interface Outcome {status:'confirmed'|'unknown'|'rejected'|'not-found';requestId:string;published:boolean}
 interface Chunk {contentBase64:string;fileId:string;offset:number;nextOffset:number|null;size:number}
 const maximumDocumentBytes=4*1024*1024;
-export function SyncConflicts({context,locale,active,surfaceId,moduleKey,target,initialItems,onAction}:{context:string;locale:'zh'|'en';active:boolean;surfaceId?:string;moduleKey?:string;target?:ConflictResolverOptions;initialItems?:SyncConflict[];onAction?:(result:ConflictResolution)=>void}){
+export function SyncConflicts({context,locale,active,records,surfaceId,moduleKey,target,initialItems,onAction}:{records?:readonly PluginRow[];context:string;locale:'zh'|'en';active:boolean;surfaceId?:string;moduleKey?:string;target?:ConflictResolverOptions;initialItems?:SyncConflict[];onAction?:(result:ConflictResolution)=>void}){
  const [items,setItems]=useState<SyncConflict[]>(initialItems??[]),[error,setError]=useState(false),[revision,setRevision]=useState(0),zh=locale==='zh';
  useEffect(()=>{
   if(!active||initialItems&&revision===0)return;
@@ -31,42 +35,43 @@ export function SyncConflicts({context,locale,active,surfaceId,moduleKey,target,
  const rows=<>
   {error&&<div data-rf-part="setting-row" data-rf-layout="settings-link"><p role="alert">{translate(zh,'sync.couldNotReadConflictVersions')}</p><button type="button" data-rf-variant="text" onClick={()=>setRevision(value=>value+1)}>{translate(zh,'sync.retry')}</button></div>}
   {!error&&!conflicts.length&&<div data-rf-part="setting-row"><span>{translate(zh,'sync.noConflicts')}</span></div>}
-  {conflicts.map(item=><FileRecovery key={item.fingerprint} active={active} context={context} surfaceId={surfaceId} locale={locale} item={item} onRecovered={()=>{setRevision(value=>value+1);onAction?.({resolved:true,action:'resolved'});}}/>)}
+  {conflicts.map(item=><FileRecovery key={item.fingerprint}
+   loadAdapter={surfaceId||records?.some(row=>row.key===item.moduleKey&&row.trustedBuiltin&&row.registered&&row.enabled)?adapters.get(item.moduleKey):undefined} active={active} context={context} surfaceId={surfaceId} locale={locale} item={item} onRecovered={()=>{setRevision(value=>value+1);onAction?.({resolved:true,action:'resolved'});}}/>)}
  </>;
  return onAction?<section data-rf-sync-controls aria-label={translate(zh,'sync.syncConflicts')}>{rows}</section>:<SettingsGroup title={translate(zh,'sync.syncConflicts')}>{rows}</SettingsGroup>;
 }
-function FileRecovery({active,context,surfaceId,locale,item,onRecovered}:{active:boolean;context:string;surfaceId?:string;locale:'zh'|'en';item:SyncConflict;onRecovered:()=>void}){
+function FileRecovery({active,context,surfaceId,locale,item,loadAdapter,onRecovered}:{loadAdapter?:()=>Promise<ConflictAdapter>;active:boolean;context:string;surfaceId?:string;locale:'zh'|'en';item:SyncConflict;onRecovered:()=>void}){
  const current=item.versions.find(version=>version.local);
  const alternatives=item.versions.filter(version=>!version.local);
  const zh=locale==='zh',control=useRef<DialogControl|null>(null),pending=useRef<Request|undefined>(undefined);
  const working=useRef(false),generation=useRef(0),draftChanged=useRef(false);
- const [selected,setSelected]=useState(alternatives[0]?.transactionId??''),[comparison,setComparison]=useState<{base:string;local:string;remote:string}>();
+ const [selected,setSelected]=useState(alternatives[0]?.transactionId??''),[comparison,setComparison]=useState<{base:string;local:string;remote:string;adapter?:ConflictAdapter}>();
  const [busy,setBusy]=useState(false),[unconfirmed,setUnconfirmed]=useState(false),[error,setError]=useState('');
  useEffect(()=>()=>{generation.current++;},[]);
 
- const managedName=item.name===item.fileId||item.name===item.fileId+'.md';
+ const managedName=item.name===item.fileId||item.name.startsWith(item.fileId+'.');
  const [displayName,setDisplayName]=useState('');
  const row=useRef<HTMLDivElement>(null);
  const name=displayName||(managedName?translate(zh,'sync.untitledFile'):item.name);
  useEffect(()=>{
-  if(!active||!managedName||item.moduleKey!=='notes'||displayName||!row.current)return;
+  if(!active||!managedName||!loadAdapter||displayName||!row.current)return;
   const version=item.versions.find(version=>!version.deleted);
   if(!version)return;
   let visible=true;
   const observer=new IntersectionObserver(([entry])=>{
    if(!entry.isIntersecting)return;
    observer.disconnect();
-   void nativeInvoke<Chunk>('platform.sync.conflicts.version',{context,surfaceId,fingerprint:item.fingerprint,transactionId:version.transactionId,offset:0})
-    .then(chunk=>{
+   void Promise.all([loadAdapter(),nativeInvoke<Chunk>('platform.sync.conflicts.version',{context,surfaceId,fingerprint:item.fingerprint,transactionId:version.transactionId,offset:0})])
+    .then(([adapter,chunk])=>{
      if(!visible||chunk.fileId!==item.fileId)return;
      const source=new TextDecoder().decode(Uint8Array.from(atob(chunk.contentBase64),value=>value.charCodeAt(0)));
-     const header=parseNotePrefix(source,chunk.nextOffset===null);
-     if(header?.fields.id===item.fileId)setDisplayName(String(header.fields.title));
+     const title=adapter.title(source,chunk.nextOffset===null,item.fileId);
+     if(title)setDisplayName(title);
     }).catch(()=>{});
   });
   observer.observe(row.current);
   return()=>{visible=false;observer.disconnect();};
- },[active,managedName,item,context,surfaceId,displayName]);
+ },[active,managedName,item,context,surfaceId,displayName,loadAdapter]);
  const readVersion=async(transactionId:string,own:number)=>{
   let offset=0,source='';
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
@@ -91,12 +96,13 @@ function FileRecovery({active,context,surfaceId,locale,item,onRecovered}:{active
   setSelected(transactionId);setBusy(true);setError('');setComparison(undefined);
   try{
    const candidate=alternatives.find(version=>version.transactionId===transactionId);
-   const [base,local,remote]=await Promise.all([
+   const [base,local,remote,adapter]=await Promise.all([
     readVersion('',own).catch(cause=>{if(cause instanceof OperationError&&cause.code==='not_found')return '';throw cause;}),
     current.deleted?Promise.resolve(''):readVersion(current.transactionId,own),
     candidate?.deleted?Promise.resolve(''):readVersion(transactionId,own),
+    loadAdapter?.().catch(()=>undefined),
    ]);
-   if(own===generation.current)setComparison({base,local,remote});
+   if(own===generation.current)setComparison({base,local,remote,adapter});
   }catch{if(own===generation.current)setError('read');}
   finally{if(own===generation.current)setBusy(false);}
  };
@@ -106,7 +112,7 @@ function FileRecovery({active,context,surfaceId,locale,item,onRecovered}:{active
   if(source!==undefined){
    const bytes=new TextEncoder().encode(source);
    if(bytes.length>maximumDocumentBytes)throw Error(translate(zh,'sync.mergedDraftTooLarge'));
-   try{parseNote(source,item.fileId);}catch{throw Error(translate(zh,'sync.mergedDraftInvalid'));}
+   try{if(!comparison?.adapter||!loadAdapter)throw Error('missing_adapter');comparison.adapter.validate(source,item.fileId);}catch{throw Error(translate(zh,'sync.mergedDraftInvalid'));}
    let encoded='';
    for(let offset=0;offset<bytes.length;offset+=8192)encoded+=String.fromCharCode(...bytes.subarray(offset,offset+8192));
    sourceBase64=btoa(encoded);
@@ -144,7 +150,7 @@ function FileRecovery({active,context,surfaceId,locale,item,onRecovered}:{active
       {alternatives.map((version,index)=><option key={version.transactionId} value={version.transactionId}>{translate(zh,'sync.otherDevice')} {index+1} · {translate(zh,'sync.revision')} {version.revision}</option>)}
      </select>
     </label>}
-    {comparison&&current&&<TextMergeReview key={selected} {...comparison} locale={locale} sides={{local:translate(zh,'sync.currentVersion'),remote:translate(zh,'sync.incomingVersion')}} canApply={!busy&&!unconfirmed&&error!=='conflict'}
+    {comparison&&current&&<TextMergeReview key={selected} {...comparison} locale={locale} sides={{local:translate(zh,'sync.currentVersion'),remote:translate(zh,'sync.incomingVersion')}} canApply={!!loadAdapter&&!!comparison.adapter&&!busy&&!unconfirmed&&error!=='conflict'}
      onDraftChange={()=>{draftChanged.current=true;}} onApply={source=>resolve(selected,source)}>
      <div data-rf-part="merge-actions">
       <button type="button" data-rf-variant="text" disabled={busy||unconfirmed||error==='conflict'} onClick={()=>void resolve(current.transactionId)}>{translate(zh,'sync.keepCurrentVersion')}</button>

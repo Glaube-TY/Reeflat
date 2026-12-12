@@ -105,6 +105,9 @@ func (trust Trust) validMember(member Member) bool {
 }
 
 func (trust Trust) SignMember(member Member, proof *account.Proof, now time.Time, sign func([]byte) ([]byte, error)) (SignedMember, error) {
+	if !trust.Current() {
+		return SignedMember{}, ErrProtocol
+	}
 	if !trust.validMember(member) {
 		return SignedMember{}, ErrDenied
 	}
@@ -113,7 +116,7 @@ func (trust Trust) SignMember(member Member, proof *account.Proof, now time.Time
 			return SignedMember{}, err
 		}
 	}
-	body, err := signedBytes("member", member)
+	body, err := trust.Scope.signedBytes("member", member)
 	if err != nil {
 		return SignedMember{}, err
 	}
@@ -126,11 +129,15 @@ func (trust Trust) SignMember(member Member, proof *account.Proof, now time.Time
 }
 
 func (trust Trust) VerifyMember(record SignedMember) error {
-	body, err := signedBytes("member", record.Member)
+	body, err := trust.Scope.signedBytes("member", record.Member)
 	if err != nil || !trust.validMember(record.Member) || !ed25519.Verify(trust.Administrator, body, record.Signature) {
 		return ErrDenied
 	}
 	return nil
+}
+
+func (trust Trust) IsAdministrator(member SignedMember) bool {
+	return trust.Current() && !member.Revoked && trust.VerifyMember(member) == nil && bytes.Equal(member.PublicKey, trust.Administrator)
 }
 
 func ValidMemberUpdate(previous, next SignedMember) bool {
@@ -170,7 +177,7 @@ type PendingChallenge struct {
 type Lease struct{ challenge Challenge }
 
 func (trust Trust) Challenge(record SignedMember, now time.Time) (*PendingChallenge, error) {
-	if trust.VerifyMember(record) != nil || record.Revoked {
+	if !trust.Current() || trust.VerifyMember(record) != nil || record.Revoked {
 		return nil, ErrDenied
 	}
 	nonce := make([]byte, 32)
@@ -189,7 +196,7 @@ func (pending *PendingChallenge) BindLAN(audience, role string) Challenge {
 }
 
 func (challenge Challenge) SigningBytes() ([]byte, error) {
-	return signedBytes("challenge", challenge)
+	return challenge.Scope.signedBytes("challenge", challenge)
 }
 
 func (trust Trust) Accept(pending *PendingChallenge, record SignedMember, signature []byte, now time.Time) (Lease, error) {

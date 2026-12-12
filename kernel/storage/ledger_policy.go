@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"database/sql"
+
+	"github.com/Glaube-TY/Reeflat/kernel/syncpeer"
 )
 
 func (r *Root) setInitialLedgerPolicy(db *sql.DB, upgrading bool) error {
@@ -16,8 +18,8 @@ func (r *Root) setInitialLedgerPolicy(db *sql.DB, upgrading bool) error {
 		if err != nil {
 			return err
 		}
-		if binding != nil {
-			existing = binding.Trust.StrictBalances
+		if binding != nil && binding.Trust.Protocol == 0 {
+			existing = binding.Trust.LegacyPolicy == syncpeer.LegacyEnabled
 		}
 		if existing {
 			policy = "strict"

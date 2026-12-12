@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -24,10 +23,9 @@ type peerBinding struct {
 }
 
 type PeerSync struct {
-	root       *Root
-	binding    peerBinding
-	accounting func(context.Context, *SyncAccountingLedger, bool) error
-	basis      atomic.Pointer[peerBasis]
+	root    *Root
+	binding peerBinding
+	basis   atomic.Pointer[peerBasis]
 }
 
 type peerRow struct {
@@ -98,7 +96,10 @@ func readPeerBinding(ctx context.Context, db stateReader, space string) (*peerBi
 
 func (peer *PeerSync) namespace() string { return "peer:" + peer.binding.Trust.ModeEpoch }
 
-func (r *Root) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syncpeer.SignedMember, proof *account.Proof, now time.Time, accounting func(context.Context, *SyncAccountingLedger, bool) error) (*PeerSync, error) {
+func (r *Root) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syncpeer.SignedMember, proof *account.Proof, now time.Time) (*PeerSync, error) {
+	if !trust.Current() {
+		return nil, syncpeer.ErrProtocol
+	}
 	if r.recoveryOffline {
 		return nil, ErrForbidden
 	}
@@ -114,7 +115,7 @@ func (r *Root) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syn
 		return nil, errors.Join(ErrForbidden, err)
 	}
 	binding := peerBinding{Trust: trust, Local: local}
-	peer := &PeerSync{root: r, binding: binding, accounting: accounting}
+	peer := &PeerSync{root: r, binding: binding}
 	var offline syncpeer.OfflineProof
 	if proof != nil {
 		offline, err = trust.Refresh(local.DeviceID, offline, proof, nil, now)
@@ -273,11 +274,13 @@ func (peer *PeerSync) registerMember(ctx context.Context, tx *sql.Tx, record syn
 	return peerPut(ctx, tx, peer.namespace(), "member", record.DeviceID, record)
 }
 
-func (peer *PeerSync) outboxKind() string         { return "outbox:" + peer.binding.Local.StreamID }
-func (binding peerBinding) draftKind() string     { return "draft:" + binding.Local.StreamID }
-func (binding peerBinding) draftNoteKind() string { return "draft-note:" + binding.Local.StreamID }
+func (peer *PeerSync) outboxKind() string     { return "outbox:" + peer.binding.Local.StreamID }
+func (binding peerBinding) draftKind() string { return "draft:" + binding.Local.StreamID }
 
 func (peer *PeerSync) checkAccess(ctx context.Context, now time.Time) error {
+	if !peer.binding.Trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	current, err := readPeerBinding(ctx, peer.root.db["state"], peer.root.spaceID)
 	if err != nil || peer.root.syncSwitch.Load() != nil || current == nil || current.Trust.ModeEpoch != peer.binding.Trust.ModeEpoch || current.Local.StreamID != peer.binding.Local.StreamID {
 		return errors.Join(syncpeer.ErrDenied, err)
@@ -415,6 +418,11 @@ func peerSameOperations(wire []byte, units []syncpeer.Mutation) bool {
 	if json.Unmarshal(wire, &batch) != nil {
 		return false
 	}
+	for index, mutation := range units {
+		if index < len(batch.Units) && mutation.Unit.Transaction == nil {
+			batch.Units[index].Unit.Transaction = nil
+		}
+	}
 	expected, _ := json.Marshal(batch.Units)
 	actual, _ := json.Marshal(units)
 	return bytes.Equal(expected, actual)
@@ -436,9 +444,4 @@ func collectOperations(batch syncpeer.SealedBatch) []syncpeer.Operation {
 		result = append(result, syncpeer.Operation{Writer: batch.Writer, Mutation: mutation})
 	}
 	return result
-}
-
-func uniquePeerKeys(values []string) []string {
-	slices.Sort(values)
-	return slices.Compact(values)
 }

@@ -1,0 +1,200 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+)
+
+func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, request string, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
+	original := syncv1.CommittedUnit{Kind: unit.Kind, Rule: unit.Rule, Original: &unit}
+	receipt := syncv1.Result{State: "received", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}}
+	state, err := r.receiveTransaction(ctx, tx, peer.Epoch, peer.DeviceID, request, unit)
+	if err != nil {
+		return original, receipt, nil, false, err
+	}
+	id := unit.Transaction.ID
+	if state != "ready" {
+		if state == "conflict" {
+			receipt.State = "conflict"
+			receipt.ConflictIDs = []string{id}
+		}
+		return original, receipt, nil, false, nil
+	}
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT sync_unit"); err != nil {
+		return original, receipt, nil, false, err
+	}
+	accepted, result, domains, files, err := r.mergeSyncUnit(ctx, tx, peer, unit)
+	if err == nil && result.State != "rejected" {
+		err = r.validateProjection(ctx, tx, unit)
+	}
+	if err != nil || result.State == "rejected" || result.State == "conflict" {
+		if _, rollback := tx.ExecContext(ctx, "ROLLBACK TO sync_unit"); rollback != nil {
+			return original, receipt, nil, false, rollback
+		}
+		state = "invalid"
+		if result.Code == "stale_revision" || result.State == "conflict" || errors.Is(err, ErrConflict) {
+			state = "conflict"
+			receipt.State = "conflict"
+			receipt.ConflictIDs = []string{id}
+		}
+		if err != nil && !errors.Is(err, ErrForbidden) && !errors.Is(err, ErrIncompatible) && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrTypedRow) {
+			state = "waiting"
+		}
+		if state == "invalid" {
+			receipt.Code = "projection_invalid"
+		}
+		accepted, result, domains, files = original, receipt, nil, false
+	} else {
+		state = "applied"
+		accepted.Original = &unit
+	}
+	if _, err = tx.ExecContext(ctx, "RELEASE sync_unit"); err != nil {
+		return original, receipt, nil, false, err
+	}
+	return accepted, result, domains, files, r.markTransaction(ctx, tx, id, state)
+}
+
+func (r *Root) ReplayTransactions(ctx context.Context) error {
+	binding, err := r.ReadSyncBinding(ctx)
+	if err != nil || binding == nil {
+		return err
+	}
+	if err := r.beginSharedWrite(ctx); err != nil {
+		return err
+	}
+	defer r.sharedWrites.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tx, err := r.db["state"].BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = r.guardState(ctx, tx); err != nil {
+		return err
+	}
+	changed := map[string]bool{}
+	var applied []syncv1.CommittedUnit
+	for {
+		rows, err := queryRows(ctx, tx, "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*' AND json_extract(value,'$.State')='waiting' ORDER BY rowid")
+		if err != nil {
+			return err
+		}
+		progress := false
+		for _, row := range rows {
+			var record transactionRecord
+			if err = json.Unmarshal([]byte(row.(map[string]any)["value"].(string)), &record); err != nil {
+				return err
+			}
+			t := record.Unit.Transaction
+			if t.Epoch != binding.Epoch || !r.projectionAvailable(transactionOwner(record.Unit)) {
+				continue
+			}
+			peer := syncv1.Peer{DeviceID: t.WriterID, Epoch: t.Epoch}
+			projected, result, domains, _, err := r.projectTransaction(ctx, tx, peer, t.RequestID, record.Unit)
+			if err != nil {
+				return err
+			}
+			if result.State == "received" && result.Code == "" {
+				continue
+			}
+			progress = true
+			maps.Copy(changed, domains)
+			applied = append(applied, projected)
+		}
+		if !progress {
+			break
+		}
+	}
+	if len(applied) == 0 {
+		return nil
+	}
+	if err = r.observeSyncStamps(ctx, tx, binding.Epoch, applied); err != nil {
+		return err
+	}
+	if err = advanceQueryDomains(ctx, tx, changed); err != nil {
+		return err
+	}
+	if err = r.commitSharedState(tx); err != nil {
+		return err
+	}
+	if err = r.publishSyncFiles(ctx, applied); err != nil {
+		return err
+	}
+	r.publishSyncState(ctx, syncv1.Entry{Units: applied})
+	return nil
+}
+
+type ProjectionStatus struct {
+	Key       string `json:"key"`
+	Received  int    `json:"received"`
+	Pending   int    `json:"pendingMaterialization"`
+	Conflicts int    `json:"conflicts"`
+}
+type TransactionStatus struct {
+	Protocol       int                `json:"protocol"`
+	Received       int                `json:"received"`
+	Pending        int                `json:"pendingMaterialization"`
+	Materialized   int                `json:"materialized"`
+	Conflicts      int                `json:"conflicts"`
+	Failed         int                `json:"validationFailed"`
+	PendingSend    int                `json:"pendingSend"`
+	PendingReceive int                `json:"pendingReceive"`
+	Owners         []ProjectionStatus `json:"owners"`
+}
+
+func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error) {
+	status := TransactionStatus{Protocol: 2, Owners: []ProjectionStatus{}}
+	db := r.db["state"]
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sync_outbox WHERE status!='terminal'").Scan(&status.PendingSend); err != nil {
+		return status, err
+	}
+	if err := db.QueryRowContext(ctx, "SELECT coalesce(sum((pending_entry IS NOT NULL)+coalesce(json_array_length(CAST(held_entries AS TEXT)),0)),0) FROM sync_cursor WHERE space_id=?", r.spaceID).Scan(&status.PendingReceive); err != nil {
+		return status, err
+	}
+	rows, err := db.QueryContext(ctx, "SELECT json_extract(value,'$.Unit.rule'),json_extract(value,'$.State'),count(*) FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*' GROUP BY 1,2")
+	if err != nil {
+		return status, err
+	}
+	defer rows.Close()
+	owners := map[string]ProjectionStatus{}
+	for rows.Next() {
+		var key sql.NullString
+		var state string
+		var count int
+		if err := rows.Scan(&key, &state, &count); err != nil {
+			return status, err
+		}
+		name := key.String
+		if !syncFileDomain(name) {
+			name = "platform"
+		}
+		item := owners[name]
+		item.Key = name
+		item.Received += count
+		status.Received += count
+		switch state {
+		case "waiting":
+			status.Pending += count
+			item.Pending += count
+		case "applied":
+			status.Materialized += count
+		case "conflict":
+			status.Conflicts += count
+			item.Conflicts += count
+		case "invalid":
+			status.Failed += count
+		}
+		owners[name] = item
+	}
+	for _, owner := range slices.Sorted(maps.Keys(owners)) {
+		status.Owners = append(status.Owners, owners[owner])
+	}
+	return status, rows.Err()
+}

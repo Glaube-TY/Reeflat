@@ -1,0 +1,152 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+)
+
+type ProjectionContract struct {
+	Local     func(context.Context, *ProjectionOperation) error
+	Available func(string) bool
+	Describe  func(context.Context, *ProjectionOperation) error
+}
+
+type ProjectionOperation struct {
+	Owner string
+	Unit  syncv1.Unit
+	root  *Root
+	tx    *sql.Tx
+	keys  map[string]bool
+}
+
+func (r *Root) SetProjectionContract(contract *ProjectionContract) { r.projection.Store(contract) }
+
+func (r *Root) projectionAvailable(owner string) bool {
+	if owner == "platform" {
+		return true
+	}
+	contract := r.projection.Load()
+	return contract != nil && contract.Available(owner)
+}
+
+func (op *ProjectionOperation) Depend(write bool, name string, parts ...string) {
+	encoded, _ := json.Marshal(parts)
+	key := "op/" + op.Owner + "/" + name + "/" + digest(encoded)
+	op.keys[key] = op.keys[key] || write
+}
+
+func (op *ProjectionOperation) Record(ctx context.Context, kind, id string) (map[string]any, error) {
+	record, err := op.root.captureJournalRow(ctx, op.tx, op.Owner+":"+kind, id)
+	if err != nil || record == nil {
+		return nil, errors.Join(ErrNotFound, err)
+	}
+	return record.Payload(), nil
+}
+
+type ProjectionFile struct {
+	ID, Path, Extension, MIME string
+	Body                      []byte
+	Deleted                   bool
+}
+
+func (op *ProjectionOperation) Path(ctx context.Context, id string) (string, error) {
+	var path string
+	err := op.tx.QueryRowContext(ctx, "SELECT coalesce(logical_path,'') FROM managed_files WHERE module_key=? AND file_id=?", op.Owner, id).Scan(&path)
+	return path, err
+}
+
+func (op *ProjectionOperation) File(ctx context.Context, id string, previous bool) (ProjectionFile, error) {
+	record, err := op.root.managedFileRecord(ctx, op.tx, op.Owner, "f.file_id=? AND v.revision=f.revision", id)
+	if err != nil {
+		return ProjectionFile{}, err
+	}
+	if previous {
+		if record.previous == nil {
+			return ProjectionFile{}, nil
+		}
+		record, err = op.root.managedFileRecord(ctx, op.tx, op.Owner, "v.version_id=?", *record.previous)
+		if err != nil {
+			return ProjectionFile{}, err
+		}
+	}
+	control := record.control
+	file := ProjectionFile{ID: id, Path: control.RelativePath, Extension: control.Extension, Deleted: control.ContentDeleted}
+	if control.MIME != nil {
+		file.MIME = *control.MIME
+	}
+	if !file.Deleted {
+		file.Body, err = op.root.fileObjectBytes(&control)
+	}
+	return file, err
+}
+
+func (op *ProjectionOperation) Files(ctx context.Context) (*ProjectionFiles, error) {
+	return op.root.projectionFiles(ctx, op.tx, op.Owner)
+}
+
+func (r *Root) projectionKeys(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, keys map[string]bool) error {
+	owner := transactionOwner(unit)
+	for _, change := range unit.Changes {
+		if change.Domain != "platform" && change.Domain != owner {
+			return ErrForbidden
+		}
+		switch change.Wire() {
+		case "platform:managed-file":
+			var key string
+			if err := tx.QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&key); err != nil || owner != key {
+				return errors.Join(ErrForbidden, err)
+			}
+		case "platform:file-object":
+			var path string
+			if err := tx.QueryRowContext(ctx, "SELECT relative_path FROM file_objects WHERE object_id=?", change.ID).Scan(&path); err != nil || !strings.HasPrefix(path, owner+"/") {
+				return ErrForbidden
+			}
+		}
+	}
+	if owner == "platform" {
+		return nil
+	}
+	contract := r.projection.Load()
+	if contract == nil || !contract.Available(owner) {
+		return ErrForbidden
+	}
+	return contract.Describe(ctx, &ProjectionOperation{Owner: owner, Unit: unit, root: r, tx: tx, keys: keys})
+}
+
+func (op *ProjectionOperation) Setting(ctx context.Context, key string) (string, error) {
+	var value string
+	err := op.tx.QueryRowContext(ctx, "SELECT value FROM plugin_metadata WHERE plugin_key=? AND setting_key=?", op.Owner, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return value, err
+}
+
+func (op *ProjectionOperation) FileAt(ctx context.Context, path string) (ProjectionFile, error) {
+	var id string
+	if err := op.tx.QueryRowContext(ctx, "SELECT file_id FROM managed_files WHERE module_key=? AND logical_path=? AND deleted_at IS NULL", op.Owner, path).Scan(&id); err != nil {
+		return ProjectionFile{}, ErrNotFound
+	}
+	return op.File(ctx, id, false)
+}
+
+func (r *Root) validateProjection(ctx context.Context, tx *sql.Tx, unit syncv1.Unit) error {
+	keys := entityDependencies(unit)
+	if err := r.projectionKeys(ctx, tx, unit, keys); err != nil {
+		return err
+	}
+	if unit.Transaction == nil || len(keys) != len(unit.Transaction.Dependencies) {
+		return ErrForbidden
+	}
+	for _, dep := range unit.Transaction.Dependencies {
+		if write, ok := keys[dep.Key]; !ok || write != dep.Write {
+			return ErrForbidden
+		}
+	}
+	return nil
+}

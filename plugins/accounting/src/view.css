@@ -112,7 +112,18 @@
  overflow:auto;
  padding-inline:calc(var(--rf-space) * 3);
 }
-.accounting-body:has(> .accounting-empty[data-rf-ui=empty]) {display:grid;align-content:center}
+.accounting-negative {
+ display:flex;
+ align-items:center;
+ gap:calc(var(--rf-space) * 2);
+ margin-block-start:calc(var(--rf-space) * 3);
+ padding:calc(var(--rf-space) * 2) calc(var(--rf-space) * 3);
+ border-radius:var(--rf-radius);
+ background:var(--rf-danger-soft);
+}
+.accounting-negative span {flex:1;min-inline-size:0}
+.accounting-negative,.accounting [data-negative=true] {color:var(--rf-danger)}
+.accounting-body:has(> .accounting-empty[data-rf-ui=empty]):not(:has(> .accounting-negative)) {display:grid;align-content:center}
 .accounting-list,.accounting-categories {
  margin:0;
  padding:0;

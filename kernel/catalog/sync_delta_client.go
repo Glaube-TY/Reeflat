@@ -66,7 +66,7 @@ func syncHTTP(address, key string, pinned bool) (*http.Client, error) {
 }
 
 func (link *syncLink) request(ctx context.Context, method, path string, source io.Reader, length int64, kind string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, link.base+syncv1.Prefix+path, source)
+	request, err := http.NewRequestWithContext(ctx, method, link.base+syncv1.CurrentPrefix+path, source)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +214,8 @@ func (h *Host) discoverSyncRoutes(ctx context.Context, binding storage.SyncBindi
 
 type syncHandshakeResult struct {
 	syncv1.Welcome
-	Code string `json:"error"`
+	Code    string                 `json:"error"`
+	Details syncv1.MaintenanceSeal `json:"details"`
 }
 
 func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, binding storage.SyncBinding, initialize bool) (syncv1.SpaceJoinTarget, bool, error) {
@@ -242,7 +243,7 @@ func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, bin
 	if err != nil {
 		return syncv1.SpaceJoinTarget{}, false, err
 	}
-	probe := syncv1.SpaceJoinProbe{Protocol: 1, SpaceID: device.DataSpaceID, DeviceID: device.DeviceID, Platform: h.backend, Entitlement: signed.Token, Nonce: nonce}
+	probe := syncv1.SpaceJoinProbe{Protocol: syncv1.CurrentProtocol, SpaceID: device.DataSpaceID, DeviceID: device.DeviceID, Platform: h.backend, Entitlement: signed.Token, Nonce: nonce}
 	if binding.Epoch != "" {
 		probe.Epoch = &binding.Epoch
 	}
@@ -313,7 +314,7 @@ func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, bin
 			return syncv1.SpaceJoinTarget{}, false, errors.New("hub_unreachable")
 		}
 	}
-	if reply.Protocol != 1 || !contract.IsID(reply.SpaceID) || !contract.IsID(reply.Epoch) ||
+	if reply.Protocol != syncv1.CurrentProtocol || !contract.IsID(reply.SpaceID) || !contract.IsID(reply.Epoch) ||
 		binding.Epoch != "" && binding.Epoch != reply.Epoch {
 		return syncv1.SpaceJoinTarget{}, false, errors.New("hub_invalid_response")
 	}
@@ -345,7 +346,7 @@ func (h *Host) manualSyncEpoch(ctx context.Context, session *account.Session, bi
 	if err != nil {
 		return "", err
 	}
-	if status == http.StatusOK && reply.Protocol == 1 && reply.SpaceID == h.root.SpaceID() && contract.IsID(reply.Epoch) && reply.Lease != "" {
+	if status == http.StatusOK && reply.Protocol == syncv1.CurrentProtocol && reply.SpaceID == h.root.SpaceID() && contract.IsID(reply.Epoch) && reply.Lease != "" {
 		return reply.Epoch, nil
 	}
 	return "", &syncv1.ProtocolError{Status: status, Code: reply.Code}
@@ -362,12 +363,25 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 		return nil, err
 	}
 	if status != http.StatusOK {
+		if status == http.StatusForbidden && result.Code == "device_retired" {
+			if err := h.root.MarkSyncRetired(ctx, link.binding.Epoch, result.Details); err != nil {
+				return nil, err
+			}
+		}
 		return nil, &syncv1.ProtocolError{Status: status, Code: result.Code}
 	}
 	grant := result.Welcome
-	if grant.Protocol != 1 || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" ||
+	if grant.Protocol != syncv1.CurrentProtocol || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" ||
 		int64(grant.LeaseExpiresAtMs) <= time.Now().UnixMilli() {
 		return nil, storage.ErrIncompatible
+	}
+	if grant.Maintenance.Receipt != nil {
+		if err := h.root.ConfirmSyncOutgoing(ctx, *grant.Maintenance.Receipt); err != nil {
+			return nil, err
+		}
+	}
+	if err := h.root.AcceptSyncSeal(ctx, link.binding.Epoch, grant.Maintenance); err != nil {
+		return nil, err
 	}
 	link.grant = grant
 	for domain, version := range domains {
@@ -418,6 +432,12 @@ func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding) err
 			return err
 		}
 		h.syncRoute.Store(&syncRouteStatus{epoch: binding.Epoch, route: candidate.route, address: address})
+		if link.grant.Maintenance.Stage != "active" {
+			if err := h.syncPull(ctx, link, domains); err != nil {
+				return err
+			}
+			return &syncv1.ProtocolError{Status: http.StatusLocked, Code: "sync_switch_pending", Retryable: true}
+		}
 		return h.syncConnected(ctx, link, domains)
 	}
 	return errors.Join(account.ErrUnavailable, lastError)
@@ -458,7 +478,11 @@ func (h *Host) signedSyncHandshake(ctx context.Context, binding storage.SyncBind
 		return nil, nil, err
 	}
 	domains := h.root.SyncDomains()
-	request := syncv1.Handshake{Protocol: 1, SpaceID: h.root.SpaceID(), DeviceID: h.root.DeviceID(), Platform: h.backend, Epoch: epoch, AfterSeq: after, Domains: domains, Entitlement: signed.Token, Nonce: nonce}
+	position, err := h.root.SyncMaintenancePosition(ctx, binding.Epoch, after)
+	if err != nil {
+		return nil, nil, err
+	}
+	request := syncv1.Handshake{Protocol: syncv1.CurrentProtocol, Position: position, SpaceID: h.root.SpaceID(), DeviceID: h.root.DeviceID(), Platform: h.backend, Epoch: epoch, AfterSeq: after, Domains: domains, Entitlement: signed.Token, Nonce: nonce}
 	identity, err := h.root.SyncDeviceIdentity(ctx, h.secrets, nonce, true)
 	if err != nil {
 		return nil, nil, err
@@ -685,6 +709,19 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 				return err
 			}
 			for _, unit := range entry.Units {
+				if original := unit.Original; original != nil {
+					for _, change := range original.Changes {
+						if err := h.downloadSyncBlobs(ctx, link, peer, change.Blobs); err != nil {
+							return err
+						}
+					}
+					if choice := original.FileResolution; choice != nil && choice.Blob != nil {
+						if err := h.downloadSyncBlobs(ctx, link, peer, []syncv1.BlobRef{*choice.Blob}); err != nil {
+							return err
+						}
+					}
+					continue
+				}
 				for _, change := range unit.Changes {
 					if err := h.downloadSyncBlobs(ctx, link, peer, change.References()); err != nil {
 						return err

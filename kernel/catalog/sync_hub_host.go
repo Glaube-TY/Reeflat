@@ -331,6 +331,7 @@ func (h *Host) serveEmbeddedHub(host *embeddedHubHost, endpoint netip.AddrPort, 
 			return nil, err
 		}
 		routes.HandleFunc(syncv1.Prefix+"/", h.ServeSync)
+		routes.HandleFunc(syncv1.CurrentPrefix+"/", h.ServeSync)
 	}
 	if remote && host.agents != nil {
 		for _, path := range []string{"/api", "/mcp", "/api/agent", "/mcp/agent"} {

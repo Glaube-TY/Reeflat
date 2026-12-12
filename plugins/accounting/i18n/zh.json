@@ -1,4 +1,6 @@
 {
+  "accounting.negativeBalance": "{0} 个账户余额为负，请核对流水。",
+  "accounting.reviewAccounts": "查看账户",
   "accounting.account": "账户",
   "accounting.accountForm": "账户录入",
   "accounting.accounting": "记账",

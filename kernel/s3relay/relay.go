@@ -37,6 +37,11 @@ type Relay struct {
 }
 
 func NewRelay(client *Client, keys *Keys, spool *os.Root, peer *storage.PeerSync, trust syncpeer.Trust, local syncpeer.SignedMember) *Relay {
+	if client != nil && trust.Current() {
+		scoped := *client
+		scoped.location.Prefix += "/v2/" + trust.ModeEpoch
+		client = &scoped
+	}
 	return &Relay{client: client, keys: keys, spool: spool, peer: peer, trust: trust, local: local, confirmed: map[string]bool{}, readBatches: map[string]bool{}}
 }
 
@@ -81,6 +86,9 @@ func (relay *Relay) putJSON(ctx context.Context, purpose kind, name string, valu
 }
 
 func (relay *Relay) putBytes(ctx context.Context, purpose kind, name string, plain []byte, immutable bool) error {
+	if !relay.trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	digest := sha256.Sum256(plain)
 	source := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(plain)), nil }
 	if immutable {
@@ -127,6 +135,9 @@ func (relay *Relay) createSealed(ctx context.Context, purpose kind, name, stored
 }
 
 func (relay *Relay) putImmutable(ctx context.Context, purpose kind, name string, size int64, expected [sha256.Size]byte, source func() (io.ReadCloser, error)) error {
+	if !relay.trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	if purpose == blobKind && relay.confirmed[name] {
 		return nil
 	}
@@ -161,8 +172,12 @@ func (relay *Relay) putImmutable(ctx context.Context, purpose kind, name string,
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		if err := relay.client.PutObject(ctx, name, file, info.Size(), hex.EncodeToString(sealedHash.Sum(nil))); err != nil {
-			return err
+		if err := relay.client.put(ctx, name, file, info.Size(), hex.EncodeToString(sealedHash.Sum(nil)), true); err != nil {
+			remote := *relay
+			remote.fetchLAN = nil
+			if readErr := remote.match(ctx, purpose, name, size, expected); readErr != nil {
+				return errors.Join(err, readErr)
+			}
 		}
 		if err := file.Close(); err != nil {
 			return err
@@ -220,7 +235,7 @@ func (relay *Relay) memberKey(member syncpeer.SignedMember) string {
 }
 
 func (relay *Relay) PublishMember(ctx context.Context, member syncpeer.SignedMember) error {
-	if relay.trust.VerifyMember(member) != nil {
+	if !relay.trust.IsAdministrator(relay.local) || relay.trust.VerifyMember(member) != nil {
 		return syncpeer.ErrDenied
 	}
 	return relay.putJSON(ctx, memberKind, relay.memberKey(member), member, true)
@@ -318,6 +333,9 @@ type headHint struct {
 }
 
 func (relay *Relay) Sync(ctx context.Context, now time.Time) error {
+	if !relay.trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	if err := relay.peer.Authorize(ctx, now); err != nil {
 		return err
 	}

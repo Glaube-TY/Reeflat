@@ -219,6 +219,13 @@ export type ModuleStorageTypeDeclaration = {
   /** Same field limits; uniqueness applies only to records with deletedAt === null. */
   readonly activeUniqueKeys?: readonly (readonly string[])[];
 };
+export interface SyncDependency {
+  readonly name: string;
+  readonly type: string;
+  readonly operation: 'upsert' | 'delete' | 'restore';
+  readonly fields: readonly string[];
+  readonly write: boolean;
+}
 export type ModuleStorageDeclaration = {readonly format: 1; readonly types: readonly ModuleStorageTypeDeclaration[]};
 export type ModuleDataValues = Readonly<Record<string, ModuleDataValue>>;
 export type ModuleDataWriteAck = Readonly<Record<string, string | number>> & {readonly revision: number};

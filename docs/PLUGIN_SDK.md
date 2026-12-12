@@ -40,7 +40,7 @@
 
 - `manifest/views.json` 持有 `views`、`defaultViewKey`、`maxInstances`。组件 key 在插件内唯一，更新中保持稳定。
 - `manifest/api.json` 持有 `operations`、`providedApis`、`apiDependencies`。各传输使用同一操作定义和处理器。
-- `manifest/data.json` 可持有 `storage` 和 `collections`。随软件编译的模块用 `storage` 声明数据库字段。插件用 `collections` 声明托管集合。
+- `manifest/data.json` 可持有 `storage`、`collections` 和 `syncDependencies`。随软件编译的模块用 `storage` 声明数据库字段。插件用 `collections` 声明托管集合。
 - `manifest/settings.json` 持有 `configuration`，定义设置项、标签与默认值。
 - `manifest/services.json` 持有 `intervals`。只有周期调度时填写，运行入口仍在 `plugin.json`。
 - `manifest/integrations.json` 持有 `entitySources`、`entitySourceIntents`、`calendarSource`、`notificationSources`，按已有 key 引用操作和组件。
@@ -97,6 +97,19 @@ scope 默认为 shared。`scope:'device'` 写入 files/<pluginKey>/.local，不�
 SDK 保存记住读到的 revision/hash，外部变化返回 conflict/external_change。错误保留 requestId/fileId/scope；`dataWriteOutcome` 核对原结果，不自动生成新请求重试。设备/外部写入可通过 `pendingScopedData` 找回请求，`reconcileScopedData` 显式验证并完成同一受保护原请求，`cancelScopedData` 只取消尚未发布的上传；`forgetScopedData` 仅移除已知终态回执，Unknown 或未完成输入仍由平台拒绝清理。已准备但未确认的输入不能当缓存清掉。当前单文件有界上限为 1 MiB，大于单帧的数据走现有分块上传。自有文件上传状态返回插件内的相对 path，便于核对受保护原输入属于哪个实体，不返回私有 Root。
 
 通用记录通过 `data.own.read`、`data.own.write` 授权使用 `createRecord/updateRecord/deleteRecord/restoreRecord/getRecord/listRecords`。`typeKey` 是插件自己的集合名，由小写字母、数字及分隔符 `.`、`_`、`-` 组成，以字母开头且最多 126 字符。平台按安装身份确定插件归属。`values` 接受 JSON 字段，记录的 `entityId`、`revision`、`createdAt`、`updatedAt` 与 `deletedAt` 由平台提供。更新默认合并顶层字段，`replace: true` 整份替换业务字段，可移除旧字段。记录内容最多 12 KiB。更新、删除和恢复使用原实体与 CAS，`recordWriteOutcome` 核对原请求。
+
+### 同步依赖键
+
+`manifest/data.json` 可声明 `syncDependencies`。插件须有 `data.own.write` 权限。每个插件最多声明 64 项。`type` 只能引用本插件的 `storage.types`。`operation` 取 `upsert`、`delete` 或 `restore`。`fields` 最多含 8 个不同的标量字段。空数组表示集合版本。可用 `idKey` 匹配子实体对本实体的引用。同名依赖的字段类型和顺序必须一致。`write` 为 `true` 时更新依赖版本。为 `false` 时只读取版本。
+
+```json
+{
+  "syncDependencies": [
+    {"name":"group","type":"entry","operation":"upsert","fields":["groupId"],"write":false},
+    {"name":"group","type":"group","operation":"delete","fields":["groupId"],"write":true}
+  ]
+}
+```
 
 ### 托管集合
 

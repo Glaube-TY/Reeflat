@@ -22,6 +22,7 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import org.json.JSONObject;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -425,6 +426,52 @@ public class ReeflatPlugin extends Plugin {
 
     @PluginMethod public void finish(PluginCall call) {
         getActivity().runOnUiThread(() -> { call.resolve(); getActivity().finish(); });
+    }
+
+    private File syncDifference(String id) {
+        if (closed || id == null || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) return null;
+        try {
+            File archive = new File(getContext().getFilesDir().getCanonicalFile(), "reeflat-root/database/sync-differences/" + id + ".zip");
+            return archive.equals(archive.getCanonicalFile()) && archive.isFile() && archive.length() > 0 && archive.length() <= 256L * 1024 * 1024 ? archive : null;
+        } catch (java.io.IOException error) { return null; }
+    }
+
+    @PluginMethod public void saveSyncDifference(PluginCall call) {
+        File archive = syncDifference(call.getString("id"));
+        if (archive == null) { call.reject("invalid_argument"); return; }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/zip").putExtra(Intent.EXTRA_TITLE, archive.getName());
+        try { startActivityForResult(call, intent, "saveDifferenceResult"); }
+        catch (Exception error) { call.reject("capability_unavailable"); }
+    }
+
+    @ActivityCallback private void saveDifferenceResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK) {
+            JSObject reply = new JSObject(); reply.put("saved", false); call.resolve(reply); return;
+        }
+        Uri uri = result.getData() == null ? null : result.getData().getData();
+        if (closed || uri == null || !"content".equals(uri.getScheme())) { call.reject("invalid_argument"); return; }
+        try {
+            executor.execute(() -> {
+                File archive = syncDifference(call.getString("id"));
+                if (archive == null) { call.reject("invalid_argument"); return; }
+                long remaining = archive.length();
+                try (FileInputStream input = new FileInputStream(archive);
+                     OutputStream stream = getContext().getContentResolver().openOutputStream(uri, "wt")) {
+                    if (stream == null) { call.reject("capability_unavailable"); return; }
+                    byte[] buffer = new byte[65536];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (closed || count > remaining) { call.reject("write_failed"); return; }
+                        stream.write(buffer, 0, count);
+                        remaining -= count;
+                    }
+                    if (remaining != 0) { call.reject("write_failed"); return; }
+                } catch (Exception error) { call.reject("write_failed"); return; }
+                JSObject reply = new JSObject(); reply.put("saved", true); call.resolve(reply);
+            });
+        } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
     }
 
     @PluginMethod public void saveAttachment(PluginCall call) {

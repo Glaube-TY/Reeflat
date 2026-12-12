@@ -93,11 +93,11 @@ func syncAccountRequired(operation string) bool {
 	if !sync {
 		return false
 	}
-	if strings.HasPrefix(name, "relay.") {
+	if strings.HasPrefix(name, "relay.") || name == "maintenance.read" || name == "maintenance.change" {
 		return false
 	}
 	switch name {
-	case "connection.read", "connection.pause", "connection.check", "identity.read", "conflicts.list", "conflicts.version", "conflicts.outcome":
+	case "status.read", "connection.read", "connection.pause", "connection.check", "identity.read", "conflicts.list", "conflicts.version", "conflicts.outcome":
 		return false
 	}
 	return true

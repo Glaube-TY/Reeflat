@@ -1,6 +1,7 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useCallback,useEffect,useState} from 'react';
-import {nativeInvoke} from './native';
+import {nativeInvoke,type PluginRow} from './native';
+import {SyncOverview} from './SyncStatus';
 import {SyncAccount} from './SyncAccount';
 import {SyncConflicts} from './SyncConflicts';
 import {HubConnection} from './HubConnection';
@@ -11,7 +12,7 @@ import {SettingsGroup} from './SettingsGroup';
 
 const syncModes=['none','hub','s3'] as const;
 
-export default function SyncSettings({context,locale,active}:{context:string;locale:'zh'|'en';active:boolean}){
+export default function SyncSettings({context,locale,active,records}:{records:readonly PluginRow[];context:string;locale:'zh'|'en';active:boolean}){
  const [account,setAccount]=useState<SyncAccountState>(),[failed,setFailed]=useState(false),[attempt,setAttempt]=useState(0);
  const [relay,setRelay]=useState<RelayStatus>(),[relayError,setRelayError]=useState(''),[changing,setChanging]=useState(false);
  const [selection,setSelection]=useState<SyncMode>();
@@ -60,6 +61,7 @@ export default function SyncSettings({context,locale,active}:{context:string;loc
   <input type="checkbox" role="switch" checked={relay.acceleration} disabled={changing||recovering} onChange={event=>void changeAcceleration(event.currentTarget.checked)}/>
  </label>;
  return <div data-rf-part="sync-settings" data-rf-sync-controls>
+  <SyncOverview context={context} locale={locale} active={active}/>
   <SettingsGroup title={translate(zh,'sync.reeflatAccount')}>
    {account?<SyncAccount value={account} context={context} locale={locale} busy={false} blocked={false} active={active} onAccountChange={setAccount}/>:failed?<button type="button" data-rf-variant="text" onClick={()=>setAttempt(value=>value+1)}>{translate(zh,'sync.checkAccountStatus')}</button>:<p role="status">{translate(zh,'settings.loading2')}</p>}
   </SettingsGroup>
@@ -82,6 +84,6 @@ export default function SyncSettings({context,locale,active}:{context:string;loc
    {relayError&&<div data-rf-part="setting-row" role="alert">{relayFailure(zh,relayError)}</div>}
   </SettingsGroup>}
   {supported&&!relay&&relayError&&<p role="alert">{relayFailure(zh,relayError)}</p>}
-  <SyncConflicts context={context} locale={locale} active={active}/>
+  <SyncConflicts records={records} context={context} locale={locale} active={active}/>
  </div>;
 }

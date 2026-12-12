@@ -321,6 +321,17 @@ func (r *Root) resolveFileConflict(ctx context.Context, request FileResolutionRe
 		request.Blob = &ref
 	}
 	unit := syncv1.Unit{Kind: "transaction", Rule: syncv1.FileResolutionRule, FileResolution: &request.FileResolution}
+	if binding.Role == "hub" {
+		tx, err := r.db["state"].BeginTx(ctx, nil)
+		if err != nil {
+			return outcome, err
+		}
+		err = r.prepareTransaction(ctx, tx, binding.Epoch, r.localDeviceID, request.RequestID, &unit)
+		tx.Rollback()
+		if err != nil {
+			return outcome, err
+		}
+	}
 	batch := syncv1.Batch{Epoch: binding.Epoch, RequestID: request.RequestID, Units: []syncv1.Unit{unit}}
 	source, err := json.Marshal(batch)
 	if err != nil {
@@ -413,7 +424,7 @@ func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, epoch string
 	if err != nil {
 		return unit, false, err
 	}
-	if owner != "notes" || record.control.Extension != "md" {
+	if !syncFileDomain(owner) || record.control.Extension != "md" {
 		return unit, false, ErrForbidden
 	}
 	var chosen *fileControl

@@ -34,10 +34,13 @@ type LANPresence struct {
 
 func (presence LANPresence) signingBytes() ([]byte, error) {
 	presence.Signature = nil
-	return signedBytes("lan-presence", presence)
+	return presence.Scope.signedBytes("lan-presence", presence)
 }
 
 func SignPresence(member SignedMember, address LANAddress, notice string, now time.Time, sign func([]byte) ([]byte, error)) (LANPresence, error) {
+	if !member.Current() {
+		return LANPresence{}, ErrProtocol
+	}
 	if _, err := address.Endpoint(); err != nil {
 		return LANPresence{}, err
 	}

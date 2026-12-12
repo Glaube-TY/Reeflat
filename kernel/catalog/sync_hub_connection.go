@@ -17,10 +17,10 @@ import (
 )
 
 func (h *Host) hubConnectionDefinitions() []broker.Definition {
-	var definitions []broker.Definition
-	for _, operation := range []string{"connection.read", "connection.write", "connection.join", "connection.rebind.preflight", "connection.rebind", "connection.pause", "connection.check", "devices.list", "authority.enable", "devices.members", "devices.approve", "devices.revoke", "devices.rename"} {
+	definitions := h.syncMaintenanceDefinitions()
+	for _, operation := range []string{"status.read", "connection.read", "connection.write", "connection.join", "connection.rebind.preflight", "connection.rebind", "connection.pause", "connection.check", "devices.list", "authority.enable", "devices.members", "devices.approve", "devices.revoke", "devices.rename"} {
 		mode := "write"
-		if operation == "connection.read" || operation == "devices.list" || operation == "devices.members" {
+		if operation == "status.read" || operation == "connection.read" || operation == "devices.list" || operation == "devices.members" {
 			mode = "read"
 		}
 		definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.sync." + operation, DomainOperationKey: mode}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
@@ -53,6 +53,12 @@ func (h *Host) syncControlCall(ctx context.Context, operation string, input json
 	}
 	if err := h.current(ctx); err != nil {
 		return nil, err
+	}
+	if operation == "status.read" {
+		if !h.snapshotAccess(ctx) {
+			return nil, storage.ErrForbidden
+		}
+		return h.root.TransactionStatus(ctx)
 	}
 	if operation == "connection.read" {
 		return h.syncConnectionResult(ctx)
@@ -537,7 +543,7 @@ func (h *Host) startSyncAuthority(address, serverKey string) (*syncAuthority, er
 		!contract.ValidServiceOrigin(address) || !syncv1.ValidDigest(serverKey) {
 		return nil, storage.ErrForbidden
 	}
-	server, err := syncv1.NewServer(h.root, h.syncAuthorityTrust, h.root.SyncMember)
+	server, err := syncv1.NewServer(h.root, h.syncAuthorityTrust, h.root.SyncHubMember)
 	if err != nil {
 		return nil, err
 	}
@@ -567,7 +573,7 @@ func (h *Host) ServeSync(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	authority.ServeHTTP(w, r.WithContext(storage.WithSyncAccountingValidator(r.Context(), h.validateSyncAccounting)))
+	authority.ServeHTTP(w, r)
 }
 
 func (h *Host) syncAuthorityTrust(ctx context.Context) (syncv1.Trust, error) {
@@ -651,6 +657,10 @@ func (h *Host) refreshSyncAuthority(ctx context.Context, authority *syncAuthorit
 		_ = h.account.PublishHubPresence(call, session, location, remote)
 	}
 	_ = h.root.PublishSyncPending(ctx, binding.Epoch)
-	_ = h.root.CompactSync(ctx, binding.Epoch, time.Now())
+	if err := h.root.ChangeSyncMaintenance(ctx, binding.Epoch, "seal", "", ""); err == nil {
+		if review, err := h.root.ReviewSyncMaintenance(ctx); err == nil && review.Stage == "active" {
+			_ = h.root.CompactSync(ctx, binding.Epoch, time.Now())
+		}
+	}
 	_ = h.root.ReapSyncBlobs(time.Now())
 }

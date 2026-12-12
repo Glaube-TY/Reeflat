@@ -32,6 +32,7 @@ export default function AccountingView({invoke,locale,available,active=true,read
  const writes=useLedgerWrites(invoke,available,readOnly,t,changed);
  const locked=!available||readOnly||writes.busy||writes.unconfirmed;
  const readyAccounts=accounts.filter(row=>!row.archived);
+ const negativeCount=readyAccounts.filter(row=>row.openingMinor+row.postedMinor<0).length;
  const names=new Map(accounts.map(row=>[row.accountId,row.name]));
  const selected={...(fromDay||untilDay?{...(fromDay?{fromDay}:{}),...(untilDay?{untilDay}:{})}:{month}),
   ...(accountFilter?{accountId:accountFilter}:{}),...(category?{category}:{})};
@@ -127,7 +128,7 @@ export default function AccountingView({invoke,locale,available,active=true,read
    {items.map(row=><li key={row.accountId}><button type="button" data-rf-variant="ghost" onClick={()=>showAccount(row)}>
     <span className="accounting-row-main"><strong>{row.name}</strong><small>{t(accountLabels[row.kind])}
      {row.statement&&' · '+t("accounting.reconciledThrough")+' '+row.statement.day}</small></span>
-    <strong>{decimal(row.openingMinor+row.postedMinor,row.currency)} {row.currency}</strong>
+    <strong data-negative={row.openingMinor+row.postedMinor<0||undefined}>{decimal(row.openingMinor+row.postedMinor,row.currency)} {row.currency}</strong>
    </button></li>)}
   </ul>;
  }
@@ -180,6 +181,10 @@ export default function AccountingView({invoke,locale,available,active=true,read
    </>}
   </div>}
   <div className="accounting-body">
+   {negativeCount>0&&(tab==='entries'||tab==='accounts')&&<div role="status" className="accounting-negative">
+    <Icon name="reeflat-warning" size={16}/><span>{t("accounting.negativeBalance",[negativeCount])}</span>
+    {tab==='entries'&&<button type="button" data-rf-variant="text" onClick={()=>setTab('accounts')}>{t("accounting.reviewAccounts")}</button>}
+   </div>}
    {tab==='entries'&&<>
     {periodTotals&&<div className="accounting-period-summary">{[...periodTotals].map(([currency,{income,expense}])=><div key={currency}>
      <strong>{currency}</strong>
@@ -213,7 +218,7 @@ export default function AccountingView({invoke,locale,available,active=true,read
      <dl className="accounting-totals">
       <div><dt>{t("accounting.assets")}</dt><dd data-balance="assets">{decimal(total.assets,currency)}</dd></div>
       <div><dt>{t("accounting.liabilities")}</dt><dd data-balance="liabilities">{decimal(total.liabilities,currency)}</dd></div>
-      <div><dt>{t("accounting.netWorth")}</dt><dd data-balance="net">{decimal(total.assets-total.liabilities,currency)}</dd></div>
+      <div><dt>{t("accounting.netWorth")}</dt><dd data-balance="net" data-negative={total.assets<total.liabilities||undefined}>{decimal(total.assets-total.liabilities,currency)}</dd></div>
      </dl>
     </section>)}</div>
     {accountRows(readyAccounts)}

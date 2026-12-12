@@ -21,7 +21,7 @@ type Checkpoint struct {
 
 func (checkpoint Checkpoint) signingBytes() ([]byte, error) {
 	checkpoint.Signature = nil
-	return signedBytes("checkpoint", checkpoint)
+	return checkpoint.Scope.signedBytes("checkpoint", checkpoint)
 }
 
 func (checkpoint Checkpoint) valid() bool {
@@ -38,6 +38,9 @@ func (checkpoint Checkpoint) valid() bool {
 }
 
 func SealCheckpoint(checkpoint Checkpoint, records []json.RawMessage, pageSize int, sign func([]byte) ([]byte, error)) (Checkpoint, [][]byte, error) {
+	if !checkpoint.Current() {
+		return Checkpoint{}, nil, ErrProtocol
+	}
 	if pageSize < 1 || pageSize > 128 {
 		return Checkpoint{}, nil, ErrInvalid
 	}

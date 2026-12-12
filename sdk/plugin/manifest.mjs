@@ -7,7 +7,7 @@ const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]
 const sections = {
   'views.json': ['views', 'defaultViewKey', 'maxInstances'],
   'api.json': ['operations', 'providedApis', 'apiDependencies'],
-  'data.json': ['storage', 'collections'],
+  'data.json': ['storage', 'collections', 'syncDependencies'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
   'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources'],
@@ -38,6 +38,44 @@ function declarationKeys(items = [], field) {
     keys.add(item.key);
   }
   return keys;
+}
+
+function checkSyncDependencies(manifest) {
+  const rules = manifest.syncDependencies;
+  if (rules === undefined) return;
+  const invalid = () => { throw new Error('manifest/data.json: invalid syncDependencies'); };
+  if (manifest.runtime === 'static' || !Array.isArray(rules) || rules.length > 64) invalid();
+  if (!rules.length) return;
+  const types = manifest.storage?.types;
+  if (manifest.storage?.format !== 1 || !Array.isArray(types) || types.length > 16 ||
+      !Array.isArray(manifest.requiredCapabilities) || !manifest.requiredCapabilities.includes('data.own.write')) invalid();
+  const entities = new Map();
+  const validKey = key => typeof key === 'string' && key.length <= 128 && /^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key);
+  for (const entity of types) {
+    if (!validKey(entity?.key) || entities.has(entity.key)) invalid();
+    entities.set(entity.key, entity);
+  }
+  const signatures = new Map(), identities = new Set();
+  for (const rule of rules) {
+    if (!rule || Object.keys(rule).length !== 5) invalid();
+    const { name, type, operation, fields, write } = rule;
+    if (!validKey(name) || name.length > 64 || !entities.has(type) || manifest.collections.some(item => item.key === type) ||
+        !['upsert', 'delete', 'restore'].includes(operation) || typeof write !== 'boolean' ||
+        !Array.isArray(fields) || fields.length > 8 || new Set(fields).size !== fields.length) invalid();
+    const identity = [name, type, operation].join('/');
+    const signature = fields.map(field => {
+      if (typeof field !== 'string' || !/^[a-z][a-zA-Z0-9]{0,63}$/.test(field)) invalid();
+      const entity = entities.get(type);
+      if (field === entity.idKey) return 'reference:' + type;
+      const attribute = entity.fields?.[field];
+      if (attribute?.type === 'reference' && entities.has(attribute.targetType)) return 'reference:' + attribute.targetType;
+      if (!['text', 'integer', 'boolean', 'timestamp'].includes(attribute?.type)) invalid();
+      return attribute.type;
+    }).join('/');
+    if (identities.has(identity) || (signatures.has(name) && signatures.get(name) !== signature)) invalid();
+    identities.add(identity);
+    signatures.set(name, signature);
+  }
 }
 
 function checkReferences(manifest) {
@@ -126,5 +164,6 @@ export async function readPluginManifest(root) {
   for (const [key, value] of Object.entries(defaults)) {
     if (!Object.hasOwn(manifest, key)) manifest[key] = value;
   }
+  checkSyncDependencies(manifest);
   return manifest;
 }

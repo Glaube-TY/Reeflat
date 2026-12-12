@@ -30,8 +30,7 @@ func (invite Invitation) Valid() bool {
 }
 
 func (invite Invitation) validMembership() bool {
-	return invite.Trust.VerifyMember(invite.Administrator) == nil && !invite.Administrator.Revoked &&
-		bytes.Equal(invite.Administrator.PublicKey, invite.Trust.Administrator) &&
+	return invite.Trust.IsAdministrator(invite.Administrator) &&
 		invite.Trust.VerifyMember(invite.Member) == nil && !invite.Member.Revoked
 }
 
@@ -42,6 +41,9 @@ func checkpointPage(id string, index int) string {
 }
 
 func (relay *Relay) WriteCheckpoint(ctx context.Context, now time.Time) (string, error) {
+	if !relay.trust.IsAdministrator(relay.local) {
+		return "", syncpeer.ErrDenied
+	}
 	header, pages, err := relay.peer.Checkpoint(ctx, 128, now)
 	if err != nil {
 		return "", err
@@ -69,6 +71,9 @@ func (relay *Relay) WriteCheckpoint(ctx context.Context, now time.Time) (string,
 }
 
 func (relay *Relay) Initialize(ctx context.Context, now time.Time) (string, error) {
+	if !relay.trust.IsAdministrator(relay.local) {
+		return "", syncpeer.ErrDenied
+	}
 	own := relay.memberKey(relay.local)
 	err := relay.VerifyMember(ctx, relay.local)
 	if errors.Is(err, ErrMissing) {

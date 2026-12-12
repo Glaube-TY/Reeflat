@@ -15,16 +15,12 @@ import (
 )
 
 type peerBasis struct {
-	rows      map[syncv1.EntityKey]syncv1.Entity
-	byID      map[string][]syncv1.Entity
-	notes     map[syncv1.EntityKey]syncpeer.TextBranch
-	ledger    []syncv1.Entity
-	workbench []syncv1.Entity
-	digest    string
+	rows   map[syncv1.EntityKey]syncv1.Entity
+	digest string
 }
 
 func buildPeerBasis(scope syncpeer.Scope, rows map[syncv1.EntityKey]syncv1.Entity) (*peerBasis, error) {
-	base := &peerBasis{rows: rows, byID: map[string][]syncv1.Entity{}, notes: map[syncv1.EntityKey]syncpeer.TextBranch{}}
+	base := &peerBasis{rows: rows}
 	var record bytes.Buffer
 	for _, key := range slices.SortedFunc(maps.Keys(rows), syncpeer.EntityOrder) {
 		row := rows[key]
@@ -34,34 +30,6 @@ func buildPeerBasis(scope syncpeer.Scope, rows map[syncv1.EntityKey]syncv1.Entit
 		}
 		record.Write(source)
 		record.WriteByte('\n')
-		base.byID[row.ID] = append(base.byID[row.ID], row)
-		for _, name := range []string{"fileId", "objectId", "workspaceId"} {
-			var reference string
-			if json.Unmarshal(row.Fields[name].Value, &reference) == nil && reference != row.ID && contract.IsID(reference) {
-				base.byID[reference] = append(base.byID[reference], row)
-			}
-		}
-		if row.Domain == "accounting" {
-			base.ledger = append(base.ledger, row)
-		}
-		if row.Wire() == "platform:workspace" || row.Wire() == "platform:workspace-panel" {
-			base.workbench = append(base.workbench, row)
-		}
-		if key.Wire() != "platform:managed-file" || row.Deleted {
-			continue
-		}
-		if field, ok := row.Fields["body"]; ok {
-			var text syncv1.TextRef
-			if syncv1.Decode(field.Value, &text) != nil {
-				return nil, ErrIncompatible
-			}
-			ref := syncv1.BlobRef{SHA256: text.SHA256, Bytes: text.Bytes}
-			if !ref.Valid() {
-				return nil, ErrIncompatible
-			}
-			seed, _ := json.Marshal([]any{"reeflat-peer-baseline-note", scope, key, ref})
-			base.notes[key] = syncpeer.TextBranch{ID: syncpeer.Digest(seed), Body: &ref}
-		}
 	}
 	base.digest = syncpeer.Digest(record.Bytes())
 	return base, nil
@@ -88,38 +56,6 @@ func (peer *PeerSync) loadBasis(ctx context.Context) (*peerBasis, error) {
 		peer.basis.CompareAndSwap(nil, base)
 	}
 	return base, err
-}
-
-func (base *peerBasis) forOperations(operations []syncpeer.Operation) (map[syncv1.EntityKey]syncv1.Entity, map[syncv1.EntityKey]syncpeer.TextBranch) {
-	rows := map[syncv1.EntityKey]syncv1.Entity{}
-	for _, operation := range operations {
-		for _, id := range scopeKeys(operation) {
-			entities := base.byID[id]
-			switch id {
-			case "accounting":
-				entities = base.ledger
-			case "workbench":
-				entities = base.workbench
-			}
-			for _, row := range entities {
-				rows[row.EntityKey] = row
-				if row.Wire() == "platform:managed-file-version" {
-					id, _ := peerJSONField[string](row, "objectId")
-					key := syncv1.EntityKey{Domain: "platform", Type: "file-object", ID: id}
-					if object, ok := base.rows[key]; ok {
-						rows[key] = object
-					}
-				}
-			}
-		}
-	}
-	notes := map[syncv1.EntityKey]syncpeer.TextBranch{}
-	for key := range rows {
-		if branch, ok := base.notes[key]; ok {
-			notes[key] = branch
-		}
-	}
-	return rows, notes
 }
 
 func (r *Root) captureSyncSeed(ctx context.Context, tx *sql.Tx, epoch string) (map[syncv1.EntityKey]syncv1.Entity, error) {
@@ -173,28 +109,29 @@ func (r *Root) captureSyncSeed(ctx context.Context, tx *sql.Tx, epoch string) (m
 			}
 			entity.Blobs = []syncv1.BlobRef{ref}
 		}
-		if !entity.Deleted && key.Wire() == "platform:managed-file" && payload["moduleKey"] == "notes" && payload["fileExtension"] == "md" {
-			file, err := r.managedFileRecord(ctx, tx, "notes", "f.file_id=? AND v.revision=f.revision", key.ID)
-			if err != nil {
-				return nil, err
-			}
-			ref := syncv1.BlobRef{SHA256: file.control.ContentHash, Bytes: syncv1.Sequence(file.control.Size)}
-			body, err := syncv1.Encode(syncv1.TextRef{SHA256: ref.SHA256, Bytes: ref.Bytes})
-			if err != nil || !ref.Valid() {
-				return nil, ErrIncompatible
-			}
-			entity.Fields["body"] = syncv1.Field{Value: body, Clock: writer}
-			entity.Blobs = []syncv1.BlobRef{ref}
-		}
 		rows[key] = entity
 	}
 	return rows, nil
 }
 
 func (r *Root) seedPeerMode(ctx context.Context, tx *sql.Tx, peer *PeerSync, proof syncpeer.OfflineProof) error {
+	if !peer.binding.Trust.Current() {
+		return syncpeer.ErrProtocol
+	}
 	ns := peer.namespace()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=?", ns); err != nil {
+	var occupied bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=?)", ns).Scan(&occupied); err != nil {
 		return err
+	}
+	if occupied {
+		binding, err := readPeerBinding(ctx, tx, r.spaceID)
+		if err != nil {
+			return err
+		}
+		if binding == nil || binding.Trust.Scope != peer.binding.Trust.Scope || !bytes.Equal(binding.Local.Signature, peer.binding.Local.Signature) {
+			return ErrConflict
+		}
+		return nil
 	}
 	rows, err := r.captureSyncSeed(ctx, tx, peer.binding.Trust.ModeEpoch)
 	if err != nil {
@@ -225,9 +162,6 @@ func (peer *PeerSync) writeBasis(ctx context.Context, tx *sql.Tx, base *peerBasi
 		if err := peerPut(ctx, tx, peer.namespace(), "base", id, row); err != nil {
 			return err
 		}
-		if err := peerPut(ctx, tx, peer.namespace(), "entity", id, row); err != nil {
-			return err
-		}
 		if err := writeSyncEntity(ctx, tx, row); err != nil {
 			return err
 		}
@@ -236,11 +170,7 @@ func (peer *PeerSync) writeBasis(ctx context.Context, tx *sql.Tx, base *peerBasi
 				return err
 			}
 		}
-		if note, ok := base.notes[key]; ok {
-			if err := peerPut(ctx, tx, peer.namespace(), "note", key.ID, syncpeer.TextResult{Body: note.Body, Heads: []string{note.ID}}); err != nil {
-				return err
-			}
-		}
+
 	}
 	return nil
 }

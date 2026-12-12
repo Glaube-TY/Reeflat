@@ -196,7 +196,7 @@ func (h *Host) refresh(ctx context.Context, records []*storage.PluginInstallatio
 	for _, record := range records {
 		activate(record.Key())
 	}
-	return ctx.Err()
+	return h.root.ReplayTransactions(ctx)
 }
 func (h *Host) refreshAfterMutation(ctx context.Context, changed string) error {
 	defer h.background.invalidate(nil)

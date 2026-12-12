@@ -154,7 +154,7 @@ func (h *Host) prepareModePeer(ctx context.Context, plan *storage.SyncSwitchPlan
 		return err
 	}
 	claims := proof.Claims()
-	trust := syncpeer.Trust{Scope: syncpeer.Scope{SpaceID: h.root.SpaceID(), ModeEpoch: plan.ID, StrictBalances: request.StrictBalances},
+	trust := syncpeer.Trust{Scope: syncpeer.Scope{SpaceID: h.root.SpaceID(), ModeEpoch: plan.ID, Protocol: syncpeer.ProtocolVersion},
 		AccountID: claims.AccountID, Issuer: claims.Issuer, EntitlementKey: proof.TrustedKey(), Administrator: public}
 	member, err := newRelayMember(trust, h.root.DeviceID(), public)
 	if err != nil {

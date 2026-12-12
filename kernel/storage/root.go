@@ -59,6 +59,7 @@ type Root struct {
 	spaceID       string
 	localDeviceID string
 	sharedRows    map[string]sharedRowAdapter
+	projection    atomic.Pointer[ProjectionContract]
 	nativeSecrets platform.SecretProtector
 	joinIdentity  *spaceJoinPlan
 

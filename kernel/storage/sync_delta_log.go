@@ -153,6 +153,13 @@ func (r *Root) CompactSync(ctx context.Context, epoch string, now time.Time) err
 	if visible != latest || visible == floor {
 		return finish()
 	}
+	var signedHistory bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*')").Scan(&signedHistory); err != nil {
+		return err
+	}
+	if signedHistory {
+		return finish()
+	}
 	var oldEnough bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hub_sync_log WHERE server_seq>? AND created_at<=?)", floor, now.Add(-30*24*time.Hour).Unix()).Scan(&oldEnough); err != nil {
 		return err

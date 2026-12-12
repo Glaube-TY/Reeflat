@@ -1,31 +1,17 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"maps"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/syncpeer"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
-
-type peerProjection struct {
-	key        string
-	operations []syncpeer.Operation
-	logical    syncpeer.Projection
-	deferred   string
-	files      []peerFile
-	previous   map[syncv1.EntityKey]syncv1.Entity
-}
 
 func peerEntityKey(key syncv1.EntityKey) string { return key.Wire() + ":" + key.ID }
 
@@ -57,21 +43,6 @@ func (peer *PeerSync) blobLocation(ctx context.Context, ref syncv1.BlobRef) (str
 		return "", ErrExternal
 	}
 	return "files/" + relative, nil
-}
-
-func (peer *PeerSync) readBlob(ctx context.Context, ref syncv1.BlobRef) ([]byte, error) {
-	location, err := peer.blobLocation(ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-	body, err := peer.root.read(location, int64(ref.Bytes))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) != int64(ref.Bytes) || digest(body) != ref.SHA256 {
-		return nil, ErrExternal
-	}
-	return body, nil
 }
 
 func (peer *PeerSync) retainOutgoing(ctx context.Context, refs []syncv1.BlobRef) error {
@@ -141,339 +112,101 @@ func (peer *PeerSync) PutBlob(ctx context.Context, ref syncv1.BlobRef, source io
 	return peer.retry(ctx)
 }
 
+func (peer *PeerSync) recordProjectionState(ctx context.Context, tx *sql.Tx, op syncpeer.Operation, state string) error {
+	id := op.ID()
+	decision := syncpeer.Decision{Operation: id, Writer: op.Writer, RequestID: op.RequestID, State: "waiting", Code: state}
+	if state == "applied" || state == "conflict" || state == "invalid" {
+		decision.State = "needs_attention"
+		if state == "applied" {
+			decision.State, decision.Code = "accepted", ""
+		}
+		if err := peerRemove(ctx, tx, peer.namespace(), "waiting", id); err != nil {
+			return err
+		}
+	} else if err := peerPut(ctx, tx, peer.namespace(), "waiting", id, true); err != nil {
+		return err
+	}
+	return peerPut(ctx, tx, peer.namespace(), "decision", id, decision)
+}
+
 func (peer *PeerSync) retry(ctx context.Context) error {
 	waiting, err := peerRows(ctx, peer.root.db["state"], peer.namespace(), "waiting")
 	if err != nil {
 		return err
 	}
-	if len(waiting) == 0 {
-		return peer.flush(ctx)
-	}
-	retry := make([]string, 0, len(waiting))
-	for _, row := range waiting {
-		retry = append(retry, row.Key)
-	}
-	generation := peer.root.StateGeneration()
-	plans, err := peer.plan(ctx, nil, retry, nil)
-	if err != nil {
-		return err
-	}
-	if err := peer.commit(ctx, func(tx *sql.Tx) error {
-		if peer.root.stateGeneration != generation {
-			return ErrConflict
+	for len(waiting) > 0 {
+		remaining := waiting[:0]
+		for _, row := range waiting {
+			operation, err := peer.operation(ctx, row.Key)
+			if err != nil {
+				return err
+			}
+			resolved, err := peer.materialize(ctx, operation)
+			if err != nil {
+				return err
+			}
+			if !resolved {
+				remaining = append(remaining, row)
+			}
 		}
-		return peer.commitPlans(ctx, tx, peer.binding.Trust.ModeEpoch, plans)
-	}); err != nil {
-		return err
+		if len(remaining) == len(waiting) {
+			break
+		}
+		waiting = remaining
 	}
 	return peer.flush(ctx)
 }
 
-func (peer *PeerSync) project(ctx context.Context, group []syncpeer.Operation, basis *peerBasis) (peerProjection, error) {
-	plan := peerProjection{operations: group, previous: map[syncv1.EntityKey]syncv1.Entity{}}
-	if len(group) == 0 {
-		return plan, ErrIncompatible
-	}
-	ids := make([]string, 0, len(group))
-	keys := map[syncv1.EntityKey]bool{}
-	for _, operation := range group {
-		ids = append(ids, operation.ID())
-		if clear := operation.Unit.WorkspaceClear; clear != nil {
-			for _, panel := range clear.Panels {
-				keys[syncv1.EntityKey{Domain: "platform", Type: "workspace-panel", ID: panel.PanelID}] = true
-			}
-		}
-		for _, change := range operation.Unit.Changes {
-			keys[change.EntityKey] = true
-		}
-	}
-	slices.Sort(ids)
-	plan.key = ids[0]
-	var err error
-	if basis == nil {
-		basis, err = peer.loadBasis(ctx)
-		if err != nil {
-			return plan, err
-		}
-	}
-	baseline, textRoots := basis.forOperations(group)
-	plan.logical, err = syncpeer.Reduce(ctx, peer.binding.Trust.Scope, group, syncpeer.Rules{
-		ReadBlob:   func(ref syncv1.BlobRef) ([]byte, error) { return peer.readBlob(ctx, ref) },
-		HasBlob:    func(ref syncv1.BlobRef) error { _, err := peer.blobLocation(ctx, ref); return err },
-		Accounting: func(rows map[syncv1.EntityKey]syncv1.Entity) error { return peer.checkLedger(ctx, rows) },
-		Baseline:   baseline, TextRoots: textRoots,
-	})
-	if errors.Is(err, syncpeer.ErrWaiting) || errors.Is(err, syncv1.ErrMarkdownLimit) || errors.Is(err, context.DeadlineExceeded) {
-		plan.deferred = syncpeer.ErrWaiting.Error()
-		return plan, nil
-	}
-	if errors.Is(err, syncpeer.ErrInvalid) {
-		plan.deferred = syncpeer.ErrInvalid.Error()
-		return plan, nil
-	}
-	if err != nil {
-		return plan, err
-	}
-	if slices.ContainsFunc(plan.logical.Decisions, func(result syncpeer.Decision) bool { return result.State == "waiting" }) {
-		plan.deferred = syncpeer.ErrWaiting.Error()
-		return plan, nil
-	}
-	for key := range keys {
-		var state syncv1.Entity
-		found, err := peerGet(ctx, peer.root.db["state"], peer.namespace(), "entity", peerEntityKey(key), &state)
-		if err != nil {
-			return plan, err
-		}
-		if found {
-			plan.previous[key] = state
-		}
-	}
-	for _, key := range slices.SortedFunc(maps.Keys(keys), syncpeer.EntityOrder) {
-		if key.Wire() != "platform:managed-file" {
-			continue
-		}
-		optimistic, err := peer.pendingNote(ctx, key, group)
-		if err != nil {
-			return plan, err
-		}
-		if optimistic {
-			continue
-		}
-		entity, exists := plan.logical.Entities[key]
-		if !exists {
-			entity, exists = plan.previous[key]
-			entity.Deleted = true
-			if !exists {
-				for _, operation := range group {
-					for _, change := range operation.Unit.Changes {
-						if change.EntityKey != key {
-							continue
-						}
-						owner := change.Fields["moduleKey"]
-						if len(owner.Value) == 0 {
-							continue
-						}
-						entity = syncv1.Entity{EntityKey: key, Deleted: true, Fields: map[string]syncv1.Field{"moduleKey": {Value: owner.Value, Clock: operation.Clock(operation.Writer)}}}
-						exists = true
-					}
-				}
-			}
-		}
-		if !exists {
-			continue
-		}
-		file, err := peer.prepareFile(ctx, entity, plan.logical)
-		if errors.Is(err, syncpeer.ErrWaiting) {
-			plan.deferred = syncpeer.ErrWaiting.Error()
-			return plan, nil
-		}
-		if errors.Is(err, syncpeer.ErrConstraint) {
-			plan.deferred = syncpeer.ErrConstraint.Error()
-			return plan, nil
-		}
-		if err != nil {
-			return plan, err
-		}
-		if file != nil {
-			plan.files = append(plan.files, *file)
-		}
-	}
-	maps.DeleteFunc(plan.logical.Entities, func(key syncv1.EntityKey, row syncv1.Entity) bool { return !keys[key] })
-	return plan, nil
-}
-
-func (peer *PeerSync) pendingNote(ctx context.Context, key syncv1.EntityKey, group []syncpeer.Operation) (bool, error) {
-	var draft syncpeer.TextResult
-	found, err := peerGet(ctx, peer.root.db["state"], peer.namespace(), peer.binding.draftNoteKind(), key.ID, &draft)
-	if err != nil || !found {
-		return false, err
-	}
-	if len(draft.Heads) != 1 {
-		return false, ErrIncompatible
-	}
-	for _, op := range group {
-		if _, ok := op.Text[key.ID]; !ok {
-			continue
-		}
-		for _, change := range op.Unit.Changes {
-			if change.EntityKey != key {
-				continue
-			}
-			branch, err := syncpeer.Branch(peer.binding.Trust.Scope, op.Writer, op.Mutation, change)
-			if err != nil {
-				return false, err
-			}
-			if branch.ID == draft.Heads[0] {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
-}
-
-func peerEqualRows(a, b syncv1.Entity) bool {
-	left, _ := json.Marshal(a)
-	right, _ := json.Marshal(b)
-	return bytes.Equal(left, right)
-}
-
-func peerFileRow(row syncv1.Entity) bool {
-	switch row.Wire() {
-	case "platform:managed-file", "platform:managed-file-version", "platform:file-object":
-		return true
-	case "platform:entity-ownership":
-		switch string(row.Fields["entityTypeKey"].Value) {
-		case "\"managed-file\"", "\"managed-file-version\"", "\"file-object\"":
-			return true
-		}
-	}
-	return false
-}
-
-func (peer *PeerSync) commitPlans(ctx context.Context, tx *sql.Tx, request string, plans []peerProjection) error {
-	if len(plans) == 0 {
-		return nil
-	}
+func (peer *PeerSync) materialize(ctx context.Context, op syncpeer.Operation) (bool, error) {
 	r := peer.root
-	namespace := peer.namespace()
-	advanced := map[string]bool{}
-	var changes []syncv1.CommittedChange
-	for _, plan := range plans {
-		for _, operation := range plan.operations {
-			if err := peerRemove(ctx, tx, namespace, "waiting", operation.ID()); err != nil {
-				return err
-			}
-		}
-		if plan.deferred != "" {
-			for _, op := range plan.operations {
-				id := op.ID()
-				var previous syncpeer.Decision
-				found, err := peerGet(ctx, tx, namespace, "decision", id, &previous)
-				if err != nil {
-					return err
-				}
-				if found && previous.State != "waiting" {
-					continue
-				}
-				state := "waiting"
-				if plan.deferred == syncpeer.ErrInvalid.Error() || plan.deferred == syncpeer.ErrConstraint.Error() {
-					state = "needs_attention"
-				}
-				if err := peerPut(ctx, tx, namespace, "decision", id, syncpeer.Decision{Operation: id, Writer: op.Writer, RequestID: op.RequestID, State: state, Code: plan.deferred}); err != nil {
-					return err
-				}
-			}
-			if err := peerPut(ctx, tx, namespace, "waiting", plan.key, true); err != nil {
-				return err
-			}
-			continue
-		}
-		for _, decision := range plan.logical.Decisions {
-			if err := peerPut(ctx, tx, namespace, "decision", decision.Operation, decision); err != nil {
-				return err
-			}
-		}
-		rows := plan.logical.Rows()
-		slices.SortStableFunc(rows, func(a, b syncv1.Entity) int { return syncRowRank(a.Wire()) - syncRowRank(b.Wire()) })
-		var validated []syncv1.CommittedChange
-		for _, row := range rows {
-			if peerEqualRows(row, plan.previous[row.EntityKey]) {
-				continue
-			}
-			if err := peerPut(ctx, tx, namespace, "entity", peerEntityKey(row.EntityKey), row); err != nil {
-				return err
-			}
-			if peerFileRow(row) {
-				continue
-			}
-			adapter, ok := r.sharedRows[row.Wire()]
-			if !ok || adapter.table == "shared_state_schema_identity" {
-				return syncpeer.ErrInvalid
-			}
-			if err := r.installSyncEntity(ctx, tx, adapter, row, "upsert", syncv1.Peer{}); err != nil {
-				return fmt.Errorf("peer projection %s: %w", row.Wire(), err)
-			}
-			if err := writeSyncEntity(ctx, tx, row); err != nil {
-				return err
-			}
-			advanced[row.Domain] = true
-			change := syncv1.CommittedChange{Entity: row, Op: "upsert"}
-			changes = append(changes, change)
-			validated = append(validated, change)
-		}
-		for key, old := range plan.previous {
-			if _, ok := plan.logical.Entities[key]; ok {
-				continue
-			}
-			if err := peerRemove(ctx, tx, namespace, "entity", peerEntityKey(key)); err != nil {
-				return err
-			}
-			if peerFileRow(old) {
-				continue
-			}
-			if old.Wire() == "platform:entity-ownership" {
-				continue
-			}
-			adapter := r.sharedRows[key.Wire()]
-			if slices.ContainsFunc(adapter.columns, func(column rowColumn) bool { return column.name == "deleted_at" }) {
-				var stamp syncv1.Stamp
-				for _, field := range old.Fields {
-					if field.Clock.After(stamp) {
-						stamp = field.Clock
-					}
-				}
-				old.Deleted, old.Tombstone = true, &stamp
-				if err := r.installSyncEntity(ctx, tx, adapter, old, "delete", syncv1.Peer{}); err != nil {
-					return err
-				}
-				if err := writeSyncEntity(ctx, tx, old); err != nil {
-					return err
-				}
-				advanced[old.Domain] = true
-				changes = append(changes, syncv1.CommittedChange{Entity: old, Op: "delete"})
-			}
-		}
-		for id, note := range plan.logical.Notes {
-			if err := peerPut(ctx, tx, namespace, "note", id, note); err != nil {
-				return err
-			}
-			if note.Body != nil {
-				if err := peerPut(ctx, tx, namespace, "blob", note.Body.SHA256, *note.Body); err != nil {
-					return err
-				}
-			}
-		}
-		for _, file := range plan.files {
-			change, err := peer.applyFile(ctx, tx, file)
-			if err != nil {
-				return err
-			}
-			changes = append(changes, change)
-			advanced["platform"] = true
-		}
-		var inputs []syncv1.Change
-		for _, op := range plan.operations {
-			inputs = append(inputs, op.Unit.Changes...)
-		}
-		if err := r.validateSyncUnit(ctx, tx, syncv1.Unit{Changes: inputs}, validated); err != nil {
-			return fmt.Errorf("peer projection validation: %w", err)
-		}
+	if !r.projectionAvailable(transactionOwner(op.Unit)) {
+		return false, nil
 	}
-	if len(changes) == 0 {
-		return nil
+	source := syncv1.Peer{DeviceID: op.Writer, Epoch: peer.binding.Trust.ModeEpoch}
+	if err := r.stageSyncFileObjects(ctx, syncv1.Batch{Epoch: source.Epoch, Units: []syncv1.Unit{op.Unit}}); err != nil {
+		if !errors.Is(err, ErrForbidden) && !errors.Is(err, ErrTypedRow) {
+			return false, err
+		}
+		return true, peer.commit(ctx, func(tx *sql.Tx) error {
+			if err := r.markTransaction(ctx, tx, op.Unit.Transaction.ID, "invalid"); err != nil {
+				return err
+			}
+			return peer.recordProjectionState(ctx, tx, op, "invalid")
+		})
 	}
-	if err := r.observeSyncStamps(ctx, tx, peer.binding.Trust.ModeEpoch, []syncv1.CommittedUnit{{Changes: changes}}); err != nil {
-		return err
-	}
-	if err := advanceQueryDomains(ctx, tx, advanced); err != nil {
-		return err
-	}
-	if slices.ContainsFunc(changes, func(change syncv1.CommittedChange) bool { return change.Wire() == "platform:managed-file" }) {
-		if err := bumpFileQueryRevision(ctx, tx); err != nil {
+	var resolved bool
+	err := peer.commit(ctx, func(tx *sql.Tx) error {
+		projected, _, domains, files, err := r.projectTransaction(ctx, tx, source, op.RequestID, op.Unit)
+		if err != nil {
 			return err
 		}
-	}
-	return peerPut(ctx, tx, namespace, "publication", request, syncv1.Entry{RequestID: request, Units: []syncv1.CommittedUnit{{Changes: changes}}})
+		var record transactionRecord
+		found, err := graphValue(ctx, tx, "v2tx:"+op.Unit.Transaction.ID, &record)
+		if err != nil || !found {
+			return errors.Join(ErrIncompatible, err)
+		}
+		if err := peer.recordProjectionState(ctx, tx, op, record.State); err != nil {
+			return err
+		}
+		resolved = record.State != "waiting"
+		if record.State != "applied" {
+			return nil
+		}
+		entry := syncv1.Entry{RequestID: op.RequestID, WriterID: op.Writer, Units: []syncv1.CommittedUnit{projected}}
+		if err := r.observeSyncStamps(ctx, tx, source.Epoch, entry.Units); err != nil {
+			return err
+		}
+		if err := advanceQueryDomains(ctx, tx, domains); err != nil {
+			return err
+		}
+		if files {
+			if err := bumpFileQueryRevision(ctx, tx); err != nil {
+				return err
+			}
+		}
+		return peerPut(ctx, tx, peer.namespace(), "publication", op.ID(), entry)
+	})
+	return resolved, err
 }
 
 func (peer *PeerSync) flush(ctx context.Context) error {
@@ -527,22 +260,3 @@ func (peer *PeerSync) Decision(ctx context.Context, writer, request string) (syn
 	}
 	return result, err
 }
-
-func (peer *PeerSync) Note(ctx context.Context, fileID string) (syncpeer.TextResult, error) {
-	var result syncpeer.TextResult
-	found, err := peerGet(ctx, peer.root.db["state"], peer.namespace(), "note", fileID, &result)
-	if err == nil && !found {
-		err = ErrNotFound
-	}
-	return result, err
-}
-
-func peerJSONField[T any](row syncv1.Entity, key string) (T, error) {
-	var value T
-	if json.Unmarshal(row.Fields[key].Value, &value) != nil {
-		return value, syncpeer.ErrInvalid
-	}
-	return value, nil
-}
-
-func peerPathKind(path string) string { kind, _, _ := strings.Cut(path, "/"); return kind }

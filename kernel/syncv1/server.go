@@ -22,18 +22,36 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
+type MaintenancePosition struct {
+	DecisionID   string `json:"decisionId,omitempty"`
+	SealHash     string `json:"sealHash,omitempty"`
+	PositionHash string `json:"positionHash,omitempty"`
+	Ready        bool   `json:"ready"`
+	RequestID    string `json:"requestId,omitempty"`
+	RequestHash  string `json:"requestHash,omitempty"`
+}
+
+type MaintenanceSeal struct {
+	DecisionID string   `json:"decisionId"`
+	SealSeq    Sequence `json:"sealSeq"`
+	SealHash   string   `json:"sealHash"`
+	Stage      string   `json:"stage"`
+	Receipt    *Receipt `json:"receipt,omitempty"`
+}
+
 type Handshake struct {
-	Protocol        int            `json:"protocol"`
-	SpaceID         string         `json:"spaceId"`
-	DeviceID        string         `json:"deviceId"`
-	Platform        string         `json:"platform,omitempty"`
-	Epoch           *string        `json:"epoch"`
-	AfterSeq        Sequence       `json:"afterSeq"`
-	Domains         map[string]int `json:"domains"`
-	Entitlement     string         `json:"entitlement"`
-	Nonce           string         `json:"nonce"`
-	DevicePublicKey string         `json:"devicePublicKey,omitempty"`
-	DeviceSignature string         `json:"deviceSignature"`
+	Protocol        int                  `json:"protocol"`
+	SpaceID         string               `json:"spaceId"`
+	DeviceID        string               `json:"deviceId"`
+	Platform        string               `json:"platform,omitempty"`
+	Epoch           *string              `json:"epoch"`
+	AfterSeq        Sequence             `json:"afterSeq"`
+	Domains         map[string]int       `json:"domains"`
+	Position        *MaintenancePosition `json:"position,omitempty"`
+	Entitlement     string               `json:"entitlement"`
+	Nonce           string               `json:"nonce"`
+	DevicePublicKey string               `json:"devicePublicKey,omitempty"`
+	DeviceSignature string               `json:"deviceSignature"`
 }
 
 func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
@@ -46,18 +64,23 @@ func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
 	if err := contract.Decode(source, &fields); err != nil {
 		return nil, err
 	}
-	return contract.CanonicalJSON(map[string]any{"nasPublicKey": serverKey, "handshake": fields})
+	message, err := contract.CanonicalJSON(map[string]any{"nasPublicKey": serverKey, "handshake": fields})
+	if err != nil || request.Protocol != CurrentProtocol {
+		return message, err
+	}
+	return append([]byte("reeflat-sync-v2-handshake\n"), message...), nil
 }
 
 type Welcome struct {
 	Watermark
-	Protocol         int            `json:"protocol"`
-	SpaceID          string         `json:"spaceId"`
-	ServerTimeMs     Sequence       `json:"serverTimeMs"`
-	Domains          map[string]int `json:"domains"`
-	Lease            string         `json:"lease"`
-	LeaseExpiresAtMs Sequence       `json:"leaseExpiresAtMs"`
-	BaselineRequired bool           `json:"baselineRequired"`
+	Protocol         int             `json:"protocol"`
+	SpaceID          string          `json:"spaceId"`
+	ServerTimeMs     Sequence        `json:"serverTimeMs"`
+	Domains          map[string]int  `json:"domains"`
+	Lease            string          `json:"lease"`
+	LeaseExpiresAtMs Sequence        `json:"leaseExpiresAtMs"`
+	BaselineRequired bool            `json:"baselineRequired"`
+	Maintenance      MaintenanceSeal `json:"maintenance"`
 }
 type Trust struct {
 	AccountID, SpaceID, Epoch, ServerKey, Issuer string
@@ -79,6 +102,7 @@ type Peer struct {
 	Domains                     map[string]int
 }
 type Backend interface {
+	SealSyncMember(context.Context, string, string, string, Sequence, *MaintenancePosition, bool) (MaintenanceSeal, error)
 	AdmitSyncMember(context.Context, string, string, ApprovalCandidate) (Member, error)
 	RecordSyncMemberPlatform(context.Context, string, string, string, string) error
 	SyncWatermark(context.Context, string) (Watermark, error)
@@ -109,6 +133,7 @@ func NewServer(backend Backend, trust func(context.Context) (Trust, error), memb
 
 var ErrMemberUnapproved = errors.New("membership_required")
 var ErrMemberRevoked = errors.New("device_revoked")
+var ErrMemberRetired = errors.New("device_retired")
 
 func (s *Server) Notify() {
 	s.wakeMu.Lock()
@@ -124,6 +149,7 @@ func (s *Server) notified() <-chan struct{} {
 }
 
 type lease struct {
+	ReadOnly   bool           `json:"readOnly"`
 	AccountID  string         `json:"accountId"`
 	SpaceID    string         `json:"spaceId"`
 	Epoch      string         `json:"epoch"`
@@ -180,6 +206,9 @@ func (s *Server) authorize(ctx context.Context, header string, now time.Time) (l
 		return grant, &ProtocolError{Status: 403, Code: "scope_denied"}
 	}
 	member, err := s.ReadMember(ctx, grant.DeviceID)
+	if errors.Is(err, ErrMemberRetired) {
+		return grant, &ProtocolError{Status: http.StatusForbidden, Code: "device_retired"}
+	}
 	if err != nil || member.Generation != grant.Generation || len(member.PublicKey) != ed25519.PublicKeySize {
 		return grant, &ProtocolError{Status: 403, Code: "device_revoked"}
 	}
@@ -224,7 +253,11 @@ func writeError(w http.ResponseWriter, err error) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	endpoint, ok := strings.CutPrefix(r.URL.Path, Prefix+"/")
+	if r.URL.Path == Prefix || strings.HasPrefix(r.URL.Path, Prefix+"/") {
+		writeError(w, &ProtocolError{Status: http.StatusUpgradeRequired, Code: "protocol_version"})
+		return
+	}
+	endpoint, ok := strings.CutPrefix(r.URL.Path, CurrentPrefix+"/")
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -244,6 +277,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	grant, err := s.authorize(r.Context(), r.Header.Get("Authorization"), time.Now())
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+	if grant.ReadOnly && r.Method != http.MethodGet {
+		writeError(w, &ProtocolError{Status: http.StatusLocked, Code: "sync_switch_pending", Retryable: true})
 		return
 	}
 	peer := Peer{DeviceID: grant.DeviceID, Epoch: grant.Epoch, Generation: grant.Generation, Expires: grant.Expires, Domains: grant.Domains}
@@ -330,7 +367,7 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 		probe.Epoch != nil && !contract.IsID(*probe.Epoch) {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
-	if probe.Protocol != 1 {
+	if probe.Protocol != CurrentProtocol {
 		return &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	if r.TLS == nil {
@@ -353,6 +390,9 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 		return &ProtocolError{Status: 401, Code: "unauthenticated"}
 	}
 	member, err := s.ReadMember(ctx, probe.DeviceID)
+	if errors.Is(err, ErrMemberRetired) {
+		return &ProtocolError{Status: http.StatusForbidden, Code: "device_retired"}
+	}
 	if errors.Is(err, ErrMemberRevoked) {
 		return &ProtocolError{Status: 403, Code: "device_revoked"}
 	}
@@ -368,7 +408,7 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 	if err := s.consumeSpaceJoinNonce(probe.Nonce, now, time.Unix(claims.IssuedAt+120, 0)); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, SpaceJoinTarget{Protocol: 1, SpaceID: trust.SpaceID, Epoch: trust.Epoch})
+	writeJSON(w, http.StatusOK, SpaceJoinTarget{Protocol: CurrentProtocol, SpaceID: trust.SpaceID, Epoch: trust.Epoch})
 	return nil
 }
 
@@ -406,7 +446,7 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 	if request.Platform != "" && !contract.PluginKey(request.Platform) {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
-	if request.Protocol != 1 {
+	if request.Protocol != CurrentProtocol {
 		return &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	for key, version := range request.Domains {
@@ -430,6 +470,10 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 		return &ProtocolError{Status: 403, Code: "membership_required"}
 	}
 	member, err := s.ReadMember(ctx, request.DeviceID)
+	retired := errors.Is(err, ErrMemberRetired)
+	if retired {
+		err = nil
+	}
 	if errors.Is(err, ErrMemberRevoked) {
 		return &ProtocolError{Status: 403, Code: "device_revoked"}
 	}
@@ -459,10 +503,17 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 			return err
 		}
 	}
-	if request.Platform != "" && request.Platform != member.Platform {
+	if !retired && request.Platform != "" && request.Platform != member.Platform {
 		if err := s.Backend.RecordSyncMemberPlatform(ctx, trust.Epoch, request.DeviceID, member.Generation, request.Platform); err != nil {
 			return err
 		}
+	}
+	seal, err := s.Backend.SealSyncMember(ctx, trust.Epoch, request.DeviceID, member.Generation, request.AfterSeq, request.Position, admitting)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return &ProtocolError{Status: http.StatusForbidden, Code: "device_retired"}
 	}
 	mark, err := s.Backend.SyncWatermark(ctx, trust.Epoch)
 	if err != nil {
@@ -476,12 +527,12 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 		}
 	}
 	expires := (claims.IssuedAt + 120) * 1000
-	grant := lease{AccountID: trust.AccountID, SpaceID: trust.SpaceID, Epoch: trust.Epoch, DeviceID: request.DeviceID, Generation: member.Generation, Domains: eligible, Expires: expires}
+	grant := lease{ReadOnly: seal.Stage != "active", AccountID: trust.AccountID, SpaceID: trust.SpaceID, Epoch: trust.Epoch, DeviceID: request.DeviceID, Generation: member.Generation, Domains: eligible, Expires: expires}
 	token, err := s.token("lease", grant)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, Welcome{Watermark: mark, Protocol: 1, SpaceID: trust.SpaceID, ServerTimeMs: Sequence(now.UnixMilli()), Lease: token, LeaseExpiresAtMs: Sequence(expires), Domains: domains, BaselineRequired: request.AfterSeq < mark.FloorSeq})
+	writeJSON(w, http.StatusOK, Welcome{Watermark: mark, Protocol: CurrentProtocol, Maintenance: seal, SpaceID: trust.SpaceID, ServerTimeMs: Sequence(now.UnixMilli()), Lease: token, LeaseExpiresAtMs: Sequence(expires), Domains: domains, BaselineRequired: request.AfterSeq < mark.FloorSeq})
 	return nil
 }
 
