@@ -13,7 +13,7 @@ import (
 
 type ViewNavigation struct {
 	ID          string                `json:"id"`
-	WorkspaceID string                `json:"workspaceId"`
+	WorkspaceID string                `json:"workspaceId,omitempty"`
 	ModuleKey   string                `json:"moduleKey"`
 	ViewKey     string                `json:"viewKey"`
 	Detail      *ViewNavigationDetail `json:"detail,omitempty"`
@@ -24,6 +24,7 @@ type ViewNavigationDetail struct {
 }
 type navigationReply struct {
 	panel  string
+	target *ViewLease
 	failed bool
 }
 type viewNavigation struct {
@@ -41,6 +42,9 @@ func (h *Host) navigationTarget(origin *DialogSurface, target *binding, key, pan
 	var found *ViewLease
 	for _, lease := range h.background.views {
 		s := lease.surface
+		if s.clientID != origin.clientID || s.identity.Mobile() {
+			continue
+		}
 		if s.source == target && s.transport && !s.closed.Load() && (acrossWorkspaces || h.backend == "android" || s.identity.WorkspaceID == origin.identity.WorkspaceID) && s.identity.ViewKey == key && (panel == "" || s.identity.PanelID == panel) {
 			if found == nil || lease.generation < found.generation {
 				found = lease
@@ -98,7 +102,7 @@ func (h *Host) openPublishedSource(ctx context.Context, caller *binding, entry e
 	}
 	var target *ViewLease
 	// Focusing a component always goes through the host, including when it is already mounted.
-	if detail == nil && h.backend != "android" {
+	if detail == nil && !origin.identity.Mobile() && h.backend != "android" {
 		target = h.navigationTarget(origin, entry.publisher, open.ViewKey, "", false)
 	}
 	navigated := false
@@ -137,6 +141,13 @@ func (h *Host) openPublishedSource(ctx context.Context, caller *binding, entry e
 				return nil, errUIUnavailable
 			}
 			navigated = true
+			if origin.identity.Mobile() {
+				target = result.target
+				if target == nil || target.surface.current(ctx) != nil {
+					return nil, storage.ErrUnknown
+				}
+				break
+			}
 			// The application has retained the Panel; wait only for its actual matching native lease.
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
@@ -185,7 +196,11 @@ func (h *Host) openPublishedSource(ctx context.Context, caller *binding, entry e
 			return nil, err
 		}
 	}
-	return broker.CallEffect{Value: map[string]any{"panelId": target.surface.identity.PanelID}, MayWrite: !open.Focus, Current: func(ctx context.Context) error { return errors.Join(current(ctx), target.surface.current(ctx)) }}, nil
+	result := map[string]any{"panelId": target.surface.identity.PanelID}
+	if origin.identity.Mobile() {
+		result = map[string]any{"surfaceId": target.id, "generation": target.generation}
+	}
+	return broker.CallEffect{Value: result, MayWrite: !open.Focus, Current: func(ctx context.Context) error { return errors.Join(current(ctx), target.surface.current(ctx)) }}, nil
 }
 
 func (h *Host) navigationDefinitions() []broker.Definition {
@@ -193,26 +208,41 @@ func (h *Host) navigationDefinitions() []broker.Definition {
 	for _, action := range []string{"claim", "complete"} {
 		definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.views.navigation." + action, DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			var args struct {
-				SurfaceID string `json:"surfaceId"`
-				RequestID string `json:"requestId"`
-				PanelID   string `json:"panelId,omitempty"`
-				Failed    bool   `json:"failed,omitempty"`
+				SurfaceID        string `json:"surfaceId"`
+				RequestID        string `json:"requestId"`
+				PanelID          string `json:"panelId,omitempty"`
+				TargetSurfaceID  string `json:"targetSurfaceId,omitempty"`
+				TargetGeneration int64  `json:"targetGeneration,omitempty"`
+				Failed           bool   `json:"failed,omitempty"`
 			}
 			var fields map[string]json.RawMessage
 			if len(input) > 1024 || contract.Decode(input, &args) != nil || contract.Decode(input, &fields) != nil || !contract.IsID(args.SurfaceID) || !contract.IsID(args.RequestID) {
 				return nil, errors.New("invalid_argument")
 			}
-			if action == "claim" && (args.PanelID != "" || args.Failed || len(fields) != 2) {
+			if fields["surfaceId"] == nil || fields["requestId"] == nil || action == "claim" && len(fields) != 2 {
 				return nil, errors.New("invalid_argument")
 			}
-			if action == "complete" && (len(fields) != 3 || (args.PanelID != "") == args.Failed || args.PanelID != "" && !contract.IsID(args.PanelID) || args.Failed && string(fields["failed"]) != "true") {
-				return nil, errors.New("invalid_argument")
-			}
-			lease, err := h.view(args.SurfaceID)
+			lease, err := h.clientView(ctx, args.SurfaceID)
 			if err != nil {
 				return nil, err
 			}
 			s := lease.surface
+			if action == "complete" {
+				switch {
+				case args.Failed:
+					if len(fields) != 3 || string(fields["failed"]) != "true" {
+						return nil, errors.New("invalid_argument")
+					}
+				case s.identity.Mobile():
+					if len(fields) != 4 || fields["targetSurfaceId"] == nil || fields["targetGeneration"] == nil || !contract.IsID(args.TargetSurfaceID) || args.TargetGeneration < 1 {
+						return nil, errors.New("invalid_argument")
+					}
+				default:
+					if len(fields) != 3 || fields["panelId"] == nil || !contract.IsID(args.PanelID) {
+						return nil, errors.New("invalid_argument")
+					}
+				}
+			}
 			if err := s.current(ctx); err != nil {
 				return nil, err
 			}
@@ -221,6 +251,15 @@ func (h *Host) navigationDefinitions() []broker.Definition {
 			s.mu.Unlock()
 			if n == nil || n.description.ID != args.RequestID || n.current(ctx) != nil {
 				return nil, storage.ErrForbidden
+			}
+			var target *ViewLease
+			if args.TargetSurfaceID != "" {
+				target, err = h.clientView(ctx, args.TargetSurfaceID)
+				if err != nil || target.generation != args.TargetGeneration || target.surface.source != n.target ||
+					target.surface.identity.Mount() != "mobilePrimary" || target.declaration.Key != n.description.ViewKey ||
+					!target.surface.transport || target.surface.current(ctx) != nil {
+					return nil, storage.ErrForbidden
+				}
 			}
 			if args.PanelID != "" {
 				workspace := s.identity.WorkspaceID
@@ -255,7 +294,7 @@ func (h *Host) navigationDefinitions() []broker.Definition {
 					return nil, storage.ErrForbidden
 				}
 				n.completed = true
-				n.done <- navigationReply{args.PanelID, args.Failed}
+				n.done <- navigationReply{panel: args.PanelID, target: target, failed: args.Failed}
 			}
 			if action == "complete" {
 				// This receipt acknowledges the handoff; the waiting call owns its subsequent outcome.

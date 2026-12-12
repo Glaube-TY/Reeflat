@@ -100,7 +100,7 @@ func (p *PluginDeclaration) CompatibilityIssue() string {
 	if issue := CheckAppVersion(CurrentAppVersion(), p.MinAppVersion); issue != "" {
 		return issue
 	}
-	if p.Format != 2 {
+	if p.Format != 3 || p.SDK != 2 {
 		return "unsupported_format"
 	}
 	if p.invalidDataSchema {

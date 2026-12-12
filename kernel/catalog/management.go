@@ -19,6 +19,12 @@ type managedView struct {
 	Environments    *contract.EnvironmentSupport `json:"environments,omitempty"`
 	Key             string                       `json:"key"`
 	Kind            string                       `json:"kind"`
+	Role            string                       `json:"role"`
+	Hosts           []string                     `json:"hosts"`
+	IconKey         string                       `json:"iconKey"`
+	Bento           *contract.PluginBento        `json:"bento,omitempty"`
+	TargetViewKey   string                       `json:"targetViewKey,omitempty"`
+	EntitySourceKey string                       `json:"entitySourceKey,omitempty"`
 	Title           map[string]string            `json:"title"`
 	MaxInstances    *int64                       `json:"maxInstances"`
 	PreferredWidth  float64                      `json:"preferredWidth"`
@@ -26,6 +32,8 @@ type managedView struct {
 }
 type managedPlugin struct {
 	Format                  int                          `json:"format"`
+	SDK                     int                          `json:"sdk"`
+	DefaultViewKey          string                       `json:"defaultViewKey,omitempty"`
 	MinAppVersion           string                       `json:"minAppVersion"`
 	DataSchemaVersion       int64                        `json:"dataSchemaVersion"`
 	StoredDataSchemaVersion int64                        `json:"storedDataSchemaVersion"`
@@ -51,6 +59,8 @@ type managedPlugin struct {
 	RequiredCapabilities    []string                     `json:"requiredCapabilities"`
 	Description             map[string]string            `json:"description,omitempty"`
 	Bundled                 bool                         `json:"bundled"`
+
+	SearchSources []contract.PluginSearchSource `json:"searchSources,omitempty"`
 }
 type managementCursor struct {
 	Kind     string `json:"kind"`
@@ -125,6 +135,7 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		if declaration != nil {
 			row.Kind = declaration.ExtensionKind()
 			row.Format = declaration.Format
+			row.SDK = declaration.SDK
 			row.MinAppVersion = declaration.MinAppVersion
 			row.DataSchemaVersion = declaration.DataSchemaVersion
 			row.Environments = declaration.Environments
@@ -150,8 +161,16 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 				if row.Available {
 					row.Appearance = declaration.Appearance
 				}
+				row.DefaultViewKey = declaration.DefaultViewKey
+				row.SearchSources = declaration.SearchSources
 				for _, view := range declaration.Views {
-					row.Views = append(row.Views, managedView{row.Available && h.supports(ctx, declaration.Environments, view.Environments), view.Environments, view.Key, view.Kind, view.Title, view.MaxInstances, view.PreferredWidth, view.PreferredHeight})
+					row.Views = append(row.Views, managedView{
+						Available:    row.Available && h.supports(ctx, declaration.Environments, view.Environments),
+						Environments: view.Environments, Key: view.Key, Kind: view.Kind, Title: view.Title,
+						Role: view.Role, Hosts: view.Hosts, IconKey: view.IconKey, Bento: view.Bento,
+						TargetViewKey: view.TargetViewKey, EntitySourceKey: view.EntitySourceKey,
+						MaxInstances: view.MaxInstances, PreferredWidth: view.PreferredWidth, PreferredHeight: view.PreferredHeight,
+					})
 				}
 			}
 		} else {

@@ -10,7 +10,7 @@ const sections = {
   'data.json': ['storage', 'collections', 'syncDependencies'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
-  'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources'],
+  'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources', 'searchSources'],
 };
 const defaults = {
   views: [], defaultViewKey: null, maxInstances: null,
@@ -40,6 +40,8 @@ function declarationKeys(items = [], field) {
   return keys;
 }
 
+const validKey = key => typeof key === 'string' && key.length <= 128 && /^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key);
+
 function checkSyncDependencies(manifest) {
   const rules = manifest.syncDependencies;
   if (rules === undefined) return;
@@ -50,7 +52,6 @@ function checkSyncDependencies(manifest) {
   if (manifest.storage?.format !== 1 || !Array.isArray(types) || types.length > 16 ||
       !Array.isArray(manifest.requiredCapabilities) || !manifest.requiredCapabilities.includes('data.own.write')) invalid();
   const entities = new Map();
-  const validKey = key => typeof key === 'string' && key.length <= 128 && /^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key);
   for (const entity of types) {
     if (!validKey(entity?.key) || entities.has(entity.key)) invalid();
     entities.set(entity.key, entity);
@@ -75,6 +76,71 @@ function checkSyncDependencies(manifest) {
     if (identities.has(identity) || (signatures.has(name) && signatures.get(name) !== signature)) invalid();
     identities.add(identity);
     signatures.set(name, signature);
+  }
+}
+
+function validChoices(values, choices) {
+  return Array.isArray(values) && values.length > 0 && values.length <= choices.length &&
+    new Set(values).size === values.length && values.every(value => choices.includes(value));
+}
+
+function validEnvironments(value) {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || !Object.keys(value).length) return false;
+  return Object.entries(value).every(([key, entries]) => {
+    if (key === 'frontends') return validChoices(entries, ['desktop', 'mobile', 'browser-desktop', 'browser-mobile', 'service']);
+    if (key === 'backends') return validChoices(entries, ['windows', 'linux', 'darwin', 'android', 'ios', 'harmony', 'docker']);
+    return key === 'capabilities' && Array.isArray(entries) && entries.length > 0 && entries.length <= 64 &&
+      entries.every(validKey) && new Set(entries).size === entries.length;
+  });
+}
+
+function checkPlacement(manifest) {
+  const {views, defaultViewKey, entitySources = [], searchSources = []} = manifest;
+  const primary = key => views.find(view => view.key === key && view.role === 'primary');
+  const entityTarget = key => entitySources.find(source => source.key === key)?.open?.viewKey;
+  if (views.length > 16 || (views.length ? !primary(defaultViewKey) : defaultViewKey !== null)) {
+    throw new Error('views.json: expected up to 16 views and a primary defaultViewKey');
+  }
+  for (const view of views) {
+    const invalid = () => { throw new Error(`views.json: invalid view "${view.key}"`); };
+    if (!validKey(view.key) || !['web', 'component'].includes(view.kind) || !validKey(view.iconKey) || view.iconKey.length > 64 ||
+        !validEnvironments(view.environments) || Object.keys(view.title ?? {}).length !== 2 ||
+        Object.keys(view).some(key => !['key', 'kind', 'role', 'hosts', 'iconKey', 'title', 'preferredWidth', 'preferredHeight', 'maxInstances',
+          'menus', 'operations', 'environments', 'bento', 'targetViewKey', 'entitySourceKey', 'entry', 'resources'].includes(key)) ||
+        !['en', 'zh'].every(locale => typeof view.title?.[locale] === 'string' && view.title[locale].length > 0 && view.title[locale].length <= 128)) invalid();
+    if (view.kind === 'web' ? !Array.isArray(view.resources) || !view.resources.includes(view.entry) : 'entry' in view || 'resources' in view) invalid();
+    if (view.role === 'primary') {
+      if (!validChoices(view.hosts, ['desktopCanvas', 'mobilePage']) || 'targetViewKey' in view || 'bento' in view || 'entitySourceKey' in view) invalid();
+      continue;
+    }
+    const target = primary(view.targetViewKey);
+    if (view.role !== 'secondary' || !validChoices(view.hosts, ['desktopCanvas', 'mobileBento']) ||
+        !target || !view.hosts.every(host => target.hosts.includes(host === 'mobileBento' ? 'mobilePage' : host)) ||
+        ('entitySourceKey' in view && (!validKey(view.entitySourceKey) || entityTarget(view.entitySourceKey) !== view.targetViewKey))) invalid();
+    if (view.hosts.includes('mobileBento')) {
+      const bento = view.bento;
+      if (!validChoices(bento?.sizes, ['S', 'W']) || !bento.sizes.includes(bento.defaultSize) || Object.keys(bento).length !== 2) invalid();
+    } else if ('bento' in view) invalid();
+  }
+  declarationKeys(entitySources, 'integrations.json: entitySources');
+  for (const entity of entitySources) {
+    if (entity.open === undefined) continue;
+    const target = primary(entity.open?.viewKey);
+    const operation = manifest.operations.find(entry => entry.key === entity.open?.operationKey);
+    if (!target || !operation || ('focus' in entity.open && typeof entity.open.focus !== 'boolean') || (entity.open.focus && target.kind !== 'component') ||
+        Object.keys(entity.open).some(key => !['viewKey', 'operationKey', 'focus'].includes(key)) ||
+        operation.domainOperationKey !== (entity.open.focus ? 'read' : 'write')) throw new Error('integrations.json: invalid entity target');
+  }
+  declarationKeys(searchSources, 'integrations.json: searchSources');
+  if (searchSources.length > 16) throw new Error('integrations.json: too many search sources');
+  for (const source of searchSources) {
+    const operation = manifest.operations.find(entry => entry.key === source.readOperation);
+    if (!validKey(source.key) || !validKey(source.entitySourceKey) || !entityTarget(source.entitySourceKey) ||
+        operation?.domainOperationKey !== 'read' || operation.agent?.staging || !validChoices(source.fields, ['title', 'body']) || !validEnvironments(source.environments) ||
+        Object.keys(source).some(key => !['key', 'readOperation', 'entitySourceKey', 'fields', 'environments'].includes(key))) {
+      throw new Error(`integrations.json: invalid search source "${source.key}"`);
+    }
   }
 }
 
@@ -133,7 +199,7 @@ function checkReferences(manifest) {
 
 export async function readPluginManifest(root) {
   const manifest = await readObject(join(root, 'plugin.json'));
-  if (manifest.format !== 2 || manifest.sdk !== 1) throw new Error('plugin.json: expected format 2 and sdk 1');
+  if (manifest.format !== 3 || manifest.sdk !== 2) throw new Error('plugin.json: expected format 3 and sdk 2');
   if (typeof manifest.minAppVersion !== 'string' || versionPattern.exec(manifest.minAppVersion)?.[0] !== manifest.minAppVersion) {
     throw new Error('plugin.json: expected minAppVersion in x.y.z or x.y.z-rc.N format');
   }
@@ -159,11 +225,12 @@ export async function readPluginManifest(root) {
         manifest[key] = value;
       }
     }
-    checkReferences(manifest);
   }
   for (const [key, value] of Object.entries(defaults)) {
     if (!Object.hasOwn(manifest, key)) manifest[key] = value;
   }
+  checkReferences(manifest);
+  checkPlacement(manifest);
   checkSyncDependencies(manifest);
   return manifest;
 }

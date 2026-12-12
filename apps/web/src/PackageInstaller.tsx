@@ -19,7 +19,7 @@ function readPackage(file:File):Promise<string>{return new Promise((resolve,reje
  reader.onload=()=>{const value=reader.result;if(typeof value!=='string'||!value.includes(';base64,'))reject(Error('unreadable'));else resolve(value.slice(value.indexOf(';base64,')+8));};
  reader.readAsDataURL(file);
 });}
-export function PackageInstaller({ref,locale,onInstalled,busy,setBusy,kind='plugin'}:{ref:Ref<PackagePicker>;locale:'zh'|'en';onInstalled:()=>Promise<void>;busy:boolean;setBusy:(busy:boolean)=>void;kind?:ExtensionKind}){
+export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setBusy,kind='plugin'}:{ref:Ref<PackagePicker>;locale:'zh'|'en';onInstalled:()=>Promise<void>;beforeReplace?:((key:string)=>Promise<boolean>)|null;busy:boolean;setBusy:(busy:boolean)=>void;kind?:ExtensionKind}){
  const picker=useRef<HTMLInputElement>(null),target=useRef(''),sequence=useRef(0),title=useRef<HTMLHeadingElement>(null);
  const [selection,setSelection]=useState<Selection>(),[message,setMessage]=useState<keyof typeof messages|''>('');
  const zh=locale==='zh',reviewId=useId(),suffix=kind==='plugin'?'.reefplugin':kind==='theme'?'.reeftheme':'.reeficon',label=kind==='plugin'?(translate(zh, "workbench.pluginPackage")):kind==='theme'?(translate(zh, "workbench.themePackage")):(translate(zh, "workbench.iconPackage"));
@@ -41,6 +41,7 @@ export function PackageInstaller({ref,locale,onInstalled,busy,setBusy,kind='plug
   if(!selection||busy||selection.blocked||issue)return;setBusy(true);setMessage('');
   const {inspection,packageBase64}=selection;
   try{
+   if(inspection.installed&&beforeReplace&&!await beforeReplace(inspection.key))return;
    const reply=await window.reeflat!.invoke('platform.plugins.install',{kind,packageBase64,key:inspection.key,context:inspection.context,...(inspection.expectedRevision===null?{}:{expectedRevision:inspection.expectedRevision})});
    if(!reply.ok){setSelection({...selection,blocked:true,requestId:reply.id});setMessage(reply.code==='conflict'?'changed':'unconfirmed');return;}
    setSelection(undefined);await onInstalled();setMessage('installed');

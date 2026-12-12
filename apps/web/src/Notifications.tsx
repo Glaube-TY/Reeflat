@@ -203,7 +203,8 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate}:
       current.detail?.operationKey!==route.detail?.operationKey||current.detail?.entityId!==route.detail?.entityId)throw error;
     }
    }
-  }catch{
+  }catch(cause){
+   if(compact&&!(cause instanceof Error&&cause.message==='protected_input'))showCenter.current?.();
    notify(translate(language.current,'workbench.notificationTargetUnavailable'),{key:'reminder-target-unavailable'});
   }
  };

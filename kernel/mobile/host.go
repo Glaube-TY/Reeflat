@@ -16,6 +16,7 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/builtin"
 	"github.com/Glaube-TY/Reeflat/kernel/catalog"
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
@@ -114,7 +115,15 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 }
 
 func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy, initialize bool) (*Host, error) {
-	life, cancel := context.WithCancel(platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend))
+	ctx := platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend)
+	if frontend == "mobile" {
+		client, err := contract.NewID()
+		if err != nil {
+			return nil, err
+		}
+		ctx = catalog.WithViewClient(ctx, client)
+	}
+	life, cancel := context.WithCancel(ctx)
 	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
 	if err := h.open(initialize); err != nil {
 		h.Close()

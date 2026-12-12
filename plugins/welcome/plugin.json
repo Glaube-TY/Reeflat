@@ -1,10 +1,10 @@
 {
   "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
-  "format": 2,
+  "format": 3,
   "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "key": "welcome",
-  "sdk": 1,
+  "sdk": 2,
   "description": {
     "zh": "从这里开始使用 Reeflat，查看工作区、组件和常用操作的入门指引。",
     "en": "Get started with Reeflat, workspaces, components and everyday actions."

@@ -367,6 +367,7 @@ func run() error {
 		}
 		options.CancelSync = catalogHost.CancelSyncTransfers
 		options.CancelEvents = catalogHost.CloseSubscriptions
+		options.CloseViews = catalogHost.CloseViewClient
 		err = listenHTTP(newHTTPServer(options))
 		catalogHost.FinishLaunch(err == nil)
 		return err

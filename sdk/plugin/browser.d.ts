@@ -1,9 +1,9 @@
 import type {JsonValue,Environment,DataFileOptions,DataSaveOptions,ConflictResolution,ConflictResolverOptions} from './index.js';
 export {isConflictError,isUnknownOutcomeError,recoverWriteFailure} from './index.js';
-export type ViewState = {
+export type ViewState = import('./index.js').ViewMount & {
   readonly surfaceId:string;readonly sessionId:string;
-  readonly moduleKey:string;readonly viewKey:string;readonly panelId:string;
-  readonly workspaceId:string;readonly generation:number;readonly state:'active'|'closed';
+  readonly moduleKey:string;readonly viewKey:string;readonly visible:boolean;
+  readonly generation:number;readonly state:'active'|'closed';
   /** Coalesced invalidation hint. Reread through authorized APIs; never use this as a business CAS revision. */
   readonly contentRevision:number;
   readonly iconTransport?:'bridge';

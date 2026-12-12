@@ -3,6 +3,9 @@
     {
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-bookmark",
       "title": {
         "zh": "灵感胶囊",
         "en": "Inspiration Capsule"

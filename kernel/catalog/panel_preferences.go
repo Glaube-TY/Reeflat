@@ -17,10 +17,13 @@ func (h *Host) panelScope(ctx context.Context, panel *storage.DialogIdentity) (*
 	if err := caller.current(ctx); err != nil {
 		return nil, storage.DialogIdentity{}, err
 	}
+	surface, _ := ctx.Value(dialogSurfaceKey{}).(*DialogSurface)
 	if panel != nil {
+		if mobileFrontend(ctx) {
+			return nil, storage.DialogIdentity{}, storage.ErrForbidden
+		}
 		return caller, *panel, nil
 	}
-	surface, _ := ctx.Value(dialogSurfaceKey{}).(*DialogSurface)
 	if surface == nil || surface.source != caller || surface.view == nil {
 		return nil, storage.DialogIdentity{}, errUIUnavailable
 	}

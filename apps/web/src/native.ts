@@ -4,11 +4,11 @@ import type {ApplicationLanguage,LanguagePreference,MessageKey} from '../../../p
 import {OperationError} from '@reeflat/contracts';
 import {mobileHost,mobileInvoke,openMobileLink} from './mobile';
 import {tauriHost,tauriInvoke} from './tauri-host';
-export interface NativeView {entry?:string;resources?:string[];clientCapabilities?:string[];surfaceId:string;sessionId:string;generation:number;contentRevision:number;moduleKey:string;viewKey:string;workspaceId:string;panelId:string;kind:'web'|'component';trustedBuiltin:boolean;readOnly:boolean;state:'active'|'closed'}
-export interface NativeNavigation {surfaceId:string;id:string;workspaceId:string;moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string}}
-export type NativeContextMenu = {workspaceId:string;panelId:string;x:number;y:number;surfaceId?:string;id?:string;closed?:false;items?:{key:string;title:{en:string;zh:string};group:string;disabled:boolean}[]}|{surfaceId:string;id:string;closed:true};
+export interface NativeView {entry?:string;resources?:string[];clientCapabilities?:string[];surfaceId:string;sessionId:string;generation:number;contentRevision:number;moduleKey:string;viewKey:string;mount:'desktop'|'mobilePrimary'|'mobileBento';workspaceId?:string;panelId?:string;cardId?:string;kind:'web'|'component';trustedBuiltin:boolean;readOnly:boolean;state:'active'|'closed'}
+export interface NativeNavigation {surfaceId:string;id:string;workspaceId?:string;moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string}}
+export type NativeContextMenu = {workspaceId?:string;panelId?:string;x:number;y:number;surfaceId?:string;id?:string;closed?:false;items?:{key:string;title:{en:string;zh:string};group:string;disabled:boolean}[]}|{surfaceId:string;id:string;closed:true};
 export type ExtensionKind='plugin'|'theme'|'icons';
-export interface PluginRow extends ExtensionManifest {syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:{available?:boolean;key:string;kind:string;title:{en:string;zh:string};preferredWidth:number;preferredHeight:number;maxInstances:number|null}[]}
+export interface PluginRow extends ExtensionManifest {defaultViewKey?:string;searchSources?:import('../../../sdk/plugin/index.js').SearchSourceDeclaration[];syncError?:string;available?:boolean;environments?:import('../../../sdk/plugin/index.js').EnvironmentSupport;kind:ExtensionKind;description?:{en:string;zh:string};requiredCapabilities:string[];key:string;installationId:string;revision:number;name:{en:string;zh:string};version?:string;installed:boolean;enabled:boolean;bundled:boolean;trustedBuiltin:boolean;registered:boolean;maxInstances:number|null;context:string;configurable:boolean;appearance:{entry:string;resources:string[];icons:Record<string,string>}|null;views:(import('../../../sdk/plugin/index.js').ViewDeclaration&{available?:boolean})[]}
 export interface NotificationPolicy {state:string;enabled:boolean;showPreview:boolean;version:number;enabledAt:number;permissionState?:string;backgroundMode?:'exact'|'inexact'|'while-running';exactAlarmState?:'granted'|'denied'|'not-applicable';backgroundPlanExpired?:boolean}
 export type StartupBehavior='restore-last'|'choose-space';
 export interface WindowPreferences {minimizeToTray:boolean;startupBehavior:StartupBehavior;state:string}
@@ -106,12 +106,44 @@ export function workspaceErrorMessage(code?:string):MessageKey {
 }
 
 export function canAddPanel(row:PluginRow|undefined,panels:{moduleKey:string;viewKey:string}[],viewKey:string):boolean {
- if(!row?.installed||!row.enabled||!row.registered||row.available===false)return false;const view=row.views.find(view=>view.key===viewKey);if(!view||view.available===false)return false;const owned=panels.filter(panel=>panel.moduleKey===row.key);return (row.maxInstances===null||owned.length<row.maxInstances)&&(view.maxInstances===null||owned.filter(panel=>panel.viewKey===viewKey).length<view.maxInstances);
+ if(!row?.installed||!row.enabled||!row.registered||row.available===false)return false;const view=row.views.find(view=>view.key===viewKey);if(!view||view.available===false||!view.hosts.includes('desktopCanvas'))return false;const owned=panels.filter(panel=>panel.moduleKey===row.key);return (row.maxInstances===null||owned.length<row.maxInstances)&&(view.maxInstances===null||owned.filter(panel=>panel.viewKey===viewKey).length<view.maxInstances);
 }
 
-export async function httpInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false):Promise<Reply<T>>{
+const clientHeader='X-Reeflat-View-Client';
+let viewClient:Promise<string>|undefined;
+function accessHeaders():Record<string,string>{
  const token=window.sessionStorage.getItem('reeflat_session_token');
- const res=await fetch('/api/broker',{method:'POST',keepalive:keepalive||operationId==='platform.events.close',headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},body:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})});
+ return token?{Authorization:`Bearer ${token}`}:{};
+}
+async function createViewClient(){
+ const reply=await fetch('/api/views/client',{method:'POST',headers:accessHeaders()});
+ const client=reply.headers.get(clientHeader);
+ if(!reply.ok||!client)throw new OperationError(reply.status===401?'unauthorized':'view_unavailable');
+ return client;
+}
+export async function closeBrowserViews(){
+ const opening=viewClient;
+ viewClient=undefined;
+ if(!opening)return;
+ const client=await opening;
+ await fetch('/api/views/client',{method:'DELETE',keepalive:true,headers:{...accessHeaders(),[clientHeader]:client}});
+}
+export async function httpInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,renew=true):Promise<Reply<T>>{
+ const request=input&&typeof input==='object'?input:null;
+ const opening=operationId==='platform.views.open'&&request&&'mount' in request&&(request.mount==='mobilePrimary'||request.mount==='mobileBento');
+ if(opening)viewClient??=createViewClient();
+ const bound=request&&('surfaceId' in request||opening)?viewClient:undefined;
+ const headers={'Content-Type':'application/json',...accessHeaders()} as Record<string,string>;
+ if(bound){
+  try{headers[clientHeader]=await bound;}
+  catch{if(viewClient===bound)viewClient=undefined;return {ok:false,code:'view_unavailable'};}
+ }
+ const res=await fetch('/api/broker',{method:'POST',keepalive:keepalive||operationId==='platform.events.close',headers,body:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})});
+ if(bound&&res.status===410){
+  if(viewClient===bound)viewClient=undefined;
+  if(opening&&renew)return httpInvoke<T>(operationId,input,keepalive,false);
+  return {ok:false,code:'view_unavailable'};
+ }
  if(!res.ok)return {ok:false,code:res.status===401?'unauthorized':res.status===403?'forbidden':'capability_unavailable'};
  return await res.json() as Reply<T>;
 }

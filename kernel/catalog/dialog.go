@@ -13,6 +13,7 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
@@ -38,6 +39,7 @@ type DialogSurface struct {
 	view       *ViewLease
 	transport  bool
 	frontend   string
+	clientID   string
 	presented  []*DialogContent
 	navigation *viewNavigation
 }
@@ -58,8 +60,13 @@ type DialogContent struct {
 }
 
 func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity storage.DialogIdentity, readOnly bool, present func(*DialogContent)) (*DialogSurface, error) {
-	if !contract.IsID(identity.WorkspaceID) || !contract.IsID(identity.PanelID) || !contract.PluginKey(identity.ViewKey) {
+	if !identity.Valid() {
 		return nil, errors.New("invalid_argument")
+	}
+	frontend := h.environment(ctx).Frontend
+	client := viewClient(ctx)
+	if identity.Mobile() && (client == "" || frontend != "browser-mobile" && (frontend != "mobile" || h.backend != "android")) {
+		return nil, storage.ErrForbidden
 	}
 	h.mu.Lock()
 	source := h.bindings[key]
@@ -67,9 +74,14 @@ func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity sto
 	if source == nil || source.current(ctx) != nil {
 		return nil, errUIUnavailable
 	}
-	declared := identity.ViewKey == "settings" && len(source.declaration.Configuration) > 0
+	declared := !identity.Mobile() && identity.ViewKey == "settings" && len(source.declaration.Configuration) > 0
 	for _, view := range source.declaration.Views {
-		declared = declared || view.Key == identity.ViewKey
+		if view.Key == identity.ViewKey {
+			declared = true
+			if identity.Mobile() && !supportsMount(view, identity.Mount()) {
+				return nil, storage.ErrForbidden
+			}
+		}
 	}
 	if !declared {
 		return nil, errUIUnavailable
@@ -79,7 +91,7 @@ func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity sto
 		return nil, err
 	}
 	life, cancel := context.WithCancel(source.life)
-	surface := &DialogSurface{frontend: h.environment(ctx).Frontend, source: source, identity: identity, readOnly: readOnly, present: present, life: life, cancel: cancel}
+	surface := &DialogSurface{clientID: client, frontend: frontend, source: source, identity: identity, readOnly: readOnly || identity.Mount() == "mobileBento", present: present, life: life, cancel: cancel}
 	attached := false
 	defer func() {
 		if !attached {
@@ -93,6 +105,12 @@ func (h *Host) AttachDialogSurface(ctx context.Context, key string, identity sto
 		return nil, errUIUnavailable
 	}
 	for existing := range hub.surfaces {
+		if identity.Mobile() {
+			if existing.identity == identity && existing.source == source && existing.clientID == client {
+				return nil, storage.ErrConflict
+			}
+			continue
+		}
 		if existing.identity == identity && !(strings.HasPrefix(existing.frontend, "browser-") && strings.HasPrefix(surface.frontend, "browser-")) {
 			return nil, storage.ErrConflict
 		}
@@ -105,10 +123,19 @@ func (surface *DialogSurface) current(ctx context.Context) error {
 	if surface.closed.Load() {
 		return errUIUnavailable
 	}
+	if !surface.ownedBy(ctx) {
+		return storage.ErrForbidden
+	}
 	if err := surface.source.current(ctx); err != nil {
 		return err
 	}
 	if surface.view != nil {
+		if surface.identity.Mobile() {
+			if !surface.source.host.supports(ctx, surface.source.declaration.Environments, surface.view.declaration.Environments) {
+				return errUIUnavailable
+			}
+			return nil
+		}
 		return surface.source.host.root.RequireWorkspacePanel(ctx, surface.source.record.Key(), surface.identity)
 	}
 	return nil
@@ -341,7 +368,8 @@ func (content *DialogContent) process() {
 		content.mu.Unlock()
 		content.finish(result)
 	}()
-	ctx := broker.WithCurrent(context.WithValue(source.life, dialogSurfaceKey{}, content.surface), content.surface.current)
+	ctx := WithViewClient(platform.WithFrontend(source.life, content.surface.frontend), content.surface.clientID)
+	ctx = broker.WithCurrent(context.WithValue(ctx, dialogSurfaceKey{}, content.surface), content.surface.current)
 	ctx = context.WithValue(ctx, dialogDeliveryKey{}, content)
 	snapshot, err := content.retention.Snapshot(ctx)
 	if err != nil {
@@ -404,7 +432,7 @@ func (content *DialogContent) process() {
 	}
 }
 func (surface *DialogSurface) open(ctx context.Context, request json.RawMessage) (any, error) {
-	if surface.present == nil {
+	if surface.present == nil || surface.identity.Mount() == "mobileBento" {
 		return nil, errUIUnavailable
 	}
 	source := surface.source
@@ -525,7 +553,14 @@ func (h *Host) dialogDefinitions() []broker.Definition {
 			if err := surface.current(ctx); err != nil {
 				return nil, err
 			}
-			return map[string]any{"workspaceId": surface.identity.WorkspaceID, "panelId": surface.identity.PanelID, "viewKey": surface.identity.ViewKey}, nil
+			identity := surface.identity
+			result := map[string]any{"mount": identity.Mount(), "viewKey": identity.ViewKey}
+			if !identity.Mobile() {
+				result["workspaceId"], result["panelId"] = identity.WorkspaceID, identity.PanelID
+			} else if identity.CardID() != "" {
+				result["cardId"] = identity.CardID()
+			}
+			return result, nil
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "files.upload.dialog", DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			source, _ := ctx.Value(pluginBindingKey{}).(*binding)

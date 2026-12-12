@@ -107,7 +107,7 @@ func (h *Host) viewMenuDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.view(request.SurfaceID)
+			lease, err := h.clientView(ctx, request.SurfaceID)
 			if err != nil {
 				return nil, err
 			}
@@ -122,7 +122,7 @@ func (h *Host) viewMenuDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil || !contract.IsID(request.ID) || !contract.PluginKey(request.Key) {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.view(request.SurfaceID)
+			lease, err := h.clientView(ctx, request.SurfaceID)
 			if err != nil {
 				return nil, err
 			}
@@ -136,7 +136,7 @@ func (h *Host) viewMenuDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil || !contract.IsID(request.ID) {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.view(request.SurfaceID)
+			lease, err := h.clientView(ctx, request.SurfaceID)
 			if err != nil {
 				return nil, err
 			}

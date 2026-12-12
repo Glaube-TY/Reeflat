@@ -61,7 +61,7 @@ func (h *Host) dialogTransport(ctx context.Context, action string, input json.Ra
 			return nil, errors.New("invalid_argument")
 		}
 	}
-	lease, err := h.view(request.SurfaceID)
+	lease, err := h.clientView(ctx, request.SurfaceID)
 	if err != nil {
 		return nil, err
 	}

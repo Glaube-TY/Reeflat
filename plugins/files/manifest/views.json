@@ -4,6 +4,9 @@
       "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas"],
+      "iconKey": "reeflat-files",
       "title": {
         "en": "Folders",
         "zh": "文件夹"

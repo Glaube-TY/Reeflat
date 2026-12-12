@@ -31,11 +31,12 @@ import {bindPopover,confirm,notify} from '../../../sdk/plugin/ui.js';
 import {SidebarResizeHandle} from '../../../sdk/plugin/sidebar-react.js';
 import type {DataSpaceState,Reply} from './native';
 import './data-spaces.css';
-import {appearanceModeReady,mobileHost,mobileShell,saveMobileAttachment,waitForMobileViewIdle} from './mobile';
+import {appearanceModeReady,mobileHost,mobileShell,saveMobileAttachment} from './mobile';
+import {waitForInlineViewIdle} from './browser-host';
 import {MobileWorkbench,MobilePreferences,type MobileController} from './MobileWorkbench';
 import {useExtensionSession} from './extension-session';
 import {ExtensionSettings} from './ExtensionSettings';
-import {GettingStartedNavigation,PanelDetailNavigation,PanelErrorBoundary,PluginPanel,readPanelCreation,readPanelDetail,type GettingStartedAction,type PanelEntry} from './PluginManager';
+import {GettingStartedNavigation,PanelDetailNavigation,PanelErrorBoundary,PluginPanel,readPanelCreation,readPanelDetail,type GettingStartedAction,viewIdentity,viewSelector,type ViewEntry,type PanelEntry} from './PluginManager';
 import {defaultTheme,Icon,useAppearance} from './appearance';
 import {ViewPresentationContext} from './view-presentation';
 import {restoreTauriPresentation,tauriHost,tauriWorkbenchReady} from './tauri-host';
@@ -385,6 +386,7 @@ function App({space}:{space?:DataSpaceState}) {
   try{await write('platform.workspaces.icons',latest=>({context:latest.context,state:latest.icons.state,key}));setIconDraft(undefined);return true;}catch{return false;}finally{opening.current=false;setBusy(false);}
  };
  const addPanel=async(row:PluginRow,viewKey:string,position?:{x:number;y:number},copy?:PanelLayout)=>{
+  if(mobileShell)throw Error('navigation_unavailable');
   if(opening.current)return;opening.current=true;setBusy(true);
   try{
    if(!canAddPanel(row,workbench?.panels.filter(panel=>panel.workspaceId===workspaceId)??[],viewKey))throw Error('Panel limit or binding changed');
@@ -407,42 +409,58 @@ function App({space}:{space?:DataSpaceState}) {
   const candidates=workbenchRef.current?.panels.filter(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey&&!panel.conflicted)??[];
   return candidates.find(panel=>panel.workspaceId===origin)??candidates[0];
  };
- const showPanelDetail=async(target:PanelEntry,operation:string,input:{id:string},focus:boolean)=>{
-  if(mobileShell){
+ const mobilePrimary=(moduleKey:string,viewKey:string)=>({moduleKey,viewKey,mount:'mobilePrimary' as const});
+ const reachView=async(target:ViewEntry,focus:boolean,handoff=false)=>{
+  if('mount' in target){
    const controller=mobileController.current;
    if(!controller)throw Error('navigation_unavailable');
-   await controller.select(target.panelId);
-   await controller.finishNavigation();
+   await controller.select(viewIdentity(target),handoff);
   }else if(target.workspaceId!==workspaceId){
    await selectWorkspace(target.workspaceId);
    if(workbenchRef.current?.activeWorkspaceId!==target.workspaceId)throw Error('navigation_unavailable');
   }
-  const selector='[data-rf-part=panel][data-panel-id="'+CSS.escape(target.panelId)+'"][data-surface-id]';
+  const selector=viewSelector(target)+'[data-surface-id]';
   const deadline=performance.now()+3000;
   do{
-   const node=document.querySelector<HTMLElement>(selector),surfaceId=node?.dataset.surfaceId;
-   const handle=node&&focus?readPanelDetail(node):undefined;
-   if(surfaceId&&node?.getClientRects().length&&(!focus||handle)){
+   const node=document.querySelector<HTMLElement>(selector),surfaceId=node?.dataset.surfaceId,generation=Number(node?.dataset.viewGeneration);
+   const detail=node&&focus?readPanelDetail(node):undefined;
+   if(surfaceId&&Number.isSafeInteger(generation)&&node?.getClientRects().length&&!node.closest('[inert],[hidden]')&&(!focus||detail)){
     const canvasPanel=node.closest<HTMLElement>('[data-rf-part=canvas-panel]');
     canvasPanel?.scrollIntoView({block:'nearest'});
     canvasPanel?.focus({preventScroll:true});
-    const result=await nativeInvoke<unknown>('platform.views.invoke',{surfaceId,operationId:target.moduleKey+'/'+operation,input});
-    if(!handle)return result;
-    if((result as {id?:string}|null)?.id!==input.id||node.dataset.surfaceId!==surfaceId||readPanelDetail(node)!==handle)throw Error('navigation_unavailable');
-    return handle(operation,input);
+    return {node,surfaceId,generation,detail};
    }
    await new Promise(resolve=>window.setTimeout(resolve,25));
   }while(performance.now()<deadline);
   throw Error('navigation_unavailable');
  };
- const navigationBusy=useRef(false),navigationHandler=useRef<(request:NativeNavigation)=>Promise<void>>(async()=>{});
+ const showPanelDetail=async(target:ViewEntry,operation:string,input:{id:string},focus:boolean,handoff=false)=>{
+  const destination=await reachView(target,focus,handoff),{node,surfaceId,generation,detail}=destination;
+  const result=await nativeInvoke<unknown>('platform.views.invoke',{surfaceId,operationId:target.moduleKey+'/'+operation,input});
+  if(!node.isConnected||node.dataset.surfaceId!==surfaceId||Number(node.dataset.viewGeneration)!==generation||!node.getClientRects().length)throw Error('navigation_unavailable');
+  if(!detail)return {destination,result};
+  if((result as {id?:string}|null)?.id!==input.id||readPanelDetail(node)!==detail)throw Error('navigation_unavailable');
+  return {destination,result:await detail(operation,input)};
+ };
+ const navigationBusy=useRef<boolean|string>(false),navigationHandler=useRef<(request:NativeNavigation)=>Promise<void>>(async()=>{});
  navigationHandler.current=async request=>{
-  const complete=(input:{panelId:string}|{failed:true})=>nativeInvoke('platform.views.navigation.complete',{surfaceId:request.surfaceId,requestId:request.id,...input});
-  if(navigationBusy.current||opening.current||busy||mutationsBlocked||settings||managing||layoutEditing||workspacePane||!mobileShell&&request.workspaceId!==workspaceId){await complete({failed:true}).catch(()=>{});return;}
-  navigationBusy.current=true;
+  const complete=(input:{panelId:string}|{targetSurfaceId:string;targetGeneration:number}|{failed:true})=>nativeInvoke('platform.views.navigation.complete',{surfaceId:request.surfaceId,requestId:request.id,...input});
+  if(navigationBusy.current===request.id)return;
+  if(navigationBusy.current||opening.current||busy||!mobileShell&&mutationsBlocked||settings||managing||layoutEditing||workspacePane||!mobileShell&&request.workspaceId!==workspaceId){await complete({failed:true}).catch(()=>{});return;}
+  navigationBusy.current=request.id;
   try {
+   if(mobileShell){
+    const origin=document.querySelector<HTMLElement>('[data-mobile-view][data-surface-id="'+CSS.escape(request.surfaceId)+'"]');
+    if(!origin?.getClientRects().length||origin.closest('[hidden],[inert]'))throw Error('navigation_unavailable');
+    const target=mobilePrimary(request.moduleKey,request.viewKey);
+    await nativeInvoke('platform.views.navigation.claim',{surfaceId:request.surfaceId,requestId:request.id});
+    const destination=request.detail?(await showPanelDetail(target,request.detail.operationKey,{id:request.detail.entityId},true,true)).destination:await reachView(target,false,true);
+    if(destination.node.dataset.surfaceId!==destination.surfaceId||Number(destination.node.dataset.viewGeneration)!==destination.generation)throw Error('navigation_unavailable');
+    await complete({targetSurfaceId:destination.surfaceId,targetGeneration:destination.generation});
+    return;
+   }
    if(request.detail){
-    const target=findDetailPanel(request.moduleKey,request.viewKey,request.workspaceId);
+    const target=findDetailPanel(request.moduleKey,request.viewKey,workspaceId);
     if(!target){
      notify(translate(zh, "workbench.addTheMainNotesPanelFirst"),{tone:'info',key:'summary-main-required'});
      await complete({failed:true});
@@ -455,36 +473,40 @@ function App({space}:{space?:DataSpaceState}) {
    }
    await nativeInvoke('platform.views.navigation.claim',{surfaceId:request.surfaceId,requestId:request.id});
    const latest=await readWorkbench(),rows=await readPlugins();
-   if(latest.context!==workbench?.context||!mobileShell&&latest.activeWorkspaceId!==request.workspaceId)throw Error('Navigation context changed');
+   if(latest.context!==workbench?.context||latest.activeWorkspaceId!==request.workspaceId)throw Error('Navigation context changed');
    const row=rows.find(row=>row.key===request.moduleKey&&row.enabled&&row.registered);
    if(!row||!row.views.some(view=>view.key===request.viewKey))throw Error('Provider View unavailable');
-   let panel=latest.panels.find(panel=>(mobileShell||panel.workspaceId===request.workspaceId)&&panel.moduleKey===request.moduleKey&&panel.viewKey===request.viewKey);
-   if(!panel){await addPanel(row,request.viewKey);const saved=await readWorkbench();panel=saved.panels.find(panel=>(mobileShell||panel.workspaceId===request.workspaceId)&&panel.moduleKey===request.moduleKey&&panel.viewKey===request.viewKey);}
+   let panel=latest.panels.find(panel=>panel.workspaceId===request.workspaceId&&panel.moduleKey===request.moduleKey&&panel.viewKey===request.viewKey);
+   if(!panel){await addPanel(row,request.viewKey);const saved=await readWorkbench();panel=saved.panels.find(panel=>panel.workspaceId===request.workspaceId&&panel.moduleKey===request.moduleKey&&panel.viewKey===request.viewKey);}
    if(!panel)throw Error('Panel was not retained');
-   if(mobileShell)await mobileController.current?.select(panel.panelId);
    await complete({panelId:panel.panelId});
-   if(mobileShell){if(mobileHost)await waitForMobileViewIdle(request.surfaceId);await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));await mobileController.current?.finishNavigation();}
    const panelId=panel.panelId;
    requestAnimationFrame(()=>{const node=document.querySelector<HTMLElement>('[data-rf-part=canvas-panel][data-panel-id="'+panelId+'"]');node?.scrollIntoView({block:'nearest'});node?.focus({preventScroll:true});});
   }catch{await complete({failed:true}).catch(()=>{});}
-  finally{navigationBusy.current=false;}
+  finally{
+   if(mobileShell){
+    await waitForInlineViewIdle(request.surfaceId);
+    mobileController.current?.finishNavigation();
+   }
+   navigationBusy.current=false;
+  }
  };
  useEffect(()=>window.reeflat!.views.onNavigation(request=>{void navigationHandler.current(request);}),[]);
- const openPanelDetail=async(entry:PanelEntry,viewKey:string,operation:string,input:{id:string},focus=false)=>{
-  if(navigationBusy.current||opening.current||busy||mutationsBlocked||settings||managing||layoutEditing||modalOpen)throw Error('navigation_unavailable');
-  const target=findDetailPanel(entry.moduleKey,viewKey,entry.workspaceId);
+ const openPanelDetail=async(entry:ViewEntry,viewKey:string,operation:string,input:{id:string},focus=false)=>{
+  if(navigationBusy.current||opening.current||busy||!mobileShell&&mutationsBlocked||settings||managing||layoutEditing||modalOpen)throw Error('navigation_unavailable');
+  const target='mount' in entry?mobilePrimary(entry.moduleKey,viewKey):findDetailPanel(entry.moduleKey,viewKey,entry.workspaceId);
   if(!target)throw Error('main_view_required');
   navigationBusy.current=true;
-  try{return await showPanelDetail(target,operation,input,focus);}
+  try{return (await showPanelDetail(target,operation,input,focus)).result;}
   finally{navigationBusy.current=false;}
  };
  const navigateNotification=async(route:NotificationRoute)=>{
-  if(!route.moduleKey||!route.viewKey||!route.detail||navigationBusy.current||opening.current||busy||mutationsBlocked||settings||managing||layoutEditing||modalOpen)throw Error('navigation_unavailable');
+  if(!route.moduleKey||!route.viewKey||!route.detail||navigationBusy.current||opening.current||busy||!mobileShell&&mutationsBlocked||settings||managing||layoutEditing||modalOpen)throw Error('navigation_unavailable');
   const {moduleKey,viewKey,detail}=route;
   navigationBusy.current=true;
   try{
-   let target:PanelEntry|undefined=findDetailPanel(moduleKey,viewKey,workspaceId);
-   if(!target){
+   let target:ViewEntry|undefined=mobileShell?mobilePrimary(moduleKey,viewKey):findDetailPanel(moduleKey,viewKey,workspaceId);
+   if(!target&&!mobileShell){
     const row=records.find(record=>record.key===moduleKey);
     if(!row)throw Error('component_unavailable');
     const panelId=await addPanel(row,viewKey);
@@ -675,7 +697,7 @@ function App({space}:{space?:DataSpaceState}) {
  const toggleSidebar=async()=>{if(!await finishWorkspaceName())return;hideSidebar();if(compact){sidebarEntry.current?.focus({preventScroll:true});return;}await savePreferences({workspaceSidebarVisible:sidebarHidden});if(!sidebarHidden)sidebarEntry.current?.focus({preventScroll:true});};
  const toggleLayoutEditing=async(next=!layoutEditing)=>{if(opening.current||next&&mutationsBlocked||pendingLayout.current?.items[0]?.before.workspaceId===workspaceId||!await finishWorkspaceName()||!await prepareRetire(workbench?.panels.filter(panel=>panel.workspaceId===workspaceId).map(panel=>panel.panelId)??[]))return;setSelectedPanel('');setLayoutEditing(next);};
  const gettingStarted=async(action:GettingStartedAction)=>{
-  if(opening.current||busy||mutationsBlocked||navigationBusy.current)return;
+  if(opening.current||busy||!mobileShell&&mutationsBlocked||navigationBusy.current)return;
   if(action==='components'){
    if(mobileShell)await mobileController.current?.showComponents();
    else{
@@ -688,12 +710,17 @@ function App({space}:{space?:DataSpaceState}) {
   if(!row)throw Error('component_unavailable');
   navigationBusy.current=true;
   try{
-   const known=workbenchRef.current?.panels.find(panel=>panel.moduleKey===action&&panel.viewKey==='main'&&(mobileShell||panel.workspaceId===workspaceId));
-   const id=known?.panelId??await addPanel(row,'main');
-   if(!id)throw Error('component_unavailable');
-   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
-   if(mobileShell){await mobileController.current?.select(id);await mobileController.current?.finishNavigation();}
-   const selector='[data-rf-part=panel][data-panel-id="'+CSS.escape(id)+'"]';
+   let selector:string;
+   if(mobileShell){
+    const target=mobilePrimary(action,'main');
+    await reachView(target,false);
+    selector=viewSelector(target);
+   }else{
+    const known=workbenchRef.current?.panels.find(panel=>panel.moduleKey===action&&panel.viewKey==='main'&&panel.workspaceId===workspaceId);
+    const id=known?.panelId??await addPanel(row,'main');
+    if(!id)throw Error('component_unavailable');
+    selector='[data-rf-part=panel][data-panel-id="'+CSS.escape(id)+'"]';
+   }
    const deadline=performance.now()+5000;
    do{
     const panel=document.querySelector<HTMLElement>(selector),create=panel&&readPanelCreation(panel);
@@ -729,9 +756,10 @@ function App({space}:{space?:DataSpaceState}) {
  useEffect(()=>window.reeflat?.views.onContextMenu(event=>{
   if(event.closed){if(menuRef.current?.sourceSurfaceId===event.surfaceId&&menuRef.current.sourceMenuId===event.id)closeMenu(false);return;}
   const finish=(key?:string)=>window.reeflat!.views.menuResult({surfaceId:event.surfaceId!,id:event.id!,...(key?{key}:{})});
-  if(event.workspaceId!==workspaceId||settings||managing||layoutEditing){if(event.id)void finish();return;}
-  const panel=workbench?.panels.find(panel=>panel.panelId===event.panelId&&panel.workspaceId===event.workspaceId);
-  const element=panel?document.querySelector<HTMLElement>('[data-rf-part=canvas-panel][data-panel-id="'+panel.panelId+'"]'):null;
+  if(!mobileShell&&event.workspaceId!==workspaceId||settings||managing||layoutEditing){if(event.id)void finish();return;}
+  const panel=!mobileShell&&workbench?.panels.find(panel=>panel.panelId===event.panelId&&panel.workspaceId===event.workspaceId);
+  const element=panel?document.querySelector<HTMLElement>('[data-rf-part=canvas-panel][data-panel-id="'+panel.panelId+'"]'):mobileShell&&event.surfaceId?document.querySelector<HTMLElement>('[data-mobile-view][data-surface-id="'+CSS.escape(event.surfaceId)+'"]'):null;
+  if(mobileShell&&(!element?.getClientRects().length||element.closest('[inert],[hidden]'))){if(event.id)void finish();return;}
   if(event.id&&event.surfaceId&&event.items){
    if(!element){void finish();return;}
    contributeMenu({x:event.x,y:event.y,label:translate(zh, "workbench.contentActions"),sourceSurfaceId:event.surfaceId,sourceMenuId:event.id,returnFocus:element,onDismiss:()=>void finish(),actions:[...event.items.map(item=>({key:item.key,label:item.title[locale],disabled:item.disabled,group:item.group,run:()=>{void finish(item.key).catch(()=>{});}}))]});
@@ -775,11 +803,9 @@ function App({space}:{space?:DataSpaceState}) {
  useEffect(()=>{
   if(!assistantHandoff||modalOpen||busy||!assistantReady)return;
   setAssistantHandoff(0);
-  const assistantPanel=mobileShell?findDetailPanel('assistant','main',workspaceId):undefined;
-  const controller=mobileController.current;
-  if(assistantPanel&&controller){
+  if(mobileShell){
    setMobileAgentContext(agentAttachment);
-   void controller.select(assistantPanel.panelId).catch(()=>agentDrawer.current?.open());
+   void reachView(mobilePrimary('assistant','main'),false).catch(()=>notify(translate(locale,'workbench.theComponentIsUnavailable'),{tone:'error'}));
    return;
   }
   agentDrawer.current?.open();
@@ -793,13 +819,13 @@ function App({space}:{space?:DataSpaceState}) {
   window.addEventListener('keydown',shortcut);
   return()=>window.removeEventListener('keydown',shortcut);
  },[assistantReady,modalOpen,settings,busy]);
- const registerAssistantDraftGuard=useCallback((check:()=>Promise<boolean>)=>registerGuard('assistant-draft',check),[registerGuard]);
+ const registerAssistantDraftGuard=useCallback((check:()=>Promise<boolean>)=>registerGuard(mobileShell?'assistant/main':'assistant-draft',check),[registerGuard]);
  const assistantBridge:AssistantBridge={
   attachment:mobileAgentContext,configurationEpoch:assistantConfigEpoch,configurationChanged:()=>setAssistantConfigEpoch(epoch=>epoch+1),
   request:assistantRequest,
   share:reference=>{const serial=++assistantSerial.current;setAgentAttachment({serial,reference});setAssistantHandoff(serial);},
   openReference:async reference=>{
-   const entry=findDetailPanel(reference.pluginKey,'main',workspaceId);
+   const entry=mobileShell?mobilePrimary(reference.pluginKey,'main'):findDetailPanel(reference.pluginKey,'main',workspaceId);
    if(!entry)throw Error('main_view_required');
    agentDrawer.current?.close();
    const operations:Record<string,string>={notes:'open-source-note',tasks:'open-task',journal:'open-source-entry',capsules:'open-source-capsule'};
@@ -812,10 +838,10 @@ function App({space}:{space?:DataSpaceState}) {
    const row=records.find(item=>item.key==='assistant'&&item.enabled&&item.registered);
    if(!row)throw Error('component_unavailable');
    agentDrawer.current?.close();
+   if(mobileShell){await reachView(mobilePrimary('assistant','main'),false);return;}
    const existing=findDetailPanel('assistant','main',workspaceId);
-   if(existing){if(mobileShell)await mobileController.current?.select(existing.panelId);else await select(existing.workspaceId);return;}
-   const id=await addPanel(row,'main');
-   if(id&&mobileShell)await mobileController.current?.select(id);
+   if(existing)await select(existing.workspaceId);
+   else await addPanel(row,'main');
   },
   changed:updateAssistantBadge,
   registerDraftGuard:registerAssistantDraftGuard,
@@ -852,7 +878,7 @@ function App({space}:{space?:DataSpaceState}) {
        <SettingsGroup title={translate(locale,'workbench.notifications')}>
         <NotificationSettings locale={locale} active={settings&&settingsTab==='general'}/>
        </SettingsGroup>
-       {mobileShell&&workbench&&<MobilePreferences registerGuard={registerGuard} panels={workbench.panels} records={records} locale={locale} active={settings&&settingsTab==='general'}/>}
+       {mobileShell&&<MobilePreferences/>}
        {!mobileShell&&<SettingsGroup title={translate(zh, "workbench.workbenchDisplay")}>
         <label data-rf-part="setting-toggle"><span>{translate(zh, "workbench.showWorkspaceSidebar")}</span><input type="checkbox" role="switch" checked={preferenceDraft.workspaceSidebarVisible??workbench?.preferences.workspaceSidebarVisible??true} disabled={busy||!workbench||preferencesBlocked} onChange={event=>void savePreferences({workspaceSidebarVisible:event.target.checked})}/></label>
         <label data-rf-part="setting-toggle"><span>{translate(zh, "workbench.showPanelHeaders")}</span><input type="checkbox" role="switch" checked={preferenceDraft.panelHeadersVisible??workbench?.preferences.panelHeadersVisible??true} disabled={busy||!workbench||preferencesBlocked} onChange={event=>void savePreferences({panelHeadersVisible:event.target.checked})}/></label>
@@ -899,9 +925,9 @@ function App({space}:{space?:DataSpaceState}) {
     </>;
  const settingsWindow=!mobileShell&&<SettingsWindow open={settings} locale={locale} tab={settingsTab??'general'} onTabChange={setSettingsTab} onClose={()=>setSettings(false)} feedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>}>{settingsContent}</SettingsWindow>;
  if(recovering&&!workbench)return <StartupScreen><p role="status">{translate(zh, "workbench.readingWorkspace")}</p></StartupScreen>;
- if(mobileHost&&!workbench&&error)return <StartupScreen busy={false}><p role="alert">{workspaceError}</p></StartupScreen>;
+ if(mobileShell&&!workbench&&error)return <StartupScreen busy={false}><p role="alert">{workspaceError}</p></StartupScreen>;
  const emptyShell=workbench?.panels.length===0&&!records.some(row=>row.kind==='plugin'&&row.registered&&row.enabled);
- if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench paused={safeMode} notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} compact/>} panels={workbench.panels} records={records} locale={locale} blocked={busy||recovering} addBlocked={mutationsBlocked} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareSwitch} onWorkspace={id=>select(id)} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onAdd={addPanel} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
+ if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench key={workbench.context} paused={safeMode} notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} compact/>} legacyPanels={workbench.panels} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
  return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}>{assistantReady&&titlebarActions&&createPortal(assistantDrawer,titlebarActions)}<div ref={shell} data-compact={compact} data-layout-editing={layoutEditing||undefined} onContextMenu={event=>{if(event.defaultPrevented||modalOpen||settings||managing)return;event.preventDefault();contextual(event.clientX,event.clientY,'canvas',workspaceId,event.target as HTMLElement);}} data-rf-part="workbench" data-sidebar={sidebarHidden?'hidden':'shown'} data-panel-headers={workbench?.preferences.panelHeadersVisible===false?'hidden':'shown'}>
   {sidebarHidden&&<button ref={sidebarEntry} type="button" data-rf-part="workspaces-entry" aria-label={translate(zh, "workbench.openSidebar")} aria-expanded={workspacePane} aria-controls="workspace-sidebar" onPointerEnter={event=>{if(event.pointerType==='mouse'&&event.buttons===0)revealSidebar();}} onPointerLeave={leaveSidebar} onClick={()=>revealSidebar(true)}><Icon name="reeflat-sidebar-expand"/></button>}
   <aside ref={sidebar} id="workspace-sidebar" popover={sidebarHidden?'manual':undefined} onToggle={event=>setWorkspacePane(event.currentTarget.matches(':popover-open'))} onPointerEnter={()=>revealSidebar()} onPointerLeave={leaveSidebar} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget))leaveSidebar();}} tabIndex={-1} aria-label={translate(zh, "workbench.workspaceSidebar")} data-rf-part="workspace-sidebar" onContextMenu={event=>{event.preventDefault();const id=(event.target as HTMLElement).closest<HTMLElement>('[data-workspace-id]')?.dataset.workspaceId;const floating=event.currentTarget.matches(':popover-open');if(floating)event.currentTarget.hidePopover();contextual(event.clientX,event.clientY,'sidebar',id??'',floating?document.querySelector<HTMLElement>('[data-rf-part=workspaces-entry]'):(event.target as HTMLElement).closest<HTMLElement>('button')??event.currentTarget);}}>

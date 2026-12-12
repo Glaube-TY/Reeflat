@@ -8,6 +8,13 @@ function iconPackState(value){
  return Object.freeze({...value});
 }
 
+function validViewMount(view){
+  if(typeof view.visible!=='boolean'||typeof view.viewKey!=='string'||typeof view.moduleKey!=='string')return false;
+  if(view.mount==='desktop')return typeof view.workspaceId==='string'&&typeof view.panelId==='string'&&!Object.hasOwn(view,'cardId');
+  if(Object.hasOwn(view,'workspaceId')||Object.hasOwn(view,'panelId'))return false;
+  if(view.mount==='mobilePrimary')return !Object.hasOwn(view,'cardId');
+  return view.mount==='mobileBento'&&typeof view.cardId==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(view.cardId);
+}
 const themeElements = new WeakMap();
 const themeEncoder = new TextEncoder();
 function themeEntries(theme) {
@@ -49,8 +56,10 @@ export function connectView() {
       const next = reply.result;
       if (!next || typeof next !== 'object' || !Number.isSafeInteger(next.contentRevision) || next.contentRevision<0 || !Number.isSafeInteger(next.generation) || next.generation < 1 ||
           typeof next.surfaceId !== 'string' || typeof next.sessionId !== 'string' || next.language !== 'zh' && next.language !== 'en') { close(); return; }
-      if (next.state !== 'active' || state && (state.surfaceId !== next.surfaceId ||
-          state.sessionId !== next.sessionId || state.generation !== next.generation)) { close(); return; }
+      if (next.state !== 'active' || !validViewMount(next) || state && (state.surfaceId !== next.surfaceId ||
+          state.sessionId !== next.sessionId || state.generation !== next.generation ||
+          state.moduleKey !== next.moduleKey || state.viewKey !== next.viewKey || state.mount !== next.mount ||
+          state.cardId !== next.cardId || state.panelId !== next.panelId || state.workspaceId !== next.workspaceId)) { close(); return; }
       let icons;try { themeEntries(next.theme);icons=iconPackState(next.icons); } catch { close(); return; }
       state = Object.freeze({...next,theme:Object.freeze({...next.theme}),icons});
       if(globalThis.document)applyIconPack(icons?{id:JSON.stringify(icons),resolve:name=>new URL('/_reeflat-icons/'+encodeURIComponent(name),globalThis.location.href).href,...(next.iconTransport==='bridge'?{read:readIcon}:{})}:null);

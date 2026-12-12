@@ -4,6 +4,9 @@
       "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-logo",
       "title": {
         "en": "Getting started",
         "zh": "开始使用"

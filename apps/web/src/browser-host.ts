@@ -1,4 +1,4 @@
-import {hostInvoke,type NativeView,type NativeNavigation,type NativeDialogState,type ViewPresentationSettings} from './native';
+import {closeBrowserViews,hostInvoke,type NativeView,type NativeNavigation,type NativeDialogState,type ViewPresentationSettings} from './native';
 import type {Reply} from './native';
 import {mobileHost,mobileLifecycle,prepareInlineDeparture} from './mobile';
 import type {ViewConflictPrompt} from './SyncConflicts';
@@ -14,6 +14,21 @@ export function onBrowserPresentation(handler:()=>void){presentationListeners.ad
 export const browserHost=typeof window!=='undefined'&&!window.reeflat&&!mobileHost&&!tauriHost;
 const inlineHost=browserHost||mobileHost||tauriHost;
 const hiddenViews=new Set<string>();
+const pendingViews=new Map<string,number>();
+const waitingForIdle=new Map<string,Set<()=>void>>();
+export function waitForInlineViewIdle(surfaceId:string):Promise<void>{
+ if(!pendingViews.has(surfaceId))return Promise.resolve();
+ return new Promise(resolve=>{
+  const callbacks=waitingForIdle.get(surfaceId)??new Set<()=>void>();
+  callbacks.add(resolve);
+  waitingForIdle.set(surfaceId,callbacks);
+ });
+}
+function releaseViewCalls(surfaceId:string){
+ pendingViews.delete(surfaceId);
+ waitingForIdle.get(surfaceId)?.forEach(resolve=>resolve());
+ waitingForIdle.delete(surfaceId);
+}
 let refreshView=(surfaceId:string)=>{void surfaceId;};
 export let openBrowserConflictDialog: (prompt:ViewConflictPrompt, signal:AbortSignal)=>Promise<ConflictResolution>;
 export function setInlineViewActivity(id:string,active:boolean){
@@ -23,11 +38,17 @@ export function setInlineViewActivity(id:string,active:boolean){
 }
 if(inlineHost){
  const views=new Map<string,NativeView>();
+ const unconfirmedClosures=new Set<string>();
+ async function closeSurface(surfaceId:string){
+  const reply=await hostInvoke('platform.views.close',{surfaceId}).catch(():Reply=>({ok:false,code:'service_unavailable'}));
+  if(reply.ok||reply.code==='view_unavailable'||reply.code==='forbidden')unconfirmedClosures.delete(surfaceId);
+  else if(browserHost)unconfirmedClosures.add(surfaceId);
+  return reply;
+ }
  const states=new Set<(view:NativeView|{surfaceId:string;state:'closed';reason?:string})=>void>();
  const navigation=new Set<(request:NativeNavigation)=>void>();
  const dialogStates=new Set<(state:NativeDialogState)=>void>();
  const dirtyViews=new Set<string>();
- const pendingViews=new Map<string,number>();
  let checking=false,retiring=false,revision=0,lastDialogs='';
  let viewTimer:number|undefined;
  const dialogs:NativeDialogState={revision:0,items:[],confirmations:[],conflict:null};
@@ -70,7 +91,7 @@ if(inlineHost){
     const reply=await hostInvoke<NativeView&{dialogRequestId?:string;navigation?:Omit<NativeNavigation,'surfaceId'>}>('platform.views.describe',{surfaceId:id});
     if(views.get(id)!==old)continue;
     if(!reply.ok&&["unknown","internal_error","busy","cancelled","deadline_exceeded","plugin_outcome_unknown","service_unavailable"].includes(reply.code??""))continue;
-    if(!reply.ok||!reply.result){views.delete(id);hiddenViews.delete(id);items.delete(id);states.forEach(handler=>handler({surfaceId:id,state:'closed',reason:reply.code}));continue;}
+    if(!reply.ok||!reply.result){views.delete(id);hiddenViews.delete(id);releaseViewCalls(id);items.delete(id);states.forEach(handler=>handler({surfaceId:id,state:'closed',reason:reply.code}));continue;}
     const next={...reply.result,state:'active' as const};
     views.set(id,next);
     if(next.contentRevision!==old.contentRevision||next.readOnly!==old.readOnly)states.forEach(handler=>handler(next));
@@ -97,7 +118,7 @@ if(inlineHost){
    if(id&&pendingViews.has(id)){
     const count=pendingViews.get(id)!-1;
     if(count)pendingViews.set(id,count);
-    else pendingViews.delete(id);
+    else releaseViewCalls(id);
    }
   }
  };
@@ -118,14 +139,15 @@ if(inlineHost){
   views:{
    onContextMenu:()=>()=>{},
    async open(input){
-    const reply=await hostInvoke<NativeView>('platform.views.open',{...(input as object),dialogs:true});
+    if(unconfirmedClosures.size)await Promise.all([...unconfirmedClosures].map(closeSurface));
+    const reply=await hostInvoke<NativeView>('platform.views.open',{...(input as object),dialogs:true}).catch(():Reply<NativeView>=>({ok:false,code:'view_unavailable'}));
     if(reply.ok&&reply.result){
      if(retiring){await hostInvoke('platform.views.close',{surfaceId:reply.result.surfaceId},true);return {ok:false,code:'capability_unavailable'};}
      if(reply.result.kind==='component'&&!reply.result.trustedBuiltin||!['component','web'].includes(reply.result.kind)){await hostInvoke('platform.views.close',{surfaceId:reply.result.surfaceId});return {ok:false,code:'capability_unavailable'};}
      const view={...reply.result,state:'active' as const};views.set(view.surfaceId,view);return {...reply,result:view};
     }return reply;
    },
-   close:async surfaceId=>{views.delete(surfaceId);hiddenViews.delete(surfaceId);pendingViews.delete(surfaceId);const reply=await hostInvoke('platform.views.close',{surfaceId});refreshView(surfaceId);return reply;},
+   close:async surfaceId=>{views.delete(surfaceId);hiddenViews.delete(surfaceId);releaseViewCalls(surfaceId);const reply=await closeSurface(surfaceId);refreshView(surfaceId);return reply;},
    presentation:async input=>{
     if('variables' in input){presentation={context:input.context,language:input.language,theme:input.variables,icons:input.icons};presentationListeners.forEach(handler=>handler());}
     return {ok:true};
@@ -140,6 +162,8 @@ if(inlineHost){
   retiring=true;
   clearTimeout(viewTimer);
   for(const surfaceId of views.keys())void hostInvoke('platform.views.close',{surfaceId},true).catch(()=>{});
+  if(browserHost)void closeBrowserViews().catch(()=>{});
+  for(const id of pendingViews.keys())releaseViewCalls(id);
   views.clear();
   hiddenViews.clear();
  });

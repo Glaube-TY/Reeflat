@@ -3,6 +3,9 @@
     {
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-table",
       "title": {
         "zh": "记账",
         "en": "Accounting"

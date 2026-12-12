@@ -25,6 +25,7 @@
     "calendar-event"
   ],
   "calendarSource": "calendar-items",
+  "searchSources": [{"key":"tasks","readOperation":"query","entitySourceKey":"task","fields":["title"]}],
   "notificationSources": [
     {
       "key": "ordinary",

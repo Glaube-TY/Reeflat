@@ -17,7 +17,7 @@ var dependencyField = regexp.MustCompile("^[a-z][a-zA-Z0-9]{0,63}$")
 
 func (p *PluginDeclaration) decodeSyncDependencies(value, storage any) error {
 	entries, ok := pluginList(value, 64)
-	if !ok || p.Runtime == "static" || p.Format != 2 {
+	if !ok || p.Runtime == "static" {
 		return ErrPluginDeclaration
 	}
 	if len(entries) == 0 {

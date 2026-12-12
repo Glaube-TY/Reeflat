@@ -60,7 +60,7 @@ func (h *Host) syncConflictDefinitions() []broker.Definition {
 				return nil, errors.New("invalid_argument")
 			}
 			if request.SurfaceID != "" {
-				lease, err := h.view(request.SurfaceID)
+				lease, err := h.clientView(ctx, request.SurfaceID)
 				if err != nil {
 					return nil, err
 				}

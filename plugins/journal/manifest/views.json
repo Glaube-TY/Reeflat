@@ -3,6 +3,9 @@
     {
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-sticky-note",
       "title": {
         "zh": "日记",
         "en": "Journal"

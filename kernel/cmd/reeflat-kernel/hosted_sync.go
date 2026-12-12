@@ -64,6 +64,11 @@ func serveHostedDocker(directory, installationDirectory, address, webDirectory, 
 	}
 	defer runtime.Close()
 	options.Handle = runtime.Handle
+	options.CloseViews = func(id string) {
+		if host := selectedHost.Load(); host != nil {
+			host.CloseViewClient(id)
+		}
+	}
 	options.CancelSync = runtime.StopServing
 	server := newHTTPServer(options)
 	var ready sync.Once

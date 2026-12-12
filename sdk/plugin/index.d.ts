@@ -44,6 +44,21 @@ export type ApiDependencyDeclaration = {
 export interface EnvironmentSupport {readonly backends?:readonly ('windows'|'linux'|'darwin'|'android'|'ios'|'harmony'|'docker')[];readonly frontends?:readonly ('desktop'|'mobile'|'browser-desktop'|'browser-mobile'|'service')[];readonly capabilities?:readonly string[]}
 export interface Environment {readonly backend:string;readonly frontend:'desktop'|'mobile'|'browser-desktop'|'browser-mobile'|'service';readonly os:string;readonly architecture:string;readonly capabilities:readonly string[]}
 export function getEnvironment():Promise<Environment>;
+export type ViewHost = 'desktopCanvas' | 'mobilePage' | 'mobileBento';
+export type BentoSize = 'S' | 'W';
+export interface ViewDeclaration {
+  readonly key:string; readonly kind:'component'|'web'; readonly title:{en:string;zh:string};
+  readonly role:'primary'|'secondary'; readonly hosts:readonly ViewHost[]; readonly iconKey:string;
+  readonly preferredWidth:number; readonly preferredHeight:number; readonly maxInstances:number|null;
+  readonly bento?:{readonly sizes:readonly BentoSize[];readonly defaultSize:BentoSize};
+  readonly targetViewKey?:string; readonly entitySourceKey?:string;
+  readonly environments?:EnvironmentSupport; readonly operations?:readonly string[];
+  readonly entry?:string; readonly resources?:readonly string[];
+}
+export interface SearchSourceDeclaration {
+  readonly key:string; readonly readOperation:string; readonly entitySourceKey:string;
+  readonly fields:readonly ('title'|'body')[]; readonly environments?:EnvironmentSupport;
+}
 export type OperationDeclaration = {
   readonly environments?:EnvironmentSupport;
   readonly key: string; readonly domainOperationKey: 'read' | 'write';
@@ -464,7 +479,11 @@ export function searchFiles(options: { query: string; limit?: number; cursor?: s
 export function onFileChanged(handler: (file: FileMetadata & { readonly status: 'committed' }) => void | Promise<void>): () => void;
 
 /** Host-bound View context. A caller cannot select another View or borrow its resource grants. */
-export function viewContext(): Promise<{readonly workspaceId: string | null; readonly panelId: string; readonly viewKey: string}>;
+export type ViewMount =
+  | {readonly mount:'desktop';readonly workspaceId:string;readonly panelId:string;readonly cardId?:never}
+  | {readonly mount:'mobilePrimary';readonly workspaceId?:never;readonly panelId?:never;readonly cardId?:never}
+  | {readonly mount:'mobileBento';readonly workspaceId?:never;readonly panelId?:never;readonly cardId:string};
+export function viewContext(): Promise<ViewMount & {readonly viewKey:string}>;
 export type ResourcePanel = {readonly workspaceId: string; readonly panelId: string; readonly viewKey: string};
 export function getViewState(options?: {panel?: ResourcePanel}): Promise<{value: JsonObject; state: string}>;
 export function setViewState(value: JsonObject, state: string, options?: {panel?: ResourcePanel}): Promise<{value: JsonObject; state: string}>;
@@ -533,7 +552,7 @@ export function resolveEntitySource(provider: string, sourceKey: string, entityI
 
 /** Opens the declared provider View in the current workspace. Requires a live interactive View,
  * entities.open, and original read/write authorization; never returns private source bytes. */
-export function openEntitySource(provider: string, sourceKey: string, entityId: string): Promise<{readonly panelId: string}>;
+export function openEntitySource(provider: string, sourceKey: string, entityId: string): Promise<{readonly panelId:string}|{readonly surfaceId:string;readonly generation:number}>;
 
 /** Requests an explicitly published title through the provider's read-only handler.
  * resolveEntitySource remains a host-only identity/status lookup and cannot reenter a guest. */

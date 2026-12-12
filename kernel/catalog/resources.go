@@ -22,6 +22,9 @@ func (h *Host) resourceBinding(ctx context.Context, slot, capability string, wri
 	}
 	identity := storage.DialogIdentity{}
 	if panel != nil {
+		if mobileFrontend(ctx) {
+			return nil, nil, storage.ErrForbidden
+		}
 		identity = *panel
 	} else {
 		if surface == nil || surface.source != caller || surface.view == nil {

@@ -12,9 +12,11 @@ const repo=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 if(!['--write','--check'].includes(process.argv[2])||process.argv.length!==3)throw Error('Use --write or --check');
 const envelopes=[];
 const appearances=[];
+const bundledIcons=new Set();
 for(const {directory,key,kind} of bundledAppearances){
  const envelope=await appearanceEnvelope(join(repo,'themes',directory));
  if(envelope.manifest.key!==key||envelope.manifest.minAppVersion!==appVersion.version||(envelope.manifest.appearance.entry?'theme':'icons')!==kind)throw Error('Invalid bundled appearance: '+key);
+ if(kind==='icons')for(const icon of Object.keys(envelope.manifest.appearance.icons))bundledIcons.add(icon);
  appearances.push({key,kind,source:JSON.stringify(envelope)});
 }
 for(const [key,resources] of Object.entries(bundledPlugins)){
@@ -24,6 +26,7 @@ for(const [key,resources] of Object.entries(bundledPlugins)){
  if(manifest.key!==key||manifest.minAppVersion!==appVersion.version)throw Error('Invalid bundled plugin: '+key);
  const components=manifest.views.filter(view=>view.kind==='component').map(view=>{
   if(!/^[a-z0-9][a-z0-9-]*$/.test(view.key))throw Error(`Invalid built-in view key: ${view.key}`);
+  if(!bundledIcons.has(view.iconKey))throw Error(`Missing built-in icon for ${key}/${view.key}: ${view.iconKey}`);
   return `src/views/${view.key}.tsx`;
  });
  const resourceNames=[...new Set([...resources,...components,'i18n/en.json','i18n/zh.json'])];

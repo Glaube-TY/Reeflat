@@ -11,6 +11,9 @@
       },
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-tasks",
       "title": {
         "en": "Tasks",
         "zh": "任务"
@@ -97,6 +100,12 @@
       "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
       "key": "today",
       "kind": "component",
+      "role": "secondary",
+      "hosts": ["desktopCanvas", "mobileBento"],
+      "iconKey": "reeflat-tasks",
+      "targetViewKey": "main",
+      "entitySourceKey": "task",
+      "bento": {"sizes": ["S", "W"], "defaultSize": "S"},
       "title": {"en": "Tasks today", "zh": "今日待办"},
       "preferredWidth": 0.34,
       "preferredHeight": 0.32,

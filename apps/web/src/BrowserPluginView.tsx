@@ -110,7 +110,7 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
   let port:MessagePort|undefined,sequence=0,pending=0,closed=false,menuPending=false;let menuTimer:ReturnType<typeof setTimeout>|undefined;const notices=new Map<string,ReturnType<typeof notify>>(),iconResources=new Map<string,{mime:string;bytes:Uint8Array}>();let iconSelection='',iconBytes=0;
   const send=(value:unknown)=>{const text=JSON.stringify(value);if(!closed&&bounded(text,viewFrameBudget))port?.postMessage(text);};
   let appearance=showing.current?browserPresentation():emptyBrowserPresentation;
-  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
+  const state=()=>{const {entry:_entry,resources:_resources,clientCapabilities:_capabilities,...description}=latest.current;return {...description,visible:showing.current,language:localeRef.current,theme:appearance.theme,icons:appearance.icons,iconTransport:'bridge',state:'active'};};
   const publish=()=>send({type:'view.state',result:state()});
   const refreshAppearance=()=>{
    const next=browserPresentation();
@@ -135,6 +135,7 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
       try{
        const context=browserPresentation().context;
        const checked=await hostInvoke<{items:ViewConflictPrompt['items']}>('platform.sync.conflicts.list',{context,surfaceId,target:args});
+       if(closed||!showing.current)throw Error('view_unavailable');
        if(!checked.ok||!checked.result)reply=checked;
        else reply={ok:true,result:await openBrowserConflictDialog({context,surfaceId,moduleKey:view.moduleKey,language:localeRef.current,target:args,items:checked.result.items},conflictLifetime.signal)};
       }finally{conflictPending=false;}
@@ -152,11 +153,14 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
      if(args.action==='close'){notices.get(args.key)?.close();notices.delete(args.key);}
      else if((args.action==='show'||args.action==='update')&&typeof args.message==='string'&&args.message.length<=2048&&notices.size<32){const tone=['info','success','warning','error','progress'].includes(String(args.tone))?args.tone as 'info':undefined,duration=typeof args.duration==='number'&&args.duration>=0&&args.duration<=3600000?args.duration:undefined;const previous=notices.get(args.key);if(previous)previous.update(args.message,{tone,duration});else notices.set(args.key,notify(args.message,{tone,duration}));}else throw Error('invalid_argument');reply={ok:true,result:null};
     }else if(input.operation==='view.menu'&&object(args)&&Array.isArray(args.keys)&&Object.hasOwn(args,'input')&&typeof args.x==='number'&&Number.isFinite(args.x)&&typeof args.y==='number'&&Number.isFinite(args.y)){
+     if(!showing.current||!frame.current)throw Error('view_unavailable');
      if(menuPending)throw Error('limit_exceeded');
      const opened=await hostInvoke<{id:string;items:{key:string;title:{zh:string;en:string};group:string;disabled:boolean}[]}>('platform.views.menu.open',{surfaceId,keys:args.keys,input:args.input});
+     if(opened.ok&&opened.result&&(closed||!showing.current||!frame.current)){void hostInvoke('platform.views.menu.close',{surfaceId,id:opened.result.id}).catch(()=>{});throw Error('view_unavailable');}
      if(!opened.ok||!opened.result)reply=opened;else{const value=opened.result,rect=frame.current!.getBoundingClientRect();reply=await new Promise<Reply>(resolve=>{menuPending=true;let selected=false;const finish=(reply:Reply)=>{clearTimeout(menuTimer);menuPending=false;resolve(reply);};menuTimer=setTimeout(()=>menuRef.current.close(),55000);menuRef.current({x:rect.left+Math.max(0,Math.min(rect.width,args.x as number)),y:rect.top+Math.max(0,Math.min(rect.height,args.y as number)),returnFocus:frame.current!,label:translate(localeRef.current, "workbench.componentMenu"),actions:value.items.map(item=>({key:item.key,label:item.title[localeRef.current],group:item.group,disabled:item.disabled,run:()=>{selected=true;void hostInvoke('platform.views.menu.invoke',{surfaceId,id:value.id,key:item.key}).then(finish,()=>finish({ok:false,code:'plugin_outcome_unknown'}));}})),onDismiss:()=>{if(!selected)void hostInvoke('platform.views.menu.close',{surfaceId,id:value.id}).finally(()=>finish({ok:true,result:null}));}});});}
     }else reply={ok:false,code:'invalid_argument'};
-    if(reply?.ok&&object(reply.result)&&reply.result.state==='client-required'&&typeof reply.result.uri==='string'&&view.clientCapabilities?.includes('system.links.open')){const url=new URL(reply.result.uri);if(!['https:','http:'].includes(url.protocol)||url.username||url.password||!navigator.userActivation.isActive)reply={ok:false,code:'plugin_ui_unavailable'};else{if(mobileHost)await openMobileLink(url.href);else window.open(url.href,'_blank','noopener,noreferrer');reply={ok:true,result:{state:'requested'}};}}
+    if(closed)return;
+    if(reply?.ok&&object(reply.result)&&reply.result.state==='client-required'&&typeof reply.result.uri==='string'&&view.clientCapabilities?.includes('system.links.open')){const url=new URL(reply.result.uri);if(!showing.current||!['https:','http:'].includes(url.protocol)||url.username||url.password||!navigator.userActivation.isActive)reply={ok:false,code:'plugin_ui_unavailable'};else{if(mobileHost)await openMobileLink(url.href);else window.open(url.href,'_blank','noopener,noreferrer');reply={ok:true,result:{state:'requested'}};}}
     if(!reply?.ok)send({requestId,error:reply?.code??'capability_unavailable',...(reply?.code==='unknown'||reply?.code==='plugin_outcome_unknown'?{outcome:'unknown'}:{})});
     else {const result={requestId,result:reply.result??null};if(bounded(JSON.stringify(result),viewFrameBudget))send(result);else send({requestId,error:writing?'plugin_outcome_unknown':'body_too_large',...(writing?{outcome:'unknown'}:{})});}
    }catch{send({requestId,error:writing?'plugin_outcome_unknown':'view_unavailable',...(writing?{outcome:'unknown'}:{})});}finally{pending--;}
@@ -176,7 +180,7 @@ export function BrowserPluginView({row,view,locale,visible}:{row:PluginRow;view:
   return()=>{closed=true;conflictLifetime.abort();publishState.current=null;updatePresentation.current=null;clearTimeout(menuTimer);if(menuPending)menuRef.current.close();window.removeEventListener('message',connect);off();port?.close();for(const notice of notices.values())notice.close();};
  },[view.surfaceId,view.generation,document]);
  useEffect(()=>publishState.current?.(),[view.contentRevision,view.readOnly]);
- useLayoutEffect(()=>{if(visible)publishState.current?.();},[locale,visible]);
+ useLayoutEffect(()=>{publishState.current?.();},[locale,visible]);
  useEffect(()=>{
   if(!document||!frame.current)return;
   if(tauriHost){

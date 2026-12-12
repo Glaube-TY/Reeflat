@@ -1,9 +1,9 @@
 {
-  "format": 2,
-  "minAppVersion": "0.0.2",
+  "format": 3,
+  "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "version": "1.0.0",
-  "sdk": 1,
+  "sdk": 2,
   "runtime": "ecmascript",
   "entry": "main.js",
   "maxInstances": null,
@@ -31,46 +31,20 @@
   "views": [
     {
       "key": "main",
-      "kind": "nativeForm",
+      "kind": "web",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-notes",
+      "entry": "view.html",
+      "resources": ["view.html", "view.js", "view.css"],
+      "operations": ["format", "preview"],
       "title": {
         "en": "Format text",
         "zh": "处理文本"
       },
-      "action": {
-        "en": "Format",
-        "zh": "处理"
-      },
-      "resultLabel": {
-        "en": "Result",
-        "zh": "结果"
-      },
-      "resultKey": "result",
-      "operation": "format",
       "preferredWidth": 0.35,
       "preferredHeight": 0.35,
-      "maxInstances": null,
-      "fields": [
-        {
-          "key": "text",
-          "kind": "text",
-          "label": {
-            "en": "Text",
-            "zh": "文本"
-          },
-          "initial": "Hello"
-        }
-      ],
-      "commands": [
-        {
-          "key": "preview",
-          "label": {
-            "en": "Preview",
-            "zh": "预览"
-          },
-          "operation": "preview",
-          "placement": "toolbar"
-        }
-      ]
+      "maxInstances": null
     }
   ],
   "defaultViewKey": "main",

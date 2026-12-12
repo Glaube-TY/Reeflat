@@ -13,6 +13,7 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/runner"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
@@ -34,8 +35,10 @@ type ViewDescription struct {
 	ContentRevision    int64           `json:"contentRevision"`
 	ModuleKey          string          `json:"moduleKey"`
 	ViewKey            string          `json:"viewKey"`
-	WorkspaceID        string          `json:"workspaceId"`
-	PanelID            string          `json:"panelId"`
+	Mount              string          `json:"mount"`
+	CardID             string          `json:"cardId,omitempty"`
+	WorkspaceID        string          `json:"workspaceId,omitempty"`
+	PanelID            string          `json:"panelId,omitempty"`
 	ClientCapabilities []string        `json:"clientCapabilities,omitempty"`
 	Resources          []string        `json:"resources,omitempty"`
 	Entry              string          `json:"entry"`
@@ -47,13 +50,72 @@ type ViewDescription struct {
 	Navigation         *ViewNavigation `json:"navigation,omitempty"`
 }
 
-// OpenView consumes a retained Panel created by the authoritative workspace transaction.
+type viewClientKey struct{}
+
+func WithViewClient(ctx context.Context, clientID string) context.Context {
+	return context.WithValue(ctx, viewClientKey{}, clientID)
+}
+
+func viewClient(ctx context.Context) string {
+	id, _ := ctx.Value(viewClientKey{}).(string)
+	return id
+}
+
+func mobileFrontend(ctx context.Context) bool {
+	frontend := platform.Frontend(ctx)
+	return frontend == "mobile" || frontend == "browser-mobile"
+}
+
+func (surface *DialogSurface) ownedBy(ctx context.Context) bool {
+	if surface.clientID != viewClient(ctx) {
+		return false
+	}
+	if surface.clientID == "" {
+		return !mobileFrontend(ctx)
+	}
+	return surface.frontend == platform.Frontend(ctx)
+}
+
+func (h *Host) CloseViewClient(clientID string) {
+	if clientID == "" {
+		return
+	}
+	h.background.mu.Lock()
+	var owned []*DialogSurface
+	for surface := range h.background.surfaces {
+		if surface.clientID == clientID {
+			owned = append(owned, surface)
+		}
+	}
+	h.background.mu.Unlock()
+	for _, surface := range owned {
+		surface.Close()
+	}
+}
+
+func supportsMount(view contract.PluginView, mount string) bool {
+	switch mount {
+	case "desktop":
+		return slices.Contains(view.Hosts, "desktopCanvas")
+	case "mobilePrimary":
+		return view.Role == "primary" && slices.Contains(view.Hosts, "mobilePage")
+	case "mobileBento":
+		return view.Role == "secondary" && slices.Contains(view.Hosts, "mobileBento")
+	}
+	return false
+}
+
 func (h *Host) OpenView(ctx context.Context, key string, identity storage.DialogIdentity, readOnly bool, present func(*DialogContent)) (*ViewLease, error) {
 	return h.openView(ctx, key, identity, readOnly, present, false)
 }
 func (h *Host) openView(ctx context.Context, key string, identity storage.DialogIdentity, readOnly bool, present func(*DialogContent), transport bool) (*ViewLease, error) {
-	if err := h.root.RequireWorkspacePanel(ctx, key, identity); err != nil {
-		return nil, err
+	if !identity.Mobile() {
+		if mobileFrontend(ctx) {
+			return nil, storage.ErrForbidden
+		}
+		if err := h.root.RequireWorkspacePanel(ctx, key, identity); err != nil {
+			return nil, err
+		}
 	}
 	surface, err := h.AttachDialogSurface(ctx, key, identity, readOnly || contract.IsReadOnly(ctx), present)
 	if err != nil {
@@ -74,7 +136,7 @@ func (h *Host) openView(ctx context.Context, key string, identity storage.Dialog
 			break
 		}
 	}
-	if declaration == nil || !h.supports(ctx, surface.source.declaration.Environments, declaration.Environments) {
+	if declaration == nil || !supportsMount(*declaration, identity.Mount()) || !h.supports(ctx, surface.source.declaration.Environments, declaration.Environments) {
 		return nil, errUIUnavailable
 	}
 	surface.source.busy.Add(1)
@@ -114,10 +176,10 @@ func (h *Host) openView(ctx context.Context, key string, identity storage.Dialog
 	return lease, nil
 }
 func (lease *ViewLease) Describe(ctx context.Context) (ViewDescription, error) {
-	lease.lastSeen.Store(time.Now().UnixNano())
 	if err := lease.surface.current(ctx); err != nil {
 		return ViewDescription{}, err
 	}
+	lease.lastSeen.Store(time.Now().UnixNano())
 	hub := lease.surface.source.host.background
 	hub.mu.Lock()
 	revision := lease.contentRevision
@@ -143,7 +205,7 @@ func (lease *ViewLease) Describe(ctx context.Context) (ViewDescription, error) {
 			capabilities = append(capabilities, capability)
 		}
 	}
-	return ViewDescription{ClientCapabilities: capabilities, Resources: slices.Clone(lease.declaration.Resources), Navigation: navigation, ContentRevision: revision, SurfaceID: lease.id, SessionID: lease.session, Generation: lease.generation, ModuleKey: lease.surface.source.record.Key(), ViewKey: identity.ViewKey, WorkspaceID: identity.WorkspaceID, PanelID: identity.PanelID, Entry: lease.declaration.Entry, ReadOnly: lease.surface.readOnly, DialogRequestID: dialog, Kind: lease.declaration.Kind, HasContextMenu: len(lease.declaration.Menus) > 0, TrustedBuiltin: lease.surface.source.record.Source() == storage.PluginBundled && lease.surface.source.host.available(lease.surface.source.record)}, nil
+	return ViewDescription{ClientCapabilities: capabilities, Resources: slices.Clone(lease.declaration.Resources), Navigation: navigation, ContentRevision: revision, SurfaceID: lease.id, SessionID: lease.session, Generation: lease.generation, ModuleKey: lease.surface.source.record.Key(), ViewKey: identity.ViewKey, Mount: identity.Mount(), CardID: identity.CardID(), WorkspaceID: identity.WorkspaceID, PanelID: identity.PanelID, Entry: lease.declaration.Entry, ReadOnly: lease.surface.readOnly, DialogRequestID: dialog, Kind: lease.declaration.Kind, HasContextMenu: len(lease.declaration.Menus) > 0, TrustedBuiltin: lease.surface.source.record.Source() == storage.PluginBundled && lease.surface.source.host.available(lease.surface.source.record)}, nil
 }
 func (lease *ViewLease) Resource(ctx context.Context, name string) (string, []byte, error) {
 	if err := lease.surface.current(ctx); err != nil {
@@ -211,38 +273,87 @@ func (h *Host) view(id string) (*ViewLease, error) {
 	}
 	return lease, nil
 }
+
+func (h *Host) clientView(ctx context.Context, id string) (*ViewLease, error) {
+	lease, err := h.view(id)
+	if err != nil {
+		return nil, err
+	}
+	if !lease.surface.ownedBy(ctx) {
+		return nil, storage.ErrForbidden
+	}
+	lease.lastSeen.Store(time.Now().UnixNano())
+	return lease, nil
+}
+
 func (h *Host) viewDefinitions() []broker.Definition {
 	return append(h.viewMenuDefinitions(), []broker.Definition{
 		{Descriptor: broker.Descriptor{OperationID: "platform.views.open", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			var request struct {
 				Key         string `json:"key"`
+				PluginKey   string `json:"pluginKey"`
 				ViewKey     string `json:"viewKey"`
+				Mount       string `json:"mount"`
+				CardID      string `json:"cardId"`
 				WorkspaceID string `json:"workspaceId"`
 				PanelID     string `json:"panelId"`
 				Dialogs     bool   `json:"dialogs,omitempty"`
 			}
-			if contract.Decode(input, &request) != nil || !contract.PluginKey(request.Key) {
+			var fields map[string]json.RawMessage
+			if contract.Decode(input, &request) != nil || contract.Decode(input, &fields) != nil || !contract.PluginKey(request.ViewKey) || string(fields["dialogs"]) == "null" {
+				return nil, errors.New("invalid_argument")
+			}
+			for key := range fields {
+				switch key {
+				case "key", "pluginKey", "viewKey", "mount", "cardId", "workspaceId", "panelId", "dialogs":
+				default:
+					return nil, errors.New("invalid_argument")
+				}
+			}
+			if fields["mount"] == nil {
+				request.Mount = "desktop"
+			}
+			var identity storage.DialogIdentity
+			pluginKey := request.PluginKey
+			switch request.Mount {
+			case "desktop":
+				if fields["pluginKey"] != nil || !contract.PluginKey(request.Key) || fields["cardId"] != nil || !contract.IsID(request.WorkspaceID) || !contract.IsID(request.PanelID) {
+					return nil, errors.New("invalid_argument")
+				}
+				pluginKey = request.Key
+				identity = storage.DialogIdentity{WorkspaceID: request.WorkspaceID, PanelID: request.PanelID, ViewKey: request.ViewKey}
+			case "mobilePrimary", "mobileBento":
+				if fields["key"] != nil || !contract.PluginKey(pluginKey) || fields["workspaceId"] != nil || fields["panelId"] != nil ||
+					request.Mount == "mobilePrimary" && fields["cardId"] != nil || request.Mount == "mobileBento" && !contract.IsID(request.CardID) {
+					return nil, errors.New("invalid_argument")
+				}
+				identity = storage.MobileViewIdentity(request.ViewKey, strings.ToLower(request.CardID))
+			default:
 				return nil, errors.New("invalid_argument")
 			}
 			var present func(*DialogContent)
 			if request.Dialogs {
 				present = func(*DialogContent) {}
 			}
-			lease, err := h.openView(ctx, request.Key, storage.DialogIdentity{WorkspaceID: request.WorkspaceID, PanelID: request.PanelID, ViewKey: request.ViewKey}, contract.IsReadOnly(ctx), present, request.Dialogs)
+			lease, err := h.openView(ctx, pluginKey, identity, contract.IsReadOnly(ctx), present, request.Dialogs)
 			if err != nil {
 				return nil, err
 			}
-			return lease.Describe(ctx)
+			description, err := lease.Describe(ctx)
+			if err != nil {
+				lease.Close()
+			}
+			return description, err
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.views.describe", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-			lease, err := h.viewInput(input)
+			lease, err := h.viewInput(ctx, input)
 			if err != nil {
 				return nil, err
 			}
 			return lease.Describe(ctx)
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.views.discover", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-			lease, err := h.viewInput(input)
+			lease, err := h.viewInput(ctx, input)
 			if err != nil {
 				return nil, err
 			}
@@ -252,7 +363,10 @@ func (h *Host) viewDefinitions() []broker.Definition {
 			return lease.Discover(ctx), nil
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.views.close", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-			lease, err := h.viewInput(input)
+			lease, err := h.viewInput(ctx, input)
+			if errors.Is(err, errUIUnavailable) {
+				return nil, nil
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -268,7 +382,7 @@ func (h *Host) viewDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.view(request.SurfaceID)
+			lease, err := h.clientView(ctx, request.SurfaceID)
 			if err != nil {
 				return nil, err
 			}
@@ -295,7 +409,7 @@ func (h *Host) viewDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil || request.Input == nil {
 				return nil, errors.New("invalid_argument")
 			}
-			lease, err := h.view(request.SurfaceID)
+			lease, err := h.clientView(ctx, request.SurfaceID)
 			if err != nil {
 				return nil, err
 			}
@@ -307,12 +421,12 @@ func (h *Host) viewDefinitions() []broker.Definition {
 		}},
 	}...)
 }
-func (h *Host) viewInput(input json.RawMessage) (*ViewLease, error) {
+func (h *Host) viewInput(ctx context.Context, input json.RawMessage) (*ViewLease, error) {
 	var request struct {
 		SurfaceID string `json:"surfaceId"`
 	}
 	if contract.Decode(input, &request) != nil || !contract.IsID(request.SurfaceID) {
 		return nil, errors.New("invalid_argument")
 	}
-	return h.view(request.SurfaceID)
+	return h.clientView(ctx, request.SurfaceID)
 }

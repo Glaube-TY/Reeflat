@@ -1,5 +1,5 @@
 {
-  "format": 2,
+  "format": 3,
   "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "key": "journal",
@@ -11,7 +11,7 @@
     "zh": "按天记录与回看日记。支持补记、往年今日和附件。",
     "en": "Write and browse journal entries by date. Add past entries and attachments. Revisit this day in past years."
   },
-  "sdk": 1,
+  "sdk": 2,
   "runtime": "ecmascript",
   "entry": "main.js",
   "requiredCapabilities": [

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -437,7 +438,7 @@ func (r *Root) admitNewPanel(ctx context.Context, tx *sql.Tx, device, workspace,
 			return err
 		}
 		for _, view := range declaration.Views {
-			if view.Key != viewKey {
+			if view.Key != viewKey || !slices.Contains(view.Hosts, "desktopCanvas") {
 				continue
 			}
 			if err := r.requirePluginStorage(declaration); err != nil {

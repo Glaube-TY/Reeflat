@@ -1038,6 +1038,7 @@
   "workbench.moveUp": "上移：",
   "workbench.navigationAndExperience": "导航与体验",
   "workbench.navigationChangeUnconfirmedYourOriginalChoiceIsKept": "导航更改未确认，原选择已保留。",
+  "workbench.navigationSessionOnly": "调整仅在本次打开期间生效",
   "workbench.newWorkspace": "新建工作区",
   "workbench.noCalendarComponentSelected": "尚未选择日历组件",
   "workbench.noDisplayName": "未设置用户名",

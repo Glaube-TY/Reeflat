@@ -4,6 +4,9 @@
       "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
       "key": "main",
       "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-launcher",
       "title": {
         "en": "Quick launch",
         "zh": "快捷启动"

@@ -1,9 +1,9 @@
 {
-  "format": 2,
-  "minAppVersion": "0.0.2",
+  "format": 3,
+  "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "version": "1.0.0",
-  "sdk": 1,
+  "sdk": 2,
   "runtime": "ecmascript",
   "entry": "main.js",
   "requiredCapabilities": [],

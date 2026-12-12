@@ -13,6 +13,7 @@ export async function pack(directory, output) {
   }
   if ((await lstat(root)).isSymbolicLink()) throw new Error('Links are not package files');
   const manifest = await readPluginManifest(root);
+  if (manifest.views.some(view => view.kind !== 'web')) throw new Error('Third-party views must use web resources');
   const files = {}, metadata = {};
   let size = 0, entries = 0;
   async function visit(relative) {

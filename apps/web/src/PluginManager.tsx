@@ -1,7 +1,7 @@
 import {subscribeEntityChanges,type EntityChange} from '../../../sdk/plugin/sync.js';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {Component,createContext,useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,type ComponentType,type ReactNode} from 'react';
-import {type Invoke,type ViewLifecycle} from '@reeflat/contracts';
+import {OperationError,type Invoke,type ViewLifecycle} from '@reeflat/contracts';
 import type {PanelDetailHandler} from '../../../sdk/plugin/browser.js';
 import {confirm,notify} from '../../../sdk/plugin/ui.js';
 import {nativeInvoke,isolateExtension,type NativeView,type PluginRow} from './native';
@@ -29,7 +29,7 @@ export const readPanelCreation=(element:HTMLElement)=>panelCreation.get(element)
 export type GettingStartedAction='notes'|'tasks'|'components';
 export const GettingStartedNavigation=createContext<(action:GettingStartedAction)=>Promise<void>>(async()=>{throw Error('navigation_unavailable');});
 export const readPanelDetail=(element:HTMLElement)=>panelDetails.get(element);
-export const PanelDetailNavigation=createContext<(entry:PanelEntry,viewKey:string,operation:string,input:{id:string},focus?:boolean)=>Promise<unknown>>(
+export const PanelDetailNavigation=createContext<(entry:ViewEntry,viewKey:string,operation:string,input:{id:string},focus?:boolean)=>Promise<unknown>>(
  async()=>{throw Error('navigation_unavailable');},
 );
 const bundledIcons=new Map([
@@ -38,7 +38,13 @@ const bundledIcons=new Map([
 ]);
 export const moduleIcon=(key:string)=>'reeflat-'+(bundledIcons.get(key)??'component');
 export interface PanelEntry {moduleKey:string;viewKey:string;workspaceId:string;panelId:string;conflicted?:boolean}
+export type MobileEntry={moduleKey:string;viewKey:string}&({mount:'mobilePrimary'}|{mount:'mobileBento';cardId:string});
+export type ViewEntry=PanelEntry|MobileEntry;
+export const BeforePluginStop=createContext<((key:string)=>Promise<boolean>)|null>(null);
+export const viewIdentity=(entry:ViewEntry)=>'panelId' in entry?entry.panelId:entry.moduleKey+'/'+entry.viewKey+(entry.mount==='mobileBento'?'/'+entry.cardId:'');
+export const viewSelector=(entry:ViewEntry)=>'[data-rf-part=panel]['+('panelId' in entry?'data-panel-id':'data-mobile-view')+'="'+CSS.escape(viewIdentity(entry))+'"]';
 export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{active:boolean;locale:'zh'|'en';rows:PluginRow[];safeMode:boolean;refreshCatalog:()=>Promise<void>}){
+ const beforeStop=useContext(BeforePluginStop);
  const [error,setError]=useState(''),[busy,setBusy]=useState(false),[retained,setRetained]=useState<PluginRow[]>([]),[query,setQuery]=useState('');
  const configurationID=(row:PluginRow)=>row.context+'/'+row.key+'/'+row.installationId+'/'+row.revision;
  const protection=useCallback((row:PluginRow,keep:boolean)=>setRetained(old=>{const id=configurationID(row),exists=old.some(item=>configurationID(item)===id);return keep?(exists?old:[...old,row]):exists?old.filter(item=>configurationID(item)!==id):old;}),[]);
@@ -50,14 +56,20 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
   :!!row.issue||!!row.syncError||row.available===false;
  const enable=async(row:PluginRow)=>{
   if(working.current||blocked(row))return;working.current=true;setBusy(true);setError('');
-  try{await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:!row.enabled});await refresh();}
+  try{
+   if(row.enabled&&beforeStop&&!await beforeStop(row.key))return;
+   await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:!row.enabled});await refresh();
+  }
   catch{setError(translate(zh, "workbench.theChangeIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
  };
  const uninstall=async(row:PluginRow)=>{
   if(working.current||!await confirm({label:(translate(zh, "workbench.uninstall"))+row.name[locale],message:translate(zh, "workbench.viewsAndBackgroundWorkWillStopFilesSettings"),confirmLabel:translate(zh, "workbench.uninstallAndKeepData"),cancelLabel:translate(zh, "workbench.cancel"),tone:'danger'}))return;
   if(working.current)return;working.current=true;setBusy(true);setError('');
-  try{await nativeInvoke('platform.plugins.uninstall',{key:row.key,revision:row.revision});await refresh();}
+  try{
+   if(beforeStop&&!await beforeStop(row.key))return;
+   await nativeInvoke('platform.plugins.uninstall',{key:row.key,revision:row.revision});await refresh();
+  }
   catch{setError(translate(zh, "workbench.uninstallIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
  };
@@ -68,7 +80,7 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
    <label data-rf-part="extension-search"><Icon name="reeflat-search" size={16}/><input type="search" value={query} onChange={event=>setQuery(event.target.value)} aria-label={translate(zh, "workbench.searchPlugins")} placeholder={translate(zh, "workbench.searchPlugins")}/></label>
    <button type="button" disabled={busy||safeMode} onClick={()=>installer.current?.choose()}><Icon name="reeflat-upload" size={16}/>{translate(zh, "workbench.installFromFile")}</button>
   </div>
-  <PackageInstaller ref={installer} locale={locale} onInstalled={refresh} busy={busy} setBusy={setBusy}/>
+  <PackageInstaller ref={installer} locale={locale} onInstalled={refresh} beforeReplace={beforeStop} busy={busy} setBusy={setBusy}/>
   {error&&<div data-rf-part="settings-feedback">
    <p role="alert">{error}</p>
    <div data-rf-part="settings-actions"><button type="button" disabled={busy} onClick={()=>void refresh().then(()=>setError('')).catch(()=>{})}>{translate(zh, "workbench.checkState")}</button></div>
@@ -98,7 +110,9 @@ export class PanelErrorBoundary extends Component<{children:ReactNode;row?:Plugi
   : this.props.children;}
 }
 
-export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard}:{active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:PanelEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
+export function PluginPanel({entry,row,locale,visible,active,editing,registerGuard}:{active:boolean;registerGuard:(id:string,handler:()=>Promise<boolean>)=>()=>void;entry:ViewEntry;row:PluginRow|undefined;locale:'zh'|'en';visible:boolean;editing:boolean}){
+ const identity=viewIdentity(entry),mobile='mount' in entry,mount=mobile?entry.mount:'desktop';
+ const workspaceId=mobile?undefined:entry.workspaceId,panelId=mobile?undefined:entry.panelId,cardId=mobile&&entry.mount==='mobileBento'?entry.cardId:undefined;
  const [view,setView]=useState<NativeView>(),[error,setError]=useState(false),[retry,setRetry]=useState(0);
  const article=useRef<HTMLElement>(null),lease=useRef(''),zh=locale==='zh';
  const [Builtin,setBuiltin]=useState<ComponentType<BuiltinProps>>();
@@ -110,7 +124,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
  const delayed=declaration?.kind==='component';
  const [shown,setShown]=useState(visible);
  useLayoutEffect(()=>{if(delayed&&visible&&!shown)setShown(true);},[delayed,visible,shown]);
- const mayOpen=!delayed||shown||visible;
+ const mayOpen=mobile?active:!delayed||shown||visible;
  if(visible&&view)displayedRevision.current=view.contentRevision??0;
  useEffect(()=>{
   if(!Builtin||row?.issue)return;
@@ -126,7 +140,7 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
  const available=!!view&&!!row?.enabled&&row.registered;
  const readOnly=!available||!!view?.readOnly;
  const lifecycle=useMemo<ViewLifecycle>(()=>({
-  beforeRetire:handler=>registerGuard(entry.panelId,handler),
+  beforeRetire:handler=>registerGuard(identity,handler),
   onDetail:handler=>{
    const node=article.current;
    if(!node)return ()=>{};
@@ -139,13 +153,19 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    panelCreation.set(node,handler);
    return ()=>{if(panelCreation.get(node)===handler)panelCreation.delete(node);};
   },
- }),[entry.panelId,registerGuard]);
- const invoke=useMemo<Invoke>(()=>(operationId,input)=>nativeInvoke('platform.views.invoke',{surfaceId:lease.current,operationId:entry.moduleKey+'/'+operationId,input}),[entry.moduleKey]);
+ }),[identity,registerGuard]);
+ const invoke=useMemo<Invoke>(()=>async(operationId,input)=>{
+  const surfaceId=lease.current;
+  if(!surfaceId)throw new OperationError('view_unavailable');
+  const result=await nativeInvoke('platform.views.invoke',{surfaceId,operationId:entry.moduleKey+'/'+operationId,input});
+  if(lease.current!==surfaceId)throw new OperationError('plugin_outcome_unknown');
+  return result;
+ },[entry.moduleKey]);
  useEffect(()=>{
-  if(!mayOpen||!row?.enabled||!row.registered||row.available===false||declaration?.available===false){setView(undefined);return;}
+  if(!mayOpen||!row?.enabled||!row.registered||row.available===false||!declaration||declaration.available===false){setView(undefined);return;}
   let mounted=true,id='';setError(false);
-  const complete=trackExtensionLoad(()=>{if(mounted){setError(true);isolateExtension(row,'extension_timeout');void close().catch(()=>{});}});
-  const views=window.reeflat!.views,panelId=entry.panelId;
+  const complete=trackExtensionLoad(()=>{if(mounted){mounted=false;setError(true);isolateExtension(row,'extension_timeout');void close().catch(()=>{});}});
+  const views=window.reeflat!.views;
   const loadBuiltin=builtinViews.get(entry.moduleKey+'/'+entry.viewKey);
   const loading=row.trustedBuiltin&&declaration?.kind==='component'?loadBuiltin?.().catch(()=>undefined):undefined;
   const close=async()=>{
@@ -153,10 +173,9 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
    const surfaceId=id;id='';
    await views.close(surfaceId);
   };
-  // The host admits one lease per panel identity, including during an unfinished open.
-  const opened=(panelRetirements.get(panelId)??Promise.resolve()).then(async()=>{
+  const opened=(panelRetirements.get(identity)??Promise.resolve()).then(async()=>{
    if(!mounted)return;
-   const response=await views.open({key:entry.moduleKey,viewKey:entry.viewKey,workspaceId:entry.workspaceId,panelId});
+   const response=await views.open({viewKey:entry.viewKey,mount,...(mobile?{pluginKey:entry.moduleKey,...(cardId?{cardId}:{})}:{key:entry.moduleKey,workspaceId,panelId})});
    if(!response.ok||!response.result){
     if(mounted){
      setError(true);
@@ -166,8 +185,8 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
     return;
    }
    id=response.result.surfaceId;
-   if(!mounted)return;
-   if(response.result.moduleKey!==entry.moduleKey||response.result.viewKey!==entry.viewKey||response.result.panelId!==panelId||response.result.workspaceId!==entry.workspaceId||response.result.kind==='component'&&!response.result.trustedBuiltin)throw Error('View identity changed');
+   if(!mounted){await close();return;}
+   if(response.result.moduleKey!==entry.moduleKey||response.result.viewKey!==entry.viewKey||response.result.mount!==mount||response.result.panelId!==panelId||response.result.workspaceId!==workspaceId||response.result.cardId!==cardId||response.result.kind==='component'&&!response.result.trustedBuiltin)throw Error('View identity changed');
    if(response.result.kind==='component'){
     const View=await loading;
     if(!mounted||!id)return;
@@ -180,24 +199,24 @@ export function PluginPanel({entry,row,locale,visible,active,editing,registerGua
   return()=>{
    mounted=false;complete();off();lease.current='';setView(undefined);
    const retiring=opened.then(close).catch(()=>{});
-   panelRetirements.set(panelId,retiring);
-   void retiring.then(()=>{if(panelRetirements.get(panelId)===retiring)panelRetirements.delete(panelId);});
+   panelRetirements.set(identity,retiring);
+   void retiring.then(()=>{if(panelRetirements.get(identity)===retiring)panelRetirements.delete(identity);});
   };
- },[entry.moduleKey,entry.viewKey,entry.workspaceId,entry.panelId,row?.revision,row?.enabled,row?.registered,row?.available,row?.trustedBuiltin,declaration?.available,declaration?.kind,mayOpen,retry]);
+ },[identity,mount,workspaceId,row?.context,row?.installationId,row?.revision,row?.enabled,row?.registered,row?.available,row?.trustedBuiltin,declaration?.available,declaration?.kind,mayOpen,retry]);
  useEffect(()=>{if(view?.surfaceId)setInlineViewActivity(view.surfaceId,active);},[view?.surfaceId,active]);
  const unavailable=translate(zh, "workbench.unableToLoadThePanel");
  useEffect(()=>{
-  if(active&&error)notify(unavailable,{tone:'error',duration:4500,key:'panel-load-'+entry.panelId});
- },[active,error,unavailable,entry.panelId]);
- return <article ref={article} inert={editing} aria-hidden={editing||undefined} data-rf-part="panel" data-plugin-key={entry.moduleKey} data-panel-id={entry.panelId} data-surface-id={view?.surfaceId} data-view-geometry={view?.kind==='web'?(showWebView?'applied':'hidden'):undefined}>
+  if(active&&error)notify(unavailable,{tone:'error',duration:4500,key:'panel-load-'+identity});
+ },[active,error,unavailable,identity]);
+ return <article ref={article} inert={editing} aria-hidden={editing||undefined} data-rf-part="panel" data-plugin-key={entry.moduleKey} data-panel-id={panelId} data-mobile-view={mobile?identity:undefined} data-surface-id={view?.surfaceId} data-view-generation={view?.generation} data-view-geometry={view?.kind==='web'?(showWebView?'applied':'hidden'):undefined}>
   <header data-rf-part="panel-title"><span>{declaration?.title[locale]??row?.name[locale]}</span></header>
   <div data-rf-part="panel-content">
    {Builtin&&active&&!row?.enabled&&<p role="status" data-rf-part="panel-unavailable">{translate(zh, "workbench.pluginDisabledInputKept")}</p>}
    {Builtin&&active&&error&&!view&&<button type="button" data-rf-variant="text" onClick={()=>setRetry(value=>value+1)}>{translate(zh, "workbench.reloadPanel")}</button>}
-   <PanelErrorBoundary row={row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={entry.panelId}>
+   <PanelErrorBoundary row={row} key={row?.issue?.code} label={unavailable} retry={translate(zh, "workbench.retry")} id={identity}>
    {row?.issue?<p role="status" data-rf-part="panel-unavailable">{extensionIssueMessage(locale,row)}</p>
    :Builtin?<Builtin invoke={invoke} locale={locale} lifecycle={lifecycle} contentRevision={displayedRevision.current+(['notes','tasks'].includes(entry.moduleKey)?0:remoteRevision)} entityChanges={entityChanges}
-     available={available} readOnly={readOnly} active={active} visible={visible} mobile={mobileHost}
+     available={available} readOnly={readOnly} active={active} visible={visible} mobile={mobile}
      version={(view?.surfaceId??'')+'/'+(displayedRevision.current+remoteRevision)} openDetail={(viewKey,operation,input,focus)=>openDetail(entry,viewKey,operation,input,focus)}
      gettingStarted={entry.moduleKey==='welcome'?gettingStarted:undefined}
      saveAttachment={mobileHost?saveMobileAttachment:undefined}/>

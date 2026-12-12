@@ -17,7 +17,45 @@ import (
 const maxDialogBytes = 40 * 1024 * 1024
 const maxDialogTextUnits = 1024 * 1024
 
-type DialogIdentity struct{ WorkspaceID, PanelID, ViewKey string }
+type DialogIdentity struct {
+	WorkspaceID, PanelID, ViewKey string
+	mobile                        bool
+	cardID                        string
+}
+
+func MobileViewIdentity(viewKey, cardID string) DialogIdentity {
+	return DialogIdentity{ViewKey: viewKey, mobile: true, cardID: cardID}
+}
+
+func (id DialogIdentity) Mobile() bool   { return id.mobile }
+func (id DialogIdentity) CardID() string { return id.cardID }
+
+func (id DialogIdentity) Mount() string {
+	if !id.mobile {
+		return "desktop"
+	}
+	if id.cardID != "" {
+		return "mobileBento"
+	}
+	return "mobilePrimary"
+}
+
+func (id DialogIdentity) Valid() bool {
+	if !contract.PluginKey(id.ViewKey) {
+		return false
+	}
+	if id.mobile {
+		return id.WorkspaceID == "" && id.PanelID == "" && (id.cardID == "" || contract.IsID(id.cardID))
+	}
+	return contract.IsID(id.WorkspaceID) && contract.IsID(id.PanelID)
+}
+
+func validDialogLocation(workspace, panel string) bool {
+	return contract.IsID(workspace) && contract.IsID(panel) ||
+		workspace == "mobilePrimary" && panel == "" ||
+		workspace == "mobileBento" && contract.IsID(panel)
+}
+
 type DialogOpenRequest struct {
 	RequestID                            string
 	Prompt                               *contract.DialogPrompt
@@ -252,7 +290,7 @@ func dialogFromRow(row map[string]any) (*dialogDraft, error) {
 		return nil, ErrIncompatible
 	}
 	count, ok := sqlInteger(row["byte_count"])
-	if !ok || count != int64(len(d.body)) || row["content_hash"] != digest(d.body) || !contract.IsID(d.id) || !contract.IsID(d.installation) || !contract.IsID(d.workspace) || !contract.IsID(d.panel) || !contract.PluginKey(d.module) || !contract.PluginKey(d.view) || !bareHashPattern.MatchString(d.digest) || d.revision < 1 || d.revision > maxSafeInteger || d.created < 0 || d.updated < d.created || d.updated > 8640000000000000 {
+	if !ok || count != int64(len(d.body)) || row["content_hash"] != digest(d.body) || !contract.IsID(d.id) || !contract.IsID(d.installation) || !validDialogLocation(d.workspace, d.panel) || !contract.PluginKey(d.module) || !contract.PluginKey(d.view) || !bareHashPattern.MatchString(d.digest) || d.revision < 1 || d.revision > maxSafeInteger || d.created < 0 || d.updated < d.created || d.updated > 8640000000000000 {
 		return nil, ErrIncompatible
 	}
 	switch d.phase {
@@ -483,7 +521,7 @@ func (s *Session) BeginDialog(ctx context.Context, identity DialogIdentity, requ
 	if s.selection == nil || !s.dialogAllowed || s.Current() != nil {
 		return nil, ErrForbidden
 	}
-	if !contract.IsID(request.RequestID) || !contract.IsID(identity.WorkspaceID) || !contract.IsID(identity.PanelID) || !contract.PluginKey(identity.ViewKey) || !contract.PluginKey(request.ResultOperation) || request.CompletionOperation != "" && (!contract.PluginKey(request.CompletionOperation) || request.CompletionOperation == request.ResultOperation) || request.Prompt == nil {
+	if !contract.IsID(request.RequestID) || !identity.Valid() || !contract.PluginKey(request.ResultOperation) || request.CompletionOperation != "" && (!contract.PluginKey(request.CompletionOperation) || request.CompletionOperation == request.ResultOperation) || request.Prompt == nil {
 		return nil, errors.New("invalid_argument")
 	}
 	promptJSON, err := request.Prompt.Bytes()
@@ -581,6 +619,9 @@ func (s *Session) BeginDialog(ctx context.Context, identity DialogIdentity, requ
 	}
 	now := time.Now().UnixMilli()
 	draft := &dialogDraft{id: request.RequestID, installation: s.installation, module: s.owner, workspace: identity.WorkspaceID, panel: identity.PanelID, view: identity.ViewKey, digest: s.selection.digest, phase: "waiting", revision: 1, created: now, updated: now, body: body}
+	if identity.Mobile() {
+		draft.workspace, draft.panel = identity.Mount(), identity.CardID()
+	}
 	tx, err := r.db["runtime"].BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err

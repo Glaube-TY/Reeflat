@@ -9,6 +9,7 @@ export interface ExtensionIssue {
 export interface ExtensionManifest {
  key?:string;
  format:number;
+ sdk:number;
  minAppVersion:string;
  dataSchemaVersion?:number|null;
  storedDataSchemaVersion?:number;
@@ -21,7 +22,7 @@ export function extensionCompatibility(manifest:ExtensionManifest,currentVersion
  if(manifest.issue?.code==='min_app_version_missing'||minAppVersion===undefined)return {stage:'parse',code:'min_app_version_missing'};
  if(!parseReleaseVersion(minAppVersion))return {stage:'parse',code:'invalid_min_app_version'};
  if(!parseReleaseVersion(currentVersion)||compareReleaseVersions(currentVersion,minAppVersion)<0)return {stage:'parse',code:'app_version_too_low'};
- if(format!==2)return {stage:'parse',code:'unsupported_format'};
+ if(format!==3||manifest.sdk!==2)return {stage:'parse',code:'unsupported_format'};
  if(dataSchemaVersion!=null&&(!Number.isSafeInteger(dataSchemaVersion)||dataSchemaVersion<0))return {stage:'parse',code:'invalid_manifest'};
  if(storedDataSchemaVersion!==undefined&&storedDataSchemaVersion>(dataSchemaVersion??0))return {stage:'migrate',code:'data_version_too_high'};
  return manifest.issue;

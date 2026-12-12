@@ -115,6 +115,9 @@ func (h *Host) workspaceDefinitions() []broker.Definition {
 				return nil, storage.ErrConflict
 			}
 			if request.Action == "createPanel" {
+				if mobileFrontend(ctx) {
+					return nil, storage.ErrForbidden
+				}
 				h.mu.Lock()
 				binding := h.bindings[request.ModuleKey]
 				h.mu.Unlock()

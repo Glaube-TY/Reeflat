@@ -1,10 +1,10 @@
 {
   "environments": {"backends":["windows","linux","darwin","android","ios","harmony","docker"],"frontends":["desktop","mobile","browser-desktop","browser-mobile","service"]},
-  "format": 2,
+  "format": 3,
   "minAppVersion": "0.0.3",
   "dataSchemaVersion": 1,
   "key": "notes",
-  "sdk": 1,
+  "sdk": 2,
   "description": {
     "zh": "用 Markdown 记录、整理和查找笔记。支持文档树、标签、链接与附件，正文以独立文件保存在数据空间中。",
     "en": "Write, organize and find Markdown notes with a document tree, tags, links and attachments. Each note is stored as a separate file in your data workspace."

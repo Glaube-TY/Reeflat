@@ -33,6 +33,9 @@ func (h *Host) workspaceLayoutDefinitions() []broker.Definition {
 				Complete    bool                          `json:"complete"`
 				Updates     []storage.PanelGeometryUpdate `json:"updates"`
 			}
+			if mobileFrontend(ctx) {
+				return nil, storage.ErrForbidden
+			}
 			if len(input) > 65536 || contract.Decode(input, &request) != nil {
 				return nil, errors.New("invalid_argument")
 			}
@@ -58,6 +61,9 @@ func (h *Host) workspaceLayoutDefinitions() []broker.Definition {
 			}
 			var fields map[string]any
 			var layout storage.PanelLayout
+			if mobileFrontend(ctx) {
+				return nil, storage.ErrForbidden
+			}
 			if len(input) > 65536 || contract.Decode(input, &request) != nil || contract.Decode(request.Layout, &fields) != nil || len(fields) != 7 || contract.Decode(request.Layout, &layout) != nil {
 				return nil, errors.New("invalid_argument")
 			}

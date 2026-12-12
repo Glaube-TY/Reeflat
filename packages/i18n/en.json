@@ -1038,6 +1038,7 @@
   "workbench.moveUp": "Move up: ",
   "workbench.navigationAndExperience": "Navigation and experience",
   "workbench.navigationChangeUnconfirmedYourOriginalChoiceIsKept": "Navigation change unconfirmed. Your original choice is kept.",
+  "workbench.navigationSessionOnly": "Changes apply to this session only",
   "workbench.newWorkspace": "New workspace",
   "workbench.noCalendarComponentSelected": "No calendar component selected",
   "workbench.noDisplayName": "No display name",

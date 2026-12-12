@@ -8,5 +8,6 @@
     "open": {"viewKey":"main","operationKey":"open-source-note","focus":true}
   }],
   "entitySourceIntents": ["task-target"],
+  "searchSources": [{"key":"notes","readOperation":"search","entitySourceKey":"note","fields":["title","body"]}],
   "calendarSource": "calendar-items"
 }

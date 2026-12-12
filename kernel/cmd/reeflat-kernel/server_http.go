@@ -24,6 +24,7 @@ type httpServerOptions struct {
 	PeerHandler  http.Handler
 	CancelSync   func()
 	CancelEvents func()
+	CloseViews   func(string)
 	SessionToken string
 	Password     *webPassword
 	Desktop      bool
@@ -39,7 +40,7 @@ func requestOriginAllowed(r *http.Request) bool {
 }
 
 func browserFrontend(r *http.Request) string {
-	if strings.Contains(strings.ToLower(r.UserAgent()), "mobile") {
+	if r.Header.Get("Sec-CH-UA-Mobile") == "?1" || strings.Contains(strings.ToLower(r.UserAgent()), "mobile") {
 		return "browser-mobile"
 	}
 	return "browser-desktop"
@@ -47,6 +48,7 @@ func browserFrontend(r *http.Request) string {
 
 func newHTTPServer(opts httpServerOptions) *http.Server {
 	mux := http.NewServeMux()
+	clients := &webViewClients{active: make(map[string]*webViewClient), release: opts.CloseViews}
 
 	// Health check endpoint for Docker / container orchestration
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +115,9 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 	// Broker API endpoint for browser / Web client
 	if opts.Handle != nil {
 		mux.Handle("/api/auth/login", webLogin(opts))
+		if opts.CloseViews != nil {
+			mux.Handle("/api/views/client", authorize(clients))
+		}
 		mux.Handle("/api/broker", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -127,6 +132,14 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 
 			ctx := broker.WithTransport(platform.WithFrontend(r.Context(), browserFrontend(r)), "http")
 
+			ctx, finish, ok := clients.bind(ctx, r)
+			if !ok {
+				http.Error(w, "view_unavailable", http.StatusGone)
+				return
+			}
+			if finish != nil {
+				defer finish()
+			}
 			resp := opts.Handle(ctx, body)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(resp)
@@ -210,6 +223,7 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	server.RegisterOnShutdown(clients.close)
 	if opts.CancelEvents != nil {
 		server.RegisterOnShutdown(opts.CancelEvents)
 	}

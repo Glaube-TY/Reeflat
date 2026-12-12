@@ -7,7 +7,7 @@ import {moduleIcon,type PanelEntry} from './PluginManager';
 
 export const panelTransfer='application/x-reeflat-panel';
 
-const isVisualView=(view:PluginRow['views'][number])=>view.kind==='component'||view.kind==='web';
+const isVisualView=(view:PluginRow['views'][number])=>view.hosts.includes('desktopCanvas')&&(view.kind==='component'||view.kind==='web');
 interface Props {
  active:boolean;records:PluginRow[];panels:PanelEntry[];locale:'zh'|'en';busy:boolean;
  palette:RefObject<HTMLElement|null>;onAdd:(row:PluginRow,viewKey:string)=>Promise<void>;
@@ -85,7 +85,7 @@ export function PanelPicker({active,records,panels,locale,busy,palette,onAdd,onF
      return <li key={view.key}><button type="button" data-rf-part="panel-picker-tile" draggable={!disabled} disabled={disabled}
       title={view.title[locale]} aria-label={(translate(zh, "workbench.add2"))+view.title[locale]} onClick={()=>void add(selected,view.key)}
       onDragStart={event=>{event.dataTransfer.effectAllowed='copy';event.dataTransfer.setData(panelTransfer,JSON.stringify({key:selected.key,viewKey:view.key}));}}>
-      <Icon name={moduleIcon(selected.key)}/><span data-rf-part="panel-picker-caption">
+      <Icon name={view.iconKey}/><span data-rf-part="panel-picker-caption">
        <strong>{view.title[locale]}</strong>{status&&<small>{status}</small>}
       </span>
      </button></li>;
