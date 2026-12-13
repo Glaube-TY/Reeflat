@@ -4,6 +4,7 @@
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "notes",
+  "appIcon": "assets/app-icon.webp",
   "sdk": 2,
   "description": {
     "zh": "用 Markdown 记录、整理和查找笔记。支持文档树、标签、链接与附件，正文以独立文件保存在数据空间中。",

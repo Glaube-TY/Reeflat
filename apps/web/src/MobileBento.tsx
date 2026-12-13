@@ -2,6 +2,7 @@ import {useCallback,useEffect,useRef,useState,type ComponentProps} from 'react';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {MobileSummaryIcon} from '../../../packages/ui/src/summary-react';
 import {PluginPanel} from './PluginManager';
+import {PluginAppIcon} from './PluginAppIcon';
 import type {HomeCard} from './mobile-home';
 import type {PluginRow} from './native';
 import './mobile-bento.css';
@@ -43,8 +44,8 @@ function Card({card,instance,records,locale,active,registerGuard,onOpen}:Props&{
   view?.bento?.options?.some(field=>field.key===key&&Array.from(text).length<=field.maxLength));
  const target=view&&optionsValid&&(view.maxInstances===null||instance<=view.maxInstances)?view.targetViewKey:undefined;
  return <div ref={frame} data-rf-part="mobile-card" data-card-id={card.id} data-size={card.size}>
-  {!view||!target?<p role="status">{translate(locale,'workbench.theComponentIsUnavailable')}</p>
-   :(visible||retained)&&<MobileSummaryIcon value={view.iconKey}>
+  {!row||!view||!target?<p role="status">{translate(locale,'workbench.theComponentIsUnavailable')}</p>
+   :(visible||retained)&&<MobileSummaryIcon value={<PluginAppIcon row={row} iconKey={view.iconKey} size={16}/>}>
     <PluginPanel key={card.view} entry={{mount:'mobileBento',cardId:card.id,moduleKey,viewKey}} row={row} locale={locale}
      active visible={visible} editing={false} registerGuard={protect} size={card.size} options={card.options} openPrimary={()=>onOpen(moduleKey,target)}/>
    </MobileSummaryIcon>}

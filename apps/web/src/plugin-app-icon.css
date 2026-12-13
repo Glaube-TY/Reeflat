@@ -1,0 +1,17 @@
+[data-rf-part=plugin-app-icon] {
+ display:block; flex:none; inline-size:var(--rf-mobile-component-icon-box); block-size:var(--rf-mobile-component-icon-box);
+ object-fit:cover; pointer-events:none;
+}
+[data-rf-part=mobile-home-tile]:has(> [data-rf-part=plugin-app-icon]),
+:is([data-rf-part=extension-settings],[data-rf-part=extension-detail]) [data-rf-part=extension-icon]:has(> [data-rf-part=plugin-app-icon]) {
+ background:transparent; border:0; box-shadow:none; border-radius:0;
+}
+[data-rf-part=mobile-home-tile]:has(> [data-rf-part=plugin-app-icon])::before {content:none}
+[data-rf-part=mobile-home-tile] > [data-rf-part=plugin-app-icon],
+[data-rf-part=extension-icon] > img[data-rf-part=plugin-app-icon] {inline-size:100%; block-size:100%}
+[data-rf-part=mobile-home-tile] > [data-rf-part=plugin-app-icon] {filter:drop-shadow(0 2px 3px var(--rf-border))}
+[data-rf-part=mobile-home-icons] > button:is(:active,[data-rf-pressed]):enabled [data-rf-part=plugin-app-icon] {opacity:.8}
+[data-rf-part=summary-header] [data-rf-part=plugin-app-icon] {inline-size:18px; block-size:18px}
+[data-rf-part=extension-icon]:has(> [data-rf-part=plugin-app-icon]) {
+ inline-size:var(--rf-extension-icon-box-size); block-size:var(--rf-extension-icon-box-size);
+}

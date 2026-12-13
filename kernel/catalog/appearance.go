@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,9 @@ func (h *Host) appearanceDefinitions() []broker.Definition {
 		h.mu.Lock()
 		b := h.bindings[request.Key]
 		h.mu.Unlock()
+		if b == nil && request.Path != "" {
+			return h.inactiveAppIcon(ctx, request.configurationTarget, request.Path)
+		}
 		if b == nil || b.record.ID() != request.InstallationID || b.record.Revision() != request.InstallationRevision {
 			return nil, storage.ErrConflict
 		}
@@ -38,17 +42,66 @@ func (h *Host) appearanceDefinitions() []broker.Definition {
 		if a != nil && request.Icon != "" {
 			request.Path = a.Icons[request.Icon]
 		}
-		if a == nil || !slices.Contains(a.Resources, request.Path) {
+		if request.Path == "" || request.Path != b.declaration.AppIcon && (a == nil || !slices.Contains(a.Resources, request.Path)) {
 			return nil, storage.ErrForbidden
 		}
 		pkg, err := h.packageFor(ctx, b.record)
 		if err != nil {
 			return nil, err
 		}
-		data, ok := pkg.Resource(request.Path)
-		if !ok {
-			return nil, storage.ErrIncompatible
-		}
-		return broker.CallEffect{Value: map[string]any{"mime": contract.AppearanceResourceMIME(request.Path), "base64": base64.StdEncoding.EncodeToString(data)}, Current: b.current}, nil
+		return imageOrThemeResource(pkg, request.Path, b.current)
 	}}}
+}
+
+func (h *Host) inactiveAppIcon(ctx context.Context, target configurationTarget, path string) (any, error) {
+	current := func(ctx context.Context) (*storage.PluginInstallation, error) {
+		if err := h.current(ctx); err != nil {
+			return nil, err
+		}
+		if !h.activated.Load() || h.SafeMode() || h.extensionBlocked(target.Key) {
+			return nil, storage.ErrForbidden
+		}
+		record, err := h.selected(ctx, target.Key)
+		if err != nil {
+			return nil, err
+		}
+		if record == nil || !record.Installed() || record.ID() != target.InstallationID || record.Revision() != target.InstallationRevision {
+			return nil, storage.ErrConflict
+		}
+		return record, nil
+	}
+	record, err := current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
+	if err != nil || declaration.AppIcon != path {
+		return nil, storage.ErrForbidden
+	}
+	var pkg *contract.PackageEnvelope
+	if record.Source() == storage.PluginBundled {
+		h.mu.Lock()
+		pkg = h.bundled[target.Key]
+		h.mu.Unlock()
+		if pkg == nil || pkg.Digest() != record.Digest() || !bytes.Equal(pkg.Declaration(), record.Descriptor()) {
+			return nil, storage.ErrConflict
+		}
+	} else {
+		pkg, err = h.packageFor(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return imageOrThemeResource(pkg, path, func(ctx context.Context) error {
+		_, err := current(ctx)
+		return err
+	})
+}
+
+func imageOrThemeResource(pkg *contract.PackageEnvelope, path string, current func(context.Context) error) (any, error) {
+	content, ok := pkg.Resource(path)
+	if !ok {
+		return nil, storage.ErrIncompatible
+	}
+	return broker.CallEffect{Value: map[string]any{"mime": contract.AppearanceResourceMIME(path), "base64": base64.StdEncoding.EncodeToString(content)}, Current: current}, nil
 }

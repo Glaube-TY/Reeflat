@@ -2,11 +2,12 @@ import {useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {nativeInvoke,type PluginRow} from './native';
+import {PluginAppIcon} from './PluginAppIcon';
 import {matchEntries,searchBatch,type SearchGroup,type SearchItem,type SearchPage,type SearchRoute,type SearchSource} from './mobile-search';
 import './mobile-search.css';
 
 type Locale='zh'|'en';
-type Entry={route:string;title:{zh:string;en:string};iconKey:string;moduleKey:string;viewKey:string};
+type Entry={route:string;title:{zh:string;en:string};iconKey:string;moduleKey:string;viewKey:string;row:PluginRow};
 type Source=SearchSource&{name:string;enabled:boolean;defaultEnabled:boolean;body:boolean};
 type Props={
  locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;paused:boolean;
@@ -43,7 +44,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
  const sources=useMemo(()=>paused?[]:catalog(records,locale),[records,locale,paused]);
  const query=text.trim();
  const rows=entries.map(entry=>{
-  const row=records.find(record=>record.key===entry.moduleKey)!;
+  const {row}=entry;
   const labels=[entry.title.zh,entry.title.en,entry.moduleKey];
   if(row.defaultViewKey===entry.viewKey)labels.push(row.name.zh,row.name.en);
   return {...entry,labels};
@@ -117,7 +118,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
      <ul data-rf-ui="mobile-settings-group">
       {matches.slice(0,expanded?matches.length:5).map(entry=><li key={entry.route}>
        <button type="button" data-rf-variant="ghost" data-search-route={entry.route} disabled={pending} onClick={()=>void run(()=>onEntry(entry.route))}>
-        <Icon name={entry.iconKey}/><span>{highlight(entry.title[locale],query)}</span><Icon name="reeflat-chevron-right"/>
+        <PluginAppIcon row={entry.row} iconKey={entry.iconKey}/><span>{highlight(entry.title[locale],query)}</span><Icon name="reeflat-chevron-right"/>
        </button>
       </li>)}
       {!expanded&&matches.length>5&&<li><button type="button" data-rf-variant="text" onClick={()=>setExpanded(true)}>{translate(locale,'search.more')}</button></li>}

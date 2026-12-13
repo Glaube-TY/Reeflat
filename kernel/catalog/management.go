@@ -34,6 +34,7 @@ type managedPlugin struct {
 	Format                  int                          `json:"format"`
 	SDK                     int                          `json:"sdk"`
 	DefaultViewKey          string                       `json:"defaultViewKey,omitempty"`
+	AppIcon                 string                       `json:"appIcon,omitempty"`
 	MinAppVersion           string                       `json:"minAppVersion"`
 	DataSchemaVersion       int64                        `json:"dataSchemaVersion"`
 	StoredDataSchemaVersion int64                        `json:"storedDataSchemaVersion"`
@@ -154,6 +155,7 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 				row.Issue = versionFailure(declaration, err)
 			}
 			if row.Issue == nil && record != nil {
+				row.AppIcon = declaration.AppIcon
 				row.Available = h.available(record) && h.supports(ctx, declaration.Environments)
 				row.TrustedBuiltin = row.Bundled && row.Available
 				row.Registered = row.Available && b != nil && b.current(ctx) == nil

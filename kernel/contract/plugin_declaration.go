@@ -114,6 +114,7 @@ type PluginDeclaration struct {
 	APIDependencies              []PluginAPIDependency
 	RequiredCapabilities         []string
 	DefaultViewKey               string
+	AppIcon                      string
 	Views                        []PluginView
 	Configuration                []PluginConfigurationField
 	Appearance                   *PluginAppearance
@@ -144,7 +145,7 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 		return nil, ErrPluginDeclaration
 	}
 	required := []string{"format", "key", "version", "sdk", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
+	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
 	p := &PluginDeclaration{Runtime: raw["runtime"].(string)}
@@ -207,6 +208,19 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 			return nil, ErrPluginDeclaration
 		}
 		seenFiles[strings.ToLower(name)] = true
+	}
+	if value, exists := raw["appIcon"]; exists {
+		name, valid := value.(string)
+		if !valid || p.Format != 3 || p.Runtime == "static" || !ResourcePath(name) || !slices.Contains([]string{".webp", ".png", ".svg"}, path.Ext(name)) {
+			return nil, ErrPluginDeclaration
+		}
+		if metadata, present := files[name].(map[string]any); present {
+			size, _ := pluginInteger(metadata["size"])
+			if size < 1 || size > 256*1024 {
+				return nil, ErrPluginDeclaration
+			}
+			p.AppIcon = name
+		}
 	}
 	if p.Runtime == "ecmascript" {
 		p.Entry, ok = raw["entry"].(string)

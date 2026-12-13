@@ -45,6 +45,13 @@ export interface EnvironmentSupport {readonly backends?:readonly ('windows'|'lin
 export interface Environment {readonly backend:string;readonly frontend:'desktop'|'mobile'|'browser-desktop'|'browser-mobile'|'service';readonly os:string;readonly architecture:string;readonly capabilities:readonly string[]}
 export function getEnvironment():Promise<Environment>;
 export type ViewHost = 'desktopCanvas' | 'mobilePage' | 'mobileBento';
+export interface PluginManifestMetadata {
+  readonly format:number;
+  readonly sdk:number;
+  readonly minAppVersion:string;
+  readonly dataSchemaVersion?:number|null;
+  readonly appIcon?:string;
+}
 export type BentoSize = 'S' | 'W';
 export interface ViewDeclaration {
   readonly key:string; readonly kind:'component'|'web'; readonly title:{en:string;zh:string};

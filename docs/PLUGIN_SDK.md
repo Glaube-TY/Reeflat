@@ -18,12 +18,13 @@
 
 ## 作者声明文件
 
-内置插件和第三方插件都使用 `plugin.json`。清单采用 `format: 2`。当前接口沿用 `sdk: 1`。声明示例只列出版本字段。
+内置插件和第三方插件都使用 `plugin.json`。当前清单采用 `format: 3` 和 `sdk: 2`。以下示例列出版本字段和可选应用图标。
 
 ```json
 {
-  "format": 2,
-  "sdk": 1,
+  "format": 3,
+  "sdk": 2,
+  "appIcon": "assets/app-icon.webp",
   "version": "1.0.0",
   "minAppVersion": "0.0.2",
   "dataSchemaVersion": 1
@@ -37,6 +38,8 @@
 `dataSchemaVersion` 独立标识插件数据格式。请声明正整数，省略时按 1 处理。空间中已有较高版本时，宿主禁止降级写入。`storage.format` 仍表示存储声明本身的格式。
 
 主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments`、`requiredCapabilities` 和 `dependencies`。主题及图标包另含 `appearance`。
+
+插件可用 `appIcon` 指向包内图片。请使用正斜杠分隔的相对路径。仅支持 `.webp`、`.png` 和 `.svg`，大小为 1 字节至 256 KiB。请将图片放入打包目录。推荐使用留有透明圆角的 256 × 256 图片。宿主按安装修订号读取图片，通过 `<img>` 显示。未声明或加载失败时使用视图的 `iconKey`。导航和操作按钮继续使用线性图标。
 
 - `manifest/views.json` 持有 `views`、`defaultViewKey`、`maxInstances`。组件 key 在插件内唯一，更新中保持稳定。
 - `manifest/api.json` 持有 `operations`、`providedApis`、`apiDependencies`。各传输使用同一操作定义和处理器。

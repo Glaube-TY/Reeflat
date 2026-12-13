@@ -4,6 +4,7 @@
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "welcome",
+  "appIcon": "assets/app-icon.webp",
   "sdk": 2,
   "description": {
     "zh": "从这里开始使用 Reeflat，查看工作区、组件和常用操作的入门指引。",

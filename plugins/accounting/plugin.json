@@ -3,6 +3,7 @@
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "accounting",
+  "appIcon": "assets/app-icon.webp",
   "name": {
     "zh": "记账",
     "en": "Accounting"

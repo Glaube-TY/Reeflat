@@ -101,4 +101,6 @@ button[data-rf-part=mobile-home-search] > span:last-child {overflow:hidden; text
  gap:calc(var(--rf-space) * 3); padding-inline:calc(var(--rf-space) * 4); text-align:start; --rf-icon-size:calc(var(--rf-space) * 5);
 }
 [data-rf-part=mobile-library-scroll] button > span:not([data-rf-part=icon]) {flex:1; white-space:normal; overflow-wrap:anywhere}
+[data-rf-part=mobile-library-scroll] button:disabled {opacity:1; color:var(--rf-text-muted); background:transparent}
+[data-rf-part=mobile-library-scroll] small {max-inline-size:55%; white-space:normal}
 [data-rf-part=mobile-library-scroll] [data-rf-icon=reeflat-chevron-right] {color:var(--rf-text-muted)}

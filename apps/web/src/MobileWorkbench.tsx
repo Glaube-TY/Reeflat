@@ -10,6 +10,7 @@ import type {PageControl} from '../../../sdk/plugin/page.js';
 import {MobileSettings} from './MobileSettings';
 import {useSyncStatus} from './SyncStatus';
 import {MobileBento} from './MobileBento';
+import {PluginAppIcon} from './PluginAppIcon';
 import {useMobileHome} from './useMobileHome';
 import {MobileHomeEditor} from './MobileHomeEditor';
 import {MobileSearch} from './MobileSearch';
@@ -20,7 +21,7 @@ import './mobile-more.css';
 
 type Locale='zh'|'en';
 type RegisterGuard=(id:string,guard:()=>Promise<boolean>)=>()=>void;
-type PrimaryEntry=MobileEntry&{route:string;title:{zh:string;en:string};iconKey:string};
+type PrimaryEntry=MobileEntry&{route:string;title:{zh:string;en:string};iconKey:string;row:PluginRow};
 export interface MobileController {
  select:(id:string,handoff?:boolean)=>Promise<void>;
  finishNavigation:()=>void;
@@ -41,7 +42,7 @@ function primaryEntries(records:PluginRow[]){
  return records.filter(row=>row.installed&&row.enabled&&row.registered&&row.available!==false&&!row.issue).flatMap(row=>
   row.views.filter(view=>view.role==='primary'&&view.hosts.includes('mobilePage')&&view.available!==false).map(view=>{
    const entry={moduleKey:row.key,viewKey:view.key,mount:'mobilePrimary' as const};
-   return {...entry,route:viewIdentity(entry),title:view.title,iconKey:view.iconKey};
+   return {...entry,route:viewIdentity(entry),title:view.title,iconKey:view.iconKey,row};
   }));
 }
 
@@ -55,11 +56,15 @@ function SyncEntry({context,locale,active,onSync}:{context:string;locale:Locale;
  </button>;
 }
 
-function MobileLibrary({entries,locale,onSelect,onExtensions}:{entries:PrimaryEntry[];locale:Locale;onSelect:(route:string)=>void;onExtensions:()=>void}){
+function MobileLibrary({entries,records,locale,onSelect,onExtensions}:{entries:PrimaryEntry[];records:PluginRow[];locale:Locale;onSelect:(route:string)=>void;onExtensions:()=>void}){
+ const desktopOnly=records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes('desktopCanvas'))&&!row.views.some(view=>view.hosts.includes('mobilePage')));
  return <div data-rf-part="mobile-library-scroll">
   <ul data-rf-ui="mobile-settings-group">
    {entries.map(entry=><li key={entry.route}><button type="button" data-rf-variant="ghost" onClick={()=>onSelect(entry.route)}>
-    <Icon name={entry.iconKey}/><span>{entry.title[locale]}</span><Icon name="reeflat-chevron-right"/>
+    <PluginAppIcon row={entry.row} iconKey={entry.iconKey}/><span>{entry.title[locale]}</span><Icon name="reeflat-chevron-right"/>
+   </button></li>)}
+   {desktopOnly.map(row=><li key={row.key}><button type="button" data-rf-variant="ghost" disabled>
+    <PluginAppIcon row={row} iconKey={row.views[0].iconKey}/><span>{row.name[locale]}</span><small>{translate(locale,'workbench.unavailableOnThisDevice3')}</small>
    </button></li>)}
    <li><button type="button" data-rf-variant="ghost" onClick={onExtensions}>
     <Icon name="reeflat-puzzle"/><span>{translate(locale,'workbench.mobileExtensions')}</span><Icon name="reeflat-chevron-right"/>
@@ -207,14 +212,14 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
      {home.attention&&editHome}
      <nav data-rf-part="mobile-home-icons" aria-label={translate(locale,'workbench.mobileComponents')}>
       {icons.map(entry=><button key={entry.route} type="button" data-plugin-key={entry.moduleKey} data-rf-variant="ghost" disabled={blocked} onClick={()=>go(entry.route)}>
-       <span data-rf-part="mobile-home-tile"><Icon name={entry.iconKey}/></span><span>{entry.title[locale]}</span>
+       <span data-rf-part="mobile-home-tile"><PluginAppIcon row={entry.row} iconKey={entry.iconKey}/></span><span>{entry.title[locale]}</span>
       </button>)}
       <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><span data-rf-part="mobile-home-tile"><Icon name="reeflat-more"/></span><span>{moreLabel}</span></button>
      </nav>
      {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
      {!home.attention&&editHome}
     </section>
-    {selected===directory&&<MobileLibrary entries={entries} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
+    {selected===directory&&<MobileLibrary entries={entries} records={paused?[]:records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
     {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" hidden={entry.route!==selected}>
      <PluginPanel entry={entry} returnFromDetail={search&&entry.route===detail?returnToSearch:undefined} row={records.find(row=>row.key===entry.moduleKey)} locale={locale} active={entry.route===selected||entry.route===held}
       visible={entry.route===selected&&!settingsPresent&&!modalOpen&&!blocked} editing={false} registerGuard={registerGuard}/>

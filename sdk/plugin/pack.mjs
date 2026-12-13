@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { manifestDirectory, readPluginManifest } from './manifest.mjs';
+import { checkAppIconResource, manifestDirectory, readPluginManifest } from './manifest.mjs';
 
 // Author-side tool only. The host independently validates every field and byte.
 export async function pack(directory, output) {
@@ -36,6 +36,7 @@ export async function pack(directory, output) {
     } else { throw new Error('Not a regular package file'); }
   }
   await visit('');
+  checkAppIconResource(manifest, metadata);
   const encoded = JSON.stringify({ manifest: { version: "0.0.0", ...manifest, files: metadata }, files });
   if (Buffer.byteLength(encoded) > 4 * 1024 * 1024) throw new Error('Package size limit');
   await writeFile(target, encoded, { flag: 'wx' });

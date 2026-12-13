@@ -1,17 +1,14 @@
 import {translate,type MessageKey} from '../../../packages/i18n/messages.mts';
 import appVersion from '../../../tool/app-version.json' with {type:'json'};
 import {compareReleaseVersions,parseReleaseVersion} from '../../../tool/release-version.mjs';
+import type {PluginManifestMetadata} from '../../../sdk/plugin/index.js';
 
 export interface ExtensionIssue {
  stage:'parse'|'load'|'migrate'|'run';
  code:string;
 }
-export interface ExtensionManifest {
+export interface ExtensionManifest extends PluginManifestMetadata {
  key?:string;
- format:number;
- sdk:number;
- minAppVersion:string;
- dataSchemaVersion?:number|null;
  storedDataSchemaVersion?:number;
  issue?:ExtensionIssue;
 }

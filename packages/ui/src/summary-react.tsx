@@ -23,7 +23,7 @@ export interface SummaryViewProps {
 }
 export interface SummaryItem {id:string;title:string;detail?:string;icon?:DocumentIconValue;due?:'today'|'overdue'}
 export interface SummaryPage {items:SummaryItem[];next?:(signal:AbortSignal)=>Promise<SummaryPage>}
-export const MobileSummaryIcon=createContext('reeflat-component');
+export const MobileSummaryIcon=createContext<ReactNode>(<Icon name="reeflat-component" size={16}/>);
 
 export function SummaryList({title,locale,available,visible,readOnly,version,load,onOpen,openPrimary,empty,limit,menu,renderPreview,controls,queryScope,labels}:{
  title:string;locale:'zh'|'en';available:boolean;visible:boolean;readOnly:boolean;version:string;
@@ -109,7 +109,7 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
  return <>{available&&<section ref={hover.scope} {...hover.triggers} data-rf-ui="summary" aria-label={title} aria-busy={loaded!==key&&!readError||opening} tabIndex={menu?-1:undefined}>
   {openPrimary?<header data-rf-part="summary-header">
    <h2><button type="button" data-rf-variant="ghost" disabled={opening} onClick={()=>void open()}>
-    <Icon name={titleIcon} size={16}/><span>{title}</span><Icon name="reeflat-chevron-right" size={16}/>
+    {titleIcon}<span>{title}</span><Icon name="reeflat-chevron-right" size={16}/>
    </button></h2>
    {menu&&<button type="button" data-rf-variant="ghost" aria-label={translate(zh,'workbench.componentMenu')} aria-haspopup="menu" disabled={opening||!visible}
     onClick={event=>{

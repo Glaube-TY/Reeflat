@@ -4,6 +4,7 @@
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "launcher",
+  "appIcon": "assets/app-icon.webp",
   "sdk": 2,
   "description": {
     "zh": "集中收藏网站和常用启动项。Windows 可启动本机程序、文件夹和快捷方式；其他客户端显示当前环境支持的入口。",

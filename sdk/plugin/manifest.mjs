@@ -42,6 +42,19 @@ function declarationKeys(items = [], field) {
 
 const validKey = key => typeof key === 'string' && key.length <= 128 && /^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key);
 
+function checkAppIconPath(name) {
+  if (typeof name !== 'string' || name.length > 240 || !/^[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_-]+)*\.(webp|png|svg)$/.test(name) ||
+      name.split('/').some(part => !part || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))) {
+    throw new Error('plugin.json: invalid appIcon path');
+  }
+}
+
+export function checkAppIconResource(manifest, files) {
+  if (manifest.appIcon === undefined) return;
+  const size = files[manifest.appIcon]?.size;
+  if (!Number.isInteger(size) || size < 1 || size > 256 * 1024) throw new Error('plugin.json: missing or invalid appIcon resource');
+}
+
 function checkSyncDependencies(manifest) {
   const rules = manifest.syncDependencies;
   if (rules === undefined) return;
@@ -210,6 +223,10 @@ function checkReferences(manifest) {
 
 export async function readPluginManifest(root) {
   const manifest = await readObject(join(root, 'plugin.json'));
+  if (Object.hasOwn(manifest, 'appIcon')) {
+    if (manifest.runtime === 'static') throw new Error('plugin.json: appIcon is for plugins only');
+    checkAppIconPath(manifest.appIcon);
+  }
   if (manifest.format !== 3 || manifest.sdk !== 2) throw new Error('plugin.json: expected format 3 and sdk 2');
   if (typeof manifest.minAppVersion !== 'string' || versionPattern.exec(manifest.minAppVersion)?.[0] !== manifest.minAppVersion) {
     throw new Error('plugin.json: expected minAppVersion in x.y.z or x.y.z-rc.N format');
