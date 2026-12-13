@@ -1,5 +1,6 @@
 import {translate,type MessageKey} from '../../../packages/i18n/messages.mts';
-import {useEffect,useRef,useState} from 'react';
+import {useContext,useEffect,useRef,useState} from 'react';
+import {MobileRefresh} from './mobile-refresh';
 import {nativeInvoke,type NotificationPolicy} from './native';
 import {mobileHost,openMobileExactAlarmSettings,openMobileNotificationSettings,requestMobileNotificationPermission,onMobileNotificationChange,onMobileNotificationActivate,readMobileNotificationPolicy,writeMobileNotificationPolicy} from './mobile';
 import type {NotificationConflicts} from '../../../sdk/plugin';
@@ -170,6 +171,7 @@ function useNotificationChanges(handler:()=>void){
 
 export function NotificationCenterControl({locale,ready,compact=false,navigate,reveal}:{locale:Locale;ready:boolean;compact?:boolean;navigate:(route:NotificationRoute)=>Promise<void>;reveal?:()=>Promise<void>}){
  const [feed,setFeed]=useState<Page>(),[error,setError]=useState(false),[revision,retry]=useState(0),[refreshCount,refresh]=useState(0),[highlight,setHighlight]=useState('');
+ const session=useContext(MobileRefresh);
  const entry=useRef<HTMLSpanElement>(null),dialog=useRef<DialogControl>(null),language=useRef(locale),navigation=useRef(navigate);
  const revealBell=useRef(reveal);
  const [retainCenter,setRetainCenter]=useState(false);
@@ -233,8 +235,17 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
   if(!ready){setFeed(undefined);return;}
   let active=true,stop:(()=>Promise<void>)|undefined;
   const since=Date.now(),seen=new Set<string>(),notices=new Set<ReturnType<typeof notify>>();
+  let reading:Promise<Page>|undefined,received=0;
+  const summary=()=>reading??=nativeInvoke<Page>(operation+'list',pageArgs).finally(()=>{reading=undefined;});
+  const manual=async(signal:AbortSignal)=>{
+   const previous=received;
+   const page=await summary();
+   if(active&&!signal.aborted&&received===previous){setFeed(page);setError(false);}
+  };
+  if(session)session.notifications=manual;
   const accept=async(page:Page,initial=false)=>{
    if(!active)return;
+   received++;
    setFeed(page);
    setError(false);
    if(!initial)refresh(value=>value+1);
@@ -260,7 +271,7 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
    const load=async(initial=false)=>{
     if(!active||document.hidden||flight)return;
     flight=true;
-    try{await accept(await nativeInvoke<Page>(operation+'list',pageArgs),initial);}
+    try{await accept(await summary(),initial);}
     catch{if(active)setError(true);}
     finally{flight=false;}
    };
@@ -268,15 +279,15 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
    const off=onMobileNotificationChange(resumed);
    document.addEventListener('visibilitychange',resumed);
    void load(true);
-   return()=>{active=false;off();document.removeEventListener('visibilitychange',resumed);for(const toast of notices)toast.close();};
+   return()=>{active=false;if(session?.notifications===manual)session.notifications=undefined;off();document.removeEventListener('visibilitychange',resumed);for(const toast of notices)toast.close();};
   }
   void watchOperation<Page>(nativeInvoke,operation+'list',pageArgs,accept,()=>{if(active)setError(true);}).then(handle=>{
    if(active){stop=handle.stop;void accept(handle.value,true);}else void handle.stop().catch(()=>{});
   }).catch(async()=>{
-   try{await accept(await nativeInvoke<Page>(operation+'list',pageArgs),true);}catch{if(active)setError(true);}
+   try{await accept(await summary(),true);}catch{if(active)setError(true);}
   });
-  return()=>{active=false;void stop?.().catch(()=>{});for(const toast of notices)toast.close();};
- },[ready,revision]);
+  return()=>{active=false;if(session?.notifications===manual)session.notifications=undefined;void stop?.().catch(()=>{});for(const toast of notices)toast.close();};
+ },[ready,revision,session]);
  useEffect(()=>{
   if(!ready)return;
   let pending=false;

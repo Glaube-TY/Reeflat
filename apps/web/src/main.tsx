@@ -1015,7 +1015,7 @@ function App({space}:{space?:DataSpaceState}) {
  if(recovering&&!workbench)return <StartupScreen><p role="status">{translate(zh, "workbench.readingWorkspace")}</p></StartupScreen>;
  if(mobileShell&&!workbench&&error)return <StartupScreen busy={false}><p role="alert">{workspaceError}</p></StartupScreen>;
  const emptyShell=workbench?.panels.length===0&&!records.some(row=>row.kind==='plugin'&&row.registered&&row.enabled);
- if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench key={workbench.context} context={workbench.context} refresh={extensions.refresh} onSearchResult={async route=>{
+ if(mobileShell&&workbench)return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}><MobileWorkbench key={workbench.context} context={workbench.context} catalogFailed={extensions.failed} refresh={extensions.refresh} onSearchResult={async route=>{
   if(navigationBusy.current||opening.current||busy||settings||modalOpen)throw Error('navigation_unavailable');
   navigationBusy.current=true;
   try{

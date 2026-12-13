@@ -1,6 +1,7 @@
-import {useCallback,useEffect,useRef,useState,type ComponentProps} from 'react';
+import {useCallback,useContext,useEffect,useRef,useState,type ComponentProps} from 'react';
 import {translate} from '../../../packages/i18n/messages.mts';
-import {MobileSummaryIcon} from '../../../packages/ui/src/summary-react';
+import {MobileSummaryIcon,MobileSummaryRefresh,type SummaryRead} from '../../../packages/ui/src/summary-react';
+import {MobileRefresh} from './mobile-refresh';
 import {PluginPanel} from './PluginManager';
 import {PluginAppIcon} from './PluginAppIcon';
 import type {HomeCard} from './mobile-home';
@@ -17,6 +18,11 @@ function Card({card,index,instance,records,locale,active,registerGuard,onOpen}:P
  const frame=useRef<HTMLDivElement>(null),guards=useRef(new Set<()=>Promise<boolean>>());
  const [inView,setInView]=useState(false),[mount,setMount]=useState<'initial'|'retained'|'released'>('initial');
  const visible=active&&inView;
+ const session=useContext(MobileRefresh);
+ const register=useCallback((read:SummaryRead)=>{
+  session?.cards.set(card.id,read);
+  return ()=>{if(session?.cards.get(card.id)===read)session.cards.delete(card.id);};
+ },[session,card.id]);
  const delay=mount==='released'?Math.min(index,3)*42:0;
  const protect=useCallback<Props['registerGuard']>((id,check)=>{
   guards.current.add(check);
@@ -53,8 +59,10 @@ function Card({card,index,instance,records,locale,active,registerGuard,onOpen}:P
  return <div ref={frame} data-rf-part="mobile-card" data-card-id={card.id} data-size={card.size}>
   {!row||!view||!target?<p role="status">{translate(locale,'workbench.theComponentIsUnavailable')}</p>
    :(mount==='retained'||visible&&!delay)&&<MobileSummaryIcon value={<PluginAppIcon row={row} iconKey={view.iconKey} size={16}/>}>
+    <MobileSummaryRefresh value={register}>
     <PluginPanel key={card.view} entry={{mount:'mobileBento',cardId:card.id,moduleKey,viewKey}} row={row} locale={locale}
      active visible={visible} editing={false} registerGuard={protect} size={card.size} options={card.options} openPrimary={()=>onOpen(moduleKey,target)}/>
+    </MobileSummaryRefresh>
    </MobileSummaryIcon>}
  </div>;
 }

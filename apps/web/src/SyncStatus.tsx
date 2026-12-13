@@ -1,4 +1,5 @@
-import {useEffect,useState} from 'react';
+import {useContext,useEffect,useState} from 'react';
+import {MobileRefresh} from './mobile-refresh';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {nativeInvoke} from './native';
 import {SettingsGroup} from './SettingsGroup';
@@ -9,24 +10,37 @@ type Progress=Record<typeof metrics[number],number>;
 type SyncStatus=Progress&{protocol:1|2;owners?:(Pick<Progress,'received'|'pendingMaterialization'|'conflicts'>&{key:string})[]};
 
 export function useSyncStatus(context:string,active:boolean){
+ const session=useContext(MobileRefresh);
  const [status,setStatus]=useState<SyncStatus>(),[failed,setFailed]=useState(false),[revision,setRevision]=useState(0);
  useEffect(()=>{
   if(!active)return;
-  let current=true,reading=false;
-  const refresh=async()=>{
-   if(reading||document.hidden)return;
-   reading=true;
-   try{
-    const next=await nativeInvoke<SyncStatus>('platform.sync.status.read',{context});
-    if(![1,2].includes(next.protocol)||metrics.some(key=>!Number.isSafeInteger(next[key])||next[key]<0))throw Error('invalid_sync_status');
-    if(current){setStatus(next);setFailed(false);}
-   }catch{if(current)setFailed(true);}
-   finally{reading=false;}
+  let current=true,reading:Promise<void>|undefined;
+  const refresh=async(signal?:AbortSignal):Promise<void>=>{
+   if(reading){
+    if(!signal)return reading;
+    await reading.catch(()=>{});
+   }
+   if(!current||document.hidden||signal?.aborted)return;
+   const read=async()=>{
+    try{
+     const next=signal?(await nativeInvoke<{status:SyncStatus}>('platform.sync.relay.refresh',{context,offline:!navigator.onLine})).status:
+      await nativeInvoke<SyncStatus>('platform.sync.status.read',{context});
+     if(![1,2].includes(next.protocol)||metrics.some(key=>!Number.isSafeInteger(next[key])||next[key]<0))throw Error('invalid_sync_status');
+     if(current&&!signal?.aborted){setStatus(next);setFailed(false);}
+    }catch(error){
+     if(current&&!signal?.aborted)setFailed(true);
+     throw error;
+    }
+   };
+   reading=read().finally(()=>{reading=undefined;});
+   return reading;
   };
-  void refresh();
-  const timer=window.setInterval(()=>void refresh(),3000);
-  return()=>{current=false;clearInterval(timer);};
- },[active,context,revision]);
+  if(session)session.sync=refresh;
+  const poll=()=>{if(!session?.busy)void refresh().catch(()=>{});};
+  poll();
+  const timer=window.setInterval(poll,3000);
+  return()=>{current=false;clearInterval(timer);if(session?.sync===refresh)session.sync=undefined;};
+ },[active,context,revision,session]);
  const retry=()=>setRevision(value=>value+1);
  return {status,failed,retry};
 }

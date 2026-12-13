@@ -61,6 +61,8 @@ type relayRuntime struct {
 	close          func()
 	lastAttempt    time.Time
 	wake           chan struct{}
+	refresh        chan *s3relay.Relay
+	lastRefresh    time.Time
 	lan            *peerLAN
 	noAcceleration atomic.Bool
 	switchDraft    atomic.Pointer[modeSwitchDraft]
@@ -72,6 +74,7 @@ func (h *Host) startRelay(ctx context.Context) {
 	h.relayStatus(err)
 	state.done = make(chan struct{})
 	state.wake = make(chan struct{}, 1)
+	state.refresh = make(chan *s3relay.Relay, 1)
 	go h.relayLoop()
 }
 
@@ -97,9 +100,17 @@ func (h *Host) relayLoop() {
 	defer close(h.relay.done)
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	var refresh *s3relay.Relay
 	for {
 		h.relay.mu.Lock()
-		if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
+		if refresh != nil {
+			if refresh == h.relay.current && h.refreshBlocked() == "" && h.relayRefreshBlock(h.lanLife) == "" {
+				h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error {
+					return refresh.Sync(ctx, time.Now().UTC())
+				}))
+			}
+			refresh = nil
+		} else if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
 			h.relayStatus(h.finishModeSwitch(h.lanLife))
 		} else if !h.relay.paused.Load() && h.relay.loadErr == nil && h.relay.settings.Phase != "" {
 			h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error { return h.relayCheck(ctx, false) }))
@@ -110,6 +121,7 @@ func (h *Host) relayLoop() {
 			return
 		case <-ticker.C:
 		case <-h.relay.wake:
+		case refresh = <-h.relay.refresh:
 		}
 	}
 }

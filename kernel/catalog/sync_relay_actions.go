@@ -43,7 +43,10 @@ type relayDeviceCode struct {
 }
 
 func (h *Host) relayDefinitions() []broker.Definition {
-	var definitions []broker.Definition
+	definitions := []broker.Definition{{
+		Descriptor: broker.Descriptor{OperationID: "platform.sync.relay.refresh", DomainOperationKey: "write", Available: h.refreshAccess},
+		Call:       h.refreshSync,
+	}}
 	for _, name := range []string{"read", "configure", "test", "initialize", "join", "device-code", "approve", "recovery", "pause", "check", "resolve-note", "acceleration", "members", "address", "revoke", "mode-review", "mode-preflight", "mode-apply"} {
 		mode := "write"
 		if name == "read" || name == "members" || name == "mode-review" {

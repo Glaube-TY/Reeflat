@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useRef,useState} from 'react';
 import {OperationError} from '@reeflat/contracts';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {createRefreshQueue,sameValue,subscribeEntityChanges} from '../../../sdk/plugin/sync.js';
@@ -17,6 +17,18 @@ export function useMobileHome(locale:'zh'|'en',registerGuard:Guard,beforeChange:
  const [error,setError]=useState('');
  const confirmed=useRef<HomeSnapshot>(undefined),pending=useRef<ReturnType<typeof homeRequest>>(undefined);
  const refresh=useRef<()=>void>(()=>{}),writing=useRef(false);
+ const protectedCards=useRef(new Map<string,number>()),deferred=useRef(false);
+ const reading=useRef<Promise<HomeSnapshot>|null>(null);
+ const protect=useCallback<Guard>((id,guard)=>{
+  const release=registerGuard(id,guard),cards=protectedCards.current;
+  cards.set(id,(cards.get(id)??0)+1);
+  return ()=>{
+   release();
+   const remaining=(cards.get(id)??1)-1;
+   if(remaining)cards.set(id,remaining);
+   else if(cards.delete(id)&&deferred.current)refresh.current();
+  };
+ },[registerGuard]);
  const retire=useRef(beforeChange);
  retire.current=beforeChange;
  const allowChange=async(value:HomeLayout)=>{
@@ -25,17 +37,27 @@ export function useMobileHome(locale:'zh'|'en',registerGuard:Guard,beforeChange:
  };
  const accept=(next:HomeSnapshot)=>{
   setFailed(false);
-  if(next.state===confirmed.current?.state)return;
+  deferred.current=false;
+  if(next.state===confirmed.current?.state&&sameValue(next.value,confirmed.current?.value))return;
   confirmed.current=next;
   setSnapshot(next);
  };
+ const refreshSnapshot=async(signal:AbortSignal)=>{
+  if(writing.current||pending.current||signal.aborted)return;
+  const next=await (reading.current??=readHome().finally(()=>{reading.current=null;}));
+  if(signal.aborted||writing.current||pending.current)return;
+  const previous=confirmed.current?.value;
+  if(previous?.cards.some(card=>protectedCards.current.has(card.view+'/'+card.id)&&
+   !next.value.cards.some(item=>item.id===card.id&&item.view===card.view&&item.size===card.size&&sameValue(item.options,card.options)))){
+   deferred.current=true;
+   return {layout:previous,deferred:true};
+  }
+  accept(next);
+  return {layout:next.value,deferred:false};
+ };
  useEffect(()=>{
   const queue=createRefreshQueue(async signal=>{
-   if(writing.current)return false;
-   const next=await readHome();
-   if(signal.aborted||writing.current)return false;
-   if(!await allowChange(next.value))return false;
-   if(!signal.aborted&&!writing.current)accept(next);
+   await refreshSnapshot(signal);
   },()=>setFailed(true));
   const unsubscribe=subscribeEntityChanges(['platform'],events=>{
    if(events.some(event=>event.kind==='query.changed'||event.type==='managed-file'))queue.invalidate();
@@ -95,5 +117,5 @@ export function useMobileHome(locale:'zh'|'en',registerGuard:Guard,beforeChange:
    refresh.current();if(await discard())start();
   },
  };
- return {layout:snapshot?.value,editor,start,cancel,label:translate(locale,failed?'mobileHome.loadFailed':snapshot?.conflict?'mobileHome.conflict':snapshot?.fileId?'mobileHome.edit':'mobileHome.pending'),attention:failed||!!snapshot?.conflict};
+ return {layout:snapshot?.value,editor,start,cancel,protect,refreshSnapshot,label:translate(locale,failed?'mobileHome.loadFailed':snapshot?.conflict?'mobileHome.conflict':snapshot?.fileId?'mobileHome.edit':'mobileHome.pending'),attention:failed||!!snapshot?.conflict};
 }

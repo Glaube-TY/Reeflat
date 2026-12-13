@@ -11,6 +11,8 @@ import {useSyncStatus} from './SyncStatus';
 import {MobileBento} from './MobileBento';
 import {PluginAppIcon} from './PluginAppIcon';
 import {useMobileHome} from './useMobileHome';
+import {HomeRefresh,MobileRefresh} from './mobile-refresh';
+import {bindHomePull,type PullPhase} from './mobile-pull-refresh';
 import {MobileHomeEditor} from './MobileHomeEditor';
 import {MobileSearch} from './MobileSearch';
 import type {SearchRoute} from './mobile-search';
@@ -62,7 +64,7 @@ interface Props {
  notifications:ReactNode;feedback:ReactNode;controller:RefObject<MobileController|null>;registerGuard:RegisterGuard;
  beforeChange:(ids:string[])=>Promise<boolean>;onSettings:()=>void;onExtensions:()=>void;onSync:()=>void;
  onOpen:(moduleKey:string,viewKey:string)=>Promise<void>;
- onSearchResult:(route:SearchRoute)=>Promise<void>;refresh:()=>Promise<void>;
+ onSearchResult:(route:SearchRoute)=>Promise<void>;refresh:()=>Promise<void>;catalogFailed:boolean;
  settingsOpen:boolean;onSettingsChange:(open:boolean)=>void;settingsPath:(SettingsTab|null)[];settingsPending:boolean;onSettingsTab:(tab:SettingsTab|null)=>void;
  settingsContent:ReactNode;settingsFeedback:ReactNode;
 }
@@ -187,7 +189,64 @@ export function visitRoute(trail:Visit[],visit:Visit){
  return trail.at(-1)?.id===visit.id?trail:[...trail,visit];
 }
 
-export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
+function HomeRefreshControl({session,locale,enabled,canStart,inputs}:{
+ session:HomeRefresh;locale:Locale;enabled:boolean;canStart:()=>boolean;inputs:Parameters<HomeRefresh['start']>[0];
+}){
+ const [message,setMessage]=useState<'refreshing'|'updated'|'incomplete'|'cardFailed'|'deferred'|'partial'>();
+ const generation=useRef(0),timer=useRef<number|undefined>(undefined);
+ const button=useRef<HTMLButtonElement>(null),motion=useRef<ReturnType<typeof bindHomePull>|null>(null);
+ const [phase,setPhase]=useState<PullPhase>('idle');
+ const reset=()=>{
+  motion.current?.cancel();
+  generation.current++;
+  session.cancel();clearTimeout(timer.current);setMessage(undefined);
+ };
+ useLayoutEffect(()=>{
+  if(!enabled){reset();return;}
+  const hide=()=>{if(document.hidden)reset();};
+  document.addEventListener('visibilitychange',hide);
+  window.addEventListener('pagehide',reset);
+  return ()=>{
+   document.removeEventListener('visibilitychange',hide);
+   window.removeEventListener('pagehide',reset);
+   generation.current++;session.cancel();clearTimeout(timer.current);
+  };
+ },[enabled,session]);
+ const start=()=>{
+  if(!enabled||!canStart()||document.hidden||session.busy||layerState().count)return false;
+  const round=++generation.current,started=performance.now();
+  clearTimeout(timer.current);setMessage('refreshing');
+  const done=(result:typeof message)=>{motion.current?.finish();setMessage(result);};
+  timer.current=window.setTimeout(()=>done(undefined),3000);
+  const finish=(result:Exclude<typeof message,'refreshing'>)=>{
+   if(generation.current!==round)return;
+   clearTimeout(timer.current);
+   timer.current=window.setTimeout(()=>done(result),Math.max(0,480-(performance.now()-started)));
+  };
+  void session.start(inputs).then(result=>finish(result.failed?'cardFailed':result.incomplete?'incomplete':result.deferred?'deferred':result.skipped?'partial':'updated'),()=>finish('incomplete'));
+  return true;
+ };
+ const latest=useRef({canStart,start});
+ useLayoutEffect(()=>{latest.current={canStart,start};});
+ useLayoutEffect(()=>{
+  const page=button.current?.closest<HTMLElement>('[data-rf-part=mobile-home]');
+  if(!page||!enabled)return;
+  const binding=bindHomePull(page,()=>latest.current.canStart()&&!session.busy&&!layerState().count,setPhase,()=>latest.current.start());
+  motion.current=binding;
+  const off=observeLayers(()=>{if(layerState().count)binding.cancel();});
+  return ()=>{off();binding.close();motion.current=null;};
+ },[session,enabled]);
+ const action=phase==='pulling'?'pull':phase==='armed'?'release':message;
+ return <>
+  <button ref={button} type="button" data-rf-part="home-refresh" disabled={!enabled} onClick={start}>{translate(locale,'mobileHome.refresh')}</button>
+  <span role="status" aria-live="polite" data-rf-part="mobile-home-pull" data-refresh={message} data-phase={phase}>
+   {(phase==='pulling'||phase==='armed'||message==='refreshing')&&<Icon name={message==='refreshing'?'reeflat-refresh':'reeflat-chevron-down'} size={16}/>}
+   {action&&translate(locale,`mobileHome.${action}`)}
+  </span>
+ </>;
+}
+
+export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,catalogFailed,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
  const [trail,setTrail]=useState<Visit[]>([]),[held,setHeld]=useState<string>(),[settingsPresent,setSettingsPresent]=useState(false);
  const [search,setSearch]=useState(false),[dialogTarget,setDialogTarget]=useState(false);
  const openingResult=useRef(false),composing=useRef(false);
@@ -196,6 +255,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
  const entries=paused?[]:primaryEntries(records);
  const ordered=(keys:readonly string[])=>keys.flatMap(key=>entries.find(entry=>entry.route===key)??[]);
  const home=useMobileHome(locale,registerGuard,beforeChange);
+ const [session]=useState(()=>new HomeRefresh());
  const tabs=ordered(home.layout?.tabs??[]);
  const icons=ordered(home.layout?.icons??[]);
  const current=trail.at(-1),selected=current?.id;
@@ -303,6 +363,11 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
     </header>}
     {feedback}
     <section {...homeReturn} data-rf-part="mobile-home" hidden={!!selected} aria-label={homeLabel}>
+     <MobileRefresh value={session}>
+     <HomeRefreshControl session={session} locale={locale} enabled={homeVisible&&!blocked&&!modalOpen&&!settingsPending&&!held&&!paused}
+      canStart={()=>!flight.current&&!composing.current&&!openingResult.current}
+      inputs={{layout:home.layout,records,catalogFailed,refreshSnapshot:home.refreshSnapshot,refresh}}/>
+     <div data-rf-part="mobile-home-content">
      <header data-rf-part="mobile-home-toolbar">
       <button type="button" data-rf-variant="ghost" data-rf-size="icon" data-rf-part="mobile-settings-entry" aria-label={translate(locale,'workbench.settings')} title={translate(locale,'workbench.settings')} onClick={onSettings}><Icon name="reeflat-settings"/></button>
       <button type="button" data-rf-variant="ghost" data-rf-part="mobile-home-search" disabled={blocked} onClick={()=>setSearch(true)}>
@@ -318,8 +383,10 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
       </button>)}
       <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><span data-rf-part="mobile-home-tile"><Icon name="reeflat-more"/></span><span>{moreLabel}</span></button>
      </nav>
-     {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
+     {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={home.protect} onOpen={onOpen}/>}
      {!home.attention&&editHome}
+     </div>
+     </MobileRefresh>
     </section>
     {trail.some(item=>item.id===directory)&&<MobileLibrary hidden={selected!==directory} entries={entries} records={paused?[]:records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
     {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" inert={entry.route!==selected||undefined} hidden={entry.route!==selected}>
