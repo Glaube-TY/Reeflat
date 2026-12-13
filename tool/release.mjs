@@ -11,6 +11,7 @@ import {appVersion,appVersionFiles,projectAppVersion} from './app-version.mjs';
 import {releaseJournal,retryRead} from './release-transaction.mjs';
 import {gh,githubReleases,publishArtifacts,repository} from './release-publication.mjs';
 import {readR2Channel,readReleaseArtifacts,r2Credentials} from './release-r2.mjs';
+import {inspectRetention,pruneR2,retentionCount} from './release-retention.mjs';
 import {buildReleasePackages,releaseSigning,verifyReleaseSignatures} from './release-signing.mjs';
 import {compareReleaseVersions,parseReleaseVersion,releaseAssetNames} from './release-version.mjs';
 
@@ -249,6 +250,7 @@ async function checkedArtifacts(directory,plan){
 }
 
 function validateSavedPlan(plan,tag){
+ if(plan.keep!==undefined&&retentionCount(plan.keep)!==plan.keep)throw Error('Invalid saved retention policy');
  if(plan.format!==1||plan.tag!==tag||'v'+plan.version!==tag||parseReleaseVersion(plan.version)?.channel!==plan.channel||
     !commitPattern.test(plan.base)||plan.revision!==null&&!commitPattern.test(plan.revision)||
     typeof plan.title!=='string'||typeof plan.summary!=='string'||typeof plan.notes!=='string'||digest(plan.notes)!==plan.notesHash||
@@ -280,15 +282,49 @@ async function execute(plan,directory,signing,configuration){
  const artifacts=await checkedArtifacts(directory,plan);
  await pushRelease(plan,()=>savePlan(directory,plan));
  const proof=await publishArtifacts(plan,artifacts,join(directory,plan.artifactDirectory),notesFile,configuration,()=>savePlan(directory,plan));
- console.log(JSON.stringify({tag:plan.tag,channel:plan.channel,commit:plan.revision,objects:proof},null,2));
+ console.log(JSON.stringify({tag:plan.tag,channel:plan.channel,commit:plan.revision,objects:proof,retention:plan.retention},null,2));
 }
 
-async function main(){
- const {values:request}=parseArgs({options:{
+async function withReleaseLock(tag,work){
+ await mkdir(staging,{recursive:true});
+ const lock=join(staging,'release.lock');
+ await writeFile(lock,JSON.stringify({pid:process.pid,tag})+'\n',{flag:'wx'});
+ try{return await work();}
+ finally{await unlink(lock);}
+}
+
+async function cleanup(request,keep){
+ const channel=request.channel??'stable';
+ if(!['stable','preview'].includes(channel)||request.publish||
+    [request.version,request.summary,request['notes-file'],request.resume].some(value=>value!==undefined)||
+    request.apply!==undefined&&(request['dry-run']||!/^[a-f0-9]{64}$/.test(request.apply))){
+  throw Error('Use --prune-r2 [--channel stable|preview] [--keep N] [--dry-run | --apply <fingerprint>]');
+ }
+ const configuration=await r2Credentials();
+ if(!request.apply){
+  const result=await inspectRetention(configuration,channel,keep);
+  console.log(JSON.stringify({dryRun:true,...result,deleted:0,freedBytes:0},null,2));
+  return;
+ }
+ const plan={tag:'prune-'+channel,channel,keep,revision:request.apply};
+ await withReleaseLock(plan.tag,async()=>{
+  const directory=await mkdtemp(join(staging,plan.tag+'-'));
+  console.log('R2 cleanup journal: build/release-staging/'+basename(directory)+'/plan.json');
+  await pruneR2(plan,configuration,()=>savePlan(directory,plan),{approval:request.apply});
+  console.log(JSON.stringify(plan.retention,null,2));
+ });
+}
+
+export async function main(args=process.argv.slice(2)){
+ const {values:request}=parseArgs({args,options:{
   channel:{type:'string'},version:{type:'string'},summary:{type:'string'},'notes-file':{type:'string'},
   'dry-run':{type:'boolean'},publish:{type:'boolean'},resume:{type:'string'},
+  keep:{type:'string'},'prune-r2':{type:'boolean'},apply:{type:'string'},
  }});
- if(request['dry-run']&&request.publish||request.resume&&[request.channel,request.version,request.summary,request['notes-file']].some(value=>value!==undefined)){
+ const keep=retentionCount(request.keep);
+ if(request['prune-r2'])return cleanup(request,keep);
+ if(request.apply!==undefined)throw Error('--apply requires --prune-r2');
+ if(request['dry-run']&&request.publish||request.resume&&[request.channel,request.version,request.summary,request['notes-file'],request.keep].some(value=>value!==undefined)){
   throw Error('Dry-run cannot publish and resume uses the existing plan');
  }
  if(request.resume&&(!request.resume.startsWith('v')||!parseReleaseVersion(request.resume.slice(1))))throw Error('Use --resume v<version>');
@@ -323,7 +359,7 @@ async function main(){
    const notes=request['notes-file']?releaseNotes(await readFile(resolve(request['notes-file']),'utf8')):
     prompt&&!request['dry-run']?await editNotes(prompt,previous?'v'+previous:null,version):'';
    const title='Reeflat '+version+(summary?' · '+summary:'');
-   plan={format:1,tag,version,channel,androidVersionCode,base,revision:null,title,summary,notes,notesHash:digest(notes),phase:'planned'};
+   plan={format:1,tag,version,channel,keep,androidVersionCode,base,revision:null,title,summary,notes,notesHash:digest(notes),phase:'planned'};
    directory=join(staging,tag);
   }
   const signing=await releaseSigning();
@@ -336,26 +372,21 @@ async function main(){
     (previousChannel?.etag??null)!==(plan.previousChannel?.etag??null))throw Error('The R2 channel advanced after planning');
   console.log(JSON.stringify({tag:plan.tag,channel:plan.channel,androidVersionCode:plan.androidVersionCode,
    source:plan.revision??plan.base,title:plan.title,notesSha256:plan.notesHash,gitHub:repository,
-   r2:'reeflat-releases/updates/v2/'+plan.channel+'/latest.json',assets:Object.values(releaseAssetNames(plan.version)),phase:plan.phase},null,2));
+   r2:'reeflat-releases/updates/v2/'+plan.channel+'/latest.json',keep:plan.keep,assets:Object.values(releaseAssetNames(plan.version)),phase:plan.phase},null,2));
   if(request['dry-run']){
    console.log('Dry run complete. Git, GitHub and R2 reads only.');
    return;
   }
   if(prompt&&(await prompt.question('Build, sign and publish this plan? [y/N] ')).trim().toLowerCase()!=='y')return;
   if(!plan.notes)throw Error('Release notes are required');
-  await mkdir(staging,{recursive:true});
-  const lock=join(staging,'release.lock');
-  await writeFile(lock,JSON.stringify({pid:process.pid,tag:plan.tag})+'\n',{flag:'wx'});
-  try{
+  await withReleaseLock(plan.tag,async()=>{
    if(!request.resume){
     if(!cleanWorktree()||readHead()!==plan.base||(await remoteRefs()).get('refs/heads/main')!==plan.base)throw Error('Release baseline changed after confirmation');
     await mkdir(directory);
     await savePlan(directory,plan);
    }
    await execute(plan,directory,signing,configuration);
-  }finally{
-   await unlink(lock);
-  }
+  });
  }finally{
   prompt?.close();
  }

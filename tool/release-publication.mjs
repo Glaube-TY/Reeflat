@@ -3,6 +3,7 @@ import {releaseJournal,retryRead} from './release-transaction.mjs';
 import {join} from 'node:path';
 import {activateR2Release,stageR2Release,missingReleaseAssets,verifyGitHubAssets,verifyR2Release} from './release-r2.mjs';
 import {compareReleaseVersions,parseReleaseVersion} from './release-version.mjs';
+import {pruneR2} from './release-retention.mjs';
 
 export const repository='Glaube-TY/Reeflat';
 
@@ -58,6 +59,7 @@ const destination={
  stage:stageR2Release,
  activate:activateR2Release,
  verify:verifyR2Release,
+ prune:pruneR2,
 };
 
 async function readPublication(plan,artifacts,remote,step){
@@ -117,7 +119,10 @@ export async function publishArtifacts(plan,artifacts,directory,notesFile,config
  await save();
  await remote.activate(artifacts,configuration,plan.previousChannel,journal);
  const proof=await remote.verify(artifacts);
+ if(!proof||plan.keep!==undefined&&(!Array.isArray(proof)||proof.length!==artifacts.assets.length+1||
+    proof.some(object=>object.status!==200)))throw Error('Incomplete public verification');
  plan.phase='verified';
  await save();
+ if(plan.keep!==undefined)await remote.prune(plan,configuration,save,{published:artifacts});
  return proof;
 }

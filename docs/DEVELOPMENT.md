@@ -49,13 +49,19 @@ npm run release
 npm run release -- --dry-run --channel stable --version 0.0.2
 npm run release -- --channel stable --version 0.0.2 --summary "更新摘要" --notes-file public-notes.md --publish
 npm run release -- --resume v0.0.2
+npm run release -- --prune-r2 --channel stable --keep 2 --dry-run
+npm run release -- --prune-r2 --channel stable --keep 2 --apply "<fingerprint>"
 ```
 
 交互式发版默认选择正式版。无后缀版本设为 GitHub Latest。带 `-rc.N` 的版本设为 Prerelease。Android 版本码跨渠道递增。脚本复用 Windows 和 Android 发行构建。指定 `REEFLAT_RELEASE_EDITOR` 可选择更新说明编辑器。
 
 发版前准备 Windows 与 Android 工具链，并登录有 Reeflat 发布权限的 GitHub CLI。正式签名材料及 R2 配置放在用户目录的 `.reeflat-release-keys`。使用已有的 `windows-release.key`、配套公钥和口令文件、`android-release.jks`、Android 口令文件与 `r2.env`。R8 映射保存在本机构建目录。Windows 系统可能提示 SmartScreen。
 
-从与远端对齐的干净 `main` 启动。脚本固定提交并验签，随后上传 GitHub 草稿与 R2 版本资产。GitHub 发布后按条件切换 R2 活动清单。清单使用 schema 2。正式版与预览版各用 `updates/v2/<渠道>/latest.json`。复核两源字节后返回完成。
+从与远端对齐的干净 `main` 启动。脚本固定提交并验签，随后上传 GitHub 草稿与 R2 版本资产。GitHub 发布后按条件切换 R2 活动清单。清单使用 schema 2。正式版与预览版各用 `updates/v2/<渠道>/latest.json`。本地、GitHub 与 R2 的资产校验通过后，脚本才清理本次发布频道的 R2 旧包。
+
+`--keep N` 按语义化版本保留最新 N 版，默认为 2，最少为 1。正式版与预览版分别排序。所有在线频道清单引用的版本均受保护，包括旧预览入口。工具只处理 `releases/v<版本>/` 下与该版本匹配的发行文件。它不会删除频道清单或 GitHub 归档。
+
+单独清理时，先用 `--prune-r2 --dry-run` 核对版本、对象键和预计释放字节数。将输出的 `fingerprint` 值填入 `--apply` 后执行。省略 `--apply` 时只读。清单或盘点结果变化后需重新预演。删除前，工具将旧包逐项与 GitHub 归档的大小和 SHA-256 比对。每次删除后会回读源站。若清理中断，先核对日志中的删除意图和源站状态，再单独预演剩余对象。
 
 发版计划和摘要位于忽略的 `build/release-staging/`。失败时保留原资产，用同标签续跑。若中断留下锁，先核实锁中的进程已退出，再清除锁文件。镜像诊断可用 `node tool/release-r2.mjs -- <资产目录> --verify`。开发版与便携版通过下载页更新。早期安装可从[正式发布页](https://github.com/Glaube-TY/Reeflat/releases/latest)手动覆盖。
 

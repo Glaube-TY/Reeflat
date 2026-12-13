@@ -29,8 +29,8 @@ export async function retryRead(label,read,delays=[1000,2000,4000,8000,15000]){
 }
 
 export function releaseJournal(plan,save){
- const {tag,channel,revision,title,notesHash,androidVersionCode,previousChannel,assets}=plan;
- const fingerprint=createHash('sha256').update(JSON.stringify({tag,channel,revision,title,notesHash,androidVersionCode,previousChannel,assets})).digest('hex');
+ const {tag,channel,revision,title,notesHash,androidVersionCode,previousChannel,assets,keep}=plan;
+ const fingerprint=createHash('sha256').update(JSON.stringify({tag,channel,revision,title,notesHash,androidVersionCode,previousChannel,assets,keep})).digest('hex');
  const intents=plan.intents??=[];
  if(intents.some(entry=>entry.fingerprint!==fingerprint))throw Error('Release intent differs from the approved plan');
  return async (operation,expected,write,confirm)=>{

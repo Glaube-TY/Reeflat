@@ -157,7 +157,7 @@ export async function r2Credentials(file){
  return {endpoint,bucket,access,secret};
 }
 
-function signedRequest(configuration,method,asset,condition={}){
+function signedRequest(configuration,method,asset,condition={},query=''){
  const {endpoint,bucket,access,secret}=configuration;
  const path='/'+bucket+'/'+asset.key;
  const date=new Date().toISOString().replace(/[:-]|\.\d{3}/g,'');
@@ -176,12 +176,163 @@ function signedRequest(configuration,method,asset,condition={}){
  const signed={...headers,host:endpoint.host};
  const names=Object.keys(signed).sort();
  const canonical=names.map(name=>name+':'+signed[name]+'\n').join('');
- const canonicalRequest=[method,path,'',canonical,names.join(';'),headers['x-amz-content-sha256']].join('\n');
+ const canonicalRequest=[method,path,query,canonical,names.join(';'),headers['x-amz-content-sha256']].join('\n');
  const signingKey=[day,'auto','s3','aws4_request'].reduce((key,part)=>hmac(key,part),'AWS4'+secret);
  const signature=hmac(signingKey,['AWS4-HMAC-SHA256',date,scope,digest(canonicalRequest)].join('\n')).toString('hex');
  headers.authorization='AWS4-HMAC-SHA256 Credential='+access+'/'+scope+',SignedHeaders='+names.join(';')+',Signature='+signature;
  if(!payload)headers['accept-encoding']='identity';
- return request(new URL(path,endpoint),'R2 '+asset.name,{method,headers,body:payload});
+ return request(new URL(path+(query?'?'+query:''),endpoint),'R2 '+asset.name,{method,headers,body:payload});
+}
+
+export function releaseObjectVersion(key){
+ const parts=key.split('/');
+ if(parts.length!==3||parts[0]!=='releases'||!parts[1].startsWith('v'))return;
+ const version=parts[1].slice(1);
+ if(parseReleaseVersion(version)&&Object.values(releaseAssetNames(version)).includes(parts[2]))return version;
+}
+
+async function releasePage(configuration,token){
+ const continuation=token?'continuation-token='+encodeURIComponent(token).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase())+'&':'';
+ const query=continuation+'encoding-type=url&list-type=2&prefix=releases%2Fv';
+ const response=await signedRequest(configuration,'GET',{name:'release inventory',key:''},{},query);
+ if(response.status!==200){
+  await response.body?.cancel();
+  throw httpFailure('List R2 releases',response);
+ }
+ const xml=await response.text();
+ const entries=[...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)];
+ const truncated=/<IsTruncated>(true|false)<\/IsTruncated>/.exec(xml)?.[1];
+ const next=/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(xml)?.[1];
+ if(!xml.trimEnd().endsWith('</ListBucketResult>')||!truncated||(truncated==='true')!==Boolean(next)||
+    Number(/<KeyCount>(\d+)<\/KeyCount>/.exec(xml)?.[1])!==entries.length||!xml.includes('<EncodingType>url</EncodingType>')){
+  throw Error('Incomplete R2 release inventory');
+ }
+ const objects=[];
+ for(const [,entry] of entries){
+  const encoded=/<Key>([^<]+)<\/Key>/.exec(entry)?.[1];
+  if(!encoded)throw Error('Missing R2 object key');
+  const key=decodeURIComponent(encoded);
+  if(!releaseObjectVersion(key))continue;
+  const size=Number(/<Size>(\d+)<\/Size>/.exec(entry)?.[1]);
+  const etag=/<ETag>([^<]+)<\/ETag>/.exec(entry)?.[1].replaceAll('&quot;','"');
+  if(!Number.isSafeInteger(size)||!/^"[a-zA-Z0-9-]+"$/.test(etag??''))throw Error('Invalid R2 object metadata: '+key);
+  objects.push({key,size,etag});
+ }
+ return {objects,next};
+}
+
+export async function listR2ReleaseObjects(configuration){
+ const keys=new Map(),tokens=new Set();
+ let token;
+ do{
+  const page=await retryRead('R2 inventory',()=>releasePage(configuration,token));
+  for(const item of page.objects){
+   if(keys.has(item.key))throw Error('Duplicate R2 release object');
+   keys.set(item.key,item);
+  }
+  token=page.next;
+  if(tokens.has(token))throw Error('Repeated R2 continuation token');
+  tokens.add(token);
+ }while(token);
+ return [...keys.values()].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+}
+
+async function retentionFeed(configuration,channel,publicCheck){
+ const legacy=channel==='legacy';
+ const key=legacy?'updates/preview/latest.json':'updates/v2/'+channel+'/latest.json';
+ const origin=await retryRead('R2 '+key,()=>readPointer(configuration,key));
+ if(publicCheck){
+  const served=await retryRead('Public '+key,async()=>{
+   const response=await request(mirror+'/'+key,'Public '+key,{headers:{'accept-encoding':'identity'}});
+   if(response.status===404){
+    await response.body?.cancel();
+    return null;
+   }
+   return readManifest(response,'Public '+key);
+  });
+  if(Boolean(origin)!==Boolean(served)||origin&&!origin.bytes.equals(served))throw Error('Public and origin channel manifests differ');
+ }
+ if(!origin)return null;
+ const {bytes,etag}=origin;
+ const metadata=legacy?JSON.parse(bytes):manifestMetadata(bytes,key);
+ const {version}=metadata;
+ if(!parseReleaseVersion(version)||metadata.reeflat?.channel!==(legacy?'preview':channel)||
+    metadata.reeflat.schema!==(legacy?1:2))throw Error('Invalid live channel: '+key);
+ const names=releaseAssetNames(version);
+ const base='https://github.com/'+repository+'/releases/download/v'+version+'/';
+ const {windowsSetup,windowsPortable,android}=metadata.reeflat;
+ if((!legacy||windowsSetup)&&windowsSetup?.url!==base+names.setup||windowsPortable?.url!==base+names.portable||
+    android?.url!==base+names.apk||metadata.platforms?.['windows-x86_64']?.url!==base+names.setup){
+  throw Error('Unexpected live release references');
+ }
+ return {key,version,sha256:digest(bytes),etag,size:bytes.length};
+}
+
+export async function retentionFeeds(configuration,publicCheck=true){
+ const channels=['stable','preview','legacy'];
+ const feeds=await Promise.all(channels.map(channel=>retentionFeed(configuration,channel,publicCheck)));
+ return Object.fromEntries(channels.map((channel,index)=>[channel,feeds[index]]));
+}
+
+export function liveRelease(feeds,version){
+ return Object.values(feeds).some(feed=>feed?.version===version);
+}
+
+export async function verifyR2Archive(configuration,version,objects){
+ const tag='v'+version;
+ const release=await retryRead('GitHub '+tag,()=>githubRelease(tag));
+ if(release.tag_name!==tag)throw Error('Invalid GitHub archive for '+tag);
+ await Promise.all(objects.map(async object=>{
+  const {key,size,etag}=object;
+  if(releaseObjectVersion(key)!==version)throw Error('Unexpected release key');
+  const matches=release.assets.filter(asset=>asset.name===key.split('/')[2]);
+  const asset=matches[0];
+  if(matches.length!==1||asset.state!=='uploaded'||asset.size!==size||!/^sha256:[a-f0-9]{64}$/.test(asset.digest)){
+   throw Error('No matching GitHub archive for '+key);
+  }
+  await retryRead('Verify '+key,async()=>{
+   const response=await signedRequest(configuration,'GET',{name:key,key},{'if-match':etag});
+   if(response.status!==200||response.headers.get('etag')!==etag){
+    await response.body?.cancel();
+    throw httpFailure('Verify '+key,response);
+   }
+   const hash=createHash('sha256');
+   let received=0;
+   for await(const chunk of response.body){
+    received+=chunk.length;
+    if(received>size)throw Error('R2 object exceeded its listed size');
+    hash.update(chunk);
+   }
+   if(received!==size||'sha256:'+hash.digest('hex')!==asset.digest)throw Error('Archive differs from R2: '+key);
+   return true;
+  });
+ }));
+}
+
+export async function removeR2ReleaseObject(configuration,channel,feeds,object,journal){
+ const {key,size,etag}=object;
+ const version=releaseObjectVersion(key);
+ if(!version||parseReleaseVersion(version).channel!==channel||liveRelease(feeds,version)){
+  throw Error('Protected R2 object');
+ }
+ const asset={key,name:key};
+ const head=()=>retryRead('Inspect '+key,async()=>{
+  const response=await signedRequest(configuration,'HEAD',asset);
+  if(response.status===404)return null;
+  if(response.status!==200)throw httpFailure('Inspect '+key,response);
+  return response.headers;
+ });
+ await journal('r2.delete:'+key,{key,etag,size,channelHash:feeds[channel].sha256},async()=>{
+  const headers=await head();
+  if(!headers||headers.get('etag')!==etag||headers.get('content-length')!==String(size))throw Error('R2 object changed: '+key);
+  const current=await retentionFeeds(configuration,false);
+  if(JSON.stringify(current)!==JSON.stringify(feeds))throw Error('R2 channel changed during cleanup');
+  const response=await signedRequest(configuration,'DELETE',asset,{'if-match':etag});
+  await response.body?.cancel();
+  if(response.status!==204)throw httpFailure('Delete '+key,response);
+ },async()=>{
+  if(await head())throw Error('R2 deletion not confirmed: '+key);
+ });
 }
 
 function cacheMatches(value,expected){
@@ -224,18 +375,26 @@ export function readR2Channel(configuration,channel){
  return retryRead('R2 '+channel,()=>readChannel(configuration,channel));
 }
 
-async function readChannel(configuration,channel){
- if(channel!=='stable'&&channel!=='preview')throw Error('Invalid update channel');
- const asset={name:'latest.json',key:'updates/v2/'+channel+'/latest.json'};
+async function readPointer(configuration,key){
+ const asset={name:'latest.json',key};
  const response=await signedRequest(configuration,'GET',asset);
  if(response.status===404){
   await response.body?.cancel();
   return null;
  }
  const etag=response.headers.get('etag');
- const bytes=await readManifest(response,'Existing R2 '+channel);
+ const bytes=await readManifest(response,'Existing R2 '+key);
+ if(!/^"[a-zA-Z0-9-]+"$/.test(etag??''))throw Error('Invalid R2 channel or ETag');
+ return {etag,bytes};
+}
+
+async function readChannel(configuration,channel){
+ if(channel!=='stable'&&channel!=='preview')throw Error('Invalid update channel');
+ const pointer=await readPointer(configuration,'updates/v2/'+channel+'/latest.json');
+ if(!pointer)return null;
+ const {etag,bytes}=pointer;
  const metadata=manifestMetadata(bytes,'Existing R2 '+channel);
- if(metadata.reeflat.channel!==channel||!/^"[a-zA-Z0-9-]+"$/.test(etag??''))throw Error('Invalid R2 channel or ETag');
+ if(metadata.reeflat.channel!==channel)throw Error('Invalid R2 channel or ETag');
  return {etag,version:metadata.version,sha256:digest(bytes)};
 }
 
