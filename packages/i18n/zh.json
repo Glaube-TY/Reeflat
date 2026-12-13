@@ -1068,7 +1068,7 @@
   "mobileHome.adjust": "调整所选版本",
   "mobileHome.keep": "保留此版",
   "mobileHome.discardAdjust": "放弃手动调整并重新比较原稿？",
-  "workbench.mobileAccountSettings": "账号与设置",
+  "workbench.mobileBackTo": "返回{0}",
   "workbench.mobileBack": "返回",
   "workbench.mobileComponents": "全部组件",
   "workbench.mobileExtensions": "扩展管理",

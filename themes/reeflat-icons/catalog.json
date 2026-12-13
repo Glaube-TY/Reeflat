@@ -94,6 +94,14 @@
       "source": "arrow-up-wide-narrow"
     },
     {
+      "name": "reeflat-assistant",
+      "label": {
+        "zh": "AI 助理",
+        "en": "AI Assistant"
+      },
+      "source": "bot"
+    },
+    {
       "name": "reeflat-bell",
       "label": {
         "zh": "提醒",
@@ -835,7 +843,7 @@
         "zh": "设置",
         "en": "settings"
       },
-      "source": "sliders-horizontal"
+      "source": "settings"
     },
     {
       "name": "reeflat-sidebar-collapse",

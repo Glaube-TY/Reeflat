@@ -31,11 +31,17 @@ export function bindHorizontalSwipe(element,onSwipe,available=()=>true,options={
 }
 
 const backBindings=new Set();
+let returning=false;
 const back=event=>{
  if(event.defaultPrevented)return;
  const eligible=[...backBindings].filter(item=>item.available()&&item.element.getClientRects().length&&!item.element.closest('[hidden],[inert]'));
  const item=eligible.find(candidate=>!eligible.some(child=>child!==candidate&&candidate.element.contains(child.element)));
- if(item){event.preventDefault();void Promise.resolve().then(item.handler).catch(()=>{});}
+ if(!item&&!returning)return;
+ event.preventDefault();
+ if(returning)return;
+ returning=true;
+ const result=Promise.resolve().then(item.handler).catch(()=>{}).finally(()=>{returning=false;});
+ if(event instanceof CustomEvent&&typeof event.detail==='function')event.detail(result);
 };
 /** The deepest visible component handles Back before its containing page. */
 export function bindBackNavigation(element, handler, available) {

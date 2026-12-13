@@ -172,14 +172,19 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
  const [feed,setFeed]=useState<Page>(),[error,setError]=useState(false),[revision,retry]=useState(0),[refreshCount,refresh]=useState(0),[highlight,setHighlight]=useState('');
  const entry=useRef<HTMLSpanElement>(null),dialog=useRef<DialogControl>(null),language=useRef(locale),navigation=useRef(navigate);
  const revealBell=useRef(reveal);
+ const [retainCenter,setRetainCenter]=useState(false);
+ const returning=useRef(false),deferred=useRef<ReturnType<typeof notify>|null>(null);
  revealBell.current=reveal;
  language.current=locale;
  navigation.current=navigate;
  const action=useRef<(input:{jobId:string}|{token:string})=>Promise<void>>(async()=>{});
  const showCenter=useRef<()=>void>(null);
  action.current=async input=>{
+  let jobId:string|undefined;
+  const fromCenter=compact&&'jobId' in input&&!!document.querySelector('[data-rf-part=notification-center]');
   try{
    const route=await nativeInvoke<NotificationRoute>(operation+'open',input);
+   jobId=route.jobId??('jobId' in input?input.jobId:undefined);
    if(route.center){
     setHighlight(route.jobId??'');
     showCenter.current?.();
@@ -188,6 +193,7 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
    const center=document.querySelector<HTMLElement>('[data-rf-part=notification-center]');
    if(center){
     if(!canAnchorLayer(center))throw Error('navigation_unavailable');
+    if(fromCenter){returning.current=true;setRetainCenter(true);}
     dialog.current?.close();
     const until=performance.now()+1000;
     while(center.isConnected&&performance.now()<until)await new Promise(resolve=>setTimeout(resolve,20));
@@ -206,9 +212,21 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
     }
    }
   }catch(cause){
-   if(cause instanceof Error&&cause.message==='protected_input')return;
-   if(compact)showCenter.current?.();
+   if(compact&&jobId&&cause instanceof Error&&['protected_input','navigation_unavailable'].includes(cause.message)){
+    const pendingId=jobId;
+    deferred.current?.close();
+    const notice=notify(translate(language.current,'workbench.resolveUnsavedPanelInputFirst'),{duration:0,key:'pending-notification'});
+    deferred.current=notice;
+    const open=document.createElement('button');
+    open.type='button';open.dataset.rfVariant='text';open.textContent=translate(language.current,'workbench.notificationView');
+    open.onclick=()=>{notice.close();void action.current({jobId:pendingId});};
+    notice.element.insertBefore(open,notice.element.lastElementChild);
+    return;
+   }
+   if(compact&&!fromCenter&&entry.current?.getClientRects().length)showCenter.current?.();
    notify(translate(language.current,'workbench.notificationTargetUnavailable'),{key:'reminder-target-unavailable'});
+  }finally{
+   if(fromCenter&&returning.current)requestAnimationFrame(()=>showCenter.current?.());
   }
  };
  useEffect(()=>{
@@ -279,15 +297,16 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
   const unobserve=observeLayers(open);
   const activate=(token:string)=>void action.current({token});
   const stop=mobileHost?onMobileNotificationActivate(activate):window.reeflat?.notifications?.onActivate(activate);
-  return()=>{pending=false;stop?.();unobserve();showCenter.current=null;};
+  return()=>{pending=false;deferred.current?.close();stop?.();unobserve();showCenter.current=null;};
  },[ready]);
  const count=feed?.unreadCount??0;
  const label=translate(locale,'workbench.notifications')+(count?translate(locale,'workbench.unreadNotifications',[count]):'');
  const returnFocus=()=>{const bell=entry.current?.querySelector('button');return bell?.getClientRects().length?bell:sidebarOpener()??false;};
+ const content=()=><Center locale={locale} feed={feed} error={error} highlight={highlight} pendingRefresh={refreshCount} onRetry={()=>retry(value=>value+1)} onOpen={jobId=>{if(compact)setHighlight(jobId);void action.current({jobId});}}/>;
  return <span ref={entry} data-rf-part="notification-entry"><DialogTrigger label={label} disabled={!ready} variant="ghost" size="icon" control={dialog} toggleOnClick
   options={{position:compact?'bottom':'anchor-side',width:compact?undefined:400,initialFocus:'[data-rf-part=notification-center]',returnFocus}}
-  onActivate={()=>{setHighlight('');refresh(value=>value+1);}}
-  content={()=><Center locale={locale} feed={feed} error={error} highlight={highlight} pendingRefresh={refreshCount} onRetry={()=>retry(value=>value+1)} onOpen={jobId=>void action.current({jobId})}/>}>
+  onActivate={()=>{if(returning.current){returning.current=false;setRetainCenter(false);return;}setHighlight('');refresh(value=>value+1);}}
+  content={retainCenter?content():content}>
   <Icon name="reeflat-bell"/>{count>0&&<span data-rf-ui="badge" data-rf-size="sm" data-rf-tone="info" aria-hidden="true">{count>9?'9+':count}</span>}
  </DialogTrigger></span>;
 }
@@ -334,7 +353,7 @@ export function NotificationSettings({locale,active}:{locale:Locale;active:boole
   }
  };
  return <>
-  {(['enabled','showPreview'] as const).map(field=><label key={field} data-rf-part="setting-toggle">
+  {(['enabled','showPreview'] as const).map(field=><label key={field} data-rf-part="setting-toggle" data-rf-settings-pending={!!draft&&busy||undefined}>
    <span data-rf-part="setting-copy">{translate(locale,field==='enabled'?'workbench.reminders':'workbench.notificationPreview')}</span>
    <input type="checkbox" role="switch" checked={draft?.[field]??value?.[field]??false} disabled={!value||busy||blocked||!trusted} onChange={event=>void change(field,event.target.checked)}/>
   </label>)}

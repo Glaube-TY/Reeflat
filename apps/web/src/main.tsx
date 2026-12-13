@@ -35,6 +35,7 @@ import {appearanceModeReady,exitMobileStartup,mobileHost,mobileNotificationSourc
 import {setInlineViewActivity,waitForInlineViewIdle} from './browser-host';
 import {waitForSearchDialog} from './mobile-search';
 import {MobileWorkbench,type MobileController} from './MobileWorkbench';
+import {visitSetting} from './MobileSettings';
 import {useExtensionSession} from './extension-session';
 import {ExtensionSettings} from './ExtensionSettings';
 import {GettingStartedNavigation,PanelDetailNavigation,PanelErrorBoundary,PluginPanel,readPanelCreation,readPanelDetail,type GettingStartedAction,viewIdentity,viewSelector,type ViewEntry,type PanelEntry} from './PluginManager';
@@ -101,7 +102,15 @@ const AgentSettings=lazy(()=>import('./AgentSettings'));
 function App({space}:{space?:DataSpaceState}) {
  const modalOpen=useModalLayer();
  const locale=useLanguage(),languagePreference=useLanguagePreference(),[settings,setSettings]=useState(false),[layoutEditing,setLayoutEditing]=useState(false),[visitedSettings,setVisitedSettings]=useState<ReadonlySet<SettingsTab>>(()=>new Set());
- const [settingsTab,setSettingsTab]=useState<SettingsTab|null>(mobileShell?null:'general');
+ const [settingsPath,setSettingsPath]=useState<(SettingsTab|null)[]>([mobileShell?null:'general']);
+ const settingsTab=settingsPath.at(-1)??null;
+ const setSettingsTab=(tab:SettingsTab|null)=>{
+  if(mobileShell&&settings&&tab&&document.querySelector('[data-rf-settings-pending]')){
+   notify(translate(locale,'workbench.resolveUnsavedPanelInputFirst'),{key:'mobile-protected'});
+   return;
+  }
+  setSettingsPath(path=>mobileShell&&settings?visitSetting(path,tab):[tab]);
+ };
  const [aboutVisited,setAboutVisited]=useState(false);
  useEffect(()=>{
   if(settings&&settingsTab&&['sync','api','network'].includes(settingsTab))setVisitedSettings(previous=>previous.has(settingsTab)?previous:new Set([...previous,settingsTab]));
@@ -110,6 +119,9 @@ function App({space}:{space?:DataSpaceState}) {
  },[settings,settingsTab]);
  const [workbench,setWorkbench]=useState<Workbench>(),[workspaceId,setWorkspaceId]=useState('');
  const workbenchRef=useRef<Workbench|undefined>(undefined);
+ useLayoutEffect(()=>{
+  if(mobileShell){setSettings(false);setSettingsPath([null]);setVisitedSettings(new Set());}
+ },[workbench?.context]);
  const [menu,setMenu]=useState<MenuState>(),[managing,setManaging]=useState(false),[editTarget,setEditTarget]=useState(''),[initializingPanel,setInitializingPanel]=useState(''),[recoveryUnavailable,setRecoveryUnavailable]=useState(false),[workspaceChecked,setWorkspaceChecked]=useState(false),[snap,setSnap]=useState(true),[selectedPanel,setSelectedPanel]=useState(''),[layoutInteracting,setLayoutInteracting]=useState('');
  const menuRef=useRef<MenuState|undefined>(undefined);
  const closeMenu=useCallback((dismissed=true)=>{const previous=menuRef.current;menuRef.current=undefined;setMenu(undefined);if(dismissed)previous?.onDismiss?.();},[]);
@@ -433,11 +445,12 @@ function App({space}:{space?:DataSpaceState}) {
   return candidates.find(panel=>panel.workspaceId===origin)??candidates[0];
  };
  const mobilePrimary=(moduleKey:string,viewKey:string)=>({moduleKey,viewKey,mount:'mobilePrimary' as const});
- const reachView=async(target:ViewEntry,focus:boolean,handoff=false)=>{
+ const reachView=async(target:ViewEntry,focus:boolean,handoff=false,entity?:string)=>{
+  let visit:Awaited<ReturnType<MobileController['select']>>|undefined;
   if('mount' in target){
    const controller=mobileController.current;
    if(!controller)throw Error('navigation_unavailable');
-   await controller.select(viewIdentity(target),handoff);
+   visit=await controller.select(viewIdentity(target),handoff,entity);
   }else if(target.workspaceId!==workspaceId){
    await selectWorkspace(target.workspaceId);
    if(workbenchRef.current?.activeWorkspaceId!==target.workspaceId)throw Error('navigation_unavailable');
@@ -447,14 +460,15 @@ function App({space}:{space?:DataSpaceState}) {
   do{
    const node=document.querySelector<HTMLElement>(selector),surfaceId=node?.dataset.surfaceId,generation=Number(node?.dataset.viewGeneration);
    const detail=node&&focus?readPanelDetail(node):undefined;
-   if(surfaceId&&Number.isSafeInteger(generation)&&node?.getClientRects().length&&!node.closest('[inert],[hidden]')&&(!focus||detail)){
+   if((!visit||visit.active())&&surfaceId&&Number.isSafeInteger(generation)&&node?.getClientRects().length&&!node.closest('[inert],[hidden]')&&(!focus||detail)){
     const canvasPanel=node.closest<HTMLElement>('[data-rf-part=canvas-panel]');
     canvasPanel?.scrollIntoView({block:'nearest'});
     canvasPanel?.focus({preventScroll:true});
-    return {node,surfaceId,generation,detail};
+    return {node,surfaceId,generation,detail,visit};
    }
    await new Promise(resolve=>window.setTimeout(resolve,25));
   }while(performance.now()<deadline);
+  visit?.restore();
   throw Error('navigation_unavailable');
  };
  const dialogRequest=(result:unknown)=>result&&typeof result==='object'&&'requestId' in result&&typeof result.requestId==='string'?result.requestId:undefined;
@@ -463,12 +477,21 @@ function App({space}:{space?:DataSpaceState}) {
   if(requestId)await waitForSearchDialog(surfaceId,requestId,()=>setInlineViewActivity(surfaceId,true));
  };
  const showPanelDetail=async(target:ViewEntry,operation:string,input:{id:string},focus:boolean,handoff=false)=>{
-  const destination=await reachView(target,focus,handoff),{node,surfaceId,generation,detail}=destination;
-  const result=await nativeInvoke<unknown>('platform.views.invoke',{surfaceId,operationId:target.moduleKey+'/'+operation,input});
-  if(!node.isConnected||node.dataset.surfaceId!==surfaceId||Number(node.dataset.viewGeneration)!==generation||!node.getClientRects().length)throw Error(mobileHost&&dialogRequest(result)?'dialog_unavailable':'navigation_unavailable');
-  if(!detail)return {destination,result};
-  if((result as {id?:string}|null)?.id!==input.id||readPanelDetail(node)!==detail)throw Error('navigation_unavailable');
-  return {destination,result:await detail(operation,input)};
+  const destination=await reachView(target,focus,handoff,focus?input.id:undefined),{node,surfaceId,generation,detail,visit}=destination;
+  try{
+   const result=await nativeInvoke<unknown>('platform.views.invoke',{surfaceId,operationId:target.moduleKey+'/'+operation,input});
+   if(visit&&!visit.active()||!node.isConnected||node.dataset.surfaceId!==surfaceId||Number(node.dataset.viewGeneration)!==generation||!node.getClientRects().length)throw Error(mobileHost&&dialogRequest(result)?'dialog_unavailable':'navigation_unavailable');
+   if(!detail){
+    if(visit&&dialogRequest(result)){
+     try{await confirmPanelDialog(surfaceId,result);}
+     catch{throw Error('dialog_unavailable');}
+     visit.restore();
+    }
+    return {destination,result};
+   }
+   if((result as {id?:string}|null)?.id!==input.id||readPanelDetail(node)!==detail)throw Error('navigation_unavailable');
+   return {destination,result:await detail(operation,input)};
+  }catch(cause){visit?.restore();throw cause;}
  };
  const navigationBusy=useRef<boolean|string>(false),navigationHandler=useRef<(request:NativeNavigation)=>Promise<void>>(async()=>{});
  navigationHandler.current=async request=>{
@@ -476,6 +499,8 @@ function App({space}:{space?:DataSpaceState}) {
   if(navigationBusy.current===request.id)return;
   if(navigationBusy.current||opening.current||busy||!mobileShell&&mutationsBlocked||settings||managing||layoutEditing||workspacePane||!mobileShell&&request.workspaceId!==workspaceId){await complete({failed:true}).catch(()=>{});return;}
   navigationBusy.current=request.id;
+  const originController=mobileController.current;
+  let rollback:(()=>void)|undefined;
   try {
    if(mobileShell){
     const origin=document.querySelector<HTMLElement>('[data-mobile-view][data-surface-id="'+CSS.escape(request.surfaceId)+'"]');
@@ -483,6 +508,7 @@ function App({space}:{space?:DataSpaceState}) {
     const target=mobilePrimary(request.moduleKey,request.viewKey);
     await nativeInvoke('platform.views.navigation.claim',{surfaceId:request.surfaceId,requestId:request.id});
     const destination=request.detail?(await showPanelDetail(target,request.detail.operationKey,{id:request.detail.entityId},true,true)).destination:await reachView(target,false,true);
+    rollback=destination.visit?.restore;
     if(destination.node.dataset.surfaceId!==destination.surfaceId||Number(destination.node.dataset.viewGeneration)!==destination.generation)throw Error('navigation_unavailable');
     await complete({targetSurfaceId:destination.surfaceId,targetGeneration:destination.generation});
     return;
@@ -510,11 +536,11 @@ function App({space}:{space?:DataSpaceState}) {
    await complete({panelId:panel.panelId});
    const panelId=panel.panelId;
    requestAnimationFrame(()=>{const node=document.querySelector<HTMLElement>('[data-rf-part=canvas-panel][data-panel-id="'+panelId+'"]');node?.scrollIntoView({block:'nearest'});node?.focus({preventScroll:true});});
-  }catch{await complete({failed:true}).catch(()=>{});}
+  }catch{rollback?.();await complete({failed:true}).catch(()=>{});}
   finally{
    if(mobileShell){
-    await waitForInlineViewIdle(request.surfaceId);
-    mobileController.current?.finishNavigation();
+    await Promise.race([waitForInlineViewIdle(request.surfaceId),new Promise(resolve=>setTimeout(resolve,8000))]);
+    originController?.finishNavigation();
    }
    navigationBusy.current=false;
   }
@@ -541,11 +567,7 @@ function App({space}:{space?:DataSpaceState}) {
     target=(await readWorkbench()).panels.find(panel=>panel.panelId===panelId);
    }
    if(!target)throw Error('navigation_unavailable');
-   const {destination,result}=await showPanelDetail(target,detail.operationKey,{id:detail.entityId},false);
-   if(mobileHost){
-    try{await confirmPanelDialog(destination.surfaceId,result);}
-    catch{throw Error('dialog_unavailable');}
-   }
+   await showPanelDetail(target,detail.operationKey,{id:detail.entityId},false);
   }finally{navigationBusy.current=false;}
  };
  const removePanel=async(panel:PanelEntry)=>{
@@ -806,7 +828,7 @@ function App({space}:{space?:DataSpaceState}) {
   if(appearance.presentationFailed)notify(translate(zh, "workbench.panelAppearanceDidNotUpdate"),{tone:'error',duration:4500,key:'appearance-view'});
  },[appearance.presentationFailed,zh]);
  const workspaceError=Object.hasOwn(recoveryMessages,error)?translate(locale,recoveryMessages[error as keyof typeof recoveryMessages]):error;
- const workspaceFeedback=error&&<div role="alert" data-rf-part="workspace-error">{workspaceError}{!managing&&(editing||['platform.workspaces.preferences','platform.workspaces.icons'].includes(pending.current?.operationId??''))&&<button type="button" disabled={busy} onClick={()=>{if(editing)void openManager();else setSettings(true);}}>{translate(zh, "workbench.viewRetainedInput")}</button>}<button type="button" disabled={busy} onClick={()=>void check()}>{translate(zh, "workbench.checkState2")}</button>{workspaceChecked&&<button type="button" disabled={busy} onClick={()=>void adoptWorkspaceState()}>{translate(zh, "workbench.useSavedWorkspaceState")}</button>}</div>;
+ const workspaceFeedback=error&&<div role="alert" data-rf-part="workspace-error">{workspaceError}{!managing&&(editing||['platform.workspaces.preferences','platform.workspaces.icons'].includes(pending.current?.operationId??''))&&<button type="button" disabled={busy} onClick={()=>{if(editing)void openManager();else{if(mobileShell)setSettingsTab(pending.current?.operationId==='platform.workspaces.icons'||preferenceDraft.globalThemeKey?'extensions':'general');setSettings(true);}}}>{translate(zh, "workbench.viewRetainedInput")}</button>}<button type="button" disabled={busy} onClick={()=>void check()}>{translate(zh, "workbench.checkState2")}</button>{workspaceChecked&&<button type="button" disabled={busy} onClick={()=>void adoptWorkspaceState()}>{translate(zh, "workbench.useSavedWorkspaceState")}</button>}</div>;
  const recoveryFeedback=(preferences:boolean)=>retainedRequests.filter(report=>(report.operation==='preferences')===preferences).map(report=>{
   const id=typeof report.input.workspaceId==='string'?report.input.workspaceId:'';
   const label=workbench?.workspaces.find(row=>row.id===id)?.name??(typeof report.input.name==='string'?report.input.name:translate(zh,preferences?'workbench.settings':'workbench.workspaces'));
@@ -891,8 +913,8 @@ function App({space}:{space?:DataSpaceState}) {
  </section>:null;
  const extensionError=extensions.failed&&<div role="alert" data-rf-part="workspace-error">{translate(locale,'extension.sessionFailed')} <button type="button" onClick={extensions.retry}>{translate(locale,'workbench.retry')}</button>{!safeMode&&extensions.safety&&safetyAction}</div>;
  const settingsContent=<>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-agent" aria-labelledby="settings-tab-agent" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='agent'}>{settingsTab==='agent'&&(assistantReady?<PanelErrorBoundary {...assistantBoundary} id="assistant-settings"><Suspense fallback={null}><AgentSettings locale={locale} active={settings} onManageAPIs={()=>setSettingsTab('api')}/></Suspense></PanelErrorBoundary>:<div data-rf-ui="empty"><p>{translate(zh,'workbench.theComponentIsUnavailable')}</p><button type="button" onClick={openExtensions}>{translate(locale,'extension.manage')}</button></div>)}</section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-general" aria-labelledby="settings-tab-general" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='general'}>
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-agent" aria-labelledby={!mobileShell||settingsTab==='agent'?'settings-tab-agent':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='agent'}>{settingsTab==='agent'&&(assistantReady?<PanelErrorBoundary {...assistantBoundary} id="assistant-settings"><Suspense fallback={null}><AgentSettings locale={locale} active={settings} onManageAPIs={()=>setSettingsTab('api')}/></Suspense></PanelErrorBoundary>:<div data-rf-ui="empty"><p>{translate(zh,'workbench.theComponentIsUnavailable')}</p><button type="button" onClick={openExtensions}>{translate(locale,'extension.manage')}</button></div>)}</section>
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-general" aria-labelledby={!mobileShell||settingsTab==='general'?'settings-tab-general':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='general'}>
       <div data-rf-part="settings-groups">
        <SettingsGroup title={translate(zh, "workbench.appearanceAndLanguage")}>
         <SettingSelect id="language" label={translate(zh, "workbench.language")} value={languagePreference} options={languageOptions(locale)} onChange={setLanguage}/>
@@ -918,7 +940,7 @@ function App({space}:{space?:DataSpaceState}) {
        {settings&&settingsTab==='general'&&(tauriHost||mobileHost)&&<Suspense fallback={null}><NetworkProxySettings locale={locale}/></Suspense>}
       </div>
      </section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-data" aria-labelledby="settings-tab-data" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='data'}>
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-data" aria-labelledby={!mobileShell||settingsTab==='data'?'settings-tab-data':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='data'}>
       <div data-rf-part="settings-groups">
        <SettingsGroup title={translate(zh, "workbench.dataWorkspace")}>
         <div data-rf-part="setting-row" data-rf-layout="data-workspace">
@@ -935,22 +957,22 @@ function App({space}:{space?:DataSpaceState}) {
        {settings&&settingsTab==='data'&&workbench&&<SnapshotSettings key={workbench.context} context={workbench.context} locale={locale}/>}
       </div>
      </section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby="settings-tab-extensions" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby={!mobileShell||settingsTab==='extensions'?'settings-tab-extensions':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
       {extensions.ready?<ExtensionSettings active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} icons={iconDraft??workbench?.icons.key??defaultTheme} blocked={busy||!workbench||preferencesBlocked||iconsBlocked} themeLoading={appearance.loading} iconsLoading={appearance.iconsLoading} themeFailed={appearance.failed} iconsFailed={appearance.iconsFailed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})} onIcons={saveIcons}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
      </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby="settings-tab-sync" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby={!mobileShell||settingsTab==='sync'?'settings-tab-sync':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
       {visitedSettings.has('sync')&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
      </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby="settings-tab-files" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby={!mobileShell||settingsTab==='files'?'settings-tab-files':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
       <Suspense fallback={<p role="status">{translate(zh, "workbench.readingFileAccess")}</p>}><ExternalFileAccess records={records} locale={locale} active={settings&&settingsTab==='files'}/></Suspense>
      </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-network" aria-labelledby="settings-tab-network" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='network'}><div data-rf-part="settings-content">
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-network" aria-labelledby={!mobileShell||settingsTab==='network'?'settings-tab-network':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='network'}><div data-rf-part="settings-content">
       {visitedSettings.has('network')&&<Suspense fallback={<p role="status">{translate(zh,"settings.loading2")}</p>}><NetworkServiceSettings context={workbench?.context} locale={locale} active={settings&&settingsTab==='network'}/></Suspense>}
      </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-api" aria-labelledby="settings-tab-api" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='api'}><div data-rf-part="settings-content">
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-api" aria-labelledby={!mobileShell||settingsTab==='api'?'settings-tab-api':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='api'}><div data-rf-part="settings-content">
       {visitedSettings.has('api')&&<Suspense fallback={<p role="status">{translate(zh, "workbench.readingApiSettings")}</p>}><div data-rf-part="settings-groups"><PluginAPISettings locale={locale} active={settings&&settingsTab==='api'} onManageAssistant={()=>setSettingsTab('agent')}/></div></Suspense>}
      </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-about" aria-labelledby="settings-tab-about" tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='about'}>
+     <section role={mobileShell?'region':'tabpanel'} id="settings-page-about" aria-labelledby={!mobileShell||settingsTab==='about'?'settings-tab-about':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='about'}>
       {settings&&(aboutVisited||settingsTab==='about')&&<Suspense fallback={null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>}
      </section>
     </>;
@@ -980,11 +1002,10 @@ function App({space}:{space?:DataSpaceState}) {
   if(navigationBusy.current||opening.current||busy||settings||modalOpen)throw Error('navigation_unavailable');
   navigationBusy.current=true;
   try{
-   const {destination,result}=await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);
-   if(!route.focus)await confirmPanelDialog(destination.surfaceId,result);
+   await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);
   }
   finally{navigationBusy.current=false;}
- }} paused={safeMode} notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
+ }} paused={safeMode} notifications={<NotificationCenterControl key={workbench.context} locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={setSettings} settingsPath={settingsPath} settingsPending={!!pending.current||!!devicePending.current} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
  return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}>{assistantReady&&titlebarActions&&createPortal(assistantDrawer,titlebarActions)}<div ref={shell} data-compact={compact} data-layout-editing={layoutEditing||undefined} onContextMenu={event=>{if(event.defaultPrevented||modalOpen||settings||managing)return;event.preventDefault();contextual(event.clientX,event.clientY,'canvas',workspaceId,event.target as HTMLElement);}} data-rf-part="workbench" data-sidebar={sidebarHidden?'hidden':'shown'} data-panel-headers={workbench?.preferences.panelHeadersVisible===false?'hidden':'shown'}>
   {sidebarHidden&&<button ref={sidebarEntry} type="button" data-rf-part="workspaces-entry" aria-label={translate(zh, "workbench.openSidebar")} aria-expanded={workspacePane} aria-controls="workspace-sidebar" onPointerEnter={event=>{if(event.pointerType==='mouse'&&event.buttons===0)revealSidebar();}} onPointerLeave={leaveSidebar} onClick={()=>revealSidebar(true)}><Icon name="reeflat-sidebar-expand"/></button>}
   <aside ref={sidebar} id="workspace-sidebar" popover={sidebarHidden?'manual':undefined} onToggle={event=>setWorkspacePane(event.currentTarget.matches(':popover-open'))} onPointerEnter={()=>revealSidebar()} onPointerLeave={leaveSidebar} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget))leaveSidebar();}} tabIndex={-1} aria-label={translate(zh, "workbench.workspaceSidebar")} data-rf-part="workspace-sidebar" onContextMenu={event=>{event.preventDefault();const id=(event.target as HTMLElement).closest<HTMLElement>('[data-workspace-id]')?.dataset.workspaceId;const floating=event.currentTarget.matches(':popover-open');if(floating)event.currentTarget.hidePopover();contextual(event.clientX,event.clientY,'sidebar',id??'',floating?document.querySelector<HTMLElement>('[data-rf-part=workspaces-entry]'):(event.target as HTMLElement).closest<HTMLElement>('button')??event.currentTarget);}}>

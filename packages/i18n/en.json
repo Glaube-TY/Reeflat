@@ -1068,7 +1068,7 @@
   "mobileHome.adjust": "Edit selected version",
   "mobileHome.keep": "Keep this version",
   "mobileHome.discardAdjust": "Discard your edits and compare the original versions?",
-  "workbench.mobileAccountSettings": "Account and settings",
+  "workbench.mobileBackTo": "Back to {0}",
   "workbench.mobileBack": "Back",
   "workbench.mobileComponents": "All components",
   "workbench.mobileExtensions": "Manage extensions",

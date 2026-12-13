@@ -6,7 +6,7 @@
       "kind": "component",
       "role": "primary",
       "hosts": ["desktopCanvas", "mobilePage"],
-      "iconKey": "reeflat-messages",
+      "iconKey": "reeflat-assistant",
       "title": {"zh":"AI 助理","en":"AI Assistant"},
       "preferredWidth": 0.85,
       "preferredHeight": 0.82,

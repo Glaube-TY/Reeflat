@@ -290,10 +290,11 @@ export default function NotesView({syncPolicy='local',invoke,locale,available,vi
  async function select(row:Pick<NoteRow,'fileId'>,open=true,requested=false){
   if(previewRef.current||opening.current&&(!requested||!documentRead.current)||resourceWrites.current||actionRef.current||!readable.current)return;
   opening.current=true;setWorking(true);documentRead.current?.abort();const controller=new AbortController();documentRead.current=controller;
-  try{if(!await hover.dismiss()||!await saveRef.current()||controller.signal.aborted)return;const kept=parked.current.get(row.fileId),value=kept?.value??await api.read(row.fileId,undefined,controller.signal);if(!controller.signal.aborted){if(currentRef.current?.file.fileId!==row.fileId)generation.current++;syncCurrent(value);if(kept){parked.current.delete(row.fileId);unconfirmed.current=kept.unconfirmed;pending.current=!!kept.unconfirmed||value.note.source!==value.baseline?.source;}mergeRequired.current=false;setMergeNeeded(!!value.conflict);setError(value.conflict?(translate(zh, "notes.changesNeedMerging")):'');setStatus(value.conflict?(translate(zh, "notes.mergeRequired")):kept&&pending.current?(translate(zh, "notes.unsaved")):'');if(kept&&pending.current&&!unconfirmed.current)scheduleSave();if(open){setNavigation(false);requestAnimationFrame(()=>documentPane.current?.focus({preventScroll:true}));}return true;}}
+  try{if(!await hover.dismiss()||!await saveRef.current()||controller.signal.aborted)return;const kept=parked.current.get(row.fileId),value=kept?.value??await api.read(row.fileId,undefined,controller.signal);if(!controller.signal.aborted){if(currentRef.current?.file.fileId!==row.fileId)generation.current++;if(!requested)originNote.current=undefined;syncCurrent(value);if(kept){parked.current.delete(row.fileId);unconfirmed.current=kept.unconfirmed;pending.current=!!kept.unconfirmed||value.note.source!==value.baseline?.source;}mergeRequired.current=false;setMergeNeeded(!!value.conflict);setError(value.conflict?(translate(zh, "notes.changesNeedMerging")):'');setStatus(value.conflict?(translate(zh, "notes.mergeRequired")):kept&&pending.current?(translate(zh, "notes.unsaved")):'');if(kept&&pending.current&&!unconfirmed.current)scheduleSave();if(open){setNavigation(false);requestAnimationFrame(()=>documentPane.current?.focus({preventScroll:true}));}return true;}}
   catch(cause){if(!controller.signal.aborted)setError(String(cause));}
   finally{if(documentRead.current===controller){documentRead.current=undefined;opening.current=false;setWorking(false);}}
  }
+ const originNote=useRef<string|undefined>(undefined);
  const focusNote=useRef<(id:string)=>Promise<void>>(async()=>{});
  focusNote.current=async id=>{
   if(currentRef.current?.file.fileId===id&&!opening.current){if(await hover.dismiss())showDocument();return;}
@@ -304,6 +305,7 @@ export default function NotesView({syncPolicy='local',invoke,locale,available,vi
   return lifecycle.onDetail?.(async(operation,{id})=>{
    if(operation!=='open-source-note'||!isReeflatId(id))throw Error('Invalid note navigation');
    await focusNote.current(id);
+   originNote.current=id;
   });
  },[compactId,lifecycle]);
  const createFromGuide=useRef<()=>Promise<void>>(async()=>{});
@@ -614,7 +616,7 @@ export default function NotesView({syncPolicy='local',invoke,locale,available,vi
   </div></li>;
  }}/>;
  async function showTag(tag:string){if(!await saveRef.current())return;setSidebarTag(old=>({tag,serial:(old?.serial??0)+1}));setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
- async function showNavigation(){if(returnFromDetail){await returnFromDetail().catch(()=>{});return;}if(!await saveRef.current())return;setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
+ async function showNavigation(){if(returnFromDetail&&originNote.current===currentRef.current?.file.fileId){await returnFromDetail().catch(()=>{});return;}if(!await saveRef.current())return;setNavigation(true);requestAnimationFrame(()=>sidebarPane.current?.focus({preventScroll:true}));}
  useEffect(()=>{const node=documentPane.current;if(node)return bindBackNavigation(node,showNavigation,()=>available&&!!current&&!navigation);},[available,current,navigation,returnFromDetail]);
  function showDocument(){setNavigation(false);requestAnimationFrame(()=>documentPane.current?.focus({preventScroll:true}));}
  useEffect(()=>{if(!preview)return;const frame=requestAnimationFrame(()=>documentPane.current?.querySelector<HTMLElement>('.cm-content')?.focus({preventScroll:true}));return()=>cancelAnimationFrame(frame);},[preview?.file.fileId]);
@@ -653,7 +655,7 @@ export default function NotesView({syncPolicy='local',invoke,locale,available,vi
    onKeyDown={event=>{if(event.key==='Enter'&&!event.nativeEvent.isComposing&&!composingTitle.current){event.preventDefault();void saveRef.current();}}}
    onChange={event=>{setTitleDraft(event.target.value);if(!composingTitle.current&&change(event.target.value,undefined))setTitleDraft(null);}} readOnly={controlsDisabled}/>
    <div className="notes-document-actions">
-    {assistant&&!deletedDraft&&shown.file.revision>0&&<button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(zh, "notes.shareWithAssistant")} title={translate(zh, "notes.shareWithAssistant")} onClick={()=>assistant.share({pluginKey:'notes',entityId:shown.file.fileId,title:String(shown.note.fields.title).slice(0,80)})}><Icon name="reeflat-messages"/></button>}
+    {assistant&&!deletedDraft&&shown.file.revision>0&&<button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(zh, "notes.shareWithAssistant")} title={translate(zh, "notes.shareWithAssistant")} onClick={()=>assistant.share({pluginKey:'notes',entityId:shown.file.fileId,title:String(shown.note.fields.title).slice(0,80)})}><Icon name="reeflat-assistant"/></button>}
     <div className="notes-document-mode" ref={setModeTarget}/>
    </div></header>
    {nameError&&<div className="notes-error" role="alert">{nameError}</div>}

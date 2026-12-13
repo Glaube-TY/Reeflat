@@ -4,6 +4,7 @@ import {OperationError} from '@reeflat/contracts';
 import {Icon} from '../../../../sdk/plugin/icons-react.js';
 import {useAssistantNavigation} from '../../../../sdk/plugin/assistant-react';
 import {SidebarResizeHandle} from '../../../../sdk/plugin/sidebar-react.js';
+import {bindBackNavigation} from '../../../../sdk/plugin/gestures.js';
 import {notify} from '../../../../sdk/plugin/ui.js';
 import {Capture} from '../Capture';
 import {CapsuleReview, type ReviewStart} from '../Review';
@@ -14,7 +15,8 @@ import '../view.css';
 const allow = async () => true;
 const sourceDomain = (url: string | null) => url?.replace(/^https?:\/\/([^/?#]+).*$/i, '$1');
 
-export default function InspirationCapsules({invoke, locale, lifecycle, available, visible, readOnly, contentRevision, saveAttachment}: ViewProps) {
+export default function InspirationCapsules({invoke, locale, lifecycle, available, visible, readOnly, contentRevision, saveAttachment, returnFromDetail}: ViewProps & {returnFromDetail?:()=>Promise<void>}) {
+  const root=useRef<HTMLElement>(null),directEntry=useRef<string|undefined>(undefined);
   const zh = locale === 'zh';
   const assistant=useAssistantNavigation();
   const client = useMemo(() => capsuleClient(invoke), [invoke]);
@@ -116,8 +118,19 @@ export default function InspirationCapsules({invoke, locale, lifecycle, availabl
   openDetail.current=inspect;
   useEffect(()=>lifecycle.onDetail?.(async(operation,{id})=>{
     if(operation!=='open-source-capsule'||!await captureGuard.current()||!await reviewGuard.current()||!await openDetail.current({capsuleId:id}))throw Error('navigation_unavailable');
+    directEntry.current=id;
     setReview(undefined);
   }),[lifecycle]);
+
+  async function back(){
+    if(review){if(await reviewGuard.current())setReview(undefined);return;}
+    if(selecting){setSelecting(false);setChecked([]);return;}
+    if(detail&&returnFromDetail&&directEntry.current===detail.capsuleId){await returnFromDetail().catch(()=>{});return;}
+    ++detailsRequest.current;setReading(false);setDetail(undefined);
+  }
+  useEffect(()=>{
+    if(root.current)return bindBackNavigation(root.current,back,()=>visible&&available&&!!(selecting||detail||review));
+  },[visible,available,selecting,detail,review,returnFromDetail]);
 
   async function organize(items: Capsule[]) {
     if (readOnly || reading || !items.length) return;
@@ -183,7 +196,7 @@ export default function InspirationCapsules({invoke, locale, lifecycle, availabl
     }
   }
 
-  return <section className="capsule-inbox" aria-label={translate(zh, "capsules.inspirationCapsule")}>
+  return <section ref={root} className="capsule-inbox" aria-label={translate(zh, "capsules.inspirationCapsule")}>
     <div className="capsule-layout" data-inspecting={Boolean(detail || review)}>
       <div className="capsule-list" inert={!!review}>
         <header className="capsule-toolbar capsule-list-header">
@@ -286,13 +299,13 @@ export default function InspirationCapsules({invoke, locale, lifecycle, availabl
           }}/> : detail && <section className="capsule-detail" aria-label={translate(zh, "capsules.originalMaterial")}>
           <header className="capsule-toolbar capsule-side-header">
             <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(zh, "capsules.back")}
-              onClick={() => {++detailsRequest.current; setReading(false); setDetail(undefined);}}><Icon name="reeflat-chevron-left"/></button>
+              onClick={()=>void back()}><Icon name="reeflat-chevron-left"/></button>
             <strong>{translate(zh, "capsules.originalMaterial")}</strong>
             {assistant && <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(zh, "capsules.shareWithAssistant")}
               title={translate(zh, "capsules.shareWithAssistant")}
               onClick={() => assistant.share({pluginKey: 'capsules', entityId: detail.capsuleId,
                 title: (detail.preview || detail.sourceTitle || translate(zh, "capsules.inspirationCapsule")).slice(0, 80)})}>
-              <Icon name="reeflat-messages"/>
+              <Icon name="reeflat-assistant"/>
             </button>}
             {!detail.archivedAt && <button type="button" data-rf-variant="primary" disabled={readOnly || reading} onClick={() => void organize([detail])}>
               {detail.reviewId ? translate(zh, "capsules.viewDraft") : translate(zh, "capsules.organize")}

@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState,type PointerEvent as ReactPointerEvent,type KeyboardEvent} from 'react';
 import {translate} from '../../../packages/i18n/messages.mts';
 import {Icon} from '../../../sdk/plugin/icons-react';
+import {bindBackNavigation} from '../../../sdk/plugin/gestures.js';
 import {mobilePressFeedback} from '../../../sdk/plugin/page-react';
 import {confirm} from '../../../sdk/plugin/ui.js';
 import {createHome,homeId,homeSizeError,type HomeCandidate,type HomeCard,type HomeLayout} from './mobile-home';
@@ -13,6 +14,7 @@ type Catalog=Map<string,View>;
 const areas=['icons','cards','tabs'] as const;
 type Area=typeof areas[number];
 interface Props {
+ covered?:boolean;
  locale:Locale;records:PluginRow[];value:HomeLayout;candidates:HomeCandidate[];
  remoteChanged:boolean;busy:boolean;uncertain:boolean;waiting:boolean;error:string;
  onChange:(draft:HomeLayout)=>void;onSubmit:()=>void;onRefresh:()=>void;onCancel:()=>void;
@@ -83,6 +85,7 @@ function useReorder(move:(from:number,to:number)=>void,locked:boolean){
    release.current();
    const rows=[...row.parentElement.children] as HTMLElement[],start=event.clientY,baseline=pane.scrollTop;
    let y=start,armed=false,target=index,frame=0;
+   const unbind=bindBackNavigation(grip,()=>release.current(),()=>true);
    grip.setPointerCapture(event.pointerId);
    const follow=()=>{
     frame=0;
@@ -116,7 +119,7 @@ function useReorder(move:(from:number,to:number)=>void,locked:boolean){
    grip.addEventListener('pointermove',track);
    release.current=(commit=false)=>{
     release.current=()=>{};
-    window.clearTimeout(hold);
+    unbind();window.clearTimeout(hold);
     if(armed&&commit&&frame){cancelAnimationFrame(frame);follow();}
     cancelAnimationFrame(frame);
     grip.removeEventListener('pointermove',track);
@@ -131,7 +134,7 @@ function useReorder(move:(from:number,to:number)=>void,locked:boolean){
   onLostPointerCapture:()=>release.current(),
   onPointerUp:()=>release.current(true),
   onKeyDown(event:KeyboardEvent){
-   if(event.key==='Escape')release.current();
+   if(event.key==='Escape'&&event.currentTarget.closest('[data-dragging]')){event.preventDefault();release.current();}
    if(event.key==='ArrowUp'||event.key==='ArrowDown'){
     event.preventDefault();release.current();move(index,index+(event.key==='ArrowUp'?-1:1));
    }
@@ -238,7 +241,7 @@ export function MobileHomeEditor(props:Props){
  return <Editor key={heads} {...props}/>;
 }
 
-function Editor({locale,records,value,candidates,remoteChanged,busy,uncertain,waiting,error,onChange,onSubmit,onRefresh,onCancel}:Props){
+function Editor({covered,locale,records,value,candidates,remoteChanged,busy,uncertain,waiting,error,onChange,onSubmit,onRefresh,onCancel}:Props){
  const pane=useRef<HTMLDivElement>(null);
  const [area,setArea]=useState<Area>('cards'),[selected,setSelected]=useState<string>(),[manual,setManual]=useState(false);
  const catalog=homeCatalog(records),selectedVersion=candidates.find(candidate=>candidate.head===selected);
@@ -270,7 +273,7 @@ function Editor({locale,records,value,candidates,remoteChanged,busy,uncertain,wa
   }
   setManual(false);
  };
- return <section {...mobilePressFeedback} data-rf-ui="mobile-page" data-rf-part="mobile-home-editor" data-compact="true" aria-labelledby="home-editor-title">
+ return <section {...mobilePressFeedback} data-rf-ui="mobile-page" data-rf-part="mobile-home-editor" inert={covered||undefined} data-compact="true" aria-labelledby="home-editor-title">
   <div data-rf-part="mobile-page-base">
    <header data-rf-ui="mobile-page-header">
     <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'workbench.mobileBack')} disabled={locked} onClick={onCancel}><Icon name="reeflat-chevron-left"/></button>

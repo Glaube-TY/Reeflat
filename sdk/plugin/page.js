@@ -27,7 +27,7 @@ export function bindPage(element,options) {
  const cancel=()=>{animation?.forEach(motion=>motion.cancel());animation=null;};
  const stop=()=>{const value=animation?current():progress;cancel();paint(value);};
  const clearDepth=()=>{base?.style.removeProperty('transform');shade?.style.removeProperty('opacity');};
- const show=()=>{element.hidden=false;element.inert=false;if(!present){returnFocus=document.activeElement?.matches(':focus-visible')?document.activeElement:null;present=true;element.dataset.rfPagePresent='true';options.onPresenceChange?.(true);if(returnFocus)requestAnimationFrame(()=>{if(!disposed&&present&&!element.closest('[inert]')&&!layerState().count)element.querySelector('button')?.focus({preventScroll:true});});}};
+ const show=()=>{element.hidden=false;element.inert=false;if(!present){returnFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;returnFocus?.blur();present=true;element.dataset.rfPagePresent='true';options.onPresenceChange?.(true);requestAnimationFrame(()=>{if(!disposed&&present&&!element.closest('[inert]')&&!layerState().count)element.querySelector('button')?.focus({preventScroll:true});});}};
  const settle=(next,instant=false,velocity)=>{
   stop();show();open=next;
   const style=getComputedStyle(element);
@@ -51,6 +51,7 @@ export function bindPage(element,options) {
    if(disposed||animation!==motion)return;
    cancel();
    if(!next){
+    if(element.contains(document.activeElement))document.activeElement.blur();
     element.hidden=true;element.inert=true;present=false;element.dataset.rfPagePresent='false';
     clearDepth();options.onPresenceChange?.(false);
     const target=returnFocus;returnFocus=null;
@@ -58,10 +59,10 @@ export function bindPage(element,options) {
    }
   });
  };
- const setOpen=(next,instant=false)=>{if(disposed||drag||open===next)return Promise.resolve();return settle(next,instant);};
+ const setOpen=(next,instant=false)=>{if(disposed||open===next)return Promise.resolve();if(!next)return close(instant).then(closed=>{if(!closed&&!checking&&!disposed&&open)options.onOpenChange(true);});if(drag)return Promise.resolve();return settle(true,instant);};
  const close=async(instant=false,velocity)=>{
-  if(disposed||checking||!present)return false;checking=true;
-  try{if(options.beforeClose&&await options.beforeClose()===false){await settle(true,instant);return false;}if(disposed)return false;drag=null;options.onOpenChange(false);await settle(false,instant,velocity);return true;}catch{if(!disposed)await settle(true,instant);return false;}finally{checking=false;}
+  if(disposed||checking||!open||!present||layerState().count||element.querySelector('[data-rf-page-present=true]'))return false;checking=true;drag=null;
+  try{const allowed=await options.beforeClose?.();if(disposed)return false;if(allowed===false||layerState().count){await settle(true,instant);return false;}const animation=settle(false,instant,velocity);options.onOpenChange(false);await animation;return true;}catch{if(!disposed)await settle(true,instant);return false;}finally{checking=false;}
  };
  const begin=()=>{if(disposed||checking)return false;stop();show();drag={start:progress,wasOpen:open,width:element.offsetWidth||1};if(!open){open=true;options.onOpenChange(true);}return true;};
  const move=dx=>{if(!drag||disposed)return;let value=drag.start-sign*dx/drag.width;if(value<0)value=value/(1-value*8);if(value>1)value=1+(value-1)/(1+(value-1)*8);paint(value);};

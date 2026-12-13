@@ -5,6 +5,7 @@ import {SidebarResizeHandle} from '../../../../sdk/plugin/sidebar-react.js';
 import {DialogTrigger, type DialogControl} from '../../../../sdk/plugin/dialog-react';
 import {Icon} from '../../../../sdk/plugin/icons-react.js';
 import {useAssistantNavigation} from '../../../../sdk/plugin/assistant-react';
+import {bindBackNavigation} from '../../../../sdk/plugin/gestures.js';
 import {notify} from '../../../../sdk/plugin/ui.js';
 import {calendarDate, dateInput, dayNumber} from '../dates.js';
 import {blankEntry, draftFrom, isRejected, journalClient, moods, type Draft, type Entry, type Mood, type Page, type SaveAttachment, type Translate} from '../client';
@@ -46,7 +47,8 @@ function MoodFilter({value, onChange, t, mobile = false}: {value: Mood | null; o
  </DialogTrigger>;
 }
 
-export default function Journal({invoke, saveAttachment, locale, lifecycle, contentRevision, available, active, readOnly}: {
+export default function Journal({invoke, saveAttachment, locale, lifecycle, contentRevision, available, active, readOnly, returnFromDetail}: {
+ returnFromDetail?:()=>Promise<void>;
  invoke: Invoke; saveAttachment?: SaveAttachment; locale: 'zh' | 'en'; lifecycle: ViewLifecycle;
  contentRevision: number; available: boolean; active: boolean; readOnly: boolean;
 }) {
@@ -136,6 +138,7 @@ export default function Journal({invoke, saveAttachment, locale, lifecycle, cont
  const inlineToday = !writing && !toolMode && viewMode === 'stream' && month === monthStart(today) && (canWrite || jotPending);
  const historicalDates = [...matchingDates].filter(([groupDay]) => !inlineToday || groupDay !== today);
 
+ const directEntry=useRef<string|undefined>(undefined);
  useLayoutEffect(() => {
   const viewRoot = root.current!;
   const resize = () => setCompact(viewRoot.clientWidth <= 680);
@@ -292,6 +295,7 @@ export default function Journal({invoke, saveAttachment, locale, lifecycle, cont
  }
 
  async function closeEditor() {
+  if(returnFromDetail&&session.item.entryId===directEntry.current){await returnFromDetail().catch(()=>{});return;}
   if (moving.current || !closeRef.current) return;
   moving.current = true;
   try {
@@ -304,6 +308,9 @@ export default function Journal({invoke, saveAttachment, locale, lifecycle, cont
   }
  }
 
+ useEffect(()=>{
+  if(writing&&root.current)return bindBackNavigation(root.current,closeEditor,()=>available&&active);
+ },[writing,available,active,session.item.entryId,returnFromDetail]);
  async function canOpenEditor() {
   const result = await closeRef.current?.();
   if (!result?.allowed) return false;
@@ -337,6 +344,7 @@ export default function Journal({invoke, saveAttachment, locale, lifecycle, cont
  openDetail.current=openSaved;
  useEffect(()=>lifecycle.onDetail?.(async(operation,{id})=>{
   if(operation!=='open-source-entry'||!await openDetail.current({entryId:id}))throw Error('navigation_unavailable');
+  directEntry.current=id;
  }),[lifecycle]);
 
  const share=assistant?(entry:Entry)=>assistant.share({pluginKey:'journal',entityId:entry.entryId,title:dateInput(entry.day)+' '+t("journal.journal")}):undefined;

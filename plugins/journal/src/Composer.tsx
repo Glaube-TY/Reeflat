@@ -464,7 +464,7 @@ export function Composer({initial, recovered, jot, targetDay, showTargetDay, cli
      </DialogTrigger>}
    </div>
    <div className="journal-edit-tools">
-    {!!item.revision && onShare && <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={t("journal.shareWithAssistant")} title={t("journal.shareWithAssistant")} onClick={()=>onShare(base.current??item)}><Icon name="reeflat-messages"/></button>}
+    {!!item.revision && onShare && <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={t("journal.shareWithAssistant")} title={t("journal.shareWithAssistant")} onClick={()=>onShare(base.current??item)}><Icon name="reeflat-assistant"/></button>}
     {!readOnly && <>
      <DialogTrigger control={templateDialog} label={t("journal.writingTemplates")} variant="ghost" size="icon"
       disabled={composing} options={{position: 'anchor', width: 322}}

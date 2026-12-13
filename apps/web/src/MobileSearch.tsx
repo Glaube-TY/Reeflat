@@ -10,7 +10,7 @@ type Locale='zh'|'en';
 type Entry={route:string;title:{zh:string;en:string};iconKey:string;moduleKey:string;viewKey:string;row:PluginRow};
 type Source=SearchSource&{name:string;enabled:boolean;defaultEnabled:boolean;body:boolean};
 type Props={
- locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;paused:boolean;
+ locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;covered:boolean;paused:boolean;
  onBack:()=>void;onEntry:(route:string)=>Promise<void>;onResult:(route:SearchRoute)=>Promise<void>;
  onExtensions:()=>void;refresh:()=>Promise<void>;
 };
@@ -35,7 +35,7 @@ function highlight(label:string,term:string){
  return <>{label.slice(0,index)}<mark>{label.slice(index,index+term.length)}</mark>{label.slice(index+term.length)}</>;
 }
 
-export function MobileSearch({locale,entries,favorites,records,visible,paused,onBack,onEntry,onResult,onExtensions,refresh}:Props){
+export function MobileSearch({locale,entries,favorites,records,visible,covered,paused,onBack,onEntry,onResult,onExtensions,refresh}:Props){
  const input=useRef<HTMLInputElement>(null),scroll=useRef<HTMLDivElement>(null);
  const [text,setText]=useState(''),[composing,setComposing]=useState(false);
  const [groups,setGroups]=useState(new Map<SearchSource,SearchGroup>());
@@ -55,6 +55,15 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
  const enabled=sources.filter(source=>source.enabled);
  const optional=sources.filter(source=>!source.defaultEnabled);
  const active=useRef(true);
+ const anchor=useRef<HTMLButtonElement|null>(null);
+ useLayoutEffect(()=>{
+  if(!visible||covered||pending||!anchor.current)return;
+  const target=anchor.current;
+  anchor.current=null;
+  const hit=target.dataset.searchId;
+  const replacement=hit?scroll.current?.querySelector<HTMLButtonElement>('[data-search-id="'+CSS.escape(hit)+'"]'):null;
+  (target.isConnected?target:replacement??input.current)?.focus({preventScroll:true});
+ },[visible,covered,pending]);
  useLayoutEffect(()=>{
   active.current=true;
   input.current?.focus({preventScroll:true});
@@ -92,10 +101,10 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
   return group&&!group.loading&&!group.failed&&!group.items.length&&!group.cursor;
  });
  const label=translate(locale,'workbench.mobileSearch');
- return <section data-rf-ui="mobile-page" data-compact="true" data-rf-part="mobile-search" hidden={!visible} aria-label={label}>
+ return <section data-rf-ui="mobile-page" data-compact="true" data-rf-part="mobile-search" hidden={!visible} inert={covered||!visible||undefined} aria-label={label}>
   <div data-rf-part="mobile-page-base">
    <header data-rf-ui="mobile-page-header">
-    <button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={pending} aria-label={translate(locale,'workbench.mobileBack')} onClick={onBack}><Icon name="reeflat-chevron-left"/></button>
+    <button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={pending} aria-label={translate(locale,'workbench.mobileBackTo',[translate(locale,'workbench.mobileHome')])} onClick={onBack}><Icon name="reeflat-chevron-left"/></button>
     <div data-rf-part="search-field">
      <Icon name="reeflat-search"/>
      <input ref={input} type="text" inputMode="search" enterKeyHint="search" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={256}
@@ -106,13 +115,15 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
       onKeyDown={event=>{
        if(composing||event.nativeEvent.isComposing||event.keyCode===229)return;
        if(event.key==='Enter'){event.preventDefault();batch.current?.start();input.current?.blur();}
-       if(event.key==='Escape'){event.preventDefault();onBack();}
+       if(event.key==='Escape'&&!event.nativeEvent.isComposing&&!event.repeat){event.preventDefault();onBack();}
       }}/>
      {text&&<button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'search.clear')} disabled={pending} onClick={()=>{setText('');setComposing(false);input.current?.focus();}}><Icon name="reeflat-close"/></button>}
     </div>
    </header>
    {error&&<p data-rf-part="search-message" role="alert">{translate(locale,'search.unavailable')}</p>}
-   <div data-rf-part="search-results" ref={scroll}>
+   <div data-rf-part="search-results" ref={scroll} onClickCapture={event=>{
+    if(event.target instanceof Element)anchor.current=event.target.closest('button');
+   }}>
     {matches.length>0&&<section data-search-group="entries">
      <h2>{translate(locale,query?'search.entries':'search.common')}</h2>
      <ul data-rf-ui="mobile-settings-group">
@@ -131,7 +142,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,paused,on
       <h2>{source.name}</h2>
       <ul data-rf-ui="mobile-settings-group">
        {group.items.slice(0,group.visible).map(item=><li key={item.id}>
-        <button type="button" data-rf-variant="ghost" data-hit={item.field} disabled={pending} onClick={()=>void resolve(source,item)}>
+        <button type="button" data-rf-variant="ghost" data-hit={item.field} data-search-id={source.pluginKey+'/'+source.sourceKey+'/'+item.id} disabled={pending} onClick={()=>void resolve(source,item)}>
          <span>{highlight(item.title,query)}
           {(item.snippet||source.body)&&<small>{source.body&&translate(locale,item.field==='body'?'search.body':'search.title')}{source.body&&item.snippet?' · ':''}{item.snippet&&highlight(item.snippet,query)}</small>}
          </span>

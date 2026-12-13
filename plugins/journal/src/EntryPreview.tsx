@@ -92,7 +92,7 @@ export const EntryCard = memo(function EntryCard({entry, client, t, showDate, gr
   </button>
  </li> : <li className={onShare?'journal-entry-with-share':undefined}>
   <button type="button" className="journal-row" data-rf-variant="ghost" onClick={() => onOpen(entry)}>{contents}</button>
-  {onShare&&<button type="button" className="journal-share" data-rf-variant="ghost" data-rf-size="icon" aria-label={t("journal.shareWithAssistant")} title={t("journal.shareWithAssistant")} onClick={()=>onShare(entry)}><Icon name="reeflat-messages"/></button>}
+  {onShare&&<button type="button" className="journal-share" data-rf-variant="ghost" data-rf-size="icon" aria-label={t("journal.shareWithAssistant")} title={t("journal.shareWithAssistant")} onClick={()=>onShare(entry)}><Icon name="reeflat-assistant"/></button>}
  </li>;
 });
 

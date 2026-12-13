@@ -27,13 +27,6 @@
  position:relative; min-inline-size:var(--rf-mobile-page-control-size); min-block-size:var(--rf-mobile-page-control-size);
  border-radius:var(--rf-mobile-nav-item-radius); --rf-icon-size:calc(var(--rf-space) * 6);
 }
-[data-rf-part=mobile-home-toolbar] > button:first-child {
- isolation:isolate; --rf-icon-size:calc(var(--rf-space) * 5); --rf-icon-stroke-width:1.6; color:var(--rf-on-accent);
-}
-[data-rf-part=mobile-home-toolbar] > button:first-child::before {
- content:""; position:absolute; z-index:-1; inset:calc(var(--rf-space) * 1.5); border-radius:50%;
- background:var(--rf-accent); box-shadow:var(--rf-card-shadow);
-}
 button[data-rf-part=mobile-home-search] {
  position:relative; isolation:isolate; min-inline-size:0; min-block-size:var(--rf-mobile-page-control-size);
  margin-inline:calc(var(--rf-space) * 2); padding-inline:calc(var(--rf-space) * 3); justify-content:flex-start;

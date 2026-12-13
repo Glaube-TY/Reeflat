@@ -10,6 +10,7 @@ export type BuiltinIconName =
  | "reeflat-align-start-horizontal"
  | "reeflat-api"
  | "reeflat-arrow-up-wide-narrow"
+ | "reeflat-assistant"
  | "reeflat-bell"
  | "reeflat-between-horizontal-end"
  | "reeflat-between-horizontal-start"

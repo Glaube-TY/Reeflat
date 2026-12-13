@@ -11,6 +11,6 @@ export function AgentDrawer({locale,control,attachment,count,hidden,disabled}:{l
  const [activated,setActivated]=useState(false);
  const zh=locale==='zh',label=translate(zh, "workbench.aiAssistant");
  return <span className="agent-drawer-trigger" hidden={hidden}><DialogTrigger label={label} disabled={disabled} toggleOnClick variant="ghost" size="icon" control={control} options={{presentation:'drawer',width:420,initialFocus:'textarea'}} onActivate={()=>setActivated(true)} content={activated?<Suspense fallback={<p role="status">{translate(zh, "workbench.openingAssistant")}</p>}><AssistantChat locale={locale} attachment={attachment} drawer/></Suspense>:null}>
-  <Icon name="reeflat-messages"/>{count>0&&<span className="agent-badge" aria-label={translate(zh, "workbench.pending", [count])}>{Math.min(count,99)}</span>}
+  <Icon name="reeflat-assistant"/>{count>0&&<span className="agent-badge" aria-label={translate(zh, "workbench.pending", [count])}>{Math.min(count,99)}</span>}
  </DialogTrigger></span>;
 }

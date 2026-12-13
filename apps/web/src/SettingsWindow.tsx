@@ -6,7 +6,7 @@ import {SidebarResizeHandle} from '../../../sdk/plugin/sidebar-react.js';
 import {Icon} from '../../../sdk/plugin/icons-react.js';
 export const settingsTabs=[
  {key:'general',label:'settings.section.general',icon:'reeflat-settings',group:'settings.app'},
- {key:'agent',label:'settings.section.agent',icon:'reeflat-messages',group:'settings.app'},
+ {key:'agent',label:'settings.section.agent',icon:'reeflat-assistant',group:'settings.app'},
  {key:'data',label:'settings.section.data',icon:'reeflat-database',group:'settings.dataAndSync'},
  {key:'extensions',label:'settings.section.extensions',icon:'reeflat-component',group:'settings.app'},
  {key:'sync',label:'settings.section.sync',icon:'reeflat-sync',group:'settings.dataAndSync'},

@@ -3,10 +3,9 @@ import {useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore,type Mous
 import type {PluginRow} from './native';
 import {BeforePluginStop,PluginPanel,viewIdentity,type MobileEntry} from './PluginManager';
 import {mobileHost} from './mobile';
-import {layerState,observeLayers} from '../../../sdk/plugin/ui.js';
+import {layerState,observeLayers,notify} from '../../../sdk/plugin/ui.js';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {mobilePressFeedback} from '../../../sdk/plugin/page-react';
-import type {PageControl} from '../../../sdk/plugin/page.js';
 import {MobileSettings} from './MobileSettings';
 import {useSyncStatus} from './SyncStatus';
 import {MobileBento} from './MobileBento';
@@ -23,7 +22,7 @@ type Locale='zh'|'en';
 type RegisterGuard=(id:string,guard:()=>Promise<boolean>)=>()=>void;
 type PrimaryEntry=MobileEntry&{route:string;title:{zh:string;en:string};iconKey:string;row:PluginRow};
 export interface MobileController {
- select:(id:string,handoff?:boolean)=>Promise<void>;
+ select:(id:string,handoff?:boolean,entity?:string)=>Promise<{active:()=>boolean;restore:()=>void}>;
  finishNavigation:()=>void;
  showHome:()=>Promise<void>;
  showComponents:()=>Promise<void>;
@@ -34,7 +33,7 @@ interface Props {
  beforeChange:(ids:string[])=>Promise<boolean>;onSettings:()=>void;onExtensions:()=>void;onSync:()=>void;
  onOpen:(moduleKey:string,viewKey:string)=>Promise<void>;
  onSearchResult:(route:SearchRoute)=>Promise<void>;refresh:()=>Promise<void>;
- settingsOpen:boolean;onSettingsChange:(open:boolean)=>void;settingsTab:SettingsTab|null;onSettingsTab:(tab:SettingsTab|null)=>void;
+ settingsOpen:boolean;onSettingsChange:(open:boolean)=>void;settingsPath:(SettingsTab|null)[];settingsPending:boolean;onSettingsTab:(tab:SettingsTab|null)=>void;
  settingsContent:ReactNode;settingsFeedback:ReactNode;
 }
 const directory='more';
@@ -50,15 +49,15 @@ function SyncEntry({context,locale,active,onSync}:{context:string;locale:Locale;
  const {status,failed}=useSyncStatus(context,active);
  const attention=status&&(status.conflicts||status.validationFailed||status.pendingMaterialization);
  const pending=status&&(status.pendingReceive||status.pendingSend);
- const label=translate(locale,failed?'sync.statusUnavailable':attention?'settings.syncNeedsAttention':pending?'settings.syncing':'sync.syncStatus');
- return <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={label} title={label} onClick={onSync}>
+ const label=translate(locale,'settings.section.sync')+' · '+translate(locale,failed?'sync.statusUnavailable':attention?'settings.syncNeedsAttention':pending?'settings.syncing':'sync.syncStatus');
+ return <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={label} title={label} data-rf-part="mobile-sync-entry" onClick={onSync}>
   <Icon name="reeflat-sync"/>{(failed||!!attention||!!pending)&&<span aria-hidden="true" data-rf-part="mobile-sync-mark" data-attention={failed||!!attention||undefined}/>}
  </button>;
 }
 
-function MobileLibrary({entries,records,locale,onSelect,onExtensions}:{entries:PrimaryEntry[];records:PluginRow[];locale:Locale;onSelect:(route:string)=>void;onExtensions:()=>void}){
+function MobileLibrary({entries,records,locale,onSelect,onExtensions,hidden}:{hidden:boolean;entries:PrimaryEntry[];records:PluginRow[];locale:Locale;onSelect:(route:string)=>void;onExtensions:()=>void}){
  const desktopOnly=records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes('desktopCanvas'))&&!row.views.some(view=>view.hosts.includes('mobilePage')));
- return <div data-rf-part="mobile-library-scroll">
+ return <div data-rf-part="mobile-library-scroll" hidden={hidden} inert={hidden||undefined}>
   <ul data-rf-ui="mobile-settings-group">
    {entries.map(entry=><li key={entry.route}><button type="button" data-rf-variant="ghost" onClick={()=>onSelect(entry.route)}>
     <PluginAppIcon row={entry.row} iconKey={entry.iconKey}/><span>{entry.title[locale]}</span><Icon name="reeflat-chevron-right"/>
@@ -78,7 +77,7 @@ function useHomeReturn(away:boolean){
  const origin=useRef<{button:HTMLElement;cardId?:string;item?:string;scrollTop:number;listTop?:number}>(null);
  const remember=(event:MouseEvent<HTMLElement>)=>{
   const button=event.target instanceof Element&&event.target.closest<HTMLElement>('button');
-  if(button&&button.closest('[data-rf-part=mobile-home-icons],[data-card-id],[data-rf-part=mobile-home-search],[data-rf-part=home-edit]')){
+  if(button&&button.closest('[data-rf-part=mobile-home-icons],[data-card-id],[data-rf-part=mobile-home-toolbar],[data-rf-part=home-edit]')){
    origin.current={button,cardId:button.closest<HTMLElement>('[data-card-id]')?.dataset.cardId,item:button.dataset.rfSummaryItem,scrollTop:event.currentTarget.scrollTop,listTop:button.closest('[data-rf-part=summary-content]')?.scrollTop};
   }
  };
@@ -91,7 +90,7 @@ function useHomeReturn(away:boolean){
    if(document.activeElement!==document.body&&document.activeElement?.getClientRects().length&&!document.activeElement.closest('[data-rf-ui=mobile-nav]'))return true;
    const card=saved.cardId?page.querySelector<HTMLElement>('[data-card-id="'+CSS.escape(saved.cardId)+'"]'):null;
    const button=saved.button.isConnected?saved.button:saved.item?card?.querySelector<HTMLElement>('[data-rf-summary-item="'+CSS.escape(saved.item)+'"]'):card?.querySelector<HTMLElement>('h2 button');
-   if(!button||button.matches(':disabled'))return false;
+   if(!button||button.matches(':disabled')||button.closest('[inert],[hidden]'))return false;
    const list=button.closest('[data-rf-part=summary-content]');
    if(list&&saved.listTop!==undefined)list.scrollTop=saved.listTop;
    button.focus({preventScroll:true});return true;
@@ -107,102 +106,146 @@ function useHomeReturn(away:boolean){
 function useBrowserBack(routed:boolean) {
  const layered=useSyncExternalStore(observeLayers,()=>layerState().count>0);
  const needed=routed||layered;
- const removing=useRef(false);
- useEffect(()=>{
+ const active=useRef(needed),moving=useRef(false);
+ const reconcile=()=>{
+  if(mobileHost||moving.current)return;
+  if(active.current&&!history.state?.reeflatMobile)history.pushState({reeflatMobile:true},'');
+  if(!active.current&&history.state?.reeflatMobile){moving.current=true;history.back();}
+ };
+ useLayoutEffect(()=>{
   if(mobileHost)return;
-  const back=()=>{
-   if(removing.current){removing.current=false;return;}
+  let live=true;
+  const back=async(event:PopStateEvent)=>{
+   if(moving.current){moving.current=false;reconcile();return;}
+   if(event.state?.reeflatMobile||!active.current){reconcile();return;}
+   moving.current=true;
+   let result:Promise<unknown>|undefined;
    if(layerState().count)window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-   else if(window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true})))return;
-   history.pushState({reeflatMobile:true},'');
+   else window.dispatchEvent(new CustomEvent('reeflat-navigate-back',{cancelable:true,detail:(pending:Promise<unknown>)=>{result=pending;}}));
+   await result;
+   requestAnimationFrame(()=>{if(live){moving.current=false;reconcile();}});
   };
   window.addEventListener('popstate',back);
-  return()=>window.removeEventListener('popstate',back);
+  return()=>{live=false;window.removeEventListener('popstate',back);};
  },[]);
- useEffect(()=>{
-  if(mobileHost)return;
-  if(needed&&!history.state?.reeflatMobile)history.pushState({reeflatMobile:true},'');
-  if(!needed&&history.state?.reeflatMobile){removing.current=true;history.back();}
- },[needed]);
+ useLayoutEffect(()=>{active.current=needed;reconcile();},[needed]);
 }
-export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,settingsOpen,onSettingsChange,settingsTab,onSettingsTab,settingsContent,settingsFeedback}:Props){
- const [trail,setTrail]=useState<string[]>([]),[held,setHeld]=useState<string>(),[settingsPresent,setSettingsPresent]=useState(false);
- const [search,setSearch]=useState(false),[detail,setDetail]=useState<string>(),[dialogTarget,setDialogTarget]=useState(false);
- const openingResult=useRef(false);
- const root=useRef<HTMLElement>(null),settingsPage=useRef<PageControl|null>(null),visited=useRef(new Map<string,PrimaryEntry>()),flight=useRef(false);
+
+type Visit={id:string;root?:boolean;entity?:string;trigger?:HTMLElement};
+export function visitRoute(trail:Visit[],visit:Visit){
+ if(visit.root)return [visit];
+ return trail.at(-1)?.id===visit.id?trail:[...trail,visit];
+}
+
+export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
+ const [trail,setTrail]=useState<Visit[]>([]),[held,setHeld]=useState<string>(),[settingsPresent,setSettingsPresent]=useState(false);
+ const [search,setSearch]=useState(false),[dialogTarget,setDialogTarget]=useState(false);
+ const openingResult=useRef(false),composing=useRef(false);
+ const root=useRef<HTMLElement>(null),visited=useRef(new Map<string,PrimaryEntry>()),flight=useRef(false);
+ const trigger=useRef<HTMLElement|null>(null),settingsTrigger=useRef<HTMLElement|null>(null);
  const entries=paused?[]:primaryEntries(records);
  const ordered=(keys:readonly string[])=>keys.flatMap(key=>entries.find(entry=>entry.route===key)??[]);
  const home=useMobileHome(locale,registerGuard,beforeChange);
  const tabs=ordered(home.layout?.tabs??[]);
  const icons=ordered(home.layout?.icons??[]);
- const selected=paused&&trail.at(-1)!==directory?undefined:trail.at(-1);
- const isTab=(route:string)=>tabs.some(entry=>entry.route===route);
- const secondary=!!selected&&!isTab(selected);
+ const current=trail.at(-1),selected=current?.id;
+ const secondary=!!current&&!current.root;
+ const covered=settingsOpen||settingsPresent;
  const searchVisible=search&&(!selected||dialogTarget);
- const homeVisible=!selected&&!settingsPresent&&!home.editor&&!search;
- const homeReturn=useHomeReturn(!!selected||!!home.editor||search);
- const navigate=async(next:string[],handoff=false)=>{
-  if(home.editor||flight.current||blocked||modalOpen||settingsPresent||held)throw Error('navigation_unavailable');
-  const id=next.at(-1),entry=entries.find(item=>item.route===id);
-  if(id&&id!==directory&&!entry)throw Error('component_unavailable');
-  if(selected===id)return;
-  flight.current=true;
-  try{
-   if(selected&&selected!==directory&&!await beforeChange([selected]))throw Error('protected_input');
-   if(handoff)setHeld(selected);
-   if(entry)visited.current.set(entry.route,entry);
-   setTrail(next);
-  }finally{flight.current=false;}
+ const homeVisible=!selected&&!covered&&!home.editor&&!search;
+ const homeReturn=useHomeReturn(!!selected||!!home.editor||search||covered);
+ const latest=useRef({trail,entries,covered});
+ useLayoutEffect(()=>{
+  latest.current={trail,entries,covered};
+  const valid=trail.filter(visit=>visit.id===directory||entries.some(entry=>entry.route===visit.id));
+  if(valid.length!==trail.length)setTrail(valid);
+ },[trail,records,paused,covered]);
+ const restore=(node?:HTMLElement|null)=>requestAnimationFrame(()=>{
+  if(node?.isConnected&&!node.closest('[inert],[hidden]')&&!layerState().count)node.focus({preventScroll:true});
+ });
+ useLayoutEffect(()=>{
+  if(covered||!settingsTrigger.current)return;
+  restore(settingsTrigger.current);
+  settingsTrigger.current=null;
+ },[covered]);
+ const protect=()=>{
+  if(!composing.current&&!blocked&&!modalOpen&&!settingsPending&&!root.current?.querySelector('[data-rf-settings-pending]'))return true;
+  notify(translate(locale,'workbench.resolveUnsavedPanelInputFirst'),{key:'mobile-protected'});
+  return false;
  };
- const select=(id:string,handoff=false)=>{
-  const stack=trail.filter(route=>route!==directory);
-  const previous=stack.indexOf(id);
-  return navigate(isTab(id)?[id]:previous<0?[...stack,id]:stack.slice(0,previous+1),handoff);
+ const navigate=async(next:Visit[],handoff=false)=>{
+  if(home.editor||flight.current||blocked||modalOpen||covered||held||composing.current||latest.current.trail!==trail)throw Error('navigation_unavailable');
+  const valid=()=>!!root.current&&!latest.current.covered&&latest.current.trail===trail;
+  if(selected!==next.at(-1)?.id){
+   flight.current=true;
+   try{
+    if(selected&&selected!==directory&&!await beforeChange([selected]))throw Error('protected_input');
+    if(!valid())throw Error('navigation_unavailable');
+    const id=next.at(-1)?.id,entry=latest.current.entries.find(item=>item.route===id);
+    if(id&&id!==directory&&!entry)throw Error('component_unavailable');
+    if(handoff)setHeld(selected);
+    if(entry)visited.current.set(entry.route,entry);
+    if(next.length<trail.length)restore(current?.trigger);
+    setTrail(next);
+   }finally{flight.current=false;}
+  }
  };
- const showHome=async()=>{await navigate([]);setSearch(false);setDetail(undefined);};
- const closeSearch=()=>{if(!openingResult.current&&!modalOpen)setSearch(false);};
- const returnToSearch=async()=>{await navigate([]);setDetail(undefined);};
+ const select=async(id:string,handoff=false,entity?:string)=>{
+  const next=visitRoute(trail,{id,entity,trigger:trigger.current??undefined});
+  await navigate(next,handoff);
+  const target=selected===id?trail:next;
+  return {
+   active:()=>!!root.current&&latest.current.trail===target&&!latest.current.covered,
+   restore:()=>{if(root.current&&latest.current.trail===target&&target!==trail){setTrail(trail);restore(target.at(-1)?.trigger);}}
+  };
+ };
+ const showHome=async()=>{await navigate([]);setSearch(false);};
+ const closeSearch=()=>{if(!openingResult.current&&!modalOpen&&!composing.current)setSearch(false);};
+ const back=async()=>{if(!openingResult.current)await navigate(trail.slice(0,-1));};
  const showResult=async(route:SearchRoute)=>{
   if(openingResult.current)throw Error('navigation_unavailable');
   openingResult.current=true;
   setDialogTarget(!route.focus);
-  if(route.focus)setDetail(route.moduleKey+'/'+route.viewKey);
-  try{
-   await onSearchResult(route);
-   if(!route.focus)setTrail([]);
-  }catch(cause){
-   setTrail([]);setDetail(undefined);throw cause;
-  }finally{
-   openingResult.current=false;setDialogTarget(false);
-  }
+  try{await onSearchResult(route);}
+  finally{openingResult.current=false;setDialogTarget(false);}
  };
- const showComponents=()=>navigate([directory]);
- const go=(route:string)=>void (route===directory?showComponents():route?select(route):showHome()).catch(()=>{});
+ const showComponents=()=>navigate(visitRoute(trail,{id:directory,trigger:trigger.current??undefined}));
+ const go=(id:string)=>void select(id).catch(()=>{});
  useLayoutEffect(()=>{controller.current={select,finishNavigation:()=>setHeld(undefined),showHome,showComponents};return()=>{controller.current=null;};});
- useBrowserBack(!!selected||settingsPresent||!!home.editor||search);
+ useBrowserBack(!!selected||covered||!!home.editor||search);
  useLayoutEffect(()=>{
   const node=root.current;
-  if(!node||settingsPresent)return;
+  if(!node||covered)return;
   if(home.editor)return bindBackNavigation(node,home.cancel,()=>true);
   if(searchVisible)return bindBackNavigation(node,closeSearch,()=>true);
-  if(!selected)return;
-  if(search&&trail.length===1)return bindBackNavigation(node,returnToSearch,()=>true);
-  return bindBackNavigation(node,()=>navigate(isTab(selected)?[]:trail.slice(0,-1).filter(route=>entries.some(entry=>entry.route===route))),()=>true);
+  if(selected)return bindBackNavigation(node,back,()=>true);
  });
- const title=selected===directory?translate(locale,'workbench.mobileComponents'):selected&&visited.current.get(selected)?.title[locale];
+ useEffect(()=>{
+  const escape=(event:KeyboardEvent)=>{
+   if(event.key!=='Escape'||event.isComposing||event.defaultPrevented||event.repeat||layerState().count||covered)return;
+   if(!window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true})))event.preventDefault();
+  };
+  window.addEventListener('keydown',escape);
+  return()=>window.removeEventListener('keydown',escape);
+ },[covered]);
+ const pageTitle=(id?:string)=>id===directory?translate(locale,'workbench.mobileComponents'):id&&visited.current.get(id)?.title[locale];
+ const title=pageTitle(selected);
  const editHome=<button type="button" data-rf-part="home-edit" data-rf-variant={home.attention?undefined:'ghost'} disabled={blocked} onClick={home.start}><Icon name="reeflat-rename" size={16}/>{home.label}</button>;
  const homeLabel=translate(locale,'workbench.mobileHome'),moreLabel=translate(locale,'workbench.more');
- return <section {...mobilePressFeedback} ref={root} data-rf-ui="mobile-shell" data-panel-headers="hidden" aria-label={translate(locale,'workbench.mobileWorkbench')}>
-  <div data-rf-part="mobile-page-base" inert={settingsPresent||!!home.editor||searchVisible&&!selected||undefined}>
+ const source=searchVisible?translate(locale,'workbench.mobileSearch'):title||homeLabel;
+ const parent=pageTitle(trail.at(-2)?.id)||(search?translate(locale,'workbench.mobileSearch'):homeLabel);
+ return <section {...mobilePressFeedback} ref={root} onCompositionStartCapture={()=>{composing.current=true;}} onCompositionEndCapture={()=>{composing.current=false;}}
+  onClickCapture={event=>{if(!covered&&event.target instanceof Element)trigger.current=event.target.closest<HTMLElement>('button,a,[tabindex]');}} data-rf-ui="mobile-shell" data-panel-headers="hidden" aria-label={translate(locale,'workbench.mobileWorkbench')}>
+  <div data-rf-part="mobile-page-base" inert={covered||!!home.editor||searchVisible&&!selected||undefined}>
    <div data-rf-part="mobile-pages" data-secondary={secondary||undefined}>
     {secondary&&<header data-rf-ui="mobile-page-header">
-     <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'workbench.mobileBack')} onClick={()=>window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true}))}><Icon name="reeflat-chevron-left"/></button>
+     <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'workbench.mobileBackTo',[parent])} onClick={()=>window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true}))}><Icon name="reeflat-chevron-left"/></button>
      <h2>{title}</h2>
     </header>}
     {feedback}
     <section {...homeReturn} data-rf-part="mobile-home" hidden={!!selected} aria-label={homeLabel}>
      <header data-rf-part="mobile-home-toolbar">
-      <button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={translate(locale,'workbench.mobileAccountSettings')} onClick={onSettings}><Icon name="reeflat-account"/></button>
+      <button type="button" data-rf-variant="ghost" data-rf-size="icon" data-rf-part="mobile-settings-entry" aria-label={translate(locale,'workbench.settings')} title={translate(locale,'workbench.settings')} onClick={onSettings}><Icon name="reeflat-settings"/></button>
       <button type="button" data-rf-variant="ghost" data-rf-part="mobile-home-search" disabled={blocked} onClick={()=>setSearch(true)}>
        <Icon name="reeflat-search"/><span>{translate(locale,'workbench.mobileSearch')}</span>
       </button>
@@ -219,26 +262,29 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
      {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
      {!home.attention&&editHome}
     </section>
-    {selected===directory&&<MobileLibrary entries={entries} records={paused?[]:records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
-    {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" hidden={entry.route!==selected}>
-     <PluginPanel entry={entry} returnFromDetail={search&&entry.route===detail?returnToSearch:undefined} row={records.find(row=>row.key===entry.moduleKey)} locale={locale} active={entry.route===selected||entry.route===held}
-      visible={entry.route===selected&&!settingsPresent&&!modalOpen&&!blocked} editing={false} registerGuard={registerGuard}/>
+    {trail.some(item=>item.id===directory)&&<MobileLibrary hidden={selected!==directory} entries={entries} records={paused?[]:records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
+    {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" inert={entry.route!==selected||undefined} hidden={entry.route!==selected}>
+     <PluginPanel entry={entry} returnFromDetail={current?.entity&&entry.route===selected?back:undefined} row={records.find(row=>row.key===entry.moduleKey)} locale={locale} active={entry.route===selected||entry.route===held}
+      visible={entry.route===selected&&!covered&&!modalOpen&&!blocked} editing={false} registerGuard={registerGuard}/>
     </div>)}
    </div>
    {!secondary&&tabs.length>0&&<nav data-rf-ui="mobile-nav" aria-label={translate(locale,'workbench.favoriteComponents')}>
     {[{route:'',iconKey:'reeflat-grid-3x3',title:{zh:homeLabel,en:homeLabel}},...tabs].map(entry=>
-     <button type="button" key={entry.route} data-rf-ui="mobile-nav-item" aria-current={entry.route===(selected??'')?'page':undefined} disabled={blocked} onClick={()=>go(entry.route)}>
+     <button type="button" key={entry.route} data-rf-ui="mobile-nav-item" aria-current={entry.route===(selected??'')?'page':undefined} disabled={blocked} onClick={()=>void (entry.route?navigate([{id:entry.route,root:true}]):showHome()).catch(()=>{})}>
       <span data-rf-part="mobile-nav-indicator"><Icon name={entry.iconKey}/></span>
       <span data-rf-part="mobile-nav-label">{entry.title[locale]}</span>
      </button>)}
    </nav>}
    <div data-rf-part="mobile-page-shade" aria-hidden="true"/>
   </div>
-  {search&&<MobileSearch entries={entries} favorites={tabs.map(entry=>entry.route)} records={records} locale={locale} visible={searchVisible} paused={paused}
-   refresh={refresh} onEntry={select} onResult={showResult} onBack={closeSearch} onExtensions={()=>{closeSearch();onExtensions();}}/>}
-  {home.editor&&<MobileHomeEditor locale={locale} records={records} {...home.editor}/>}
-  <MobileSettings open={settingsOpen} onOpenChange={onSettingsChange} onPresenceChange={setSettingsPresent} tab={settingsTab} onTabChange={onSettingsTab} locale={locale} control={settingsPage} beforeClose={()=>Promise.resolve(true)} feedback={settingsFeedback}>
+  {search&&<MobileSearch entries={entries} favorites={tabs.map(entry=>entry.route)} records={records} locale={locale} visible={searchVisible} covered={covered||modalOpen} paused={paused}
+   refresh={refresh} onEntry={async id=>{await select(id);}} onResult={showResult} onBack={closeSearch} onExtensions={onExtensions}/>}
+  {home.editor&&<MobileHomeEditor covered={covered||modalOpen} locale={locale} records={records} {...home.editor} onCancel={()=>window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true}))}/>}
+  {covered&&<MobileSettings open={settingsOpen} onOpenChange={onSettingsChange} onPresenceChange={present=>{
+   setSettingsPresent(present);
+   if(present)settingsTrigger.current=trigger.current;
+  }} source={source} path={settingsPath} onTabChange={onSettingsTab} locale={locale} beforeClose={protect} feedback={settingsFeedback}>
    <BeforePluginStop value={key=>beforeChange([...visited.current.keys()].filter(route=>route.startsWith(key+'/')))}>{settingsContent}</BeforePluginStop>
-  </MobileSettings>
+  </MobileSettings>}
  </section>;
 }
