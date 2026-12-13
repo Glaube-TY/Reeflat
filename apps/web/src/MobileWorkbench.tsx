@@ -103,6 +103,25 @@ function useHomeReturn(away:boolean){
  },[away]);
  return {ref:home,onClickCapture:remember};
 }
+function markPointerFocus(){
+ document.documentElement.dataset.rfFocusMode='pointer';
+}
+function bindMobileFocusMode(){
+ const navigate=(event:KeyboardEvent)=>{
+  if(!event.isTrusted||event.isComposing||event.altKey||event.ctrlKey||event.metaKey)return;
+  if(['Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(event.key))document.documentElement.dataset.rfFocusMode='keyboard';
+ };
+ markPointerFocus();
+ window.addEventListener('pointerdown',markPointerFocus,true);
+ window.addEventListener('reeflat-back',markPointerFocus,true);
+ window.addEventListener('keydown',navigate,true);
+ return()=>{
+  window.removeEventListener('pointerdown',markPointerFocus,true);
+  window.removeEventListener('reeflat-back',markPointerFocus,true);
+  window.removeEventListener('keydown',navigate,true);
+  delete document.documentElement.dataset.rfFocusMode;
+ };
+}
 function useBrowserBack(routed:boolean) {
  const layered=useSyncExternalStore(observeLayers,()=>layerState().count>0);
  const needed=routed||layered;
@@ -118,6 +137,7 @@ function useBrowserBack(routed:boolean) {
   const back=async(event:PopStateEvent)=>{
    if(moving.current){moving.current=false;reconcile();return;}
    if(event.state?.reeflatMobile||!active.current){reconcile();return;}
+   markPointerFocus();
    moving.current=true;
    let result:Promise<unknown>|undefined;
    if(layerState().count)window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
@@ -212,6 +232,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
  const showComponents=()=>navigate(visitRoute(trail,{id:directory,trigger:trigger.current??undefined}));
  const go=(id:string)=>void select(id).catch(()=>{});
  useLayoutEffect(()=>{controller.current={select,finishNavigation:()=>setHeld(undefined),showHome,showComponents};return()=>{controller.current=null;};});
+ useLayoutEffect(bindMobileFocusMode,[]);
  useBrowserBack(!!selected||covered||!!home.editor||search);
  useLayoutEffect(()=>{
   const node=root.current;
