@@ -15,11 +15,13 @@ export function visitSetting(path:Path,target:SettingsTab|null){
 export function MobileSettings({open,onOpenChange,onPresenceChange,path,onTabChange,locale,source,beforeClose,feedback,children}:{open:boolean;onOpenChange:(open:boolean)=>void;onPresenceChange:(present:boolean)=>void;path:Path;onTabChange:(tab:SettingsTab|null)=>void;locale:'zh'|'en';source:string;beforeClose:()=>boolean;feedback:ReactNode;children:ReactNode}){
  const tab=path.at(-1),previous=path.at(-2),directory=path[0]===null;
  const [leaving,setLeaving]=useState(false);
- const row=useRef<HTMLButtonElement|null>(null);
+ const row=useRef<HTMLButtonElement|null>(null),lastTab=useRef(tab);
  const label=(key:SettingsTab|null)=>translate(locale,settingsTabs.find(item=>item.key===key)?.label??'settings.settings');
  useLayoutEffect(()=>{
+  const changed=lastTab.current&&lastTab.current!==tab;
+  lastTab.current=tab;
   if(!tab&&open)row.current?.focus({preventScroll:true});
-  if(tab&&open)document.getElementById('settings-tab-'+tab)?.closest('[data-rf-part=mobile-page-base]')?.querySelector('button')?.focus({preventScroll:true});
+  if(tab&&open&&changed)document.getElementById('settings-tab-'+tab)?.closest('[data-rf-part=mobile-page-base]')?.querySelector('button')?.focus({preventScroll:true});
  },[open,tab]);
  const leaveDetail=()=>{
   if(!beforeClose())return false;

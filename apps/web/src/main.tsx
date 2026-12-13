@@ -2,7 +2,7 @@ import {translate} from '../../../packages/i18n/messages.mts';
 import {subscribeEntityChanges} from '../../../sdk/plugin/sync.js';
 import {connectEntityEvents} from './sync-events';
 import {languageOptions, setLanguage, useLanguage, useLanguagePreference} from './language';
-import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState,type ComponentProps} from 'react';
 import { createRoot } from 'react-dom/client';
 import {createPortal} from 'react-dom';
 import {newReeflatId,OperationError} from '@reeflat/contracts';
@@ -99,6 +99,22 @@ function updateRowsById<T>(old:T[],next:T[],id:(row:T)=>string):T[] {
  return old.length===updated.length&&updated.every((row,index)=>row===old[index])?old:updated;
 }
 const AgentSettings=lazy(()=>import('./AgentSettings'));
+function MobileExtensions(props:ComponentProps<typeof ExtensionSettings>){
+ const [settled,setSettled]=useState(false);
+ useEffect(()=>{
+  const page=document.getElementById('settings-page-extensions')?.closest('[data-rf-ui=mobile-page]');
+  let current=true;
+  const motions=page?.getAnimations().map(motion=>motion.finished)??[];
+  void Promise.allSettled(motions).then(()=>{
+   if(current&&page?.isConnected)setSettled(true);
+  });
+  return ()=>{current=false;};
+ },[]);
+ return <ExtensionSettings {...props} active={props.active&&settled}/>;
+}
+
+const SettingsExtensions=mobileShell?MobileExtensions:ExtensionSettings;
+
 function App({space}:{space?:DataSpaceState}) {
  const modalOpen=useModalLayer();
  const locale=useLanguage(),languagePreference=useLanguagePreference(),[settings,setSettings]=useState(false),[layoutEditing,setLayoutEditing]=useState(false),[visitedSettings,setVisitedSettings]=useState<ReadonlySet<SettingsTab>>(()=>new Set());
@@ -113,7 +129,7 @@ function App({space}:{space?:DataSpaceState}) {
  };
  const [aboutVisited,setAboutVisited]=useState(false);
  useEffect(()=>{
-  if(settings&&settingsTab&&['sync','api','network'].includes(settingsTab))setVisitedSettings(previous=>previous.has(settingsTab)?previous:new Set([...previous,settingsTab]));
+  if(!mobileShell&&settings&&settingsTab&&['sync','api','network'].includes(settingsTab))setVisitedSettings(previous=>previous.has(settingsTab)?previous:new Set([...previous,settingsTab]));
   if(!settings)setAboutVisited(false);
   else if(settingsTab==='about')setAboutVisited(true);
  },[settings,settingsTab]);
@@ -912,9 +928,10 @@ function App({space}:{space?:DataSpaceState}) {
   <button type="button" data-rf-action="inspect-extensions" onClick={openExtensions}>{translate(locale,'extension.manage')}</button>{safetyAction}
  </section>:null;
  const extensionError=extensions.failed&&<div role="alert" data-rf-part="workspace-error">{translate(locale,'extension.sessionFailed')} <button type="button" onClick={extensions.retry}>{translate(locale,'workbench.retry')}</button>{!safeMode&&extensions.safety&&safetyAction}</div>;
+ const renderSection=(key:SettingsTab)=>!mobileShell||settingsTab===key;
  const settingsContent=<>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-agent" aria-labelledby={!mobileShell||settingsTab==='agent'?'settings-tab-agent':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='agent'}>{settingsTab==='agent'&&(assistantReady?<PanelErrorBoundary {...assistantBoundary} id="assistant-settings"><Suspense fallback={null}><AgentSettings locale={locale} active={settings} onManageAPIs={()=>setSettingsTab('api')}/></Suspense></PanelErrorBoundary>:<div data-rf-ui="empty"><p>{translate(zh,'workbench.theComponentIsUnavailable')}</p><button type="button" onClick={openExtensions}>{translate(locale,'extension.manage')}</button></div>)}</section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-general" aria-labelledby={!mobileShell||settingsTab==='general'?'settings-tab-general':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='general'}>
+     {renderSection('agent')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-agent" aria-labelledby={!mobileShell||settingsTab==='agent'?'settings-tab-agent':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='agent'}>{settingsTab==='agent'&&(assistantReady?<PanelErrorBoundary {...assistantBoundary} id="assistant-settings"><Suspense fallback={mobileShell?<p role="status">{translate(zh,"settings.loading2")}</p>:null}><AgentSettings locale={locale} active={settings} onManageAPIs={()=>setSettingsTab('api')}/></Suspense></PanelErrorBoundary>:<div data-rf-ui="empty"><p>{translate(zh,'workbench.theComponentIsUnavailable')}</p><button type="button" onClick={openExtensions}>{translate(locale,'extension.manage')}</button></div>)}</section>}
+     {renderSection('general')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-general" aria-labelledby={!mobileShell||settingsTab==='general'?'settings-tab-general':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='general'}>
       <div data-rf-part="settings-groups">
        <SettingsGroup title={translate(zh, "workbench.appearanceAndLanguage")}>
         <SettingSelect id="language" label={translate(zh, "workbench.language")} value={languagePreference} options={languageOptions(locale)} onChange={setLanguage}/>
@@ -939,8 +956,8 @@ function App({space}:{space?:DataSpaceState}) {
        </SettingsGroup>}
        {settings&&settingsTab==='general'&&(tauriHost||mobileHost)&&<Suspense fallback={null}><NetworkProxySettings locale={locale}/></Suspense>}
       </div>
-     </section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-data" aria-labelledby={!mobileShell||settingsTab==='data'?'settings-tab-data':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='data'}>
+     </section>}
+     {renderSection('data')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-data" aria-labelledby={!mobileShell||settingsTab==='data'?'settings-tab-data':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='data'}>
       <div data-rf-part="settings-groups">
        <SettingsGroup title={translate(zh, "workbench.dataWorkspace")}>
         <div data-rf-part="setting-row" data-rf-layout="data-workspace">
@@ -956,25 +973,25 @@ function App({space}:{space?:DataSpaceState}) {
        </SettingsGroup>
        {settings&&settingsTab==='data'&&workbench&&<SnapshotSettings key={workbench.context} context={workbench.context} locale={locale}/>}
       </div>
-     </section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby={!mobileShell||settingsTab==='extensions'?'settings-tab-extensions':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
-      {extensions.ready?<ExtensionSettings active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} icons={iconDraft??workbench?.icons.key??defaultTheme} blocked={busy||!workbench||preferencesBlocked||iconsBlocked} themeLoading={appearance.loading} iconsLoading={appearance.iconsLoading} themeFailed={appearance.failed} iconsFailed={appearance.iconsFailed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})} onIcons={saveIcons}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
-     </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby={!mobileShell||settingsTab==='sync'?'settings-tab-sync':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
-      {visitedSettings.has('sync')&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
-     </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby={!mobileShell||settingsTab==='files'?'settings-tab-files':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
+     </section>}
+     {renderSection('extensions')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby={!mobileShell||settingsTab==='extensions'?'settings-tab-extensions':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
+      {extensions.ready?<SettingsExtensions active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} icons={iconDraft??workbench?.icons.key??defaultTheme} blocked={busy||!workbench||preferencesBlocked||iconsBlocked} themeLoading={appearance.loading} iconsLoading={appearance.iconsLoading} themeFailed={appearance.failed} iconsFailed={appearance.iconsFailed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})} onIcons={saveIcons}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
+     </div></section>}
+     {renderSection('sync')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby={!mobileShell||settingsTab==='sync'?'settings-tab-sync':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
+      {(mobileShell||visitedSettings.has('sync'))&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
+     </div></section>}
+     {renderSection('files')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby={!mobileShell||settingsTab==='files'?'settings-tab-files':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
       <Suspense fallback={<p role="status">{translate(zh, "workbench.readingFileAccess")}</p>}><ExternalFileAccess records={records} locale={locale} active={settings&&settingsTab==='files'}/></Suspense>
-     </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-network" aria-labelledby={!mobileShell||settingsTab==='network'?'settings-tab-network':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='network'}><div data-rf-part="settings-content">
-      {visitedSettings.has('network')&&<Suspense fallback={<p role="status">{translate(zh,"settings.loading2")}</p>}><NetworkServiceSettings context={workbench?.context} locale={locale} active={settings&&settingsTab==='network'}/></Suspense>}
-     </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-api" aria-labelledby={!mobileShell||settingsTab==='api'?'settings-tab-api':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='api'}><div data-rf-part="settings-content">
-      {visitedSettings.has('api')&&<Suspense fallback={<p role="status">{translate(zh, "workbench.readingApiSettings")}</p>}><div data-rf-part="settings-groups"><PluginAPISettings locale={locale} active={settings&&settingsTab==='api'} onManageAssistant={()=>setSettingsTab('agent')}/></div></Suspense>}
-     </div></section>
-     <section role={mobileShell?'region':'tabpanel'} id="settings-page-about" aria-labelledby={!mobileShell||settingsTab==='about'?'settings-tab-about':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='about'}>
-      {settings&&(aboutVisited||settingsTab==='about')&&<Suspense fallback={null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>}
-     </section>
+     </div></section>}
+     {renderSection('network')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-network" aria-labelledby={!mobileShell||settingsTab==='network'?'settings-tab-network':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='network'}><div data-rf-part="settings-content">
+      {(mobileShell||visitedSettings.has('network'))&&<Suspense fallback={<p role="status">{translate(zh,"settings.loading2")}</p>}><NetworkServiceSettings context={workbench?.context} locale={locale} active={settings&&settingsTab==='network'}/></Suspense>}
+     </div></section>}
+     {renderSection('api')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-api" aria-labelledby={!mobileShell||settingsTab==='api'?'settings-tab-api':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='api'}><div data-rf-part="settings-content">
+      {(mobileShell||visitedSettings.has('api'))&&<Suspense fallback={<p role="status">{translate(zh, "workbench.readingApiSettings")}</p>}><div data-rf-part="settings-groups"><PluginAPISettings locale={locale} active={settings&&settingsTab==='api'} onManageAssistant={()=>setSettingsTab('agent')}/></div></Suspense>}
+     </div></section>}
+     {renderSection('about')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-about" aria-labelledby={!mobileShell||settingsTab==='about'?'settings-tab-about':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='about'}>
+      {settings&&(aboutVisited||settingsTab==='about')&&<Suspense fallback={mobileShell?<p role="status">{translate(zh,"settings.loading2")}</p>:null}><AboutDiagnostics locale={locale} preference={languagePreference}/></Suspense>}
+     </section>}
     </>;
  const settingsWindow=!mobileShell&&<SettingsWindow open={settings} locale={locale} tab={settingsTab??'general'} onTabChange={setSettingsTab} onClose={()=>setSettings(false)} feedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>}>{settingsContent}</SettingsWindow>;
  if(mobileHost&&!workbench){

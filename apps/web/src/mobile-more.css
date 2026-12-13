@@ -1,8 +1,15 @@
+[data-rf-ui=mobile-shell] > [data-rf-part=mobile-page-base] {container:mobile-workbench / inline-size}
+@container mobile-workbench (width < 380px) {
+ [data-rf-part=mobile-pages] > [data-rf-part=mobile-home] {container:mobile-home / inline-size}
+}
 [data-rf-part=mobile-pages] > [data-rf-part=mobile-home] {
  flex:1; min-block-size:0; overflow-y:auto; overscroll-behavior-y:contain;
  background:linear-gradient(var(--rf-mobile-home-mist),transparent) top / 100% calc(var(--rf-safe-top) + 280px) no-repeat var(--rf-canvas);
- container:mobile-home / inline-size;
  padding:calc(var(--rf-safe-top) + var(--rf-space) * 2) max(calc(var(--rf-space) * 4), (100% - 600px) / 2) calc(var(--rf-space) * 5);
+}
+[data-rf-part=mobile-settings-content] [data-rf-part=extension-card] {
+ content-visibility:auto;
+ contain-intrinsic-block-size:auto calc(var(--rf-space) * 46);
 }
 [data-rf-part=home-edit] {
  display:flex; inline-size:fit-content; max-inline-size:100%; min-block-size:var(--rf-mobile-home-row-height);

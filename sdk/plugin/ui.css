@@ -577,7 +577,7 @@ button[data-rf-ui=mobile-nav-item][aria-current=page] > [data-rf-part=mobile-nav
 [data-rf-part=mobile-page-shade] { inset:0; z-index:1; background:#000; }
 [data-rf-part=mobile-page-edge] {
   inset-block:0; inset-inline-start:0; inline-size:var(--rf-border-width);
-  box-shadow:0 0 calc(var(--rf-space) * 4) var(--rf-space) var(--rf-border-strong);
+  background:var(--rf-border-strong);
 }
 [data-rf-ui=mobile-page][data-rf-side=left] > [data-rf-part=mobile-page-edge] { inset-inline-start:auto; inset-inline-end:0; }
 [data-rf-ui=mobile-page-header] {

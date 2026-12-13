@@ -18,6 +18,36 @@ import type {SettingsTab} from './SettingsWindow';
 import {bindBackNavigation} from '../../../sdk/plugin/gestures.js';
 import './mobile-more.css';
 
+function enterLayer(shell:HTMLElement,part:string,step:number){
+ const reduce=matchMedia('(prefers-reduced-motion:reduce)');
+ if(reduce.matches||document.hidden||document.documentElement.dataset.rfFocusMode==='keyboard')return;
+ const layer=shell.querySelector<HTMLElement>('[data-rf-part='+part+']');
+ if(!layer)return;
+ const style=getComputedStyle(shell);
+ const raw=style.getPropertyValue('--rf-mobile-page-duration').trim();
+ const duration=parseFloat(raw)*(raw.endsWith('ms')?1:1000);
+ if(!(duration>0))return;
+ const easing=style.getPropertyValue('--rf-mobile-page-easing').trim();
+ const width=window.innerWidth;
+ const slide=layer.animate([
+  {transform:'translateX('+(step>0?6:-6)+'%)',opacity:.8},
+  {transform:'translateX(0)',opacity:1},
+ ],{duration:duration*.8,easing:CSS.supports('transition-timing-function',easing)?easing:'linear'});
+ const events=new AbortController(),{signal}=events;
+ const cancel=()=>{
+  if(signal.aborted)return;
+  events.abort();
+  if(slide.playState!=='finished')slide.cancel();
+  slide.effect=null;
+ };
+ window.addEventListener('resize',()=>{if(window.innerWidth!==width)cancel();},{signal});
+ window.addEventListener('pagehide',cancel,{signal});
+ document.addEventListener('visibilitychange',cancel,{signal});
+ reduce.addEventListener('change',cancel,{signal});
+ slide.finished.then(cancel,cancel);
+ return cancel;
+}
+
 type Locale='zh'|'en';
 type RegisterGuard=(id:string,guard:()=>Promise<boolean>)=>()=>void;
 type PrimaryEntry=MobileEntry&{route:string;title:{zh:string;en:string};iconKey:string;row:PluginRow};
@@ -233,6 +263,14 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
  const go=(id:string)=>void select(id).catch(()=>{});
  useLayoutEffect(()=>{controller.current={select,finishNavigation:()=>setHeld(undefined),showHome,showComponents};return()=>{controller.current=null;};});
  useLayoutEffect(bindMobileFocusMode,[]);
+ const depth=trail.filter(visit=>!visit.root).length+Number(search)+Number(!!home.editor);
+ const previousDepth=useRef(depth);
+ const part=home.editor?'mobile-home-editor':searchVisible?'mobile-search':'mobile-pages';
+ useLayoutEffect(()=>{
+  const step=depth-previousDepth.current;
+  previousDepth.current=depth;
+  if(step&&!covered&&root.current)return enterLayer(root.current,part,step);
+ },[depth,part,covered]);
  useBrowserBack(!!selected||covered||!!home.editor||search);
  useLayoutEffect(()=>{
   const node=root.current;

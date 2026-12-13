@@ -21,13 +21,13 @@ export const mobilePressFeedback={
 };
 
 export function MobilePage({open,onOpenChange,onPresenceChange,beforeClose,side='right',compact=false,title,headingId,backLabel,control,children,subpage,underlayInert}:{open:boolean;onOpenChange:(open:boolean)=>void;onPresenceChange?:(present:boolean)=>void;beforeClose?:()=>boolean|Promise<boolean>;side?:'left'|'right';compact?:boolean;title:string;headingId?:string;backLabel:string;control?:RefObject<PageControl|null>;children:ReactNode;subpage?:ReactNode;underlayInert?:boolean}){
- const root=useRef<HTMLElement>(null),motion=useRef<PageControl|null>(null),[seen,setSeen]=useState(false);
+ const root=useRef<HTMLElement>(null),motion=useRef<PageControl|null>(null),[seen,setSeen]=useState(open);
  const props=useRef({onOpenChange,onPresenceChange,beforeClose});props.current={onOpenChange,onPresenceChange,beforeClose};
  useLayoutEffect(()=>{const page=bindPage(root.current!,{side,onOpenChange:next=>props.current.onOpenChange(next),onPresenceChange:next=>{if(next)setSeen(true);props.current.onPresenceChange?.(next);},beforeClose:()=>props.current.beforeClose?.()??true});motion.current=page;if(control)control.current=page;return()=>{page.destroy();motion.current=null;if(control)control.current=null;};},[side,control]);
  useLayoutEffect(()=>{void motion.current?.setOpen(open,document.activeElement?.matches(':focus-visible'));},[open]);
  return <section {...mobilePressFeedback} ref={root} hidden data-rf-ui="mobile-page" data-compact={compact||undefined} data-rf-side={side} data-rf-horizontal-gestures="" role="region" aria-label={title}>
   <div data-rf-part="mobile-page-edge" aria-hidden="true"/>
-  {seen&&<><div data-rf-part="mobile-page-base" inert={underlayInert||undefined}>
+  {(open||seen)&&<><div data-rf-part="mobile-page-base" inert={underlayInert||undefined}>
    <header data-rf-ui="mobile-page-header"><button type="button" data-rf-variant="ghost" data-rf-size="icon" aria-label={backLabel} onClick={event=>void motion.current?.close(event.detail===0)}><Icon name={side==='left'?'reeflat-chevron-right':'reeflat-chevron-left'}/></button><h2 id={headingId}>{title}</h2></header>
    <div data-rf-part="mobile-page-body">{children}</div><div data-rf-part="mobile-page-shade" aria-hidden="true"/>
   </div>{subpage}</>}

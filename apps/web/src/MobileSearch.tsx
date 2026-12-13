@@ -56,6 +56,15 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
  const optional=sources.filter(source=>!source.defaultEnabled);
  const active=useRef(true);
  const anchor=useRef<HTMLButtonElement|null>(null);
+ const showing=useRef(visible&&!covered);
+ const deferred=useRef(new Map<SearchSource,SearchGroup>());
+ useLayoutEffect(()=>{
+  showing.current=visible&&!covered;
+  if(!showing.current||!deferred.current.size)return;
+  const updates=deferred.current;
+  deferred.current=new Map();
+  setGroups(previous=>new Map([...previous,...updates]));
+ },[visible,covered]);
  useLayoutEffect(()=>{
   if(!visible||covered||pending||!anchor.current)return;
   const target=anchor.current;
@@ -71,12 +80,16 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
  },[]);
  useLayoutEffect(()=>{
   batch.current=undefined;
+  deferred.current.clear();
   setGroups(new Map());setError(false);setExpanded(false);
   if(scroll.current)scroll.current.scrollTop=0;
   if(!query||composing||!enabled.length)return;
   const current=searchBatch(enabled,query,locale,
    request=>nativeInvoke<SearchPage>('platform.search.query',request),
-   (source,result)=>setGroups(previous=>new Map(previous).set(source,result)));
+   (source,result)=>{
+    if(showing.current)setGroups(previous=>new Map(previous).set(source,result));
+    else deferred.current.set(source,result);
+   });
   batch.current=current;
   return ()=>current.close();
  },[query,locale,sources,composing]);
