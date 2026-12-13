@@ -1,6 +1,6 @@
 import {Capacitor,registerPlugin} from '@capacitor/core';
-import type {Language,LanguagePreference} from '../../../packages/i18n/messages.mts';
-import {layerState} from '../../../sdk/plugin/ui.js';
+import {translate,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
+import {layerState,notify} from '../../../sdk/plugin/ui.js';
 import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy,ReleaseChannel} from './native';
 import {initializeAppearanceMode,type AndroidAppearance} from './appearance-mode';
 import {freezeWindowInput} from './overlays';
@@ -23,6 +23,11 @@ const bridge=registerPlugin<AndroidAppearance&{
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
  setSurfaceAppearance(input:{rgb:number;light:boolean}):Promise<void>;
  finish():Promise<void>;
+ backgroundTask():Promise<void>;
+ startupState():Promise<{phase:string}>;
+ retryStartup():Promise<{phase:string}>;
+ notificationReceived(input:{token:string}):Promise<void>;
+ notificationSourcesReady():Promise<void>;
  openLink(input:{uri:string}):Promise<void>;
  saveSyncDifference(input:{id:string}):Promise<{saved:boolean}>;
  saveAttachment(input:{name:string;contentBase64:string}):Promise<{saved:boolean}>;
@@ -30,6 +35,10 @@ const bridge=registerPlugin<AndroidAppearance&{
  releaseDocument(input:{id:string}):Promise<void>;
 }>('Reeflat');
 export const appearanceModeReady=Promise.resolve().then(()=>initializeAppearanceMode(mobileHost?bridge:undefined));
+export const mobileStartupState=()=>bridge.startupState();
+export const retryMobileStartup=()=>bridge.retryStartup();
+export const exitMobileStartup=()=>bridge.finish();
+export const mobileNotificationSourcesReady=()=>bridge.notificationSourcesReady();
 export const mobileNetworkProxyMode=(mode?:NetworkProxyMode)=>bridge.applicationNetworkProxyMode(mode?{mode}:{});
 export const mobileApplicationLanguage=(input:{preference?:LanguagePreference;legacy?:Language})=>bridge.applicationLanguage(input);
 export const readMobileNotificationPolicy=async()=>({ok:true,result:await bridge.applicationNotifications({})});
@@ -63,12 +72,22 @@ export async function mobileInvoke<T>(operationId:string,input:unknown):Promise<
  const surfaceId=input&&typeof input==='object'&&'surfaceId' in input&&typeof input.surfaceId==='string'?input.surfaceId:undefined;
  const work=bridge.invoke({request:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})}).then(decode<T>);
  if(surfaceId){let calls=surfaceCalls.get(surfaceId);if(!calls){calls=new Set();surfaceCalls.set(surfaceId,calls);}calls.add(work);}
- try{return await work;}
+ try{
+  const reply=await work;
+  if(operationId==='platform.notifications.open'&&input&&typeof input==='object'&&'token' in input&&typeof input.token==='string'){
+   void bridge.notificationReceived({token:input.token}).catch(()=>console.warn('notification_receipt_unavailable'));
+  }
+  return reply;
+ }
  finally{if(surfaceId){const calls=surfaceCalls.get(surfaceId);calls?.delete(work);if(!calls?.size)surfaceCalls.delete(surfaceId);}}
 }
-let beforeClose:(()=>Promise<boolean>)|undefined,closing=false;
+let beforeClose:(()=>Promise<boolean>)|undefined,closing=false,composing=false;
 export const mobileLifecycle={onClose(handler:()=>Promise<boolean>){beforeClose=handler;return()=>{if(beforeClose===handler)beforeClose=undefined;};}};
-export const prepareInlineDeparture=()=>Promise.resolve().then(()=>beforeClose?.()??true);
+export async function prepareInlineDeparture(){
+ if(mobileHost&&(composing||surfaceCalls.size))return false;
+ const allowed=await (beforeClose?.()??!mobileHost);
+ return allowed&&(!mobileHost||!composing&&!surfaceCalls.size);
+}
 export async function mobileApplicationUpdate(action:'check'|'download'|'install',channel:ReleaseChannel,version?:string){
  if(action!=='install')return bridge.applicationUpdate({action,channel,version});
  const resume=freezeWindowInput();
@@ -97,11 +116,20 @@ export async function saveMobileAttachment(name:string,bytes:Uint8Array){
 }
 if(mobileHost){
  document.documentElement.dataset.rfHost='mobile';
- window.addEventListener('reeflat-back',()=>{
+ document.addEventListener('compositionstart',()=>{composing=true;},true);
+ document.addEventListener('compositionend',()=>{composing=false;},true);
+ window.addEventListener('reeflat-back',async()=>{
+  if(closing)return;
+  const warn=(key:'workbench.resolveUnsavedPanelInputFirst'|'workbench.departureFailed'|'workbench.actionUnconfirmedTryAgain')=>notify(translate(document.documentElement.lang.startsWith('en')?'en':'zh',key),{tone:'warning',key:'protected-panel-input'});
+  if(composing){warn('workbench.resolveUnsavedPanelInputFirst');return;}
   if(layerState().count){window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return;}
   const back=new Event('reeflat-navigate-back',{cancelable:true});window.dispatchEvent(back);if(back.defaultPrevented)return;
-  if(closing)return;
   closing=true;
-  void prepareInlineDeparture().then(ok=>{if(ok)return bridge.finish();}).catch(()=>{}).finally(()=>{closing=false;});
+  const resume=freezeWindowInput();
+  try{
+   if(!await prepareInlineDeparture()){warn(surfaceCalls.size?'workbench.actionUnconfirmedTryAgain':'workbench.resolveUnsavedPanelInputFirst');return;}
+   await bridge.backgroundTask();
+  }catch{warn('workbench.departureFailed');}
+  finally{resume();closing=false;}
  });
 }

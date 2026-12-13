@@ -39,9 +39,14 @@ public class ReeflatPlugin extends Plugin {
     private final ThreadPoolExecutor preferencesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8));
     private final ThreadPoolExecutor updatesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1));
     private ReeflatUpdates updates;
-    private final CompletableFuture<Host> ready = new CompletableFuture<>();
+    private static final java.util.Map<String, ReeflatHostCoordinator<Host>> spaces = new java.util.concurrent.ConcurrentHashMap<>();
+    private ReeflatHostCoordinator<Host> coordinator;
+    private volatile ReeflatHostCoordinator<Host>.Lease lease;
+    private AndroidNetworkProxy system;
+    private final java.util.Set<String> delivered = new java.util.HashSet<>();
     private volatile boolean closed;
     private volatile boolean background;
+    private boolean notificationSourcesReady;
     private int surfaceColor;
     private boolean lightSurface;
     private ReeflatNotifications reminders;
@@ -74,36 +79,60 @@ public class ReeflatPlugin extends Plugin {
     }
 
     @Override public void load() {
-        AndroidNetworkProxy system = new AndroidNetworkProxy(getContext());
+        system = new AndroidNetworkProxy(getContext());
         updates = new ReeflatUpdates(system);
         reminders = new ReeflatNotifications(getContext(), () -> getActivity().runOnUiThread(() -> {
             if (!closed) notifyListeners("notificationsChanged", new JSObject());
         }));
+        coordinator = spaces.computeIfAbsent(getContext().getFilesDir().getAbsolutePath(), path ->
+            new ReeflatHostCoordinator<>((generation, phase) -> {
+                if (BuildConfig.DEBUG) android.util.Log.i("ReeflatHost", "generation=" + generation + " phase=" + phase);
+            }));
+        acquire();
         activateNotification(getActivity().getIntent());
-        executor.execute(() -> {
-            try {
-                File installation = getContext().getFilesDir().getCanonicalFile();
-                File root = new File(installation, "reeflat-root");
-                AndroidSecrets secrets = new AndroidSecrets(root.getPath());
-                reminders.apply(new JSONObject(Mobile.applicationNotifications(installation.getPath(), "")));
-                Host host = Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system, secrets.initialize);
-                try { host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), "", null), ""); }
-                catch (Exception error) { ReeflatAlarmScheduler.report(error); }
-                ready.complete(host);
-            } catch (Exception error) {
-                ready.completeExceptionally(error);
+    }
+
+    private void acquire() {
+        lease = coordinator.acquire(() -> {
+            File installation = getContext().getFilesDir().getCanonicalFile();
+            File root = new File(installation, "reeflat-root");
+            AndroidSecrets secrets = new AndroidSecrets(root.getPath());
+            reminders.apply(new JSONObject(Mobile.applicationNotifications(installation.getPath(), "")));
+            return Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system, secrets.initialize);
+        }, host -> {
+            host.close();
+            if (!preferencesExecutor.awaitTermination(30, TimeUnit.SECONDS)) throw new IllegalStateException();
+        });
+    }
+
+    @PluginMethod public void startupState(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("phase", lease.state());
+        call.resolve(result);
+    }
+
+    @PluginMethod public void retryStartup(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            if (closed) { call.reject("capability_unavailable"); return; }
+            if (lease.ready.isCompletedExceptionally()) {
+                acquire();
+                updateBackground(background);
+                if (!background) restoreAlarms();
             }
+            startupState(call);
         });
     }
 
     private interface Request { String run(Host host) throws Exception; }
     private void submit(PluginCall call, Request request) {
         if (closed) { call.reject("capability_unavailable"); return; }
+        CompletableFuture<Host> ready = lease.ready;
         try {
             executor.execute(() -> {
                 if (closed) { call.reject("capability_unavailable"); return; }
                 try {
                     String response = request.run(ready.get());
+                    if (closed) return;
                     JSObject result = new JSObject();
                     result.put("response", response);
                     call.resolve(result);
@@ -120,12 +149,14 @@ public class ReeflatPlugin extends Plugin {
             call.reject("invalid_argument"); return;
         }
         if (closed) { call.reject("capability_unavailable"); return; }
+        CompletableFuture<Host> ready = lease.ready;
         try {
             executor.execute(() -> {
                 if (closed) { call.reject("capability_unavailable"); return; }
                 try {
                     ready.get().dispatch(request, new Reply() {
                         @Override public void resolve(String response) {
+                            if (closed || lease.ready != ready) return;
                             JSObject result = new JSObject(); result.put("response", response); call.resolve(result);
                         }
                     });
@@ -193,15 +224,17 @@ public class ReeflatPlugin extends Plugin {
         Boolean preview = call.getBoolean("showPreview");
         boolean changing = state != null || enabled != null || preview != null;
         if (changing && (state == null || enabled == null || preview == null)) { call.reject("invalid_argument"); return; }
+        CompletableFuture<Host> ready = lease.ready;
         try {
             preferencesExecutor.execute(() -> {
                 if (closed) { call.reject("capability_unavailable"); return; }
                 try {
+                    Host host = ready.get();
                     if (changing) reminders.suspendPolicy();
                     String input = changing ? new JSObject().put("state", state).put("enabled", enabled).put("showPreview", preview).toString() : "";
-                    JSObject policy = new JSObject(ready.get().applicationNotifications(input));
+                    JSObject policy = new JSObject(host.applicationNotifications(input));
                     reminders.apply(policy);
-                    if (changing) ready.get().refreshNotificationAlarms();
+                    if (changing) host.refreshNotificationAlarms();
                     JSONObject alarms = new JSONObject(reminders.alarmStatus());
                     policy.put("permissionState", reminders.permission());
                     policy.put("backgroundMode", alarms.optString("backgroundMode", "while-running"));
@@ -261,53 +294,77 @@ public class ReeflatPlugin extends Plugin {
         });
     }
 
-    private void restoreAlarms(String token) {
-        ready.thenAccept(host -> {
-            if (closed) return;
-            try {
-                preferencesExecutor.execute(() -> {
-                    if (closed) return;
-                    boolean resume = token.isEmpty();
-                    boolean restored = false;
-                    long observedAt = System.currentTimeMillis();
-                    try {
-                        host.restoreNotificationAlarms(ReeflatAlarmScheduler.handoff(getContext(), token, resume ? reminders : null), token);
-                        restored = true;
-                        if (resume) ReeflatAlarmScheduler.acknowledge(getContext(), observedAt);
-                    } catch (Exception error) { ReeflatAlarmScheduler.report(error); }
-                    if (resume) {
-                        ReeflatAlarmScheduler.finishHandoff(reminders, restored);
-                        ReeflatAlarmScheduler.rearm(getContext());
-                    }
-                    host.refreshNotificationAlarms();
-                    getActivity().runOnUiThread(() -> {
-                        if (closed) return;
-                        if (!token.isEmpty()) {
-                            JSObject activation = new JSObject();
-                            activation.put("token", token);
-                            notifyListeners("notificationActivate", activation, true);
-                        }
-                        notifyListeners("notificationsChanged", new JSObject());
-                    });
-                });
-            } catch (RejectedExecutionException ignored) {
-                if (!closed) ReeflatAlarmScheduler.report(ignored);
-            }
+    @PluginMethod public void notificationSourcesReady(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            if (closed) { call.reject("capability_unavailable"); return; }
+            notificationSourcesReady = true;
+            if (!background) restoreAlarms();
+            call.resolve();
         });
+    }
+
+    private void restoreAlarms() {
+        if (!notificationSourcesReady) return;
+        ReeflatHostCoordinator<Host>.Lease current = lease;
+        current.ready.thenAcceptAsync(host -> {
+            if (closed || lease != current || background) return;
+            long observedAt = System.currentTimeMillis();
+            boolean restored = false;
+            String[] tokens = ReeflatAlarmScheduler.activations();
+            try {
+                String records = ReeflatAlarmScheduler.handoff(getContext(), reminders);
+                if (tokens.length == 0) host.restoreNotificationAlarms(records, "");
+                for (String token : tokens) host.restoreNotificationAlarms(records, token);
+                restored = true;
+                if (!closed) ReeflatAlarmScheduler.acknowledge(getContext(), observedAt);
+            } catch (Exception error) { ReeflatAlarmScheduler.report(error); }
+            if (closed || lease != current) return;
+            ReeflatAlarmScheduler.finishHandoff(reminders, restored);
+            ReeflatAlarmScheduler.rearm(getContext());
+            host.refreshNotificationAlarms();
+            getActivity().runOnUiThread(() -> {
+                if (closed || lease != current || background) return;
+                for (String token : tokens) {
+                    if (!delivered.add(token)) continue;
+                    JSObject activation = new JSObject();
+                    activation.put("token", token);
+                    notifyListeners("notificationActivate", activation, true);
+                }
+                notifyListeners("notificationsChanged", new JSObject());
+            });
+        }, preferencesExecutor);
     }
 
     private void activateNotification(Intent intent) {
         if (intent == null || !ReeflatNotifications.OPEN.equals(intent.getAction())) return;
         String token = intent.getStringExtra(ReeflatNotifications.TOKEN);
+        if (token == null || !token.matches("[A-Za-z0-9_-]{32}")) return;
+        ReeflatAlarmScheduler.activate(token);
         intent.removeExtra(ReeflatNotifications.TOKEN);
-        if (token != null && token.matches("[A-Za-z0-9_-]{32}")) restoreAlarms(token);
     }
 
-    @Override protected void handleOnNewIntent(Intent intent) { activateNotification(intent); }
+    @Override protected void handleOnNewIntent(Intent intent) {
+        activateNotification(intent);
+        if (!background && intent != null && ReeflatNotifications.OPEN.equals(intent.getAction())) restoreAlarms();
+    }
+
+    @PluginMethod public void notificationReceived(PluginCall call) {
+        String token = call.getString("token", "");
+        getActivity().runOnUiThread(() -> {
+            if (closed || !delivered.remove(token) || !ReeflatAlarmScheduler.received(token)) { call.resolve(); return; }
+            try {
+                preferencesExecutor.execute(() -> {
+                    try { ReeflatAlarmScheduler.markOpened(getContext(), token); }
+                    catch (Exception error) { ReeflatAlarmScheduler.report(error); }
+                });
+            } catch (RejectedExecutionException error) { ReeflatAlarmScheduler.report(error); }
+            call.resolve();
+        });
+    }
 
     private void updateBackground(boolean paused) {
         background = paused;
-        ready.thenAcceptAsync(host -> {
+        lease.ready.thenAcceptAsync(host -> {
             if (!closed) host.setBackground(background);
         }, preferencesExecutor);
     }
@@ -322,7 +379,7 @@ public class ReeflatPlugin extends Plugin {
         applySurfaceAppearance();
         updateBackground(false);
         ReeflatAlarmScheduler.resume(reminders);
-        restoreAlarms("");
+        restoreAlarms();
     }
 
     @Override protected void handleOnPause() {
@@ -453,6 +510,17 @@ public class ReeflatPlugin extends Plugin {
         } catch (Exception error) { call.reject("capability_unavailable"); }
     }
 
+    @PluginMethod public void backgroundTask(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            Activity activity = getActivity();
+            if (closed || background || activity.isFinishing() || !activity.moveTaskToBack(false)) {
+                call.reject("task_background_unavailable");
+                return;
+            }
+            call.resolve();
+        });
+    }
+
     @PluginMethod public void finish(PluginCall call) {
         getActivity().runOnUiThread(() -> { call.resolve(); getActivity().finish(); });
     }
@@ -541,7 +609,9 @@ public class ReeflatPlugin extends Plugin {
 
     @Override protected void handleOnDestroy() {
         closed = true;
+        executor.shutdownNow();
         preferencesExecutor.shutdownNow();
+        if (lease != null) lease.retire();
         updatesExecutor.shutdownNow();
         if (updates != null) updates.close();
         if (reminders != null) {
@@ -549,13 +619,6 @@ public class ReeflatPlugin extends Plugin {
             reminders.pause(true);
         }
         synchronized (this) { documents.clear(); documentBytes = 0; }
-        ready.whenComplete((host, error) -> {
-            new Thread(() -> {
-                try { if (host != null) host.close(); }
-                catch (Exception ignored) { android.util.Log.e("Reeflat", "Kernel shutdown could not be confirmed"); }
-                finally { executor.shutdownNow(); }
-            }, "ReeflatShutdown").start();
-        });
         super.handleOnDestroy();
     }
 }

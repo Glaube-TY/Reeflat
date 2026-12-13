@@ -47,6 +47,8 @@ func (n notificationSystem) NotificationAlarmStatus() (state platform.Notificati
 }
 
 func (h *Host) RestoreNotificationAlarms(input, token string) error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if h.closed.Load() || h.backend != "android" {
 		return storage.ErrForbidden
 	}
@@ -58,7 +60,9 @@ func (h *Host) RestoreNotificationAlarms(input, token string) error {
 }
 
 func (h *Host) RefreshNotificationAlarms() {
-	if runtime := h.active.Load(); runtime != nil && h.backend == "android" {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if runtime := h.active.Load(); !h.closed.Load() && runtime != nil && h.backend == "android" {
 		runtime.RefreshNotificationAlarms()
 	}
 }
@@ -118,6 +122,8 @@ func ApplicationNotifications(directory, input string) (string, error) {
 }
 
 func (h *Host) ApplicationNotifications(input string) (string, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if h.closed.Load() || h.backend != "android" {
 		return "", storage.ErrForbidden
 	}

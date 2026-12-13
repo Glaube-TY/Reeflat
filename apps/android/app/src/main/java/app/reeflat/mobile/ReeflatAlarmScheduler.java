@@ -227,27 +227,48 @@ final class ReeflatAlarmScheduler {
         }
     }
 
-    static synchronized String handoff(Context context, String token, Object owner) throws IOException, JSONException {
+    private static final Map<String, Long> pending = new java.util.LinkedHashMap<>();
+
+    static synchronized void activate(String token) {
+        if (pending.size() >= MAX_DELIVERIES && !pending.containsKey(token)) pending.remove(pending.keySet().iterator().next());
+        pending.putIfAbsent(token, android.os.SystemClock.elapsedRealtime() + TOKEN_AGE);
+    }
+
+    static synchronized String[] activations() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        pending.values().removeIf(deadline -> deadline <= now);
+        return pending.keySet().toArray(new String[0]);
+    }
+
+    static synchronized boolean received(String token) {
+        return pending.remove(token) != null;
+    }
+
+    static synchronized void markOpened(Context context, String token) throws IOException, JSONException {
+        JSONArray records = receipts(context, read(context, PLAN));
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.getJSONObject(i);
+            if (!token.equals(record.optString("token"))) continue;
+            record.put("opened", true);
+            saveReceipts(context, records);
+            return;
+        }
+    }
+
+    static synchronized String handoff(Context context, Object owner) throws IOException, JSONException {
         long now = System.currentTimeMillis();
         JSONObject plan = read(context, PLAN);
         JSONArray records = receipts(context, plan);
         JSONArray result = new JSONArray();
-        boolean consumed = false;
         for (int i = 0; i < records.length(); i++) {
             JSONObject record = records.getJSONObject(i);
             if (now - record.getLong("deliveredAt") >= RECEIPT_AGE) continue;
             JSONObject delivery = new JSONObject(record.toString());
             delivery.remove("opened");
             delivery.remove("slotKey");
-            if (record.optBoolean("opened")) delivery.remove("token");
-            if (record.optString("token").equals(token) && !record.optBoolean("opened") &&
-                now - record.getLong("deliveredAt") < TOKEN_AGE) {
-                record.put("opened", true);
-                consumed = true;
-            }
+            if (record.optBoolean("opened") || now - record.getLong("deliveredAt") >= TOKEN_AGE) delivery.remove("token");
             result.put(delivery);
         }
-        if (consumed) saveReceipts(context, records);
         if (owner != null && resuming == owner && foreground != owner) {
             foreground = owner;
             ready = false;

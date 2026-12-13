@@ -31,7 +31,7 @@ import {bindPopover,confirm,notify} from '../../../sdk/plugin/ui.js';
 import {SidebarResizeHandle} from '../../../sdk/plugin/sidebar-react.js';
 import type {DataSpaceState,Reply} from './native';
 import './data-spaces.css';
-import {appearanceModeReady,mobileHost,mobileShell,saveMobileAttachment} from './mobile';
+import {appearanceModeReady,exitMobileStartup,mobileHost,mobileNotificationSourcesReady,mobileShell,mobileStartupState,retryMobileStartup,saveMobileAttachment} from './mobile';
 import {setInlineViewActivity,waitForInlineViewIdle} from './browser-host';
 import {waitForSearchDialog} from './mobile-search';
 import {MobileWorkbench,type MobileController} from './MobileWorkbench';
@@ -133,6 +133,24 @@ function App({space}:{space?:DataSpaceState}) {
  useEffect(()=>{if(!sidebarHidden)setWorkspacePane(false);window.addEventListener('blur',hideSidebar);return()=>{clearTimeout(sidebarHideTimer.current);window.removeEventListener('blur',hideSidebar);};},[sidebarHidden]);
  const [preferenceDraft,setPreferenceDraft]=useState<Partial<Preferences>>({}),[iconDraft,setIconDraft]=useState<string>();
  const [recovering,setRecovering]=useState(true);
+ const [startupAttempt,setStartupAttempt]=useState(0),[shutdownPending,setShutdownPending]=useState(false),[startupSlow,setStartupSlow]=useState(false);
+ const [retrying,setRetrying]=useState(false);
+ useEffect(()=>{
+  if(!mobileHost||!recovering||workbench)return;
+  let active=true;
+  const slow=setTimeout(()=>setStartupSlow(true),5000);
+  const check=async()=>{
+   try{
+    const {phase}=await mobileStartupState();
+    if(!active)return;
+    const waiting=phase==='CLOSING'||phase==='WAITING';
+    setShutdownPending(waiting);
+    if(waiting)timer=setTimeout(check,400);
+   }catch{if(active)setShutdownPending(false);}
+  };
+  let timer=setTimeout(check,300);
+  return()=>{active=false;clearTimeout(timer);clearTimeout(slow);};
+ },[startupAttempt,recovering,workbench]);
  useLayoutEffect(()=>{const node=shell.current;if(!node)return;const observer=new ResizeObserver(([entry])=>setCompact(entry.contentRect.width<=600));observer.observe(node);return()=>observer.disconnect();},[!!workbench,recovering]);
  useEffect(()=>{
   if(recovering||!workbench)return;
@@ -190,13 +208,17 @@ function App({space}:{space?:DataSpaceState}) {
  };
  const prepareSwitch=(ids:string[])=>prepareRetire(ids.filter(id=>!workbenchRef.current?.panels.some(panel=>panel.panelId===id)));
  const prepareClose=async()=>{
+  if(mobileHost&&(recovering||!workbenchRef.current))return false;
   const naming=inlineEditing&&!!editScope.current;if(naming&&!await finishWorkspaceName())return false;
   if(!naming&&busy||opening.current||pendingLayout.current||devicePending.current||!naming&&editing&&name.trim()) {setRetirementBlocked(true);return false;}
   await sidebarFlight.current;return prepareRetire(Array.from(guards.current.keys()));
  };
- useEffect(()=>window.reeflat?.lifecycle?.onClose(prepareClose),[busy,editing,name]);
+ useEffect(()=>window.reeflat?.lifecycle?.onClose(prepareClose),[busy,editing,name,recovering]);
  const extensions=useExtensionSession(recovering?undefined:workbench?.context,locale,prepareClose);
  const {records}=extensions,safeMode=extensions.safety?.safeMode===true;
+ useEffect(()=>{
+  if(mobileHost&&extensions.ready)void mobileNotificationSourcesReady().catch(()=>notify(translate(locale,'workbench.notificationTargetUnavailable'),{key:'reminder-target-unavailable'}));
+ },[extensions.ready]);
  useEffect(()=>{
   if(!workbench?.context)return;let active=true,touched=false;
   void nativeInvoke<{widths:Record<string,number>}>('platform.ui.sidebars.read',{}).then(value=>{if(active&&!touched)for(const [key,width]of Object.entries(value.widths))document.documentElement.style.setProperty('--rf-'+key+'-width',width+'px');}).catch(()=>{});
@@ -255,10 +277,10 @@ function App({space}:{space?:DataSpaceState}) {
   void layoutRead.catch(reason=>{
    if(!current)return;
    performance.mark('reeflat:startup-failed');setWorkspaceChecked(false);
-   setError(mobileHost?translate(locale,workspaceErrorMessage(reason?.code)):'unavailable');
+   setError(mobileHost?translate(locale,reason?.code==='workspace_close_unconfirmed'?'workbench.shutdownUnconfirmed':workspaceErrorMessage(reason?.code)):'unavailable');
   }).finally(()=>{
    if(current)setRecovering(false);
-  });return()=>{current=false;};},[]);
+  });return()=>{current=false;};},[startupAttempt]);
 
  useEffect(()=>{if(inlineEditing){nameInput.current?.focus({preventScroll:true});nameInput.current?.select();nameInput.current?.scrollIntoView({block:'nearest'});}},[editing,editTarget]);
  const check=async()=>{
@@ -435,10 +457,15 @@ function App({space}:{space?:DataSpaceState}) {
   }while(performance.now()<deadline);
   throw Error('navigation_unavailable');
  };
+ const dialogRequest=(result:unknown)=>result&&typeof result==='object'&&'requestId' in result&&typeof result.requestId==='string'?result.requestId:undefined;
+ const confirmPanelDialog=async(surfaceId:string,result:unknown)=>{
+  const requestId=dialogRequest(result);
+  if(requestId)await waitForSearchDialog(surfaceId,requestId,()=>setInlineViewActivity(surfaceId,true));
+ };
  const showPanelDetail=async(target:ViewEntry,operation:string,input:{id:string},focus:boolean,handoff=false)=>{
   const destination=await reachView(target,focus,handoff),{node,surfaceId,generation,detail}=destination;
   const result=await nativeInvoke<unknown>('platform.views.invoke',{surfaceId,operationId:target.moduleKey+'/'+operation,input});
-  if(!node.isConnected||node.dataset.surfaceId!==surfaceId||Number(node.dataset.viewGeneration)!==generation||!node.getClientRects().length)throw Error('navigation_unavailable');
+  if(!node.isConnected||node.dataset.surfaceId!==surfaceId||Number(node.dataset.viewGeneration)!==generation||!node.getClientRects().length)throw Error(mobileHost&&dialogRequest(result)?'dialog_unavailable':'navigation_unavailable');
   if(!detail)return {destination,result};
   if((result as {id?:string}|null)?.id!==input.id||readPanelDetail(node)!==detail)throw Error('navigation_unavailable');
   return {destination,result:await detail(operation,input)};
@@ -514,7 +541,11 @@ function App({space}:{space?:DataSpaceState}) {
     target=(await readWorkbench()).panels.find(panel=>panel.panelId===panelId);
    }
    if(!target)throw Error('navigation_unavailable');
-   await showPanelDetail(target,detail.operationKey,{id:detail.entityId},false);
+   const {destination,result}=await showPanelDetail(target,detail.operationKey,{id:detail.entityId},false);
+   if(mobileHost){
+    try{await confirmPanelDialog(destination.surfaceId,result);}
+    catch{throw Error('dialog_unavailable');}
+   }
   }finally{navigationBusy.current=false;}
  };
  const removePanel=async(panel:PanelEntry)=>{
@@ -924,6 +955,24 @@ function App({space}:{space?:DataSpaceState}) {
      </section>
     </>;
  const settingsWindow=!mobileShell&&<SettingsWindow open={settings} locale={locale} tab={settingsTab??'general'} onTabChange={setSettingsTab} onClose={()=>setSettings(false)} feedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>}>{settingsContent}</SettingsWindow>;
+ if(mobileHost&&!workbench){
+  const retry=async()=>{
+   if(retrying)return;
+   setRetrying(true);
+   try{
+    const {phase}=await retryMobileStartup();
+    if(recovering){setShutdownPending(phase==='CLOSING'||phase==='WAITING');return;}
+    setError('');setShutdownPending(false);setStartupSlow(false);setRecovering(true);setStartupAttempt(value=>value+1);
+   }catch{setError(translate(locale,'workbench.theActionCouldNotCompleteTryAgain'));}
+   finally{setRetrying(false);}
+  };
+  return <StartupScreen busy={recovering}>
+   {recovering&&<p role="status">{translate(locale,shutdownPending?'workbench.finishingShutdown':startupSlow?'workbench.openingSlow':'workbench.readingWorkspace')}</p>}
+   {workspaceError&&<p role="alert">{workspaceError}</p>}
+   {(!recovering||startupSlow)&&<><button type="button" data-rf-variant="primary" disabled={retrying} onClick={()=>void retry()}>{translate(locale,'workbench.retry')}</button>
+    <button type="button" onClick={()=>void exitMobileStartup().catch(()=>setError(translate(locale,'workbench.departureFailed')))}>{translate(locale,'workbench.exitApp')}</button></>}
+  </StartupScreen>;
+ }
  if(recovering&&!workbench)return <StartupScreen><p role="status">{translate(zh, "workbench.readingWorkspace")}</p></StartupScreen>;
  if(mobileShell&&!workbench&&error)return <StartupScreen busy={false}><p role="alert">{workspaceError}</p></StartupScreen>;
  const emptyShell=workbench?.panels.length===0&&!records.some(row=>row.kind==='plugin'&&row.registered&&row.enabled);
@@ -932,10 +981,7 @@ function App({space}:{space?:DataSpaceState}) {
   navigationBusy.current=true;
   try{
    const {destination,result}=await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);
-   if(!route.focus&&result&&typeof result==='object'&&'requestId' in result&&typeof result.requestId==='string'){
-    const {surfaceId}=destination;
-    await waitForSearchDialog(surfaceId,result.requestId,()=>setInlineViewActivity(surfaceId,true));
-   }
+   if(!route.focus)await confirmPanelDialog(destination.surfaceId,result);
   }
   finally{navigationBusy.current=false;}
  }} paused={safeMode} notifications={<NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={next=>{if(next&&!settings)setSettingsTab(null);setSettings(next);}} settingsTab={settingsTab} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;

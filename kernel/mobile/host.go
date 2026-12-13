@@ -169,7 +169,9 @@ func (h *Host) Dispatch(request string, reply Reply) {
 }
 
 func (h *Host) SetBackground(background bool) {
-	if active := h.active.Load(); active != nil {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if active := h.active.Load(); !h.closed.Load() && active != nil {
 		active.SetLaunchBackground(background)
 	}
 }
