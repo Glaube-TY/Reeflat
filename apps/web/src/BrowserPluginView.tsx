@@ -54,9 +54,18 @@ async function documentFor(view:NativeView,signal:AbortSignal){
   let port,initialState;
   const listeners=new Set(),queue=[];
   const emit=text=>{
-   if(!listeners.size){
-    try{if(JSON.parse(text).type==='view.state')initialState=text;}catch{}
-    return;
+   if(!listeners.size||${mobileHost}){
+    const message=JSON.parse(text);
+    if(message.type==='view.state'){
+     const scheme=message.result.theme['--rf-color-scheme'];
+     if(${mobileHost}&&(scheme==='light'||scheme==='dark')){
+      const root=document.documentElement;
+      root.dataset.rfMode=scheme;
+      root.style.setProperty('--rf-color-scheme',scheme);
+      root.style.colorScheme=scheme;
+     }
+     if(!listeners.size)initialState=text;
+    }
    }
    for(const handler of listeners)handler(text);
   };

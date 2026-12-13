@@ -2,17 +2,16 @@ import {Capacitor,registerPlugin} from '@capacitor/core';
 import type {Language,LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {layerState} from '../../../sdk/plugin/ui.js';
 import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy,ReleaseChannel} from './native';
-import {initializeAppearanceMode,type AppearanceMode} from './appearance-mode';
+import {initializeAppearanceMode,type AndroidAppearance} from './appearance-mode';
 import {freezeWindowInput} from './overlays';
 
 export const mobileHost=Capacitor.isNativePlatform()&&Capacitor.getPlatform()==='android';
 // Keep the chosen shell through rotation so its visited components and drafts stay mounted.
 export const mobileShell=mobileHost||!window.reeflat&&matchMedia('(pointer: coarse)').matches&&Math.min(screen.width,screen.height)<=600;
-const bridge=registerPlugin<{
+const bridge=registerPlugin<AndroidAppearance&{
  invoke(input:{request:string}):Promise<{response:string}>;
  state():Promise<{response:string}>;
  applicationLanguage(input:{preference?:LanguagePreference;legacy?:Language}):Promise<{preference:LanguagePreference;languages:string}>;
- applicationAppearanceMode(input:{mode?:AppearanceMode}):Promise<{mode:AppearanceMode}>;
  applicationNetworkProxyMode(input:{mode?:NetworkProxyMode}):Promise<{mode:NetworkProxyMode}>;
  applicationNotifications(input?:Partial<Pick<NotificationPolicy,'state'|'enabled'|'showPreview'>>):Promise<NotificationPolicy>;
  requestNotificationPermission():Promise<{permissionState:string}>;
@@ -22,7 +21,7 @@ const bridge=registerPlugin<{
  applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string;network?:NetworkDiagnostic}>;
  applicationUpdate(input:{action:'check'|'download'|'install';channel:ReleaseChannel;version?:string}):Promise<ApplicationUpdate>;
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
- setSurfaceBackground(input:{rgb:number}):Promise<void>;
+ setSurfaceAppearance(input:{rgb:number;light:boolean}):Promise<void>;
  finish():Promise<void>;
  openLink(input:{uri:string}):Promise<void>;
  saveSyncDifference(input:{id:string}):Promise<{saved:boolean}>;
@@ -30,7 +29,7 @@ const bridge=registerPlugin<{
  renderDocument(input:{document:string}):Promise<{id:string;url:string}>;
  releaseDocument(input:{id:string}):Promise<void>;
 }>('Reeflat');
-export const appearanceModeReady=Promise.resolve().then(()=>initializeAppearanceMode(mobileHost?async mode=>(await bridge.applicationAppearanceMode(mode===undefined?{}:{mode})).mode:undefined));
+export const appearanceModeReady=Promise.resolve().then(()=>initializeAppearanceMode(mobileHost?bridge:undefined));
 export const mobileNetworkProxyMode=(mode?:NetworkProxyMode)=>bridge.applicationNetworkProxyMode(mode?{mode}:{});
 export const mobileApplicationLanguage=(input:{preference?:LanguagePreference;legacy?:Language})=>bridge.applicationLanguage(input);
 export const readMobileNotificationPolicy=async()=>({ok:true,result:await bridge.applicationNotifications({})});
@@ -52,7 +51,7 @@ export async function copyMobileApplicationDiagnostics(text:string){
  if(!mobileHost||!navigator.userActivation.isActive||!text||text.length>4096)throw Error('clipboard_unavailable');
  await bridge.copyApplicationDiagnostics({text});
 }
-export const setMobileSurfaceBackground=(rgb:number)=>bridge.setSurfaceBackground({rgb});
+export const setMobileSurfaceAppearance=(rgb:number,light:boolean)=>bridge.setSurfaceAppearance({rgb,light});
 const decode=<T>(value:{response:string}):Reply<T>=>{
  const reply=JSON.parse(value.response) as Reply<T>;
  if(!reply||typeof reply.ok!=='boolean')throw Error('unknown');
@@ -96,18 +95,8 @@ export async function saveMobileAttachment(name:string,bytes:Uint8Array){
  for(let offset=0;offset<bytes.length;offset+=8192)parts.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));
  return (await bridge.saveAttachment({name,contentBase64:btoa(parts.join(''))})).saved;
 }
-const bars=registerPlugin<{setStyle(input:{style:'LIGHT'|'DARK'}):Promise<void>}>('SystemBars');
-let barStyle='';
-function updateBars(){
- const scheme=getComputedStyle(document.documentElement).colorScheme;
- const style=scheme==='dark'||scheme!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches?'DARK':'LIGHT';
- if(style!==barStyle){barStyle=style;void bars.setStyle({style}).catch(()=>{barStyle='';});}
-}
 if(mobileHost){
  document.documentElement.dataset.rfHost='mobile';
- new MutationObserver(updateBars).observe(document.documentElement,{attributes:true,attributeFilter:['data-rf-mode']});
- matchMedia('(prefers-color-scheme:dark)').addEventListener('change',updateBars);
- window.addEventListener('reeflat-appearance',updateBars);updateBars();
  window.addEventListener('reeflat-back',()=>{
   if(layerState().count){window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return;}
   const back=new Event('reeflat-navigate-back',{cancelable:true});window.dispatchEvent(back);if(back.defaultPrevented)return;

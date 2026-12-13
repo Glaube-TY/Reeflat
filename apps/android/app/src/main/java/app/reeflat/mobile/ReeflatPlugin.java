@@ -4,9 +4,11 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
+import androidx.core.view.WindowCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.activity.result.ActivityResult;
 import app.reeflat.kernel.mobile.Host;
@@ -40,6 +42,8 @@ public class ReeflatPlugin extends Plugin {
     private final CompletableFuture<Host> ready = new CompletableFuture<>();
     private volatile boolean closed;
     private volatile boolean background;
+    private int surfaceColor;
+    private boolean lightSurface;
     private ReeflatNotifications reminders;
     private final java.util.Map<String, byte[]> documents = new java.util.HashMap<>();
     private int documentBytes;
@@ -155,6 +159,13 @@ public class ReeflatPlugin extends Plugin {
         } catch (RejectedExecutionException error) { call.reject("capability_unavailable"); }
     }
 
+    private JSObject systemAppearance(Configuration configuration) {
+        boolean dark = (configuration.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        JSObject result = new JSObject();
+        result.put("systemMode", dark ? "dark" : "light");
+        return result;
+    }
+
     @PluginMethod public void applicationAppearanceMode(PluginCall call) {
         if (closed) { call.reject("capability_unavailable"); return; }
         String mode = call.getString("mode", "");
@@ -167,7 +178,7 @@ public class ReeflatPlugin extends Plugin {
                 if (closed) { call.reject("capability_unavailable"); return; }
                 try {
                     String selected = Mobile.applicationAppearanceMode(getContext().getFilesDir().getCanonicalPath(), mode);
-                    JSObject result = new JSObject();
+                    JSObject result = systemAppearance(getContext().getResources().getConfiguration());
                     result.put("mode", selected);
                     call.resolve(result);
                 } catch (Exception error) { call.reject("application_settings_unavailable"); }
@@ -301,7 +312,14 @@ public class ReeflatPlugin extends Plugin {
         }, preferencesExecutor);
     }
 
+    @Override protected void handleOnConfigurationChanged(Configuration configuration) {
+        notifyListeners("systemAppearanceChanged", systemAppearance(configuration));
+        getBridge().getWebView().post(this::applySurfaceAppearance);
+    }
+
     @Override protected void handleOnResume() {
+        notifyListeners("systemAppearanceChanged", systemAppearance(getContext().getResources().getConfiguration()));
+        applySurfaceAppearance();
         updateBackground(false);
         ReeflatAlarmScheduler.resume(reminders);
         restoreAlarms("");
@@ -399,13 +417,24 @@ public class ReeflatPlugin extends Plugin {
         });
     }
 
-    @PluginMethod public void setSurfaceBackground(PluginCall call) {
+    private void applySurfaceAppearance() {
+        if (closed || surfaceColor == 0) return;
+        var window = getActivity().getWindow();
+        var bars = WindowCompat.getInsetsController(window, window.getDecorView());
+        bars.setAppearanceLightStatusBars(lightSurface);
+        bars.setAppearanceLightNavigationBars(lightSurface);
+        getBridge().getWebView().setBackgroundColor(surfaceColor);
+        window.setBackgroundDrawable(new ColorDrawable(surfaceColor));
+    }
+
+    @PluginMethod public void setSurfaceAppearance(PluginCall call) {
         Integer rgb = call.getInt("rgb");
-        if (rgb == null || rgb < 0 || rgb > 0xFFFFFF) { call.reject("invalid_argument"); return; }
+        Boolean light = call.getBoolean("light");
+        if (light == null || rgb == null || rgb < 0 || rgb > 0xFFFFFF) { call.reject("invalid_argument"); return; }
         getBridge().executeOnMainThread(() -> {
-            int color = 0xFF000000 | rgb;
-            getBridge().getWebView().setBackgroundColor(color);
-            getActivity().getWindow().setBackgroundDrawable(new ColorDrawable(color));
+            surfaceColor = 0xFF000000 | rgb;
+            lightSurface = light;
+            applySurfaceAppearance();
             call.resolve();
         });
     }

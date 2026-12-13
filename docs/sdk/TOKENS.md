@@ -8,7 +8,7 @@
 - 模式输入：`--rf-light-*`、`--rf-dark-*`，分别定义画布、表面、文字、边线、强调、主按钮、状态和选择颜色。
 - 语义与组件：`--rf-canvas`、`--rf-text` 等语义色通过零特异性的 `:where()` 规则选择输入。按钮、输入框等控件引用语义色。作者在 `:root` 覆盖语义值可影响两种模式，也可分别覆盖模式输入。
 
-宿主用 `data-rf-mode` 和 `prefers-color-scheme` 切换 `--rf-color-scheme`。该值控制原生表单控件。样式基线为 Chromium 114。第三方主题也可用这两组规则适配明暗模式。
+安卓宿主用 `data-rf-mode` 表示生效模式（`light` 或 `dark`）。跟随系统时，安卓读取原生 `uiMode`。桌面端和浏览器保留 `system`，由 `prefers-color-scheme` 决定明暗。主题应优先匹配显式模式。插件通过 `--rf-color-scheme` 获取生效模式。该值也控制原生表单控件。样式基线为 Chromium 114。
 
 ```css
 :root {

@@ -204,8 +204,8 @@ function App({space}:{space?:DataSpaceState}) {
   document.documentElement.addEventListener('reeflat-sidebar-width',save);return()=>{active=false;document.documentElement.removeEventListener('reeflat-sidebar-width',save);};
  },[workbench?.context,locale]);
  const themeKey=workbench?.preferences.globalThemeKey??defaultTheme;
- const appearanceMode=useAppearanceMode();
- const appearance=useAppearance(records,themeKey,workbench?.icons.key??defaultTheme,appearanceMode,workbench?.context,locale);
+ const {mode:appearanceMode,effectiveMode}=useAppearanceMode();
+ const appearance=useAppearance(records,themeKey,workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
  const accept=useCallback((value:Workbench)=>{
   const previous=workbenchRef.current;
   if(previous?.context===value.context)value={...value,workspaces:updateRowsById(previous.workspaces,value.workspaces,row=>row.id),panels:updateRowsById(previous.panels,value.panels,row=>row.panelId)};

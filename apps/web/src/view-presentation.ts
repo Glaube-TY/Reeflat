@@ -1,5 +1,5 @@
 import {createContext,useContext,useLayoutEffect,useState} from 'react';
-import viewTokens from '../../../sdk/theme/view-tokens.json';
+import viewTokens from '../../../sdk/theme/view-tokens.json' with {type:'json'};
 import type {ViewPresentationSettings} from './native';
 
 const encoder=new TextEncoder();

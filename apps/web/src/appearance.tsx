@@ -1,6 +1,5 @@
 import {useEffect,useLayoutEffect,useMemo,useState} from 'react';
-import {SystemBars,SystemBarsStyle} from '@capacitor/core';
-import {mobileHost,setMobileSurfaceBackground} from './mobile';
+import {mobileHost,setMobileSurfaceAppearance} from './mobile';
 import {isolateExtension,type PluginRow} from './native';
 import {trackExtensionLoad} from './extension-loading';
 import {browserTheme,browserIcons} from './browser-appearance';
@@ -27,30 +26,27 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
   }).finally(()=>{complete();if(current)setWebIconsLoading(false);});
   return()=>{current=false;complete();};
  },[iconRow?.context,iconRow?.installationId,iconRow?.revision,iconRow?.registered]);
- useLayoutEffect(()=>{document.documentElement.dataset.rfMode=mode;return()=>{delete document.documentElement.dataset.rfMode;};},[mode]);
  useLayoutEffect(()=>{
   if(!mobileHost)return;
-  const system=matchMedia('(prefers-color-scheme: dark)');
   const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;
   const pixel=canvas.getContext('2d',{alpha:false});
   let lastColor=-1;
   const update=()=>{
-   const dark=mode==='dark'||mode!=='light'&&system.matches;
-   void SystemBars.setStyle({style:dark?SystemBarsStyle.Dark:SystemBarsStyle.Light}).catch(()=>{});
+   const dark=mode==='dark'||mode==='system'&&getComputedStyle(document.documentElement).colorScheme==='dark';
+   let rgb=dark?0x111317:0xf2f3f5;
    if(pixel){
     pixel.fillStyle=dark?'#111317':'#f2f3f5';
     pixel.fillRect(0,0,1,1);
     pixel.fillStyle=getComputedStyle(document.documentElement).backgroundColor;
     pixel.fillRect(0,0,1,1);
     const [red,green,blue]=pixel.getImageData(0,0,1,1).data;
-    const rgb=red*65536+green*256+blue;
-    if(rgb!==lastColor){lastColor=rgb;void setMobileSurfaceBackground(rgb).catch(()=>{lastColor=-1;});}
+    rgb=red*65536+green*256+blue;
    }
+   if(rgb!==lastColor){lastColor=rgb;void setMobileSurfaceAppearance(rgb,!dark).catch(()=>{lastColor=-1;});}
   };
   update();
-  system.addEventListener('change',update);
   window.addEventListener('reeflat-appearance',update);
-  return()=>{system.removeEventListener('change',update);window.removeEventListener('reeflat-appearance',update);};
+  return()=>window.removeEventListener('reeflat-appearance',update);
  },[mode]);
  useEffect(()=>{
   setFailed(false);setLoading(false);
