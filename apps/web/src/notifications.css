@@ -2,7 +2,12 @@
 [data-rf-part="notification-entry"]>button {position:relative}
 [data-rf-part="notification-entry"] [data-rf-ui="badge"] {position:absolute;inset-block-start:0;inset-inline-end:0;transform:translate(25%,-25%)}
 [data-rf-part="mobile-notifications"] {display:grid;place-items:center}
-[data-rf-part="mobile-notifications"] [data-rf-ui="badge"] {inset-block-start:var(--rf-space);inset-inline-end:var(--rf-space);transform:none}
+[data-rf-part="mobile-notifications"] [data-rf-ui="badge"][data-rf-size=sm] {
+ inset-block-start:0; inset-inline-end:0; transform:none; justify-content:center;
+ min-inline-size:16px; block-size:16px; padding:0 var(--rf-space); border:0; border-radius:var(--rf-mobile-nav-item-radius);
+ font-size:10px; font-variant-numeric:tabular-nums; font-weight:var(--rf-type-weight-strong); line-height:1;
+ color:var(--rf-on-accent); background:var(--rf-accent); box-shadow:0 0 0 1.5px var(--rf-canvas);
+}
 [data-rf-part="sidebar-footer"] {flex-wrap:wrap}
 [data-rf-part=custom-dialog]:has(> [data-rf-ui=dialog-body] > [data-rf-part=notification-center]) {max-block-size:var(--rf-layer-available-height)}
 body:has([data-rf-part=workbench][data-sidebar=hidden]) [data-rf-part=custom-dialog]:has(> [data-rf-ui=dialog-body] > [data-rf-part=notification-center]) {

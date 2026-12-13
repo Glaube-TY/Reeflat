@@ -185,7 +185,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
   return bindBackNavigation(node,()=>navigate(isTab(selected)?[]:trail.slice(0,-1).filter(route=>entries.some(entry=>entry.route===route))),()=>true);
  });
  const title=selected===directory?translate(locale,'workbench.mobileComponents'):selected&&visited.current.get(selected)?.title[locale];
- const editHome=<button type="button" data-rf-part="home-edit" data-rf-variant={home.attention?undefined:'ghost'} disabled={blocked} onClick={home.start}>{home.label}</button>;
+ const editHome=<button type="button" data-rf-part="home-edit" data-rf-variant={home.attention?undefined:'ghost'} disabled={blocked} onClick={home.start}><Icon name="reeflat-rename" size={16}/>{home.label}</button>;
  const homeLabel=translate(locale,'workbench.mobileHome'),moreLabel=translate(locale,'workbench.more');
  return <section {...mobilePressFeedback} ref={root} data-rf-ui="mobile-shell" data-panel-headers="hidden" aria-label={translate(locale,'workbench.mobileWorkbench')}>
   <div data-rf-part="mobile-page-base" inert={settingsPresent||!!home.editor||searchVisible&&!selected||undefined}>
@@ -206,10 +206,10 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
      </header>
      {home.attention&&editHome}
      <nav data-rf-part="mobile-home-icons" aria-label={translate(locale,'workbench.mobileComponents')}>
-      {icons.map(entry=><button key={entry.route} type="button" data-rf-variant="ghost" disabled={blocked} onClick={()=>go(entry.route)}>
-       <Icon name={entry.iconKey}/><span>{entry.title[locale]}</span>
+      {icons.map(entry=><button key={entry.route} type="button" data-plugin-key={entry.moduleKey} data-rf-variant="ghost" disabled={blocked} onClick={()=>go(entry.route)}>
+       <span data-rf-part="mobile-home-tile"><Icon name={entry.iconKey}/></span><span>{entry.title[locale]}</span>
       </button>)}
-      <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><Icon name="reeflat-more"/><span>{moreLabel}</span></button>
+      <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><span data-rf-part="mobile-home-tile"><Icon name="reeflat-more"/></span><span>{moreLabel}</span></button>
      </nav>
      {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={registerGuard} onOpen={onOpen}/>}
      {!home.attention&&editHome}

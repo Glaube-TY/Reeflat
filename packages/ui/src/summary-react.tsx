@@ -1,5 +1,5 @@
 import {translate} from '../../i18n/messages.mts';
-import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {createContext,useContext,useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {OperationError,type Invoke} from '@reeflat/contracts';
 import {DocumentIcon} from '../../../sdk/plugin/emoji-react.js';
 import {Icon} from '../../../sdk/plugin/icons-react.js';
@@ -23,6 +23,7 @@ export interface SummaryViewProps {
 }
 export interface SummaryItem {id:string;title:string;detail?:string;icon?:DocumentIconValue;due?:'today'|'overdue'}
 export interface SummaryPage {items:SummaryItem[];next?:(signal:AbortSignal)=>Promise<SummaryPage>}
+export const MobileSummaryIcon=createContext('reeflat-component');
 
 export function SummaryList({title,locale,available,visible,readOnly,version,load,onOpen,openPrimary,empty,limit,menu,renderPreview,controls,queryScope,labels}:{
  title:string;locale:'zh'|'en';available:boolean;visible:boolean;readOnly:boolean;version:string;
@@ -32,6 +33,7 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
  labels?:{more:string;loadMoreFailed:string;previewOpenFailed:string};
  renderPreview?:(item:SummaryItem,protect:PreviewProtection,open:(id:string)=>Promise<void>)=>ReactNode;
 }){
+ const titleIcon=useContext(MobileSummaryIcon);
  const zh=locale==='zh', [items,setItems]=useState<SummaryItem[]>([]),[loaded,setLoaded]=useState(''),[attempt,setAttempt]=useState(0);
  const [readError,setReadError]=useState(false),[openError,setOpenError]=useState(''),[opening,setOpening]=useState(false);
  const contextMenu=useContextMenu(),menuScope=useRef<HTMLElement|null>(null),action=useRef(false),key=locale+'/'+version+'/'+attempt;
@@ -106,7 +108,9 @@ export function SummaryList({title,locale,available,visible,readOnly,version,loa
  }
  return <>{available&&<section ref={hover.scope} {...hover.triggers} data-rf-ui="summary" aria-label={title} aria-busy={loaded!==key&&!readError||opening} tabIndex={menu?-1:undefined}>
   {openPrimary?<header data-rf-part="summary-header">
-   <h2><button type="button" data-rf-variant="ghost" disabled={opening} onClick={()=>void open()}>{title}<Icon name="reeflat-chevron-right" size={16}/></button></h2>
+   <h2><button type="button" data-rf-variant="ghost" disabled={opening} onClick={()=>void open()}>
+    <Icon name={titleIcon} size={16}/><span>{title}</span><Icon name="reeflat-chevron-right" size={16}/>
+   </button></h2>
    {menu&&<button type="button" data-rf-variant="ghost" aria-label={translate(zh,'workbench.componentMenu')} aria-haspopup="menu" disabled={opening||!visible}
     onClick={event=>{
      const anchor=event.currentTarget,bounds=anchor.getBoundingClientRect();

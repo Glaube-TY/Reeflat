@@ -2,10 +2,11 @@
  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:calc(var(--rf-space) * 3);
 }
 [data-rf-part=mobile-card] {
- min-inline-size:0; block-size:158px; background:var(--rf-surface); overflow:hidden;
+ min-inline-size:0; block-size:146px; background:var(--rf-mobile-home-surface); overflow:hidden;
  border-radius:var(--rf-mobile-card-radius); border:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft);
+ box-shadow:var(--rf-mobile-home-shadow); font-variant-numeric:tabular-nums;
 }
-[data-rf-part=mobile-card][data-size=W] {grid-column:1 / -1; block-size:206px}
+[data-rf-part=mobile-card][data-size=W] {grid-column:1 / -1; block-size:190px}
 @container mobile-home (width < 316px) {
  [data-rf-part=mobile-card] {grid-column:1 / -1}
 }
