@@ -15,6 +15,127 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
+func (h *Host) blockDependents(unit syncv1.Unit) bool {
+	for _, change := range unit.Changes {
+		if change.Wire() == "tasks:series" {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) editField(unit syncv1.Unit, row syncv1.Change) string {
+	h.mu.Lock()
+	bundled := h.bundled[unit.Rule] != nil
+	h.mu.Unlock()
+	if !bundled {
+		return ""
+	}
+	switch row.Wire() {
+	case "tasks:task":
+		if len(unit.Changes) != 3 || unit.Rule != "tasks" {
+			return ""
+		}
+		for name := range row.Fields {
+			if name != "revision" && name != "updatedAt" && name != "title" && name != "priorityKey" && name != "priorityOrder" {
+				return ""
+			}
+		}
+		_, title := row.Fields["title"]
+		_, priority := row.Fields["priorityKey"]
+		if priority == title {
+			return ""
+		}
+		if title {
+			if _, ok := row.Fields["priorityOrder"]; ok {
+				return ""
+			}
+		}
+		for _, change := range unit.Changes {
+			switch change.Wire() {
+			case "tasks:activity":
+				var id string
+				if json.Unmarshal(change.Fields["taskId"].Value, &id) != nil || id != row.ID {
+					return ""
+				}
+			case "platform:entity-ownership", "tasks:task":
+			default:
+				return ""
+			}
+		}
+		if title {
+			return "title"
+		}
+		return "priority"
+	case "platform:managed-file":
+		if unit.Rule == "notes" && len(unit.Changes) == 5 && len(row.Fields) <= 3 && len(row.Blobs) == 1 && row.Fields["body"].Value != nil && row.Fields["revision"].Value != nil && (len(row.Fields) == 2 || row.Fields["updatedAt"].Value != nil) {
+			return "markdown"
+		}
+	}
+	return ""
+}
+
+func (h *Host) transferCandidate(unit syncv1.Unit) string {
+	if unit.Rule != "accounting" || len(unit.Changes) != 6 || unit.Transaction == nil {
+		return ""
+	}
+	h.mu.Lock()
+	bundled := h.bundled[unit.Rule] != nil
+	h.mu.Unlock()
+	if !bundled {
+		return ""
+	}
+	var file string
+	for _, change := range unit.Changes {
+		if change.Op != "upsert" || change.BaseRevision != nil || change.Domain != "platform" {
+			return ""
+		}
+		switch change.Type {
+		case "managed-file":
+			var path string
+			if file != "" || json.Unmarshal(change.Fields["path"].Value, &path) != nil || !strings.HasPrefix(path, "entries/") {
+				return ""
+			}
+			file = change.ID
+		case "managed-file-version", "file-object", "entity-ownership":
+		default:
+			return ""
+		}
+	}
+	return file
+}
+
+func transferAccountKeys(unit syncv1.Unit) []string {
+	var keys []string
+	for _, dep := range unit.Transaction.Dependencies {
+		if dep.Write && strings.HasPrefix(dep.Key, "op/accounting/account/") {
+			keys = append(keys, dep.Key)
+		}
+	}
+	return keys
+}
+
+func checkTransferPair(ctx context.Context, scope *storage.ProjectionOperation, ids []string) (bool, error) {
+	policy, err := scope.Setting(ctx, "ledgerPolicy")
+	if err != nil {
+		return false, err
+	}
+	if policy != "strict" {
+		return false, nil
+	}
+	for _, id := range ids {
+		file, err := scope.File(ctx, id, false)
+		if err != nil {
+			return false, err
+		}
+		var entry struct{ Kind string }
+		if file.Deleted || json.Unmarshal(file.Body, &entry) != nil || entry.Kind != "transfer" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (h *Host) projectionAvailable(key string) bool {
 	h.mu.Lock()
 	selected := h.bindings[key]

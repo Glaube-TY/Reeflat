@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -82,6 +83,9 @@ func (r *Root) readFileConflicts(ctx context.Context, session *Session, target F
 			TransactionID: record.control.RequestID, VersionID: record.control.VersionID, DeviceID: r.localDeviceID, Local: true, Revision: record.control.ExpectedRevision + 1, Size: record.control.Size, Deleted: record.control.ContentDeleted,
 		}}}
 		for _, conflict := range entity.Conflicts {
+			if conflict.ID == record.control.RequestID {
+				continue
+			}
 			var text syncv1.TextRef
 			update := conflict.Theirs["body"]
 			_ = json.Unmarshal(update.Value, &text)
@@ -112,13 +116,10 @@ func (r *Root) syncConflictAncestor(ctx context.Context, entity *syncv1.Entity, 
 		if syncv1.Decode(branch.Theirs["body"].Value, &text) != nil || text.BaseSHA256 == nil {
 			continue
 		}
-		for _, ref := range branch.Blobs {
-			if ref.SHA256 != *text.BaseSHA256 {
-				continue
-			}
-			return r.managedFileRecord(ctx, r.db["state"], owner,
-				"f.file_id=? AND o.content_hash=? AND v.content_deleted=0 ORDER BY v.revision DESC LIMIT 1", entity.ID, ref.SHA256)
+		if !syncv1.ValidDigest(*text.BaseSHA256) {
+			continue
 		}
+		return r.managedFileRecord(ctx, r.db["state"], owner, "f.file_id=? AND o.content_hash=? AND v.content_deleted=0 ORDER BY v.revision DESC LIMIT 1", entity.ID, *text.BaseSHA256)
 	}
 	return nil, ErrNotFound
 }
@@ -231,7 +232,7 @@ func (r *Root) readFileResolution(ctx context.Context, request FileResolutionReq
 			return outcome, ErrConflict
 		}
 		choice, confirmed = receipt.Resolution, receipt.ServerSeq
-		if receipt.Results[0].State == "rejected" {
+		if receipt.Results[0].State != "accepted" {
 			outcome.Status = "rejected"
 		}
 	} else {
@@ -320,6 +321,26 @@ func (r *Root) resolveFileConflict(ctx context.Context, request FileResolutionRe
 		}
 		request.Blob = &ref
 	}
+	previous, err := r.readFileResolution(ctx, request, session)
+	if err != nil {
+		return outcome, err
+	}
+	if previous.Selection != nil {
+		blob := previous.Selection.Blob
+		if (blob == nil) != (request.Blob == nil) || blob != nil && *blob != *request.Blob {
+			return outcome, ErrConflict
+		}
+		if previous.Status == "rejected" {
+			return outcome, ErrConflict
+		}
+		if binding.Role == "hub" && !previous.Published {
+			if err := r.PublishSyncPending(ctx, binding.Epoch); err != nil {
+				return outcome, errors.Join(ErrUnknown, err)
+			}
+			return r.readFileResolution(ctx, request, session)
+		}
+		return previous, nil
+	}
 	unit := syncv1.Unit{Kind: "transaction", Rule: syncv1.FileResolutionRule, FileResolution: &request.FileResolution}
 	if binding.Role == "hub" {
 		tx, err := r.db["state"].BeginTx(ctx, nil)
@@ -351,7 +372,7 @@ func (r *Root) resolveFileConflict(ctx context.Context, request FileResolutionRe
 		if err != nil {
 			return outcome, err
 		}
-		if receipt.Results[0].State == "rejected" {
+		if receipt.Results[0].State != "accepted" {
 			return outcome, ErrConflict
 		}
 		return r.readFileResolution(ctx, request, session)
@@ -406,7 +427,7 @@ func (r *Root) queueFileResolution(ctx context.Context, binding SyncBinding, req
 	return nil
 }
 
-func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, epoch string, request FileResolution) (syncv1.CommittedUnit, bool, error) {
+func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, signed *syncv1.Transaction, request FileResolution) (syncv1.CommittedUnit, bool, error) {
 	var unit syncv1.CommittedUnit
 	key := syncv1.EntityKey{Domain: "platform", Type: "managed-file", ID: request.FileID}
 	current, err := readSyncEntity(ctx, tx, key)
@@ -427,8 +448,18 @@ func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, epoch string
 	if !syncFileDomain(owner) || record.control.Extension != "md" {
 		return unit, false, ErrForbidden
 	}
+	if signed == nil {
+		return unit, false, ErrForbidden
+	}
+	var clock syncv1.TimeStamp
+	for _, branch := range current.Conflicts {
+		for _, field := range branch.Theirs {
+			clock.Millis = max(clock.Millis, field.Clock.Millis)
+		}
+	}
+	clock.Millis++
 	var chosen *fileControl
-	if record.control.RequestID != request.TransactionID || request.Blob != nil {
+	if record.control.RequestID != request.TransactionID || request.Blob != nil || slices.ContainsFunc(current.Conflicts, func(branch syncv1.Conflict) bool { return branch.ID == request.TransactionID }) {
 		var branch *syncv1.Conflict
 		for index := range current.Conflicts {
 			if current.Conflicts[index].ID == request.TransactionID {
@@ -465,13 +496,8 @@ func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, epoch string
 		replacement.ExpectedState = nil
 		replacement.ContentDeleted = false
 		replacement.ContentHash, replacement.Size = ref.SHA256, size
-		if replacement.ObjectID, err = contract.NewID(); err != nil {
-			return unit, false, err
-		}
-		if replacement.VersionID, err = contract.NewID(); err != nil {
-			return unit, false, err
-		}
-		if replacement.RequestID, err = contract.NewID(); err != nil {
+		assignProjectionIDs(&replacement, signed.ID, clock.Millis)
+		if err := replacement.validate(); err != nil {
 			return unit, false, err
 		}
 		if err := r.copySyncObject(ctx, objectRelativePath(owner, replacement.ObjectID), location, *ref); err != nil {
@@ -487,14 +513,10 @@ func (r *Root) applyFileResolution(ctx context.Context, tx *sql.Tx, epoch string
 	if chosen != nil {
 		files := &Session{root: r, owner: owner, installation: r.localDeviceID}
 		var inputs []journalRow
-		if err := files.writeFileMutation(ctx, tx, *chosen, record, &inputs); err != nil {
+		if err := files.writeFileMutationAt(ctx, tx, *chosen, record, &inputs, int64(clock.Millis)/1000); err != nil {
 			return unit, false, err
 		}
-		clock, err := r.nextSyncClock(ctx, tx, epoch)
-		if err != nil {
-			return unit, false, err
-		}
-		if _, unit, err = r.buildSyncUnit(ctx, tx, owner, clock, inputs); err != nil {
+		if _, unit, err = r.buildWriterSyncUnit(ctx, tx, owner, signed.WriterID, clock, inputs); err != nil {
 			return unit, false, err
 		}
 	} else {

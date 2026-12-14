@@ -302,7 +302,7 @@ func (s *Service) submitActions(ctx context.Context, current *run, actions []Act
 	if err == nil && automatic {
 		plan, err = s.stageDecision(ctx, plan, nil)
 		if err == nil {
-			s.decisions[plan.ID] = true
+			s.decisions[plan.ID] = make(chan struct{})
 		}
 	} else if err == nil {
 		current.snapshot.ConfirmationID = plan.ID
@@ -311,7 +311,7 @@ func (s *Service) submitActions(ctx context.Context, current *run, actions []Act
 	if err == nil && automatic {
 		err = current.recovery.rememberWrites(plan)
 		if err != nil {
-			delete(s.decisions, plan.ID)
+			s.finishDecisionLocked(plan.ID)
 		}
 	}
 	s.mutex.Unlock()
@@ -482,21 +482,26 @@ func (s *Service) Decide(ctx context.Context, decision ConfirmationDecision) (Co
 	}
 	s.mutex.Lock()
 	plan, err := s.prepareDecision(ctx, decision)
-	if err != nil || s.decisions[plan.ID] || plan.Status != "working" {
+	if err != nil || s.decisions[plan.ID] != nil || plan.Status != "working" {
 		s.mutex.Unlock()
 		return plan, err
 	}
-	s.decisions[plan.ID] = true
+	s.decisions[plan.ID] = make(chan struct{})
 	s.workers.Add(1)
 	s.mutex.Unlock()
 	defer s.workers.Done()
 	return s.executeDecision(ctx, plan)
 }
 
+func (s *Service) finishDecisionLocked(id string) {
+	close(s.decisions[id])
+	delete(s.decisions, id)
+}
+
 func (s *Service) executeDecision(ctx context.Context, plan Confirmation) (Confirmation, error) {
 	defer func() {
 		s.mutex.Lock()
-		delete(s.decisions, plan.ID)
+		s.finishDecisionLocked(plan.ID)
 		s.mutex.Unlock()
 	}()
 	return s.apply(ctx, plan)
@@ -511,7 +516,7 @@ func (s *Service) prepareDecision(ctx context.Context, decision ConfirmationDeci
 		return Confirmation{}, err
 	}
 	if plan.Status != "pending" {
-		if plan.Status == "working" && !s.decisions[plan.ID] {
+		if plan.Status == "working" && s.decisions[plan.ID] == nil {
 			plan.Status = "unknown"
 		}
 		return plan, nil
@@ -757,12 +762,15 @@ func (s *Service) apply(ctx context.Context, plan Confirmation) (Confirmation, e
 			if action.Kind == "broker" {
 				recordBrokerResult(result, action)
 			} else if action.Kind == "plugin" || action.Kind == journalAttachmentActionKind {
-				_ = s.reconcileAction(ctx, plan, action)
+				if receiptErr := s.reconcileAction(persistence, plan, action); receiptErr != nil {
+					action.Code = broker.ErrorCode(receiptErr)
+				}
 			} else {
 				observeCreated(result, action)
 			}
 		} else {
 			code := broker.ErrorCode(err)
+			action.Code = code
 			if slices.Contains([]string{"invalid_argument", "conflict", "forbidden", "not_found", "capability_unavailable", "plugin_ui_unavailable", "unsafe_path", "system_action_pending", "body_too_large", "plugin_storage_quota_exceeded"}, code) {
 				action.Status, action.Code = "failed", code
 			}
@@ -807,6 +815,7 @@ func observeCreated(result any, action *Action) {
 
 func (s *Service) reconcileAction(ctx context.Context, plan Confirmation, action *Action) error {
 	key, installation, originalOperation, operation := action.target(plan)
+	ctx = context.WithValue(ctx, packageDigestKey{}, action.PackageDigest)
 	if err := s.grant(ctx, key, installation, originalOperation, true); err != nil {
 		return err
 	}
@@ -893,6 +902,7 @@ func (s *Service) readActionReceipt(ctx context.Context, action *Action, key, in
 	if state != "confirmed" && state != "committed" {
 		return nil
 	}
+	action.Code = ""
 	switch action.Kind {
 	case "journal":
 		if outcome.Revision == 1 {
@@ -984,24 +994,36 @@ func confirmationStatus(plan Confirmation) string {
 }
 
 func (s *Service) Check(ctx context.Context, id string) (Confirmation, error) {
-	s.mutex.Lock()
-	if s.closed {
+	for {
+		s.mutex.Lock()
+		if s.closed {
+			s.mutex.Unlock()
+			return Confirmation{}, storage.ErrForbidden
+		}
+		done := s.decisions[id]
+		if done == nil {
+			break
+		}
 		s.mutex.Unlock()
-		return Confirmation{}, storage.ErrForbidden
+		select {
+		case <-ctx.Done():
+			return Confirmation{}, ctx.Err()
+		case <-done:
+		}
 	}
 	plan, err := s.confirmation(ctx, id)
-	if err != nil || !slices.Contains([]string{"unknown", "working"}, plan.Status) || s.decisions[id] {
+	if err != nil || !slices.Contains([]string{"unknown", "working"}, plan.Status) {
 		s.mutex.Unlock()
 		return plan, err
 	}
-	s.decisions[id] = true
+	s.decisions[id] = make(chan struct{})
 	s.workers.Add(1)
 	s.mutex.Unlock()
 	ctx = withExternalTransport(ctx, plan.Transport)
 	defer s.workers.Done()
 	defer func() {
 		s.mutex.Lock()
-		delete(s.decisions, id)
+		s.finishDecisionLocked(id)
 		s.mutex.Unlock()
 	}()
 	for index := range plan.Actions {
@@ -1017,5 +1039,7 @@ func (s *Service) Check(ctx context.Context, id string) (Confirmation, error) {
 		}
 	}
 	plan.Status = confirmationStatus(plan)
-	return plan, s.saveDecision(ctx, plan)
+	persistence, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	return plan, s.saveDecision(persistence, plan)
 }

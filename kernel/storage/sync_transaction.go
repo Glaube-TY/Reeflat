@@ -140,8 +140,12 @@ func (r *Root) prepareTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 }
 
 func (r *Root) verifyTransaction(space, epoch, writer, request string, unit syncv1.Unit) error {
+	limit := syncv1.MaxChanges * 16
+	if clear := unit.WorkspaceClear; clear != nil && len(clear.Panels) == syncv1.MaxWorkspacePanels && unit.Rule == syncv1.WorkspaceClearRule && len(unit.Changes) == 0 {
+		limit = syncv1.MaxWorkspacePanels + 1
+	}
 	t := unit.Transaction
-	if t == nil || t.SpaceID != space || t.Epoch != epoch || t.WriterID != writer || t.RequestID != request || len(t.PublicKey) != ed25519.PublicKeySize || len(t.Dependencies) == 0 || len(t.Dependencies) > syncv1.MaxChanges*16 {
+	if t == nil || t.SpaceID != space || t.Epoch != epoch || t.WriterID != writer || t.RequestID != request || len(t.PublicKey) != ed25519.PublicKeySize || len(t.Dependencies) == 0 || len(t.Dependencies) > limit {
 		return ErrForbidden
 	}
 	id, err := transactionDigest(unit)
@@ -212,6 +216,7 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 	owner := transactionOwner(unit)
 	waiting := !r.projectionAvailable(owner)
 	branches := map[string]bool{}
+	var collision string
 	for _, dep := range t.Dependencies {
 		var head dependencyHead
 		if _, err := graphValue(ctx, tx, headName(epoch, dep.Key), &head); err != nil {
@@ -219,6 +224,11 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 		}
 		if head.Writer == dep.Head && (!dep.Write || slices.Equal(dep.Readers, head.Readers)) {
 			continue
+		}
+		if collision == "" {
+			collision = dep.Key
+		} else {
+			collision = "multiple"
 		}
 		parents := slices.Clone(dep.Readers)
 		if dep.Head != "" {
@@ -258,6 +268,34 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 		}
 		if !waiting && len(branches) == 0 {
 			record.State = "invalid"
+		}
+	}
+	if len(branches) != 0 && record.State == "waiting" && collision != "multiple" {
+		if _, kind := r.editableRow(unit); kind != "" {
+			if waiting {
+				return "waiting", saveGraphValue(ctx, tx, key, record)
+			}
+			var head dependencyHead
+			if _, err := graphValue(ctx, tx, headName(epoch, collision), &head); err != nil {
+				return "", err
+			}
+			heads := mobileHomeParents(syncv1.Dependency{Head: head.Writer, Readers: head.Readers})
+			matches := true
+			for id := range branches {
+				if !slices.Contains(heads, id) {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				ok, err := r.concurrentEdits(ctx, tx, unit, collision, heads)
+				if err != nil {
+					return "", err
+				}
+				if ok {
+					return "concurrent", saveGraphValue(ctx, tx, key, record)
+				}
+			}
 		}
 	}
 	if len(branches) != 0 {

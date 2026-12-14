@@ -11,6 +11,10 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
+func projectionRejected(err error) bool {
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrIncompatible) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) || errors.Is(err, ErrTypedRow)
+}
+
 func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, request string, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
 	original := syncv1.CommittedUnit{Kind: unit.Kind, Rule: unit.Rule, Original: &unit}
 	receipt := syncv1.Result{State: "received", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}}
@@ -19,7 +23,7 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 		return original, receipt, nil, false, err
 	}
 	id := unit.Transaction.ID
-	if state != "ready" {
+	if state != "ready" && state != "concurrent" {
 		if state == "conflict" {
 			receipt.State = "conflict"
 			receipt.ConflictIDs = []string{id}
@@ -32,9 +36,21 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT sync_unit"); err != nil {
 		return original, receipt, nil, false, err
 	}
-	accepted, result, domains, files, err := r.mergeSyncUnit(ctx, tx, peer, unit)
-	if err == nil && result.State != "rejected" {
-		err = r.validateProjection(ctx, tx, unit)
+	var accepted syncv1.CommittedUnit
+	var result syncv1.Result
+	var domains map[string]bool
+	var files bool
+	if state == "concurrent" {
+		accepted, result, domains, files, err = r.projectEdit(ctx, tx, peer, unit)
+		if err == nil && (result.State == "merged" || result.State == "conflict") {
+			_, err = tx.ExecContext(ctx, "RELEASE sync_unit")
+			return accepted, result, domains, files, err
+		}
+	} else {
+		accepted, result, domains, files, err = r.mergeSyncUnit(ctx, tx, peer, unit)
+		if err == nil && result.State != "rejected" {
+			err = r.validateProjection(ctx, tx, unit)
+		}
 	}
 	if err != nil || result.State == "rejected" || result.State == "conflict" {
 		if _, rollback := tx.ExecContext(ctx, "ROLLBACK TO sync_unit"); rollback != nil {
@@ -46,7 +62,7 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 			receipt.State = "conflict"
 			receipt.ConflictIDs = []string{id}
 		}
-		if err != nil && !errors.Is(err, ErrForbidden) && !errors.Is(err, ErrIncompatible) && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrTypedRow) {
+		if err != nil && !projectionRejected(err) {
 			state = "waiting"
 		}
 		if state == "invalid" {

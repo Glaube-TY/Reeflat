@@ -229,12 +229,34 @@ func (r *Root) appendLocalJournal(ctx context.Context, tx *sql.Tx, command journ
 	if len(inputs) == 0 {
 		return &command.request, nil
 	}
-	if r.syncSwitch.Load() != nil {
+	plan := r.syncSwitch.Load()
+	if plan != nil && (r.recoveryOffline || plan.Target != "s3" || plan.Review.Mode != "hub") {
 		return nil, ErrSyncSwitchPending
 	}
-	binding, err := r.ReadSyncBinding(ctx)
+	readBinding := r.ReadSyncBinding
+	if plan != nil {
+		readBinding = r.readSyncBinding
+	}
+	binding, err := readBinding(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if plan != nil {
+		if binding == nil || binding.Role != "hub" || binding.Epoch != plan.Review.Epoch {
+			return nil, ErrSyncSwitchPending
+		}
+		decision, err := readSyncDecision(ctx, tx, binding.Epoch)
+		if err != nil {
+			return nil, err
+		}
+		if decision.Stage != "active" || decision.Role != binding.Role {
+			return nil, ErrSyncSwitchPending
+		}
+		if current, err := readPeerBinding(ctx, tx, r.spaceID); err != nil {
+			return nil, err
+		} else if current != nil {
+			return nil, ErrSyncSwitchPending
+		}
 	}
 	var peer *peerBinding
 	var epoch string
@@ -267,6 +289,9 @@ func (r *Root) appendLocalJournal(ctx context.Context, tx *sql.Tx, command journ
 	}
 	if len(committed.Changes) == 0 {
 		return &command.request, nil
+	}
+	if plan != nil {
+		return &command.request, r.projectionKeys(ctx, tx, unit, entityDependencies(unit))
 	}
 	if peer != nil {
 		return &command.request, r.queuePeerUnit(ctx, tx, peer, command.request, unit)

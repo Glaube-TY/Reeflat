@@ -35,7 +35,10 @@ func (s *Service) saveDecisionLocked(ctx context.Context, plan Confirmation) err
 		return err
 	}
 	recovery, err := s.readRunResume(ctx, snapshot)
-	if err != nil || recovery == nil {
+	if err != nil {
+		return err
+	}
+	if recovery == nil {
 		return saveRecord(ctx, s, confirmationKey, plan)
 	}
 	if err := recovery.rememberWrites(plan); err != nil {

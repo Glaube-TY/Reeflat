@@ -149,7 +149,7 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 		return nil, err
 	}
 	host.SetBuiltinLoader(func() []*contract.PackageEnvelope { return bundled })
-	host.root.SetProjectionContract(&storage.ProjectionContract{Local: host.validateLocalProjection, Available: host.projectionAvailable, Describe: host.describeProjection})
+	host.root.SetProjectionContract(&storage.ProjectionContract{Local: host.validateLocalProjection, Available: host.projectionAvailable, Describe: host.describeProjection, EditField: host.editField, BlockDependents: host.blockDependents, PairFile: host.transferCandidate, PairKeys: transferAccountKeys, CheckPair: checkTransferPair})
 	if err := host.registerControl(); err != nil {
 		host.Close()
 		return nil, err

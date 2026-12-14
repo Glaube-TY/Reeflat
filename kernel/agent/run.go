@@ -209,7 +209,7 @@ func (s *Service) DeleteSession(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	for _, plan := range plans {
-		if plan.Status == "unknown" || plan.Status == "working" || s.decisions[plan.ID] {
+		if plan.Status == "unknown" || plan.Status == "working" || s.decisions[plan.ID] != nil {
 			return false, busy
 		}
 	}

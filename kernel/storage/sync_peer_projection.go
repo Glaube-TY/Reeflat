@@ -185,11 +185,27 @@ func (peer *PeerSync) materialize(ctx context.Context, op syncpeer.Operation) (b
 		if err != nil || !found {
 			return errors.Join(ErrIncompatible, err)
 		}
+		if record.State == "conflict" && peer.pairFile(op.Unit) != "" {
+			prior, err := peer.competingFile(ctx, tx, op, record)
+			if err != nil {
+				return err
+			}
+			if prior != nil {
+				projected, files, err = peer.projectFilePair(ctx, tx, source, op, *prior)
+				if err != nil {
+					return err
+				}
+				if files {
+					record.State = "applied"
+					domains = map[string]bool{"platform": true}
+				}
+			}
+		}
 		if err := peer.recordProjectionState(ctx, tx, op, record.State); err != nil {
 			return err
 		}
 		resolved = record.State != "waiting"
-		if record.State != "applied" && !(record.State == "conflict" && mobileHomeFileID(record.Unit) != "") {
+		if record.State != "applied" && !(record.State == "conflict" && (files || mobileHomeFileID(record.Unit) != "")) {
 			return nil
 		}
 		entry := syncv1.Entry{RequestID: op.RequestID, WriterID: op.Writer, Units: []syncv1.CommittedUnit{projected}}

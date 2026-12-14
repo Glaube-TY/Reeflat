@@ -64,7 +64,7 @@ type Service struct {
 	closed               bool
 	runs                 map[string]*run
 	finished             map[string]*run
-	decisions            map[string]bool
+	decisions            map[string]chan struct{}
 	clientApprovalSecret string
 	modelContextCatalogs sync.Map
 	network              atomic.Pointer[providerNetwork]
@@ -73,7 +73,7 @@ type Service struct {
 }
 
 func New(store storage.AgentDeviceStore, secrets platform.SecretProtector, domain Domain, contextID string) *Service {
-	service := &Service{store: store, secrets: secrets, domain: domain, contextID: contextID, runs: map[string]*run{}, finished: map[string]*run{}, decisions: map[string]bool{}, clientApprovalSecret: rand.Text()}
+	service := &Service{store: store, secrets: secrets, domain: domain, contextID: contextID, runs: map[string]*run{}, finished: map[string]*run{}, decisions: map[string]chan struct{}{}, clientApprovalSecret: rand.Text()}
 	service.ConfigureOutbound("", platform.SystemNetworkProxy())
 	return service
 }

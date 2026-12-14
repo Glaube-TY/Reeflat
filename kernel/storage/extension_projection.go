@@ -11,9 +11,14 @@ import (
 )
 
 type ProjectionContract struct {
-	Local     func(context.Context, *ProjectionOperation) error
-	Available func(string) bool
-	Describe  func(context.Context, *ProjectionOperation) error
+	EditField       func(syncv1.Unit, syncv1.Change) string
+	BlockDependents func(syncv1.Unit) bool
+	PairFile        func(syncv1.Unit) string
+	PairKeys        func(syncv1.Unit) []string
+	CheckPair       func(context.Context, *ProjectionOperation, []string) (bool, error)
+	Local           func(context.Context, *ProjectionOperation) error
+	Available       func(string) bool
+	Describe        func(context.Context, *ProjectionOperation) error
 }
 
 type ProjectionOperation struct {

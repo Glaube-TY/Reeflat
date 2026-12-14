@@ -277,7 +277,7 @@ func (s *Service) submitExternal(ctx context.Context, sessionID, transport, requ
 	s.mutex.Lock()
 	plan, execute, err := s.prepareExternal(ctx, sessionID, transport, requestID, action, clientCanApprove)
 	if execute {
-		s.decisions[plan.ID] = true
+		s.decisions[plan.ID] = make(chan struct{})
 		s.workers.Add(1)
 	}
 	s.mutex.Unlock()

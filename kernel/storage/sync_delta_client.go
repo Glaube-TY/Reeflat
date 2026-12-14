@@ -240,9 +240,28 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 		return err
 	}
 	status := "terminal"
-	for _, result := range receipt.Results {
+	invalid := false
+	for index, result := range receipt.Results {
+		if result.State == "received" && result.Code == "projection_invalid" {
+			if receipt.ServerSeq == nil || *receipt.ServerSeq == 0 || len(result.Entities) != 0 || len(result.ConflictIDs) != 0 {
+				return ErrIncompatible
+			}
+			if err := r.retireInvalidCreation(ctx, tx, sent); err != nil {
+				return err
+			}
+			invalid = true
+			status = "blocked"
+		}
 		switch result.State {
-		case "accepted", "unchanged", "merged", "received", "conflict":
+		case "accepted", "unchanged", "merged", "received":
+			if sent.Units[index].FileResolution != nil && result.State != "accepted" {
+				status = "blocked"
+			}
+		case "conflict":
+			contract := r.projection.Load()
+			if sent.Units[index].FileResolution != nil || contract != nil && contract.BlockDependents != nil && contract.BlockDependents(sent.Units[index]) {
+				status = "blocked"
+			}
 		case "rejected":
 			status = "blocked"
 		default:
@@ -257,7 +276,13 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 			return err
 		}
 	}
-	return r.commitSharedState(tx)
+	if err := r.commitSharedState(tx); err != nil {
+		return err
+	}
+	if invalid {
+		r.publishState()
+	}
+	return nil
 }
 
 func (r *Root) ApplySyncEntry(ctx context.Context, epoch string, raw []byte, domains map[string]int) error {
@@ -378,18 +403,20 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 	}
 	for index, unit := range entry.Units {
 		if original := unit.Original; original != nil {
-			projected, _, domainsChanged, _, err := r.projectTransaction(ctx, tx, syncv1.Peer{DeviceID: entry.WriterID, Epoch: epoch, Domains: domains}, entry.RequestID, *original)
-			if err != nil {
-				return err
+			signed := original.Transaction
+			if signed == nil || signed.WriterID != entry.WriterID || signed.RequestID != entry.RequestID {
+				return ErrForbidden
 			}
-			maps.Copy(advanced, domainsChanged)
-			committed = append(committed, projected)
-			continue
 		}
 		if clear := unit.WorkspaceClear; clear != nil && (clear.Stamp.Writer != entry.WriterID || len(entry.Units) != 1) {
 			return ErrIncompatible
 		}
 		if syncUnitUnavailable(unit, domains, blocked) {
+			if original := unit.Original; original != nil {
+				if err := r.verifyTransaction(r.spaceID, epoch, entry.WriterID, entry.RequestID, *original); err != nil {
+					return err
+				}
+			}
 			var body []byte
 			if len(raw) != 0 {
 				body = envelope.Units[index]
@@ -404,7 +431,8 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 			blockSyncUnit(unit, blocked)
 			continue
 		}
-		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Seq, unit, advanced, baseline); err != nil {
+		unit, err = r.projectSyncEntry(ctx, tx, epoch, entry.Seq, unit, advanced, baseline, domains)
+		if err != nil {
 			return err
 		}
 		committed = append(committed, unit)
@@ -496,7 +524,8 @@ func (r *Root) ReplayHeldSyncEntries(ctx context.Context, epoch string, domains 
 			retained = append(retained, entry)
 			continue
 		}
-		if err := r.installCommittedSyncUnit(ctx, tx, epoch, entry.Sequence, unit, advanced, false); err != nil {
+		unit, err = r.projectSyncEntry(ctx, tx, epoch, entry.Sequence, unit, advanced, false, domains)
+		if err != nil {
 			return err
 		}
 		committed = append(committed, unit)
@@ -514,7 +543,25 @@ func (r *Root) ReplayHeldSyncEntries(ctx context.Context, epoch string, domains 
 	return r.commitSyncClientUnits(ctx, tx, epoch, seq, "", committed, advanced)
 }
 
+func (r *Root) projectSyncEntry(ctx context.Context, tx *sql.Tx, epoch string, seq syncv1.Sequence, unit syncv1.CommittedUnit, advanced map[string]bool, baseline bool, domains map[string]int) (syncv1.CommittedUnit, error) {
+	if unit.Original == nil {
+		return unit, r.installCommittedSyncUnit(ctx, tx, epoch, seq, unit, advanced, baseline)
+	}
+	signed := unit.Original.Transaction
+	if signed == nil {
+		return unit, ErrIncompatible
+	}
+	peer := syncv1.Peer{DeviceID: signed.WriterID, Epoch: epoch, Domains: domains}
+	projected, _, changed, _, err := r.projectTransaction(ctx, tx, peer, signed.RequestID, *unit.Original)
+	maps.Copy(advanced, changed)
+	return projected, err
+}
+
 func blockSyncUnit(unit syncv1.CommittedUnit, blocked map[string]bool) {
+	if unit.Original != nil {
+		blocked[transactionOwner(*unit.Original)] = true
+		return
+	}
 	if unit.WorkspaceClear != nil {
 		blocked["platform"] = true
 	}
@@ -530,6 +577,12 @@ func blockSyncUnit(unit syncv1.CommittedUnit, blocked map[string]bool) {
 }
 
 func syncUnitUnavailable(unit syncv1.CommittedUnit, domains map[string]int, blocked map[string]bool) bool {
+	if original := unit.Original; original != nil {
+		owner := transactionOwner(*original)
+		return blocked[owner] || !syncAllowed(domains, owner) || slices.ContainsFunc(original.Changes, func(change syncv1.Change) bool {
+			return !syncAllowed(domains, change.Domain)
+		})
+	}
 	fileRule := syncFileDomain(unit.Rule)
 	return unit.WorkspaceClear != nil && (domains["platform"] != 1 || blocked["platform"]) ||
 		fileRule && (!syncAllowed(domains, unit.Rule) || blocked[unit.Rule]) ||

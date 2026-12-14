@@ -207,7 +207,7 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
 
 	if unit.FileResolution != nil {
-		accepted, hasFiles, err := r.applyFileResolution(ctx, tx, peer.Epoch, *unit.FileResolution)
+		accepted, hasFiles, err := r.applyFileResolution(ctx, tx, unit.Transaction, *unit.FileResolution)
 		result := syncv1.Result{State: "accepted", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}}
 		if errors.Is(err, ErrConflict) || errors.Is(err, ErrTypedRow) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) {
 			result.State, result.Code, err = "rejected", "conflict_resolution_changed", nil
@@ -463,6 +463,11 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 			return ErrConflict
 		}
 		if err := r.admitNewPanel(ctx, tx, r.localDeviceID, workspace, module, view); err != nil {
+			return err
+		}
+	}
+	if adapter.table == "platform_user_preferences" && current == nil && peer.DeviceID != "" && peer.DeviceID != r.localDeviceID {
+		if err := r.replaceInvalidPreference(ctx, tx, peer.Epoch); err != nil {
 			return err
 		}
 	}

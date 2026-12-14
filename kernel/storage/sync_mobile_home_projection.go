@@ -51,7 +51,7 @@ func (r *Root) validateMobileHomeBaseline(ctx context.Context, tx *sql.Tx) error
 	return rows.Err()
 }
 
-func (r *Root) mobileHomeRow(change syncv1.Change) (map[string]any, error) {
+func (r *Root) syncProjectionRow(change syncv1.Change) (map[string]any, error) {
 	adapter := r.sharedRows[change.Wire()]
 	row := map[string]any{}
 	for _, column := range adapter.columns {
@@ -87,7 +87,7 @@ func (r *Root) mobileHomeCandidate(unit syncv1.Unit, fileID string) (mobileHomeV
 			change.Type != "file-object" && len(change.Blobs) != 0 {
 			return candidate, ErrForbidden
 		}
-		row, err := r.mobileHomeRow(change)
+		row, err := r.syncProjectionRow(change)
 		if err != nil {
 			return candidate, err
 		}

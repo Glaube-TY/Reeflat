@@ -336,6 +336,9 @@ func (peer *PeerSync) storeMutations(ctx context.Context, tx *sql.Tx, operations
 		if err := peerPut(ctx, tx, namespace, "mutation", id, operation); err != nil {
 			return err
 		}
+		if state == "conflict" && peer.pairFile(operation.Unit) != "" {
+			state = "waiting"
+		}
 		if err := peer.recordProjectionState(ctx, tx, operation, state); err != nil {
 			return err
 		}
