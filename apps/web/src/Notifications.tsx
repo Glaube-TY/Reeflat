@@ -144,11 +144,11 @@ function Center({locale,feed,error,highlight,pendingRefresh,onRetry,onOpen}:{loc
  </section>;
 }
 
-async function claimToast(jobId:string):Promise<boolean>{
+async function claimToast(jobId:string,active:()=>boolean):Promise<boolean>{
  if(window.reeflat?.notificationPolicy||mobileHost)return true;
  if(!navigator.locks)return false;
  return navigator.locks.request('reeflat-reminder-toast',()=>{
-  if(document.hidden)return false;
+  if(!active()||document.hidden)return false;
   const key='reeflat-reminder-toast';
   const previous=JSON.parse(localStorage.getItem(key)??'[]') as string[];
   if(previous.includes(jobId))return false;
@@ -250,11 +250,12 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
    setError(false);
    if(!initial)refresh(value=>value+1);
    for(const item of page.items){
+    if(!active)return;
     if(seen.has(item.jobId)||item.status==='dispatching')continue;
     seen.add(item.jobId);
     if(initial||document.hidden||item.fireAt<since-1500||!['unavailable','permission-denied','failed'].includes(item.status))continue;
     for(const toast of notices)if(!toast.element.isConnected)notices.delete(toast);
-    if(notices.size>=3||!await claimToast(item.jobId).catch(()=>false)||!active||document.hidden)continue;
+    if(notices.size>=3||!await claimToast(item.jobId,()=>active).catch(()=>false)||!active||document.hidden)continue;
     try{
      const locale=language.current;
      const toast=notify(item.payload.title[locale],{key:'reminder-'+item.jobId,duration:9000});
@@ -281,9 +282,13 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
    void load(true);
    return()=>{active=false;if(session?.notifications===manual)session.notifications=undefined;off();document.removeEventListener('visibilitychange',resumed);for(const toast of notices)toast.close();};
   }
-  void watchOperation<Page>(nativeInvoke,operation+'list',pageArgs,accept,()=>{if(active)setError(true);}).then(handle=>{
+  void watchOperation<Page>((method,input)=>{
+   if(!active&&method!=='platform.events.close')throw Error('subscription_closed');
+   return nativeInvoke(method,input);
+  },operation+'list',pageArgs,accept,()=>{if(active)setError(true);}).then(handle=>{
    if(active){stop=handle.stop;void accept(handle.value,true);}else void handle.stop().catch(()=>{});
   }).catch(async()=>{
+   if(!active)return;
    try{await accept(await summary(),true);}catch{if(active)setError(true);}
   });
   return()=>{active=false;if(session?.notifications===manual)session.notifications=undefined;void stop?.().catch(()=>{});for(const toast of notices)toast.close();};

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -287,11 +286,6 @@ func registerWebAPI(mux *http.ServeMux, opts httpServerOptions, authorize func(h
 		ctx := broker.WithTransport(platform.WithFrontend(r.Context(), frontend), "http")
 		broker.ServeEventStream(w, r.WithContext(ctx), a.call)
 	})))
-	send := func(w http.ResponseWriter, value any) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(value)
-	}
 	mux.Handle("GET /api/catalog", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		transport := r.URL.Query().Get("transport")
 		if transport == "" {
@@ -301,7 +295,7 @@ func registerWebAPI(mux *http.ServeMux, opts httpServerOptions, authorize func(h
 			http.Error(w, "invalid_argument", 400)
 			return
 		}
-		send(w, a.catalog(platform.WithFrontend(r.Context(), "service"), transport, r.URL.Query().Get("plugin")))
+		sendHTTPJSON(w, r, a.catalog(platform.WithFrontend(r.Context(), "service"), transport, r.URL.Query().Get("plugin")))
 	})))
 	mux.Handle("GET /api/openapi.json", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ops, err := a.operations(platform.WithFrontend(r.Context(), "service"), "http")
@@ -313,16 +307,16 @@ func registerWebAPI(mux *http.ServeMux, opts httpServerOptions, authorize func(h
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		send(w, openAPI(ops, scheme+"://"+r.Host))
+		sendHTTPJSON(w, r, openAPI(ops, scheme+"://"+r.Host))
 	})))
 	mux.Handle("POST /api/operations/", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 6*1024*1024))
+		body, err := readHTTPBody(w, r.Body)
 		var input any
 		if err != nil || contract.DecodePackageControl(body, &input) != nil {
 			http.Error(w, "invalid_argument", 400)
 			return
 		}
-		send(w, a.invoke(platform.WithFrontend(r.Context(), "service"), strings.TrimPrefix(r.URL.Path, "/api/operations/"), input, "http", ""))
+		sendHTTPJSON(w, r, a.invoke(platform.WithFrontend(r.Context(), "service"), strings.TrimPrefix(r.URL.Path, "/api/operations/"), input, "http", ""))
 	})))
 	serverForRequest := func(r *http.Request) *mcp.Server {
 		scope := strings.TrimPrefix(r.URL.Path, "/mcp/plugins/")

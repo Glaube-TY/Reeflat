@@ -29,7 +29,7 @@ export interface NativeNotification {surfaceId:string;requestId?:string;key:stri
 export type ViewIconPack={key:string;installationId:string;revision:number};
 export type ViewPresentationSettings={language:'zh'|'en';icons:ViewIconPack|null};
 export type ViewPresentationInput=Pick<ViewPresentationSettings,'language'>|(ViewPresentationSettings&{context:string;variables:Record<string,string>});
-export interface Reply<T=unknown>{id?:string;ok:boolean;result?:T;code?:string}
+export interface Reply<T=unknown>{id?:string;ok:boolean;result?:T;code?:string;readonly retryAfterMs?:number}
 declare global {interface Window {reeflat?:{
  invoke(operationId:string,input:unknown):Promise<Reply>;
  language?:{read():Promise<Reply<ApplicationLanguage>>;write(preference:LanguagePreference):Promise<Reply<ApplicationLanguage>>;onChange(listener:(language:ApplicationLanguage)=>void):()=>void};
@@ -128,7 +128,7 @@ export async function closeBrowserViews(){
  const client=await opening;
  await fetch('/api/views/client',{method:'DELETE',keepalive:true,headers:{...accessHeaders(),[clientHeader]:client}});
 }
-export async function httpInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,renew=true):Promise<Reply<T>>{
+export async function httpInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,renew=true,signal?:AbortSignal):Promise<Reply<T>>{
  const request=input&&typeof input==='object'?input:null;
  const opening=operationId.startsWith('platform.search.')||operationId==='platform.views.open'&&request&&'mount' in request&&(request.mount==='mobilePrimary'||request.mount==='mobileBento');
  if(opening)viewClient??=createViewClient();
@@ -138,21 +138,24 @@ export async function httpInvoke<T=unknown>(operationId:string,input:unknown,kee
   try{headers[clientHeader]=await bound;}
   catch{if(viewClient===bound)viewClient=undefined;return {ok:false,code:'view_unavailable'};}
  }
- const res=await fetch('/api/broker',{method:'POST',keepalive:keepalive||operationId==='platform.events.close',headers,body:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})});
+ const res=await fetch('/api/broker',{method:'POST',signal,keepalive:keepalive||operationId==='platform.events.close',headers,body:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})});
  if(bound&&res.status===410){
   if(viewClient===bound)viewClient=undefined;
-  if(opening&&renew)return httpInvoke<T>(operationId,input,keepalive,false);
+  if(opening&&renew)return httpInvoke<T>(operationId,input,keepalive,false,signal);
   return {ok:false,code:'view_unavailable'};
  }
  if(!res.ok){
   const codes:Record<number,string>={401:'unauthorized',403:'forbidden',429:'busy',503:'service_unavailable'};
-  return {ok:false,code:codes[res.status]??'capability_unavailable'};
+  if(res.status===401&&headers.Authorization&&headers.Authorization===accessHeaders().Authorization)window.dispatchEvent(new Event('reeflat-session-expired'));
+  const retry=res.headers.get('Retry-After')?.trim()??'';
+  const delay=/^\d+$/.test(retry)?Number(retry)*1000:/^[a-z]{3}/i.test(retry)?Date.parse(retry)-Date.now():NaN;
+  return {ok:false,code:codes[res.status]??'capability_unavailable',...(!Number.isNaN(delay)?{retryAfterMs:Math.max(0,Math.min(30000,delay))}:{})};
  }
  return await res.json() as Reply<T>;
 }
 
-export async function hostInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false):Promise<Reply<T>>{
+export async function hostInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,signal?:AbortSignal):Promise<Reply<T>>{
  if(tauriHost)return tauriInvoke<T>(operationId,input);
- const reply=await (mobileHost?mobileInvoke<T>(operationId,input):httpInvoke<T>(operationId,input,keepalive));
+ const reply=await (mobileHost?mobileInvoke<T>(operationId,input):httpInvoke<T>(operationId,input,keepalive,true,signal));
  return reply;
 }

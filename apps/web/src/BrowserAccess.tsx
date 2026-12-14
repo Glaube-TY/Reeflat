@@ -1,6 +1,7 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useEffect,useState,type ReactNode} from 'react';
 import {httpInvoke} from './native';
+import {clearPluginAppIconCache} from './PluginAppIcon';
 import {StartupScreen} from './StartupScreen';
 import {Icon} from './appearance';
 import {useLanguage} from './language';
@@ -15,18 +16,35 @@ export function BrowserAccess({children}:{children:ReactNode}){
     const response=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:value})});
     if(!response.ok)throw Error(response.status===401?'unauthorized':response.status===429?'rate_limited':'unavailable');
     const result=await response.json();if(typeof result.token!=='string'||result.token.length<32||result.token.length>256)throw Error('unavailable');
+    clearPluginAppIconCache();
     sessionStorage.setItem('reeflat_session_token',result.token);
    }
    const reply=await httpInvoke('platform.workspaces.read',{});
-   if(!reply.ok){
-    if(reply.code==='unauthorized'){sessionStorage.removeItem('reeflat_session_token');throw Error(reply.code);}
-    throw Error(reply.code);
-   }
+   if(!reply.ok)throw Error(reply.code);
    setReady(true);setToken('');
   }catch(cause){if(value!==undefined)setError(cause instanceof Error&&cause.message==='unauthorized'?(translate(zh, "workbench.passwordIsIncorrect")):cause instanceof Error&&cause.message==='rate_limited'?(translate(zh, "workbench.tooManyAttemptsTryAgainLater")):(translate(zh, "workbench.connectionUnavailableTryAgain")));}
   finally{setBusy(false);setChecked(true);}
  };
- useEffect(()=>{void check();},[]);
+ useEffect(()=>{
+  const expire=()=>{
+   sessionStorage.removeItem('reeflat_session_token');
+   clearPluginAppIconCache();
+   setReady(false);
+  };
+  const changed=(event:StorageEvent)=>{
+   if(event.storageArea!==sessionStorage||event.key!==null&&event.key!=='reeflat_session_token')return;
+   clearPluginAppIconCache();
+   setReady(false);
+   void check();
+  };
+  window.addEventListener('reeflat-session-expired',expire);
+  window.addEventListener('storage',changed);
+  void check();
+  return ()=>{
+   window.removeEventListener('reeflat-session-expired',expire);
+   window.removeEventListener('storage',changed);
+  };
+ },[]);
  if(ready)return children;
  if(!checked)return <StartupScreen><p role="status">{translate(zh, "workbench.connectingToWorkspace")}</p></StartupScreen>;
  return <main data-rf-part="browser-access">

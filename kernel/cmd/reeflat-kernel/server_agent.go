@@ -109,7 +109,7 @@ func externalAgentHandler(api webAPI, desktop ...bool) http.Handler {
 		case active <- struct{}{}:
 			defer func() { <-active }()
 		default:
-			http.Error(w, "busy", http.StatusTooManyRequests)
+			httpBusy(w)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")

@@ -54,7 +54,7 @@ func (clients *webViewClients) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		clients.mu.Lock()
 		defer clients.mu.Unlock()
 		if clients.active == nil || len(clients.active) >= 128 {
-			http.Error(w, "busy", http.StatusTooManyRequests)
+			httpBusy(w)
 			return
 		}
 		id, err := contract.NewID()

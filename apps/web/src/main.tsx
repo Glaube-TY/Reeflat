@@ -1,6 +1,7 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {subscribeEntityChanges} from '../../../sdk/plugin/sync.js';
 import {connectEntityEvents} from './sync-events';
+import {clearPluginAppIconCache} from './PluginAppIcon';
 import {languageOptions, setLanguage, useLanguage, useLanguagePreference} from './language';
 import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState,type ComponentProps} from 'react';
 import { createRoot } from 'react-dom/client';
@@ -116,6 +117,7 @@ function MobileExtensions(props:ComponentProps<typeof ExtensionSettings>){
 const SettingsExtensions=mobileShell?MobileExtensions:ExtensionSettings;
 
 function App({space}:{space?:DataSpaceState}) {
+ useLayoutEffect(()=>clearPluginAppIconCache,[]);
  const modalOpen=useModalLayer();
  const locale=useLanguage(),languagePreference=useLanguagePreference(),[settings,setSettings]=useState(false),[layoutEditing,setLayoutEditing]=useState(false),[visitedSettings,setVisitedSettings]=useState<ReadonlySet<SettingsTab>>(()=>new Set());
  const [settingsPath,setSettingsPath]=useState<(SettingsTab|null)[]>([mobileShell?null:'general']);
@@ -258,6 +260,7 @@ function App({space}:{space?:DataSpaceState}) {
  const appearance=useAppearance(records,themeKey,workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
  const accept=useCallback((value:Workbench)=>{
   const previous=workbenchRef.current;
+  if(previous&&previous.context!==value.context)clearPluginAppIconCache();
   if(previous?.context===value.context)value={...value,workspaces:updateRowsById(previous.workspaces,value.workspaces,row=>row.id),panels:updateRowsById(previous.panels,value.panels,row=>row.panelId)};
   workbenchRef.current=value;setWorkbench(value);setWorkspaceId(current=>value.activeWorkspaceId??(value.workspaces.some(row=>row.id===current)?current:value.workspaces[0]?.id??''));
  },[]);
@@ -282,7 +285,7 @@ function App({space}:{space?:DataSpaceState}) {
  useEffect(()=>subscribeEntityChanges(['platform'],changes=>{
   if(changes.some(change=>change.kind==='query.changed'||['workspace','workspace-panel','user-preferences'].includes(change.type)))setRemoteWorkspace(value=>value+1);
  }),[]);
- useEffect(()=>workbench?.context?connectEntityEvents():undefined,[workbench?.context]);
+ useLayoutEffect(()=>workbench?.context?connectEntityEvents():undefined,[workbench?.context]);
  useEffect(()=>{
   if(recovering||busy||layoutBusy||editing||remoteWorkspace===appliedWorkspace.current)return;
   const before=workbenchRef.current;
@@ -1030,7 +1033,7 @@ function App({space}:{space?:DataSpaceState}) {
    {workbench&&<WorkspaceList workspaces={workbench.workspaces} scope={{state:workbench.state,context:workbench.context}} locale={locale} disabled={navigationBlocked} reorderBlocked={blockedScope(workbench.workspaces.map(row=>row.id))} currentId={workspaceId} edit={inlineEditing?{id:editTarget,content:workspaceName}:undefined} onSelect={id=>void selectWorkspace(id)} onReorder={reorderWorkspaces}/>}
    <div data-rf-part="sidebar-footer" role="group" aria-label={translate(zh, "workbench.sidebarTools")}>
     <button type="button" aria-label={translate(zh, "workbench.settings")} title={translate(zh, "workbench.settings")} aria-haspopup="dialog" aria-controls="settings-window" aria-expanded={settings} onClick={()=>void toggleSettings()}><Icon name="reeflat-settings"/></button>
-    <NotificationCenterControl locale={locale} ready={!!workbench} navigate={navigateNotification}/>
+    <NotificationCenterControl key={workbench?.context} locale={locale} ready={!!workbench} navigate={navigateNotification}/>
     <button type="button" data-rf-part="workspace-create" disabled={navigationBlocked||!workbench} aria-label={translate(zh, "workbench.newWorkspace")} title={translate(zh, "workbench.newWorkspace")} onClick={event=>void openManager('create',undefined,event.currentTarget)}><Icon name="reeflat-add"/></button>
     <button type="button" data-rf-part="sidebar-toggle" disabled={navigationBlocked||!workbench||preferencesBlocked} aria-label={sidebarHidden?(translate(zh, "workbench.pinSidebar")):(translate(zh, "workbench.collapseSidebar"))} title={sidebarHidden?(translate(zh, "workbench.pinSidebar")):(translate(zh, "workbench.collapseSidebar"))} onClick={()=>void toggleSidebar()}><Icon name={sidebarHidden?"reeflat-sidebar-expand":"reeflat-sidebar-collapse"}/></button>
    </div>
@@ -1060,5 +1063,5 @@ function App({space}:{space?:DataSpaceState}) {
 }
 export async function mountWorkbench(initialSpace?:Promise<Reply<DataSpaceState>|undefined>){
  await appearanceModeReady;
- createRoot(document.getElementById('root')!).render(<Startup initialSpace={initialSpace}>{space=><App space={space}/>}</Startup>);
+ createRoot(document.getElementById('root')!).render(<Startup initialSpace={initialSpace}>{space=><App key={space?.current?.path} space={space}/>}</Startup>);
 }

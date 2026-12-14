@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
-	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -66,49 +66,51 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 		mux.Handle("/api/sync/peer/v1/", opts.PeerHandler)
 	}
 
-	active := make(chan struct{}, 8)
-	streams := make(chan struct{}, 8)
+	a := newHTTPAdmission()
 	authorize := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !requestOriginAllowed(r) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
-			slots := active
-			if r.URL.Path == "/api/events" {
-				slots = streams
+			valid := func(auth string) bool {
+				return opts.SessionToken != "" && hmac.Equal([]byte(auth), []byte("Bearer "+opts.SessionToken))
 			}
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-				http.Error(w, "busy", http.StatusTooManyRequests)
-				return
-			}
-			auth := r.Header.Get("Authorization")
-			if r.URL.Path == "/api/views/render" {
-				if r.Method != http.MethodPost || r.URL.RawQuery != "" {
-					http.Error(w, "invalid_argument", http.StatusBadRequest)
-					return
-				}
-				controller := http.NewResponseController(w)
-				_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
-				defer controller.SetReadDeadline(time.Time{})
-				r.Body = http.MaxBytesReader(w, r.Body, 32*1024*1024)
-				if r.ParseForm() != nil || len(r.PostForm) != 2 || len(r.PostForm["accessToken"]) != 1 || len(r.PostForm["document"]) != 1 {
-					http.Error(w, "invalid_argument", http.StatusBadRequest)
-					return
-				}
-				auth = "Bearer " + r.PostForm.Get("accessToken")
-			}
-			if opts.SessionToken == "" || !hmac.Equal([]byte(auth), []byte("Bearer "+opts.SessionToken)) {
+			render := r.URL.Path == "/api/views/render"
+			if !render && (len(r.Header.Values("Authorization")) != 1 || !valid(r.Header.Get("Authorization"))) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-
+			if !render {
+				r.Body = http.MaxBytesReader(w, r.Body, 6*1024*1024)
+			}
+			pool := a.pool(w, r)
+			if pool == nil || !a.acquire(w, r, pool) {
+				return
+			}
+			defer func() { <-pool }()
+			if r.Context().Err() != nil {
+				return
+			}
+			if render {
+				if !readRenderForm(w, r) {
+					return
+				}
+				if !valid("Bearer " + r.PostForm.Get("accessToken")) {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+			}
+			if pool == a.events || pool == a.agents {
+				body, err := readHTTPBody(w, io.LimitReader(r.Body, 16385))
+				if err != nil || len(body) > 16384 {
+					http.Error(w, "invalid_argument", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Cache-Control", "no-store")
-			r.Body = http.MaxBytesReader(w, r.Body, 6*1024*1024)
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -124,7 +126,7 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 				return
 			}
 
-			body, err := io.ReadAll(r.Body)
+			body, err := readHTTPBody(w, r.Body)
 			if err != nil {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
@@ -141,8 +143,7 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 				defer finish()
 			}
 			resp := opts.Handle(ctx, body)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(resp)
+			sendHTTPJSON(w, r, resp)
 		})))
 		mux.Handle("POST /api/views/render", authorize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body := r.PostForm.Get("document")
@@ -153,7 +154,12 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src data: 'unsafe-inline'; style-src data: 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'")
-			_, _ = io.WriteString(w, body)
+			controller := http.NewResponseController(w)
+			_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			defer controller.SetWriteDeadline(time.Time{})
+			if _, err := io.WriteString(w, body); err != nil || controller.Flush() != nil {
+				panic(http.ErrAbortHandler)
+			}
 		})))
 		agents := externalAgentHandler(webAPI{opts.Handle})
 		if opts.SessionToken == "" {
