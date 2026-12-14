@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
 // serve multiplexes bounded native requests; each mutation still uses the same Broker and storage fences.
@@ -47,10 +48,23 @@ func serveWithSystem(parent context.Context, input io.ReadCloser, output io.Writ
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 4096), 6*1024*1024)
 	slots := make(chan struct{}, 16)
+	var searches broker.SearchCalls
 	var pending sync.WaitGroup
 	var transportErr error
 	for scanner.Scan() {
 		packet := bytes.Clone(scanner.Bytes())
+		if len(packet) <= 512 && bytes.Contains(packet, []byte(`"brokerCancel"`)) {
+			var frame struct {
+				Format int `json:"format"`
+				Cancel struct {
+					ID string `json:"id"`
+				} `json:"brokerCancel"`
+			}
+			if contract.Decode(packet, &frame) == nil && frame.Format == 1 {
+				searches.Cancel(frame.Cancel.ID)
+				continue
+			}
+		}
 		if bridge != nil {
 			handled, err := bridge.receive(packet)
 			if err != nil {
@@ -75,12 +89,20 @@ func serveWithSystem(parent context.Context, input io.ReadCloser, output io.Writ
 					continue
 				}
 			}
+			searchContext, release, id := searches.Begin(callContext, packet)
+			if searchContext == nil {
+				finish()
+				<-slots
+				send(broker.Response{ID: id, Code: "invalid_argument"})
+				continue
+			}
 			pending.Add(1)
 			go func() {
 				defer pending.Done()
 				defer func() { <-slots }()
 				defer finish()
-				send(handle(callContext, packet))
+				defer release()
+				send(handle(searchContext, packet))
 			}()
 		default:
 			var request struct {

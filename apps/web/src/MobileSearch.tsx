@@ -3,7 +3,7 @@ import {translate} from '../../../packages/i18n/messages.mts';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {nativeInvoke,type PluginRow} from './native';
 import {PluginAppIcon} from './PluginAppIcon';
-import {matchEntries,searchBatch,type SearchGroup,type SearchItem,type SearchPage,type SearchRoute,type SearchSource} from './mobile-search';
+import {exhausted,matchEntries,searchBatch,type SearchGroup,type SearchItem,type SearchPage,type SearchRoute,type SearchSource} from './mobile-search';
 import './mobile-search.css';
 
 type Locale='zh'|'en';
@@ -19,6 +19,7 @@ function catalog(records:PluginRow[],locale:Locale){
  return records.flatMap(row=>{
   if(!row.installed||!row.enabled||!row.registered||row.available===false||row.issue)return [];
   return (row.searchSources??[]).filter(source=>source.grant).map(source=>({
+   context:row.context,installationId:row.installationId,revision:row.revision,
    pluginKey:row.key,sourceKey:source.key,grant:source.grant,enabled:source.enabled,defaultEnabled:source.defaultEnabled,
    name:row.searchSources!.length>1?row.name[locale]+' · '+source.key:row.name[locale],body:source.fields.includes('body'),
   }));
@@ -41,7 +42,8 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
  const [groups,setGroups]=useState(new Map<SearchSource,SearchGroup>());
  const [pending,setPending]=useState(false),[error,setError]=useState(false);
  const batch=useRef<ReturnType<typeof searchBatch>>(undefined);
- const sources=useMemo(()=>paused?[]:catalog(records,locale),[records,locale,paused]);
+ const signature=JSON.stringify(paused?[]:catalog(records,locale));
+ const sources=useMemo(()=>JSON.parse(signature) as Source[],[signature]);
  const query=text.trim();
  const rows=entries.map(entry=>{
   const {row}=entry;
@@ -56,15 +58,6 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
  const optional=sources.filter(source=>!source.defaultEnabled);
  const active=useRef(true);
  const anchor=useRef<HTMLButtonElement|null>(null);
- const showing=useRef(visible&&!covered);
- const deferred=useRef(new Map<SearchSource,SearchGroup>());
- useLayoutEffect(()=>{
-  showing.current=visible&&!covered;
-  if(!showing.current||!deferred.current.size)return;
-  const updates=deferred.current;
-  deferred.current=new Map();
-  setGroups(previous=>new Map([...previous,...updates]));
- },[visible,covered]);
  useLayoutEffect(()=>{
   if(!visible||covered||pending||!anchor.current)return;
   const target=anchor.current;
@@ -75,24 +68,27 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
  },[visible,covered,pending]);
  useLayoutEffect(()=>{
   active.current=true;
-  input.current?.focus({preventScroll:true});
+  if(visible&&!covered)input.current?.focus({preventScroll:true});
   return ()=>{active.current=false;};
  },[]);
  useLayoutEffect(()=>{
   batch.current=undefined;
-  deferred.current.clear();
+  anchor.current=null;
   setGroups(new Map());setError(false);setExpanded(false);
   if(scroll.current)scroll.current.scrollTop=0;
   if(!query||composing||!enabled.length)return;
   const current=searchBatch(enabled,query,locale,
-   request=>nativeInvoke<SearchPage>('platform.search.query',request),
-   (source,result)=>{
-    if(showing.current)setGroups(previous=>new Map(previous).set(source,result));
-    else deferred.current.set(source,result);
-   });
+   (request,signal)=>nativeInvoke<SearchPage>('platform.search.query',request,signal),
+   (source,result)=>setGroups(previous=>new Map(previous).set(source,result)));
   batch.current=current;
   return ()=>current.close();
- },[query,locale,sources,composing]);
+ },[text,locale,sources,composing]);
+ useLayoutEffect(()=>{
+  const sync=()=>batch.current?.setPaused(!visible||covered||document.hidden);
+  sync();
+  document.addEventListener('visibilitychange',sync);
+  return ()=>document.removeEventListener('visibilitychange',sync);
+ },[visible,covered,text,locale,sources,composing]);
  const run=async(action:()=>Promise<void>)=>{
   if(pending)return;
   setPending(true);setError(false);
@@ -109,10 +105,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
   await nativeInvoke('platform.search.enable',{...identify(source),enabled:!source.enabled});
   await refresh();
  });
- const noMatches=!!query&&!composing&&!matches.length&&enabled.every(source=>{
-  const group=groups.get(source);
-  return group&&!group.loading&&!group.failed&&!group.items.length&&!group.cursor;
- });
+ const noMatches=!!query&&!composing&&!matches.length&&enabled.every(source=>exhausted(groups.get(source)));
  const label=translate(locale,'workbench.mobileSearch');
  return <section data-rf-ui="mobile-page" data-compact="true" data-rf-part="mobile-search" hidden={!visible} inert={covered||!visible||undefined} aria-label={label}>
   <div data-rf-part="mobile-page-base">
@@ -150,7 +143,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
     </section>}
     {query&&!composing&&enabled.map(source=>{
      const group=groups.get(source);
-     if(!group||!group.items.length&&!group.failed&&!group.loading&&!group.cursor)return null;
+     if(!group||exhausted(group))return null;
      return <section key={source.grant} data-search-group={source.sourceKey} aria-busy={group.loading}>
       <h2>{source.name}</h2>
       <ul data-rf-ui="mobile-settings-group">
@@ -163,9 +156,9 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
         </button>
        </li>)}
        {group.loading?<li role="status">{translate(locale,'search.loading')}</li>:
-        group.failed||group.cursor||group.items.length>group.visible?<li>
-         {group.failed&&<span role="status">{translate(locale,'search.failed')}</span>}
-         <button type="button" data-rf-variant="text" disabled={pending} onClick={()=>batch.current?.more(source)}>{translate(locale,group.failed?'workbench.retry':'search.more')}</button>
+        group.failed||group.incomplete||group.cursor||group.items.length>group.visible?<li>
+         {group.failed&&<span role="status">{translate(locale,group.blocked?'search.unavailable':'search.failed')}</span>}
+         {!group.blocked&&<button type="button" data-rf-variant="text" disabled={pending} onClick={()=>batch.current?.more(source)}>{translate(locale,group.failed?'workbench.retry':group.incomplete?'search.continue':'search.more')}</button>}
         </li>:null}
       </ul>
      </section>;

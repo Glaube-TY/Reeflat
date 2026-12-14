@@ -38,6 +38,7 @@ type Host struct {
 	api                   *broker.Broker
 	plugins               *catalog.Host
 	calls                 chan struct{}
+	searches              broker.SearchCalls
 	closed                atomic.Bool
 	active                atomic.Pointer[catalog.Host]
 }
@@ -148,15 +149,28 @@ func (h *Host) Handle(ctx context.Context, request []byte) broker.Response {
 // Reply completes one native transport call; business operations still enter Invoke's Broker.
 type Reply interface{ Resolve(response string) }
 
+func (h *Host) Cancel(id string) bool {
+	return h.searches.Cancel(id)
+}
+
 func (h *Host) Dispatch(request string, reply Reply) {
 	if reply == nil {
 		return
 	}
 	select {
 	case h.calls <- struct{}{}:
+		packet := []byte(request)
+		ctx, finish, id := h.searches.Begin(h.life, packet)
+		if finish == nil {
+			<-h.calls
+			response, _ := encode(broker.Response{ID: id, Code: "invalid_argument"})
+			reply.Resolve(response)
+			return
+		}
 		go func() {
 			defer func() { <-h.calls }()
-			response, err := h.Invoke(request)
+			defer finish()
+			response, err := encode(h.Handle(ctx, packet))
 			if err != nil {
 				response, _ = encode(broker.Response{Code: "unknown"})
 			}

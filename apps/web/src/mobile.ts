@@ -1,3 +1,4 @@
+import {newReeflatId} from '@reeflat/contracts';
 import {Capacitor,registerPlugin} from '@capacitor/core';
 import {translate,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {layerState,notify} from '../../../sdk/plugin/ui.js';
@@ -9,6 +10,7 @@ export const mobileHost=Capacitor.isNativePlatform()&&Capacitor.getPlatform()===
 // Keep the chosen shell through rotation so its visited components and drafts stay mounted.
 export const mobileShell=mobileHost||!window.reeflat&&matchMedia('(pointer: coarse)').matches&&Math.min(screen.width,screen.height)<=600;
 const bridge=registerPlugin<AndroidAppearance&{
+ cancel(input:{id:string}):Promise<void>;
  invoke(input:{request:string}):Promise<{response:string}>;
  state():Promise<{response:string}>;
  applicationLanguage(input:{preference?:LanguagePreference;legacy?:Language}):Promise<{preference:LanguagePreference;languages:string}>;
@@ -68,9 +70,14 @@ const decode=<T>(value:{response:string}):Reply<T>=>{
 };
 const surfaceCalls=new Map<string,Set<Promise<unknown>>>();
 export async function waitForMobileViewIdle(surfaceId:string){while(surfaceCalls.get(surfaceId)?.size)await Promise.allSettled([...surfaceCalls.get(surfaceId)!]);}
-export async function mobileInvoke<T>(operationId:string,input:unknown):Promise<Reply<T>>{
+export async function mobileInvoke<T>(operationId:string,input:unknown,signal?:AbortSignal):Promise<Reply<T>>{
+ const id=operationId==='platform.search.query'?newReeflatId():crypto.randomUUID();
+ const abort=operationId==='platform.search.query'?signal:undefined;
+ if(abort?.aborted)return {ok:false,code:'cancelled'};
+ const cancel=()=>{void bridge.cancel({id}).catch(()=>{});};
  const surfaceId=input&&typeof input==='object'&&'surfaceId' in input&&typeof input.surfaceId==='string'?input.surfaceId:undefined;
- const work=bridge.invoke({request:JSON.stringify({format:1,id:crypto.randomUUID(),operationId,input})}).then(decode<T>);
+ const work=bridge.invoke({request:JSON.stringify({format:1,id,operationId,input})}).then(decode<T>);
+ abort?.addEventListener('abort',cancel,{once:true});
  if(surfaceId){let calls=surfaceCalls.get(surfaceId);if(!calls){calls=new Set();surfaceCalls.set(surfaceId,calls);}calls.add(work);}
  try{
   const reply=await work;
@@ -79,7 +86,7 @@ export async function mobileInvoke<T>(operationId:string,input:unknown):Promise<
   }
   return reply;
  }
- finally{if(surfaceId){const calls=surfaceCalls.get(surfaceId);calls?.delete(work);if(!calls?.size)surfaceCalls.delete(surfaceId);}}
+ finally{abort?.removeEventListener('abort',cancel);if(surfaceId){const calls=surfaceCalls.get(surfaceId);calls?.delete(work);if(!calls?.size)surfaceCalls.delete(surfaceId);}}
 }
 let beforeClose:(()=>Promise<boolean>)|undefined,closing=false,composing=false;
 export const mobileLifecycle={onClose(handler:()=>Promise<boolean>){beforeClose=handler;return()=>{if(beforeClose===handler)beforeClose=undefined;};}};

@@ -1090,6 +1090,7 @@
   "search.noMatches": "No matches",
   "search.loading": "Searching…",
   "search.more": "Show more",
+  "search.continue": "Continue searching",
   "search.failed": "Search unavailable",
   "search.unavailable": "The item changed or is unavailable. Search again.",
   "search.empty": "No components available",

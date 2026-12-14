@@ -47,7 +47,13 @@ declare global {interface Window {reeflat?:{
  workbench?:{onAction(handler:(action:'edit'|'settings')=>void):()=>void};
  views:{onNavigation(handler:(state:NativeNavigation)=>void):()=>void;menuResult(input:{surfaceId:string;id:string;key?:string}):Promise<Reply>;presentation(input:ViewPresentationInput):Promise<Reply>;onContextMenu(handler:(state:NativeContextMenu)=>void):()=>void;open(input:unknown):Promise<Reply<NativeView>>;close(id:string):Promise<Reply>;onState(handler:(state:NativeView|{surfaceId:string;state:'closed';reason?:string})=>void):()=>void};
 }}}
-export async function nativeInvoke<T=unknown>(operationId:string,input:unknown):Promise<T>{
+export async function nativeInvoke<T=unknown>(operationId:string,input:unknown,signal?:AbortSignal):Promise<T>{
+ if(operationId==='platform.search.query'&&signal){
+  if(signal.aborted)throw new OperationError('cancelled');
+  const reply=await hostInvoke<T>(operationId,input,false,signal);
+  if(!reply.ok)throw new OperationError(reply.code??'unknown',reply.result);
+  return reply.result as T;
+ }
  if(typeof window!=='undefined'&&window.reeflat){
   const reply=await window.reeflat.invoke(operationId,input);
   if(!reply.ok)throw new OperationError(reply.code??'unknown',reply.result);
@@ -155,7 +161,7 @@ export async function httpInvoke<T=unknown>(operationId:string,input:unknown,kee
 }
 
 export async function hostInvoke<T=unknown>(operationId:string,input:unknown,keepalive=false,signal?:AbortSignal):Promise<Reply<T>>{
- if(tauriHost)return tauriInvoke<T>(operationId,input);
- const reply=await (mobileHost?mobileInvoke<T>(operationId,input):httpInvoke<T>(operationId,input,keepalive,true,signal));
+ if(tauriHost)return tauriInvoke<T>(operationId,input,signal);
+ const reply=await (mobileHost?mobileInvoke<T>(operationId,input,signal):httpInvoke<T>(operationId,input,keepalive,true,signal));
  return reply;
 }

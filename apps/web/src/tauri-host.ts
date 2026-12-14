@@ -1,3 +1,4 @@
+import {newReeflatId} from '@reeflat/contracts';
 import {Channel,invoke} from '@tauri-apps/api/core';
 import type {AppearanceMode} from './appearance-mode';
 import type {NativeDialogState,NativeNotification,NativeView,Reply} from './native';
@@ -108,10 +109,16 @@ export async function tauriCall<T=unknown>(action:string,input:unknown={}):Promi
  catch{return {ok:false,code:'unknown'};}
 }
 
-export async function tauriInvoke<T>(operationId:string,input:unknown):Promise<Reply<T>>{
+export async function tauriInvoke<T>(operationId:string,input:unknown,signal?:AbortSignal):Promise<Reply<T>>{
+ const abort=operationId==='platform.search.query'?signal:undefined;
+ if(abort?.aborted)return {ok:false,code:'cancelled'};
+ const id=operationId==='platform.search.query'?newReeflatId():undefined;
+ const cancel=()=>{void tauriCall('broker.cancel',{id}).catch(()=>{});};
  const surfaceId=input&&typeof input==='object'&&'surfaceId' in input&&typeof input.surfaceId==='string'?input.surfaceId:undefined;
  const generation=surfaceId?generations.get(surfaceId):undefined;
- const reply=await tauriCall<T>('broker',{operationId,input,generation});
+ const work=tauriCall<T>('broker',{operationId,input,generation,id});
+ abort?.addEventListener('abort',cancel,{once:true});
+ const reply=await work.finally(()=>abort?.removeEventListener('abort',cancel));
  if(reply.ok&&operationId==='platform.views.open'){
   const view=reply.result as NativeView;
   generations.set(view.surfaceId,view.generation);

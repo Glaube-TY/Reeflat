@@ -304,6 +304,9 @@ func (s *Service) invoke(parent context.Context, key string, input json.RawMessa
 				if !knownServiceCode(code) {
 					return nil, ErrExecution
 				}
+				if parent.Err() != nil && contract.IsReadOnly(parent) && !mayWrite {
+					return nil, &OperationError{"cancelled"}
+				}
 				return nil, &OperationError{code}
 			}
 			if snapshot.Completed.Result == nil {
@@ -340,7 +343,9 @@ func (s *Service) invoke(parent context.Context, key string, input json.RawMessa
 		}
 		for _, request := range snapshot.Requests {
 			reply := HostReply{Code: "plugin_outcome_unknown"}
-			if !outcomeUnknown {
+			if !outcomeUnknown && parent.Err() != nil && contract.IsReadOnly(parent) {
+				reply.Code = "cancelled"
+			} else if !outcomeUnknown {
 				var written bool
 				reply, written, err = s.callHost(ctx, request.Method, []byte(request.Input))
 				mayWrite = mayWrite || written
@@ -488,5 +493,5 @@ func DecodeServiceValue(source []byte) (any, error) {
 	return value.Value, nil
 }
 func knownServiceCode(code string) bool {
-	return slices.Contains([]string{"invalid_argument", "not_found", "conflict", "forbidden", "capability_unavailable", "body_too_large", "plugin_storage_quota_exceeded", "plugin_index_not_ready", "plugin_ui_unavailable", "plugin_outcome_unknown", "unknown", "external_change", "protected_input_quota_exceeded", "grant_limit", "system_action_pending"}, code)
+	return slices.Contains([]string{"cancelled", "invalid_argument", "not_found", "conflict", "forbidden", "capability_unavailable", "body_too_large", "plugin_storage_quota_exceeded", "plugin_index_not_ready", "plugin_ui_unavailable", "plugin_outcome_unknown", "unknown", "external_change", "protected_input_quota_exceeded", "grant_limit", "system_action_pending"}, code)
 }

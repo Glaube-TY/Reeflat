@@ -176,6 +176,9 @@ func (h *Host) searchCursor(ctx context.Context, query searchQuery, cursor strin
 
 func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage) (any, error) {
 	return func(ctx context.Context, input json.RawMessage) (any, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		query, err := decodeSearchQuery(input, resolve)
 		if err != nil {
 			return nil, err
@@ -213,7 +216,13 @@ func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage
 			return nil, err
 		}
 		scope := broker.WithCurrent(broker.WithSearchQuery(ctx, entity.Binding), current)
+		if err := current(ctx); err != nil {
+			return nil, err
+		}
 		result, err := b.invoke(scope, source.ReadOperation, encoded)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -228,6 +237,9 @@ func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage
 			return nil, storage.ErrConflict
 		}
 		if len(versions) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if err := b.session.VerifySearchEntities(ctx, entity.Key, versions); err != nil {
 				return nil, err
 			}

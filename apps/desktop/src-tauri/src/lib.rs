@@ -195,7 +195,7 @@ impl Workspace {
         );
     }
 
-    async fn broker(&self, request: &Value) -> Value {
+    async fn broker(&self, window_key: &str, request: &Value) -> Value {
         let Some(operation) = request["operationId"]
             .as_str()
             .filter(|name| !name.is_empty() && name.len() <= 128)
@@ -228,7 +228,15 @@ impl Workspace {
         if operation == "platform.views.close" {
             self.clear_view(surface.unwrap());
         }
-        let mut reply = self.kernel.invoke(operation, input.clone()).await;
+        let search = if operation == "platform.search.query" {
+            request["id"].as_str().map(|id| (window_key, id))
+        } else {
+            None
+        };
+        let mut reply = self
+            .kernel
+            .invoke_owned(operation, input.clone(), search)
+            .await;
         if reply["ok"] == true {
             if operation == "platform.events.subscribe" {
                 if let Some(id) = reply["result"]["subscriptionId"].as_str() {
@@ -690,7 +698,11 @@ async fn host_call(
         (!polling).then_some(admission)
     };
     let reply = match action.as_str() {
-        "broker" => scope.broker(&input).await,
+        "broker" => scope.broker(&window_key, &input).await,
+        "broker.cancel" => match input["id"].as_str() {
+            Some(id) if scope.kernel.cancel_search(&window_key, id) => json!({"ok":true}),
+            _ => rejected("invalid_argument"),
+        },
         "broker.observed" => match input["delivery"].as_str() {
             Some(delivery) => scope.observe(delivery).await,
             None => rejected("invalid_argument"),

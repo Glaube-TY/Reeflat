@@ -92,6 +92,7 @@ struct Gate {
     accepting: bool,
     writes: Option<SyncSender<Vec<u8>>>,
     outstanding: HashMap<String, Option<oneshot::Sender<Value>>>,
+    search_owners: HashMap<String, String>,
     claims: HashMap<String, oneshot::Sender<Value>>,
     native: Option<mpsc::Sender<Value>>,
     worker: bool,
@@ -112,6 +113,7 @@ impl PipeState {
         gate.writes.take();
         gate.native.take();
         gate.claims.clear();
+        gate.search_owners.clear();
         for (id, waiting) in gate.outstanding.drain() {
             if let Some(waiting) = waiting {
                 let _ = waiting.send(failure(&id, "unknown"));
@@ -190,6 +192,7 @@ impl PipeState {
                     .is_some_and(|id| Uuid::parse_str(id).is_ok());
             return true;
         }
+        gate.search_owners.remove(id);
         if let Some(Some(waiting)) = gate.outstanding.remove(id) {
             let _ = waiting.send(reply);
         }
@@ -201,6 +204,19 @@ impl PipeState {
 }
 
 impl Gate {
+    fn cancel_search(&mut self, owner: Option<&str>, id: &str) -> bool {
+        if self
+            .search_owners
+            .get(id)
+            .is_some_and(|key| owner.is_none_or(|owner| owner == key))
+            && self.send(&json!({"format":1,"brokerCancel":{"id":id}}))
+        {
+            self.search_owners.remove(id);
+            return true;
+        }
+        false
+    }
+
     fn send(&self, message: &Value) -> bool {
         self.writes.as_ref().is_some_and(|writes| {
             encode(message, FRAME_LIMIT).is_ok_and(|frame| writes.try_send(frame).is_ok())
@@ -220,6 +236,8 @@ impl Drop for Waiting<'_> {
             waiting.take();
             if gate.worker {
                 gate.send(&json!({"format":1,"workerCancel":{"id":self.id}}));
+            } else {
+                gate.cancel_search(None, &self.id);
             }
         }
     }
@@ -239,13 +257,14 @@ impl Sidecar {
             stdout,
             mut stderr,
         } = windows_child::spawn(executable, arguments)?;
-        let (write, frames) = sync_channel::<Vec<u8>>(CALL_LIMIT + 1);
+        let (write, frames) = sync_channel::<Vec<u8>>(2 * CALL_LIMIT + 1);
         let (native, calls) = mpsc::channel(32);
         let state = Arc::new(PipeState {
             gate: Mutex::new(Gate {
                 accepting: true,
                 writes: Some(write),
                 outstanding: HashMap::new(),
+                search_owners: HashMap::new(),
                 claims: HashMap::new(),
                 native: Some(native),
                 worker: arguments.contains(&OsStr::new("--system-worker")),
@@ -336,8 +355,36 @@ impl Sidecar {
         failure(id, "plugin_outcome_unknown")
     }
 
+    pub fn cancel_search(&self, owner: &str, id: &str) -> bool {
+        self.state
+            .gate
+            .lock()
+            .unwrap()
+            .cancel_search(Some(owner), id)
+    }
+
     pub async fn invoke(&self, operation: &str, input: Value) -> Value {
-        let id = Uuid::new_v4().to_string();
+        self.invoke_owned(operation, input, None).await
+    }
+
+    pub async fn invoke_owned(
+        &self,
+        operation: &str,
+        input: Value,
+        search: Option<(&str, &str)>,
+    ) -> Value {
+        let id = match search {
+            Some((_, id))
+                if operation == "platform.search.query"
+                    && Uuid::parse_str(id).is_ok_and(|uuid| {
+                        uuid.get_version_num() == 7 && uuid.to_string() == id
+                    }) =>
+            {
+                id.to_owned()
+            }
+            Some(_) => return failure("", "invalid_argument"),
+            None => Uuid::new_v4().to_string(),
+        };
         let limit = match operation {
             "platform.plugins.inspect" | "platform.plugins.install" => PACKAGE_FRAME_LIMIT,
             _ => FRAME_LIMIT,
@@ -349,7 +396,10 @@ impl Sidecar {
         let (waiting, response) = oneshot::channel();
         {
             let mut gate = self.state.gate.lock().unwrap();
-            if !gate.accepting || gate.outstanding.len() >= CALL_LIMIT {
+            if !gate.accepting
+                || gate.outstanding.len() >= CALL_LIMIT
+                || gate.outstanding.contains_key(&id)
+            {
                 return failure(&id, "capability_unavailable");
             }
             if !gate
@@ -358,6 +408,9 @@ impl Sidecar {
                 .is_some_and(|writes| writes.try_send(frame).is_ok())
             {
                 return failure(&id, "capability_unavailable");
+            }
+            if let Some((owner, _)) = search {
+                gate.search_owners.insert(id.clone(), owner.to_owned());
             }
             gate.outstanding.insert(id.clone(), Some(waiting));
         }

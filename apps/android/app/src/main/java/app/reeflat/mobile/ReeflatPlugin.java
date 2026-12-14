@@ -29,6 +29,8 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -93,6 +95,7 @@ public class ReeflatPlugin extends Plugin {
     }
 
     private void acquire() {
+        cancelSearches();
         lease = coordinator.acquire(() -> {
             File installation = getContext().getFilesDir().getCanonicalFile();
             File root = new File(installation, "reeflat-root");
@@ -143,12 +146,90 @@ public class ReeflatPlugin extends Plugin {
         } catch (RejectedExecutionException error) { call.reject("limit_exceeded"); }
     }
 
+    private final ConcurrentHashMap<String, Search> searches = new ConcurrentHashMap<>();
+
+    private final class Search implements Reply {
+        private final String id;
+        private final PluginCall call;
+        private final CompletableFuture<Host> ready = lease.ready;
+        private final FutureTask<Void> task;
+        private Host owner;
+
+        Search(String id, String request, PluginCall call) {
+            this.id = id;
+            this.call = call;
+            task = new FutureTask<>(() -> {
+                try {
+                    Host host = ready.get();
+                    synchronized (this) {
+                        if (searches.get(id) != this) return;
+                        if (closed || lease.ready != ready) {
+                            cancel();
+                            return;
+                        }
+                        owner = host;
+                        host.dispatch(request, this);
+                    }
+                } catch (Exception error) {
+                    if (searches.remove(id, this)) call.reject("capability_unavailable");
+                }
+            }, null);
+        }
+
+        synchronized boolean cancel() {
+            if (searches.get(id) != this) return false;
+            if (owner != null) return owner.cancel(id);
+            task.cancel(false);
+            executor.remove(task);
+            resolve("{\"ok\":false,\"code\":\"cancelled\"}");
+            return true;
+        }
+
+        @Override public void resolve(String response) {
+            if (!searches.remove(id, this) || closed || lease.ready != ready) return;
+            JSObject result = new JSObject();
+            result.put("response", response);
+            call.resolve(result);
+        }
+    }
+
+    @PluginMethod public void cancel(PluginCall call) {
+        Search search = searches.get(call.getString("id", ""));
+        JSObject result = new JSObject();
+        result.put("cancelled", search != null && search.ready == lease.ready && search.cancel());
+        call.resolve(result);
+    }
+
+    private void cancelSearches() {
+        for (Search search : searches.values()) search.cancel();
+    }
+
     @PluginMethod public void invoke(PluginCall call) {
         String request = call.getString("request");
         if (request == null || request.getBytes(StandardCharsets.UTF_8).length > 6 * 1024 * 1024) {
             call.reject("invalid_argument"); return;
         }
         if (closed) { call.reject("capability_unavailable"); return; }
+        if (request.contains("platform.search.query")) {
+            try {
+                JSONObject envelope = new JSONObject(request);
+                if ("platform.search.query".equals(envelope.optString("operationId"))) {
+                    String id = envelope.getString("id");
+                    Search search = new Search(id, request, call);
+                    if (id.length() != 36 || searches.putIfAbsent(id, search) != null) {
+                        call.reject("invalid_argument"); return;
+                    }
+                    try {
+                        executor.execute(search.task);
+                    } catch (RejectedExecutionException error) {
+                        if (searches.remove(id, search)) call.reject("capability_unavailable");
+                    }
+                    return;
+                }
+            } catch (org.json.JSONException error) {
+                call.reject("invalid_argument"); return;
+            }
+        }
         CompletableFuture<Host> ready = lease.ready;
         try {
             executor.execute(() -> {
@@ -609,6 +690,7 @@ public class ReeflatPlugin extends Plugin {
 
     @Override protected void handleOnDestroy() {
         closed = true;
+        cancelSearches();
         executor.shutdownNow();
         preferencesExecutor.shutdownNow();
         if (lease != null) lease.retire();

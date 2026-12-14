@@ -1090,6 +1090,7 @@
   "search.noMatches": "没有找到匹配项",
   "search.loading": "正在搜索…",
   "search.more": "查看更多",
+  "search.continue": "继续查找",
   "search.failed": "暂时无法搜索",
   "search.unavailable": "内容已变更或不可用，请重新搜索。",
   "search.empty": "暂无可用组件",

@@ -1,11 +1,13 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Glaube-TY/Reeflat/kernel/account"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -44,6 +46,46 @@ type Request struct {
 	ID          string          "json:\"id\""
 	OperationID string          "json:\"operationId\""
 	Input       json.RawMessage "json:\"input\""
+}
+
+type SearchCalls struct {
+	mu     sync.Mutex
+	active map[string]context.CancelFunc
+}
+
+func (calls *SearchCalls) Begin(ctx context.Context, packet []byte) (context.Context, func(), string) {
+	var request Request
+	if len(packet) > 2*1024*1024 || !bytes.Contains(packet, []byte("platform.search.query")) ||
+		contract.Decode(packet, &request) != nil || request.OperationID != "platform.search.query" || request.Format != 1 {
+		return ctx, func() {}, ""
+	}
+	calls.mu.Lock()
+	defer calls.mu.Unlock()
+	if ctx == nil || !contract.IsID(request.ID) || len(calls.active) >= 32 || calls.active[request.ID] != nil {
+		return nil, nil, request.ID
+	}
+	if calls.active == nil {
+		calls.active = make(map[string]context.CancelFunc)
+	}
+	next, cancel := context.WithCancel(ctx)
+	calls.active[request.ID] = cancel
+	return next, func() {
+		calls.mu.Lock()
+		delete(calls.active, request.ID)
+		calls.mu.Unlock()
+		cancel()
+	}, request.ID
+}
+
+func (calls *SearchCalls) Cancel(id string) bool {
+	calls.mu.Lock()
+	cancel := calls.active[id]
+	calls.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
 }
 
 type Response struct {
@@ -97,6 +139,9 @@ func (b *Broker) Handle(ctx context.Context, source []byte) (response Response) 
 		return Response{ID: request.ID, OK: true, Result: b.Discover(ctx)}
 	}
 	result, err := b.Invoke(ctx, request.OperationID, request.Input)
+	if request.OperationID == "platform.search.query" && ctx.Err() == context.Canceled {
+		return Response{ID: request.ID, Code: "cancelled"}
+	}
 	response = Response{ID: request.ID, OK: err == nil, Result: result}
 	if err != nil {
 		response.Code = ErrorCode(err)
@@ -149,7 +194,7 @@ func ErrorCode(err error) string {
 		case "invalid_relay_configuration", "relay_object_store_unavailable", "relay_key_unlock_failed", "relay_object_integrity", "relay_prefix_occupied", "peer_root_not_empty", "peer_unreachable",
 			"peer_entitlement_refresh_required", "peer_access_denied", "peer_stream_fork", "peer_waiting_dependency", "sync_switch_pending", "sync_switch_unsettled":
 			return code
-		case "invalid_argument", "capability_unavailable", "not_found", "conflict", "forbidden", "body_too_large", "plugin_outcome_unknown", "execution_failed", "execution_limit", "plugin_storage_quota_exceeded", "agent_model_unavailable", "plugin_busy", "plugin_index_not_ready", "plugin_ui_unavailable", "protected_input_quota_exceeded", "grant_limit", "system_action_pending",
+		case "cancelled", "invalid_argument", "capability_unavailable", "not_found", "conflict", "forbidden", "body_too_large", "plugin_outcome_unknown", "execution_failed", "execution_limit", "plugin_storage_quota_exceeded", "agent_model_unavailable", "plugin_busy", "plugin_index_not_ready", "plugin_ui_unavailable", "protected_input_quota_exceeded", "grant_limit", "system_action_pending",
 			"port_unavailable", "hub_device_unavailable", "hub_unreachable", "hub_error", "hub_invalid_response", "hub_protocol_required", "identity_mismatch", "agent_approval_unavailable", "agent_context_limit", "agent_reference_unavailable", "agent_note_reference_target_mismatch",
 			"agent_approval_pending", "agent_loop_detected", "tool_timeout", "model_first_response_timeout", "model_stream_idle", "model_request_timeout", "model_stream_interrupted", "model_invalid_response", "model_output_incomplete", "model_rate_limited", "model_provider_failed", "model_authorization_failed", "model_connection_failed":
 			return code
@@ -159,6 +204,9 @@ func ErrorCode(err error) string {
 		if errors.Is(err, candidate) {
 			return candidate.Error()
 		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return "cancelled"
 	}
 	return "internal_error"
 }
