@@ -41,7 +41,12 @@
  flex:0 1 auto;inline-size:auto;min-inline-size:min(44%,13rem);max-inline-size:min(100%,22rem);
  margin-inline-start:auto;background-color:var(--rf-surface-soft);
 }
-[data-rf-part=diagnostic-preview]{display:block;inline-size:100%;margin-block:var(--rf-space)}
+[data-rf-ui=dialog-body] > h3:has(+ [data-rf-part=diagnostic-preview]){margin:0;font-size:var(--rf-type-size-heading)}
+[data-rf-part=diagnostic-preview]{
+ max-inline-size:100%;max-block-size:min(55dvh,24rem);overflow:auto;white-space:pre;
+ margin-block:calc(var(--rf-space) * 3);user-select:text;
+ font-family:Consolas,var(--rf-type-code-font-family);font-size:var(--rf-type-size-label);line-height:1.6;
+}
 [data-rf-part=about-content]{
  display:grid;gap:calc(var(--rf-space) * 5);max-inline-size:38rem;margin-inline:auto;overflow-wrap:anywhere;
 }
@@ -70,6 +75,7 @@ button[data-update-available]::after{position:absolute;inset-block-start:var(--r
 [data-rf-part=update-options] label{white-space:nowrap}
 [data-rf-part=update-options] select{inline-size:auto;max-inline-size:100%}
 [data-rf-part=update-options] > [data-rf-part=mobile-setting-choice]{inline-size:100%}
+[data-rf-part=update-options] > [data-rf-part=mobile-setting-choice] > button{padding-inline:calc(var(--rf-space) * 2)}
 [data-rf-part=update-options] button,[data-rf-part=mobile-settings-content] [data-rf-part=about-content] button{min-block-size:44px}
 [data-rf-part=update-hint]{color:var(--rf-text-muted)}
 [data-rf-part=update-notes]{max-block-size:12em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}

@@ -228,7 +228,7 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
    </header>
    {version&&<p data-rf-part="about-version"><span>{translate(locale,'settings.softwareVersion')} {version}</span>{preview&&<span data-rf-ui="badge" data-rf-size="sm">{translate(locale,'settings.releasePreview')}</span>}</p>}
    {tauriHost||mobileHost?snapshot?<UpdateControls locale={locale} snapshot={snapshot}/>:<p role="status">{translate(locale,'settings.updateUnavailable')}</p>:<>
-    {rows?.filter(([key])=>key==='settings.buildCommit'||key==='settings.kernelVersion').map(([key,value])=><p key={key}>{translate(locale,key)} {value}</p>)}
+    {rows?.filter(([key])=>key==='settings.buildCommit'||key==='settings.kernelVersion').map(([key,value])=><p key={key} data-rf-part="about-version">{translate(locale,key)} {value}</p>)}
     <UpdateDetails locale={locale}/>
    </>}
   </section>
@@ -252,10 +252,13 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
    {failed&&<p role="alert">{translate(locale,'settings.diagnosticsUnavailable')}</p>}
    <div data-rf-part="settings-actions">
     <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
-    <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} options={{initialFocus:'textarea'}} content={<>
-     <textarea data-rf-part="diagnostic-preview" rows={10} readOnly value={summary} aria-label={translate(locale,'settings.previewDiagnostics')}/>
-     <button type="button" onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
-     <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
+    <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} options={{initialFocus:'h3'}} content={()=> <>
+     <h3 tabIndex={-1}>{translate(locale,'settings.previewDiagnostics')}</h3>
+     <pre data-rf-part="diagnostic-preview" tabIndex={0} aria-label={translate(locale,'settings.previewDiagnostics')}>{summary}</pre>
+     <div data-rf-part="settings-actions">
+      <button type="button" onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
+      <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
+     </div>
     </>}>{translate(locale,'settings.previewDiagnostics')}</DialogTrigger>
     {openLogs&&<button type="button" onClick={()=>void openLogs().then(reply=>{if(!reply.ok)throw Error('logs_unavailable');}).catch(()=>notify(translate(locale,'settings.openLogsFailed'),{tone:'error',key:'open-logs'}))}>{translate(locale,'settings.openLogsFolder')}</button>}
    </div>
