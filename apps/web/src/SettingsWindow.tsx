@@ -1,4 +1,6 @@
 import {translate} from '../../../packages/i18n/messages.mts';
+import {useUpdate} from './updates';
+import {hasUpdate} from './update-state';
 import {useLayoutEffect,useRef,useState,type KeyboardEvent,type ReactNode} from 'react';
 import {useLayer} from './overlays';
 import {createPortal} from 'react-dom';
@@ -28,6 +30,7 @@ function revealTab(list:HTMLDivElement,selected:Element,compact:boolean){
 }
 
 export function SettingsWindow({open,locale,tab,onTabChange,onClose,feedback,children}:{open:boolean;locale:'zh'|'en';tab:SettingsTab;onTabChange:(tab:SettingsTab)=>void;onClose:()=>void;feedback:ReactNode;children:ReactNode}){
+ const updateAvailable=hasUpdate(useUpdate());
  const root=useRef<HTMLDialogElement>(null),[compact,setCompact]=useState(false),zh=locale==='zh';
  const tabList=useRef<HTMLDivElement>(null);
  useLayoutEffect(()=>{
@@ -54,7 +57,7 @@ export function SettingsWindow({open,locale,tab,onTabChange,onClose,feedback,chi
  };
  return createPortal(<dialog ref={root} id="settings-window" data-rf-ui="dialog" data-rf-part="settings" data-compact={compact} aria-label={translate(zh, "settings.settings")}>
   <div ref={tabList} role="tablist" aria-label={translate(zh, "settings.settingsCategories")} aria-orientation={compact?'horizontal':'vertical'} data-rf-part="settings-tabs" onKeyDown={tabKey}>
-   {settingsTabs.map(item=><button type="button" key={item.key} role="tab" id={'settings-tab-'+item.key} aria-controls={'settings-page-'+item.key} aria-selected={tab===item.key} tabIndex={tab===item.key?0:-1} onClick={()=>onTabChange(item.key)}><Icon name={item.icon}/><span>{translate(locale, item.label)}</span></button>)}
+   {settingsTabs.map(item=><button type="button" key={item.key} role="tab" id={'settings-tab-'+item.key} aria-controls={'settings-page-'+item.key} aria-selected={tab===item.key} tabIndex={tab===item.key?0:-1} onClick={()=>onTabChange(item.key)}><Icon name={item.icon}/><span>{translate(locale, item.label)}{item.key==='about'&&updateAvailable&&<span data-rf-part="update-dot" role="img" aria-label={translate(locale,'settings.updateBadge')}/>}</span></button>)}
    {!compact&&<SidebarResizeHandle name="settings-nav" label={translate(zh, "settings.resizeSettingsSidebar")} min={120} max={360}/>}
   </div>
   <div data-rf-part="settings-body">

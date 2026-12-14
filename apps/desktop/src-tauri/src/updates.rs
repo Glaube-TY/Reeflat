@@ -19,6 +19,42 @@ const RELEASES: &str = "https://github.com/Glaube-TY/Reeflat/releases";
 const MIRROR: &str = "https://dl.reeflat.cn/releases";
 const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
 
+mod diagnostics;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn edition() -> &'static str {
+    if crate::app_id() == crate::DEV_APP_ID {
+        "development"
+    } else if native::installed() {
+        "installed"
+    } else {
+        "portable"
+    }
+}
+
+fn due(prefs: &Value, stamp: u64, started: bool) -> bool {
+    let Some(channel) = prefs["channel"].as_str() else {
+        return false;
+    };
+    if stamp < prefs["backoffUntil"][channel].as_u64().unwrap_or(u64::MAX) {
+        return false;
+    }
+    let days = match prefs["frequency"].as_str() {
+        Some("startup") => return !started,
+        Some("daily") => 1,
+        Some("weekly") => 7,
+        _ => return false,
+    };
+    let last = prefs["lastCheckedAt"][channel].as_u64().unwrap_or(u64::MAX);
+    last == 0 || stamp.saturating_sub(last) >= days * 86400000
+}
+
 struct Pending {
     update: Update,
     channel: String,
@@ -35,9 +71,37 @@ pub struct Updates {
     draining: AtomicBool,
     restart_required: AtomicBool,
     diagnostic: std::sync::Mutex<Value>,
+    state: std::sync::Mutex<Value>,
+    logs: std::sync::Mutex<()>,
+    started: AtomicBool,
+    failures: std::sync::Mutex<[u8; 2]>,
 }
 
 impl Updates {
+    fn snapshot(&self) -> Value {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn advance(&self, mut next: Value) -> Value {
+        let mut state = self.state.lock().unwrap();
+        next["sequence"] = json!(state["sequence"].as_u64().unwrap_or(0) + 1);
+        *state = next.clone();
+        next
+    }
+
+    fn publish(&self, host: &Host, next: Value) -> Value {
+        let state = self.advance(next);
+        host.publish("updates", state.clone());
+        state
+    }
+
+    fn next_failures(&self, channel: &str, failed: bool) -> u8 {
+        let mut failures = self.failures.lock().unwrap();
+        let count = &mut failures[usize::from(channel == "preview")];
+        *count = if failed { (*count + 1).min(4) } else { 0 };
+        *count
+    }
+
     pub fn diagnostic(&self) -> Value {
         self.diagnostic.lock().unwrap().clone()
     }
@@ -185,27 +249,182 @@ pub async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Value {
-    let app = window.app_handle();
-    let installed = native::installed();
     if action == "update.open" {
         return open_product_link(window, "releases");
     }
-    let Ok(mut pending) = host.updates.pending.try_lock() else {
+    let updates = &host.updates;
+    let logs = host.installation.profile.join("logs");
+    if action == "update.logs" {
+        let _lock = updates.logs.lock().unwrap();
+        return accepted(
+            json!({"text":diagnostics::journal(&logs,now(),None).unwrap_or_default()}),
+        );
+    }
+    if action == "update.snapshot" && !updates.snapshot().is_null() {
+        return accepted(updates.snapshot());
+    }
+    let Ok(mut pending) = updates.pending.try_lock() else {
         return rejected("busy");
     };
-    if host.updates.restart_required.load(Ordering::Acquire) {
+    if updates.snapshot().is_null() || action == "update.configure" {
+        let configuring = action == "update.configure";
+        let prefs = if configuring {
+            host.index
+                .invoke(
+                    "platform.application.update-preferences.configure",
+                    input.clone(),
+                )
+                .await
+        } else {
+            host.index
+                .invoke("platform.application.update-preferences.read", json!({}))
+                .await
+        };
+        if prefs["ok"] != true {
+            return prefs;
+        }
+        let mut state = updates.snapshot();
+        if state["channel"] != prefs["result"]["channel"] {
+            pending.take();
+            state = json!({"phase":"idle","taskId":uuid::Uuid::new_v4().to_string(),"edition":edition(),"channel":prefs["result"]["channel"]});
+        }
+        state["preferences"] = prefs["result"].clone();
+        updates.publish(host, state);
+    }
+    let mut state = updates.snapshot();
+    if matches!(action, "update.snapshot" | "update.configure") {
+        return accepted(state);
+    }
+    if updates.restart_required.load(Ordering::Acquire) {
         return rejected("update_shutdown_failed");
     }
+    let automatic = action == "update.auto";
+    let checking = automatic || action == "update.check";
+    let channel = state["channel"].as_str().unwrap().to_owned();
+    if checking {
+        if automatic
+            && (state["phase"] == "ready"
+                || !due(
+                    &state["preferences"],
+                    now(),
+                    updates.started.load(Ordering::Acquire),
+                ))
+        {
+            return accepted(state);
+        }
+        updates.started.store(true, Ordering::Release);
+        state["offer"] = Value::Null;
+        state["taskId"] = json!(uuid::Uuid::new_v4().to_string());
+        state["phase"] = json!("checking");
+    } else {
+        if !native::installed() || state["edition"] != "installed" {
+            return rejected("capability_unavailable");
+        }
+        if input["version"] != state["offer"]["version"]
+            || input["channel"] != channel
+            || input["taskId"] != state["taskId"]
+            || state["offer"].is_null()
+        {
+            return rejected("update_unavailable");
+        }
+        state["phase"] = match action {
+            "update.download" if state["phase"] == "available" || state["phase"] == "failed" => {
+                json!("downloading")
+            }
+            "update.install" if state["phase"] == "ready" => json!("installing"),
+            _ => return rejected("busy"),
+        }
+    }
+    state["code"] = Value::Null;
+    updates.publish(host, state.clone());
+    let started = std::time::Instant::now();
+    let reply = perform(
+        host,
+        window,
+        if checking { "update.check" } else { action },
+        input,
+        &channel,
+        &mut pending,
+    )
+    .await;
+    let result = &reply["result"];
+    let phase = if reply["ok"] != true {
+        if updates.restart_required.load(Ordering::Acquire) {
+            "restart_required"
+        } else {
+            "failed"
+        }
+    } else if checking {
+        result["state"]
+            .as_str()
+            .unwrap_or(if result["version"].is_string() {
+                "available"
+            } else {
+                "current"
+            })
+    } else if action == "update.download" {
+        "ready"
+    } else {
+        "handoff"
+    };
+    state["phase"] = json!(phase);
+    state["code"] = if phase == "unavailable" {
+        json!("update_unavailable")
+    } else {
+        reply["code"].clone()
+    };
+    if checking {
+        state["diagnostic"] = updates.diagnostic();
+        if let Some(candidate) = pending.as_ref() {
+            let raw = &candidate.update.raw_json;
+            state["offer"] = json!({"channel":channel,"version":candidate.update.version,"source":candidate.source,"installable":edition()=="installed","size":candidate.size,"notes":raw["notes"].as_str().unwrap_or(""),"pubDate":raw["pub_date"]});
+        }
+        let failed = matches!(phase, "failed" | "unavailable");
+        if !failed || automatic {
+            let count = updates.next_failures(&channel, failed);
+            let saved = host
+                .index
+                .invoke(
+                    "platform.application.update-preferences.record",
+                    json!({"channel":channel,"failures":count}),
+                )
+                .await;
+            if saved["ok"] == true {
+                state["preferences"] = saved["result"].clone()
+            } else {
+                state["code"] = json!("update_unavailable")
+            }
+        }
+    }
+    let route = &state["diagnostic"];
+    let mut record = json!({"ts":now(),"attemptId":&uuid::Uuid::new_v4().simple().to_string()[..12],
+      "platform":"windows","edition":edition(),"channel":channel,"currentVersion":window.app_handle().package_info().version.to_string(),
+      "event":if checking{"check"}else if action=="update.download"{"download"}else{"install"},
+      "source":route["source"].as_str().filter(|v|!v.is_empty()).unwrap_or("none"),
+      "route":route["route"].as_str().filter(|v|!v.is_empty()).unwrap_or("none"),
+      "stage":phase,"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":match started.elapsed().as_millis(){0..500=>"<500ms",500..2000=>"<2s",2000..10000=>"<10s",_=>">=10s"}});
+    if state["offer"]["version"].is_string() {
+        record["targetVersion"] = state["offer"]["version"].clone();
+    }
+    {
+        let _lock = updates.logs.lock().unwrap();
+        let _ = diagnostics::journal(&logs, now(), Some(&record));
+    }
+    accepted(updates.publish(host, state))
+}
+
+async fn perform(
+    host: &Arc<Host>,
+    window: &WebviewWindow,
+    action: &str,
+    input: &Value,
+    channel: &str,
+    pending: &mut Option<Pending>,
+) -> Value {
+    let app = window.app_handle();
+    let installed = edition() == "installed";
     if action == "update.check" {
         pending.take();
-        let channel = match input.get("channel") {
-            None => "stable",
-            Some(value) => match value.as_str() {
-                Some("stable") => "stable",
-                Some("preview") => "preview",
-                _ => return rejected("invalid_argument"),
-            },
-        };
         let reply = host
             .index
             .invoke(
@@ -384,6 +603,36 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_and_ordered_snapshots() {
+        let mut prefs = json!({"channel":"stable","frequency":"daily","lastCheckedAt":{"stable":100},"backoffUntil":{"stable":0}});
+        assert!(!due(&prefs, 86400099, false));
+        assert!(due(&prefs, 86400100, true));
+        prefs["frequency"] = json!("weekly");
+        assert!(!due(&prefs, 86400100, false));
+        prefs["frequency"] = json!("startup");
+        assert!(!due(&prefs, 100, true));
+        assert!(due(&prefs, 100, false));
+        prefs["backoffUntil"]["stable"] = json!(101);
+        assert!(!due(&prefs, 100, false));
+        prefs["frequency"] = json!("manual");
+        assert!(!due(&prefs, 500, false));
+        let updates = Updates::default();
+        let guard = updates.pending.try_lock().unwrap();
+        assert!(updates.pending.try_lock().is_err());
+        let first = updates.advance(json!({"phase":"checking"}));
+        let second = updates.advance(json!({"phase":"available"}));
+        assert_eq!(first["sequence"], 1);
+        assert_eq!(second["sequence"], 2);
+        assert_eq!(updates.snapshot(), second);
+        drop(guard);
+        for expected in [1, 2, 3, 4, 4] {
+            assert_eq!(updates.next_failures("stable", true), expected);
+        }
+        assert_eq!(updates.next_failures("preview", true), 1);
+        assert_eq!(updates.next_failures("stable", false), 0);
+    }
 
     #[test]
     fn restore_signed_windows_release() {

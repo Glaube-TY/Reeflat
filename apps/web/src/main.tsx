@@ -1,4 +1,6 @@
 import {translate} from '../../../packages/i18n/messages.mts';
+import {observeUpdates,useUpdate} from './updates';
+import {hasUpdate} from './update-state';
 import {subscribeEntityChanges} from '../../../sdk/plugin/sync.js';
 import {connectEntityEvents} from './sync-events';
 import {clearPluginAppIconCache} from './PluginAppIcon';
@@ -118,6 +120,7 @@ const SettingsExtensions=mobileShell?MobileExtensions:ExtensionSettings;
 
 function App({space}:{space?:DataSpaceState}) {
  useLayoutEffect(()=>clearPluginAppIconCache,[]);
+ const updateAvailable=hasUpdate(useUpdate());
  const modalOpen=useModalLayer();
  const locale=useLanguage(),languagePreference=useLanguagePreference(),[settings,setSettings]=useState(false),[layoutEditing,setLayoutEditing]=useState(false),[visitedSettings,setVisitedSettings]=useState<ReadonlySet<SettingsTab>>(()=>new Set());
  const [settingsPath,setSettingsPath]=useState<(SettingsTab|null)[]>([mobileShell?null:'general']);
@@ -194,6 +197,7 @@ function App({space}:{space?:DataSpaceState}) {
   });
   return()=>cancelAnimationFrame(frame);
  },[recovering,workbench?.context]);
+ useEffect(()=>{if(workbench&&!recovering)return observeUpdates();},[!!workbench,recovering]);
  const [error,setError]=useState(''),[busy,setBusy]=useState(false),[name,setName]=useState(''),[editing,setEditing]=useState<'create'|'rename'|'remove'>();
  // shortcut: device-local selection/layout intents still need M6 recovery; Shared requests are retained by Go.
  const pending=useRef<WorkspaceAttempt|undefined>(undefined),devicePending=useRef<WorkspaceAttempt|undefined>(undefined),opening=useRef(false),nameInput=useRef<HTMLInputElement>(null);
@@ -1032,7 +1036,7 @@ function App({space}:{space?:DataSpaceState}) {
    {!titlebarActions&&assistantReady&&<div data-rf-part="browser-workspace-tools">{assistantDrawer}</div>}
    {workbench&&<WorkspaceList workspaces={workbench.workspaces} scope={{state:workbench.state,context:workbench.context}} locale={locale} disabled={navigationBlocked} reorderBlocked={blockedScope(workbench.workspaces.map(row=>row.id))} currentId={workspaceId} edit={inlineEditing?{id:editTarget,content:workspaceName}:undefined} onSelect={id=>void selectWorkspace(id)} onReorder={reorderWorkspaces}/>}
    <div data-rf-part="sidebar-footer" role="group" aria-label={translate(zh, "workbench.sidebarTools")}>
-    <button type="button" aria-label={translate(zh, "workbench.settings")} title={translate(zh, "workbench.settings")} aria-haspopup="dialog" aria-controls="settings-window" aria-expanded={settings} onClick={()=>void toggleSettings()}><Icon name="reeflat-settings"/></button>
+    <button type="button" data-update-available={updateAvailable||undefined} aria-label={translate(locale,'workbench.settings')+(updateAvailable?' · '+translate(locale,'settings.updateBadge'):'')} title={translate(zh, "workbench.settings")} aria-haspopup="dialog" aria-controls="settings-window" aria-expanded={settings} onClick={()=>void toggleSettings()}><Icon name="reeflat-settings"/></button>
     <NotificationCenterControl key={workbench?.context} locale={locale} ready={!!workbench} navigate={navigateNotification}/>
     <button type="button" data-rf-part="workspace-create" disabled={navigationBlocked||!workbench} aria-label={translate(zh, "workbench.newWorkspace")} title={translate(zh, "workbench.newWorkspace")} onClick={event=>void openManager('create',undefined,event.currentTarget)}><Icon name="reeflat-add"/></button>
     <button type="button" data-rf-part="sidebar-toggle" disabled={navigationBlocked||!workbench||preferencesBlocked} aria-label={sidebarHidden?(translate(zh, "workbench.pinSidebar")):(translate(zh, "workbench.collapseSidebar"))} title={sidebarHidden?(translate(zh, "workbench.pinSidebar")):(translate(zh, "workbench.collapseSidebar"))} onClick={()=>void toggleSidebar()}><Icon name={sidebarHidden?"reeflat-sidebar-expand":"reeflat-sidebar-collapse"}/></button>

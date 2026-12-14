@@ -118,6 +118,8 @@ func approvedReleaseAsset(raw string) bool {
 func validateRelease(body []byte, channel string) (string, error) {
 	var manifest struct {
 		Version   string `json:"version"`
+		Notes     string `json:"notes"`
+		Published string `json:"pub_date"`
 		Platforms map[string]struct {
 			URL       string `json:"url"`
 			Signature string `json:"signature"`
@@ -138,6 +140,9 @@ func validateRelease(body []byte, channel string) (string, error) {
 		} `json:"reeflat"`
 	}
 	if err := json.Unmarshal(body, &manifest); err != nil {
+		return "", ErrInvalid
+	}
+	if _, err := time.Parse(time.RFC3339, manifest.Published); (manifest.Published != "" && err != nil) || len(manifest.Notes) > 16000 {
 		return "", ErrInvalid
 	}
 	if channel == "" || releaseChannel(manifest.Version) != channel || manifest.Reeflat.Schema != 2 ||

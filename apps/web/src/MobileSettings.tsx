@@ -1,4 +1,6 @@
 import {translate} from '../../../packages/i18n/messages.mts';
+import {useUpdate} from './updates';
+import {hasUpdate} from './update-state';
 import {useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {MobilePage} from '../../../sdk/plugin/page-react';
 import {Icon} from '../../../sdk/plugin/icons-react';
@@ -13,6 +15,7 @@ export function visitSetting(path:Path,target:SettingsTab|null){
 }
 
 export function MobileSettings({open,onOpenChange,onPresenceChange,path,onTabChange,locale,source,beforeClose,feedback,children}:{open:boolean;onOpenChange:(open:boolean)=>void;onPresenceChange:(present:boolean)=>void;path:Path;onTabChange:(tab:SettingsTab|null)=>void;locale:'zh'|'en';source:string;beforeClose:()=>boolean;feedback:ReactNode;children:ReactNode}){
+ const updateAvailable=hasUpdate(useUpdate());
  const tab=path.at(-1),previous=path.at(-2),directory=path[0]===null;
  const [leaving,setLeaving]=useState(false);
  const row=useRef<HTMLButtonElement|null>(null),lastTab=useRef(tab);
@@ -44,7 +47,7 @@ export function MobileSettings({open,onOpenChange,onPresenceChange,path,onTabCha
    {groups.map(group=><ul key={group} data-rf-ui="mobile-settings-group" aria-label={translate(locale, group)}>
     {settingsTabs.filter(item=>item.group===group).map(item=><li key={item.key}>
      <button type="button" data-rf-variant="ghost" onClick={event=>{row.current=event.currentTarget;onTabChange(item.key);}}>
-      <span data-rf-part="mobile-row-icon"><Icon name={item.icon}/></span><span data-rf-part="setting-label">{translate(locale, item.label)}</span><Icon name="reeflat-chevron-right"/>
+      <span data-rf-part="mobile-row-icon"><Icon name={item.icon}/></span><span data-rf-part="setting-label">{translate(locale, item.label)}{item.key==='about'&&updateAvailable&&<span data-rf-part="update-dot" role="img" aria-label={translate(locale,'settings.updateBadge')}/>}</span><Icon name="reeflat-chevron-right"/>
      </button>
     </li>)}
    </ul>)}

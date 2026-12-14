@@ -1,4 +1,6 @@
 import {translate} from '../../../packages/i18n/messages.mts';
+import {useUpdate} from './updates';
+import {hasUpdate} from './update-state';
 import {useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore,type MouseEvent,type ReactNode,type RefObject} from 'react';
 import type {PluginRow} from './native';
 import {BeforePluginStop,PluginPanel,viewIdentity,type MobileEntry} from './PluginManager';
@@ -247,6 +249,7 @@ function HomeRefreshControl({session,locale,enabled,canStart,inputs}:{
 }
 
 export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,catalogFailed,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
+ const updateAvailable=hasUpdate(useUpdate());
  const [trail,setTrail]=useState<Visit[]>([]),[held,setHeld]=useState<string>(),[settingsPresent,setSettingsPresent]=useState(false);
  const [search,setSearch]=useState(false),[dialogTarget,setDialogTarget]=useState(false);
  const openingResult=useRef(false),composing=useRef(false);
@@ -369,7 +372,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
       inputs={{layout:home.layout,records,catalogFailed,refreshSnapshot:home.refreshSnapshot,refresh}}/>
      <div data-rf-part="mobile-home-content">
      <header data-rf-part="mobile-home-toolbar">
-      <button type="button" data-rf-variant="ghost" data-rf-size="icon" data-rf-part="mobile-settings-entry" aria-label={translate(locale,'workbench.settings')} title={translate(locale,'workbench.settings')} onClick={onSettings}><Icon name="reeflat-settings"/></button>
+      <button type="button" data-rf-variant="ghost" data-rf-size="icon" data-rf-part="mobile-settings-entry" data-update-available={updateAvailable||undefined} aria-label={translate(locale,'workbench.settings')+(updateAvailable?' · '+translate(locale,'settings.updateBadge'):'')} title={translate(locale,'workbench.settings')} onClick={onSettings}><Icon name="reeflat-settings"/></button>
       <button type="button" data-rf-variant="ghost" data-rf-part="mobile-home-search" disabled={blocked} onClick={()=>setSearch(true)}>
        <Icon name="reeflat-search"/><span>{translate(locale,'workbench.mobileSearch')}</span>
       </button>

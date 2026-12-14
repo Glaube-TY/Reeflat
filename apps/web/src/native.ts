@@ -18,7 +18,18 @@ export type NetworkProxyMode='auto'|'direct';
 export type ReleaseChannel = 'stable' | 'preview';
 export interface NetworkDiagnostic {purpose:string;channel?:ReleaseChannel;source:string;route:string;stage:string;elapsedMs:number}
 export interface DesktopDiagnostics {version:string;tauri?:string;webview2?:string;system:string;edition?:'development'|'installed'|'portable';network?:NetworkDiagnostic}
-export interface ApplicationUpdate {version?:string|null;channel?:ReleaseChannel;state?:'empty'|'ahead'|'unavailable';installable:boolean;permission?:boolean;unavailable?:boolean;diagnostic?:NetworkDiagnostic}
+export interface UpdatePreferences {
+ state:string;channel:ReleaseChannel;frequency:'manual'|'startup'|'daily'|'weekly';skippedVersion:string;
+ lastCheckedAt:Record<ReleaseChannel,number>;backoffUntil:Record<ReleaseChannel,number>
+}
+export type UpdateChoice=Pick<UpdatePreferences,'channel'|'frequency'|'skippedVersion'|'state'>;
+export interface ApplicationUpdate {
+ taskId:string;sequence:number;channel:ReleaseChannel;edition:'installed'|'portable'|'development'|'release'|'debug';
+ phase:'idle'|'checking'|'available'|'current'|'ahead'|'empty'|'unavailable'|'downloading'|'verifying'|'ready'|'installing'|'handoff'|'failed'|'cancelled'|'restart_required';
+ preferences:UpdatePreferences;diagnostic?:NetworkDiagnostic;code?:string;
+ offer?:{version:string;channel:ReleaseChannel;size:number;notes:string;pubDate?:string;source:'r2'|'github';installable:boolean}
+}
+export type UpdateRequest={action:'snapshot'|'configure'|'auto'|'check'|'download'|'install';preferences?:UpdateChoice;taskId?:string;channel?:ReleaseChannel;version?:string};
 export interface WindowChromeState {title:string;maximized:boolean;fullscreen:boolean;focused:boolean}
 export interface LocalAPIInfo {enabled:boolean;remoteEnabled:boolean;url:string;error:string;port:number}
 export interface DataSpaceState {opening?:'index'|'root';current:{path:string;name:string;spaceId?:string}|null;items:{path:string;spaceId:string;name:string;openedAt:number;savedAt:string;running:boolean;recovery?:boolean}[];error:string|null}

@@ -39,7 +39,7 @@ import java.util.concurrent.TimeUnit;
 public class ReeflatPlugin extends Plugin {
     private final ThreadPoolExecutor executor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32));
     private final ThreadPoolExecutor preferencesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8));
-    private final ThreadPoolExecutor updatesExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1));
+    private volatile boolean updateReady;
     private ReeflatUpdates updates;
     private static final java.util.Map<String, ReeflatHostCoordinator<Host>> spaces = new java.util.concurrent.ConcurrentHashMap<>();
     private ReeflatHostCoordinator<Host> coordinator;
@@ -82,7 +82,8 @@ public class ReeflatPlugin extends Plugin {
 
     @Override public void load() {
         system = new AndroidNetworkProxy(getContext());
-        updates = new ReeflatUpdates(system);
+        updates = ReeflatUpdates.shared(getActivity().getApplication());
+        updates.listeners.add(this);
         reminders = new ReeflatNotifications(getContext(), () -> getActivity().runOnUiThread(() -> {
             if (!closed) notifyListeners("notificationsChanged", new JSObject());
         }));
@@ -459,6 +460,7 @@ public class ReeflatPlugin extends Plugin {
         notifyListeners("systemAppearanceChanged", systemAppearance(getContext().getResources().getConfiguration()));
         applySurfaceAppearance();
         updateBackground(false);
+        if (updateReady) scheduleUpdate(null, "auto");
         ReeflatAlarmScheduler.resume(reminders);
         restoreAlarms();
     }
@@ -502,42 +504,75 @@ public class ReeflatPlugin extends Plugin {
         call.resolve(result);
     }
 
-    @PluginMethod public void applicationUpdate(PluginCall call) {
-        String action = call.getString("action", "");
-        String channel = call.getString("channel", "stable");
-        String version = call.getString("version", "");
-        if (closed) { call.reject("update_unavailable"); return; }
+    void updateChanged(JSObject snapshot) {
+        if (!closed) notifyListeners("updatesChanged", snapshot);
+    }
+
+    boolean updateForeground() {
+        return updateReady && !closed && !background;
+    }
+
+    boolean startInstaller(String channel, String version) throws Exception {
+        Activity activity = getActivity();
+        Intent intent = updates.installation(activity, channel, version);
+        FutureTask<Boolean> start = new FutureTask<>(() -> {
+            if (!updateForeground()) throw new IllegalStateException();
+            activity.startActivity(intent);
+            return Build.VERSION.SDK_INT >= 26 && android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction());
+        });
+        activity.runOnUiThread(start);
+        return start.get();
+    }
+
+    @PluginMethod public void updateLogs(PluginCall call) {
         try {
-            updatesExecutor.execute(() -> {
-                if (closed) { call.reject("update_unavailable"); return; }
-                try {
-                    if ("check".equals(action)) {
-                        call.resolve(updates.check(getContext(), channel));
-                    } else if ("download".equals(action)) {
-                        updates.download(getContext(), channel, version);
-                        call.resolve();
-                    } else if ("install".equals(action)) {
-                        Activity activity = getActivity();
-                        Intent intent = updates.installation(activity, channel, version);
-                        activity.runOnUiThread(() -> {
-                            if (closed) { call.reject("update_unavailable"); return; }
-                            try {
-                                activity.startActivity(intent);
-                                JSObject reply = new JSObject();
-                                reply.put("permission", android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction()));
-                                call.resolve(reply);
-                            } catch (RuntimeException error) {
-                                call.reject("update_unavailable");
-                            }
-                        });
-                    } else {
-                        call.reject("update_unavailable");
-                    }
-                } catch (Exception error) {
-                    call.reject("download".equals(action) ? "update_download_failed" : "update_unavailable");
-                }
+            preferencesExecutor.execute(() -> {
+                JSObject reply = new JSObject();
+                reply.put("text", updates.journal.access(null, System.currentTimeMillis()));
+                call.resolve(reply);
             });
         } catch (RejectedExecutionException error) { call.reject("busy"); }
+    }
+
+    @PluginMethod public void applicationUpdate(PluginCall call) {
+        if (closed) { call.reject("update_unavailable"); return; }
+        String action = call.getString("action", "");
+        if ("snapshot".equals(action) || "configure".equals(action)) {
+            try {
+                preferencesExecutor.execute(() -> {
+                    boolean configure = "configure".equals(action);
+                    if (configure && !updates.busy.compareAndSet(false, true)) { call.reject("busy"); return; }
+                    try {
+                        call.resolve(configure ? updates.configure(call.getObject("preferences")) : updates.snapshot());
+                    } catch (Exception failure) {
+                        call.reject("update_unavailable");
+                    } finally {
+                        if (configure) updates.busy.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException error) { call.reject("busy"); }
+            return;
+        }
+        if ("auto".equals(action)) updateReady = true;
+        scheduleUpdate(call, action);
+    }
+
+    private void scheduleUpdate(PluginCall call, String action) {
+        if (!updates.busy.compareAndSet(false, true)) {
+            if (call != null) call.reject("busy");
+            return;
+        }
+        updates.worker.execute(() -> {
+            try {
+                JSObject result = updates.run(action, call == null ? "" : call.getString("taskId", ""),
+                    call == null ? "" : call.getString("version", ""), this);
+                if (call != null) call.resolve(result);
+            } catch (Exception error) {
+                if (call != null) call.reject("update_unavailable");
+            } finally {
+                updates.busy.set(false);
+            }
+        });
     }
 
     @PluginMethod public void copyApplicationDiagnostics(PluginCall call) {
@@ -694,8 +729,7 @@ public class ReeflatPlugin extends Plugin {
         executor.shutdownNow();
         preferencesExecutor.shutdownNow();
         if (lease != null) lease.retire();
-        updatesExecutor.shutdownNow();
-        if (updates != null) updates.close();
+        if (updates != null) updates.listeners.remove(this);
         if (reminders != null) {
             ReeflatAlarmScheduler.pause(reminders);
             reminders.pause(true);

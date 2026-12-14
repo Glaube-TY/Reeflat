@@ -149,6 +149,15 @@ func serveWorkspaceIndex(directory string) error {
 		}})
 	}
 	definitions = append(definitions, applicationNotificationDefinitions(index.ApplicationSettings)...)
+	for _, action := range []string{"read", "configure", "record"} {
+		domain := "write"
+		if action == "read" {
+			domain = "read"
+		}
+		definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.application.update-preferences." + action, DomainOperationKey: domain}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+			return storage.InstallationUpdatePreferences(ctx, directory, action, input)
+		}})
+	}
 	router := platform.NewNetworkRouter(platform.SystemNetworkProxy())
 	defer router.Close()
 	definitions = append(definitions, applicationNetworkDefinitions(index.ApplicationSettings, router)...)
@@ -237,7 +246,7 @@ func serveWorkspaceIndex(directory string) error {
 		return strings.HasPrefix(op.OperationID, "platform.data-spaces.") || strings.HasPrefix(op.OperationID, "platform.application.window.") ||
 			strings.HasPrefix(op.OperationID, "platform.application.language.") || strings.HasPrefix(op.OperationID, "platform.application.window-geometry.") ||
 			strings.HasPrefix(op.OperationID, "platform.application.appearance-mode.") || strings.HasPrefix(op.OperationID, "platform.application.ui-zoom.") || strings.HasPrefix(op.OperationID, "platform.application.notifications.") ||
-			strings.HasPrefix(op.OperationID, "platform.application.network-proxy.")
+			strings.HasPrefix(op.OperationID, "platform.application.network-proxy.") || strings.HasPrefix(op.OperationID, "platform.application.update-preferences.")
 	})
 	return serve(context.Background(), os.Stdin, os.Stdout, api.Handle)
 }

@@ -2,7 +2,7 @@ import {newReeflatId} from '@reeflat/contracts';
 import {Capacitor,registerPlugin} from '@capacitor/core';
 import {translate,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
 import {layerState,notify} from '../../../sdk/plugin/ui.js';
-import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy,ReleaseChannel} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic,NetworkProxyMode,Reply,NotificationPolicy,UpdateRequest} from './native';
 import {initializeAppearanceMode,type AndroidAppearance} from './appearance-mode';
 import {freezeWindowInput} from './overlays';
 
@@ -21,7 +21,9 @@ const bridge=registerPlugin<AndroidAppearance&{
  openExactAlarmSettings():Promise<void>;
  addListener(event:'notificationsChanged'|'notificationActivate',handler:(value:{token:string})=>void):Promise<{remove():Promise<void>}>;
  applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string;network?:NetworkDiagnostic}>;
- applicationUpdate(input:{action:'check'|'download'|'install';channel:ReleaseChannel;version?:string}):Promise<ApplicationUpdate>;
+ addListener(event:'updatesChanged',handler:(value:ApplicationUpdate)=>void):Promise<{remove():Promise<void>}>;
+ applicationUpdate(input:UpdateRequest):Promise<ApplicationUpdate>;
+ updateLogs():Promise<{text:string}>;
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
  setSurfaceAppearance(input:{rgb:number;light:boolean}):Promise<void>;
  finish():Promise<void>;
@@ -95,12 +97,14 @@ export async function prepareInlineDeparture(){
  const allowed=await (beforeClose?.()??!mobileHost);
  return allowed&&(!mobileHost||!composing&&!surfaceCalls.size);
 }
-export async function mobileApplicationUpdate(action:'check'|'download'|'install',channel:ReleaseChannel,version?:string){
- if(action!=='install')return bridge.applicationUpdate({action,channel,version});
+export const mobileUpdateLogs=()=>bridge.updateLogs();
+export const onMobileUpdate=(listener:(state:ApplicationUpdate)=>void)=>bridge.addListener('updatesChanged',listener);
+export async function mobileApplicationUpdate(input:UpdateRequest){
+ if(input.action!=='install')return bridge.applicationUpdate(input);
  const resume=freezeWindowInput();
  try{
   if(!await prepareInlineDeparture())throw Error('update_drafts_pending');
-  return await bridge.applicationUpdate({action,channel,version});
+  return await bridge.applicationUpdate(input);
  }finally{resume();}
 }
 export async function openMobileLink(uri:string){

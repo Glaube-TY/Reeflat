@@ -12,7 +12,7 @@ final class ReleaseUpdate {
     static final long MAX_APK = 256L * 1024 * 1024;
     private static final Pattern VERSION = Pattern.compile("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-rc\\.([1-9][0-9]{0,8}))?");
 
-    record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy, String notes) {}
+    record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy, String notes, String pubDate) {}
 
     static Offer parse(JSONObject payload, JSONObject diagnostic, String requestedChannel, String packageId,
                        String installedVersion, int installedCode, int sdk, boolean arm64) throws JSONException, IOException {
@@ -34,7 +34,7 @@ final class ReleaseUpdate {
         if (versionCode <= installedCode || !validAsset(version, android.getString("url"), size, sha256)
             || !("github".equals(source) || "r2".equals(source))) throw new IOException();
         return new Offer(version, requestedChannel, (int) versionCode, size, sha256, source,
-            "proxy".equals(diagnostic.optString("route")), payload.opt("notes") instanceof String notes ? notes : "");
+            "proxy".equals(diagnostic.optString("route")), payload.opt("notes") instanceof String notes ? notes : "", payload.optString("pub_date"));
     }
 
     static int compareVersions(String offered, String installed) {

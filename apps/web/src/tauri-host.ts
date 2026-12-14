@@ -94,6 +94,7 @@ function events(){
  return subscription;
 }
 
+export const onDesktopUpdate=(listener:(state:import('./native').ApplicationUpdate)=>void)=>listen('updates',listener);
 function listen<T>(kind:string,listener:(value:T)=>void){
  let subscribers=listeners.get(kind);
  if(!subscribers){subscribers=new Set();listeners.set(kind,subscribers);}

@@ -1,11 +1,14 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useState} from 'react';
 import {translate,type MessageKey,type Language,type LanguagePreference} from '../../../packages/i18n/messages.mts';
-import {copyText,notify} from '../../../sdk/plugin/ui.js';
-import {DialogTrigger,type DialogControl} from '../../../sdk/plugin/dialog-react';
+import {confirm,copyText,notify} from '../../../sdk/plugin/ui.js';
+import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
 import {Icon} from '../../../sdk/plugin/icons-react';
-import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileApplicationUpdate,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
+import {copyMobileApplicationDiagnostics,mobileApplicationDiagnostics,mobileHost,openMobileLink,saveMobileAttachment} from './mobile';
 import {tauriCall,tauriHost} from './tauri-host';
-import type {ApplicationUpdate,NetworkDiagnostic,ReleaseChannel} from './native';
+import type {ApplicationUpdate,NetworkDiagnostic,ReleaseChannel,UpdateChoice,UpdateRequest} from './native';
+import {SettingSelect} from './SettingSelect';
+import {UpdateDetails} from './UpdateDetails';
+import {requestUpdate,updateLogs,useUpdate} from './updates';
 
 type Row=[MessageKey,string];
 const releasePage={target:'releases',label:'settings.releasePage',href:'https://github.com/Glaube-TY/Reeflat/releases'} as const;
@@ -118,61 +121,59 @@ function LicenseIndex({locale}:{locale:Language}){
  </>;
 }
 
-function UpdateControls({locale,onRoute}:{locale:Language;onRoute:(diagnostic:NetworkDiagnostic|undefined)=>void}){
- const [offer,setOffer]=useState<ApplicationUpdate>(),[ready,setReady]=useState(false);
- const [working,setWorking]=useState(false),[status,setStatus]=useState<MessageKey>();
- const confirmation=useRef<DialogControl|null>(null);
- const call=async(action:'check'|'download'|'install',channel:ReleaseChannel,version?:string)=>{
-  if(mobileHost)return mobileApplicationUpdate(action,channel,version);
-  const reply=await tauriCall<ApplicationUpdate>('update.'+action,{channel,version});
-  if(!reply.ok)throw Error(reply.code);
-  return reply.result;
- };
- const run=async(action:'check'|'download'|'install',channel:ReleaseChannel)=>{
-  if(working)return;
+function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationUpdate}){
+ const [working,setWorking]=useState(false),[error,setError]=useState<MessageKey>();
+ const {offer,phase,preferences,channel,taskId,code}=snapshot;
+ const {frequency,state,skippedVersion}=preferences;
+ const disabled=working||['checking','downloading','verifying','installing','restart_required'].includes(phase);
+ const t=(key:MessageKey)=>translate(locale,key);
+ const run=async(request:UpdateRequest)=>{
+  if(disabled)return;
   setWorking(true);
-  setStatus(action==='check'?'settings.updateChecking':action==='download'?'settings.updateDownloading':'settings.updateSaving');
-  if(action==='check'){setOffer(undefined);setReady(false);}
-  try{
-   const reply=await call(action,channel,action==='check'?undefined:offer?.version??undefined);
-   if(action==='check'){
-    setOffer(reply);
-    onRoute(reply?.diagnostic);
-    setStatus(reply?.unavailable?'settings.updateUnavailable':reply?.version?undefined:
-     channel==='preview'?'settings.updateNoPreview':reply?.state==='ahead'?'settings.updateNoNewerStable':
-     reply?.state==='empty'?'settings.updateNoStable':'settings.updateCurrent');
-   }else if(action==='download'){
-    setReady(true);
-    setStatus('settings.updateReady');
-   }else{
-    setStatus(reply?.permission?'settings.updateAllowInstall':undefined);
-   }
-  }catch(error){
-   const code=error instanceof Error?error.message:'';
-   setStatus(code==='update_drafts_pending'||code==='busy'&&action==='install'?'settings.updateDraftsPending':
-    code==='update_shutdown_failed'?'settings.updateRestartRequired':action==='download'?'settings.updateDownloadFailed':'settings.updateUnavailable');
+  setError(undefined);
+  try{await requestUpdate(request);}
+  catch(reason){
+   setError(reason instanceof Error&&reason.message==='update_drafts_pending'?'settings.updateDraftsPending':'settings.updateUnavailable');
+   void requestUpdate({action:'snapshot'}).catch(()=>{});
   }finally{setWorking(false);}
  };
- const open=async()=>{
-  try{await openProductLink(releasePage);}
-  catch{setStatus('settings.productLinkUnavailable');}
+ const change=(choice:Partial<UpdateChoice>)=>void run({action:'configure',preferences:{channel,frequency,skippedVersion,state,...choice}});
+ const chooseChannel=async(value:ReleaseChannel)=>{
+  if(value==='preview'&&!await confirm({label:t('settings.updateChoosePreview'),message:t('settings.updatePreviewRisk'),confirmLabel:t('settings.updateChoosePreview'),cancelLabel:t('settings.updateCancel')}))return;
+  change({channel:value});
  };
- const channel=offer?.channel??'stable',preview=channel==='preview'&&Boolean(offer?.version);
+ const skipped=offer&&offer.version===skippedVersion;
+ const ready=phase==='ready';
+ const status:Partial<Record<ApplicationUpdate['phase'],MessageKey>>={
+  checking:'settings.updateChecking',current:'settings.updateCurrent',ahead:'settings.updateNoNewerStable',
+  empty:channel==='preview'?'settings.updateNoPreview':'settings.updateNoStable',unavailable:'settings.updateUnavailable',
+  downloading:'settings.updateDownloading',verifying:'settings.updateDownloading',installing:'settings.updateSaving',
+  handoff:'settings.updateHandoff',ready:code==='permission'?'settings.updateAllowInstall':'settings.updateReady',
+  failed:code==='update_download_failed'?'settings.updateDownloadFailed':'settings.updateUnavailable',restart_required:'settings.updateRestartRequired'
+ };
+ const message=error??(code==='update_unavailable'?'settings.updateUnavailable':status[phase]);
+ const frequencies={manual:'settings.updateManual',startup:'settings.updateStartup',daily:'settings.updateDaily',weekly:'settings.updateWeekly'} as const;
+ const actionable=offer&&phase!=='handoff'&&phase!=='restart_required';
  return <>
-   <div data-rf-part="settings-actions" data-rf-layout="about-update">
-    <button type="button" data-rf-variant="primary" disabled={working} onClick={()=>void run('check','stable')}>{translate(locale,'settings.checkUpdates')}</button>
-    <button type="button" data-rf-variant="ghost" disabled={working} onClick={()=>void run('check','preview')}>{translate(locale,'settings.checkPreview')}</button>
-    {offer?.version&&!ready&&(preview?<DialogTrigger control={confirmation} disabled={working} label={translate(locale,offer.installable?'settings.downloadPreview':'settings.openReleases')} content={<>
-     <p>{translate(locale,'settings.updatePreviewRisk')}</p>
-     <div data-rf-part="settings-actions"><button type="button" onClick={()=>confirmation.current?.close()}>{translate(locale,'settings.updateCancel')}</button>
-      <button type="button" onClick={()=>{confirmation.current?.close();void (offer.installable?run('download','preview'):open());}}>{translate(locale,offer.installable?'settings.downloadUpdate':'settings.openReleases')}</button></div>
-    </>}/>:
-     <button type="button" disabled={working} onClick={()=>void (offer.installable?run('download','stable'):open())}>{translate(locale,offer.installable?'settings.downloadUpdate':'settings.openReleases')}</button>)}
-    {offer?.version&&offer.installable&&ready&&<button type="button" disabled={working} onClick={()=>void run('install',channel)}>{translate(locale,'settings.saveAndUpdate')}</button>}
+  <div data-rf-part="update-options">
+   <SettingSelect id="update-frequency" label={t('settings.updateFrequency')} value={frequency} disabled={disabled}
+    options={(Object.keys(frequencies) as (keyof typeof frequencies)[]).map(value=>({value,label:t(frequencies[value])}))}
+    onChange={value=>change({frequency:value})}/>
+   <SettingSelect<ReleaseChannel> id="update-channel" label={t('settings.updateChannel')} value={channel} disabled={disabled}
+    options={[{value:'stable',label:t('settings.releaseStable')},{value:'preview',label:t('settings.releasePreview')}]}
+    onChange={value=>void chooseChannel(value)}/>
   </div>
-  {offer?.version&&<p role="status">{translate(locale,preview?'settings.updatePreviewAvailable':'settings.updateAvailable')} {offer.version}</p>}
-  {preview&&<p>{translate(locale,'settings.updatePreviewRisk')}</p>}
-  {status&&<p role="status">{translate(locale,status)}</p>}
+  <UpdateDetails locale={locale} snapshot={snapshot}/>
+  <div data-rf-part="settings-actions" data-rf-layout="about-update">
+   {actionable&&<button type="button" data-rf-variant="primary" disabled={disabled} onClick={()=>offer.installable
+    ?void run({action:ready?'install':'download',taskId,channel,version:offer.version})
+    :void openProductLink(releasePage).catch(()=>setError('settings.productLinkUnavailable'))}>
+    {t(!offer.installable?'settings.openReleases':ready?'settings.saveAndUpdate':'settings.downloadUpdate')}
+   </button>}
+   {!ready&&<button type="button" data-rf-variant={actionable?'ghost':'primary'} disabled={disabled} onClick={()=>void run({action:'check'})}>{t('settings.checkUpdates')}</button>}
+   {actionable&&!ready&&<button type="button" data-rf-variant="ghost" disabled={disabled} onClick={()=>change({skippedVersion:skipped?'':offer.version})}>{t(skipped?'settings.updateUnskip':'settings.updateSkip')}</button>}
+  </div>
+  {message&&<p role="status">{t(message)}</p>}
  </>;
 }
 
@@ -185,8 +186,17 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
  },[]);
  const displayValue=(key:MessageKey,value:string)=>key==='settings.releaseChannel'&&value==='preview'?translate(locale,'settings.releasePreview'):
   key==='settings.hostEdition'&&Object.hasOwn(editionLabels,value)?translate(locale,editionLabels[value as keyof typeof editionLabels]):value;
- const routeText=describeRoute(route,locale);
- const summary=rows?[...rows,...(routeText?[['settings.updateRoute',routeText] as Row]:[]),['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n'):'';
+ const snapshot=useUpdate();
+ const [logs,setLogs]=useState('');
+ useEffect(()=>{
+  let active=true;
+  if(snapshot&&!['checking','downloading','installing'].includes(snapshot.phase)){
+   void updateLogs().then(value=>{if(active)setLogs(value);}).catch(()=>{if(active)setLogs('');});
+  }
+  return()=>{active=false;};
+ },[snapshot]);
+ const routeText=describeRoute(snapshot?.diagnostic??route,locale);
+ const summary=rows?[...rows,...(routeText?[['settings.updateRoute',routeText] as Row]:[]),['workbench.language',preference+' / '+locale] as Row].map(([key,value])=>translate(locale,key)+' — '+displayValue(key,value)).join('\n')+(logs?'\n\n'+translate(locale,'settings.updateLog')+'\n'+logs:''):'';
  const version=rows?.find(([key])=>key==='settings.softwareVersion')?.[1];
  const preview=rows?.some(([key,value])=>key==='settings.releaseChannel'&&value==='preview');
  const copy=async()=>{
@@ -217,7 +227,10 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
     <div><h2 id="about-product-name">Reeflat</h2><p>{translate(locale,'settings.aboutDescription')}</p></div>
    </header>
    {version&&<p data-rf-part="about-version"><span>{translate(locale,'settings.softwareVersion')} {version}</span>{preview&&<span data-rf-ui="badge" data-rf-size="sm">{translate(locale,'settings.releasePreview')}</span>}</p>}
-   {(tauriHost||mobileHost)&&<UpdateControls locale={locale} onRoute={setRoute}/>}
+   {tauriHost||mobileHost?snapshot?<UpdateControls locale={locale} snapshot={snapshot}/>:<p role="status">{translate(locale,'settings.updateUnavailable')}</p>:<>
+    {rows?.filter(([key])=>key==='settings.buildCommit'||key==='settings.kernelVersion').map(([key,value])=><p key={key}>{translate(locale,key)} {value}</p>)}
+    <UpdateDetails locale={locale}/>
+   </>}
   </section>
   <section aria-labelledby="about-resources">
    <h3 id="about-resources">{translate(locale,'settings.aboutResources')}</h3>
@@ -241,6 +254,7 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
     <button type="button" disabled={!rows} onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
     <DialogTrigger disabled={!rows} label={translate(locale,'settings.previewDiagnostics')} options={{initialFocus:'textarea'}} content={<>
      <textarea data-rf-part="diagnostic-preview" rows={10} readOnly value={summary} aria-label={translate(locale,'settings.previewDiagnostics')}/>
+     <button type="button" onClick={()=>void copy()}>{translate(locale,'settings.copyDiagnostics')}</button>
      <button type="button" onClick={()=>void exportSummary()}>{translate(locale,'settings.exportDiagnostics')}</button>
     </>}>{translate(locale,'settings.previewDiagnostics')}</DialogTrigger>
     {openLogs&&<button type="button" onClick={()=>void openLogs().then(reply=>{if(!reply.ok)throw Error('logs_unavailable');}).catch(()=>notify(translate(locale,'settings.openLogsFailed'),{tone:'error',key:'open-logs'}))}>{translate(locale,'settings.openLogsFolder')}</button>}
