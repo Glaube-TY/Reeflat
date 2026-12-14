@@ -85,6 +85,10 @@ async function readPublication(plan,artifacts,remote,step){
 }
 
 export async function publishArtifacts(plan,artifacts,directory,notesFile,configuration,save,remote=destination){
+ const manifest=artifacts.assets.find(asset=>asset.name==='latest.json');
+ if(!manifest||manifest.sha256!==artifacts.active.sha256||!manifest.bytes.equals(artifacts.active.bytes)){
+  throw Error('R2 and GitHub release manifests differ');
+ }
  const journal=releaseJournal(plan,save);
  const read=step=>readPublication(plan,artifacts,remote,step);
  let release=await read('initial');

@@ -7,6 +7,9 @@ publish = false
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[dev-dependencies]
+tauri = { version = "=2.13.0", features = ["test"] }
+
 [dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }

@@ -38,10 +38,9 @@ final class ReeflatUpdates {
     private final AtomicReference<HttpsURLConnection> active = new AtomicReference<>();
     private volatile JSONObject diagnostic;
     private volatile boolean closed;
-    private Offer offer;
+    private ReleaseUpdate.Offer offer;
     private File verified;
 
-    private record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy) {}
     private static final class SourceUnavailable extends IOException {}
 
     ReeflatUpdates(AndroidNetworkProxy system) {
@@ -77,27 +76,9 @@ final class ReeflatUpdates {
             else result.put("unavailable", true);
             return result;
         }
-        JSONObject reeflat = payload.getJSONObject("reeflat");
-        if (reeflat.getInt("schema") != 2 || !channel.equals(reeflat.getString("channel"))) throw new IOException();
-        JSONObject android = reeflat.getJSONObject("android");
-        String version = payload.getString("version");
-        if (!channel.equals(ReleaseUpdate.channel(version))) throw new IOException();
-        int comparison = ReleaseUpdate.compareVersions(version, BuildConfig.VERSION_NAME);
-        int versionCode = android.getInt("versionCode");
-        if (!context.getPackageName().equals(android.getString("packageId"))
-            || !"arm64-v8a".equals(android.getString("abi"))
-            || android.getInt("minSdk") < 24 || android.getInt("minSdk") > Build.VERSION.SDK_INT
-            || !Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")
-            || versionCode <= 0 || versionCode > 2100000000
-            || comparison < 0 || (comparison == 0 && versionCode != BuildConfig.VERSION_CODE)) throw new IOException();
-        if (comparison == 0) return result;
-        String url = android.getString("url"), sha256 = android.getString("sha256");
-        long size = android.getLong("size");
-        if (versionCode <= BuildConfig.VERSION_CODE || !ReleaseUpdate.validAsset(version, url, size, sha256)) throw new IOException();
-        String source = diagnostic.optString("source");
-        if (!"github".equals(source) && !"r2".equals(source)) throw new IOException();
-        offer = new Offer(version, channel, versionCode, size, sha256, source, "proxy".equals(diagnostic.optString("route")));
-        result.put("version", version);
+        offer = ReleaseUpdate.parse(payload, diagnostic, channel, context.getPackageName(), BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT, Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a"));
+        if (offer != null) result.put("version", offer.version());
         return result;
     }
 

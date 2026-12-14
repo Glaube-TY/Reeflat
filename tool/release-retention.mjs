@@ -8,8 +8,17 @@ export function retentionCount(value='2'){
  return Number(value);
 }
 
-export function retentionPlan(objects,feeds,channel,keep=2){
+const bridgeVersions=[];
+
+export function retentionPlan(objects,feeds,channel,keep=2,protectedVersions=[]){
  if(!['stable','preview'].includes(channel)||!feeds[channel])throw Error('No live R2 channel to protect');
+ if(!Array.isArray(protectedVersions))throw Error('Expected a list of protected releases');
+ const protectedSet=new Set();
+ for(const version of [...bridgeVersions,...protectedVersions]){
+  const parsed=parseReleaseVersion(version);
+  if(!parsed)throw Error('Invalid protected release version');
+  if(parsed.channel===channel)protectedSet.add(version);
+ }
  const groups=new Map();
  for(const object of objects){
   const version=releaseObjectVersion(object.key);
@@ -19,10 +28,10 @@ export function retentionPlan(objects,feeds,channel,keep=2){
  }
  const versions=[...groups.keys()].sort((a,b)=>compareReleaseVersions(b,a));
  const newest=versions.slice(0,retentionCount(keep));
- const retained=versions.filter(version=>newest.includes(version)||liveRelease(feeds,version));
+ const retained=versions.filter(version=>newest.includes(version)||liveRelease(feeds,version)||protectedSet.has(version));
  const obsolete=versions.filter(version=>!retained.includes(version));
  if(obsolete.length){
-  for(const version of new Set([...newest,feeds[channel].version])){
+  for(const version of new Set([...newest,feeds[channel].version,...protectedSet])){
    const keys=new Set(groups.get(version)?.map(object=>object.key));
    if(Object.values(releaseAssetNames(version)).some(name=>!keys.has('releases/v'+version+'/'+name))){
     throw Error('Incomplete retained R2 release: v'+version);
@@ -31,14 +40,15 @@ export function retentionPlan(objects,feeds,channel,keep=2){
  }
  const candidates=obsolete.flatMap(version=>groups.get(version));
  const plannedBytes=candidates.reduce((sum,object)=>sum+object.size,0);
- const fingerprint=createHash('sha256').update(JSON.stringify({channel,keep,feeds,objects,obsolete})).digest('hex');
- return {channel,keep,feeds,retained,obsolete,candidates,plannedBytes,fingerprint};
+ const protectedReleases=[...protectedSet].sort(compareReleaseVersions);
+ const fingerprint=createHash('sha256').update(JSON.stringify({channel,keep,feeds,objects,obsolete,protectedReleases})).digest('hex');
+ return {channel,keep,feeds,protectedReleases,retained,obsolete,candidates,plannedBytes,fingerprint};
 }
 
 export async function inspectRetention(configuration,channel,keep){
  const feeds=await retentionFeeds(configuration);
  const objects=await listR2ReleaseObjects(configuration);
- return retentionPlan(objects,feeds,channel,keep);
+ return retentionPlan(objects,feeds,channel,keep,configuration.protectedVersions);
 }
 
 export async function pruneR2(plan,configuration,save,{approval,published}){

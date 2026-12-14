@@ -84,6 +84,18 @@ fn asset_url(source: &str, version: &str) -> Url {
     .expect("fixed update source and admitted SemVer")
 }
 
+fn installer_metadata(metadata: &Value) -> Option<(usize, &str)> {
+    let windows = &metadata["reeflat"]["windowsSetup"];
+    let size = usize::try_from(windows["size"].as_u64()?).ok()?;
+    let digest = windows["sha256"].as_str()?;
+    ((1..=MAX_INSTALLER_BYTES).contains(&size)
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some((size, digest))
+}
+
 fn installer_sha256(bytes: &[u8]) -> String {
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
@@ -248,20 +260,7 @@ pub async fn dispatch(
                     &update.download_url,
                 ) =>
             {
-                let windows = &update.raw_json["reeflat"]["windowsSetup"];
-                let Some(size) = windows["size"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|size| *size > 0 && *size <= MAX_INSTALLER_BYTES)
-                else {
-                    return rejected("update_unavailable");
-                };
-                let Some(sha256) = windows["sha256"].as_str().filter(|value| {
-                    value.len() == 64
-                        && value
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                }) else {
+                let Some((size, sha256)) = installer_metadata(&update.raw_json) else {
                     return rejected("update_unavailable");
                 };
                 let source = diagnostic["source"].as_str().unwrap_or_default();
@@ -385,6 +384,79 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_signed_windows_release() {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.package_info_mut().version = Version::new(0, 0, 4);
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        context.config_mut().plugins = serde_json::from_value(config["plugins"].clone()).unwrap();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let updater = app
+            .updater_builder()
+            .target("windows-x86_64")
+            .pubkey("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGNDc0NkZBNkU2RDcKUldUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWU=")
+            .endpoints(vec!["https://example.invalid/latest.json".parse().unwrap()])
+            .unwrap()
+            .build()
+            .unwrap();
+        let notes = "更".repeat(5333) + "!";
+        let url = asset_url("github", "2.0.0");
+        let manifest = json!({
+            "version":"2.0.0", "notes":notes, "pub_date":"2025-01-01T00:00:00Z",
+            "platforms":{"windows-x86_64":{"url":url,"signature":"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWDVxWnZkUFNlcFBGMnpzanZQL0wvVFF0QkxSbldSdmFxKzRvbUsxVUV1Z3RRcC9VU3JHaUkxdjc2MnNEeTNpZDNhb3I3YlJDOUVUeWVvdDZsTUhIcldvWjVoalVNMVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkxNjQ5MDUxCWZpbGU6cGF5bG9hZAl2ZXJzaW9uOjIuMC4wCkREcTJDTE9FbDVjUW1DMmVKUkhsblpQVlZpT1pzdTFDanBQS1FvZWk0QS9YQmZrRHFHTzBCK1FNcmNySGdFUTVxVjNtbmU3NXRkRldoSnBxVVhoOUFBPT0="}},
+            "reeflat":{"schema":2,"channel":"stable","display":{"title":"Test"},
+                "windowsSetup":{"url":url,"size":4,"sha256":installer_sha256(b"test")}}
+        });
+        let update = updater.restore_update(manifest.clone()).unwrap().unwrap();
+        assert_eq!(update.body.as_ref(), Some(&notes));
+        assert!(admit(
+            &Version::new(0, 0, 4),
+            &update.version,
+            "stable",
+            &update.raw_json,
+            &update.download_url
+        ));
+        assert_eq!(installer_metadata(&manifest).unwrap().0, 4);
+        update.verify(b"test").unwrap();
+        assert!(update.verify(b"changed").is_err());
+        for version in ["0.0.3", "0.0.4"] {
+            let mut older = manifest.clone();
+            older["version"] = json!(version);
+            assert!(updater.restore_update(older).unwrap().is_none());
+        }
+        let mut preview = manifest.clone();
+        preview["version"] = json!("2.0.0-rc.1");
+        preview["reeflat"]["channel"] = json!("preview");
+        preview["platforms"]["windows-x86_64"]["url"] = json!(asset_url("github", "2.0.0-rc.1"));
+        let candidate = updater.restore_update(preview).unwrap().unwrap();
+        assert!(admit(
+            &Version::new(0, 0, 4),
+            &candidate.version,
+            "preview",
+            &candidate.raw_json,
+            &candidate.download_url
+        ));
+        assert!(candidate.verify(b"test").is_err());
+        for field in ["signature", "url"] {
+            let mut missing = manifest.clone();
+            missing["platforms"]["windows-x86_64"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(updater.restore_update(missing).is_err());
+        }
+        let mut invalid = manifest;
+        invalid["notes"] = json!({});
+        assert!(updater.restore_update(invalid.clone()).is_err());
+        invalid["reeflat"]["windowsSetup"]["sha256"] = Value::Null;
+        assert!(installer_metadata(&invalid).is_none());
+        invalid["reeflat"]["windowsSetup"]["sha256"] = json!("A".repeat(64));
+        assert!(installer_metadata(&invalid).is_none());
+    }
 
     #[test]
     fn product_link_only_accepts_known_targets() {

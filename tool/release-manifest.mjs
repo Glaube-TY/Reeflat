@@ -39,6 +39,7 @@ async function verifiedArtifact(directory,name,expected){
  const bytes=await readFile(join(directory,name));
  const sha256=createHash('sha256').update(bytes).digest('hex');
  if(!bytes.length||sha256!==expected)throw Error('Build manifest hash mismatch for '+name);
+ if(bytes.length>256*1024*1024)throw Error('Release asset exceeds 256 MiB: '+name);
  return {sha256,size:bytes.length,bytes};
 }
 
@@ -56,14 +57,17 @@ async function writeRelease(windows,android,destination,notesFile){
   verifiedArtifact(windows,setup,desktop.sha256[setup]),
  ]);
  const notes=(await readFile(notesFile,'utf8')).trim();
- if(Buffer.byteLength(notes)>16000)throw Error('Release notes exceed 16 KB');
+ if(Buffer.byteLength(notes)>16000)throw Error('Release notes exceed 16000 UTF-8 bytes');
+ const installerSignature=signature.bytes.toString('utf8').trim();
+ if(!installerSignature)throw Error('Missing Windows installer signature');
  const manifest={version,notes,pub_date:new Date().toISOString(),
-  platforms:{'windows-x86_64':{url:prefix+setup,signature:signature.bytes.toString('utf8').trim()}},
+  platforms:{'windows-x86_64':{url:prefix+setup,signature:installerSignature}},
   reeflat:{schema:2,channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
    windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};
  const contents=JSON.stringify(manifest,null,2)+'\n';
+ if(Buffer.byteLength(contents)>65536)throw Error('Release manifest exceeds 64 KiB');
  const sums=[
   [setup,installer.sha256], [setup+'.sig',signature.sha256], [portable,zip.sha256], [apk,androidPackage.sha256],
   ['latest.json',createHash('sha256').update(contents).digest('hex')],

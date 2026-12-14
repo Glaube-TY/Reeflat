@@ -1,5 +1,8 @@
 package app.reeflat.mobile;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.IOException;
 import java.net.URI;
 import java.util.regex.Pattern;
 
@@ -8,6 +11,31 @@ final class ReleaseUpdate {
     static final String MIRROR = "https://dl.reeflat.cn/releases";
     static final long MAX_APK = 256L * 1024 * 1024;
     private static final Pattern VERSION = Pattern.compile("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(?:-rc\\.([1-9][0-9]{0,8}))?");
+
+    record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy, String notes) {}
+
+    static Offer parse(JSONObject payload, JSONObject diagnostic, String requestedChannel, String packageId,
+                       String installedVersion, int installedCode, int sdk, boolean arm64) throws JSONException, IOException {
+        JSONObject reeflat = payload.getJSONObject("reeflat");
+        String version = payload.getString("version");
+        if (reeflat.getLong("schema") != 2 || !requestedChannel.equals(reeflat.getString("channel"))
+            || !requestedChannel.equals(channel(version))) throw new IOException();
+        JSONObject android = reeflat.getJSONObject("android");
+        int comparison = compareVersions(version, installedVersion);
+        long versionCode = android.getLong("versionCode");
+        long minSdk = android.getLong("minSdk");
+        if (!packageId.equals(android.getString("packageId")) || !arm64 || !"arm64-v8a".equals(android.getString("abi"))
+            || minSdk < 24 || minSdk > sdk || versionCode <= 0 || versionCode > 2100000000
+            || comparison < 0 || (comparison == 0 && versionCode != installedCode)) throw new IOException();
+        if (comparison == 0) return null;
+        long size = android.getLong("size");
+        String sha256 = android.getString("sha256");
+        String source = diagnostic.optString("source");
+        if (versionCode <= installedCode || !validAsset(version, android.getString("url"), size, sha256)
+            || !("github".equals(source) || "r2".equals(source))) throw new IOException();
+        return new Offer(version, requestedChannel, (int) versionCode, size, sha256, source,
+            "proxy".equals(diagnostic.optString("route")), payload.opt("notes") instanceof String notes ? notes : "");
+    }
 
     static int compareVersions(String offered, String installed) {
         int[] candidate = versionParts(offered);
