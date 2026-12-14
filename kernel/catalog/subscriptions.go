@@ -268,9 +268,13 @@ func (h *Host) subscriptionDefinitions() []broker.Definition {
 					}
 				}
 			}
-			if hub.closed || len(hub.subscriptions) >= 8 {
+			if hub.closed {
 				hub.mu.Unlock()
-				return nil, storage.ErrBodyTooLarge
+				return nil, errors.New("capability_unavailable")
+			}
+			if len(hub.subscriptions) >= 8 {
+				hub.mu.Unlock()
+				return nil, errors.New("plugin_busy")
 			}
 			hub.subscriptions[id] = w
 			hub.mu.Unlock()

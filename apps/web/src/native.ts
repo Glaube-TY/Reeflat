@@ -144,7 +144,10 @@ export async function httpInvoke<T=unknown>(operationId:string,input:unknown,kee
   if(opening&&renew)return httpInvoke<T>(operationId,input,keepalive,false);
   return {ok:false,code:'view_unavailable'};
  }
- if(!res.ok)return {ok:false,code:res.status===401?'unauthorized':res.status===403?'forbidden':'capability_unavailable'};
+ if(!res.ok){
+  const codes:Record<number,string>={401:'unauthorized',403:'forbidden',429:'busy',503:'service_unavailable'};
+  return {ok:false,code:codes[res.status]??'capability_unavailable'};
+ }
  return await res.json() as Reply<T>;
 }
 

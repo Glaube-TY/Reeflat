@@ -7,7 +7,33 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
+
+func streamFailure(w http.ResponseWriter, reply Response) {
+	status := http.StatusServiceUnavailable
+	switch reply.Code {
+	case "unauthorized", "unauthenticated":
+		status = http.StatusUnauthorized
+	case "forbidden":
+		status = http.StatusForbidden
+	case "invalid_argument":
+		status = http.StatusBadRequest
+	case "body_too_large":
+		status = http.StatusRequestEntityTooLarge
+	case "busy", "plugin_busy", "limit_exceeded", "rate_limited":
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", "2")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(reply)
+}
+
+func sendEvent(ctx context.Context, w http.ResponseWriter, kind string, payload []byte) error {
+	return syncv1.WriteStreamFrame(ctx, w, fmt.Appendf(nil, "event: %s\ndata: %s\n\n", kind, payload), 5*time.Second)
+}
 
 // ServeEventStream adapts the registered projection operations to authenticated SSE.
 func ServeEventStream(w http.ResponseWriter, r *http.Request, call func(context.Context, string, any) Response) {
@@ -31,11 +57,21 @@ func ServeEventStream(w http.ResponseWriter, r *http.Request, call func(context.
 	}
 	reply := call(r.Context(), "platform.events.subscribe", json.RawMessage(body))
 	if !reply.OK {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(reply)
+		streamFailure(w, reply)
 		return
 	}
+	var subscriptionID string
+	if snapshot, ok := reply.Result.(map[string]any); ok {
+		subscriptionID, _ = snapshot["subscriptionId"].(string)
+	}
+	defer func() {
+		if subscriptionID == "" {
+			return
+		}
+		ctx, stop := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+		defer stop()
+		call(ctx, "platform.events.close", map[string]any{"subscriptionId": subscriptionID})
+	}()
 	raw, err := json.Marshal(reply.Result)
 	if err != nil {
 		http.Error(w, "unavailable", 503)
@@ -49,23 +85,11 @@ func ServeEventStream(w http.ResponseWriter, r *http.Request, call func(context.
 		http.Error(w, "unavailable", 503)
 		return
 	}
-	defer func() {
-		ctx, stop := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
-		defer stop()
-		call(ctx, "platform.events.close", map[string]any{"subscriptionId": event.ID})
-	}()
+	subscriptionID = event.ID
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
-	controller := http.NewResponseController(w)
-	send := func(kind string, raw []byte) bool {
-		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw); err != nil {
-			return false
-		}
-		return controller.Flush() == nil
-	}
-	if !send("snapshot", raw) {
+	if sendEvent(r.Context(), w, "snapshot", raw) != nil {
 		return
 	}
 	for {
@@ -75,7 +99,7 @@ func ServeEventStream(w http.ResponseWriter, r *http.Request, call func(context.
 		}
 		if !reply.OK {
 			raw, _ := json.Marshal(map[string]any{"kind": "closed", "code": reply.Code})
-			send("closed", raw)
+			sendEvent(r.Context(), w, "closed", raw)
 			return
 		}
 		raw, err = json.Marshal(reply.Result)
@@ -90,12 +114,12 @@ func ServeEventStream(w http.ResponseWriter, r *http.Request, call func(context.
 			return
 		}
 		if next.Kind == "idle" {
-			if !send("heartbeat", raw) {
+			if sendEvent(r.Context(), w, "heartbeat", raw) != nil {
 				return
 			}
 			continue
 		}
-		if !send("changed", raw) {
+		if sendEvent(r.Context(), w, "changed", raw) != nil {
 			return
 		}
 		event.Sequence = next.Sequence

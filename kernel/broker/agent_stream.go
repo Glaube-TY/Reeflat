@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
 func ServeAgentStream(w http.ResponseWriter, r *http.Request, call func(context.Context, string, any) Response) {
@@ -28,13 +29,8 @@ func ServeAgentStream(w http.ResponseWriter, r *http.Request, call func(context.
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-	controller := http.NewResponseController(w)
 	sequence := *input.AfterSeq
-	writeFrame := func(kind string, source []byte) bool {
-		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, source)
-		return err == nil && controller.Flush() == nil
-	}
+	var lastWrite time.Time
 	ticker := time.NewTicker(240 * time.Millisecond)
 	defer ticker.Stop()
 	initial := true
@@ -45,11 +41,9 @@ func ServeAgentStream(w http.ResponseWriter, r *http.Request, call func(context.
 		}
 		if !reply.OK {
 			if initial {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(reply)
+				streamFailure(w, reply)
 			} else {
-				writeFrame("closed", []byte("{\"state\":\"unavailable\"}"))
+				sendEvent(ctx, w, "closed", []byte("{\"state\":\"unavailable\"}"))
 			}
 			return
 		}
@@ -69,10 +63,16 @@ func ServeAgentStream(w http.ResponseWriter, r *http.Request, call func(context.
 			w.Header().Set("X-Accel-Buffering", "no")
 		}
 		if initial || frame.Snapshot.Sequence > sequence || frame.Snapshot.State != "running" {
-			if !writeFrame("run", raw) {
+			if sendEvent(ctx, w, "run", raw) != nil {
 				return
 			}
 			sequence = frame.Snapshot.Sequence
+			lastWrite = time.Now()
+		} else if frame.Snapshot.Sequence == sequence && time.Since(lastWrite) >= 10*time.Second {
+			if syncv1.WriteStreamFrame(ctx, w, []byte(": heartbeat\n\n"), 5*time.Second) != nil {
+				return
+			}
+			lastWrite = time.Now()
 		}
 		if frame.Snapshot.State != "running" {
 			return

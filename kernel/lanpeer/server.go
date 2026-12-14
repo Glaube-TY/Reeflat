@@ -218,7 +218,6 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		respondError(writer, err)
 		return
 	}
-	defer body.Close()
 	streamResponse(ctx, writer, body)
 }
 
@@ -237,18 +236,21 @@ func writeJSON(writer http.ResponseWriter, result any) {
 	_ = json.NewEncoder(writer).Encode(result)
 }
 
-func streamResponse(ctx context.Context, writer http.ResponseWriter, body io.Reader) {
+func streamResponse(ctx context.Context, writer http.ResponseWriter, body io.ReadCloser) {
+	closeSource := sync.OnceFunc(func() { body.Close() })
+	defer closeSource()
+	stop := context.AfterFunc(ctx, closeSource)
+	defer stop()
 	writer.Header().Set("Content-Type", "application/octet-stream")
 	writer.Header().Set("Cache-Control", "no-store")
-	control := http.NewResponseController(writer)
 	buffer := make([]byte, 64<<10)
 	for ctx.Err() == nil {
 		count, err := body.Read(buffer)
-		if count != 0 {
-			_ = control.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			if _, writeErr := writer.Write(buffer[:count]); writeErr != nil {
-				return
-			}
+		if count > 0 && syncv1.WriteStreamFrame(ctx, writer, buffer[:count], 3*time.Second) != nil {
+			return
+		}
+		if err != nil && err != io.EOF && ctx.Err() == nil {
+			panic(http.ErrAbortHandler)
 		}
 		if err != nil {
 			return

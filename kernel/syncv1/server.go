@@ -594,22 +594,41 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, grant lease) error
 	return nil
 }
 
-func (s *Server) events(w http.ResponseWriter, r *http.Request, grant lease) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, errors.New("stream_unavailable"))
-		return
+func WriteStreamFrame(ctx context.Context, w http.ResponseWriter, frame []byte, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.WriteHeader(http.StatusOK)
+	deadline := time.Now().Add(timeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
 	controller := http.NewResponseController(w)
-	ctx := r.Context()
-	tick := time.NewTicker(20 * time.Second)
+	if err := controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	written, err := w.Write(frame)
+	if err == nil && written != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = controller.Flush()
+	}
+	if reset := controller.SetWriteDeadline(time.Time{}); reset != nil && !errors.Is(reset, http.ErrNotSupported) {
+		return errors.Join(err, reset)
+	}
+	return err
+}
+
+func (s *Server) events(w http.ResponseWriter, r *http.Request, grant lease) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	ctx, cancel := context.WithDeadline(r.Context(), time.UnixMilli(grant.Expires))
+	defer cancel()
+	const interval = 20 * time.Second
+	tick := time.NewTimer(interval)
 	defer tick.Stop()
-	expiry := time.NewTimer(time.Until(time.UnixMilli(grant.Expires)))
-	defer expiry.Stop()
 	last := Sequence(-1)
-	heartbeat := time.Time{}
+	heartbeat := false
 	for {
 		changed := s.notified()
 		if _, err := s.authorize(ctx, r.Header.Get("Authorization"), time.Now()); err != nil {
@@ -619,30 +638,27 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, grant lease) {
 		if err != nil {
 			return
 		}
-		if mark.LatestSeq > last || time.Since(heartbeat) >= 20*time.Second {
-			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if mark.LatestSeq > last || heartbeat {
+			message := ": heartbeat\n\n"
 			if mark.LatestSeq > last {
 				body, err := json.Marshal(map[string]any{"epoch": grant.Epoch, "latestSeq": mark.LatestSeq})
 				if err != nil {
 					return
 				}
-				message := "id: " + strconv.FormatInt(int64(mark.LatestSeq), 10) + "\nevent: latest\ndata: " + string(body) + "\n\n"
-				if _, err = io.WriteString(w, message); err != nil {
-					return
-				}
-				last = mark.LatestSeq
-			} else if _, err = io.WriteString(w, ": heartbeat\n\n"); err != nil {
+				message = "id: " + strconv.FormatInt(int64(mark.LatestSeq), 10) + "\nevent: latest\ndata: " + string(body) + "\n\n"
+			}
+			if WriteStreamFrame(ctx, w, []byte(message), 5*time.Second) != nil {
 				return
 			}
-			flusher.Flush()
-			heartbeat = time.Now()
+			last = max(last, mark.LatestSeq)
+			heartbeat = false
+			tick.Reset(interval)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-expiry.C:
-			return
 		case <-tick.C:
+			heartbeat = true
 		case <-changed:
 		}
 	}
@@ -683,5 +699,7 @@ func (s *Server) blob(w http.ResponseWriter, r *http.Request, peer Peer, hash st
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("ETag", strconv.Quote(hash))
-	_, _ = io.CopyN(w, reader, size)
+	if copied, err := io.CopyN(w, reader, size); err != nil || copied != size {
+		panic(http.ErrAbortHandler)
+	}
 }
