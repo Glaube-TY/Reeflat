@@ -211,27 +211,47 @@ func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage
 			}
 			args["cursor"] = cursor
 		}
-		encoded, err := json.Marshal(args)
-		if err != nil {
-			return nil, err
-		}
 		scope := broker.WithCurrent(broker.WithSearchQuery(ctx, entity.Binding), current)
-		if err := current(ctx); err != nil {
-			return nil, err
+		pagedResolve := resolve && query.PluginKey == "notes" && source.ReadOperation == "search"
+		if query.PluginKey == "notes" {
+			var release func()
+			scope, release = b.session.WithVerifiedFileReads(scope)
+			defer release()
 		}
-		result, err := b.invoke(scope, source.ReadOperation, encoded)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if pagedResolve {
+			args["cursor"] = "resolve"
 		}
-		if err != nil {
-			return nil, err
-		}
-		if err := current(ctx); err != nil {
-			return nil, err
-		}
-		page, versions, err := source.decodePage(result, query.Limit)
-		if err != nil {
-			return nil, err
+		var page searchPage
+		var versions map[string]string
+		for turn := 0; ; turn++ {
+			if err := current(ctx); err != nil {
+				return nil, err
+			}
+			encoded, err := json.Marshal(args)
+			if err != nil {
+				return nil, err
+			}
+			result, err := b.invoke(scope, source.ReadOperation, encoded)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil {
+				return nil, err
+			}
+			if err := current(ctx); err != nil {
+				return nil, err
+			}
+			page, versions, err = source.decodePage(result, query.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if !pagedResolve || page.NextCursor == "" || len(versions) != 0 {
+				break
+			}
+			if turn >= 2559 || !page.Preparing || args["cursor"] == page.NextCursor {
+				return nil, storage.ErrConflict
+			}
+			args["cursor"] = page.NextCursor
 		}
 		if resolve && versions[query.EntityID] != query.Version {
 			return nil, storage.ErrConflict

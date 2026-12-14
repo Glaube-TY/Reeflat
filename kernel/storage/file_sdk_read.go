@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -49,6 +51,7 @@ type FileReadResult struct {
 	ContentBase64 *string `json:"contentBase64,omitempty"`
 }
 type FileChunkRequest struct {
+	Seek string `json:"seek,omitempty"`
 	FileReadRequest
 	Offset       int64 `json:"offset,omitempty"`
 	MaxTextBytes int   `json:"maxTextBytes,omitempty"`
@@ -59,7 +62,73 @@ type FileChunkResult struct {
 	NextOffset *int64 `json:"nextOffset"`
 }
 
-func (s *Session) readFileVersion(ctx context.Context, request FileReadRequest, maximum int64) (fileControl, []byte, error) {
+type verifiedFileKey struct{ session *Session }
+
+type verifiedFileRead struct {
+	session                                  *Session
+	proof                                    journalValidation
+	fileID, versionID, objectID, contentHash string
+	stat                                     os.FileInfo
+	content                                  []byte
+}
+
+func (s *Session) WithVerifiedFileReads(ctx context.Context) (context.Context, func()) {
+	read := &verifiedFileRead{session: s}
+	return context.WithValue(ctx, verifiedFileKey{s}, read), func() {
+		s.root.mu.Lock()
+		defer s.root.mu.Unlock()
+		*read = verifiedFileRead{}
+	}
+}
+
+func (s *Session) verifiedObject(ctx context.Context, c fileControl, maximum int64, read *verifiedFileRead) ([]byte, error) {
+	name := "files/" + objectRelativePath(s.owner, c.ObjectID)
+	var proof journalValidation
+	var stat os.FileInfo
+	if read != nil {
+		var err error
+		proof, err = s.root.journalValidationState(ctx, s.root.db["state"])
+		if err != nil {
+			return nil, err
+		}
+		stat, err = s.root.dir.Stat(name)
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() != c.Size {
+			return nil, errors.Join(ErrIncompatible, err)
+		}
+		if read.proof == proof && read.fileID == c.FileID && read.versionID == c.VersionID &&
+			read.objectID == c.ObjectID && read.contentHash == c.ContentHash && int64(len(read.content)) == c.Size &&
+			read.stat != nil && os.SameFile(stat, read.stat) && stat.ModTime().Equal(read.stat.ModTime()) {
+			return read.content, nil
+		}
+		*read = verifiedFileRead{session: s}
+	}
+	content, err := s.root.read(name, maximum)
+	if err != nil || int64(len(content)) != c.Size || digest(content) != c.ContentHash {
+		return nil, errors.Join(ErrIncompatible, err)
+	}
+	if read != nil {
+		if !utf8.Valid(content) {
+			return nil, errors.New("invalid_argument")
+		}
+		*read = verifiedFileRead{s, proof, c.FileID, c.VersionID, c.ObjectID, c.ContentHash, stat, content}
+	}
+	return content, nil
+}
+
+func (s *Session) readFileVersion(ctx context.Context, request FileReadRequest, maximum int64) (control fileControl, body []byte, failure error) {
+	read, _ := ctx.Value(verifiedFileKey{s}).(*verifiedFileRead)
+	if read != nil && read.session == s {
+		defer func(active *verifiedFileRead) {
+			if failure != nil {
+				*active = verifiedFileRead{session: s}
+			}
+		}(read)
+		if err := ctx.Err(); err != nil {
+			return fileControl{}, nil, err
+		}
+	} else {
+		read = nil
+	}
 	if err := s.allowed(false); err != nil {
 		return fileControl{}, nil, err
 	}
@@ -70,7 +139,7 @@ func (s *Session) readFileVersion(ctx context.Context, request FileReadRequest, 
 		return fileControl{}, nil, err
 	}
 	predicate, args := "f.file_id=? AND v.revision=f.revision", []any{request.FileID}
-	if request.Revision != nil {
+	if request.Revision != nil && read == nil {
 		predicate = "f.file_id=? AND v.revision=?"
 		args = append(args, *request.Revision)
 	}
@@ -79,15 +148,21 @@ func (s *Session) readFileVersion(ctx context.Context, request FileReadRequest, 
 		return fileControl{}, nil, err
 	}
 	c := record.control
+	if read != nil && request.Revision != nil && *request.Revision != c.ExpectedRevision+1 {
+		return fileControl{}, nil, ErrConflict
+	}
 	if c.ContentDeleted != request.Deleted {
 		return fileControl{}, nil, ErrNotFound
 	}
 	if c.Size > min(maximum, managedProjectionLimit(&c)) {
 		return fileControl{}, nil, ErrBodyTooLarge
 	}
-	content, err := s.root.read("files/"+objectRelativePath(s.owner, c.ObjectID), maximum)
-	if err != nil || int64(len(content)) != c.Size || digest(content) != c.ContentHash {
-		return fileControl{}, nil, errors.Join(ErrIncompatible, err)
+	if request.Encoding != "utf8" || c.Size > syncv1.MaxMarkdownBytes {
+		read = nil
+	}
+	content, err := s.verifiedObject(ctx, c, maximum, read)
+	if err != nil {
+		return fileControl{}, nil, err
 	}
 	if err := s.allowed(false); err != nil {
 		return fileControl{}, nil, err
@@ -132,7 +207,25 @@ func (s *Session) ReadFileChunk(ctx context.Context, request FileChunkRequest) (
 	if err != nil {
 		return FileChunkResult{}, err
 	}
-	piece, end, err := fileRange(content, request.Offset, request.Encoding, request.MaxTextBytes)
+	read, _ := ctx.Value(verifiedFileKey{s}).(*verifiedFileRead)
+	verified := read != nil && read.session == s && read.versionID == control.VersionID
+	if request.Seek != "" && verified && s.owner == "notes" && control.Extension == "md" && request.Encoding == "utf8" && request.Offset < int64(len(content)) && utf8.RuneStart(content[request.Offset]) {
+		if !s.FileSearchAllowed() {
+			return FileChunkResult{}, ErrForbidden
+		}
+		if len(request.Seek) > 1024 {
+			return FileChunkResult{}, errors.New("invalid_argument")
+		}
+		text := string(content[request.Offset:])
+		if simpleNoteText(request.Seek) && simpleNoteText(text) {
+			at := strings.Index(strings.ToLower(text), strings.ToLower(request.Seek))
+			if at < 0 {
+				at = len(text)
+			}
+			request.Offset += int64(at)
+		}
+	}
+	piece, end, err := fileRangeChecked(content, request.Offset, request.Encoding, request.MaxTextBytes, verified)
 	if err != nil {
 		return FileChunkResult{}, err
 	}
@@ -149,6 +242,7 @@ func (s *Session) ReadFileChunk(ctx context.Context, request FileChunkRequest) (
 }
 
 type FileListRequest struct {
+	BodyQuery     string  `json:"bodyQuery,omitempty"`
 	Limit         int     `json:"limit,omitempty"`
 	Cursor        *string `json:"cursor,omitempty"`
 	Deleted       bool    `json:"deleted,omitempty"`
@@ -167,6 +261,7 @@ type FilePage struct {
 	ConflictCount int64          `json:"conflictCount,omitempty"`
 }
 type fileCursor struct {
+	QueryDigest   string `json:"queryDigest,omitempty"`
 	Context       string `json:"context"`
 	Binding       string `json:"binding"`
 	Module        string `json:"module"`
@@ -243,9 +338,10 @@ type FilteredFileRequest struct {
 }
 
 type FilteredFilePage struct {
-	Items   []RecentFileEntry `json:"items"`
-	Missing []RecentFileEntry `json:"missing"`
-	State   string            `json:"state"`
+	NextAfter *FileDisplayCursor `json:"nextAfter,omitempty"`
+	Items     []RecentFileEntry  `json:"items"`
+	Missing   []RecentFileEntry  `json:"missing"`
+	State     string             `json:"state"`
 }
 
 func (s *Session) FilteredFileDisplays(ctx context.Context, request FilteredFileRequest) (FilteredFilePage, error) {
@@ -297,7 +393,8 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 	if request.IncludeDisplay && !s.FileSearchAllowed() {
 		return FilteredFilePage{}, ErrForbidden
 	}
-	if !validDataPath(request.PathPrefix) || !fileExtensionPattern.MatchString(request.Extension) || request.Limit < 1 || request.Limit > 5 || request.Offset < 0 || request.Offset > 50-request.Limit {
+	allNotes := filter != nil && filter.ScanAfter != nil && s.owner == "notes" && request.Extension == "md" && filter.MIME == "text/markdown" && request.PathPrefix == ""
+	if !allNotes && !validDataPath(request.PathPrefix) || !fileExtensionPattern.MatchString(request.Extension) || request.Limit < 1 || request.Limit > 5 || request.Offset < 0 || request.Offset > 50-request.Limit {
 		return FilteredFilePage{}, errors.New("invalid_argument")
 	}
 	if request.AscendingWindow != 0 && (request.AscendingWindow < request.Offset+request.Limit || request.AscendingWindow > 50) {
@@ -350,10 +447,18 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 		args = append(args, fileDisplayScope+s.owner, maxFileDisplayPayload, maxFileDisplayPayload, filter.Tag, maxFileDisplayPayload)
 	}
 	query := "SELECT f.file_id,f.logical_path,f.updated_at,f.created_at," + missing + " AS missing" + from +
-		"WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND " + managedFileLogicalPath + ">=? AND " + managedFileLogicalPath + "<? "
-	args = append(args, s.owner, request.Extension, request.PathPrefix+"/", request.PathPrefix+"0")
+		"WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? "
+	args = append(args, s.owner, request.Extension)
+	if !allNotes {
+		query += "AND " + managedFileLogicalPath + ">=? AND " + managedFileLogicalPath + "<? "
+		args = append(args, request.PathPrefix+"/", request.PathPrefix+"0")
+	}
 	if matchDisplay {
-		query += "AND (d.entity_id IS NULL OR (instr(lower(d.title),lower(?))>0 AND " +
+		condition := "instr(lower(d.title),lower(?))>0"
+		if allNotes {
+			condition = noteCandidateSQL("d.title", filter.Title)
+		}
+		query += "AND (d.entity_id IS NULL OR (" + condition + " AND " +
 			"(?='' OR EXISTS (SELECT 1 FROM json_each(" + payload + ",'$.tags') t WHERE t.type='text' AND t.value=?)))) "
 		args = append(args, filter.Title, filter.Tag, maxFileDisplayPayload, filter.Tag)
 	}
@@ -372,6 +477,10 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 	if matchDisplay {
 		// One unresolved entry can change every later position in the window.
 		limit, offset = request.Offset+request.Limit, 0
+	}
+	probeMissing := allNotes && filter.Title != "" && simpleNoteText(filter.Title) && !strings.ContainsAny(filter.Title, " \t\r\n'")
+	if probeMissing {
+		limit = 40
 	}
 	if request.AscendingWindow > 0 {
 		query = "SELECT file_id,logical_path,updated_at,created_at,missing FROM (" + query + " LIMIT ?) ORDER BY " + column + " ASC,file_id ASC"
@@ -394,12 +503,12 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 		if err := rows.Scan(&entry.FileID, &entry.Path, &updated, &created, &needsDisplay); err != nil {
 			return FilteredFilePage{}, err
 		}
-		if !contract.IsID(entry.FileID) || !validDataPath(entry.Path) {
+		if !contract.IsID(entry.FileID) || !(allNotes && entry.Path == "") && !validDataPath(entry.Path) {
 			return FilteredFilePage{}, ErrIncompatible
 		}
 		entry.UpdatedAt = time.Unix(updated, 0).UTC().Format(time.RFC3339)
 		entry.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
-		if needsDisplay && len(misses) < request.Limit {
+		if needsDisplay && (probeMissing || len(misses) < request.Limit) {
 			misses = append(misses, entry)
 		}
 		entries = append(entries, entry)
@@ -411,10 +520,14 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 		return FilteredFilePage{}, err
 	}
 	page := FilteredFilePage{Missing: misses}
-	if matchDisplay {
+	if matchDisplay && !probeMissing {
 		entries = entries[min(request.Offset, len(entries)):min(request.Offset+request.Limit, len(entries))]
 	}
 	page.Items = entries
+	if probeMissing {
+		page.Items = entries[:0]
+		page.Missing = []RecentFileEntry{}
+	}
 	if len(misses) != 0 && !scanning {
 		page.Items = entries[:0]
 		entries = misses
@@ -428,13 +541,33 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 				return FilteredFilePage{}, err
 			}
 			file := record.control
+			missingRow := scanning && missingIndex < len(misses) && misses[missingIndex].FileID == entry.FileID
+			if missingRow && probeMissing && file.Size <= 64*1024 {
+				content, err := r.fileObjectBytes(&file)
+				if err != nil {
+					return FilteredFilePage{}, err
+				}
+				if !bytes.ContainsRune(content, '\\') && !noteCandidate(content, strings.ToLower(filter.Title)) {
+					missingIndex++
+					continue
+				}
+			}
 			entry.Source = &RecentFileSource{
 				VersionID: file.VersionID, ContentHash: file.ContentHash,
 				Revision: file.ExpectedRevision + 1, Display: s.readFileDisplay(ctx, file),
 			}
-			if scanning && missingIndex < len(misses) && misses[missingIndex].FileID == entry.FileID {
+			if missingRow {
 				misses[missingIndex].Source = entry.Source
 				missingIndex++
+				if probeMissing {
+					page.Missing = append(page.Missing, *entry)
+				}
+			}
+			if probeMissing {
+				page.Items = append(page.Items, *entry)
+				if len(page.Items) == request.Limit {
+					break
+				}
 			}
 			continue
 		}
@@ -447,6 +580,10 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 	}
 	if err := r.guardState(ctx, tx); err != nil {
 		return FilteredFilePage{}, err
+	}
+	if probeMissing && len(entries) == limit && len(page.Items) < request.Limit {
+		last := entries[len(entries)-1]
+		page.NextAfter = &FileDisplayCursor{At: last.UpdatedAt, FileID: last.FileID}
 	}
 	if filter != nil {
 		if !s.FileSearchAllowed() {
@@ -476,7 +613,21 @@ type fileListObservation struct {
 }
 
 func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FilePage, error) {
+	return s.listFileBatch(ctx, request, 0)
+}
+
+func (s *Session) listFileBatch(ctx context.Context, request FileListRequest, budget int64) (FilePage, error) {
 	r := s.root
+	scanning := request.BodyQuery != ""
+	if scanning {
+		if s.owner != "notes" || !s.FileSearchAllowed() || s.recordParent != nil {
+			return FilePage{}, ErrForbidden
+		}
+		if !request.NewestUpdated || request.Extension != "md" || len(request.BodyQuery) > 1024 || !utf8.ValidString(request.BodyQuery) {
+			return FilePage{}, errors.New("invalid_argument")
+		}
+		budget = maxIndexBatchBytes
+	}
 	if err := s.allowed(false); err != nil {
 		return FilePage{}, err
 	}
@@ -535,7 +686,12 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 		scopeArgs = append(scopeArgs, after.Prefix+"/", after.Prefix+"0")
 		order = logicalPath
 	}
-	if after.NewestUpdated {
+	timeColumn := "f.created_at"
+	if scanning {
+		order = "f.updated_at DESC,f.file_id DESC"
+		timeColumn = "f.updated_at"
+		after.QueryDigest = digest([]byte(request.BodyQuery))
+	} else if after.NewestUpdated {
 		order = "v.created_at DESC,v.version_id DESC"
 	} else if after.NewestDeleted {
 		order = "v.created_at DESC,f.file_id DESC"
@@ -548,14 +704,17 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 		}
 		encoded, err := base64.URLEncoding.Strict().DecodeString(*request.Cursor)
 		var cursor fileCursor
-		if err != nil || contract.Decode(encoded, &cursor) != nil || cursor.Context != after.Context || cursor.Binding != after.Binding || cursor.Module != after.Module || cursor.Deleted != after.Deleted || cursor.NewestDeleted != after.NewestDeleted || cursor.NewestUpdated != after.NewestUpdated || cursor.Limit != after.Limit || cursor.From != after.From || cursor.Until != after.Until || cursor.Prefix != after.Prefix || cursor.Extension != after.Extension || !contract.IsID(cursor.FileID) {
+		if err != nil || contract.Decode(encoded, &cursor) != nil || cursor.QueryDigest != after.QueryDigest || cursor.Context != after.Context || cursor.Binding != after.Binding || cursor.Module != after.Module || cursor.Deleted != after.Deleted || cursor.NewestDeleted != after.NewestDeleted || cursor.NewestUpdated != after.NewestUpdated || cursor.Limit != after.Limit || cursor.From != after.From || cursor.Until != after.Until || cursor.Prefix != after.Prefix || cursor.Extension != after.Extension || !contract.IsID(cursor.FileID) {
 			return FilePage{}, errors.New("invalid_argument")
 		}
 		if cursor.Epoch != epoch || cursor.Revision != revision {
 			return FilePage{}, ErrConflict
 		}
 		after.Created, after.FileID = cursor.Created, cursor.FileID
-		if after.NewestUpdated {
+		if scanning {
+			predicate += " AND (f.updated_at,f.file_id)<(?,?)"
+			args = append(args, cursor.Created, cursor.FileID)
+		} else if after.NewestUpdated {
 			if !contract.IsID(cursor.VersionID) {
 				return FilePage{}, errors.New("invalid_argument")
 			}
@@ -594,13 +753,16 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 	}
 	page := FilePage{State: state, TotalCount: totals.count, ConflictCount: totals.conflictCount, Items: make([]FileMetadata, 0, limit)}
 	args = append(args, limit+1)
-	rows, err := tx.QueryContext(ctx, "SELECT "+managedFileColumns+",f.created_at FROM managed_files f "+
+	rows, err := tx.QueryContext(ctx, "SELECT "+managedFileColumns+","+timeColumn+" FROM managed_files f "+
 		"JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision LEFT JOIN file_objects o ON o.object_id=v.object_id "+
 		"WHERE f.module_key=? AND f.deleted_at IS "+deleted+predicate+" ORDER BY "+order+" LIMIT ?", args...)
 	if err != nil {
 		return FilePage{}, err
 	}
 	defer rows.Close()
+	var totalBytes int64
+	var pending bool
+	var controls []fileControl
 	for len(page.Items) < limit && rows.Next() {
 		var created int64
 		record, err := scanManagedFileRecord(rows, &created)
@@ -608,12 +770,20 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 			return FilePage{}, errors.Join(ErrIncompatible, err)
 		}
 		item := metadata(record.control)
+		if budget > 0 && len(page.Items) > 0 && totalBytes+item.Size > budget {
+			pending = true
+			break
+		}
+		totalBytes += item.Size
+		if scanning {
+			controls = append(controls, record.control)
+		}
 		if dateFilter != "" {
 			item.CreatedAt = time.Unix(created, 0).UTC().Format("2006-01-02T15:04:05.000Z")
 		}
 		page.Items = append(page.Items, item)
 		after.Created, after.FileID = created, item.FileID
-		if after.NewestUpdated {
+		if after.NewestUpdated && !scanning {
 			after.Created, after.VersionID = record.created, item.VersionID
 		} else if after.NewestDeleted {
 			after.Created = record.created
@@ -621,7 +791,7 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 			after.Path = item.Path
 		}
 	}
-	more := rows.Next()
+	more := pending || rows.Next()
 	if err := rows.Close(); err != nil {
 		return FilePage{}, err
 	}
@@ -632,6 +802,26 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 		if err := r.requireSyncFileVisible(ctx, tx, item.FileID); err != nil {
 			return FilePage{}, err
 		}
+	}
+	if scanning {
+		matches := page.Items[:0]
+		needle := strings.ToLower(request.BodyQuery)
+		for i, c := range controls {
+			if err := ctx.Err(); err != nil {
+				return FilePage{}, err
+			}
+			if c.MIME == nil || *c.MIME != "text/markdown" {
+				continue
+			}
+			body, err := r.fileObjectBytes(&c)
+			if err != nil {
+				return FilePage{}, err
+			}
+			if noteCandidate(body, needle) {
+				matches = append(matches, page.Items[i])
+			}
+		}
+		page.Items = matches
 	}
 	if more {
 		encoded, err := json.Marshal(after)
@@ -651,6 +841,10 @@ func (s *Session) listFiles(ctx context.Context, request FileListRequest) (FileP
 }
 
 func fileRange(content []byte, offset int64, encoding string, maxTextBytes int) ([]byte, int, error) {
+	return fileRangeChecked(content, offset, encoding, maxTextBytes, false)
+}
+
+func fileRangeChecked(content []byte, offset int64, encoding string, maxTextBytes int, verified bool) ([]byte, int, error) {
 	if offset < 0 || encoding != "" && encoding != "base64" && encoding != "utf8" ||
 		maxTextBytes < 0 || maxTextBytes > MaxFileFrameBytes || maxTextBytes != 0 && encoding != "utf8" {
 		return nil, 0, errors.New("invalid_argument")
@@ -661,7 +855,7 @@ func fileRange(content []byte, offset int64, encoding string, maxTextBytes int) 
 	start := int(offset)
 	end := min(start+MaxFileFrameBytes, len(content))
 	if encoding == "utf8" {
-		if !utf8.Valid(content) || start < len(content) && !utf8.RuneStart(content[start]) {
+		if !verified && !utf8.Valid(content) || start < len(content) && !utf8.RuneStart(content[start]) {
 			return nil, 0, errors.New("invalid_argument")
 		}
 		end = start

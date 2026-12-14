@@ -15,6 +15,8 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
+const maxIndexBatchBytes = 4 * 1024 * 1024
+
 var ErrIndexNotReady = errors.New("plugin_index_not_ready")
 
 type indexCookie struct{ Changes, Data, Schema int64 }
@@ -38,10 +40,11 @@ type FileIndexProgress struct {
 	NextCursor     *string  `json:"nextCursor"`
 }
 type FileSearchRequest struct {
-	Query   string  `json:"query"`
-	Limit   int     `json:"limit,omitempty"`
-	Cursor  *string `json:"cursor,omitempty"`
-	Literal bool    `json:"literal,omitempty"`
+	Markdown bool    `json:"markdown,omitempty"`
+	Query    string  `json:"query"`
+	Limit    int     `json:"limit,omitempty"`
+	Cursor   *string `json:"cursor,omitempty"`
+	Literal  bool    `json:"literal,omitempty"`
 }
 type FileSearchHit struct {
 	FileID    string `json:"fileId"`
@@ -52,13 +55,14 @@ type FileSearchPage struct {
 	NextCursor *string         `json:"nextCursor"`
 }
 type fileSearchScope struct {
-	Binding string `json:"binding"`
-	Module  string `json:"module"`
-	Source  string `json:"source"`
-	Build   string `json:"build"`
-	Query   string `json:"query"`
-	Limit   int    `json:"limit"`
-	Literal bool   `json:"literal,omitempty"`
+	Markdown bool   `json:"markdown,omitempty"`
+	Binding  string `json:"binding"`
+	Module   string `json:"module"`
+	Source   string `json:"source"`
+	Build    string `json:"build"`
+	Query    string `json:"query"`
+	Limit    int    `json:"limit"`
+	Literal  bool   `json:"literal,omitempty"`
 }
 type fileSearchCursor struct {
 	Scope  fileSearchScope `json:"scope"`
@@ -186,7 +190,7 @@ func (s *Session) RebuildFileTextIndex(ctx context.Context, request FileIndexReq
 			return FileIndexProgress{}, ErrIndexNotReady
 		}
 	}
-	page, err := s.listFiles(ctx, FileListRequest{Limit: 8, Cursor: build.files})
+	page, err := s.listFileBatch(ctx, FileListRequest{Limit: 8, Cursor: build.files}, maxIndexBatchBytes)
 	if err != nil {
 		return FileIndexProgress{}, err
 	}
@@ -203,7 +207,7 @@ func (s *Session) RebuildFileTextIndex(ctx context.Context, request FileIndexReq
 		if version == item.VersionID {
 			continue
 		}
-		c, content, err := s.readFileVersion(ctx, FileReadRequest{FileID: item.FileID, Revision: &item.Revision}, MaxFileBytes)
+		c, content, err := s.readFileVersion(ctx, FileReadRequest{FileID: item.FileID, Revision: &item.Revision}, managedFileLimit(s.owner, item.FileExtension))
 		if err != nil {
 			return FileIndexProgress{}, err
 		}
@@ -309,6 +313,27 @@ func (s *Session) RebuildFileTextIndex(ctx context.Context, request FileIndexReq
 	}
 	return progress, nil
 }
+func simpleNoteText(value string) bool {
+	for _, character := range value {
+		if character > 127 && (character < '\u3400' || character > '\u9fff') {
+			return false
+		}
+	}
+	return true
+}
+
+func noteCandidateSQL(column, query string) string {
+	if !simpleNoteText(query) {
+		return "? IS NOT NULL"
+	}
+	return "(instr(lower(" + column + "),lower(?))>0 OR " + column + " GLOB '*[\u0080-\u33ff\ua000-\U0010ffff]*')"
+}
+
+func noteCandidate(body []byte, needle string) bool {
+	text := string(body)
+	return !simpleNoteText(needle) || !simpleNoteText(text) || strings.Contains(strings.ToLower(text), needle)
+}
+
 func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (FileSearchPage, error) {
 	r := s.root
 	r.mu.Lock()
@@ -336,7 +361,10 @@ func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (F
 	if err != nil || observed != source || status != "ready" {
 		return FileSearchPage{}, ErrIndexNotReady
 	}
-	scope := fileSearchScope{s.cursorContext, s.owner, source, build, query, limit, request.Literal}
+	if request.Markdown && (!request.Literal || s.owner != "notes" || s.recordParent != nil) {
+		return FileSearchPage{}, ErrForbidden
+	}
+	scope := fileSearchScope{request.Markdown, s.cursorContext, s.owner, source, build, query, limit, request.Literal}
 	offset := int64(0)
 	if request.Cursor != nil {
 		if len(*request.Cursor) > 4096 {
@@ -358,7 +386,20 @@ func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (F
 	if request.Literal {
 		predicate, phrase = "instr(lower(content),lower(?))>0", query
 	}
-	rows, err := queryRows(ctx, r.db["index"], "SELECT file_id,version_id FROM managed_file_search_fts WHERE module_key=? AND "+predicate+" ORDER BY file_created_at DESC,file_id LIMIT ? OFFSET ?", s.owner, phrase, limit+1, offset)
+	statement := "SELECT file_id,version_id FROM managed_file_search_fts WHERE module_key=? AND " + predicate + " ORDER BY file_created_at DESC,file_id LIMIT ? OFFSET ?"
+	var rows []any
+	if request.Markdown {
+		conn, closeIndex, openErr := r.attachFileDisplayIndex(ctx)
+		if openErr != nil {
+			return FileSearchPage{}, openErr
+		}
+		statement = "SELECT i.file_id AS file_id,i.version_id AS version_id FROM display_index.managed_file_search_fts i JOIN managed_files f ON f.file_id=i.file_id AND f.module_key=i.module_key " +
+			"WHERE i.module_key=? AND f.deleted_at IS NULL AND f.file_extension='md' AND " + noteCandidateSQL("i.content", query) + " ORDER BY f.updated_at DESC,f.file_id DESC LIMIT ? OFFSET ?"
+		rows, err = queryRows(ctx, conn, statement, s.owner, phrase, limit+1, offset)
+		closeIndex()
+	} else {
+		rows, err = queryRows(ctx, r.db["index"], statement, s.owner, phrase, limit+1, offset)
+	}
 	if err != nil {
 		return FileSearchPage{}, err
 	}
@@ -370,7 +411,7 @@ func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (F
 		if !a || !b || !contract.IsID(fileID) || !contract.IsID(version) {
 			return FileSearchPage{}, ErrIndexNotReady
 		}
-		c, _, err := s.readFileVersion(ctx, FileReadRequest{FileID: fileID}, MaxFileBytes)
+		c, _, err := s.readFileVersion(ctx, FileReadRequest{FileID: fileID}, managedFileLimit(s.owner, "md"))
 		if err != nil || c.VersionID != version {
 			return FileSearchPage{}, ErrIndexNotReady
 		}
