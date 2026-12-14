@@ -144,7 +144,13 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 			linkLife, cancel := context.WithCancel(ctx)
 			h.syncLinkCancel = cancel
 			h.syncNetworkMu.Unlock()
-			err = h.runSyncLink(linkLife, *binding)
+			call, done := h.root.UpdateGate.Enter(linkLife, true)
+			if done == nil {
+				err = storage.ErrConflict
+			} else {
+				err = h.runSyncLink(call, *binding)
+				done()
+			}
 			interrupted := linkLife.Err() != nil
 			cancel()
 			h.syncNetworkMu.Lock()

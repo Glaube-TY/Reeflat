@@ -361,7 +361,13 @@ func (h *Host) serveEmbeddedHub(host *embeddedHubHost, endpoint netip.AddrPort, 
 			active.Add(1)
 			requestGate.Unlock()
 			defer active.Done()
-			routes.ServeHTTP(writer, request)
+			ctx, done := h.root.UpdateGate.Enter(request.Context(), request.Method == http.MethodGet)
+			if done == nil {
+				http.Error(writer, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer done()
+			routes.ServeHTTP(writer, request.WithContext(ctx))
 		}),
 	}
 	done := make(chan struct{})

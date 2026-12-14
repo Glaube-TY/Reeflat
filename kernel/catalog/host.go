@@ -46,6 +46,7 @@ type Host struct {
 	syncService       atomic.Pointer[syncAuthority]
 	syncSigningKey    atomic.Pointer[account.EntitlementKey]
 	syncClientRunning atomic.Bool
+	updateMu          sync.Mutex
 	syncWake          chan struct{}
 	syncNetworkMu     sync.Mutex
 	spaceJoinMu       sync.Mutex
@@ -99,6 +100,7 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 		backend = runtime.GOOS
 	}
 	h := &Host{backend: backend, root: root, device: device, system: system, secrets: secrets, account: accountClient, directory: broker.NewDirectory(), bindings: make(map[string]*binding), bundled: make(map[string]*contract.PackageEnvelope), catalogContext: current, syncWake: make(chan struct{}, 1), relay: &relayRuntime{}}
+	h.directory.UpdateGate = &root.UpdateGate
 	h.searchKey = rand.Text()
 	h.safety = launchSafetyFrom(ctx)
 	h.faults = make(map[string]extensionFailure)

@@ -68,7 +68,7 @@ pub struct Updates {
     pending: Mutex<Option<Pending>>,
     control: transfer::Control,
     draining: AtomicBool,
-    restart_required: AtomicBool,
+    pub(crate) restart_required: AtomicBool,
     diagnostic: std::sync::Mutex<Value>,
     state: std::sync::Mutex<Value>,
     logs: std::sync::Mutex<()>,
@@ -106,7 +106,11 @@ impl Updates {
     }
 
     pub fn draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.load(Ordering::Acquire) || self.restart_required.load(Ordering::Acquire)
+    }
+
+    pub fn exit_only(&self) -> bool {
+        self.restart_required.load(Ordering::Acquire) && !self.draining.load(Ordering::Acquire)
     }
 }
 
@@ -210,6 +214,9 @@ pub async fn dispatch(
     if action == "update.snapshot" && !updates.snapshot().is_null() {
         return accepted(updates.snapshot());
     }
+    if updates.restart_required.load(Ordering::Acquire) {
+        return rejected("update_shutdown_failed");
+    }
     let Ok(mut pending) = updates.pending.try_lock() else {
         return rejected("busy");
     };
@@ -242,9 +249,6 @@ pub async fn dispatch(
     let mut state = updates.snapshot();
     if matches!(action, "update.snapshot" | "update.configure") {
         return accepted(state);
-    }
-    if updates.restart_required.load(Ordering::Acquire) {
-        return rejected("update_shutdown_failed");
     }
     let automatic = action == "update.auto";
     let checking = automatic || action == "update.check";
@@ -327,6 +331,12 @@ pub async fn dispatch(
     } else if reply["ok"] != true {
         if updates.restart_required.load(Ordering::Acquire) {
             "restart_required"
+        } else if action == "update.install"
+            && pending
+                .as_ref()
+                .is_some_and(|candidate| candidate.candidate.is_some())
+        {
+            "ready"
         } else {
             "failed"
         }
@@ -486,8 +496,7 @@ async fn perform(
     }
     host.updates.draining.store(true, Ordering::Release);
     let outcome = async {
-        let windows = UpdateWindows::prepare(app, host).await?;
-        host.updates.restart_required.store(true, Ordering::Release);
+        let mut windows = UpdateWindows::prepare(app, host, &update.update.version).await?;
         windows.shutdown(host).await?;
         let (cleaned, complete) = oneshot::channel();
         let closing = host.clone();

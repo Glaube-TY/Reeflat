@@ -91,6 +91,7 @@ func (hub *backgroundHub) start() error {
 		for {
 			work, delay := hub.nextScheduled()
 			timer.Reset(delay)
+			var done func()
 			select {
 			case <-hub.life.Done():
 				return
@@ -100,6 +101,9 @@ func (hub *backgroundHub) start() error {
 					return
 				}
 
+				if done = hub.host.root.UpdateGate.AwaitAdmission(hub.life); done == nil {
+					return
+				}
 				generic, extensions, localNotes, localFile := len(changes) == 0, false, false, false
 				domains := map[string]bool{}
 				var published []storage.SyncStateEvent
@@ -134,6 +138,9 @@ func (hub *backgroundHub) start() error {
 					hub.host.mutation.Unlock()
 				}
 			case <-reconcile.C:
+				if done = hub.host.root.UpdateGate.AwaitAdmission(hub.life); done == nil {
+					return
+				}
 				hub.wake()
 				if next, err := hub.host.root.ReconcileState(hub.life, state); err == nil {
 					state = next
@@ -141,10 +148,19 @@ func (hub *backgroundHub) start() error {
 			case <-hub.wakeSignal:
 			case <-timer.C:
 				if work != nil {
+					if done = hub.host.root.UpdateGate.AwaitAdmission(hub.life); done == nil {
+						return
+					}
 					work.process()
 				}
 			case watch := <-hub.queue:
+				if done = hub.host.root.UpdateGate.AwaitAdmission(hub.life); done == nil {
+					return
+				}
 				watch.process()
+			}
+			if done != nil {
+				done()
 			}
 		}
 	}()

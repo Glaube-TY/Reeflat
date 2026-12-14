@@ -10,6 +10,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func sameStorageVolume(a, b string) (bool, error) {
+	serial := func(path string) (uint32, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return 0, err
+		}
+		defer file.Close()
+		var info windows.ByHandleFileInformation
+		err = windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info)
+		return info.VolumeSerialNumber, err
+	}
+	first, err := serial(a)
+	if err != nil {
+		return false, err
+	}
+	second, err := serial(b)
+	return first == second, err
+}
+
 func availableStorage(path string) (uint64, error) {
 	location, err := windows.UTF16PtrFromString(path)
 	if err != nil {

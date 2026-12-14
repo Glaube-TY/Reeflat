@@ -122,20 +122,24 @@ func (h *Host) relayLoop() {
 	defer ticker.Stop()
 	var refresh *s3relay.Relay
 	for {
-		h.relay.mu.Lock()
-		if refresh != nil {
-			if refresh == h.relay.current && h.refreshBlocked() == "" && h.relayRefreshBlock(h.lanLife) == "" {
-				h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error {
-					return refresh.Sync(ctx, time.Now().UTC())
-				}))
+		_, done := h.root.UpdateGate.Enter(h.lanLife, false)
+		if done != nil {
+			h.relay.mu.Lock()
+			if refresh != nil {
+				if refresh == h.relay.current && h.refreshBlocked() == "" && h.relayRefreshBlock(h.lanLife) == "" {
+					h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error {
+						return refresh.Sync(ctx, time.Now().UTC())
+					}))
+				}
+				refresh = nil
+			} else if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
+				h.relayStatus(h.finishModeSwitch(h.lanLife))
+			} else if !h.relay.paused.Load() && h.relay.loadErr == nil && h.relay.settings.Phase != "" {
+				h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error { return h.relayCheck(ctx, false) }))
 			}
-			refresh = nil
-		} else if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
-			h.relayStatus(h.finishModeSwitch(h.lanLife))
-		} else if !h.relay.paused.Load() && h.relay.loadErr == nil && h.relay.settings.Phase != "" {
-			h.relayStatus(h.relayTransfer(h.lanLife, func(ctx context.Context) error { return h.relayCheck(ctx, false) }))
+			h.relay.mu.Unlock()
+			done()
 		}
-		h.relay.mu.Unlock()
 		select {
 		case <-h.lanLife.Done():
 			return

@@ -29,8 +29,9 @@ type Definition struct {
 	Call func(context.Context, json.RawMessage) (any, error)
 }
 type Directory struct {
-	mu  sync.RWMutex
-	ops map[string]*registeredOperation
+	UpdateGate *storage.UpdateGate
+	mu         sync.RWMutex
+	ops        map[string]*registeredOperation
 }
 type Registration struct {
 	directory *Directory
@@ -227,6 +228,14 @@ func (b *Broker) Discover(ctx context.Context) []Descriptor {
 	return result
 }
 func (b *Broker) Invoke(ctx context.Context, id string, input json.RawMessage) (any, error) {
+	if gate := b.directory.UpdateGate; gate != nil {
+		call, done := gate.Enter(ctx, id == "platform.search.query" || id == "platform.events.next")
+		if done == nil {
+			return nil, storage.ErrConflict
+		}
+		defer done()
+		ctx = call
+	}
 	ctx = systemDeliveryContext(ctx)
 	if !contract.OperationID(id) {
 		return nil, errors.New("invalid_argument")

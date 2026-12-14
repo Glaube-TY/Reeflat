@@ -228,6 +228,14 @@ func (s *Service) WriteSettings(ctx context.Context, change SettingsChange) (Set
 	return s.snapshot(ctx, settings), nil
 }
 
+func (s *Service) ActiveRuns() int {
+	if !s.mutex.TryLock() {
+		return 1
+	}
+	defer s.mutex.Unlock()
+	return len(s.runs)
+}
+
 func (s *Service) CancelActiveRuns() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()

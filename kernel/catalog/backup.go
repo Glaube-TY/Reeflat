@@ -43,9 +43,14 @@ func (h *Host) backupDefinitions() []broker.Definition {
 				if err != nil {
 					return nil, err
 				}
+				pin, _ := h.root.PinnedSnapshot(ctx)
 				items := make([]map[string]any, 0, len(snapshots))
 				for _, snapshot := range snapshots {
-					items = append(items, map[string]any{"id": snapshot.ID, "kind": snapshot.Kind, "createdAt": snapshot.Created})
+					item := map[string]any{"id": snapshot.ID, "kind": snapshot.Kind, "createdAt": snapshot.Created}
+					if pin == snapshot {
+						item["pinnedForUpdate"] = true
+					}
+					items = append(items, item)
 				}
 				return map[string]any{
 					"formatVersion": h.root.FormatVersion(),

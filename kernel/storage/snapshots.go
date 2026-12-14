@@ -52,6 +52,7 @@ type snapshotRotation struct {
 	stopped     chan struct{}
 	writes      atomic.Uint64
 	saved       uint64
+	proven      string
 	lastFailure atomic.Int64
 }
 
@@ -124,7 +125,11 @@ func (r *Root) verifiedSnapshots(verify bool) ([]Snapshot, error) {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".seal") {
 			continue
 		}
-		item, err := r.readSnapshot(strings.TrimSuffix(entry.Name(), ".seal"), verify)
+		id := strings.TrimSuffix(entry.Name(), ".seal")
+		if !contract.IsID(id) {
+			continue
+		}
+		item, err := r.readSnapshot(id, verify)
 		if err == nil {
 			list = append(list, item)
 		} else if verify {
@@ -141,6 +146,23 @@ func (r *Root) verifiedSnapshots(verify bool) ([]Snapshot, error) {
 		return strings.Compare(b.ID, a.ID)
 	})
 	return list, nil
+}
+
+func (r *Root) PinnedSnapshot(ctx context.Context) (Snapshot, error) {
+	r.rotation.mu.Lock()
+	defer r.rotation.mu.Unlock()
+	if r.closed.Load() {
+		return Snapshot{}, ErrConflict
+	}
+	pin, err := r.updatePin(ctx)
+	if err != nil || pin.ID == "" {
+		return Snapshot{}, err
+	}
+	item, err := r.readSnapshot(pin.ID, false)
+	if err != nil || !pin.matches(item) {
+		return Snapshot{}, ErrGroupUnproven
+	}
+	return item, nil
 }
 
 func (r *Root) Snapshots() ([]Snapshot, int64, error) {
@@ -288,6 +310,11 @@ func (r *Root) captureSnapshot(ctx context.Context, target string) (Snapshot, er
 }
 
 func (r *Root) rotateSnapshots(ctx context.Context) error {
+	_, done := r.UpdateGate.Enter(ctx, false)
+	if done == nil {
+		return nil
+	}
+	defer done()
 	r.rotation.mu.Lock()
 	defer r.rotation.mu.Unlock()
 	version := r.rotation.writes.Load()
@@ -302,21 +329,36 @@ func (r *Root) rotateSnapshots(ctx context.Context) error {
 	if r.SpaceJoinPending() || r.syncSwitch.Load() != nil {
 		return ErrConflict
 	}
+	pin, err := r.updatePin(ctx)
+	if err != nil {
+		return err
+	}
 	record, err := r.captureSnapshot(ctx, filepath.Join(path, "verified"))
 	if err != nil {
 		return err
 	}
+	if err := r.trimSnapshots(ctx, record.ID, pin.ID); err != nil {
+		return err
+	}
+	r.rotation.saved = version
+	return nil
+}
+
+func (r *Root) trimSnapshots(ctx context.Context, newest, pinned string) error {
 	list, err := r.verifiedSnapshots(true)
 	if err != nil {
 		return err
 	}
 	retained := 0
+	if newest != "" {
+		retained++
+	}
 	for _, item := range list {
-		if item.Kind != "hot" {
+		if item.Kind != "hot" || item.ID == pinned || item.ID == newest {
 			continue
 		}
 		retained++
-		if retained <= snapshotRetention || item.ID == record.ID {
+		if retained <= snapshotRetention {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -330,7 +372,6 @@ func (r *Root) rotateSnapshots(ctx context.Context) error {
 			return err
 		}
 	}
-	r.rotation.saved = version
 	return r.synchronizeDirectory(snapshotDirectory)
 }
 

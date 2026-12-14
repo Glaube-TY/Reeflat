@@ -15,8 +15,8 @@ final class UpdateJournal {
     private static final String[][] FIELDS = {
         {"platform", "android"}, {"edition", "debug|release"}, {"event", "check|download|install"},
         {"channel", "stable|preview"}, {"source", "none|github|r2"}, {"route", "none|direct|proxy"},
-        {"stage", "available|current|empty|ahead|unavailable|ready|handoff|verifying|cancelled|failed"},
-        {"code", "ok|update_unavailable|update_download_failed|permission|cancelled|insufficient_storage"},
+        {"stage", "available|current|empty|ahead|unavailable|ready|handoff|verifying|cancelled|failed|restart_required"},
+        {"code", "ok|update_unavailable|update_download_failed|permission|cancelled|insufficient_storage|update_snapshot_failed|update_drain_timeout|update_shutdown_failed|update_drafts_pending"},
         {"elapsedBucket", "<500ms|<2s|<10s|>=10s"}, {"attemptId", "[a-f0-9A-F]{8,16}"}
     };
     private final File current;

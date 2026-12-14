@@ -388,12 +388,45 @@ func run() error {
 		handle = service.wrap(handle, root)
 		beforeDrain = append([]func(){service.close}, beforeDrain...)
 	}
+	if managedLaunch && bridge != nil {
+		ordinaryCall := handle
+		handle = func(ctx context.Context, packet []byte) broker.Response {
+			if len(packet) <= 512 {
+				var command struct {
+					Format int    `json:"format"`
+					ID     string `json:"id"`
+					Action string `json:"nativeUpdate"`
+					Target string `json:"target"`
+				}
+				if contract.Decode(packet, &command) == nil && command.Format == 1 && command.Action != "" && command.ID != "" {
+					response := broker.Response{ID: command.ID, SpaceID: root.SpaceID()}
+					switch command.Action {
+					case "inspect":
+						response.Result = catalogHost.UpdateActivity()
+					case "prepare":
+						response.Code = catalogHost.PrepareUpdate(ctx, command.Target)
+					case "release":
+						catalogHost.ReleaseUpdate()
+					default:
+						response.Code = "invalid_argument"
+					}
+					response.OK = response.Code == ""
+					response.SavedAt = root.SavedAt()
+					return response
+				}
+			}
+			return ordinaryCall(ctx, packet)
+		}
+	}
 	err = serveWithSystem(ctx, os.Stdin, os.Stdout, handle, bridge, beforeDrain...)
 	catalogHost.FinishLaunch(err == nil && (bridge == nil || bridge.cleanExit))
-	catalogHost.Close()
-	err = errors.Join(err, root.Close())
-	if ordinary && *useBridge {
-		err = errors.Join(err, json.NewEncoder(os.Stdout).Encode(broker.Response{ID: "workspace-final-save", OK: err == nil, SavedAt: root.SavedAt(), SpaceID: root.SpaceID()}))
+	return closeWorkspace(err, catalogHost, root, ordinary && *useBridge, json.NewEncoder(os.Stdout))
+}
+
+func closeWorkspace(err error, host interface{ Close() error }, root *storage.Root, receipt bool, output *json.Encoder) error {
+	err = errors.Join(err, host.Close(), root.Close())
+	if receipt {
+		err = errors.Join(err, output.Encode(broker.Response{ID: "workspace-final-save", OK: err == nil, SavedAt: root.SavedAt(), SpaceID: root.SpaceID()}))
 	}
 	return err
 }

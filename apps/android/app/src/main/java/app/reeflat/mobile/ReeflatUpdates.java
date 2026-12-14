@@ -109,7 +109,27 @@ final class ReeflatUpdates {
         return state;
     }
 
+    private boolean locked() {
+        return state != null && ("restart_required".equals(state.optString("phase")) || "handoff".equals(state.optString("phase")));
+    }
+
+    void returned(ReeflatPlugin plugin) {
+        if (state == null || !"handoff".equals(state.optString("phase"))) return;
+        boolean restored = plugin.restoreHost();
+        publish(restored ? "ready" : "restart_required", state.optJSONObject("preferences"), restored ? null : "update_shutdown_failed");
+    }
+
+    boolean sameVersion() {
+        try {
+            PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return BuildConfig.VERSION_NAME.equals(installed.versionName) && versionCode(installed) == BuildConfig.VERSION_CODE;
+        } catch (Exception failure) {
+            return false;
+        }
+    }
+
     JSObject configure(JSONObject input) throws Exception {
+        if (locked()) return state;
         JSONObject prefs = preferences("configure", input);
         if (state == null || !prefs.optString("channel").equals(state.optString("channel"))) {
             offer = null;
@@ -137,6 +157,7 @@ final class ReeflatUpdates {
     }
 
     JSObject run(String action, String taskId, String version, ReeflatPlugin plugin) throws Exception {
+        if (locked()) return state;
         JSONObject prefs = snapshot().getJSONObject("preferences");
         String channel = prefs.getString("channel");
         boolean automatic = "auto".equals(action);
@@ -181,15 +202,17 @@ final class ReeflatUpdates {
                     current.finish();
                     transfer = null;
                 }
-            } else if ("install".equals(action) && "ready".equals(state.optString("phase"))) {
-                publish("installing", prefs, null);
+            } else if (("install".equals(action) || "preflight".equals(action)) && "ready".equals(state.optString("phase"))) {
+                boolean preflight = "preflight".equals(action);
+                if (!preflight) publish("installing", prefs, null);
                 try {
-                    boolean permission = plugin.startInstaller(channel, version);
-                    phase = permission ? "ready" : "handoff";
-                    if (permission) code = "permission";
+                    code = plugin.startInstaller(channel, version, preflight);
+                    phase = "update_shutdown_failed".equals(code) ? "restart_required" : preflight || !code.isEmpty() ? "ready" : "handoff";
+                    if (preflight) return publish(phase, prefs, code);
                 } catch (Exception failure) {
                     phase = verified == null ? "failed" : "ready";
                     code = verified == null ? "update_download_failed" : "update_unavailable";
+                    if (preflight) return publish(phase, prefs, code);
                 }
             } else throw new IOException();
         }

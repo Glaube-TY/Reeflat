@@ -110,17 +110,28 @@ func (r *Root) indexFlexibleRecords(ctx context.Context, scope string, args []an
 		idx.scopes[scope] = cached
 		return cached.db, nil
 	}
-	if build && !idx.building {
+	if build && !idx.building && !r.closed.Load() {
+		parent, done := r.UpdateGate.Enter(context.Background(), true)
+		if done == nil {
+			return nil, nil
+		}
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		r.cancelIndex = cancel
+		r.indexWorkers.Add(1)
 		idx.building = true
 		delete(idx.scopes, scope)
-		go r.rebuildFlexibleIndex(scope, slices.Clone(args), proof, r.stateGeneration, cached.db)
+		arguments := slices.Clone(args)
+		go func(generation uint64) {
+			defer r.indexWorkers.Done()
+			defer done()
+			defer cancel()
+			r.rebuildFlexibleIndex(ctx, scope, arguments, proof, generation, cached.db)
+		}(r.stateGeneration)
 	}
 	return nil, nil
 }
 
-func (r *Root) rebuildFlexibleIndex(scope string, args []any, proof journalValidation, generation uint64, db *sql.DB) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+func (r *Root) rebuildFlexibleIndex(ctx context.Context, scope string, args []any, proof journalValidation, generation uint64, db *sql.DB) {
 	db, err := r.refreshFlexibleIndex(ctx, scope, args, proof, generation, db)
 	r.mu.Lock()
 	defer r.mu.Unlock()

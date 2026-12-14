@@ -59,6 +59,7 @@ export function SyncOverview({context,locale,active}:{context:string;locale:'zh'
     {metrics.map(key=><div key={key}><dt>{translate(locale,`sync.${key}`)}</dt><dd data-sync-stat={key} data-attention={status[key]>0&&['pendingMaterialization','conflicts','validationFailed'].includes(key)||undefined}>{status[key]}</dd></div>)}
    </dl>
    {status.pendingMaterialization>0&&<p data-rf-part="setting-detail">{translate(locale,'sync.heldOriginals')}</p>}
+   {status.validationFailed>0&&<p data-rf-part="setting-detail">{translate(locale,'sync.validationFailedHint')}</p>}
    {status.conflicts>0&&<p data-rf-part="setting-detail">{translate(locale,'sync.retainedBranches')}</p>}
    {owners?.map(owner=><div data-rf-part="setting-row" data-sync-owner={owner.key} key={owner.key}>
     <span data-rf-part="setting-path">{owner.key}</span>

@@ -28,7 +28,7 @@ export interface HubMember {id:string;displayName:string;name?:string;status:'ap
 export function syncFailure(code:string,zh:boolean,platform?:string){
  if(code==='scope_denied')return translate(zh,'sync.scopeMismatch');
  if(code==='space_not_empty')return translate(zh,platform==='android'?'sync.spaceNotEmptyMobile':'sync.spaceNotEmptyDesktop');
- if(code==='protocol_version')return translate(zh,'sync.updateHubProtocol');
+ if(code==='protocol_version'||code==='426')return translate(zh,'sync.updateHubProtocol');
  if(code==='not_entitled'||code==='entitlement_required')return translate(zh,'sync.hubAccessRequired');
  if(code==='sync_switch_unsettled')return translate(zh,'sync.modeResolveFirst');
  if(code==='epoch_mismatch')return translate(zh,'sync.checkHubEpoch');

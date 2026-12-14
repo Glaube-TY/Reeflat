@@ -615,7 +615,10 @@ func (h *Host) syncAuthorityMaintenance(ctx context.Context, authority *syncAuth
 			case <-presenceLife.Done():
 				return
 			case <-timer.C:
-				h.refreshSyncAuthority(presenceLife, authority)
+				if _, done := h.root.UpdateGate.Enter(presenceLife, false); done != nil {
+					h.refreshSyncAuthority(presenceLife, authority)
+					done()
+				}
 				timer.Reset(30 * time.Second)
 			}
 		}
@@ -628,11 +631,16 @@ func (h *Host) syncAuthorityMaintenance(ctx context.Context, authority *syncAuth
 			if !open {
 				return
 			}
+			done := h.root.UpdateGate.AwaitAdmission(ctx)
+			if done == nil {
+				return
+			}
 			binding, err := h.root.ReadSyncBinding(ctx)
 			if err == nil && binding != nil && binding.Role == "hub" && binding.ServerKey == authority.key {
 				_ = h.root.PublishSyncPending(ctx, binding.Epoch)
 				authority.Notify()
 			}
+			done()
 		}
 	}
 }

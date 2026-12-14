@@ -234,6 +234,11 @@ pub fn close_all(app: &AppHandle) {
 }
 
 pub fn depart(app: &AppHandle, scope: Arc<Workspace>, destination: Destination) {
+    if destination == Destination::Close && app.state::<Arc<Host>>().updates.exit_only() {
+        let window = app.get_webview_window(&scope.label);
+        close_root(app, scope, window);
+        return;
+    }
     if app.state::<Arc<Host>>().updates.draining() || !scope.open.load(Ordering::Acquire) {
         return;
     }
@@ -387,7 +392,8 @@ pub fn interactive(host: &Host, scope: &Workspace) {
 }
 
 pub fn close_root(app: &AppHandle, scope: Arc<Workspace>, window: Option<WebviewWindow>) {
-    if app.state::<Arc<Host>>().updates.draining() {
+    let host = app.state::<Arc<Host>>();
+    if host.updates.draining() && !host.updates.exit_only() {
         return;
     }
     if !scope.open.swap(false, Ordering::AcqRel) {
@@ -406,7 +412,7 @@ pub fn close_root(app: &AppHandle, scope: Arc<Workspace>, window: Option<Webview
         scope.api.lock().await.stop();
         if !scope.root.as_os_str().is_empty() {
             scope.kernel.stop_accepting();
-            if let Some(mut geometry) = geometry {
+            if let Some(mut geometry) = geometry.filter(|_| !host.updates.exit_only()) {
                 if let Some(fields) = geometry.as_object_mut() {
                     fields.remove("scale");
                 }
@@ -443,31 +449,63 @@ pub fn close_root(app: &AppHandle, scope: Arc<Workspace>, window: Option<Webview
     });
 }
 
+fn rollback_update<T>(
+    windows: &[T],
+    prepared: usize,
+    irreversible: bool,
+    release: impl Fn(&T),
+    resume: impl Fn(&T),
+) {
+    if irreversible {
+        return;
+    }
+    windows.iter().take(prepared).for_each(release);
+    windows.iter().for_each(resume);
+}
+
 struct UpdateWindow {
     scope: Arc<Workspace>,
     departure: Option<String>,
 }
 
 #[derive(Default)]
-pub struct UpdateWindows(Vec<UpdateWindow>);
+pub struct UpdateWindows {
+    windows: Vec<UpdateWindow>,
+    prepared: usize,
+    irreversible: bool,
+}
 
 impl Drop for UpdateWindows {
     fn drop(&mut self) {
-        for window in &self.0 {
-            if let Some(id) = &window.departure {
-                let mut pending = window.scope.close_check.lock().unwrap();
-                if pending.as_ref().is_some_and(|request| request.id == *id) {
-                    pending.take();
+        rollback_update(
+            &self.windows,
+            self.prepared,
+            self.irreversible,
+            |window| {
+                if !window.scope.root.as_os_str().is_empty() {
+                    window.scope.kernel.release_update();
                 }
-                window.scope.emit("lifecycle.resume", json!(id));
-            }
-            window.scope.update_frozen.store(false, Ordering::Release);
-        }
+            },
+            |window| {
+                if let Some(id) = &window.departure {
+                    let mut pending = window.scope.close_check.lock().unwrap();
+                    if pending.as_ref().is_some_and(|request| request.id == *id) {
+                        pending.take();
+                    }
+                    window.scope.emit("lifecycle.resume", json!(id));
+                }
+                window.scope.update_frozen.store(false, Ordering::Release);
+            },
+        );
     }
 }
 
 impl UpdateWindows {
-    pub async fn prepare(app: &AppHandle, host: &Arc<Host>) -> Result<Self, &'static str> {
+    pub async fn prepare(
+        app: &AppHandle,
+        host: &Arc<Host>,
+        target: &str,
+    ) -> Result<Self, &'static str> {
         let (prepared, ready) = oneshot::channel();
         let handle = app.clone();
         let host = host.clone();
@@ -476,8 +514,14 @@ impl UpdateWindows {
             let _ = prepared.send(outcome);
         })
         .map_err(|_| "busy")?;
-        let (windows, confirms) = ready.await.map_err(|_| "busy")??;
+        let (mut windows, confirms) = ready.await.map_err(|_| "busy")??;
         wait_for_update_departures(confirms, Duration::from_secs(35)).await?;
+        for window in &windows.windows {
+            windows.prepared += 1;
+            if !window.scope.root.as_os_str().is_empty() {
+                window.scope.kernel.prepare_update(target).await?;
+            }
+        }
         Ok(windows)
     }
 
@@ -521,16 +565,18 @@ impl UpdateWindows {
                 Some(id)
             };
             drop(pending);
-            windows.0.push(UpdateWindow { scope, departure });
+            windows.windows.push(UpdateWindow { scope, departure });
         }
         Ok((windows, confirms))
     }
 
-    pub async fn shutdown(&self, host: &Host) -> Result<(), &'static str> {
-        for window in &self.0 {
+    pub async fn shutdown(&mut self, host: &Host) -> Result<(), &'static str> {
+        self.irreversible = true;
+        host.updates.restart_required.store(true, Ordering::Release);
+        for window in &self.windows {
             window.scope.api.lock().await.stop();
         }
-        for window in &self.0 {
+        for window in &self.windows {
             if window.scope.root.as_os_str().is_empty() {
                 continue;
             }
@@ -571,6 +617,28 @@ async fn wait_for_update_departures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_prepared_before_resume_only_while_reversible() {
+        for irreversible in [false, true] {
+            let events = std::cell::RefCell::new(Vec::new());
+            rollback_update(
+                &[1, 2, 3],
+                2,
+                irreversible,
+                |n| events.borrow_mut().push(-*n),
+                |n| events.borrow_mut().push(*n),
+            );
+            assert_eq!(
+                events.into_inner(),
+                if irreversible {
+                    vec![]
+                } else {
+                    vec![-1, -2, 1, 2, 3]
+                }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn update_requires_all_departures_and_stops_on_refusal() {

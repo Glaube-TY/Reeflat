@@ -11,6 +11,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func sameStorageVolume(a, b string) (bool, error) {
+	var first, second unix.Stat_t
+	if err := unix.Stat(a, &first); err != nil {
+		return false, err
+	}
+	if err := unix.Stat(b, &second); err != nil {
+		return false, err
+	}
+	return first.Dev == second.Dev, nil
+}
+
 func availableStorage(path string) (uint64, error) {
 	var volume unix.Statfs_t
 	if err := unix.Statfs(path, &volume); err != nil {

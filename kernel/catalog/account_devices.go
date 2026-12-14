@@ -136,9 +136,13 @@ func (h *Host) watchAccountLogin() {
 	spaceBindingChecked := false
 	for {
 		ctx, cancel := context.WithTimeout(h.lanLife, 20*time.Second)
-		session := h.checkAccountLogin(ctx)
-		if !spaceBindingChecked && session != nil {
-			spaceBindingChecked = h.checkAccountSpaceBinding(ctx, session)
+		_, done := h.root.UpdateGate.Enter(ctx, false)
+		if done != nil {
+			session := h.checkAccountLogin(ctx)
+			if !spaceBindingChecked && session != nil {
+				spaceBindingChecked = h.checkAccountSpaceBinding(ctx, session)
+			}
+			done()
 		}
 		cancel()
 		select {

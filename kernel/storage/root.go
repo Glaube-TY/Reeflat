@@ -36,6 +36,9 @@ const fixtureMarker = "Reeflat isolated Go migration fixture; format 1\n"
 // Root is private storage authority, never a plugin SDK object.
 type Root struct {
 	rotation        snapshotRotation
+	UpdateGate      UpdateGate
+	indexWorkers    sync.WaitGroup
+	cancelIndex     context.CancelFunc
 	recoveryOffline bool
 	mu              sync.Mutex
 	sharedWrites    sync.Mutex
@@ -512,6 +515,12 @@ func (r *Root) Close() error {
 	if r.closed.Swap(true) {
 		return nil
 	}
+	if r.cancelIndex != nil {
+		r.cancelIndex()
+	}
+	r.mu.Unlock()
+	r.indexWorkers.Wait()
+	r.mu.Lock()
 	for observer := range r.stateSignals {
 		close(observer)
 	}

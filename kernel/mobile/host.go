@@ -196,6 +196,22 @@ func (h *Host) ServiceReady() {
 	}
 }
 
+func (h *Host) PrepareUpdate(target string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed.Load() || h.plugins == nil || h.backend != "android" {
+		return "update_snapshot_failed"
+	}
+	return h.plugins.PrepareUpdate(h.life, target)
+}
+func (h *Host) ReleaseUpdate() {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.plugins != nil && h.backend == "android" {
+		h.plugins.ReleaseUpdate()
+	}
+}
+
 func (h *Host) Close() error {
 	h.closed.Store(true)
 	h.StopServing()

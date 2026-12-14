@@ -187,6 +187,11 @@ func (h *Host) RefreshNotificationAlarms() {
 }
 
 func (h *Host) ImportNotificationAlarms(ctx context.Context, input, token string) error {
+	_, done := h.root.UpdateGate.Enter(ctx, false)
+	if done == nil {
+		return storage.ErrConflict
+	}
+	defer done()
 	if len(input) > 768*1024 {
 		return storage.ErrBodyTooLarge
 	}
@@ -285,7 +290,11 @@ func (work *notificationWork) process() {
 		hub.mu.Unlock()
 		return
 	}
-	if hub.notificationRunning {
+	_, done := hub.host.root.UpdateGate.Enter(hub.life, false)
+	if done == nil || hub.notificationRunning {
+		if done != nil {
+			done()
+		}
 		work.next = time.Now().Add(40 * time.Millisecond)
 		hub.mu.Unlock()
 		return
@@ -299,6 +308,7 @@ func (work *notificationWork) process() {
 
 	go func() {
 		defer hub.notificationWorkers.Done()
+		defer done()
 		ctx, cancel := context.WithTimeout(hub.life, 12*time.Second)
 		defer cancel()
 		next := time.Time{}

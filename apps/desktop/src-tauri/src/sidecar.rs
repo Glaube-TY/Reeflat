@@ -96,9 +96,60 @@ struct Gate {
     claims: HashMap<String, oneshot::Sender<Value>>,
     native: Option<mpsc::Sender<Value>>,
     worker: bool,
-    clean_root: bool,
+    checkpoint: CloseCheckpoint,
     workspace_error: Option<&'static str>,
     reader_done: bool,
+}
+
+#[derive(Default)]
+struct CloseCheckpoint {
+    space: Option<String>,
+    minimum: u64,
+    invalid: bool,
+    receipt: Option<Value>,
+}
+
+fn saved_at(value: &Value) -> Option<u64> {
+    let digits = value.as_str()?;
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|stamp| *stamp <= i64::MAX as u64)
+}
+
+impl CloseCheckpoint {
+    fn observe(&mut self, reply: &Value) {
+        if reply.get("spaceId").is_none() && reply.get("savedAt").is_none() {
+            return;
+        }
+        let Some(space) = reply["spaceId"]
+            .as_str()
+            .filter(|s| Uuid::parse_str(s).is_ok_and(|id| !id.is_nil() && id.to_string() == *s))
+        else {
+            self.invalid = true;
+            return;
+        };
+        let Some(stamp) = saved_at(&reply["savedAt"]) else {
+            self.invalid = true;
+            return;
+        };
+        if self.space.get_or_insert_with(|| space.to_owned()).as_str() != space {
+            self.invalid = true;
+        }
+        self.minimum = self.minimum.max(stamp);
+    }
+    fn clean(&self) -> bool {
+        !self.invalid
+            && self.space.is_some()
+            && self.receipt.as_ref().is_some_and(|reply| {
+                reply["ok"] == true
+                    && reply["spaceId"].as_str() == self.space.as_deref()
+                    && saved_at(&reply["savedAt"]).is_some_and(|stamp| stamp >= self.minimum)
+            })
+    }
 }
 
 struct PipeState {
@@ -186,11 +237,13 @@ impl PipeState {
             return true;
         }
         if id == "workspace-final-save" {
-            gate.clean_root = reply["ok"] == true
-                && reply["spaceId"]
-                    .as_str()
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            if gate.checkpoint.receipt.replace(reply).is_some() {
+                gate.checkpoint.invalid = true;
+            }
             return true;
+        }
+        if gate.outstanding.contains_key(id) {
+            gate.checkpoint.observe(&reply);
         }
         gate.search_owners.remove(id);
         if let Some(Some(waiting)) = gate.outstanding.remove(id) {
@@ -268,7 +321,7 @@ impl Sidecar {
                 claims: HashMap::new(),
                 native: Some(native),
                 worker: arguments.contains(&OsStr::new("--system-worker")),
-                clean_root: false,
+                checkpoint: CloseCheckpoint::default(),
                 workspace_error: None,
                 reader_done: false,
             }),
@@ -390,6 +443,44 @@ impl Sidecar {
             _ => FRAME_LIMIT,
         };
         let frame = json!({"format": 1, "id": id, "operationId": operation, "input": input});
+        self.exchange(id, frame, limit, operation, search).await
+    }
+
+    pub async fn prepare_update(&self, target: &str) -> Result<(), &'static str> {
+        let id = Uuid::new_v4().to_string();
+        let frame = json!({"format":1,"id":id,"nativeUpdate":"prepare","target":target});
+        let reply = self
+            .exchange(id, frame, FRAME_LIMIT, "nativeUpdate", None)
+            .await;
+        if reply["ok"] == true {
+            let gate = self.state.gate.lock().unwrap();
+            if !gate.checkpoint.invalid && gate.checkpoint.space.is_some() {
+                return Ok(());
+            }
+        }
+        Err(match reply["code"].as_str() {
+            Some("insufficient_storage") => "insufficient_storage",
+            Some("update_drain_timeout") => "update_drain_timeout",
+            _ => "update_snapshot_failed",
+        })
+    }
+
+    pub fn release_update(&self) {
+        let frame = json!({"format":1,"id":Uuid::new_v4().to_string(),"nativeUpdate":"release","target":""});
+        let writer = self.state.gate.lock().unwrap().writes.clone();
+        if let (Some(writer), Ok(packet)) = (writer, encode(&frame, FRAME_LIMIT)) {
+            let _ = writer.send(packet);
+        }
+    }
+
+    async fn exchange(
+        &self,
+        id: String,
+        frame: Value,
+        limit: usize,
+        operation: &str,
+        search: Option<(&str, &str)>,
+    ) -> Value {
         let Ok(frame) = encode(&frame, limit) else {
             return failure(&id, "invalid_argument");
         };
@@ -419,6 +510,7 @@ impl Sidecar {
             state: &self.state,
         };
         let duration = match operation {
+            "nativeUpdate" => 960,
             "platform.views.invoke" | "platform.views.menu.invoke" => 135,
             "native.programs.choose" | "native.resources.choose" | "native.resources.menu" => 125,
             "platform.storage.describe" | "platform.backup.recover" => 900,
@@ -483,10 +575,39 @@ impl Sidecar {
                 .drained
                 .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.reader_done)
                 .unwrap();
-            if !gate.reader_done || !gate.clean_root {
+            if !gate.reader_done || !gate.checkpoint.clean() {
                 return Err(io::Error::other("workspace close receipt missing"));
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    #[test]
+    fn requires_consistent_save() {
+        let space = Uuid::new_v4().to_string();
+        let mut checkpoint = CloseCheckpoint::default();
+        checkpoint.observe(&json!({"spaceId":space,"savedAt":"42"}));
+        assert!(!checkpoint.clean());
+        for stamp in [
+            json!("41"),
+            json!("-1"),
+            json!(1.5),
+            json!(null),
+            json!("+43"),
+            json!("18446744073709551615"),
+        ] {
+            checkpoint.receipt = Some(json!({"ok":true,"spaceId":space,"savedAt":stamp}));
+            assert!(!checkpoint.clean());
+        }
+        checkpoint.receipt = Some(json!({"ok":true,"spaceId":Uuid::new_v4(),"savedAt":"43"}));
+        assert!(!checkpoint.clean());
+        checkpoint.receipt = Some(json!({"ok":false,"spaceId":space,"savedAt":"43"}));
+        assert!(!checkpoint.clean());
+        checkpoint.receipt = Some(json!({"ok":true,"spaceId":space,"savedAt":"42"}));
+        assert!(checkpoint.clean());
     }
 }

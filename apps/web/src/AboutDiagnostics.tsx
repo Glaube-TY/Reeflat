@@ -150,11 +150,16 @@ function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationU
   empty:channel==='preview'?'settings.updateNoPreview':'settings.updateNoStable',unavailable:'settings.updateUnavailable',
   downloading:'settings.updateDownloading',verifying:'settings.updateVerifying',cancelled:'settings.updateCancelled',installing:'settings.updateSaving',
   handoff:'settings.updateHandoff',ready:code==='permission'?'settings.updateAllowInstall':'settings.updateReady',
-  failed:code==='insufficient_storage'?'settings.updateStorage':code==='update_download_failed'?'settings.updateDownloadFailed':'settings.updateUnavailable',restart_required:'settings.updateRestartRequired'
+  failed:code==='update_download_failed'?'settings.updateDownloadFailed':'settings.updateUnavailable'
  };
- const message=error??(code==='update_unavailable'?'settings.updateUnavailable':status[phase]);
+ if(phase==='restart_required')return <p role="alert" data-rf-part="setting-detail">{t('settings.updateRestartRequired')}</p>;
+ const guidance:Partial<Record<string,MessageKey>>={
+  update_snapshot_failed:'settings.updateSnapshotFailed',update_drain_timeout:'settings.updateDrainTimeout',
+  insufficient_storage:'settings.updateStorage',update_drafts_pending:'settings.updateDraftsPending',update_unavailable:'settings.updateUnavailable'
+ };
+ const message=error??guidance[code??'']??status[phase];
  const frequencies={manual:'settings.updateManual',startup:'settings.updateStartup',daily:'settings.updateDaily',weekly:'settings.updateWeekly'} as const;
- const actionable=offer&&phase!=='handoff'&&phase!=='restart_required';
+ const actionable=offer&&phase!=='handoff';
  return <>
   <div data-rf-part="update-options">
    <SettingSelect id="update-frequency" label={t('settings.updateFrequency')} value={frequency} disabled={disabled}

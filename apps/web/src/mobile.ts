@@ -22,7 +22,7 @@ const bridge=registerPlugin<AndroidAppearance&{
  addListener(event:'notificationsChanged'|'notificationActivate',handler:(value:{token:string})=>void):Promise<{remove():Promise<void>}>;
  applicationDiagnostics():Promise<{system:string;version?:string;kernelVersion?:string;webViewPackage?:string;webViewVersion?:string;network?:NetworkDiagnostic}>;
  addListener(event:'updatesChanged',handler:(value:ApplicationUpdate)=>void):Promise<{remove():Promise<void>}>;
- applicationUpdate(input:UpdateRequest):Promise<ApplicationUpdate>;
+ applicationUpdate(input:UpdateRequest|(Omit<UpdateRequest,'action'>&{action:'preflight'})):Promise<ApplicationUpdate>;
  updateLogs():Promise<{text:string}>;
  copyApplicationDiagnostics(input:{text:string}):Promise<void>;
  setSurfaceAppearance(input:{rgb:number;light:boolean}):Promise<void>;
@@ -101,11 +101,16 @@ export const mobileUpdateLogs=()=>bridge.updateLogs();
 export const onMobileUpdate=(listener:(state:ApplicationUpdate)=>void)=>bridge.addListener('updatesChanged',listener);
 export async function mobileApplicationUpdate(input:UpdateRequest){
  if(input.action!=='install')return bridge.applicationUpdate(input);
+ const verified=await bridge.applicationUpdate({...input,action:'preflight'});
+ if(verified.phase!=='ready'||verified.code)return verified;
  const resume=freezeWindowInput();
  try{
   if(!await prepareInlineDeparture())throw Error('update_drafts_pending');
-  return await bridge.applicationUpdate(input);
- }finally{resume();}
+  const result=await bridge.applicationUpdate(input);
+  if(result.phase==='handoff'||result.phase==='restart_required')return result;
+  resume();
+  return result;
+ }catch(error){resume();throw error;}
 }
 export async function openMobileLink(uri:string){
  const url=new URL(uri);
