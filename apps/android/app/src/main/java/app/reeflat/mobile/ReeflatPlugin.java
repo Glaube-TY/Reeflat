@@ -537,6 +537,12 @@ public class ReeflatPlugin extends Plugin {
     @PluginMethod public void applicationUpdate(PluginCall call) {
         if (closed) { call.reject("update_unavailable"); return; }
         String action = call.getString("action", "");
+        if ("cancel".equals(action)) {
+            if (!updates.cancel(call.getString("taskId", ""))) { call.reject("busy"); return; }
+            try { call.resolve(updates.snapshot()); }
+            catch (Exception failure) { call.reject("update_unavailable"); }
+            return;
+        }
         if ("snapshot".equals(action) || "configure".equals(action)) {
             try {
                 preferencesExecutor.execute(() -> {

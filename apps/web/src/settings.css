@@ -77,6 +77,11 @@ button[data-update-available]::after{position:absolute;inset-block-start:var(--r
 [data-rf-part=update-options] > [data-rf-part=mobile-setting-choice]{inline-size:100%}
 [data-rf-part=update-options] > [data-rf-part=mobile-setting-choice] > button{padding-inline:calc(var(--rf-space) * 2)}
 [data-rf-part=update-options] button,[data-rf-part=mobile-settings-content] [data-rf-part=about-content] button{min-block-size:44px}
+[data-rf-part=update-progress]{
+ display:flex;align-items:center;flex-wrap:wrap;gap:calc(var(--rf-space) * 2);
+ font-size:var(--rf-type-size-label);font-variant-numeric:tabular-nums;color:var(--rf-text-muted);
+}
+[data-rf-part=update-progress] progress{flex:1 1 7rem;min-inline-size:0}
 [data-rf-part=update-hint]{color:var(--rf-text-muted)}
 [data-rf-part=update-notes]{max-block-size:12em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
 [data-rf-part=update-notes]:focus-visible{outline:var(--rf-focus-width) solid var(--rf-focus-color)}

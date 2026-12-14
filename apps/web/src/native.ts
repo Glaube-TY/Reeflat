@@ -27,9 +27,10 @@ export interface ApplicationUpdate {
  taskId:string;sequence:number;channel:ReleaseChannel;edition:'installed'|'portable'|'development'|'release'|'debug';
  phase:'idle'|'checking'|'available'|'current'|'ahead'|'empty'|'unavailable'|'downloading'|'verifying'|'ready'|'installing'|'handoff'|'failed'|'cancelled'|'restart_required';
  preferences:UpdatePreferences;diagnostic?:NetworkDiagnostic;code?:string;
+ progress?:{receivedBytes:number;totalBytes:number|null}|null;
  offer?:{version:string;channel:ReleaseChannel;size:number;notes:string;pubDate?:string;source:'r2'|'github';installable:boolean}
 }
-export type UpdateRequest={action:'snapshot'|'configure'|'auto'|'check'|'download'|'install';preferences?:UpdateChoice;taskId?:string;channel?:ReleaseChannel;version?:string};
+export type UpdateRequest={action:'snapshot'|'configure'|'auto'|'check'|'download'|'cancel'|'install';preferences?:UpdateChoice;taskId?:string;channel?:ReleaseChannel;version?:string};
 export interface WindowChromeState {title:string;maximized:boolean;fullscreen:boolean;focused:boolean}
 export interface LocalAPIInfo {enabled:boolean;remoteEnabled:boolean;url:string;error:string;port:number}
 export interface DataSpaceState {opening?:'index'|'root';current:{path:string;name:string;spaceId?:string}|null;items:{path:string;spaceId:string;name:string;openedAt:number;savedAt:string;running:boolean;recovery?:boolean}[];error:string|null}

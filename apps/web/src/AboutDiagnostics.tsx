@@ -128,14 +128,15 @@ function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationU
  const disabled=working||['checking','downloading','verifying','installing','restart_required'].includes(phase);
  const t=(key:MessageKey)=>translate(locale,key);
  const run=async(request:UpdateRequest)=>{
-  if(disabled)return;
-  setWorking(true);
+  const cancel=request.action==='cancel';
+  if(disabled&&!cancel)return;
+  if(!cancel)setWorking(true);
   setError(undefined);
   try{await requestUpdate(request);}
   catch(reason){
-   setError(reason instanceof Error&&reason.message==='update_drafts_pending'?'settings.updateDraftsPending':'settings.updateUnavailable');
+   if(!cancel)setError(reason instanceof Error&&reason.message==='update_drafts_pending'?'settings.updateDraftsPending':'settings.updateUnavailable');
    void requestUpdate({action:'snapshot'}).catch(()=>{});
-  }finally{setWorking(false);}
+  }finally{if(!cancel)setWorking(false);}
  };
  const change=(choice:Partial<UpdateChoice>)=>void run({action:'configure',preferences:{channel,frequency,skippedVersion,state,...choice}});
  const chooseChannel=async(value:ReleaseChannel)=>{
@@ -143,13 +144,13 @@ function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationU
   change({channel:value});
  };
  const skipped=offer&&offer.version===skippedVersion;
- const ready=phase==='ready';
+ const ready=phase==='ready',downloading=phase==='downloading',retry=phase==='failed'||phase==='cancelled';
  const status:Partial<Record<ApplicationUpdate['phase'],MessageKey>>={
   checking:'settings.updateChecking',current:'settings.updateCurrent',ahead:'settings.updateNoNewerStable',
   empty:channel==='preview'?'settings.updateNoPreview':'settings.updateNoStable',unavailable:'settings.updateUnavailable',
-  downloading:'settings.updateDownloading',verifying:'settings.updateDownloading',installing:'settings.updateSaving',
+  downloading:'settings.updateDownloading',verifying:'settings.updateVerifying',cancelled:'settings.updateCancelled',installing:'settings.updateSaving',
   handoff:'settings.updateHandoff',ready:code==='permission'?'settings.updateAllowInstall':'settings.updateReady',
-  failed:code==='update_download_failed'?'settings.updateDownloadFailed':'settings.updateUnavailable',restart_required:'settings.updateRestartRequired'
+  failed:code==='insufficient_storage'?'settings.updateStorage':code==='update_download_failed'?'settings.updateDownloadFailed':'settings.updateUnavailable',restart_required:'settings.updateRestartRequired'
  };
  const message=error??(code==='update_unavailable'?'settings.updateUnavailable':status[phase]);
  const frequencies={manual:'settings.updateManual',startup:'settings.updateStartup',daily:'settings.updateDaily',weekly:'settings.updateWeekly'} as const;
@@ -165,10 +166,12 @@ function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationU
   </div>
   <UpdateDetails locale={locale} snapshot={snapshot}/>
   <div data-rf-part="settings-actions" data-rf-layout="about-update">
-   {actionable&&<button type="button" data-rf-variant="primary" disabled={disabled} onClick={()=>offer.installable
+   {actionable&&<button type="button" data-rf-variant="primary" disabled={!downloading&&disabled} onClick={()=>downloading
+    ?void run({action:'cancel',taskId})
+    :offer.installable
     ?void run({action:ready?'install':'download',taskId,channel,version:offer.version})
     :void openProductLink(releasePage).catch(()=>setError('settings.productLinkUnavailable'))}>
-    {t(!offer.installable?'settings.openReleases':ready?'settings.saveAndUpdate':'settings.downloadUpdate')}
+    {t(downloading?'settings.cancelDownload':!offer.installable?'settings.openReleases':ready?'settings.saveAndUpdate':retry?'settings.retryDownload':'settings.downloadUpdate')}
    </button>}
    {!ready&&<button type="button" data-rf-variant={actionable?'ghost':'primary'} disabled={disabled} onClick={()=>void run({action:'check'})}>{t('settings.checkUpdates')}</button>}
    {actionable&&!ready&&<button type="button" data-rf-variant="ghost" disabled={disabled} onClick={()=>change({skippedVersion:skipped?'':offer.version})}>{t(skipped?'settings.updateUnskip':'settings.updateSkip')}</button>}

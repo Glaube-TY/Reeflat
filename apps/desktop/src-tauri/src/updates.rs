@@ -1,15 +1,11 @@
 use crate::{accepted, native, rejected, tray::UpdateWindows, Host};
-use reqwest::redirect::Policy;
 use semver::Version;
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use std::{error::Error as _, fmt::Write as _};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tauri::{Manager, Url, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -20,6 +16,8 @@ const MIRROR: &str = "https://dl.reeflat.cn/releases";
 const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
 
 mod diagnostics;
+mod transfer;
+pub(crate) use transfer::cleanup;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -58,7 +56,7 @@ fn due(prefs: &Value, stamp: u64, started: bool) -> bool {
 struct Pending {
     update: Update,
     channel: String,
-    bytes: Option<Vec<u8>>,
+    candidate: Option<transfer::Candidate>,
     size: usize,
     sha256: String,
     source: String,
@@ -68,6 +66,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Updates {
     pending: Mutex<Option<Pending>>,
+    control: transfer::Control,
     draining: AtomicBool,
     restart_required: AtomicBool,
     diagnostic: std::sync::Mutex<Value>,
@@ -160,68 +159,6 @@ fn installer_metadata(metadata: &Value) -> Option<(usize, &str)> {
     .then_some((size, digest))
 }
 
-fn installer_sha256(bytes: &[u8]) -> String {
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(digest, "{byte:02x}").unwrap();
-    }
-    digest
-}
-
-fn download_unavailable(error: &tauri_plugin_updater::Error) -> bool {
-    match error {
-        tauri_plugin_updater::Error::Reqwest(error) => {
-            if error.is_timeout() {
-                return true;
-            }
-            let mut cause = error.source();
-            while let Some(reason) = cause {
-                if let Some(io) = reason.downcast_ref::<std::io::Error>() {
-                    if matches!(
-                        io.kind(),
-                        std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::UnexpectedEof
-                    ) {
-                        return true;
-                    }
-                }
-                cause = reason.source();
-            }
-            false
-        }
-        tauri_plugin_updater::Error::Network(message) => message
-            .strip_prefix("Download request failed with status: ")
-            .and_then(|status| status.split_ascii_whitespace().next())
-            .and_then(|status| status.parse::<u16>().ok())
-            .is_some_and(|status| status == 404 || status == 410 || (500..600).contains(&status)),
-        _ => false,
-    }
-}
-
-async fn download(update: &Update, size: usize) -> Result<Vec<u8>, bool> {
-    let (limit, reached) = oneshot::channel();
-    let mut limit = Some(limit);
-    let mut received = 0;
-    let transfer = update.download(
-        |chunk, total| {
-            received += chunk;
-            if received > size || total.is_some_and(|bytes| bytes != size as u64) {
-                if let Some(limit) = limit.take() {
-                    let _ = limit.send(());
-                }
-            }
-        },
-        || {},
-    );
-    tokio::select! {
-        biased;
-        _ = reached => Err(false),
-        result = transfer => result.map_err(|error| download_unavailable(&error)),
-    }
-}
-
 fn product_link(target: &str) -> Option<&'static str> {
     match target {
         "releases" => Some(RELEASES),
@@ -253,6 +190,16 @@ pub async fn dispatch(
         return open_product_link(window, "releases");
     }
     let updates = &host.updates;
+    if action == "update.cancel" {
+        return if updates
+            .control
+            .cancel(input["taskId"].as_str().unwrap_or_default())
+        {
+            accepted(updates.snapshot())
+        } else {
+            rejected("busy")
+        };
+    }
     let logs = host.installation.profile.join("logs");
     if action == "update.logs" {
         let _lock = updates.logs.lock().unwrap();
@@ -286,6 +233,7 @@ pub async fn dispatch(
         let mut state = updates.snapshot();
         if state["channel"] != prefs["result"]["channel"] {
             pending.take();
+            cleanup(&host.installation.profile);
             state = json!({"phase":"idle","taskId":uuid::Uuid::new_v4().to_string(),"edition":edition(),"channel":prefs["result"]["channel"]});
         }
         state["preferences"] = prefs["result"].clone();
@@ -328,7 +276,14 @@ pub async fn dispatch(
             return rejected("update_unavailable");
         }
         state["phase"] = match action {
-            "update.download" if state["phase"] == "available" || state["phase"] == "failed" => {
+            "update.download"
+                if matches!(
+                    state["phase"].as_str(),
+                    Some("available" | "failed" | "cancelled")
+                ) =>
+            {
+                state["taskId"] = json!(uuid::Uuid::new_v4().to_string());
+                state["progress"] = json!({"receivedBytes":0,"totalBytes":state["offer"]["size"]});
                 json!("downloading")
             }
             "update.install" if state["phase"] == "ready" => json!("installing"),
@@ -336,19 +291,40 @@ pub async fn dispatch(
         }
     }
     state["code"] = Value::Null;
+    let stop = (action == "update.download")
+        .then(|| updates.control.start(state["taskId"].as_str().unwrap()));
     updates.publish(host, state.clone());
     let started = std::time::Instant::now();
-    let reply = perform(
-        host,
-        window,
-        if checking { "update.check" } else { action },
-        input,
-        &channel,
-        &mut pending,
-    )
-    .await;
+    let reply = if let Some(stop) = stop {
+        if let Some(update) = pending.as_mut() {
+            update.candidate = None;
+            match transfer::download(host, update, &mut state, &stop).await {
+                Ok(candidate) => {
+                    update.candidate = Some(candidate);
+                    accepted(Value::Null)
+                }
+                Err(code) => rejected(code),
+            }
+        } else {
+            updates.control.finish();
+            rejected("update_unavailable")
+        }
+    } else {
+        perform(
+            host,
+            window,
+            if checking { "update.check" } else { action },
+            input,
+            &channel,
+            &mut pending,
+        )
+        .await
+    };
+    state["progress"] = Value::Null;
     let result = &reply["result"];
-    let phase = if reply["ok"] != true {
+    let phase = if reply["code"] == "cancelled" {
+        "cancelled"
+    } else if reply["ok"] != true {
         if updates.restart_required.load(Ordering::Acquire) {
             "restart_required"
         } else {
@@ -400,7 +376,7 @@ pub async fn dispatch(
     let mut record = json!({"ts":now(),"attemptId":&uuid::Uuid::new_v4().simple().to_string()[..12],
       "platform":"windows","edition":edition(),"channel":channel,"currentVersion":window.app_handle().package_info().version.to_string(),
       "event":if checking{"check"}else if action=="update.download"{"download"}else{"install"},
-      "source":route["source"].as_str().filter(|v|!v.is_empty()).unwrap_or("none"),
+      "source":state["offer"]["source"].as_str().or_else(||route["source"].as_str()).filter(|v|!v.is_empty()).unwrap_or("none"),
       "route":route["route"].as_str().filter(|v|!v.is_empty()).unwrap_or("none"),
       "stage":phase,"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":match started.elapsed().as_millis(){0..500=>"<500ms",500..2000=>"<2s",2000..10000=>"<10s",_=>">=10s"}});
     if state["offer"]["version"].is_string() {
@@ -425,6 +401,7 @@ async fn perform(
     let installed = edition() == "installed";
     if action == "update.check" {
         pending.take();
+        cleanup(&host.installation.profile);
         let reply = host
             .index
             .invoke(
@@ -444,28 +421,7 @@ async fn perform(
             return accepted(json!({"unavailable":state=="unavailable","state":state,
                 "channel":channel,"installable":installed,"diagnostic":diagnostic}));
         }
-        let updater = app
-            .updater_builder()
-            .no_proxy()
-            .configure_client(|client| {
-                client.redirect(Policy::custom(|attempt| {
-                    let target = attempt.url();
-                    if attempt.previous().len() < 4
-                        && attempt.previous().first().and_then(Url::host_str) == Some("github.com")
-                        && target.scheme() == "https"
-                        && target.host_str() == Some("release-assets.githubusercontent.com")
-                        && target.port().is_none()
-                        && target.username().is_empty()
-                        && target.password().is_none()
-                        && target.fragment().is_none()
-                    {
-                        attempt.follow()
-                    } else {
-                        attempt.error("untrusted update redirect")
-                    }
-                }))
-            })
-            .build();
+        let updater = app.updater_builder().no_proxy().build();
         let Ok(updater) = updater else {
             return rejected("update_unavailable");
         };
@@ -492,7 +448,7 @@ async fn perform(
                 *pending = Some(Pending {
                     update,
                     channel: channel.into(),
-                    bytes: None,
+                    candidate: None,
                     size,
                     sha256,
                     source: source.into(),
@@ -521,57 +477,11 @@ async fn perform(
     {
         return rejected("update_unavailable");
     }
-    if action == "update.download" {
-        update.bytes = None;
-        let alternate = if update.source == "r2" {
-            "github"
-        } else {
-            "r2"
-        };
-        for source in [update.source.as_str(), alternate] {
-            let asset = asset_url(source, &update.update.version);
-            let route = host.index.invoke(
-                "platform.application.network-proxy.download",
-                json!({"asset":asset.as_str(),"preferProxy":source == update.source && update.prefer_proxy}),
-            ).await;
-            if route["ok"] != true {
-                if route["code"] == "unavailable" {
-                    continue;
-                }
-                return rejected("update_download_failed");
-            }
-            let Some(proxy) = route["result"].as_str() else {
-                return rejected("update_download_failed");
-            };
-            let proxy = if proxy.is_empty() {
-                None
-            } else {
-                let Ok(proxy) = Url::parse(proxy) else {
-                    return rejected("update_download_failed");
-                };
-                Some(proxy)
-            };
-            update.update.download_url = asset;
-            update.update.no_proxy = proxy.is_none();
-            update.update.proxy = proxy;
-            update.update.timeout = Some(Duration::from_secs(300));
-            match download(&update.update, update.size).await {
-                Ok(bytes)
-                    if bytes.len() == update.size && installer_sha256(&bytes) == update.sha256 =>
-                {
-                    update.bytes = Some(bytes);
-                    return accepted(Value::Null);
-                }
-                Err(true) => continue,
-                _ => break,
-            }
-        }
-        return rejected("update_download_failed");
-    }
-    let Some(bytes) = update.bytes.as_deref() else {
+    let Some(candidate) = update.candidate.as_ref() else {
         return rejected("update_download_failed");
     };
-    if update.update.verify(bytes).is_err() {
+    if !candidate.verify(update) {
+        update.candidate = None;
         return rejected("update_download_failed");
     }
     host.updates.draining.store(true, Ordering::Release);
@@ -587,10 +497,7 @@ async fn perform(
         })
         .map_err(|_| "update_shutdown_failed")?;
         complete.await.map_err(|_| "update_shutdown_failed")?;
-        update
-            .update
-            .install(bytes)
-            .map_err(|_| "update_shutdown_failed")
+        candidate.install(update)
     }
     .await;
     host.updates.draining.store(false, Ordering::Release);
@@ -644,10 +551,11 @@ mod tests {
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(context)
             .unwrap();
+        let key="dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGNDc0NkZBNkU2RDcKUldUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWU=";
         let updater = app
             .updater_builder()
             .target("windows-x86_64")
-            .pubkey("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGNDc0NkZBNkU2RDcKUldUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWU=")
+            .pubkey(key)
             .endpoints(vec!["https://example.invalid/latest.json".parse().unwrap()])
             .unwrap()
             .build()
@@ -658,7 +566,7 @@ mod tests {
             "version":"2.0.0", "notes":notes, "pub_date":"2025-01-01T00:00:00Z",
             "platforms":{"windows-x86_64":{"url":url,"signature":"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWDVxWnZkUFNlcFBGMnpzanZQL0wvVFF0QkxSbldSdmFxKzRvbUsxVUV1Z3RRcC9VU3JHaUkxdjc2MnNEeTNpZDNhb3I3YlJDOUVUeWVvdDZsTUhIcldvWjVoalVNMVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkxNjQ5MDUxCWZpbGU6cGF5bG9hZAl2ZXJzaW9uOjIuMC4wCkREcTJDTE9FbDVjUW1DMmVKUkhsblpQVlZpT1pzdTFDanBQS1FvZWk0QS9YQmZrRHFHTzBCK1FNcmNySGdFUTVxVjNtbmU3NXRkRldoSnBxVVhoOUFBPT0="}},
             "reeflat":{"schema":2,"channel":"stable","display":{"title":"Test"},
-                "windowsSetup":{"url":url,"size":4,"sha256":installer_sha256(b"test")}}
+                "windowsSetup":{"url":url,"size":4,"sha256":transfer::hex(&Sha256::digest(b"test"))}}
         });
         let update = updater.restore_update(manifest.clone()).unwrap().unwrap();
         assert_eq!(update.body.as_ref(), Some(&notes));
@@ -671,6 +579,7 @@ mod tests {
         ));
         assert_eq!(installer_metadata(&manifest).unwrap().0, 4);
         update.verify(b"test").unwrap();
+        assert!(transfer::vector(key, &update));
         assert!(update.verify(b"changed").is_err());
         for version in ["0.0.3", "0.0.4"] {
             let mut older = manifest.clone();
@@ -690,6 +599,7 @@ mod tests {
             &candidate.download_url
         ));
         assert!(candidate.verify(b"test").is_err());
+        assert!(!transfer::vector(key, &candidate));
         for field in ["signature", "url"] {
             let mut missing = manifest.clone();
             missing["platforms"]["windows-x86_64"]

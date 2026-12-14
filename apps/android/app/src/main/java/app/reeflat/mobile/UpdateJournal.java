@@ -15,8 +15,8 @@ final class UpdateJournal {
     private static final String[][] FIELDS = {
         {"platform", "android"}, {"edition", "debug|release"}, {"event", "check|download|install"},
         {"channel", "stable|preview"}, {"source", "none|github|r2"}, {"route", "none|direct|proxy"},
-        {"stage", "available|current|empty|ahead|unavailable|ready|handoff|failed"},
-        {"code", "ok|update_unavailable|update_download_failed|permission"},
+        {"stage", "available|current|empty|ahead|unavailable|ready|handoff|verifying|cancelled|failed"},
+        {"code", "ok|update_unavailable|update_download_failed|permission|cancelled|insufficient_storage"},
         {"elapsedBucket", "<500ms|<2s|<10s|>=10s"}, {"attemptId", "[a-f0-9A-F]{8,16}"}
     };
     private final File current;
@@ -43,6 +43,9 @@ final class UpdateJournal {
                 .put("elapsedBucket", elapsed < 500 ? "<500ms" : elapsed < 2000 ? "<2s" : elapsed < 10000 ? "<10s" : ">=10s");
             for (String key : new String[]{"source","route"}) {
                 String value = route == null ? "" : route.optString(key);
+                if ("source".equals(key) && state.optJSONObject("offer") != null) {
+                    value = state.getJSONObject("offer").optString("source", value);
+                }
                 row.put(key, value.isEmpty() ? "none" : value);
             }
             if (state.optJSONObject("offer") != null) row.put("targetVersion", state.getJSONObject("offer").getString("version"));

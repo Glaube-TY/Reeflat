@@ -27,11 +27,11 @@ fn encode(row: &Value, now: u64) -> Option<String> {
         ("route", "none direct proxy"),
         (
             "stage",
-            "available current empty ahead unavailable ready handoff failed restart_required",
+            "available current empty ahead unavailable ready handoff verifying cancelled failed restart_required",
         ),
         (
             "code",
-            "ok update_unavailable update_download_failed update_shutdown_failed",
+            "ok update_unavailable update_download_failed update_shutdown_failed cancelled insufficient_storage",
         ),
         ("elapsedBucket", "<500ms <2s <10s >=10s"),
     ];
@@ -123,6 +123,16 @@ fn rotation_revalidates_both_segments() {
     let now = RETENTION + 2;
     let row = json!({"ts":now,"attemptId":"12abcdef","platform":"windows","edition":"development","channel":"stable","currentVersion":"0.0.4","source":"github","route":"direct","stage":"current","code":"ok","elapsedBucket":"<2s","event":"check"});
     let line = encode(&row, now).unwrap();
+    for (stage, code) in [
+        ("cancelled", "cancelled"),
+        ("failed", "insufficient_storage"),
+        ("verifying", "ok"),
+    ] {
+        let mut event = row.clone();
+        event["stage"] = json!(stage);
+        event["code"] = json!(code);
+        assert!(encode(&event, now).is_some());
+    }
     for poison in [
         "/private/fixture.log",
         "Token-secret",
