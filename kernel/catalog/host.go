@@ -193,7 +193,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" || strings.HasPrefix(d.OperationID, "platform.search.") {
 			return manage && session == nil
 		}
-		if strings.HasPrefix(d.OperationID, "platform.safety.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
+		if strings.HasPrefix(d.OperationID, "platform.safety.") || strings.HasPrefix(d.OperationID, "platform.plugins.configuration.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.settings.shared.") || strings.HasPrefix(d.OperationID, "platform.ui.") || strings.HasPrefix(d.OperationID, "platform.storage.") || strings.HasPrefix(d.OperationID, "platform.local-api.") || strings.HasPrefix(d.OperationID, "platform.account.") || strings.HasPrefix(d.OperationID, "platform.sync.") || strings.HasPrefix(d.OperationID, "platform.system.actions.") || strings.HasPrefix(d.OperationID, "platform.events.") || strings.HasPrefix(d.OperationID, "platform.notifications.") || strings.HasPrefix(d.OperationID, "platform.plugins.") || strings.HasPrefix(d.OperationID, "platform.views.") || strings.HasPrefix(d.OperationID, "platform.dialogs.") || strings.HasPrefix(d.OperationID, "platform.workspaces.") || strings.HasPrefix(d.OperationID, "platform.backup.") {
@@ -287,7 +287,7 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 	if err != nil {
 		return nil, err
 	}
-	if record == nil || record.Revision() != revision || !record.Installed() || enabled && !h.available(record) {
+	if record == nil || record.Revision() != revision || !record.Installed() || enabled && (!h.available(record) || h.AutoActivationSuppressed(key, record.Digest())) {
 		return nil, storage.ErrConflict
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
@@ -327,6 +327,13 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 		return nil, err
 	}
 	h.detach(key)
+	if !enabled && selected != nil && !selected.Enabled() && selected.Digest() == record.Digest() {
+		h.mu.Lock()
+		if issue := h.faults[key]; issue.digest == record.Digest() && issue.recoverable() {
+			delete(h.faults, key)
+		}
+		h.mu.Unlock()
+	}
 	return selected, h.refreshAfterMutation(ctx, selected.Key())
 }
 func (h *Host) Uninstall(ctx context.Context, key string, revision int64) (*storage.PluginInstallation, error) {
@@ -525,7 +532,15 @@ func (b *binding) settleRuntime(service *runner.Service) {
 	if service == nil || !service.Closed() {
 		return
 	}
-	b.failRuntime()
+	if service.Faulted() {
+		b.failRuntime()
+		return
+	}
+	b.mu.Lock()
+	if b.service == service {
+		b.service = nil
+	}
+	b.mu.Unlock()
 }
 func (b *binding) runtime(parent context.Context) (*runner.Service, error) {
 	if b.declaration.Runtime != "ecmascript" {

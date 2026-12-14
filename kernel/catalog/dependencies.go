@@ -161,15 +161,20 @@ func (h *Host) refresh(ctx context.Context, records []*storage.PluginInstallatio
 			h.detach(key)
 		}
 	}
-	if !h.activated.Load() {
+	if !h.activated.Load() || h.SafeMode() {
 		return nil
 	}
 	pending := make(map[string]*storage.PluginInstallation)
+	h.mu.Lock()
 	for _, record := range records {
 		if record.Installed() && record.Enabled() {
 			pending[record.Key()] = record
+			if issue := h.faults[record.Key()]; issue.digest == record.Digest() && issue.dependencyUnavailable() {
+				delete(h.faults, record.Key())
+			}
 		}
 	}
+	h.mu.Unlock()
 	var activate func(string)
 	activate = func(key string) {
 		record := pending[key]
@@ -243,10 +248,10 @@ func (b *binding) failRuntime() {
 		if source == b || !affected[key] {
 			continue
 		}
-		h.faults[key] = extensionFailure{Stage: "load", Code: "dependency_unavailable", digest: source.record.Digest()}
 		source.backgroundFailed.Store(true)
 		source.session.RevokeAdmission()
 		if !source.failureHandled.Swap(true) {
+			h.faults[key] = extensionFailure{Stage: "load", Code: "dependency_unavailable", digest: source.record.Digest()}
 			retired = append(retired, source)
 		}
 	}

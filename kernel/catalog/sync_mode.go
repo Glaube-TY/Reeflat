@@ -17,6 +17,7 @@ import (
 )
 
 type modeSwitchDraft struct {
+	generation  uint64
 	plan        storage.SyncSwitchPlan
 	expires     time.Time
 	hubKey      account.EntitlementKey
@@ -39,8 +40,48 @@ func (h *Host) modeReview(ctx context.Context) (modeSwitchReview, error) {
 	return modeSwitchReview{SyncSwitchReview: review, CanHost: h.hubHost != nil || h.syncService.Load() != nil}, err
 }
 
+func (h *Host) switchState() (*relayStateSnapshot, error) {
+	state := h.relay.snapshot.Load()
+	if state.loadErr != nil {
+		return nil, state.loadErr
+	}
+	if state.legacy {
+		return nil, syncpeer.ErrProtocol
+	}
+	if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
+		return nil, storage.ErrSyncSwitchPending
+	}
+	return state, nil
+}
+
+func (h *Host) publishSwitchDraft(ctx context.Context, previous, draft *modeSwitchDraft) error {
+	review, err := h.root.SyncSwitchReview(ctx)
+	if err != nil {
+		return err
+	}
+	manager := h.relay
+	manager.transfer.Lock()
+	defer manager.transfer.Unlock()
+	state, err := h.switchState()
+	if err != nil {
+		return err
+	}
+	if manager.changing || state.generation != draft.generation || review != draft.plan.Review || time.Now().After(draft.expires) ||
+		!manager.switchDraft.CompareAndSwap(previous, draft) {
+		return storage.ErrConflict
+	}
+	return nil
+}
+
 func (h *Host) previewModeSwitch(ctx context.Context, request relayInput) (modeSwitchReview, error) {
-	h.relay.switchDraft.Store(nil)
+	state, err := h.switchState()
+	if errors.Is(err, syncpeer.ErrProtocol) {
+		return modeSwitchReview{}, storage.ErrSyncSwitchUnsettled
+	}
+	if err != nil {
+		return modeSwitchReview{}, err
+	}
+	previous := h.relay.switchDraft.Load()
 	view, err := h.modeReview(ctx)
 	if err != nil {
 		return view, err
@@ -57,7 +98,7 @@ func (h *Host) previewModeSwitch(ctx context.Context, request relayInput) (modeS
 		return view, err
 	}
 	now := time.Now().UTC()
-	draft := modeSwitchDraft{plan: storage.SyncSwitchPlan{ID: epoch, Target: request.Mode, Review: original}, expires: now.Add(5 * time.Minute)}
+	draft := modeSwitchDraft{generation: state.generation, plan: storage.SyncSwitchPlan{ID: epoch, Target: request.Mode, Review: original}, expires: now.Add(5 * time.Minute)}
 	settings := relaySettings{NoAcceleration: h.relay.noAcceleration.Load()}
 	switch request.Mode {
 	case "none":
@@ -101,7 +142,9 @@ func (h *Host) previewModeSwitch(ctx context.Context, request relayInput) (modeS
 	}
 	draft.plan.Settings, err = json.Marshal(settings)
 	if err == nil {
-		h.relay.switchDraft.Store(&draft)
+		err = h.publishSwitchDraft(ctx, previous, &draft)
+	}
+	if err == nil {
 		view.PlanID, view.Target = epoch, request.Mode
 	}
 	return view, err
@@ -199,19 +242,63 @@ func (h *Host) checkSwitchDestination(ctx context.Context, settings relaySetting
 	return s3relay.CheckWritable(ctx, client, h.root.SpaceID(), epoch)
 }
 
-func (h *Host) confirmModeSwitch(ctx context.Context, request relayInput) (relayStatus, error) {
-	draft := h.relay.switchDraft.Load()
-	if draft == nil || draft.plan.Target == "hub-client" || draft.plan.ID != request.PlanID || time.Now().After(draft.expires) {
-		return relayStatus{}, storage.ErrConflict
+func (h *Host) checkModeSwitch(ctx context.Context, draft *modeSwitchDraft, request relayInput) error {
+	if draft == nil || draft.plan.Target == "hub-client" || draft.plan.ID != request.PlanID || time.Now().After(draft.expires) ||
+		request.Mode != "" && request.Mode != draft.plan.Target || draft.generation != h.relay.snapshot.Load().generation {
+		return storage.ErrConflict
 	}
 	if draft.plan.Target == "s3" {
 		var settings relaySettings
 		if contract.Decode(draft.plan.Settings, &settings) != nil {
-			return relayStatus{}, storage.ErrIncompatible
+			return storage.ErrIncompatible
 		}
 		if err := h.checkSwitchDestination(ctx, settings, draft.plan.ID, false); err != nil {
-			return relayStatus{}, errors.New(relayCode(err))
+			return errors.New(relayCode(err))
 		}
+	}
+	review, err := h.root.SyncSwitchReview(ctx)
+	if err != nil {
+		return err
+	}
+	if review != draft.plan.Review {
+		return storage.ErrConflict
+	}
+	if review.Unknown > 0 || review.Conflicts > 0 || review.Pending > 0 && !request.SealPending {
+		return storage.ErrSyncSwitchUnsettled
+	}
+	return nil
+}
+
+func (h *Host) beginRelayChange(ctx context.Context, expected *relayStateSnapshot, draft *modeSwitchDraft) error {
+	manager := h.relay
+	manager.transfer.Lock()
+	defer manager.transfer.Unlock()
+	if err := h.write(ctx); err != nil {
+		return err
+	}
+	state, err := h.switchState()
+	if err != nil {
+		return err
+	}
+	if manager.changing || state != expected || manager.cancel != nil && manager.transferGen != state.generation ||
+		draft != nil && (draft.generation != state.generation || manager.switchDraft.Load() != draft || time.Now().After(draft.expires)) {
+		return storage.ErrConflict
+	}
+	manager.changing = true
+	manager.cancelTransferLocked()
+	return nil
+}
+
+func (h *Host) endRelayChange() {
+	h.relay.transfer.Lock()
+	h.relay.changing = false
+	h.relay.transfer.Unlock()
+	h.wakePeerSync()
+}
+
+func (h *Host) confirmModeSwitch(ctx context.Context, draft *modeSwitchDraft, request relayInput) (relayStatus, error) {
+	if h.relay.switchDraft.Load() != draft || time.Now().After(draft.expires) {
+		return relayStatus{}, storage.ErrConflict
 	}
 	plan := draft.plan
 	plan.SealPending = request.SealPending

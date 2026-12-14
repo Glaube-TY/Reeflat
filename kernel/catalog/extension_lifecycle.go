@@ -19,6 +19,14 @@ type extensionFailure struct {
 	digest string
 }
 
+func (issue extensionFailure) dependencyUnavailable() bool {
+	return issue.Stage == "load" && issue.Code == "dependency_unavailable"
+}
+
+func (issue extensionFailure) recoverable() bool {
+	return issue.dependencyUnavailable() || issue.Stage == "run" && issue.Code == "runtime_failed" || issue.Stage == "load" && issue.Code == "extension_timeout"
+}
+
 func versionFailure(declaration *contract.PluginDeclaration, err error) *extensionFailure {
 	if code := declaration.CompatibilityIssue(); code != "" {
 		return &extensionFailure{Stage: "parse", Code: code}

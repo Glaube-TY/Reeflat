@@ -101,15 +101,6 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 	case "mode-review":
 		return h.modeReview(ctx)
 	case "mode-preflight":
-		manager.mu.Lock()
-		legacy := manager.settings.Phase != "" && !manager.settings.Admission.Trust.Current()
-		manager.mu.Unlock()
-		if legacy {
-			return nil, storage.ErrSyncSwitchUnsettled
-		}
-		if _, stage := h.root.ActiveSyncSwitch(); stage != "" {
-			return nil, storage.ErrSyncSwitchPending
-		}
 		return h.previewModeSwitch(ctx, request)
 	case "initialize", "join":
 		if request.Mode != "" && request.Mode != "s3" {
@@ -120,11 +111,37 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 		manager.paused.Store(true)
 		manager.stopTransfer()
 	}
+	var expected *relayStateSnapshot
+	var draft *modeSwitchDraft
 	if operation == "acceleration" || operation == "mode-apply" {
-		manager.stopTransfer()
+		state, err := h.switchState()
+		if err != nil {
+			return nil, err
+		}
+		if operation == "mode-apply" {
+			draft = manager.switchDraft.Load()
+			if err := h.checkModeSwitch(ctx, draft, request); err != nil {
+				return nil, err
+			}
+		} else if request.Enabled == nil {
+			return nil, storage.ErrConflict
+		}
+		if err := h.beginRelayChange(ctx, state, draft); err != nil {
+			return nil, err
+		}
+		defer h.endRelayChange()
+		expected = state
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	if expected != nil {
+		if err := h.write(ctx); err != nil {
+			return nil, err
+		}
+		if manager.snapshot.Load() != expected {
+			return nil, storage.ErrConflict
+		}
+	}
 	if manager.loadErr != nil {
 		return nil, manager.loadErr
 	}
@@ -157,11 +174,8 @@ func (h *Host) relayCall(ctx context.Context, operation string, input json.RawMe
 	var err error
 	switch operation {
 	case "mode-apply":
-		return h.confirmModeSwitch(ctx, request)
+		return h.confirmModeSwitch(ctx, draft, request)
 	case "acceleration":
-		if request.Enabled == nil {
-			return nil, storage.ErrConflict
-		}
 		settings.NoAcceleration = !*request.Enabled
 		if err := h.storeRelay(ctx, settings); err != nil {
 			return nil, err

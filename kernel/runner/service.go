@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,7 +47,8 @@ type Service struct {
 	turn, queue                           chan struct{}
 	life                                  context.Context
 	cancel                                context.CancelFunc
-	closed                                atomic.Bool
+	closing                               sync.Once
+	closed, faulted                       atomic.Bool
 	sequence                              uint64
 	turnLimit                             time.Duration
 }
@@ -153,8 +155,18 @@ func (e *Engine) newService(parent context.Context, declaration *contract.Plugin
 	}
 	return created, nil
 }
-func (s *Service) Close() error { s.closed.Store(true); s.cancel(); return s.vm.close() }
-func (s *Service) Closed() bool { return s.closed.Load() }
+func (s *Service) close(faulted bool) error {
+	s.closing.Do(func() {
+		s.faulted.Store(faulted)
+		s.closed.Store(true)
+		s.cancel()
+	})
+	return s.vm.close()
+}
+
+func (s *Service) Close() error  { return s.close(false) }
+func (s *Service) Faulted() bool { return s.faulted.Load() }
+func (s *Service) Closed() bool  { return s.closed.Load() }
 
 func (s *Service) Invoke(parent context.Context, key string, input json.RawMessage) (json.RawMessage, error) {
 	return s.invoke(parent, key, input, "operation")
@@ -233,7 +245,7 @@ func (s *Service) invoke(parent context.Context, key string, input json.RawMessa
 			var rejection *OperationError
 			// A completed, drained business rejection is not VM damage; accepted writes still remain Unknown.
 			if !errors.As(resultErr, &rejection) {
-				s.Close()
+				s.close(true)
 			}
 			if mayWrite {
 				resultErr = ErrOutcomeUnknown

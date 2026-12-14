@@ -72,6 +72,11 @@ func (h *Host) hubRebindError(ctx context.Context, err error) (any, error) {
 }
 
 func (h *Host) previewHubRebind(ctx context.Context, current, target storage.SyncBinding) (any, error) {
+	state, err := h.switchState()
+	if err != nil {
+		return nil, err
+	}
+	previous := h.relay.switchDraft.Load()
 	if current.Epoch == target.Epoch && current.ServerKey == target.ServerKey {
 		return h.spaceJoinResult(ctx, "conflict")
 	}
@@ -95,10 +100,13 @@ func (h *Host) previewHubRebind(ctx context.Context, current, target storage.Syn
 	if err != nil {
 		return nil, err
 	}
-	h.relay.switchDraft.Store(&modeSwitchDraft{
-		plan:    storage.SyncSwitchPlan{ID: id, Target: "hub-client", Review: review, Hub: &target, Settings: settings},
-		expires: time.Now().Add(5 * time.Minute), previousHub: &current,
-	})
+	if err := h.publishSwitchDraft(ctx, previous, &modeSwitchDraft{
+		generation: state.generation,
+		plan:       storage.SyncSwitchPlan{ID: id, Target: "hub-client", Review: review, Hub: &target, Settings: settings},
+		expires:    time.Now().Add(5 * time.Minute), previousHub: &current,
+	}); err != nil {
+		return nil, err
+	}
 	result.(map[string]any)["rebindPlan"] = hubRebindPlan{review, id, target.Address, target.ServerKey}
 	return result, nil
 }
@@ -128,6 +136,10 @@ func (h *Host) confirmHubRebind(ctx context.Context, session *account.Session, r
 	if current == nil || *current != *draft.previousHub || h.relay.switchDraft.Load() != draft {
 		return nil, storage.ErrConflict
 	}
+	if err := h.beginRelayChange(ctx, h.relay.snapshot.Load(), draft); err != nil {
+		return nil, err
+	}
+	defer h.endRelayChange()
 	plan := draft.plan
 	plan.SealPending = request.SealPending
 	if err := h.root.SealSyncSwitch(ctx, plan); err != nil {

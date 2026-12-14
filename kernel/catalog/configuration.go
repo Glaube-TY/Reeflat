@@ -25,7 +25,10 @@ type managedConfigurationField struct {
 	Label map[string]string `json:"label"`
 }
 
-func (h *Host) configurationBinding(ctx context.Context, request configurationTarget) (*storage.Session, *contract.PluginDeclaration, error) {
+func (h *Host) configurationBinding(ctx context.Context, request configurationTarget, allowFaultedRead bool) (*storage.Session, *contract.PluginDeclaration, error) {
+	if err := h.current(ctx); err != nil {
+		return nil, nil, err
+	}
 	if !contract.PluginKey(request.Key) || !contract.IsID(request.InstallationID) || request.InstallationRevision < 0 {
 		return nil, nil, errors.New("invalid_argument")
 	}
@@ -36,7 +39,8 @@ func (h *Host) configurationBinding(ctx context.Context, request configurationTa
 	if err != nil {
 		return nil, nil, err
 	}
-	if record == nil || !h.available(record) || record.ID() != request.InstallationID || record.Revision() != request.InstallationRevision {
+	if record == nil || !record.Installed() || record.ID() != request.InstallationID || record.Revision() != request.InstallationRevision ||
+		!h.admissible(record, allowFaultedRead) || h.AutoActivationSuppressed(request.Key, record.Digest()) {
 		return nil, nil, storage.ErrConflict
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
@@ -61,7 +65,7 @@ func (h *Host) configurationDefinitions() []broker.Definition {
 			if contract.Decode(input, &request) != nil {
 				return nil, errors.New("invalid_argument")
 			}
-			session, declaration, err := h.configurationBinding(ctx, request)
+			session, declaration, err := h.configurationBinding(ctx, request, true)
 			if err != nil {
 				return nil, err
 			}
@@ -93,7 +97,7 @@ func (h *Host) configurationDefinitions() []broker.Definition {
 			if err := h.write(ctx); err != nil {
 				return nil, err
 			}
-			session, _, err := h.configurationBinding(ctx, request.configurationTarget)
+			session, _, err := h.configurationBinding(ctx, request.configurationTarget, false)
 			if err != nil {
 				return nil, err
 			}

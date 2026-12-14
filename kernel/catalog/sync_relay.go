@@ -47,10 +47,19 @@ type relayStatus struct {
 	SwitchStage   string            `json:"switchStage,omitempty"`
 }
 
+type relayStateSnapshot struct {
+	generation uint64
+	loadErr    error
+	legacy     bool
+}
+
 type relayRuntime struct {
 	mu             sync.Mutex
 	transfer       sync.Mutex
 	cancel         context.CancelFunc
+	transferGen    uint64
+	changing       bool
+	snapshot       atomic.Pointer[relayStateSnapshot]
 	paused         atomic.Bool
 	status         atomic.Pointer[relayStatus]
 	settings       relaySettings
@@ -89,11 +98,22 @@ func (h *Host) loadRelaySettings(ctx context.Context) error {
 			settings = relaySettings{}
 		}
 	}
-	state.loadErr = err
-	state.settings = settings
+	state.publishSettings(settings, err)
 	state.paused.Store(settings.Paused)
-	state.noAcceleration.Store(settings.NoAcceleration)
 	return err
+}
+
+func (state *relayRuntime) publishSettings(settings relaySettings, err error) {
+	state.transfer.Lock()
+	defer state.transfer.Unlock()
+	next := &relayStateSnapshot{generation: 1, loadErr: err, legacy: settings.Phase != "" && !settings.Admission.Trust.Current()}
+	if previous := state.snapshot.Load(); previous != nil {
+		next.generation = previous.generation + 1
+	}
+	state.loadErr, state.settings = err, settings
+	state.noAcceleration.Store(settings.NoAcceleration)
+	state.switchDraft.Store(nil)
+	state.snapshot.Store(next)
 }
 
 func (h *Host) relayLoop() {
@@ -142,8 +162,13 @@ func (h *Host) stopRelay() {
 func (state *relayRuntime) stopTransfer() {
 	state.transfer.Lock()
 	defer state.transfer.Unlock()
+	state.cancelTransferLocked()
+}
+
+func (state *relayRuntime) cancelTransferLocked() {
 	if state.cancel != nil {
 		state.cancel()
+		state.cancel = nil
 	}
 }
 
@@ -171,12 +196,17 @@ func (h *Host) relayTransfer(ctx context.Context, work func(context.Context) err
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(access.life, cancel)
 	runtime.transfer.Lock()
-	if runtime.paused.Load() {
+	if runtime.paused.Load() || runtime.changing {
+		changing := runtime.changing
 		runtime.transfer.Unlock()
 		stop()
 		cancel()
+		if changing {
+			return storage.ErrConflict
+		}
 		return nil
 	}
+	runtime.transferGen = runtime.snapshot.Load().generation
 	runtime.cancel = cancel
 	runtime.transfer.Unlock()
 	defer func() {
@@ -246,8 +276,7 @@ func (h *Host) storeRelay(ctx context.Context, settings relaySettings) error {
 	if _, err := h.root.RelayLocal(ctx, raw); err != nil {
 		return err
 	}
-	h.relay.settings = settings
-	h.relay.noAcceleration.Store(settings.NoAcceleration)
+	h.relay.publishSettings(settings, nil)
 	return nil
 }
 
