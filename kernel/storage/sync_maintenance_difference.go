@@ -243,7 +243,7 @@ func (r *Root) localDifference(ctx context.Context, epoch string) (syncReturnArc
 }
 
 func differenceMessage(manifest []byte) []byte {
-	return []byte("reeflat-sync-v2-offline-difference\n" + digest(manifest))
+	return []byte("reeflat-workspace-sync:1:offline-difference\n" + digest(manifest))
 }
 
 func (r *Root) ExportSyncDifference(ctx context.Context, epoch string) (map[string]any, error) {

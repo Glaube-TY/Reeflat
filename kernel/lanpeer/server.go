@@ -18,7 +18,7 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
-const Prefix = "/api/sync/peer/v1/"
+const Prefix = "/api/sync/peer/"
 const maxControl = 256 << 10
 
 type offer struct {
@@ -96,10 +96,28 @@ func (server *Server) prune(now time.Time) {
 	}
 }
 
-func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	remote, err := netip.ParseAddrPort(request.RemoteAddr)
+func Endpoint(request *http.Request) (string, bool) {
 	path, matched := strings.CutPrefix(request.URL.Path, Prefix)
-	if err != nil || !remote.Addr().Unmap().IsPrivate() || request.TLS == nil || request.TLS.Version != tls.VersionTLS13 || !matched || !server.allow() {
+	if !matched || request.URL.EscapedPath() != request.URL.Path {
+		return "", false
+	}
+	switch path {
+	case "offer", "accept":
+		return path, request.Method == http.MethodPost
+	case "sealed":
+		return path, request.Method == http.MethodGet
+	}
+	return "", false
+}
+
+func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	path, matched := Endpoint(request)
+	if !matched {
+		http.NotFound(writer, request)
+		return
+	}
+	remote, err := netip.ParseAddrPort(request.RemoteAddr)
+	if err != nil || !remote.Addr().Unmap().IsPrivate() || request.TLS == nil || request.TLS.Version != tls.VersionTLS13 || !server.allow() {
 		respondError(writer, syncpeer.ErrDenied)
 		return
 	}
@@ -112,7 +130,7 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 			if !decodeControl(writer, request, &input) {
 				return
 			}
-			if input.Challenge.Audience != input.Device || input.Challenge.Role != "server" {
+			if !input.Challenge.Current() || input.Challenge.Audience != input.Device || input.Challenge.Role != "server" {
 				respondError(writer, syncpeer.ErrDenied)
 				return
 			}
@@ -140,6 +158,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		case "accept":
 			var input acceptance
 			if !decodeControl(writer, request, &input) {
+				return
+			}
+			if input.Presence != nil && !input.Presence.Current() {
+				respondError(writer, syncpeer.ErrDenied)
 				return
 			}
 			server.mu.Lock()
@@ -193,10 +215,6 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		}
 		return
 	}
-	if request.Method != http.MethodGet {
-		http.Error(writer, "invalid_method", http.StatusMethodNotAllowed)
-		return
-	}
 	token, ok := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
 	server.mu.Lock()
 	session, found := server.sessions[token]
@@ -209,7 +227,7 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	defer cancel()
 	stop := context.AfterFunc(session.life, cancel)
 	defer stop()
-	if path != "sealed" || server.sealed == nil {
+	if server.sealed == nil {
 		respondError(writer, storage.ErrNotFound)
 		return
 	}

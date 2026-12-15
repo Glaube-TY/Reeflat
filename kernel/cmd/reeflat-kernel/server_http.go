@@ -13,7 +13,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
+	"github.com/Glaube-TY/Reeflat/kernel/lanpeer"
 	"github.com/Glaube-TY/Reeflat/kernel/platform"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
 type httpServerOptions struct {
@@ -58,13 +60,17 @@ func newHTTPServer(opts httpServerOptions) *http.Server {
 	})
 
 	// Mount Hub routes if Hub server is provided
-	if opts.SyncHandler != nil {
-		mux.Handle("/api/sync/v1/", opts.SyncHandler)
-		mux.Handle("/api/sync/v2/", opts.SyncHandler)
+	mountSync := func(prefix string, endpoint func(*http.Request) (string, bool), handler http.Handler) {
+		mux.HandleFunc(prefix, func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := endpoint(r); !ok || handler == nil {
+				http.NotFound(w, r)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		})
 	}
-	if opts.PeerHandler != nil {
-		mux.Handle("/api/sync/peer/v1/", opts.PeerHandler)
-	}
+	mountSync(syncv1.CurrentPrefix+"/", syncv1.Endpoint, opts.SyncHandler)
+	mountSync(lanpeer.Prefix, lanpeer.Endpoint, opts.PeerHandler)
 
 	a := newHTTPAdmission()
 	authorize := func(next http.Handler) http.Handler {

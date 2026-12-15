@@ -55,6 +55,9 @@ type Handshake struct {
 }
 
 func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
+	if request.Protocol != CurrentProtocol {
+		return nil, &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
 	request.DeviceSignature = ""
 	source, err := json.Marshal(request)
 	if err != nil {
@@ -65,10 +68,10 @@ func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
 		return nil, err
 	}
 	message, err := contract.CanonicalJSON(map[string]any{"nasPublicKey": serverKey, "handshake": fields})
-	if err != nil || request.Protocol != CurrentProtocol {
-		return message, err
+	if err != nil {
+		return nil, err
 	}
-	return append([]byte("reeflat-sync-v2-handshake\n"), message...), nil
+	return append([]byte("reeflat-workspace-sync:1:handshake\n"), message...), nil
 }
 
 type Welcome struct {
@@ -174,7 +177,7 @@ func (s *Server) token(kind string, value any) (string, error) {
 		return "", err
 	}
 	mac := hmac.New(sha256.New, s.secret[:])
-	mac.Write([]byte(kind))
+	mac.Write([]byte("reeflat-workspace-sync:1:" + kind))
 	mac.Write(encoded)
 	return base64.RawURLEncoding.EncodeToString(encoded) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
@@ -189,7 +192,7 @@ func (s *Server) readToken(kind, token string, value any) error {
 		return errors.New("unauthenticated")
 	}
 	mac := hmac.New(sha256.New, s.secret[:])
-	mac.Write([]byte(kind))
+	mac.Write([]byte("reeflat-workspace-sync:1:" + kind))
 	mac.Write(body)
 	if !hmac.Equal(signature, mac.Sum(nil)) {
 		return errors.New("unauthenticated")
@@ -251,24 +254,35 @@ func writeError(w http.ResponseWriter, err error) {
 	writeJSON(w, problem.Status, problem)
 }
 
+func Endpoint(r *http.Request) (string, bool) {
+	path, ok := strings.CutPrefix(r.URL.Path, CurrentPrefix+"/")
+	if !ok || r.URL.EscapedPath() != r.URL.Path {
+		return "", false
+	}
+	switch path {
+	case "handshake", "space-join", "push", "blobs/missing":
+		return path, r.Method == http.MethodPost
+	case "pull", "events":
+		return path, r.Method == http.MethodGet
+	}
+	digest, blob := strings.CutPrefix(path, "blobs/")
+	return path, blob && ValidDigest(digest) && (r.Method == http.MethodGet || r.Method == http.MethodPut)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path == Prefix || strings.HasPrefix(r.URL.Path, Prefix+"/") {
-		writeError(w, &ProtocolError{Status: http.StatusUpgradeRequired, Code: "protocol_version"})
-		return
-	}
-	endpoint, ok := strings.CutPrefix(r.URL.Path, CurrentPrefix+"/")
+	endpoint, ok := Endpoint(r)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	if endpoint == "handshake" && r.Method == http.MethodPost {
+	if endpoint == "handshake" {
 		if err := s.handshake(w, r, time.Now()); err != nil {
 			writeError(w, err)
 		}
 		return
 	}
-	if endpoint == "space-join" && r.Method == http.MethodPost {
+	if endpoint == "space-join" {
 		if err := s.spaceJoin(w, r, time.Now()); err != nil {
 			writeError(w, err)
 		}
@@ -285,8 +299,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	peer := Peer{DeviceID: grant.DeviceID, Epoch: grant.Epoch, Generation: grant.Generation, Expires: grant.Expires, Domains: grant.Domains}
 	ctx := r.Context()
-	switch {
-	case endpoint == "push" && r.Method == http.MethodPost:
+	switch endpoint {
+	case "push":
 		body, err := readBody(w, r, MaxBatchBytes)
 		if err != nil {
 			writeError(w, err)
@@ -316,13 +330,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, receipt)
-	case endpoint == "pull" && r.Method == http.MethodGet:
+	case "pull":
 		if err := s.pull(w, r, grant); err != nil {
 			writeError(w, err)
 		}
-	case endpoint == "events" && r.Method == http.MethodGet:
+	case "events":
 		s.events(w, r, grant)
-	case endpoint == "blobs/missing" && r.Method == http.MethodPost:
+	case "blobs/missing":
 		body, err := readBody(w, r, 16384)
 		if err != nil {
 			writeError(w, err)
@@ -349,10 +363,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"missing": missing})
-	case strings.HasPrefix(endpoint, "blobs/") && (r.Method == http.MethodGet || r.Method == http.MethodPut):
-		s.blob(w, r, peer, strings.TrimPrefix(endpoint, "blobs/"))
 	default:
-		http.NotFound(w, r)
+		s.blob(w, r, peer, strings.TrimPrefix(endpoint, "blobs/"))
 	}
 }
 
@@ -362,13 +374,16 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 		return err
 	}
 	var probe SpaceJoinProbe
-	if Decode(body, &probe) != nil || !contract.IsID(probe.SpaceID) || !contract.IsID(probe.DeviceID) ||
-		!contract.IsID(probe.Nonce) || probe.Platform != "" && !contract.PluginKey(probe.Platform) ||
-		probe.Epoch != nil && !contract.IsID(*probe.Epoch) {
+	if Decode(body, &probe) != nil {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
 	if probe.Protocol != CurrentProtocol {
 		return &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
+	if !contract.IsID(probe.SpaceID) || !contract.IsID(probe.DeviceID) ||
+		!contract.IsID(probe.Nonce) || probe.Platform != "" && !contract.PluginKey(probe.Platform) ||
+		probe.Epoch != nil && !contract.IsID(*probe.Epoch) {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
 	if r.TLS == nil {
 		return &ProtocolError{Status: 401, Code: "unauthenticated"}
@@ -439,15 +454,18 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 		return err
 	}
 	var request Handshake
-	if Decode(body, &request) != nil || !contract.IsID(request.SpaceID) || !contract.IsID(request.DeviceID) || !contract.IsID(request.Nonce) ||
+	if Decode(body, &request) != nil {
+		return &ProtocolError{Status: 400, Code: "invalid_request"}
+	}
+	if request.Protocol != CurrentProtocol {
+		return &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
+	if !contract.IsID(request.SpaceID) || !contract.IsID(request.DeviceID) || !contract.IsID(request.Nonce) ||
 		len(request.Domains) > 128 || request.Epoch != nil && !contract.IsID(*request.Epoch) {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
 	if request.Platform != "" && !contract.PluginKey(request.Platform) {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
-	}
-	if request.Protocol != CurrentProtocol {
-		return &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	for key, version := range request.Domains {
 		if !contract.PluginKey(key) || version < 1 {

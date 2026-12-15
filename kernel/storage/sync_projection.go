@@ -169,7 +169,7 @@ type TransactionStatus struct {
 }
 
 func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error) {
-	status := TransactionStatus{Protocol: 2, Owners: []ProjectionStatus{}}
+	status := TransactionStatus{Protocol: syncv1.CurrentProtocol, Owners: []ProjectionStatus{}}
 	db := r.db["state"]
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sync_outbox WHERE status!='terminal'").Scan(&status.PendingSend); err != nil {
 		return status, err

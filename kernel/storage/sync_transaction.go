@@ -25,15 +25,7 @@ type dependencyHead struct {
 }
 
 func transactionDigest(unit syncv1.Unit) (string, error) {
-	envelope := *unit.Transaction
-	envelope.ID = ""
-	envelope.Signature = nil
-	unit.Transaction = &envelope
-	body, err := json.Marshal(unit)
-	if err != nil {
-		return "", err
-	}
-	return digest(append([]byte("reeflat-sync-v2\x00"), body...)), nil
+	return unit.TransactionDigest()
 }
 
 func transactionOwner(unit syncv1.Unit) string {

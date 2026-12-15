@@ -124,7 +124,7 @@ func (r *Root) validateHubAdministrator(ctx context.Context, epoch string) error
 	if err != nil || len(key) != ed25519.PublicKeySize {
 		return ErrForbidden
 	}
-	message := []byte("reeflat-sync-v2-authority\n" + r.spaceID + "\n" + epoch + "\n" + member.Generation)
+	message := []byte("reeflat-workspace-sync:1:authority\n" + r.spaceID + "\n" + epoch + "\n" + member.Generation)
 	signature, err := r.signSyncBytes(ctx, message)
 	if err != nil || !ed25519.Verify(key, message, signature) {
 		return ErrForbidden
@@ -220,7 +220,7 @@ func (r *Root) mutateSyncDecision(ctx context.Context, role, epoch string, work 
 
 func syncPositionHash(ctx context.Context, db stateReader, space, epoch string, sequence syncv1.Sequence) (string, error) {
 	hash := sha256.New()
-	fmt.Fprintf(hash, "reeflat-sync-v2-seal\n%s\n%s\n%d\n", space, epoch, sequence)
+	fmt.Fprintf(hash, "reeflat-workspace-sync:1:seal\n%s\n%s\n%d\n", space, epoch, sequence)
 	rows, err := db.QueryContext(ctx, "SELECT domain,type,entity_id,revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts FROM sync_entity_clock ORDER BY domain,type,entity_id")
 	if err != nil {
 		return "", err

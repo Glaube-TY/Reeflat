@@ -24,6 +24,7 @@ const statusLabels = {
 } as const;
 
 const failureLabels = {
+ '426':'sync.updateHubProtocol',
  protocol_version:'sync.updateHubProtocol',
  invalid_relay_configuration:'sync.relayInvalidConfiguration',
  relay_object_store_unavailable:'sync.relayUnreachable',

@@ -18,7 +18,7 @@ type Operation struct {
 }
 
 func (op Operation) ID() string {
-	raw, _ := signedBytes("request", []string{op.Writer, op.RequestID})
+	raw, _ := identityBytes("request", []string{op.Writer, op.RequestID})
 	return Digest(raw)
 }
 

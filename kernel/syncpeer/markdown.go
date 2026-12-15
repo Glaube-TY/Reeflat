@@ -100,8 +100,8 @@ func Branch(scope Scope, writer string, mutation Mutation, change syncv1.Change)
 		}
 		node.Body = &syncv1.BlobRef{SHA256: ref.SHA256, Bytes: ref.Bytes}
 	}
-	signed, err := signedBytes("text-branch", []any{scope, change.EntityKey, writer, mutation.RequestID, edit, node.Body})
-	node.ID = Digest(signed)
+	identity, err := identityBytes("text-branch", []any{scope, change.EntityKey, writer, mutation.RequestID, edit, node.Body})
+	node.ID = Digest(identity)
 	return node, err
 }
 
@@ -314,7 +314,7 @@ func (graph *textGraph) render(ctx context.Context, active []string) (TextResult
 	if len(baseHeads) == 1 {
 		ancestor = baseHeads[0]
 	}
-	fingerprint, err := signedBytes("text-conflict", []any{graph.scope, graph.entity, ancestor, kind, active})
+	fingerprint, err := identityBytes("text-conflict", []any{graph.scope, graph.entity, ancestor, kind, active})
 	ref := bodyReference(result.Contents)
 	result.Body, result.base = &ref, base
 	result.Conflict = &TextConflict{Fingerprint: "sha256:" + Digest(fingerprint), Kind: kind, Ancestor: ancestor, Branches: versions}

@@ -1,6 +1,8 @@
 package syncv1
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -11,9 +13,8 @@ import (
 )
 
 const (
-	Prefix             = "/api/sync/v1"
-	CurrentPrefix      = "/api/sync/v2"
-	CurrentProtocol    = 2
+	CurrentPrefix      = "/api/sync"
+	CurrentProtocol    = 1
 	MaxBatchBytes      = 1 << 20
 	MaxPullBytes       = 4 << 20
 	MaxChanges         = 128
@@ -49,6 +50,9 @@ type SpaceJoinTarget struct {
 }
 
 func (probe SpaceJoinProbe) SigningBytes(serverKey string) ([]byte, error) {
+	if probe.Protocol != CurrentProtocol {
+		return nil, &ProtocolError{Status: 426, Code: "protocol_version"}
+	}
 	probe.DeviceSignature = ""
 	source, err := json.Marshal(probe)
 	if err != nil {
@@ -62,10 +66,7 @@ func (probe SpaceJoinProbe) SigningBytes(serverKey string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if probe.Protocol == CurrentProtocol {
-		return append([]byte("reeflat-sync-v2-space-join\n"), message...), nil
-	}
-	return append([]byte("reeflat-sync-v1-space-join\n"), message...), nil
+	return append([]byte("reeflat-workspace-sync:1:space-join\n"), message...), nil
 }
 
 type Sequence int64
@@ -265,6 +266,23 @@ type Unit struct {
 	WorkspaceClear *WorkspaceClear `json:"workspaceClear,omitempty"`
 	FileResolution *FileResolution `json:"fileResolution,omitempty"`
 }
+
+func (unit Unit) TransactionDigest() (string, error) {
+	if unit.Transaction == nil {
+		return "", errors.New("missing transaction")
+	}
+	envelope := *unit.Transaction
+	envelope.ID = ""
+	envelope.Signature = nil
+	unit.Transaction = &envelope
+	body, err := json.Marshal(unit)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte("reeflat-workspace-tx:1\x00"), body...))
+	return hex.EncodeToString(sum[:]), nil
+}
+
 type Batch struct {
 	Epoch     string `json:"epoch"`
 	RequestID string `json:"requestId"`

@@ -40,7 +40,7 @@ type Relay struct {
 func NewRelay(client *Client, keys *Keys, spool *os.Root, peer *storage.PeerSync, trust syncpeer.Trust, local syncpeer.SignedMember) *Relay {
 	if client != nil && trust.Current() {
 		scoped := *client
-		scoped.location.Prefix += "/v2/" + trust.ModeEpoch
+		scoped.location.Prefix += "/v1/" + trust.ModeEpoch
 		client = &scoped
 	}
 	return &Relay{client: client, keys: keys, spool: spool, peer: peer, trust: trust, local: local, confirmed: map[string]bool{}, readBatches: map[string]bool{}}

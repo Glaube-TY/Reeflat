@@ -21,6 +21,7 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/lanpeer"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
@@ -319,7 +320,7 @@ func (h *Host) serveEmbeddedHub(host *embeddedHubHost, endpoint netip.AddrPort, 
 	var authority *syncAuthority
 	routes := http.NewServeMux()
 	if host.peer != nil {
-		routes.Handle("/api/sync/peer/v1/", host.peer)
+		routes.Handle(lanpeer.Prefix, host.peer)
 	}
 	if preferences.Enabled {
 		pin := sha256.Sum256(certificate.Leaf.RawSubjectPublicKeyInfo)
@@ -330,7 +331,6 @@ func (h *Host) serveEmbeddedHub(host *embeddedHubHost, endpoint netip.AddrPort, 
 			clear(key)
 			return nil, err
 		}
-		routes.HandleFunc(syncv1.Prefix+"/", h.ServeSync)
 		routes.HandleFunc(syncv1.CurrentPrefix+"/", h.ServeSync)
 	}
 	if remote && host.agents != nil {

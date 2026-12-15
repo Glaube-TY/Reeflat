@@ -48,7 +48,7 @@ Reeflat 使用 /data/root。先配置 TLS，再在「账号与同步」启用数
 
 ## 网络入口
 
-容器默认端口为 8787。Web、`/api/sync/v1/`、`/api` 和 `/mcp` 共用主服务。Compose 默认发布回环地址。局域网访问需配置可达的主机地址。以 `--tls-cert` 和 `--tls-key` 配置内核 HTTPS。证书名称须匹配客户端连接地址。远端的 TLS 公钥须与绑定的指纹一致。
+容器默认端口为 8787。Web、中枢 `/api/sync/`、局域网加速 `/api/sync/peer/`、`/api` 和 `/mcp` 共用主服务。Compose 默认发布回环地址。局域网访问需配置可达的主机地址。握手和空间加入要求协议 1。缺失或不匹配时返回 HTTP 426。未知业务域的事务暂存，等待客户端支持。以 `--tls-cert` 和 `--tls-key` 配置内核 HTTPS。证书名称须匹配客户端连接地址。远端的 TLS 公钥须与绑定的指纹一致。
 
 中枢通过账号服务登记 HTTPS 地址。可选 `REEFLAT_HUB_PUBLIC_ADDRESS` 须匹配证书名称。客户端优先探测局域网地址。公网代理须支持 SSE、Blob 上传及相同的 TLS 公钥身份。主进程可用 `--http-alias-addr` 兼听另一个地址。健康检查使用实际 `/health`。自签发证书可用 `--healthcheck --tls-cert=/run/secrets/tls-cert.pem` 核对。
 

@@ -7,7 +7,7 @@ import {SyncMaintenance} from './SyncMaintenance';
 
 const metrics=['received','materialized','pendingMaterialization','conflicts','validationFailed','pendingSend','pendingReceive'] as const;
 type Progress=Record<typeof metrics[number],number>;
-type SyncStatus=Progress&{protocol:1|2;owners?:(Pick<Progress,'received'|'pendingMaterialization'|'conflicts'>&{key:string})[]};
+type SyncStatus=Progress&{protocol:1;owners?:(Pick<Progress,'received'|'pendingMaterialization'|'conflicts'>&{key:string})[]};
 
 export function useSyncStatus(context:string,active:boolean){
  const session=useContext(MobileRefresh);
@@ -25,7 +25,7 @@ export function useSyncStatus(context:string,active:boolean){
     try{
      const next=signal?(await nativeInvoke<{status:SyncStatus}>('platform.sync.relay.refresh',{context,offline:!navigator.onLine})).status:
       await nativeInvoke<SyncStatus>('platform.sync.status.read',{context});
-     if(![1,2].includes(next.protocol)||metrics.some(key=>!Number.isSafeInteger(next[key])||next[key]<0))throw Error('invalid_sync_status');
+     if(next.protocol!==1||metrics.some(key=>!Number.isSafeInteger(next[key])||next[key]<0))throw Error('invalid_sync_status');
      if(current&&!signal?.aborted){setStatus(next);setFailed(false);}
     }catch(error){
      if(current&&!signal?.aborted)setFailed(true);
