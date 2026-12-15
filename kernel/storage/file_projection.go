@@ -257,7 +257,49 @@ func (s *Session) projection(ctx context.Context, fileID string) (*fileProjectio
 	}
 	return record, nil
 }
+
+type projectionChange struct {
+	session       *Session
+	before, after *fileProjection
+}
+
 func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjection) error {
+	return s.root.saveProjections(ctx, []projectionChange{{s, previous, next}})
+}
+
+func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	db := r.db["runtime"]
+	if err := requireOpenStore(db); err != nil {
+		return err
+	}
+	wait := syncv1.Measure(ctx, "runtime.begin")
+	tx, err := db.BeginTx(ctx, nil)
+	wait()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	totals, err := r.takeProjectionTotals(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	for _, change := range changes {
+		if err = change.session.writeProjection(ctx, tx, totals, change.before, change.after); err != nil {
+			return err
+		}
+	}
+	if err = syncv1.Timed(ctx, "runtime.commit", tx.Commit); err == nil {
+		r.projectionQuota.CompareAndSwap(nil, totals)
+	}
+	return err
+}
+
+func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *projectionTotals, previous, next *fileProjection) error {
+
 	if err := next.validate(); err != nil {
 		return err
 	}
@@ -272,21 +314,6 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 		return ErrConflict
 	}
 	if err := s.allowed(true); err != nil {
-		return err
-	}
-	db := s.root.db["runtime"]
-	if err := requireOpenStore(db); err != nil {
-		return err
-	}
-	wait := syncv1.Measure(ctx, "runtime.begin")
-	tx, err := db.BeginTx(ctx, nil)
-	wait()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	totals, err := s.root.takeProjectionTotals(ctx, tx)
-	if err != nil {
 		return err
 	}
 	descriptor, err := next.descriptor()
@@ -326,8 +353,5 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 	if s.root.projectionRevision.Load() != totals.stamp.revision {
 		return ErrIncompatible
 	}
-	if err = syncv1.Timed(ctx, "runtime.commit", tx.Commit); err == nil {
-		s.root.projectionQuota.CompareAndSwap(nil, totals)
-	}
-	return err
+	return nil
 }

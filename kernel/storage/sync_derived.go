@@ -160,7 +160,7 @@ var syncCounts = derivedIndex{
  CREATE INDEX temp.empty_counts ON sync_counts(amount) WHERE amount=0`,
 	sources: []derivedSource{
 		statusSource("sync_outbox", "'' AS space,@epoch AS epoch,'' AS domain,'send' AS state,1 AS amount", "@status!='terminal'"),
-		statusSource("sync_cursor", "@space_id AS space,@epoch AS epoch,'' AS domain,'receive' AS state,(@pending_entry IS NOT NULL)+coalesce(json_array_length(CAST(@held_entries AS TEXT)),0) AS amount", "1"),
+		statusSource("sync_cursor", "@space_id AS space,@epoch AS epoch,'' AS domain,'receive' AS state,(CASE WHEN @pending_entry IS NULL THEN 0 WHEN json_valid(CAST(@pending_entry AS TEXT)) THEN coalesce(json_array_length(CAST(@pending_entry AS TEXT),'$.Items'),1) ELSE 1 END)+coalesce(json_array_length(CAST(@held_entries AS TEXT)),0) AS amount", "1"),
 		statusSource("plugin_metadata", `coalesce(json_extract(@value,'$.Unit.transaction.spaceId'),'') AS space,
  coalesce(json_extract(@value,'$.Unit.transaction.epoch'),'') AS epoch,
  coalesce(json_extract(@value,'$.Unit.rule'),'') AS domain,'tx:'||json_extract(@value,'$.State') AS state,1 AS amount`, "@plugin_key='platform' AND @setting_key GLOB 'v2tx:*'"),

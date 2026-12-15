@@ -702,16 +702,25 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			return storage.ErrIncompatible
 		}
 		h.setSyncProgress(peer.Epoch, "pull", &reply.LatestSeq, false)
-		for index, raw := range reply.Entries {
-			if err := h.root.ReceiveSyncEntry(ctx, peer.Epoch, raw, after+1, domains, func(refs []syncv1.BlobRef) error {
+		for index := 0; index < len(reply.Entries); {
+			end := len(reply.Entries)
+			if turn != nil {
+				end = min(end, index+max(1, 16-turn.count))
+			}
+			n, err := h.root.ReceiveSyncPage(ctx, peer.Epoch, reply.Entries[index:end], after+1, domains, func(ctx context.Context, refs []syncv1.BlobRef) error {
 				return h.downloadSyncBlobs(ctx, link, peer, refs)
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
-			after++
+			index += n
+			after += syncv1.Sequence(n)
+			if turn != nil {
+				turn.count += n - 1
+			}
 			if turn.advance(ctx) {
-				if turn.remainder != nil && index+1 < len(reply.Entries) {
-					reply.Entries = reply.Entries[index+1:]
+				if turn.remainder != nil && index < len(reply.Entries) {
+					reply.Entries = reply.Entries[index:]
 					*turn.remainder = syncRemainder{link, after, reply.Page}
 				}
 				return ctx.Err()

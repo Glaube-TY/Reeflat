@@ -15,7 +15,40 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
+type SyncRequest struct {
+	Batch syncv1.Batch
+	Hash  string
+}
+
 func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string) (syncv1.Receipt, error) {
+	replies, err := r.SyncPushGroup(ctx, peer, []SyncRequest{{batch, hash}})
+	if len(replies) == 0 {
+		return syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}, err
+	}
+	return replies[0], err
+}
+
+func (r *Root) SyncPushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest) ([]syncv1.Receipt, error) {
+	var accepted []syncv1.Receipt
+	for len(requests) > 0 {
+		var group syncGroup
+		for _, req := range requests {
+			if len(req.Batch.Units) != 1 || !r.includeUnit(&group, &req.Batch.Units[0], peer.Domains) {
+				break
+			}
+		}
+		n := max(1, group.count)
+		replies, err := r.pushGroup(ctx, peer, requests[:n], group.files && n > 1)
+		if err != nil {
+			return accepted, err
+		}
+		accepted = append(accepted, replies...)
+		requests = requests[n:]
+	}
+	return accepted, nil
+}
+
+func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string) (syncv1.Receipt, error) {
 	reply := syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}
 	if len(batch.Units) != 1 || !contract.IsID(peer.DeviceID) || !syncv1.ValidDigest(hash) || batch.Epoch != peer.Epoch || batch.Validate() != nil {
 		return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_request"}
@@ -32,9 +65,6 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 		return reply, err
 	}
 	if past != nil {
-		if err := r.PublishSyncPending(ctx, peer.Epoch); err != nil {
-			return reply, syncPendingError(batch.RequestID, err)
-		}
 		return *past, nil
 	}
 	var blobs []syncv1.BlobRef
@@ -90,28 +120,95 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 	if err := r.stageSyncFileObjects(ctx, batch); err != nil {
 		return reply, err
 	}
+	return reply, nil
+}
+
+func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, queueFiles bool) ([]syncv1.Receipt, error) {
+	stage, flush := r.objectStage(ctx)
+	replies := make([]syncv1.Receipt, len(requests))
+	for i, req := range requests {
+		reply, err := r.preparePush(stage, peer, req.Batch, req.Hash)
+		if err != nil {
+			return nil, err
+		}
+		replies[i] = reply
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
 	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
-		return reply, err
+		return nil, err
 	}
 	defer r.sharedWrites.Unlock()
 	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
 	lockWait()
 	defer r.mu.Unlock()
+	ctx, finish := r.measureSyncWrite(ctx, peer.Epoch, len(requests))
+	defer finish()
 	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {
-		return reply, syncPendingError(batch.RequestID, err)
+		return nil, syncPendingError(requests[0].Batch.RequestID, err)
 	}
 	if peer.Generation != "" {
 		member, err := r.SyncMember(ctx, peer.DeviceID)
 		if err != nil || member.Generation != peer.Generation {
-			return reply, &syncv1.ProtocolError{Status: 403, Code: "device_revoked"}
+			return nil, &syncv1.ProtocolError{Status: 403, Code: "device_revoked"}
 		}
 		if time.Now().UnixMilli() >= peer.Expires {
-			return reply, &syncv1.ProtocolError{Status: 401, Code: "unauthenticated"}
+			return nil, &syncv1.ProtocolError{Status: 401, Code: "unauthenticated"}
 		}
 	}
-	return r.commitSyncPush(ctx, peer, batch, hash, reply)
+
+	begin := syncv1.Measure(ctx, "state.begin")
+	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err = r.guardState(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	var entries []syncv1.Entry
+	for i, req := range requests {
+		if err = syncItem(ctx, tx, func() error {
+			reply, err := r.commitSyncPush(ctx, tx, peer, req.Batch, req.Hash, replies[i], &entries, queueFiles)
+			replies[i] = reply
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if len(entries) == 0 {
+		return replies, nil
+	}
+	pending := queueFiles || slices.ContainsFunc(entries, func(entry syncv1.Entry) bool { return hasSyncFileChanges(entry.Units) })
+	if pending {
+		var before syncv1.Sequence
+		if err = tx.QueryRowContext(ctx, "SELECT last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?", r.spaceID, peer.Epoch).Scan(&before); err != nil {
+			return nil, err
+		}
+		if err = r.queuePublication(ctx, tx, peer.Epoch, before, entries, true); err != nil {
+			return nil, err
+		}
+	}
+	if err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
+		return nil, err
+	}
+	if pending {
+		if err = r.finishSyncClientPublication(ctx, peer.Epoch); err != nil {
+			return nil, syncPendingError(entries[0].RequestID, err)
+		}
+	} else {
+		for _, entry := range entries {
+			r.publishSyncState(ctx, entry)
+		}
+	}
+	syncv1.Count(ctx, "push.groups", 1)
+	syncv1.Count(ctx, "push.entries", len(entries))
+	return replies, nil
 }
 
 func syncPendingError(id string, err error) error {
@@ -141,29 +238,18 @@ func (r *Root) syncReceipt(ctx context.Context, db stateReader, writer, request,
 	return receipt, nil
 }
 
-func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, reply syncv1.Receipt) (syncv1.Receipt, error) {
-	begin := syncv1.Measure(ctx, "state.begin")
-	tx, err := r.db["state"].BeginTx(ctx, nil)
-	begin()
-	if err != nil {
-		return reply, err
-	}
-	defer tx.Rollback()
-	if err = r.guardState(ctx, tx); err != nil {
-		return reply, err
-	}
+func (r *Root) commitSyncPush(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, batch syncv1.Batch, hash string, reply syncv1.Receipt, entries *[]syncv1.Entry, queueFiles bool) (syncv1.Receipt, error) {
 	if prior, err := r.syncReceipt(ctx, tx, peer.DeviceID, batch.RequestID, hash); err != nil {
 		return reply, err
 	} else if prior != nil {
-		tx.Rollback()
-		if err = r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {
-			return reply, syncPendingError(batch.RequestID, err)
-		}
 		return *prior, nil
+	}
+	if reply.ServerSeq != nil {
+		return reply, ErrConflict
 	}
 	units := make([]syncv1.CommittedUnit, 0, len(batch.Units))
 	domains := make(map[string]bool)
-	pendingFiles := false
+	pendingFiles := queueFiles
 	if err := r.checkSyncWrite(ctx, tx, peer.Epoch); err != nil {
 		return reply, err
 	}
@@ -189,6 +275,7 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 			return reply, err
 		}
 		reply.ServerSeq = &sequence
+		*entries = append(*entries, syncv1.Entry{Seq: sequence, WriterID: peer.DeviceID, RequestID: batch.RequestID, Units: units})
 	}
 	source, err := json.Marshal(reply)
 	if err != nil {
@@ -196,15 +283,6 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO hub_sync_receipts(writer_id,request_id,body_sha256,result,server_seq) VALUES(?,?,?,?,?)", peer.DeviceID, batch.RequestID, hash, source, reply.ServerSeq); err != nil {
 		return reply, err
-	}
-	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
-		return reply, err
-	}
-	if err := r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {
-		return reply, syncPendingError(batch.RequestID, err)
-	}
-	if reply.ServerSeq != nil && !pendingFiles {
-		r.publishSyncState(ctx, syncv1.Entry{Seq: *reply.ServerSeq, WriterID: peer.DeviceID, RequestID: batch.RequestID, Units: units})
 	}
 	return reply, nil
 }

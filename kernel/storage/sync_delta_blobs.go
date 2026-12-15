@@ -220,7 +220,7 @@ func (r *Root) promoteSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []sy
 			return err
 		}
 	}
-	return syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(destination) })
+	return r.syncObjectParent(ctx, destination)
 }
 
 func (r *Root) ReapSyncBlobs(now time.Time) error {

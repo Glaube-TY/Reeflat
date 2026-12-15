@@ -77,7 +77,10 @@ func (r *Root) copyVerifiedSyncBlob(ctx context.Context, target, source string, 
 		if !info.Mode().IsRegular() || info.Size() != int64(ref.Bytes) {
 			return ErrExternal
 		}
-		return verifyImmutableObject(r.dir, target, int64(ref.Bytes), ref.SHA256, make([]byte, 64<<10))
+		if err := verifyImmutableObject(r.dir, target, int64(ref.Bytes), ref.SHA256, make([]byte, 64<<10)); err != nil {
+			return err
+		}
+		return r.syncObjectParent(ctx, path.Dir(target))
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -105,13 +108,42 @@ func (r *Root) copyVerifiedSyncBlob(ctx context.Context, target, source string, 
 		output.Close()
 		return errors.Join(ErrExternal, copyErr)
 	}
+	if err := r.fileWriteCheckpoint(ctx, "sync-before-object-sync"); err != nil {
+		output.Close()
+		return err
+	}
 	if err := errors.Join(syncv1.Timed(ctx, "file.sync", output.Sync), output.Close(), ctx.Err()); err != nil {
+		return err
+	}
+	if err := r.fileWriteCheckpoint(ctx, "sync-after-object-sync"); err != nil {
 		return err
 	}
 	if err := r.dir.Rename(temporary, target); err != nil {
 		return err
 	}
-	return syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(path.Dir(target)) })
+	return r.syncObjectParent(ctx, path.Dir(target))
+}
+
+type syncParentsKey struct{}
+
+func (r *Root) syncObjectParent(ctx context.Context, parent string) error {
+	if parents, ok := ctx.Value(syncParentsKey{}).(map[string]bool); ok {
+		parents[parent] = true
+		return nil
+	}
+	return syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(parent) })
+}
+
+func (r *Root) objectStage(ctx context.Context) (context.Context, func() error) {
+	parents := map[string]bool{}
+	return context.WithValue(ctx, syncParentsKey{}, parents), func() error {
+		for name := range parents {
+			if err := r.syncObjectParent(ctx, name); err != nil {
+				return err
+			}
+		}
+		return r.fileWriteCheckpoint(ctx, "sync-after-objects")
+	}
 }
 
 func (r *Root) installSyncFileObject(ctx context.Context, tx *sql.Tx, _ syncv1.Peer, row map[string]any) error {
@@ -148,49 +180,56 @@ func (r *Root) publishSyncPendingLocked(ctx context.Context, epoch string) error
 	if err := r.guardSyncEpoch(ctx, epoch); err != nil {
 		return err
 	}
-	rows, err := queryRows(ctx, r.db["state"], "SELECT server_seq,body FROM hub_sync_log WHERE published=0 ORDER BY server_seq LIMIT 128")
-	if err != nil {
+	if err := r.finishSyncClientPublication(ctx, epoch); err != nil {
 		return err
 	}
-	for _, item := range rows {
-		row := item.(map[string]any)
-		source, ok := row["body"].([]byte)
-		if !ok {
-			return ErrIncompatible
-		}
-		var entry syncv1.Entry
-		if err = json.Unmarshal(source, &entry); err != nil {
+	for {
+		rows, err := queryRows(ctx, r.db["state"], "SELECT server_seq,body FROM hub_sync_log WHERE published=0 ORDER BY server_seq LIMIT 128")
+		if err != nil {
 			return err
 		}
-		if r.fail != nil {
-			if err := r.fail("before-sync-file-publication"); err != nil {
+		if len(rows) == 0 {
+			return nil
+		}
+		for _, item := range rows {
+			row := item.(map[string]any)
+			source, ok := row["body"].([]byte)
+			if !ok {
+				return ErrIncompatible
+			}
+			var entry syncv1.Entry
+			if err = json.Unmarshal(source, &entry); err != nil {
 				return err
 			}
+			if r.fail != nil {
+				if err := r.fail("before-sync-file-publication"); err != nil {
+					return err
+				}
+			}
+			if err := r.publishSyncFiles(ctx, entry.Units); err != nil {
+				return err
+			}
+			begin := syncv1.Measure(ctx, "state.begin")
+			tx, err := r.db["state"].BeginTx(ctx, nil)
+			begin()
+			if err != nil {
+				return err
+			}
+			err = markPublished(ctx, tx, entry.Seq, source)
+			if err == nil {
+				err = r.advanceSyncVisible(ctx, tx, epoch)
+			}
+			if err == nil {
+				err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) })
+			} else {
+				tx.Rollback()
+			}
+			if err != nil {
+				return err
+			}
+			r.publishSyncState(ctx, entry)
 		}
-		if err := r.publishSyncFiles(ctx, entry.Units); err != nil {
-			return err
-		}
-		begin := syncv1.Measure(ctx, "state.begin")
-		tx, err := r.db["state"].BeginTx(ctx, nil)
-		begin()
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "UPDATE hub_sync_log SET published=1 WHERE server_seq=?", entry.Seq)
-		if err == nil {
-			err = r.advanceSyncVisible(ctx, tx, epoch)
-		}
-		if err == nil {
-			err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) })
-		} else {
-			tx.Rollback()
-		}
-		if err != nil {
-			return err
-		}
-		r.publishSyncState(ctx, entry)
 	}
-	return nil
 }
 
 func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
@@ -204,7 +243,12 @@ func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
 	return false
 }
 
-func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) error {
+func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) (resultErr error) {
+	var group *presentationGroup
+	if len(units) <= 4 {
+		group = &presentationGroup{parents: map[string]*directoryPin{}, paths: map[string]bool{}}
+		defer func() { resultErr = errors.Join(resultErr, group.close()) }()
+	}
 	defer syncv1.Measure(ctx, "publishFiles")()
 	for _, unit := range units {
 		for _, change := range unit.Changes {
@@ -259,10 +303,17 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 					return err
 				}
 			}
-			if err := session.materialize(ctx, record.control, previous, contents, record.control.RelativePath); err != nil {
+			batch := group
+			if record.control.ContentDeleted || len(unit.Changes) > 64 {
+				batch = nil
+			}
+			if err := session.materializeGroup(ctx, record.control, previous, contents, record.control.RelativePath, batch); err != nil {
 				return err
 			}
 		}
+	}
+	if group != nil {
+		return group.publish(ctx, r)
 	}
 	return nil
 }

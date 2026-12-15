@@ -98,6 +98,18 @@ func (m *Metrics) Snapshot() map[string]any {
 	return map[string]any{"events": events, "stages": stages}
 }
 
+func Count(ctx context.Context, event string, n int) {
+	if work := trace(ctx); work != nil {
+		work.metrics.Add(event, int64(n))
+	}
+}
+
+func ObserveLock(ctx context.Context, elapsed time.Duration) {
+	if work := trace(ctx); work != nil {
+		work.metrics.Record("lock.elapsed", elapsed)
+	}
+}
+
 func Published(ctx context.Context) {
 	if work := trace(ctx); work != nil {
 		work.metrics.LastPublication.Store(time.Now().UnixMilli())

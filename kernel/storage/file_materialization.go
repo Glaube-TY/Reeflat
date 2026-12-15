@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -29,6 +30,8 @@ type fileMaterialization struct {
 	directory       *directoryPin
 	record          *fileProjection
 	initialLocation string
+	group           *presentationGroup
+	parent          string
 }
 
 func (w *fileMaterialization) leaf(control *fileControl) string {
@@ -151,6 +154,11 @@ func (w *fileMaterialization) save(next *fileProjection) error {
 	if next.phase == "ready" {
 		next.nextLocation = ""
 	}
+	if w.group != nil {
+		w.group.changes = append(w.group.changes, projectionChange{w.session, w.record, next})
+		w.record = next
+		return nil
+	}
 	if err := w.authority.saveProjection(w.ctx, w.record, next); err != nil {
 		return err
 	}
@@ -160,6 +168,13 @@ func (w *fileMaterialization) save(next *fileProjection) error {
 func (w *fileMaterialization) synchronize() error {
 	if err := w.check(); err != nil {
 		return err
+	}
+	if w.group != nil {
+		if err := w.directory.verify(); err != nil {
+			return err
+		}
+		w.group.parents[w.parent] = w.directory
+		return nil
 	}
 	if err := syncv1.Timed(w.ctx, "directory.sync", w.directory.synchronize); err != nil {
 		return err
@@ -210,7 +225,7 @@ func (w *fileMaterialization) flushVisible(control *fileControl) (resultErr erro
 	if !matchesPresentation(file, control) {
 		return ErrExternal
 	}
-	return syncv1.Timed(w.ctx, "file.sync", file.handle.synchronize)
+	return pinnedSync(w.ctx, "file.sync", file.handle.synchronize)
 }
 func (w *fileMaterialization) restoreBackup(base *fileControl) (resultErr error) {
 	file, err := w.open("backup-" + w.record.backupID)
@@ -332,7 +347,7 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 		if !matchesPresentation(staged, target) {
 			return ErrExternal
 		}
-		return syncv1.Timed(w.ctx, "file.sync", staged.handle.synchronize)
+		return pinnedSync(w.ctx, "file.sync", staged.handle.synchronize)
 	}
 	output, err := w.directory.openFile("private-"+w.record.stagingID, true, true)
 	if err != nil {
@@ -342,7 +357,7 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 	if err := output.write(content); err != nil {
 		return err
 	}
-	if err := syncv1.Timed(w.ctx, "file.sync", output.synchronize); err != nil {
+	if err := pinnedSync(w.ctx, "file.sync", output.synchronize); err != nil {
 		return err
 	}
 	if err := w.fail("projection-private"); err != nil {
@@ -428,11 +443,20 @@ func (w *fileMaterialization) publish(target *fileControl) (resultErr error) {
 	return nil
 }
 func (w *fileMaterialization) apply(content []byte) error {
-	pending := w.record
-	target, base := pending.target, pending.baseline
-	if err := w.stageBytes(target, content); err != nil {
+	if err := w.stageBytes(w.record.target, content); err != nil {
 		return err
 	}
+	if err := w.backupStage(); err != nil {
+		return err
+	}
+	if err := w.switchStage(); err != nil {
+		return err
+	}
+	return w.readyStage()
+}
+
+func (w *fileMaterialization) backupStage() error {
+	base := w.record.baseline
 	if err := w.fail("projection-staged"); err != nil {
 		return err
 	}
@@ -444,6 +468,13 @@ func (w *fileMaterialization) apply(content []byte) error {
 			return err
 		}
 	}
+
+	return nil
+}
+
+func (w *fileMaterialization) switchStage() error {
+	pending := w.record
+	target := pending.target
 	if err := w.fail("projection-backed-up"); err != nil {
 		return err
 	}
@@ -470,6 +501,11 @@ func (w *fileMaterialization) apply(content []byte) error {
 	if err := w.save(&next); err != nil {
 		return err
 	}
+
+	return nil
+}
+
+func (w *fileMaterialization) readyStage() error {
 	if err := w.fail("projection-published"); err != nil {
 		return err
 	}
@@ -489,6 +525,9 @@ func (w *fileMaterialization) current(desired fileControl) error {
 	return nil
 }
 func (w *fileMaterialization) run(desired fileControl, previous *fileControl, content []byte) error {
+	return w.prepare(desired, previous, content, nil)
+}
+func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl, content []byte, group *presentationGroup) error {
 	var err error
 	w.record, err = w.session.projection(w.ctx, desired.FileID)
 	if err != nil {
@@ -584,8 +623,12 @@ func (w *fileMaterialization) run(desired fileControl, previous *fileControl, co
 			return err
 		}
 		next := &fileProjection{installation: w.session.installation, module: w.session.owner, fileID: desired.FileID, revision: revision + 1, phase: "preparing", baseline: base, target: &desired, stagingID: stage, backupID: backup}
+		w.group = group
 		if err := w.save(next); err != nil {
 			return err
+		}
+		if group != nil {
+			return nil
 		}
 		if err := w.current(desired); err != nil {
 			return err
@@ -597,6 +640,9 @@ func (w *fileMaterialization) run(desired fileControl, previous *fileControl, co
 	return w.current(desired)
 }
 func (s *Session) materialize(ctx context.Context, desired fileControl, previous *fileControl, content []byte, initialLocation string) (resultErr error) {
+	return s.materializeGroup(ctx, desired, previous, content, initialLocation, nil)
+}
+func (s *Session) materializeGroup(ctx context.Context, desired fileControl, previous *fileControl, content []byte, initialLocation string, group *presentationGroup) (resultErr error) {
 	defer syncv1.Measure(ctx, "materialize")()
 	r := s.root
 	projection, err := s.projection(ctx, desired.FileID)
@@ -629,8 +675,21 @@ func (s *Session) materialize(ctx context.Context, desired fileControl, previous
 	}()
 	work := s.presentationWork(ctx, directory)
 	work.initialLocation = initialLocation
-	if err := work.run(desired, previous, content); err != nil {
+	work.parent = parent
+	if group != nil {
+		key := strings.ToLower(location)
+		if group.paths[key] {
+			return ErrConflict
+		}
+		group.paths[key] = true
+	}
+	if err := work.prepare(desired, previous, content, group); err != nil {
 		return err
+	}
+	if work.group != nil {
+		group.files = append(group.files, presentationJob{work, desired, content})
+		directory = nil
+		return nil
 	}
 	if desired.ContentDeleted {
 		err := directory.close()

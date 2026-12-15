@@ -64,7 +64,7 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 			receipt.ConflictIDs = []string{id}
 		}
 		if err != nil && !projectionRejected(err) {
-			state = "waiting"
+			return original, receipt, nil, false, err
 		}
 		if state == "invalid" {
 			receipt.Code = "projection_invalid"
@@ -91,64 +91,75 @@ func (r *Root) ReplayTransactions(ctx context.Context) error {
 	defer r.sharedWrites.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err = r.guardSyncEpoch(ctx, binding.Epoch); err != nil {
+		return err
+	}
+	if binding.Role == "hub" {
+		if err = r.publishSyncPendingLocked(ctx, binding.Epoch); err != nil {
+			return err
+		}
+	} else if err = r.finishSyncClientPublication(ctx, binding.Epoch); err != nil {
+		return err
+	}
+	for {
+		more, err := r.replayWaiting(ctx, binding.Epoch)
+		if err != nil || !more {
+			return err
+		}
+	}
+}
+
+func (r *Root) replayWaiting(ctx context.Context, epoch string) (bool, error) {
 	tx, err := r.db["state"].BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	if err = r.guardState(ctx, tx); err != nil {
-		return err
+		return false, err
 	}
 	changed := map[string]bool{}
 	var applied []syncv1.CommittedUnit
-	for {
-		rows, err := queryRows(ctx, tx, "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*' AND json_extract(value,'$.State')='waiting' ORDER BY rowid")
+	rows, err := queryRows(ctx, tx, "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*' AND json_extract(value,'$.State')='waiting' ORDER BY rowid")
+	if err != nil {
+		return false, err
+	}
+
+	for _, row := range rows {
+		var record transactionRecord
+		if err = json.Unmarshal([]byte(row.(map[string]any)["value"].(string)), &record); err != nil {
+			return false, err
+		}
+		t := record.Unit.Transaction
+		if t == nil {
+			return false, ErrIncompatible
+		}
+		if t.Epoch != epoch || !r.projectionAvailable(transactionOwner(record.Unit)) {
+			continue
+		}
+		peer := syncv1.Peer{DeviceID: t.WriterID, Epoch: t.Epoch}
+		projected, result, domains, _, err := r.projectTransaction(ctx, tx, peer, t.RequestID, record.Unit)
 		if err != nil {
-			return err
+			return false, err
 		}
-		progress := false
-		for _, row := range rows {
-			var record transactionRecord
-			if err = json.Unmarshal([]byte(row.(map[string]any)["value"].(string)), &record); err != nil {
-				return err
-			}
-			t := record.Unit.Transaction
-			if t.Epoch != binding.Epoch || !r.projectionAvailable(transactionOwner(record.Unit)) {
-				continue
-			}
-			peer := syncv1.Peer{DeviceID: t.WriterID, Epoch: t.Epoch}
-			projected, result, domains, _, err := r.projectTransaction(ctx, tx, peer, t.RequestID, record.Unit)
-			if err != nil {
-				return err
-			}
-			if result.State == "received" && result.Code == "" {
-				continue
-			}
-			progress = true
-			maps.Copy(changed, domains)
-			applied = append(applied, projected)
+		if result.State == "received" && result.Code == "" {
+			continue
 		}
-		if !progress {
+
+		maps.Copy(changed, domains)
+		applied = append(applied, projected)
+		if hasSyncFileChanges(applied) || len(applied) >= 16 {
 			break
 		}
 	}
 	if len(applied) == 0 {
-		return nil
+		return false, nil
 	}
-	if err = r.observeSyncStamps(ctx, tx, binding.Epoch, applied); err != nil {
-		return err
+	var after syncv1.Sequence
+	if err = tx.QueryRowContext(ctx, "SELECT last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?", r.spaceID, epoch).Scan(&after); err != nil {
+		return false, err
 	}
-	if err = advanceQueryDomains(ctx, tx, changed); err != nil {
-		return err
-	}
-	if err = r.commitSharedState(tx); err != nil {
-		return err
-	}
-	if err = r.publishSyncFiles(ctx, applied); err != nil {
-		return err
-	}
-	r.publishSyncState(ctx, syncv1.Entry{Units: applied})
-	return nil
+	return true, r.commitSyncClientUnits(ctx, tx, epoch, after, "", applied, changed)
 }
 
 type ProjectionStatus struct {

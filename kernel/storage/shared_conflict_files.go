@@ -18,6 +18,9 @@ func (r *Root) requireConflictFile(ctx context.Context, db stateReader, module, 
 	if owner != module {
 		return ErrForbidden
 	}
+	if err := r.requireSyncFileVisible(ctx, db, id); err != nil {
+		return err
+	}
 	return r.requireNoSharedConflict(ctx, db, "platform:managed-file", id)
 }
 

@@ -66,6 +66,8 @@ type Root struct {
 	nativeSecrets platform.SecretProtector
 	joinIdentity  *spaceJoinPlan
 
+	publicationIO      chan struct{}
+	syncGroupLimit     atomic.Int64
 	stateConnection    atomic.Uint64
 	runtimeConnection  atomic.Uint64
 	projectionRevision atomic.Uint64
@@ -508,6 +510,12 @@ func (r *Root) Close() error {
 	defer r.rotation.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for r.publicationIO != nil {
+		done := r.publicationIO
+		r.mu.Unlock()
+		<-done
+		r.mu.Lock()
+	}
 	if r.closed.Swap(true) {
 		return nil
 	}
