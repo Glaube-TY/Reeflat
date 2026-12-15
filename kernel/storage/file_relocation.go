@@ -21,7 +21,7 @@ func (s *Session) checkPresentationPath(ctx context.Context, fileID, location st
 	if err := s.allowed(true); err != nil {
 		return err
 	}
-	if err := requireProjectionBudget(ctx, s.root.db["runtime"]); err != nil {
+	if err := s.root.checkProjectionBudget(ctx); err != nil {
 		return err
 	}
 	rows, err := queryRows(ctx, s.root.db["runtime"], "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=? AND file_id!=? AND ("+

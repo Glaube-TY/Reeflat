@@ -27,7 +27,11 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	}
 	started := time.Now()
 	branch := "error"
-	defer func() { syncv1.RecordElapsed(ctx, "blob."+branch, started) }()
+	defer func() {
+		if branch != "" {
+			syncv1.RecordElapsed(ctx, "blob."+branch, started)
+		}
+	}()
 	var name string
 	var size int64
 	err := db.QueryRowContext(ctx, "SELECT relative_path,size FROM file_objects WHERE content_hash=? ORDER BY object_id LIMIT 1", hash).Scan(&name, &size)
@@ -49,23 +53,13 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	if !info.Mode().IsRegular() {
 		return "", 0, ErrIncompatible
 	}
-	var retained bool
-	err = db.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM sync_entity_clock e, json_each(CAST(e.blobs AS TEXT)) ref WHERE ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM sync_entity_clock e, json_each(CAST(e.conflicts AS TEXT)) branch, json_each(branch.value,'$.blobs') ref WHERE ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM plugin_metadata m, json_each(m.value,'$.Unit.changes') c, json_each(c.value,'$.blobs') ref WHERE m.plugin_key='platform' AND m.setting_key GLOB 'v2tx:*' AND ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM sync_outbox o WHERE o.status IN ('queued','sent','blocked') AND json_extract(CAST(o.body AS TEXT),'$.units[0].fileResolution.blob.sha256')=?1
-		UNION ALL SELECT 1 FROM hub_sync_log l, json_each(CAST(l.body AS TEXT),'$.units') unit, json_each(unit.value,'$.changes') entity, json_each(entity.value,'$.blobs') ref WHERE l.published=1 AND ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM hub_sync_log l, json_each(CAST(l.body AS TEXT),'$.units') unit, json_each(unit.value,'$.changes') entity, json_each(entity.value,'$.conflicts') branch, json_each(branch.value,'$.blobs') ref WHERE l.published=1 AND ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM hub_sync_checkpoint c, json_each(CAST(c.body AS TEXT),'$.blobs') ref WHERE ref.value->>'sha256'=?1
-		UNION ALL SELECT 1 FROM hub_sync_checkpoint c, json_each(CAST(c.body AS TEXT),'$.conflicts') branch, json_each(branch.value,'$.blobs') ref WHERE ref.value->>'sha256'=?1
-	)`, hash).Scan(&retained)
+	syncv1.RecordElapsed(ctx, "blob.probe", started)
+	branch = ""
+	retained, err := r.retainedBlob(ctx, db, hash)
 	if err != nil {
 		return "", 0, err
 	}
-	branch = "retained"
 	if !retained {
-		branch = "unreferenced"
 		return "", 0, ErrNotFound
 	}
 	return name, info.Size(), nil
@@ -208,7 +202,12 @@ func (r *Root) promoteSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []sy
 	if err := r.ensureDirectory(destination); err != nil {
 		return err
 	}
+	seen := make(map[syncv1.BlobRef]bool)
 	for _, ref := range refs {
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
 		if !ref.Valid() {
 			return ErrTypedRow
 		}

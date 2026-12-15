@@ -40,6 +40,9 @@ func (r *Root) requirePluginStorage(declaration *contract.PluginDeclaration) err
 	if err != nil {
 		return err
 	}
+	return r.checkPluginPlan(declaration, plan)
+}
+func (r *Root) checkPluginPlan(declaration *contract.PluginDeclaration, plan *ModulePlan) error {
 	if plan != nil {
 		for key := range plan.rows {
 			if declaration.CollectionSchema(key) != nil {

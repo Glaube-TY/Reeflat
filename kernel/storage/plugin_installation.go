@@ -35,6 +35,7 @@ type PluginInstallation struct {
 	source                  PluginSource
 	descriptor, encoded     []byte
 	installed, enabled      bool
+	plan                    *ModulePlan
 }
 
 func (p *PluginInstallation) ID() string           { return p.id }
@@ -76,7 +77,8 @@ func decodeInstallation(device, key string, source []byte) (*PluginInstallation,
 	if err != nil || declaration.Key != key || raw.Format != 1 || !contract.IsID(raw.InstallationID) || raw.Revision < 0 || !bareHashPattern.MatchString(raw.Digest) || raw.Source != PluginBundled && raw.Source != PluginUser || !raw.Installed && raw.Enabled {
 		return nil, ErrIncompatible
 	}
-	if _, err := compilePluginStorage(declaration); err != nil {
+	plan, err := compilePluginStorage(declaration)
+	if err != nil {
 		return nil, ErrIncompatible
 	}
 	if _, ok := fields["installed"].(bool); !ok {
@@ -88,7 +90,7 @@ func decodeInstallation(device, key string, source []byte) (*PluginInstallation,
 	if _, ok := fields["revision"].(json.Number); !ok {
 		return nil, ErrIncompatible
 	}
-	return &PluginInstallation{device: device, key: key, id: raw.InstallationID, digest: raw.Digest, revision: raw.Revision, source: raw.Source, descriptor: declaration.Bytes(), encoded: bytes.Clone(source), installed: raw.Installed, enabled: raw.Enabled}, nil
+	return &PluginInstallation{plan: plan, device: device, key: key, id: raw.InstallationID, digest: raw.Digest, revision: raw.Revision, source: raw.Source, descriptor: declaration.Bytes(), encoded: bytes.Clone(source), installed: raw.Installed, enabled: raw.Enabled}, nil
 }
 func (r *Root) pluginRegistryCurrent() error {
 	if r.closed.Load() {
@@ -99,12 +101,44 @@ func (r *Root) pluginRegistryCurrent() error {
 	}
 	return r.verifyStore(r.db["core"], "core")
 }
+
+type installationSnapshot struct {
+	device           string
+	revision         uint64
+	external, schema int64
+	records          []*PluginInstallation
+}
+
+func (snapshot *installationSnapshot) copy() []*PluginInstallation {
+	records := make([]*PluginInstallation, len(snapshot.records))
+	for i, record := range snapshot.records {
+		clone := *record
+		clone.descriptor = bytes.Clone(record.descriptor)
+		clone.encoded = bytes.Clone(record.encoded)
+		records[i] = &clone
+	}
+	return records
+}
+
 func (r *Root) pluginInstallations(ctx context.Context, device string) ([]*PluginInstallation, error) {
 	defer syncv1.Measure(ctx, "pluginInstallations")()
 	if !pluginDevicePattern.MatchString(device) {
 		return nil, ErrForbidden
 	}
-	rows, err := r.db["core"].QueryContext(ctx, "SELECT setting_key,CASE WHEN length(CAST(value_json AS BLOB))<=131072 THEN value_json END FROM app_settings WHERE scope=? AND setting_key LIKE 'plugin-installation:%' ORDER BY setting_key LIMIT 129", "device:"+device)
+	tx, err := r.db["core"].BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	current := &installationSnapshot{device: device, revision: r.coreRevision.Load()}
+	if err = tx.QueryRowContext(ctx, "SELECT (SELECT data_version FROM pragma_data_version),(SELECT schema_version FROM pragma_schema_version)").Scan(&current.external, &current.schema); err != nil {
+		return nil, err
+	}
+	if cache := r.installations.Load(); cache != nil && cache.device == device && cache.revision == current.revision && cache.external == current.external && cache.schema == current.schema {
+		return cache.copy(), tx.Commit()
+	}
+	defer syncv1.Measure(ctx, "plugin.compile")()
+	rows, err := tx.QueryContext(ctx, "SELECT setting_key,CASE WHEN length(CAST(value_json AS BLOB))<=131072 THEN value_json END FROM app_settings WHERE scope=? AND setting_key LIKE 'plugin-installation:%' ORDER BY setting_key LIMIT 129", "device:"+device)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +159,7 @@ func (r *Root) pluginInstallations(ctx context.Context, device string) ([]*Plugi
 		if issue != nil {
 			item = &PluginInstallation{device: device, key: name, encoded: []byte(source.String)}
 		} else if duplicate := seen[item.id]; duplicate != nil {
+			duplicate.plan, item.plan = nil, nil
 			duplicate.descriptor, duplicate.enabled = nil, false
 			item.descriptor, item.enabled = nil, false
 		} else {
@@ -132,7 +167,15 @@ func (r *Root) pluginInstallations(ctx context.Context, device string) ([]*Plugi
 		}
 		result = append(result, item)
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	current.records = result
+	r.installations.Store(current)
+	return current.copy(), nil
 }
 func (r *Root) PluginInstallations(ctx context.Context, device string) ([]*PluginInstallation, error) {
 	r.mu.Lock()
@@ -336,7 +379,10 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 	if err != nil || read && !slices.Contains(declaration.RequiredCapabilities, "files.own.read") || write && !slices.Contains(declaration.RequiredCapabilities, "files.own.write") {
 		return nil, ErrForbidden
 	}
-	if err := r.requirePluginStorage(declaration); err != nil {
+	if issue := declaration.CompatibilityIssue(); issue != "" {
+		return nil, errors.New(issue)
+	}
+	if err := r.checkPluginPlan(declaration, current.plan); err != nil {
 		return nil, err
 	}
 	if err := r.bindPluginVersion(ctx, declaration); err != nil {

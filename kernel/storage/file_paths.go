@@ -114,7 +114,7 @@ func (s *Session) lookupFile(ctx context.Context, value string, logicalOnly bool
 	const logical = managedFileLogicalPath + "=? AND v.revision=f.revision"
 	where, reference := logical, value
 	if !logicalOnly {
-		if err := requireProjectionBudget(ctx, r.db["runtime"]); err != nil {
+		if err := r.checkProjectionBudget(ctx); err != nil {
 			return nil, err
 		}
 		locations, err := queryRows(ctx, r.db["runtime"], "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=?", s.owner)

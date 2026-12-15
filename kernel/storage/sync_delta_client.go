@@ -35,6 +35,16 @@ func (r *Root) SyncPosition(ctx context.Context, epoch string, hub bool) (syncv1
 	return persisted, published, err
 }
 
+const sentOutgoingSQL = `SELECT request_id,body,body_sha256,status,local_order FROM sync_outbox INDEXED BY sync_outbox_status_order
+ WHERE status='sent' AND epoch=?1 AND local_order>?2 ORDER BY local_order LIMIT 4`
+
+const waitingOutgoingSQL = `SELECT request_id,body,body_sha256,status,local_order FROM sync_outbox INDEXED BY sync_outbox_status_order
+ WHERE status='queued' AND epoch=?1 AND local_order>?2
+ UNION ALL SELECT request_id,body,body_sha256,status,local_order FROM sync_outbox INDEXED BY sync_outbox_status_order
+ WHERE status='blocked' AND epoch=?1 AND local_order>?2 ORDER BY local_order LIMIT 4`
+
+const readyProjectionSQL = `SELECT EXISTS(SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=? AND phase='ready' AND json_extract(descriptor,'$.baseline.expectedRevision')+1>=?)`
+
 type syncOutgoingPosition struct {
 	sent  bool
 	order int64
@@ -121,24 +131,33 @@ func (r *Root) readSyncOutgoing(ctx context.Context, epoch string, position sync
 	if err := db.QueryRowContext(ctx, "SELECT total_changes()").Scan(&revision); err != nil {
 		return nil, 0, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT request_id,body,body_sha256,status,local_order
-		FROM sync_outbox WHERE epoch=?1 AND status IN ('queued','sent','blocked')
-		AND ((status='sent')<?2 OR ((status='sent')=?2 AND local_order>?3))
-		ORDER BY (status='sent') DESC,local_order LIMIT 4`, epoch, position.sent, position.order)
+	if position.sent {
+		sent, err := outgoingPage(ctx, db, sentOutgoingSQL, epoch, position.order)
+		if err != nil || len(sent) != 0 {
+			return sent, revision, err
+		}
+		position.order = -1
+	}
+	candidates, err := outgoingPage(ctx, db, waitingOutgoingSQL, epoch, position.order)
+	return candidates, revision, err
+}
+
+func outgoingPage(ctx context.Context, db *sql.DB, query, epoch string, after int64) ([]syncOutgoingCandidate, error) {
+	rows, err := db.QueryContext(ctx, query, epoch, after)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
 	var candidates []syncOutgoingCandidate
 	for rows.Next() {
 		var candidate syncOutgoingCandidate
 		if err := rows.Scan(&candidate.RequestID, &candidate.Body, &candidate.hash, &candidate.status, &candidate.order); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		candidate.sent = candidate.status == "sent"
 		candidates = append(candidates, candidate)
 	}
-	return candidates, revision, rows.Err()
+	return candidates, rows.Err()
 }
 
 func (r *Root) markSyncOutgoing(ctx context.Context, epoch string, candidate syncOutgoingCandidate, revision int64) (bool, error) {
@@ -211,10 +230,15 @@ func (r *Root) syncOutgoingReady(ctx context.Context, batch syncv1.Batch) (bool,
 					}
 				}
 			}
+			var owner string
+			if err := r.db["state"].QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&owner); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				return false, err
+			}
 			var ready bool
-			if err := r.db["runtime"].QueryRowContext(ctx,
-				"SELECT EXISTS(SELECT 1 FROM plugin_file_projections WHERE file_id=? AND phase='ready' AND json_extract(descriptor,'$.baseline.expectedRevision')+1>=?)",
-				change.ID, requested).Scan(&ready); err != nil || !ready {
+			if err := r.db["runtime"].QueryRowContext(ctx, readyProjectionSQL, owner, change.ID, requested).Scan(&ready); err != nil || !ready {
 				return false, err
 			}
 		}
@@ -306,6 +330,46 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 		r.publishState()
 	}
 	return nil
+}
+
+func (r *Root) ReceiveSyncEntry(ctx context.Context, epoch string, raw []byte, expected syncv1.Sequence, domains map[string]int, fetch func([]syncv1.BlobRef) error) error {
+	var entry syncv1.Entry
+	if len(raw) > syncv1.MaxPullBytes || syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, &entry) }) != nil || entry.Seq != expected || entry.Seq < 1 {
+		return ErrIncompatible
+	}
+	var refs []syncv1.BlobRef
+	seen := map[syncv1.BlobRef]bool{}
+	add := func(values ...syncv1.BlobRef) {
+		for _, ref := range values {
+			if !seen[ref] {
+				refs = append(refs, ref)
+				seen[ref] = true
+			}
+		}
+	}
+	for _, unit := range entry.Units {
+		if original := unit.Original; original != nil {
+			for _, change := range original.Changes {
+				add(change.Blobs...)
+			}
+			if choice := original.FileResolution; choice != nil && choice.Blob != nil {
+				add(*choice.Blob)
+			}
+			continue
+		}
+		for _, change := range unit.Changes {
+			add(change.References()...)
+		}
+	}
+	if len(refs) > 0 {
+		if err := fetch(refs); err != nil {
+			return err
+		}
+	}
+	if err := r.stageSyncCommitted(ctx, epoch, entry.Units); err != nil {
+		return err
+	}
+	return r.applySyncEntries(ctx, epoch, &entry, raw, domains, false)
 }
 
 func (r *Root) ApplySyncEntry(ctx context.Context, epoch string, raw []byte, domains map[string]int) error {

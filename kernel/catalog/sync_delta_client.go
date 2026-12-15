@@ -703,40 +703,12 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 		}
 		h.setSyncProgress(peer.Epoch, "pull", &reply.LatestSeq, false)
 		for index, raw := range reply.Entries {
-			var entry syncv1.Entry
-			if err := syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, &entry) }); err != nil {
+			if err := h.root.ReceiveSyncEntry(ctx, peer.Epoch, raw, after+1, domains, func(refs []syncv1.BlobRef) error {
+				return h.downloadSyncBlobs(ctx, link, peer, refs)
+			}); err != nil {
 				return err
 			}
-			if entry.Seq != after+1 {
-				return storage.ErrIncompatible
-			}
-			for _, unit := range entry.Units {
-				if original := unit.Original; original != nil {
-					for _, change := range original.Changes {
-						if err := h.downloadSyncBlobs(ctx, link, peer, change.Blobs); err != nil {
-							return err
-						}
-					}
-					if choice := original.FileResolution; choice != nil && choice.Blob != nil {
-						if err := h.downloadSyncBlobs(ctx, link, peer, []syncv1.BlobRef{*choice.Blob}); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-				for _, change := range unit.Changes {
-					if err := h.downloadSyncBlobs(ctx, link, peer, change.References()); err != nil {
-						return err
-					}
-				}
-			}
-			if err := h.root.StageSyncCommitted(ctx, peer.Epoch, raw); err != nil {
-				return err
-			}
-			if err := h.root.ApplySyncEntry(ctx, peer.Epoch, raw, domains); err != nil {
-				return err
-			}
-			after = entry.Seq
+			after++
 			if turn.advance(ctx) {
 				if turn.remainder != nil && index+1 < len(reply.Entries) {
 					reply.Entries = reply.Entries[index+1:]

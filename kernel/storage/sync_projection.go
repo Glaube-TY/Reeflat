@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
@@ -170,14 +171,27 @@ type TransactionStatus struct {
 
 func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error) {
 	status := TransactionStatus{Protocol: syncv1.CurrentProtocol, Owners: []ProjectionStatus{}}
-	db := r.db["state"]
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sync_outbox WHERE status!='terminal'").Scan(&status.PendingSend); err != nil {
+	binding, err := r.ReadSyncBinding(ctx)
+	if err != nil {
 		return status, err
 	}
-	if err := db.QueryRowContext(ctx, "SELECT coalesce(sum((pending_entry IS NOT NULL)+coalesce(json_array_length(CAST(held_entries AS TEXT)),0)),0) FROM sync_cursor WHERE space_id=?", r.spaceID).Scan(&status.PendingReceive); err != nil {
+	tx, err := r.db["state"].BeginTx(ctx, nil)
+	if err != nil {
 		return status, err
 	}
-	rows, err := db.QueryContext(ctx, "SELECT json_extract(value,'$.Unit.rule'),json_extract(value,'$.State'),count(*) FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*' GROUP BY 1,2")
+	defer tx.Rollback()
+	epoch := ""
+	if binding != nil {
+		epoch = binding.Epoch
+	} else if peer, err := readPeerBinding(ctx, tx, r.spaceID); err != nil {
+		return status, err
+	} else if peer != nil {
+		epoch = peer.Trust.ModeEpoch
+	}
+	if err = syncCounts.ensure(ctx, tx); err != nil {
+		return status, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT domain,state,amount FROM temp.sync_counts WHERE space IN ('',?) AND epoch=?", r.spaceID, epoch)
 	if err != nil {
 		return status, err
 	}
@@ -190,6 +204,18 @@ func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error)
 		if err := rows.Scan(&key, &state, &count); err != nil {
 			return status, err
 		}
+		if count < 0 {
+			return status, ErrIncompatible
+		}
+		switch state {
+		case "send":
+			status.PendingSend += count
+			continue
+		case "receive":
+			status.PendingReceive += count
+			continue
+		}
+		state = strings.TrimPrefix(state, "tx:")
 		name := key.String
 		if !syncFileDomain(name) {
 			name = "platform"
@@ -215,5 +241,8 @@ func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error)
 	for _, owner := range slices.Sorted(maps.Keys(owners)) {
 		status.Owners = append(status.Owners, owners[owner])
 	}
-	return status, rows.Err()
+	if err := rows.Err(); err != nil {
+		return status, err
+	}
+	return status, tx.Commit()
 }

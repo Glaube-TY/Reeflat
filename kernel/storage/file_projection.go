@@ -195,7 +195,6 @@ func readPresentationDescriptor(p *fileProjection, descriptor string) error {
 }
 
 func requireProjectionBudget(ctx context.Context, db sqlQueryer) error {
-	defer syncv1.Measure(ctx, "projectionBudget")()
 	rows, err := queryRows(ctx, db, projectionBudgetSQL)
 	if err != nil || len(rows) != 1 {
 		return errors.Join(ErrIncompatible, err)
@@ -229,13 +228,23 @@ func (s *Session) projection(ctx context.Context, fileID string) (*fileProjectio
 	if err := requireOpenStore(db); err != nil {
 		return nil, err
 	}
-	if err := requireProjectionBudget(ctx, db); err != nil {
-		return nil, err
-	}
-	rows, err := queryRows(ctx, db, "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=? AND file_id=?", s.owner, fileID)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback()
+	totals, err := s.root.takeProjectionTotals(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := queryRows(ctx, tx, "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=? AND file_id=?", s.owner, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.root.projectionQuota.CompareAndSwap(nil, totals)
 	if len(rows) == 0 {
 		return nil, nil
 	}
@@ -276,7 +285,8 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 		return err
 	}
 	defer tx.Rollback()
-	if err := requireProjectionBudget(ctx, tx); err != nil {
+	totals, err := s.root.takeProjectionTotals(ctx, tx)
+	if err != nil {
 		return err
 	}
 	descriptor, err := next.descriptor()
@@ -284,14 +294,15 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 		return err
 	}
 	var result sql.Result
+	var before []byte
 	if previous == nil {
 		result, err = tx.ExecContext(ctx, "INSERT INTO plugin_file_projections(installation_id,module_key,file_id,revision,phase,descriptor,descriptor_hash,byte_count) VALUES(?,?,?,?,?,?,?,?)", next.installation, next.module, next.fileID, next.revision, next.phase, string(descriptor), digest(descriptor), len(descriptor))
 	} else {
-		before, err := previous.descriptor()
+		before, err = previous.descriptor()
 		if err != nil {
 			return err
 		}
-		result, err = tx.ExecContext(ctx, "UPDATE plugin_file_projections SET revision=?,phase=?,descriptor=?,descriptor_hash=?,byte_count=? WHERE installation_id=? AND module_key=? AND file_id=? AND revision=? AND descriptor_hash=? AND phase=?", next.revision, next.phase, string(descriptor), digest(descriptor), len(descriptor), previous.installation, previous.module, previous.fileID, previous.revision, digest(before), previous.phase)
+		result, err = tx.ExecContext(ctx, "UPDATE plugin_file_projections SET revision=?,phase=?,descriptor=?,descriptor_hash=?,byte_count=? WHERE installation_id=? AND module_key=? AND file_id=? AND revision=? AND descriptor_hash=? AND phase=? AND descriptor=? AND byte_count=?", next.revision, next.phase, string(descriptor), digest(descriptor), len(descriptor), previous.installation, previous.module, previous.fileID, previous.revision, digest(before), previous.phase, string(before), len(before))
 	}
 	if err != nil {
 		return err
@@ -300,11 +311,23 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 	if err != nil || changed != 1 {
 		return ErrConflict
 	}
-	if err := requireProjectionBudget(ctx, tx); err != nil {
+	if previous != nil {
+		if err := totals.adjust(previous, int64(len(before)), -1); err != nil {
+			return err
+		}
+	}
+	if err := totals.adjust(next, int64(len(descriptor)), 1); err != nil {
 		return err
 	}
 	if err := s.allowed(true); err != nil {
 		return err
 	}
-	return syncv1.Timed(ctx, "runtime.commit", tx.Commit)
+	totals.stamp.revision++
+	if s.root.projectionRevision.Load() != totals.stamp.revision {
+		return ErrIncompatible
+	}
+	if err = syncv1.Timed(ctx, "runtime.commit", tx.Commit); err == nil {
+		s.root.projectionQuota.CompareAndSwap(nil, totals)
+	}
+	return err
 }

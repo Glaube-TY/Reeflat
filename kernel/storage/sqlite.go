@@ -21,8 +21,34 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 		return nil, ErrIncompatible
 	}
 	return driver.Open(uri, func(connection *sqlite3.Conn) error {
+		if name == "core" {
+			r.coreRevision.Add(1)
+			connection.PreUpdateHook(func(change sqlite3.PreUpdateData) {
+				if change.Schema != "main" || change.Table != "app_settings" {
+					return
+				}
+				if change.Op != sqlite3.AUTH_INSERT {
+					key, err := change.Old(1)
+					if err != nil || strings.HasPrefix(key.Text(), installationPrefix) {
+						r.coreRevision.Add(1)
+						return
+					}
+				}
+				if change.Op != sqlite3.AUTH_DELETE {
+					key, err := change.New(1)
+					if err != nil || strings.HasPrefix(key.Text(), installationPrefix) {
+						r.coreRevision.Add(1)
+					}
+				}
+			})
+		}
 		if name == "runtime" {
 			r.runtimeConnection.Add(1)
+			connection.PreUpdateHook(func(change sqlite3.PreUpdateData) {
+				if change.Schema == "main" && change.Table == "plugin_file_projections" {
+					r.projectionRevision.Add(1)
+				}
+			})
 			if err := connection.CreateFunction("reeflat_path_matches", 2, sqlite3.DETERMINISTIC|sqlite3.DIRECTONLY,
 				func(ctx sqlite3.Context, args ...sqlite3.Value) {
 					ctx.ResultBool(strings.EqualFold(args[0].Text(), args[1].Text()))
@@ -35,6 +61,29 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 		}
 		if name == "state" {
 			r.stateConnection.Add(1)
+			if err := connection.Exec("PRAGMA temp_store=MEMORY;PRAGMA recursive_triggers=ON"); err != nil {
+				return err
+			}
+			var rollbacks int64
+			var dirty bool
+			connection.UpdateHook(func(_ sqlite3.AuthorizerActionCode, schema, table string, _ int64) {
+				if schema == "main" {
+					switch table {
+					case "sync_entity_clock", "plugin_metadata", "sync_outbox", "sync_cursor", "hub_sync_log", "hub_sync_checkpoint":
+						dirty = true
+					}
+				}
+			})
+			connection.CommitHook(func() bool { dirty = false; return true })
+			connection.RollbackHook(func() {
+				if dirty {
+					rollbacks++
+					dirty = false
+				}
+			})
+			if err := connection.CreateFunction("reeflat_state_rollback", 0, sqlite3.DIRECTONLY, func(ctx sqlite3.Context, _ ...sqlite3.Value) { ctx.ResultInt64(rollbacks) }); err != nil {
+				return err
+			}
 			if err := connection.CreateFunction("reeflat_plugin_record_values", 3, sqlite3.DIRECTONLY,
 				func(ctx sqlite3.Context, args ...sqlite3.Value) {
 					source, err := r.flexibleRecordBytes(args[0].Text(), args[1].Text(), args[2].Int64())

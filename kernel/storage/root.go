@@ -66,10 +66,14 @@ type Root struct {
 	nativeSecrets platform.SecretProtector
 	joinIdentity  *spaceJoinPlan
 
-	stateConnection   atomic.Uint64
-	runtimeConnection atomic.Uint64
-	startupAdmission  *startupAdmission
-	sealOnClose       bool
+	stateConnection    atomic.Uint64
+	runtimeConnection  atomic.Uint64
+	projectionRevision atomic.Uint64
+	projectionQuota    atomic.Pointer[projectionTotals]
+	installations      atomic.Pointer[installationSnapshot]
+	coreRevision       atomic.Uint64
+	startupAdmission   *startupAdmission
+	sealOnClose        bool
 
 	stateCookie        int64
 	pluginEpochs       map[string]*atomic.Uint64

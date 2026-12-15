@@ -14,6 +14,34 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
+func coalesceSyncChanges(ctx context.Context, signal <-chan []storage.SyncStateEvent, changes []storage.SyncStateEvent) ([]storage.SyncStateEvent, bool) {
+	if len(changes) == 0 || changes[0].Origin != "sync" {
+		return changes, true
+	}
+	timer := time.NewTimer(12 * time.Millisecond)
+	defer timer.Stop()
+	for range 32 {
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-timer.C:
+			return changes, true
+		case next, open := <-signal:
+			if !open {
+				return nil, false
+			}
+			if len(next) == 0 {
+				return append(changes, storage.SyncStateEvent{}), true
+			}
+			if next[0].Origin != "sync" {
+				return append(changes, next...), true
+			}
+			changes = storage.MergeSyncStateEvents(changes, next)
+		}
+	}
+	return changes, true
+}
+
 type watchKey struct {
 	source *binding
 	slot   int
@@ -96,6 +124,9 @@ func (hub *backgroundHub) start() error {
 			case <-hub.life.Done():
 				return
 			case changes, ok := <-signal:
+				if ok {
+					changes, ok = coalesceSyncChanges(hub.life, signal, changes)
+				}
 				if !ok {
 					hub.close()
 					return
