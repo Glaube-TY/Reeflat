@@ -28,10 +28,11 @@ import (
 )
 
 type syncLink struct {
-	base    string
-	client  *http.Client
-	grant   syncv1.Welcome
-	binding storage.SyncBinding
+	deadline, renewAt time.Time
+	base              string
+	client            *http.Client
+	grant             syncv1.Welcome
+	binding           storage.SyncBinding
 }
 
 func syncHTTP(address, key string, pinned bool) (*http.Client, error) {
@@ -77,10 +78,14 @@ func (link *syncLink) request(ctx context.Context, method, path string, source i
 		request.Header.Set("Content-Type", kind)
 		request.ContentLength = length
 	}
-	return link.client.Do(request)
+	return syncv1.Request(link.client, request)
 }
 
 func (link *syncLink) json(ctx context.Context, method, path string, body []byte, value any) (int, error) {
+	return link.exchange(ctx, method, path, body, value, false)
+}
+
+func (link *syncLink) exchange(ctx context.Context, method, path string, body []byte, value any, transfer bool) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var input io.Reader
@@ -92,13 +97,27 @@ func (link *syncLink) json(ctx context.Context, method, path string, body []byte
 		return 0, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == 429 {
+		return response.StatusCode, responseFailure(response)
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, syncv1.MaxPullBytes+1))
-	if err != nil || len(raw) > syncv1.MaxPullBytes {
-		return response.StatusCode, errors.Join(storage.ErrBodyTooLarge, err)
+	if err != nil {
+		return response.StatusCode, err
+	}
+	if len(raw) > syncv1.MaxPullBytes {
+		return response.StatusCode, storage.ErrBodyTooLarge
+	}
+	if transfer && response.StatusCode >= 400 && response.StatusCode != http.StatusGone {
+		problem := &syncv1.ProtocolError{}
+		if json.Unmarshal(raw, problem) != nil {
+			problem = &syncv1.ProtocolError{}
+		}
+		problem.Status = response.StatusCode
+		return response.StatusCode, problem
 	}
 	if value != nil && len(raw) > 0 {
-		if err = json.Unmarshal(raw, value); err != nil {
-			return response.StatusCode, err
+		if err = syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, value) }); err != nil {
+			return response.StatusCode, errors.Join(storage.ErrIncompatible, err)
 		}
 	}
 	return response.StatusCode, nil
@@ -126,7 +145,7 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 				h.resumeAccountSync(next.life)
 			}
 		}()
-		delay := time.Second
+		var backoff syncBackoff
 		for ctx.Err() == nil {
 			h.syncNetworkMu.Lock()
 			binding, err := h.root.ReadSyncBinding(ctx)
@@ -137,7 +156,7 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-h.syncWake:
-					delay = time.Second
+					backoff = syncBackoff{}
 					continue
 				}
 			}
@@ -148,7 +167,10 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 			if done == nil {
 				err = storage.ErrConflict
 			} else {
-				err = h.runSyncLink(call, *binding)
+				err = h.runSyncLink(call, *binding, &backoff)
+				if call.Err() != nil && linkLife.Err() == nil {
+					h.syncMetrics.Add("cancel.drain", 1)
+				}
 				done()
 			}
 			interrupted := linkLife.Err() != nil
@@ -157,21 +179,35 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 			h.syncLinkCancel = nil
 			h.syncNetworkMu.Unlock()
 			if interrupted {
+				h.syncMetrics.Add("cancel.interrupted", 1)
 				h.syncRoute.Store(nil)
-				delay = time.Second
+				backoff = syncBackoff{}
 				continue
 			}
 			h.syncRoute.Store(&syncRouteStatus{epoch: binding.Epoch, route: "offline", issue: syncLinkError(err)})
-			timer := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay/2)+1)))
+			kind := failureKind(err)
+			h.syncMetrics.Add("cancel."+kind, 1)
+			h.setSyncProgress(binding.Epoch, kind, nil, false)
+			delay := backoff.delay(err)
+			var retry <-chan time.Time
+			if delay > 0 {
+				retry = time.After(delay + time.Duration(rand.Int64N(int64(delay/4)+1)))
+			}
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
 			case <-h.syncWake:
-				timer.Stop()
-				delay = time.Second
-			case <-timer.C:
-				delay = min(60*time.Second, delay*2)
+				if kind == "limited" {
+					current, readErr := h.root.ReadSyncBinding(ctx)
+					if readErr == nil && current != nil && !current.Paused && current.Epoch == binding.Epoch {
+						select {
+						case <-ctx.Done():
+							return
+						case <-retry:
+						}
+					}
+				}
+			case <-retry:
 			}
 		}
 	}()
@@ -364,6 +400,7 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 		return nil, err
 	}
 	var result syncHandshakeResult
+	sent := time.Now()
 	status, err := link.json(ctx, http.MethodPost, "/handshake", body, &result)
 	if err != nil {
 		return nil, err
@@ -377,9 +414,11 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 		return nil, &syncv1.ProtocolError{Status: status, Code: result.Code}
 	}
 	grant := result.Welcome
-	if grant.Protocol != syncv1.CurrentProtocol || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" ||
-		int64(grant.LeaseExpiresAtMs) <= time.Now().UnixMilli() {
+	if grant.Protocol != syncv1.CurrentProtocol || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" {
 		return nil, storage.ErrIncompatible
+	}
+	if err := h.leaseWindow(link, grant, sent); err != nil {
+		return nil, err
 	}
 	if grant.Maintenance.Receipt != nil {
 		if err := h.root.ConfirmSyncOutgoing(ctx, *grant.Maintenance.Receipt); err != nil {
@@ -398,7 +437,7 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 	return domains, nil
 }
 
-func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding) error {
+func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding, backoff *syncBackoff) error {
 	if !h.relay.noAcceleration.Load() {
 		var changed bool
 		binding, changed = h.discoverSyncRoutes(ctx, binding)
@@ -425,26 +464,34 @@ func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding) err
 		cancel()
 		if err != nil || status != http.StatusUnauthorized {
 			client.CloseIdleConnections()
+			if failureKind(err) == "limited" {
+				return err
+			}
 			lastError = err
 			continue
 		}
-		domains, err := h.authenticateSyncLink(ctx, link)
+		work := h.syncMetrics.Work(ctx)
+		end := syncv1.Measure(work, "handshake")
+		domains, err := h.authenticateSyncLink(work, link)
+		end()
 		if err != nil {
 			client.CloseIdleConnections()
 			return err
 		}
 		defer client.CloseIdleConnections()
+		backoff.authenticated()
+		h.setSyncProgress(binding.Epoch, "connected", &link.grant.LatestSeq, false)
 		if err := h.root.ReplayHeldSyncEntries(ctx, binding.Epoch, domains); err != nil {
 			return err
 		}
 		h.syncRoute.Store(&syncRouteStatus{epoch: binding.Epoch, route: candidate.route, address: address})
 		if link.grant.Maintenance.Stage != "active" {
-			if err := h.syncPull(ctx, link, domains); err != nil {
+			if err := h.syncPull(ctx, link, domains, nil); err != nil {
 				return err
 			}
 			return &syncv1.ProtocolError{Status: http.StatusLocked, Code: "sync_switch_pending", Retryable: true}
 		}
-		return h.syncConnected(ctx, link, domains)
+		return h.syncConnected(ctx, link, domains, backoff)
 	}
 	return errors.Join(account.ErrUnavailable, lastError)
 }
@@ -505,12 +552,8 @@ func (h *Host) signedSyncHandshake(ctx context.Context, binding storage.SyncBind
 	return body, domains, nil
 }
 
-func syncLeaseDeadline(link *syncLink) time.Time {
-	return time.UnixMilli(int64(link.grant.LeaseExpiresAtMs))
-}
-
 func openSyncFeed(ctx context.Context, link *syncLink, notify chan<- struct{}) (context.CancelFunc, <-chan struct{}, error) {
-	life, cancel := context.WithDeadline(ctx, syncLeaseDeadline(link))
+	life, cancel := context.WithDeadline(ctx, link.deadline)
 	response, err := link.request(life, http.MethodGet, "/events", nil, 0, "")
 	if err != nil {
 		cancel()
@@ -519,7 +562,7 @@ func openSyncFeed(ctx context.Context, link *syncLink, notify chan<- struct{}) (
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
 		cancel()
-		return nil, nil, account.ErrUnavailable
+		return nil, nil, responseFailure(response)
 	}
 	closed := make(chan struct{})
 	go func() {
@@ -537,73 +580,6 @@ func openSyncFeed(ctx context.Context, link *syncLink, notify chan<- struct{}) (
 		}
 	}()
 	return cancel, closed, nil
-}
-
-func (h *Host) syncConnected(ctx context.Context, link *syncLink, domains map[string]int) error {
-	notify := make(chan struct{}, 1)
-	stopFeed, streamClosed, err := openSyncFeed(ctx, link, notify)
-	if err != nil {
-		return err
-	}
-	defer func() { stopFeed() }()
-	renew := time.NewTimer(max(time.Second, time.Until(syncLeaseDeadline(link).Add(-12*time.Second))))
-	defer renew.Stop()
-	local, stop, err := h.root.ObserveState()
-	if err != nil {
-		return err
-	}
-	defer stop()
-	for ctx.Err() == nil {
-		life, cancel := context.WithDeadline(ctx, syncLeaseDeadline(link))
-		for range 128 {
-			sent, pushErr := h.syncPush(life, link)
-			if pushErr != nil {
-				cancel()
-				return pushErr
-			}
-			if !sent {
-				break
-			}
-		}
-		err := h.syncPull(life, link, domains)
-		cancel()
-		if err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-streamClosed:
-			return account.ErrUnavailable
-		case _, open := <-local:
-			if !open {
-				return nil
-			}
-		case <-h.syncWake:
-		case <-notify:
-		case <-renew.C:
-			next := *link
-			renewed, err := h.authenticateSyncLink(ctx, &next)
-			if err != nil {
-				if time.Until(syncLeaseDeadline(link)) > 3*time.Second && syncLinkError(err) == "connection_unavailable" {
-					renew.Reset(time.Second)
-					continue
-				}
-				return err
-			}
-			cancel, closed, err := openSyncFeed(ctx, &next, notify)
-			if err != nil {
-				return err
-			}
-			stopFeed()
-			stopFeed, streamClosed, link, domains = cancel, closed, &next, renewed
-			if err := h.root.ReplayHeldSyncEntries(ctx, link.binding.Epoch, domains); err != nil {
-				return err
-			}
-			renew.Reset(max(time.Second, time.Until(syncLeaseDeadline(link).Add(-12*time.Second))))
-		}
-	}
-	return ctx.Err()
 }
 
 func (h *Host) syncPush(ctx context.Context, link *syncLink) (bool, error) {
@@ -628,12 +604,14 @@ func (h *Host) syncPush(ctx context.Context, link *syncLink) (bool, error) {
 		}
 	}
 	for page := range slices.Chunk(refs, syncv1.MaxChanges) {
+		finishEncode := syncv1.Measure(ctx, "encode")
 		body, err := json.Marshal(syncv1.BlobList{Epoch: peer.Epoch, Blobs: page})
+		finishEncode()
 		if err != nil {
 			return false, err
 		}
 		var reply struct{ Missing []syncv1.BlobRef }
-		status, err := link.json(ctx, http.MethodPost, "/blobs/missing", body, &reply)
+		status, err := link.exchange(ctx, http.MethodPost, "/blobs/missing", body, &reply, true)
 		if err != nil || status != http.StatusOK {
 			return false, errors.Join(account.ErrUnavailable, err)
 		}
@@ -644,11 +622,14 @@ func (h *Host) syncPush(ctx context.Context, link *syncLink) (bool, error) {
 		}
 	}
 	var receipt syncv1.Receipt
-	status, err := link.json(ctx, http.MethodPost, "/push", inflight.Body, &receipt)
+	status, err := link.exchange(ctx, http.MethodPost, "/push", inflight.Body, &receipt, true)
 	if err != nil || status != http.StatusOK || receipt.RequestID != inflight.RequestID {
 		return false, errors.Join(account.ErrUnavailable, err)
 	}
-	return true, h.root.ConfirmSyncOutgoing(ctx, receipt)
+	if err := h.root.ConfirmSyncOutgoing(ctx, receipt); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Host) uploadSyncBlob(ctx context.Context, link *syncLink, peer syncv1.Peer, ref syncv1.BlobRef) error {
@@ -668,12 +649,12 @@ func (h *Host) uploadSyncBlob(ctx context.Context, link *syncLink, peer syncv1.P
 	}
 	reply.Body.Close()
 	if reply.StatusCode != http.StatusCreated && reply.StatusCode != http.StatusNoContent {
-		return account.ErrUnavailable
+		return responseFailure(reply)
 	}
 	return nil
 }
 
-func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]int) error {
+func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]int, turn *syncSlice) error {
 	after, err := h.root.SyncAfterSeq(ctx, link.binding.Epoch)
 	if err != nil {
 		return err
@@ -685,7 +666,15 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			BaselineToken string `json:"baselineToken"`
 			Code          string `json:"error"`
 		}
-		status, err := link.json(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=32", nil, &reply)
+		status := http.StatusOK
+		if turn != nil && turn.remainder != nil && turn.remainder.link == link && turn.remainder.after == after {
+			reply.Page = turn.remainder.page
+		} else {
+			status, err = link.exchange(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=16", nil, &reply, true)
+		}
+		if turn != nil && turn.remainder != nil {
+			*turn.remainder = syncRemainder{}
+		}
 		if err != nil {
 			return err
 		}
@@ -698,6 +687,9 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 				return errors.Join(storage.ErrIncompatible, err)
 			}
 			after = next
+			if turn.advance(ctx) {
+				return ctx.Err()
+			}
 			continue
 		}
 		if status != http.StatusOK || reply.Epoch != peer.Epoch {
@@ -706,13 +698,17 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			}
 			return account.ErrUnavailable
 		}
-		if reply.HasMore && len(reply.Entries) == 0 {
+		if reply.HasMore && len(reply.Entries) == 0 || reply.NextAfterSeq != after+syncv1.Sequence(len(reply.Entries)) {
 			return storage.ErrIncompatible
 		}
-		for _, raw := range reply.Entries {
+		h.setSyncProgress(peer.Epoch, "pull", &reply.LatestSeq, false)
+		for index, raw := range reply.Entries {
 			var entry syncv1.Entry
-			if err := json.Unmarshal(raw, &entry); err != nil {
+			if err := syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, &entry) }); err != nil {
 				return err
+			}
+			if entry.Seq != after+1 {
+				return storage.ErrIncompatible
 			}
 			for _, unit := range entry.Units {
 				if original := unit.Original; original != nil {
@@ -741,6 +737,13 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 				return err
 			}
 			after = entry.Seq
+			if turn.advance(ctx) {
+				if turn.remainder != nil && index+1 < len(reply.Entries) {
+					reply.Entries = reply.Entries[index+1:]
+					*turn.remainder = syncRemainder{link, after, reply.Page}
+				}
+				return ctx.Err()
+			}
 		}
 		if after != reply.NextAfterSeq {
 			return storage.ErrIncompatible
@@ -759,7 +762,7 @@ func (h *Host) syncBaseline(ctx context.Context, link *syncLink, peer syncv1.Pee
 	request := path
 	for {
 		var reply syncv1.BaselinePage
-		status, err := link.json(ctx, http.MethodGet, request, nil, &reply)
+		status, err := link.exchange(ctx, http.MethodGet, request, nil, &reply, true)
 		if err != nil || status != http.StatusOK || reply.Epoch != peer.Epoch || sequence != 0 && sequence != reply.CheckpointSeq {
 			return errors.Join(account.ErrUnavailable, err)
 		}
@@ -798,7 +801,10 @@ func (h *Host) downloadSyncBlobs(ctx context.Context, link *syncLink, peer syncv
 		if response.StatusCode != http.StatusOK || response.ContentLength != int64(ref.Bytes) {
 			response.Body.Close()
 			cancel()
-			return account.ErrUnavailable
+			if response.StatusCode != http.StatusOK {
+				return responseFailure(response)
+			}
+			return storage.ErrIncompatible
 		}
 		_, err = h.root.SyncPutBlob(call, peer, ref, response.Body)
 		response.Body.Close()

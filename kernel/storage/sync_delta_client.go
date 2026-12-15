@@ -25,6 +25,16 @@ func (r *Root) SyncAfterSeq(ctx context.Context, epoch string) (syncv1.Sequence,
 	return sequence, err
 }
 
+func (r *Root) SyncPosition(ctx context.Context, epoch string, hub bool) (syncv1.Sequence, syncv1.Sequence, error) {
+	var persisted, published syncv1.Sequence
+	query := "SELECT COALESCE(json_extract(CAST(pending_entry AS TEXT),'$.seq'),last_applied_seq),last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?"
+	if hub {
+		query = "SELECT latest_seq,visible_seq FROM sync_cursor WHERE space_id=? AND epoch=?"
+	}
+	err := r.db["state"].QueryRowContext(ctx, query, r.spaceID, epoch).Scan(&persisted, &published)
+	return persisted, published, err
+}
+
 type syncOutgoingPosition struct {
 	sent  bool
 	order int64
@@ -38,6 +48,7 @@ type syncOutgoingCandidate struct {
 }
 
 func (r *Root) NextSyncOutgoing(ctx context.Context, epoch string) (*SyncOutgoing, error) {
+	defer syncv1.Measure(ctx, "queue")()
 retry:
 	for ctx.Err() == nil {
 		position := syncOutgoingPosition{sent: true, order: -1}
@@ -94,8 +105,11 @@ retry:
 }
 
 func (r *Root) readSyncOutgoing(ctx context.Context, epoch string, position syncOutgoingPosition) ([]syncOutgoingCandidate, int64, error) {
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.RequireRuntime(); err != nil {
 		return nil, 0, err
 	}
@@ -128,8 +142,11 @@ func (r *Root) readSyncOutgoing(ctx context.Context, epoch string, position sync
 }
 
 func (r *Root) markSyncOutgoing(ctx context.Context, epoch string, candidate syncOutgoingCandidate, revision int64) (bool, error) {
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.RequireRuntime(); err != nil {
 		return false, err
 	}
@@ -144,6 +161,7 @@ func (r *Root) markSyncOutgoing(ctx context.Context, epoch string, candidate syn
 			revision, epoch, candidate.RequestID, candidate.hash, candidate.Body).Scan(&unchanged)
 		return unchanged, err
 	}
+	defer syncv1.Measure(ctx, "state.claim")()
 	result, err := db.ExecContext(ctx, `UPDATE sync_outbox SET status='sent'
 		WHERE total_changes()=? AND epoch=? AND request_id=? AND status='queued' AND body_sha256=? AND body=?`,
 		revision, epoch, candidate.RequestID, candidate.hash, candidate.Body)
@@ -208,16 +226,21 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 	if !contract.IsID(receipt.RequestID) {
 		return ErrIncompatible
 	}
-	if err := r.beginSharedWrite(ctx); err != nil {
+	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return err
 	}
 	defer r.sharedWrites.Unlock()
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if r.syncSwitch.Load() != nil {
 		return ErrSyncSwitchPending
 	}
+	begin := syncv1.Measure(ctx, "state.begin")
 	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
 	if err != nil {
 		return err
 	}
@@ -276,7 +299,7 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 			return err
 		}
 	}
-	if err := r.commitSharedState(tx); err != nil {
+	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return err
 	}
 	if invalid {
@@ -287,7 +310,7 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 
 func (r *Root) ApplySyncEntry(ctx context.Context, epoch string, raw []byte, domains map[string]int) error {
 	var entry syncv1.Entry
-	if len(raw) > syncv1.MaxPullBytes || json.Unmarshal(raw, &entry) != nil || entry.Seq < 1 {
+	if len(raw) > syncv1.MaxPullBytes || syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, &entry) }) != nil || entry.Seq < 1 {
 		return ErrIncompatible
 	}
 	return r.applySyncEntries(ctx, epoch, &entry, raw, domains, false)
@@ -347,19 +370,24 @@ func (r *Root) ApplySyncBaseline(ctx context.Context, epoch string, sequence syn
 }
 
 func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1.Entry, raw []byte, domains map[string]int, baseline bool) error {
-	if err := r.beginSharedWrite(ctx); err != nil {
+	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return err
 	}
 	defer r.sharedWrites.Unlock()
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.guardSyncEpoch(ctx, epoch); err != nil {
 		return err
 	}
 	if err := r.finishSyncClientPublication(ctx, epoch); err != nil {
 		return err
 	}
+	begin := syncv1.Measure(ctx, "state.begin")
 	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
 	if err != nil {
 		return err
 	}
@@ -413,7 +441,7 @@ func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1
 		}
 		if syncUnitUnavailable(unit, domains, blocked) {
 			if original := unit.Original; original != nil {
-				if err := r.verifyTransaction(r.spaceID, epoch, entry.WriterID, entry.RequestID, *original); err != nil {
+				if err := r.verifyTransaction(ctx, r.spaceID, epoch, entry.WriterID, entry.RequestID, *original); err != nil {
 					return err
 				}
 			}
@@ -486,19 +514,24 @@ func (r *Root) ReplayHeldSyncEntries(ctx context.Context, epoch string, domains 
 	if err := r.readHeldSyncEntries(ctx, r.db["state"], epoch, &held); err != nil || len(held) == 0 {
 		return err
 	}
-	if err := r.beginSharedWrite(ctx); err != nil {
+	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return err
 	}
 	defer r.sharedWrites.Unlock()
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.guardSyncEpoch(ctx, epoch); err != nil {
 		return err
 	}
 	if err := r.finishSyncClientPublication(ctx, epoch); err != nil {
 		return err
 	}
+	begin := syncv1.Measure(ctx, "state.begin")
 	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
 	if err != nil {
 		return err
 	}
@@ -659,7 +692,7 @@ func (r *Root) commitSyncClientUnits(ctx context.Context, tx *sql.Tx, epoch stri
 	} else if _, err := tx.ExecContext(ctx, "UPDATE sync_cursor SET last_applied_seq=?,last_confirmed_at=? WHERE space_id=? AND epoch=?", sequence, time.Now().UnixMilli(), r.spaceID, epoch); err != nil {
 		return err
 	}
-	if err := r.commitSharedState(tx); err != nil {
+	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return err
 	}
 	if hasFiles {
@@ -684,7 +717,9 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 	if err := r.publishSyncFiles(ctx, entry.Units); err != nil {
 		return err
 	}
+	begin := syncv1.Measure(ctx, "state.begin")
 	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
 	if err != nil {
 		return err
 	}
@@ -692,7 +727,7 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 	if _, err := tx.ExecContext(ctx, "UPDATE sync_cursor SET last_applied_seq=?,pending_entry=NULL,last_confirmed_at=? WHERE space_id=? AND epoch=?", entry.Seq, time.Now().UnixMilli(), r.spaceID, epoch); err != nil {
 		return err
 	}
-	if err := r.commitSharedState(tx); err != nil {
+	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return err
 	}
 	r.publishSyncState(ctx, entry)
@@ -701,7 +736,7 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 
 func (r *Root) StageSyncCommitted(ctx context.Context, epoch string, raw []byte) error {
 	var entry syncv1.Entry
-	if len(raw) > syncv1.MaxPullBytes || json.Unmarshal(raw, &entry) != nil {
+	if len(raw) > syncv1.MaxPullBytes || syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(raw, &entry) }) != nil {
 		return ErrIncompatible
 	}
 	return r.stageSyncCommitted(ctx, epoch, entry.Units)

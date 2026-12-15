@@ -161,7 +161,7 @@ func (w *fileMaterialization) synchronize() error {
 	if err := w.check(); err != nil {
 		return err
 	}
-	if err := w.directory.synchronize(); err != nil {
+	if err := syncv1.Timed(w.ctx, "directory.sync", w.directory.synchronize); err != nil {
 		return err
 	}
 	return w.check()
@@ -210,7 +210,7 @@ func (w *fileMaterialization) flushVisible(control *fileControl) (resultErr erro
 	if !matchesPresentation(file, control) {
 		return ErrExternal
 	}
-	return file.handle.synchronize()
+	return syncv1.Timed(w.ctx, "file.sync", file.handle.synchronize)
 }
 func (w *fileMaterialization) restoreBackup(base *fileControl) (resultErr error) {
 	file, err := w.open("backup-" + w.record.backupID)
@@ -332,7 +332,7 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 		if !matchesPresentation(staged, target) {
 			return ErrExternal
 		}
-		return staged.handle.synchronize()
+		return syncv1.Timed(w.ctx, "file.sync", staged.handle.synchronize)
 	}
 	output, err := w.directory.openFile("private-"+w.record.stagingID, true, true)
 	if err != nil {
@@ -342,7 +342,7 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 	if err := output.write(content); err != nil {
 		return err
 	}
-	if err := output.synchronize(); err != nil {
+	if err := syncv1.Timed(w.ctx, "file.sync", output.synchronize); err != nil {
 		return err
 	}
 	if err := w.fail("projection-private"); err != nil {
@@ -597,6 +597,7 @@ func (w *fileMaterialization) run(desired fileControl, previous *fileControl, co
 	return w.current(desired)
 }
 func (s *Session) materialize(ctx context.Context, desired fileControl, previous *fileControl, content []byte, initialLocation string) (resultErr error) {
+	defer syncv1.Measure(ctx, "materialize")()
 	r := s.root
 	projection, err := s.projection(ctx, desired.FileID)
 	if err != nil {

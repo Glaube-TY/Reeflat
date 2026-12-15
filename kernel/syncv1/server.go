@@ -118,6 +118,7 @@ type Backend interface {
 	SyncGetBlob(context.Context, Peer, string) (io.ReadCloser, int64, error)
 }
 type Server struct {
+	Metrics         *Metrics
 	Backend         Backend
 	ReadTrust       func(context.Context) (Trust, error)
 	ReadMember      func(context.Context, string) (Member, error)
@@ -276,6 +277,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if endpoint != "events" && s.Metrics != nil {
+		r = r.WithContext(s.Metrics.Work(r.Context()))
+		defer Measure(r.Context(), "server")()
+	}
 	if endpoint == "handshake" {
 		if err := s.handshake(w, r, time.Now()); err != nil {
 			writeError(w, err)
@@ -307,7 +312,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var batch Batch
-		if Decode(body, &batch) != nil {
+		if Timed(ctx, "decode", func() error { return Decode(body, &batch) }) != nil {
 			writeError(w, &ProtocolError{Status: 400, Code: "invalid_request"})
 			return
 		}
@@ -329,6 +334,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
+		defer Measure(ctx, "encode")()
 		writeJSON(w, http.StatusOK, receipt)
 	case "pull":
 		if err := s.pull(w, r, grant); err != nil {

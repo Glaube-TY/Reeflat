@@ -105,13 +105,13 @@ func (r *Root) copyVerifiedSyncBlob(ctx context.Context, target, source string, 
 		output.Close()
 		return errors.Join(ErrExternal, copyErr)
 	}
-	if err := errors.Join(output.Sync(), output.Close(), ctx.Err()); err != nil {
+	if err := errors.Join(syncv1.Timed(ctx, "file.sync", output.Sync), output.Close(), ctx.Err()); err != nil {
 		return err
 	}
 	if err := r.dir.Rename(temporary, target); err != nil {
 		return err
 	}
-	return r.synchronizeDirectory(path.Dir(target))
+	return syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(path.Dir(target)) })
 }
 
 func (r *Root) installSyncFileObject(ctx context.Context, tx *sql.Tx, _ syncv1.Peer, row map[string]any) error {
@@ -133,12 +133,15 @@ func (r *Root) installSyncFileObject(ctx context.Context, tx *sql.Tx, _ syncv1.P
 }
 
 func (r *Root) PublishSyncPending(ctx context.Context, epoch string) error {
-	if err := r.beginSharedWrite(ctx); err != nil {
+	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return err
 	}
 	defer r.sharedWrites.Unlock()
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	return r.publishSyncPendingLocked(ctx, epoch)
 }
 func (r *Root) publishSyncPendingLocked(ctx context.Context, epoch string) error {
@@ -167,7 +170,9 @@ func (r *Root) publishSyncPendingLocked(ctx context.Context, epoch string) error
 		if err := r.publishSyncFiles(ctx, entry.Units); err != nil {
 			return err
 		}
+		begin := syncv1.Measure(ctx, "state.begin")
 		tx, err := r.db["state"].BeginTx(ctx, nil)
+		begin()
 		if err != nil {
 			return err
 		}
@@ -176,7 +181,7 @@ func (r *Root) publishSyncPendingLocked(ctx context.Context, epoch string) error
 			err = r.advanceSyncVisible(ctx, tx, epoch)
 		}
 		if err == nil {
-			err = r.commitSharedState(tx)
+			err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) })
 		} else {
 			tx.Rollback()
 		}
@@ -200,6 +205,7 @@ func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
 }
 
 func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) error {
+	defer syncv1.Measure(ctx, "publishFiles")()
 	for _, unit := range units {
 		for _, change := range unit.Changes {
 			if change.Wire() != "platform:managed-file" {

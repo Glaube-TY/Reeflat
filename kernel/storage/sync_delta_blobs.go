@@ -25,10 +25,14 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	if !syncv1.ValidDigest(hash) {
 		return "", 0, ErrForbidden
 	}
+	started := time.Now()
+	branch := "error"
+	defer func() { syncv1.RecordElapsed(ctx, "blob."+branch, started) }()
 	var name string
 	var size int64
 	err := db.QueryRowContext(ctx, "SELECT relative_path,size FROM file_objects WHERE content_hash=? ORDER BY object_id LIMIT 1", hash).Scan(&name, &size)
 	if err == nil {
+		branch = "indexed"
 		return "files/" + name, size, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -37,6 +41,9 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	name = syncBlobDirectory + "/durable/" + hash
 	info, err := r.dir.Lstat(name)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			branch = "absent"
+		}
 		return "", 0, err
 	}
 	if !info.Mode().IsRegular() {
@@ -56,7 +63,9 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	if err != nil {
 		return "", 0, err
 	}
+	branch = "retained"
 	if !retained {
+		branch = "unreferenced"
 		return "", 0, ErrNotFound
 	}
 	return name, info.Size(), nil
@@ -167,7 +176,7 @@ func (r *Root) receiveSyncBlob(ctx context.Context, parent, target string, ref s
 		file.Close()
 		return false, &syncv1.ProtocolError{Status: 400, Code: "invalid_blob_digest"}
 	}
-	if err = errors.Join(file.Sync(), file.Close(), ctx.Err()); err != nil {
+	if err = errors.Join(syncv1.Timed(ctx, "file.sync", file.Sync), file.Close(), ctx.Err()); err != nil {
 		return false, err
 	}
 	if current, err := r.dir.Lstat(target); err == nil {
@@ -181,7 +190,7 @@ func (r *Root) receiveSyncBlob(ctx context.Context, parent, target string, ref s
 	if err = r.dir.Rename(temporary, target); err != nil {
 		return false, err
 	}
-	return true, r.synchronizeDirectory(parent)
+	return true, syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(parent) })
 }
 
 func (r *Root) PromoteReceivedSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef) error {
@@ -212,7 +221,7 @@ func (r *Root) promoteSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []sy
 			return err
 		}
 	}
-	return r.synchronizeDirectory(destination)
+	return syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(destination) })
 }
 
 func (r *Root) ReapSyncBlobs(now time.Time) error {

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 	"math"
 	"regexp"
 	"slices"
@@ -99,6 +100,7 @@ func (r *Root) pluginRegistryCurrent() error {
 	return r.verifyStore(r.db["core"], "core")
 }
 func (r *Root) pluginInstallations(ctx context.Context, device string) ([]*PluginInstallation, error) {
+	defer syncv1.Measure(ctx, "pluginInstallations")()
 	if !pluginDevicePattern.MatchString(device) {
 		return nil, ErrForbidden
 	}

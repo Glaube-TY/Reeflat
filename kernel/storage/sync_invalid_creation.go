@@ -17,7 +17,7 @@ func (r *Root) retireInvalidCreation(ctx context.Context, tx *sql.Tx, sent syncv
 	if signed == nil || len(unit.Changes) == 0 || len(signed.Dependencies) != len(unit.Changes) {
 		return nil
 	}
-	if err := r.verifyTransaction(r.spaceID, sent.Epoch, r.localDeviceID, sent.RequestID, unit); err != nil {
+	if err := r.verifyTransaction(ctx, r.spaceID, sent.Epoch, r.localDeviceID, sent.RequestID, unit); err != nil {
 		return err
 	}
 	var record transactionRecord

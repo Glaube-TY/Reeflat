@@ -166,6 +166,10 @@ func MergeSyncStateEvents(pending, changes []SyncStateEvent) []SyncStateEvent {
 }
 
 func (r *Root) publishSyncState(ctx context.Context, entry syncv1.Entry) {
+	defer syncv1.Measure(ctx, "observer")()
+	if entry.Seq > 0 {
+		syncv1.Published(ctx)
+	}
 	if len(r.stateSignals) == 0 || entry.RequestID == "" {
 		r.publishState()
 		return

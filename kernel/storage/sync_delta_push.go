@@ -39,7 +39,7 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 	}
 	var blobs []syncv1.BlobRef
 	for _, unit := range batch.Units {
-		if err := r.verifyTransaction(r.spaceID, batch.Epoch, peer.DeviceID, batch.RequestID, unit); err != nil {
+		if err := r.verifyTransaction(ctx, r.spaceID, batch.Epoch, peer.DeviceID, batch.RequestID, unit); err != nil {
 			return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_transaction"}
 		}
 		member, err := r.SyncMember(ctx, peer.DeviceID)
@@ -90,12 +90,15 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 	if err := r.stageSyncFileObjects(ctx, batch); err != nil {
 		return reply, err
 	}
-	if err := r.beginSharedWrite(ctx); err != nil {
+	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return reply, err
 	}
 	defer r.sharedWrites.Unlock()
+	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
+	lockWait()
 	defer r.mu.Unlock()
+	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {
 		return reply, syncPendingError(batch.RequestID, err)
 	}
@@ -139,7 +142,9 @@ func (r *Root) syncReceipt(ctx context.Context, db stateReader, writer, request,
 }
 
 func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, reply syncv1.Receipt) (syncv1.Receipt, error) {
+	begin := syncv1.Measure(ctx, "state.begin")
 	tx, err := r.db["state"].BeginTx(ctx, nil)
+	begin()
 	if err != nil {
 		return reply, err
 	}
@@ -192,7 +197,7 @@ func (r *Root) commitSyncPush(ctx context.Context, peer syncv1.Peer, batch syncv
 	if _, err = tx.ExecContext(ctx, "INSERT INTO hub_sync_receipts(writer_id,request_id,body_sha256,result,server_seq) VALUES(?,?,?,?,?)", peer.DeviceID, batch.RequestID, hash, source, reply.ServerSeq); err != nil {
 		return reply, err
 	}
-	if err := r.commitSharedState(tx); err != nil {
+	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return reply, err
 	}
 	if err := r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {

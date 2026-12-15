@@ -168,7 +168,7 @@ func (r *Root) mobileHomeTransaction(ctx context.Context, db stateReader, space,
 	unit := record.Unit
 	t := unit.Transaction
 	if err != nil || !found || t == nil || t.ID != id || record.State != "applied" && record.State != "conflict" ||
-		mobileHomeFileID(unit) != fileID || r.verifyTransaction(space, epoch, t.WriterID, t.RequestID, unit) != nil {
+		mobileHomeFileID(unit) != fileID || r.verifyTransaction(ctx, space, epoch, t.WriterID, t.RequestID, unit) != nil {
 		return syncv1.Unit{}, errors.Join(ErrIncompatible, err)
 	}
 	return unit, nil

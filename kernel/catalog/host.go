@@ -21,9 +21,12 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/runner"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 	"github.com/Glaube-TY/Reeflat/kernel/syncpeer"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
 type Host struct {
+	syncMetrics       syncv1.Metrics
+	syncProgress      atomic.Pointer[syncProgress]
 	agent             *agent.Service
 	backend           string
 	safety            *launchSafety

@@ -131,7 +131,7 @@ func (r *Root) prepareTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 	return err
 }
 
-func (r *Root) verifyTransaction(space, epoch, writer, request string, unit syncv1.Unit) error {
+func (r *Root) verifyTransaction(ctx context.Context, space, epoch, writer, request string, unit syncv1.Unit) error {
 	limit := syncv1.MaxChanges * 16
 	if clear := unit.WorkspaceClear; clear != nil && len(clear.Panels) == syncv1.MaxWorkspacePanels && unit.Rule == syncv1.WorkspaceClearRule && len(unit.Changes) == 0 {
 		limit = syncv1.MaxWorkspacePanels + 1
@@ -140,8 +140,16 @@ func (r *Root) verifyTransaction(space, epoch, writer, request string, unit sync
 	if t == nil || t.SpaceID != space || t.Epoch != epoch || t.WriterID != writer || t.RequestID != request || len(t.PublicKey) != ed25519.PublicKeySize || len(t.Dependencies) == 0 || len(t.Dependencies) > limit {
 		return ErrForbidden
 	}
+	digestEnd := syncv1.Measure(ctx, "encode")
 	id, err := transactionDigest(unit)
-	if err != nil || id != t.ID || !ed25519.Verify(t.PublicKey, []byte(id), t.Signature) {
+	digestEnd()
+	if err != nil || id != t.ID {
+		return ErrForbidden
+	}
+	end := syncv1.Measure(ctx, "verify")
+	valid := ed25519.Verify(t.PublicKey, []byte(id), t.Signature)
+	end()
+	if !valid {
 		return ErrForbidden
 	}
 	required := entityDependencies(unit)
@@ -176,7 +184,7 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 	if err != nil {
 		return "", err
 	}
-	if err := r.verifyTransaction(space, epoch, writer, request, unit); err != nil {
+	if err := r.verifyTransaction(ctx, space, epoch, writer, request, unit); err != nil {
 		return "", err
 	}
 	t := unit.Transaction

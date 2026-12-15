@@ -31,6 +31,7 @@ func (h *Host) hubConnectionDefinitions() []broker.Definition {
 }
 
 type syncConnectionInput struct {
+	Diagnostics bool    `json:"diagnostics,omitempty"`
 	Context     string  `json:"context"`
 	DeviceID    string  `json:"deviceId,omitempty"`
 	Paused      *bool   `json:"paused,omitempty"`
@@ -48,6 +49,9 @@ func (h *Host) syncControlCall(ctx context.Context, operation string, input json
 	if len(input) > 2048 || contract.Decode(input, &request) != nil {
 		return nil, errors.New("invalid_argument")
 	}
+	if request.Diagnostics && operation != "status.read" {
+		return nil, errors.New("invalid_argument")
+	}
 	if request.Context != h.catalogContext {
 		return nil, storage.ErrConflict
 	}
@@ -58,7 +62,18 @@ func (h *Host) syncControlCall(ctx context.Context, operation string, input json
 		if !h.snapshotAccess(ctx) {
 			return nil, storage.ErrForbidden
 		}
-		return h.root.TransactionStatus(ctx)
+		status, err := h.root.TransactionStatus(ctx)
+		if err != nil || !request.Diagnostics {
+			return status, err
+		}
+		progress, err := h.readSyncProgress(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return struct {
+			storage.TransactionStatus
+			Diagnostics map[string]any `json:"diagnostics"`
+		}{status, map[string]any{"progress": progress, "metrics": h.syncMetrics.Snapshot()}}, nil
 	}
 	if operation == "connection.read" {
 		return h.syncConnectionResult(ctx)
@@ -83,6 +98,7 @@ func (h *Host) syncControlCall(ctx context.Context, operation string, input json
 			binding.Paused = *request.Paused
 			err = h.root.ConfigureSyncBinding(ctx, *binding)
 			if err == nil && binding.Paused {
+				h.syncMetrics.Add("cancel.paused", 1)
 				if h.syncLinkCancel != nil {
 					h.syncLinkCancel()
 				}
@@ -548,6 +564,7 @@ func (h *Host) startSyncAuthority(address, serverKey string) (*syncAuthority, er
 		return nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
+	server.Metrics = &h.syncMetrics
 	authority := &syncAuthority{Server: server, address: address, key: serverKey, cancel: cancel, done: make(chan struct{})}
 	if !h.syncService.CompareAndSwap(nil, authority) {
 		cancel()
@@ -628,6 +645,7 @@ func (h *Host) syncAuthorityMaintenance(ctx context.Context, authority *syncAuth
 		case <-ctx.Done():
 			return
 		case _, open := <-changes:
+			h.syncMetrics.Add("observer.wake", 1)
 			if !open {
 				return
 			}

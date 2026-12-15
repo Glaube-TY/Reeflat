@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
 const projectionColumns = "installation_id,module_key,file_id,revision,phase,CASE WHEN length(CAST(descriptor AS BLOB))<=4096 THEN descriptor END AS descriptor,descriptor_hash,byte_count"
@@ -194,6 +195,7 @@ func readPresentationDescriptor(p *fileProjection, descriptor string) error {
 }
 
 func requireProjectionBudget(ctx context.Context, db sqlQueryer) error {
+	defer syncv1.Measure(ctx, "projectionBudget")()
 	rows, err := queryRows(ctx, db, projectionBudgetSQL)
 	if err != nil || len(rows) != 1 {
 		return errors.Join(ErrIncompatible, err)
@@ -267,7 +269,9 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 	if err := requireOpenStore(db); err != nil {
 		return err
 	}
+	wait := syncv1.Measure(ctx, "runtime.begin")
 	tx, err := db.BeginTx(ctx, nil)
+	wait()
 	if err != nil {
 		return err
 	}
@@ -302,5 +306,5 @@ func (s *Session) saveProjection(ctx context.Context, previous, next *fileProjec
 	if err := s.allowed(true); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return syncv1.Timed(ctx, "runtime.commit", tx.Commit)
 }
