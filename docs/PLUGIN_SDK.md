@@ -10,7 +10,7 @@
 
 ## 声明与身份
 
-包声明稳定机器 key、发行版本/SDK 要求、资源清单、执行入口、贡献、激活条件、能力和数据形状。插件、主题和图标可提供可选的 description:{zh:string,en:string}，两种语言都必需、非空且每项最多 4096 UTF-8 字节；内容是纯文本，换行可保留。已安装目录从原声明返回 description，UI 卡片显示两行，详情显示全文；未提供时省略简介。此字段不授予能力或执行 HTML，沿用同一 platform.plugins.list 及其 HTTP/MCP 注册。唯一安装身份由 Host 绑定，运行 generation 可撤销。自报 builtin、同名 key、包 hash、Panel ID 或同步包不授予权限。
+包声明稳定机器 key、发行版本、最低软件版本、资源清单、执行入口、贡献、激活条件、能力和数据形状。插件、主题和图标可提供可选的 description:{zh:string,en:string}，两种语言都必需、非空且每项最多 4096 UTF-8 字节；内容是纯文本，换行可保留。已安装目录从原声明返回 description，UI 卡片显示两行，详情显示全文；未提供时省略简介。此字段不授予能力或执行 HTML，沿用同一 platform.plugins.list 及其 HTTP/MCP 注册。唯一安装身份由 Host 绑定，运行 generation 可撤销。自报 builtin、同名 key、包 hash、Panel ID 或同步包不授予权限。
 
 一个 key 只能有一个有效代码绑定。来源改变需要可信更新关系和用户确认；安装成功不等于激活成功。包、模块、View/Service/Operation 不创建平行注册库。
 
@@ -18,15 +18,14 @@
 
 ## 作者声明文件
 
-内置插件和第三方插件都使用 `plugin.json`。当前清单采用 `format: 3` 和 `sdk: 2`。以下示例列出版本字段和可选应用图标。
+内置插件和第三方插件都使用 `plugin.json`。清单文法固定为 `format: 1`。禁止声明 `sdk`，也不能填 `null`。详见[版本演进准则](DEVELOPMENT.md#版本演进准则)。以下示例列出版本字段和可选应用图标。
 
 ```json
 {
-  "format": 3,
-  "sdk": 2,
+  "format": 1,
   "appIcon": "assets/app-icon.webp",
   "version": "1.0.0",
-  "minAppVersion": "0.0.2",
+  "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1
 }
 ```
@@ -35,7 +34,9 @@
 
 低于最低版本时，宿主保留安装记录和数据。宿主禁止加载与激活该扩展。旧清单、缺少最低版本或版本非法时也禁止加载。打包前请更新清单，勿直接修改已安装的包。
 
-`dataSchemaVersion` 独立标识插件数据格式。请声明正整数，省略时按 1 处理。空间中已有较高版本时，宿主禁止降级写入。`storage.format` 仍表示存储声明本身的格式。
+`ecmascript` 和 `none` 插件可声明 `dataSchemaVersion`。省略时默认为 `1`。显式值必须是 `1` 到 `9007199254740991` 的整数。宿主禁止降级写入。升级已有数据前须完成迁移。静态主题与图标包必须省略该字段。所有扩展都禁止填 `null`。
+
+`storage.format` 固定为 `1`。它只标识存储表声明的文法。它与清单文法相互独立。
 
 主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments`、`requiredCapabilities` 和 `dependencies`。主题及图标包另含 `appearance`。
 

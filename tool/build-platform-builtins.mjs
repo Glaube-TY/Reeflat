@@ -5,11 +5,15 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {checkAppIconResource,readPluginManifest} from '../sdk/plugin/manifest.mjs';
 import {appearanceEnvelope} from '../sdk/theme/pack.mjs';
-import {appVersion} from './app-version.mjs';
+import {appVersion,examplePlugins} from './app-version.mjs';
 import {bundledPlugins,bundledAppearances} from './builtin-extensions.mjs';
 import {readLocalePacks} from './i18n-build.mjs';
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 if(!['--write','--check'].includes(process.argv[2])||process.argv.length!==3)throw Error('Use --write or --check');
+for(const key of examplePlugins){
+ const manifest=await readPluginManifest(join(repo,'examples/plugins',key));
+ if(manifest.key!=='example-'+key||manifest.minAppVersion!==appVersion.version)throw Error('Invalid example plugin: '+key);
+}
 const envelopes=[];
 const appearances=[];
 const bundledIcons=new Set();

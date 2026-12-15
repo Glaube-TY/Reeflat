@@ -159,7 +159,11 @@ func (h *Host) activateOne(parent context.Context, record *storage.PluginInstall
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
 	if err != nil {
-		reject(err, "invalid_manifest")
+		if errors.Is(err, contract.ErrUnsupportedDeclaration) {
+			reject(err, "unsupported_format")
+		} else {
+			reject(err, "invalid_manifest")
+		}
 		return
 	}
 	if code := declaration.CompatibilityIssue(); code != "" {

@@ -1,8 +1,10 @@
 import {translate, type MessageKey} from '../../../packages/i18n/messages.mts';
 import {useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
 import {extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
+import {OperationError} from '@reeflat/contracts';
 import {nativeInvoke,type ExtensionKind} from './native';
 const messages={
+ unsupported:"extension.unsupportedFormat",
  invalid:"workbench.cannotValidateThisPackageCheckTheFileAnd",
  changed:"workbench.extensionStateChangedThePackageIsKeptCheck",
  unconfirmed:"workbench.installationIsUnconfirmedThePackageIsKeptCheck",
@@ -33,7 +35,9 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
    const inspection=await nativeInvoke<Inspection>('platform.plugins.inspect',{kind,packageBase64,...(key?{key}:{})});
    if(inspection.kind!==kind)throw Error('Invalid extension kind');
    if(current===sequence.current)setSelection({packageBase64,inspection,blocked:false});
-  }catch{if(current===sequence.current)setMessage('invalid');}
+  }catch(error){
+   if(current===sequence.current)setMessage(error instanceof OperationError&&error.code==='unsupported_plugin_declaration'?'unsupported':'invalid');
+  }
   finally{if(current===sequence.current)setBusy(false);}
  };
  const issue=selection&&extensionIssueMessage(locale,selection.inspection);

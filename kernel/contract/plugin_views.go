@@ -82,7 +82,7 @@ func (view *PluginView) decodePlacement(item map[string]any) bool {
 
 func (p *PluginDeclaration) validateViewLinks(raw map[string]any) error {
 	search, declared := raw["searchSources"]
-	if p.Format != 3 || p.Runtime == "static" {
+	if p.Runtime == "static" {
 		if declared {
 			return ErrPluginDeclaration
 		}

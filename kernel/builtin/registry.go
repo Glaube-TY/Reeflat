@@ -21,7 +21,6 @@ type Diagnostic struct {
 	Kind          string            `json:"kind"`
 	Name          map[string]string `json:"name"`
 	Format        int               `json:"format"`
-	SDK           int               `json:"sdk"`
 	Version       string            `json:"version"`
 	MinAppVersion string            `json:"minAppVersion"`
 	Issue         string            `json:"issue"`
@@ -39,7 +38,6 @@ func inspect(key, kind, source string) (*contract.PackageEnvelope, Diagnostic) {
 	}
 	result.Name = declaration.Name
 	result.Format = declaration.Format
-	result.SDK = declaration.SDK
 	result.Version = declaration.Version
 	result.MinAppVersion = declaration.MinAppVersion
 	result.Issue = declaration.CompatibilityIssue()

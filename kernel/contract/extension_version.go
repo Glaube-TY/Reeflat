@@ -70,17 +70,14 @@ func CheckAppVersion(current, minimum string) string {
 }
 
 func (p *PluginDeclaration) decodeExtensionVersions(raw map[string]any) {
-	format, valid := pluginInteger(raw["format"])
-	if valid && format > 0 && format <= 2147483647 {
-		p.Format = int(format)
-	}
+	var valid bool
 	if minimum, exists := raw["minAppVersion"]; exists {
 		p.MinAppVersion, valid = minimum.(string)
 		p.invalidMinimum = !valid || p.MinAppVersion == ""
 	}
 	schema, exists := raw["dataSchemaVersion"]
 	if p.Runtime == "static" {
-		p.invalidDataSchema = schema != nil
+		p.invalidDataSchema = exists
 		return
 	}
 	p.DataSchemaVersion = 1
@@ -100,7 +97,7 @@ func (p *PluginDeclaration) CompatibilityIssue() string {
 	if issue := CheckAppVersion(CurrentAppVersion(), p.MinAppVersion); issue != "" {
 		return issue
 	}
-	if p.Format != 3 || p.SDK != 2 {
+	if p.Format != 1 {
 		return "unsupported_format"
 	}
 	if p.invalidDataSchema {

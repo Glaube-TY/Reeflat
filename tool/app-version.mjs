@@ -16,7 +16,9 @@ export {appVersion};
 const packageVersion=/^(\s*"version": ")[^"]+(")/m;
 const minimumVersion=/^(\s*"minAppVersion": ")[^"]+(")/m;
 const compiledMinimum=/(\\"minAppVersion\\":\\")[^"\\]+(\\")/g;
+export const examplePlugins=['text-pipeline','text-tools'];
 const projections=[
+ ...examplePlugins.map(key=>['examples/plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
  ...Object.keys(bundledPlugins).map(key=>['plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
  ...bundledAppearances.map(({directory})=>['themes/'+directory+'/plugin.json',[[minimumVersion,'version']]]),
  ['kernel/builtin/registry_gen.go',[[compiledMinimum,'version',Object.keys(bundledPlugins).length+bundledAppearances.length]]],

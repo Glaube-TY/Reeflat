@@ -1,10 +1,9 @@
 {
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "capsules",
   "appIcon": "assets/app-icon.webp",
-  "sdk": 2,
   "name": {
     "zh": "灵感胶囊",
     "en": "Inspiration Capsule"

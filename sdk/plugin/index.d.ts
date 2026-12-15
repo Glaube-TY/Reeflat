@@ -46,10 +46,9 @@ export interface Environment {readonly backend:string;readonly frontend:'desktop
 export function getEnvironment():Promise<Environment>;
 export type ViewHost = 'desktopCanvas' | 'mobilePage' | 'mobileBento';
 export interface PluginManifestMetadata {
-  readonly format:number;
-  readonly sdk:number;
+  readonly format:1;
   readonly minAppVersion:string;
-  readonly dataSchemaVersion?:number|null;
+  readonly dataSchemaVersion?:number;
   readonly appIcon?:string;
 }
 export type BentoSize = 'S' | 'W';

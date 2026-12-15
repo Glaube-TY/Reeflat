@@ -32,11 +32,10 @@ type managedView struct {
 }
 type managedPlugin struct {
 	Format                  int                          `json:"format"`
-	SDK                     int                          `json:"sdk"`
 	DefaultViewKey          string                       `json:"defaultViewKey,omitempty"`
 	AppIcon                 string                       `json:"appIcon,omitempty"`
 	MinAppVersion           string                       `json:"minAppVersion"`
-	DataSchemaVersion       int64                        `json:"dataSchemaVersion"`
+	DataSchemaVersion       int64                        `json:"dataSchemaVersion,omitempty"`
 	StoredDataSchemaVersion int64                        `json:"storedDataSchemaVersion"`
 	Issue                   *extensionFailure            `json:"issue,omitempty"`
 	SyncError               string                       `json:"syncError,omitempty"`
@@ -136,7 +135,6 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		if declaration != nil {
 			row.Kind = declaration.ExtensionKind()
 			row.Format = declaration.Format
-			row.SDK = declaration.SDK
 			row.MinAppVersion = declaration.MinAppVersion
 			row.DataSchemaVersion = declaration.DataSchemaVersion
 			row.Environments = declaration.Environments

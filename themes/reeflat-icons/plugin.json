@@ -1,10 +1,8 @@
 {
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
-  "dataSchemaVersion": null,
   "key": "reeflat-linear",
   "version": "1.0.0",
-  "sdk": 2,
   "description": {
     "zh": "覆盖工作台、设置和内置组件的线性图标，支持跟随主题颜色。",
     "en": "Linear icons for the workbench, settings and built-in components, following the theme colors."

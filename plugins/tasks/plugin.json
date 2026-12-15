@@ -17,12 +17,11 @@
       "service"
     ]
   },
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "tasks",
   "appIcon": "assets/app-icon.webp",
-  "sdk": 2,
   "description": {
     "zh": "收集待办、安排日期并跟进任务。支持清单、标签、子任务、重复安排与提醒，可在今日计划和近期视图中查看进度。",
     "en": "Capture tasks, schedule dates and track progress with lists, tags, subtasks, recurrence and reminders. Review your work in Today’s plan and upcoming views."

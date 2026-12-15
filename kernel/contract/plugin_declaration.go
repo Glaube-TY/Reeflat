@@ -96,7 +96,6 @@ type PluginInterval struct {
 // PluginDeclaration is metadata, never a principal. Hosts decode their own copy from protected package bytes.
 type PluginDeclaration struct {
 	Format                       int
-	SDK                          int
 	SearchSources                []PluginSearchSource
 	MinAppVersion                string
 	DataSchemaVersion            int64
@@ -144,20 +143,15 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 	if len(source) > 128*1024 || Decode(source, &raw) != nil {
 		return nil, ErrPluginDeclaration
 	}
-	required := []string{"format", "key", "version", "sdk", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
+	if _, legacy := raw["sdk"]; legacy || !pluginIntegerEqual(raw["format"], 1) {
+		return nil, ErrUnsupportedDeclaration
+	}
+	required := []string{"format", "key", "version", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
 	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
-	p := &PluginDeclaration{Runtime: raw["runtime"].(string)}
+	p := &PluginDeclaration{Format: 1, Runtime: raw["runtime"].(string)}
 	p.decodeExtensionVersions(raw)
-	if p.Format != 3 || !pluginIntegerEqual(raw["sdk"], 2) {
-		if p.Format != 2 || !pluginIntegerEqual(raw["sdk"], 1) {
-			return nil, ErrUnsupportedDeclaration
-		}
-		p.SDK = 1
-	} else {
-		p.SDK = 2
-	}
 	var ok bool
 	if value, exists := raw["environments"]; exists {
 		p.Environments, ok = decodeEnvironment(value)
@@ -211,7 +205,7 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 	}
 	if value, exists := raw["appIcon"]; exists {
 		name, valid := value.(string)
-		if !valid || p.Format != 3 || p.Runtime == "static" || !ResourcePath(name) || !slices.Contains([]string{".webp", ".png", ".svg"}, path.Ext(name)) {
+		if !valid || p.Runtime == "static" || !ResourcePath(name) || !slices.Contains([]string{".webp", ".png", ".svg"}, path.Ext(name)) {
 			return nil, ErrPluginDeclaration
 		}
 		if metadata, present := files[name].(map[string]any); present {
@@ -443,16 +437,13 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 		if item["kind"] == "web" {
 			required = append(required, "entry", "resources")
 		}
-		optional := []string{"menus", "operations", "environments"}
-		if p.Format == 3 {
-			required = append(required, "role", "hosts", "iconKey")
-			optional = append(optional, "bento", "targetViewKey", "entitySourceKey")
-		}
+		required = append(required, "role", "hosts", "iconKey")
+		optional := []string{"menus", "operations", "environments", "bento", "targetViewKey", "entitySourceKey"}
 		if !objectFields(item, required, optional) {
 			return nil, ErrPluginDeclaration
 		}
 		view := PluginView{Kind: item["kind"].(string)}
-		if p.Format == 3 && !view.decodePlacement(item) {
+		if !view.decodePlacement(item) {
 			return nil, ErrPluginDeclaration
 		}
 		if value, exists := item["environments"]; exists {

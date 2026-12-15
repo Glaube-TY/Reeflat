@@ -1,10 +1,8 @@
 {
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
-  "dataSchemaVersion": null,
   "key": "kestrel-web",
   "version": "1.0.0",
-  "sdk": 2,
   "name": {
     "zh": "Reeflat 默认主题",
     "en": "Reeflat default theme"

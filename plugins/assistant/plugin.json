@@ -1,10 +1,9 @@
 {
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "assistant",
   "appIcon": "assets/app-icon.webp",
-  "sdk": 2,
   "description": {"zh":"与个人助理对话，并确认它提出的任务。","en":"Chat with your personal assistant and review its proposed tasks."},
   "name": {"zh":"AI 助理","en":"AI Assistant"},
   "runtime": "ecmascript",

@@ -21,7 +21,7 @@ func (h *Host) registerBundled(ctx context.Context, records []*storage.PluginIns
 			if item.Kind == "plugin" && item.Issue != "" {
 				h.setFailure(item.Key, "", "parse", item.Issue)
 				h.mu.Lock()
-				h.unavailable[item.Key] = &contract.PluginDeclaration{Key: item.Key, Name: item.Name, Format: item.Format, SDK: item.SDK, MinAppVersion: item.MinAppVersion, Version: item.Version}
+				h.unavailable[item.Key] = &contract.PluginDeclaration{Key: item.Key, Name: item.Name, Format: item.Format, MinAppVersion: item.MinAppVersion, Version: item.Version}
 				h.mu.Unlock()
 			}
 		}

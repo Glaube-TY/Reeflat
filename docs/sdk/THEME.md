@@ -4,7 +4,7 @@
 
 ## 契约
 
-内置和第三方外观都使用 `plugin.json`。清单采用 `format: 2` 和 `sdk: 1`。请显式填写 `"minAppVersion": "0.0.2"`。版本规则见[插件 SDK](../PLUGIN_SDK.md#作者声明文件)。静态包不保存插件数据，`dataSchemaVersion` 填 `null`。请将主题和图标分别打包。
+内置和第三方外观都使用 `plugin.json`。清单文法固定为 `format: 1`。请显式声明 `minAppVersion`，例如 `"0.0.4"`。请省略 `sdk` 和 `dataSchemaVersion`。填 `null` 也会导致拒绝。主题和图标须分别打包。版本规则见[插件 SDK](../PLUGIN_SDK.md#作者声明文件)。
 
 宿主会拦截缺失或非法的最低版本。软件版本过低时也会拦截。管理页保留安装记录。宿主回退到默认主题或默认图标。默认资源的清单分别位于 [kestrel-web](../../themes/kestrel-web/plugin.json) 和 [reeflat-icons](../../themes/reeflat-icons/plugin.json)。
 

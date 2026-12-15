@@ -7,7 +7,10 @@ export interface ExtensionIssue {
  stage:'parse'|'load'|'migrate'|'run';
  code:string;
 }
-export interface ExtensionManifest extends PluginManifestMetadata {
+export interface ExtensionManifest extends Omit<PluginManifestMetadata,'format'> {
+ format:number;
+ kind?:'plugin'|'theme'|'icons';
+ runtime?:string;
  key?:string;
  storedDataSchemaVersion?:number;
  issue?:ExtensionIssue;
@@ -16,12 +19,13 @@ export interface ExtensionManifest extends PluginManifestMetadata {
 export function extensionCompatibility(manifest:ExtensionManifest,currentVersion=appVersion.version):ExtensionIssue|undefined {
  const {minAppVersion,format,dataSchemaVersion,storedDataSchemaVersion}=manifest;
  if(manifest.issue?.code==='invalid_manifest')return manifest.issue;
+ if(format!==1||Object.hasOwn(manifest,'sdk'))return {stage:'parse',code:'unsupported_format'};
  if(manifest.issue?.code==='min_app_version_missing'||minAppVersion===undefined)return {stage:'parse',code:'min_app_version_missing'};
  if(!parseReleaseVersion(minAppVersion))return {stage:'parse',code:'invalid_min_app_version'};
  if(!parseReleaseVersion(currentVersion)||compareReleaseVersions(currentVersion,minAppVersion)<0)return {stage:'parse',code:'app_version_too_low'};
- if(format!==3||manifest.sdk!==2)return {stage:'parse',code:'unsupported_format'};
- if(dataSchemaVersion!=null&&(!Number.isSafeInteger(dataSchemaVersion)||dataSchemaVersion<0))return {stage:'parse',code:'invalid_manifest'};
- if(storedDataSchemaVersion!==undefined&&storedDataSchemaVersion>(dataSchemaVersion??0))return {stage:'migrate',code:'data_version_too_high'};
+ const appearance=manifest.runtime==='static'||manifest.kind==='theme'||manifest.kind==='icons';
+ if(Object.hasOwn(manifest,'dataSchemaVersion')&&(appearance||typeof dataSchemaVersion!=='number'||!Number.isSafeInteger(dataSchemaVersion)||dataSchemaVersion<1))return {stage:'parse',code:'invalid_manifest'};
+ if(!appearance&&storedDataSchemaVersion!==undefined&&storedDataSchemaVersion>(dataSchemaVersion??1))return {stage:'migrate',code:'data_version_too_high'};
  return manifest.issue;
 }
 

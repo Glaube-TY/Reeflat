@@ -1,5 +1,5 @@
 {
-  "format": 3,
+  "format": 1,
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
   "key": "calendar",
@@ -12,7 +12,6 @@
     "en": "Browse days, weeks, months and years with events from enabled calendar sources.",
     "zh": "按日、周、月、年查看本地日程和已启用的日历来源。"
   },
-  "sdk": 2,
   "runtime": "ecmascript",
   "entry": "main.js",
   "requiredCapabilities": [

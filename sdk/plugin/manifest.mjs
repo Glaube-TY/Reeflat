@@ -227,7 +227,8 @@ export async function readPluginManifest(root) {
     if (manifest.runtime === 'static') throw new Error('plugin.json: appIcon is for plugins only');
     checkAppIconPath(manifest.appIcon);
   }
-  if (manifest.format !== 3 || manifest.sdk !== 2) throw new Error('plugin.json: expected format 3 and sdk 2');
+  if (manifest.format !== 1 || Object.hasOwn(manifest, 'sdk')) throw new Error('plugin.json: expected format 1 without sdk');
+  if (!['ecmascript', 'none'].includes(manifest.runtime)) throw new Error('plugin.json: expected a plugin runtime');
   if (typeof manifest.minAppVersion !== 'string' || versionPattern.exec(manifest.minAppVersion)?.[0] !== manifest.minAppVersion) {
     throw new Error('plugin.json: expected minAppVersion in x.y.z or x.y.z-rc.N format');
   }
