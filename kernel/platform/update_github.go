@@ -2,12 +2,13 @@ package platform
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
 type previewDiscovery struct {
@@ -37,18 +38,20 @@ func (router *NetworkRouter) discoverPreview(ctx context.Context, address string
 		if reply.body == nil {
 			return "", reply
 		}
-		var releases []struct {
-			Tag         string `json:"tag_name"`
-			Draft       bool   `json:"draft"`
-			Prerelease  bool   `json:"prerelease"`
-			PublishedAt string `json:"published_at"`
-		}
-		if json.Unmarshal(reply.body, &releases) != nil || releases == nil {
+		var document map[string]any
+		envelope := append(append([]byte(`{"releases":`), reply.body...), '}')
+		if contract.Decode(envelope, &document) != nil || len(document) != 1 {
 			return "", releaseAttempt{source: "github", route: route, stage: "manifest", terminal: true}
 		}
-		for _, release := range releases {
-			version, prefixed := strings.CutPrefix(release.Tag, "v")
-			if !prefixed || release.Draft || !release.Prerelease || release.PublishedAt == "" || releaseChannel(version) != "preview" {
+		releases, ok := document["releases"].([]any)
+		if !ok {
+			return "", releaseAttempt{source: "github", route: route, stage: "manifest", terminal: true}
+		}
+		for _, entry := range releases {
+			release := releaseObject(entry)
+			version, prefixed := strings.CutPrefix(releaseString(release["tag_name"]), "v")
+			draft, present := release["draft"]
+			if !prefixed || present && draft != false || release["prerelease"] != true || releaseString(release["published_at"]) == "" || releaseChannel(version) != "preview" {
 				continue
 			}
 			order, _ := CompareReleaseVersions(version, newest)

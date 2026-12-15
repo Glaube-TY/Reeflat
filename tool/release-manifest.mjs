@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {readFile,realpath,writeFile} from 'node:fs/promises';
 import {dirname,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {manifestMetadata} from './release-format.mjs';
 import {appVersion} from './app-version.mjs';
 import {releaseAssetNames} from './release-version.mjs';
 
@@ -62,12 +63,13 @@ async function writeRelease(windows,android,destination,notesFile){
  if(!installerSignature)throw Error('Missing Windows installer signature');
  const manifest={version,notes,pub_date:new Date().toISOString(),
   platforms:{'windows-x86_64':{url:prefix+setup,signature:installerSignature}},
-  reeflat:{schema:2,channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
+  reeflat:{format:'reeflat-release',schema:1,channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
    windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};
  const contents=JSON.stringify(manifest,null,2)+'\n';
  if(Buffer.byteLength(contents)>65536)throw Error('Release manifest exceeds 64 KiB');
+ manifestMetadata(Buffer.from(contents),'Generated manifest',channel);
  const sums=[
   [setup,installer.sha256], [setup+'.sig',signature.sha256], [portable,zip.sha256], [apk,androidPackage.sha256],
   ['latest.json',createHash('sha256').update(contents).digest('hex')],

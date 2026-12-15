@@ -29,8 +29,8 @@ const githubPreviewList = "https://api.github.com/repos/Glaube-TY/Reeflat/releas
 var ErrUpdateConnection = errors.New("update_connection_unavailable")
 
 var releaseFeeds = map[string][2]string{
-	"stable":  {MirrorRelease + "/updates/v2/stable/latest.json", githubStableFeed},
-	"preview": {MirrorRelease + "/updates/v2/preview/latest.json", githubPreviewList},
+	"stable":  {MirrorRelease + "/updates/v1/stable/latest.json", githubStableFeed},
+	"preview": {MirrorRelease + "/updates/v1/preview/latest.json", githubPreviewList},
 }
 
 var releaseSources = [2]string{"r2", "github"}
@@ -47,18 +47,36 @@ type NetworkDiagnostic struct {
 }
 
 type ReleaseResult struct {
-	Manifest   json.RawMessage   `json:"manifest,omitempty"`
+	Manifest   string            `json:"manifest,omitempty"`
 	Diagnostic NetworkDiagnostic `json:"diagnostic"`
 }
 
-type releaseArtifact struct {
-	URL    string `json:"url"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+func releaseObject(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	return object
 }
 
-func validReleaseArtifact(value releaseArtifact, expected string) bool {
-	return expected != "" && value.URL == expected && value.Size > 0 && value.Size <= MaxUpdateSize && releaseDigest.MatchString(value.SHA256)
+func releaseString(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func releaseInteger(value any) int64 {
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0
+	}
+	integer, err := number.Int64()
+	if err != nil {
+		return 0
+	}
+	return integer
+}
+
+func validReleaseArtifact(value any, expected string) bool {
+	asset := releaseObject(value)
+	size := releaseInteger(asset["size"])
+	return expected != "" && asset["url"] == expected && size > 0 && size <= MaxUpdateSize && releaseDigest.MatchString(releaseString(asset["sha256"]))
 }
 
 func releaseChannel(version string) string {
@@ -116,50 +134,48 @@ func approvedReleaseAsset(raw string) bool {
 }
 
 func validateRelease(body []byte, channel string) (string, error) {
-	var manifest struct {
-		Version   string `json:"version"`
-		Notes     string `json:"notes"`
-		Published string `json:"pub_date"`
-		Platforms map[string]struct {
-			URL       string `json:"url"`
-			Signature string `json:"signature"`
-		} `json:"platforms"`
-		Reeflat struct {
-			Schema   int             `json:"schema"`
-			Channel  string          `json:"channel"`
-			Commit   string          `json:"commit"`
-			Windows  releaseArtifact `json:"windowsSetup"`
-			Portable releaseArtifact `json:"windowsPortable"`
-			Android  struct {
-				releaseArtifact
-				PackageID   string `json:"packageId"`
-				VersionCode int64  `json:"versionCode"`
-				ABI         string `json:"abi"`
-				MinSDK      int    `json:"minSdk"`
-			} `json:"android"`
-		} `json:"reeflat"`
-	}
-	if err := json.Unmarshal(body, &manifest); err != nil {
+	var manifest map[string]any
+	if len(body) > 64*1024 || contract.Decode(body, &manifest) != nil {
 		return "", ErrInvalid
 	}
-	if _, err := time.Parse(time.RFC3339, manifest.Published); (manifest.Published != "" && err != nil) || len(manifest.Notes) > 16000 {
+	version := releaseString(manifest["version"])
+	product := releaseObject(manifest["reeflat"])
+	if channel == "" || releaseChannel(version) != channel || product["format"] != "reeflat-release" ||
+		releaseInteger(product["schema"]) != 1 || product["channel"] != channel || !releaseCommit.MatchString(releaseString(product["commit"])) {
 		return "", ErrInvalid
 	}
-	if channel == "" || releaseChannel(manifest.Version) != channel || manifest.Reeflat.Schema != 2 ||
-		manifest.Reeflat.Channel != channel || !releaseCommit.MatchString(manifest.Reeflat.Commit) {
+	if notes, exists := manifest["notes"]; exists {
+		if text, ok := notes.(string); !ok || len(text) > 16000 {
+			return "", ErrInvalid
+		}
+	}
+	if published, exists := manifest["pub_date"]; exists {
+		if _, err := time.Parse(time.RFC3339, releaseString(published)); err != nil {
+			return "", ErrInvalid
+		}
+	}
+	windows := releaseObject(releaseObject(manifest["platforms"])["windows-x86_64"])
+	setup := ReleaseAsset("github", version, "windows")
+	android := releaseObject(product["android"])
+	code := releaseInteger(android["versionCode"])
+	sdk := releaseInteger(android["minSdk"])
+	if windows["url"] != setup || strings.TrimSpace(releaseString(windows["signature"])) == "" ||
+		!validReleaseArtifact(product["windowsSetup"], setup) ||
+		!validReleaseArtifact(product["windowsPortable"], ReleaseAsset("github", version, "portable")) ||
+		!validReleaseArtifact(android, ReleaseAsset("github", version, "android")) ||
+		android["packageId"] != "app.reeflat.mobile" || code <= 0 || code > 2100000000 ||
+		android["abi"] != "arm64-v8a" || sdk < 24 || sdk > 2147483647 {
 		return "", ErrInvalid
 	}
-	windows := manifest.Platforms["windows-x86_64"]
-	android := manifest.Reeflat.Android
-	if windows.URL != ReleaseAsset("github", manifest.Version, "windows") || len(windows.Signature) == 0 ||
-		!validReleaseArtifact(manifest.Reeflat.Windows, windows.URL) ||
-		!validReleaseArtifact(manifest.Reeflat.Portable, ReleaseAsset("github", manifest.Version, "portable")) ||
-		!validReleaseArtifact(android.releaseArtifact, ReleaseAsset("github", manifest.Version, "android")) ||
-		android.PackageID != "app.reeflat.mobile" || android.VersionCode <= 0 || android.VersionCode > 2100000000 ||
-		android.ABI != "arm64-v8a" || android.MinSDK < 24 {
+	if declared, exists := product["androidVersionCode"]; exists && releaseInteger(declared) != code {
 		return "", ErrInvalid
 	}
-	return manifest.Version, nil
+	if _, exists := product["sourceDirty"]; exists {
+		if _, ok := product["sourceDirty"].(bool); !ok {
+			return "", ErrInvalid
+		}
+	}
+	return version, nil
 }
 
 func releaseRedirect(source, address string, target *url.URL, hops int) bool {
@@ -408,7 +424,7 @@ func (router *NetworkRouter) CheckRelease(parent context.Context, mode, current,
 		if comparison < 0 {
 			stage = "stale"
 		} else {
-			result.Manifest = selected.body
+			result.Manifest = string(selected.body)
 		}
 		result.Diagnostic = NetworkDiagnostic{Purpose: "update", Channel: channel, Source: selected.source, Route: selected.route.Name(), Stage: stage, ElapsedMS: time.Since(started).Milliseconds()}
 	} else if empty[0] && empty[1] {

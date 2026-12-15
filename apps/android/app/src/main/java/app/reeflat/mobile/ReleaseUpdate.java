@@ -14,27 +14,61 @@ final class ReleaseUpdate {
 
     record Offer(String version, String channel, int versionCode, long size, String sha256, String source, boolean preferProxy, String notes, String pubDate) {}
 
-    static Offer parse(JSONObject payload, JSONObject diagnostic, String requestedChannel, String packageId,
+    private static String text(JSONObject object, String key) throws IOException {
+        if (object.opt(key) instanceof String value) return value;
+        throw new IOException();
+    }
+
+    private static long integer(JSONObject object, String key) throws IOException {
+        Object value = object.opt(key);
+        if (value instanceof Integer || value instanceof Long) return ((Number) value).longValue();
+        throw new IOException();
+    }
+
+    private static void checkWindows(JSONObject payload, JSONObject product, String version) throws IOException, JSONException {
+        String base = RELEASES + "/download/v" + version + "/Reeflat_" + version + "_x64-";
+        JSONObject windows = payload.getJSONObject("platforms").getJSONObject("windows-x86_64");
+        if (!text(windows, "url").equals(base + "setup.exe") || text(windows, "signature").trim().isEmpty()) throw new IOException();
+        for (String field : new String[]{"windowsSetup", "windowsPortable"}) {
+            JSONObject asset = product.getJSONObject(field);
+            long size = integer(asset, "size");
+            if (size <= 0 || size > MAX_APK || !text(asset, "sha256").matches("[0-9a-f]{64}")
+                || !text(asset, "url").equals(base + (field.equals("windowsSetup") ? "setup.exe" : "portable.zip"))) throw new IOException();
+        }
+    }
+
+    static Offer parse(String raw, JSONObject diagnostic, String requestedChannel, String packageId,
                        String installedVersion, int installedCode, int sdk, boolean arm64) throws JSONException, IOException {
+        JSONObject payload = ReleaseJson.parse(raw);
         JSONObject reeflat = payload.getJSONObject("reeflat");
-        String version = payload.getString("version");
-        if (reeflat.getLong("schema") != 2 || !requestedChannel.equals(reeflat.getString("channel"))
-            || !requestedChannel.equals(channel(version))) throw new IOException();
+        String version = text(payload, "version");
+        if (!"reeflat-release".equals(text(reeflat, "format")) || integer(reeflat, "schema") != 1
+            || !requestedChannel.equals(text(reeflat, "channel")) || !requestedChannel.equals(channel(version))
+            || !text(reeflat, "commit").matches("[0-9a-f]{40}")
+            || reeflat.has("sourceDirty") && !(reeflat.opt("sourceDirty") instanceof Boolean)) throw new IOException();
+        checkWindows(payload, reeflat, version);
         JSONObject android = reeflat.getJSONObject("android");
         int comparison = compareVersions(version, installedVersion);
-        long versionCode = android.getLong("versionCode");
-        long minSdk = android.getLong("minSdk");
-        if (!packageId.equals(android.getString("packageId")) || !arm64 || !"arm64-v8a".equals(android.getString("abi"))
-            || minSdk < 24 || minSdk > sdk || versionCode <= 0 || versionCode > 2100000000
+        long versionCode = integer(android, "versionCode");
+        long minSdk = integer(android, "minSdk");
+        if (!"app.reeflat.mobile".equals(text(android, "packageId")) || !packageId.equals(text(android, "packageId"))
+            || !arm64 || !"arm64-v8a".equals(text(android, "abi")) || minSdk < 24 || minSdk > sdk
+            || versionCode <= 0 || versionCode > 2100000000
+            || reeflat.has("androidVersionCode") && integer(reeflat, "androidVersionCode") != versionCode
             || comparison < 0 || (comparison == 0 && versionCode != installedCode)) throw new IOException();
-        if (comparison == 0) return null;
-        long size = android.getLong("size");
-        String sha256 = android.getString("sha256");
-        String source = diagnostic.optString("source");
-        if (versionCode <= installedCode || !validAsset(version, android.getString("url"), size, sha256)
+        long size = integer(android, "size");
+        String sha256 = text(android, "sha256");
+        String source = text(diagnostic, "source");
+        String notes = payload.has("notes") ? text(payload, "notes") : "";
+        String date = payload.has("pub_date") ? text(payload, "pub_date") : "";
+        if (notes.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 16000
+            || payload.has("pub_date") && !date.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+            || !validAsset(version, text(android, "url"), size, sha256)
             || !("github".equals(source) || "r2".equals(source))) throw new IOException();
+        if (comparison == 0) return null;
+        if (versionCode <= installedCode) throw new IOException();
         return new Offer(version, requestedChannel, (int) versionCode, size, sha256, source,
-            "proxy".equals(diagnostic.optString("route")), payload.opt("notes") instanceof String notes ? notes : "", payload.optString("pub_date"));
+            "proxy".equals(diagnostic.opt("route")), notes, date);
     }
 
     static int compareVersions(String offered, String installed) {

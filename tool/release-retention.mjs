@@ -8,13 +8,11 @@ export function retentionCount(value='2'){
  return Number(value);
 }
 
-const bridgeVersions=[];
-
 export function retentionPlan(objects,feeds,channel,keep=2,protectedVersions=[]){
  if(!['stable','preview'].includes(channel)||!feeds[channel])throw Error('No live R2 channel to protect');
  if(!Array.isArray(protectedVersions))throw Error('Expected a list of protected releases');
  const protectedSet=new Set();
- for(const version of [...bridgeVersions,...protectedVersions]){
+ for(const version of protectedVersions){
   const parsed=parseReleaseVersion(version);
   if(!parsed)throw Error('Invalid protected release version');
   if(parsed.channel===channel)protectedSet.add(version);

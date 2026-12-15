@@ -6,6 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {parseArgs,parseEnv} from 'node:util';
 import {httpFailure,retryRead} from './release-transaction.mjs';
 import {execFileSync} from 'node:child_process';
+import {activeReleaseKey,manifestMetadata,releaseDocument} from './release-format.mjs';
 import {compareReleaseVersions,parseReleaseVersion,releaseAssetNames} from './release-version.mjs';
 
 const repository='Glaube-TY/Reeflat';
@@ -38,17 +39,6 @@ async function readManifest(response,label){
   chunks.push(chunk);
  }
  return Buffer.concat(chunks,size);
-}
-
-function manifestMetadata(bytes,label){
- let metadata;
- try{metadata=JSON.parse(bytes);}catch{throw Error(label+': invalid update JSON');}
- const version=parseReleaseVersion(metadata?.version);
- if(!version||metadata.reeflat?.schema!==2||metadata.reeflat.channel!==version.channel||
-    !/^[a-f0-9]{40}$/.test(metadata.reeflat.commit)){
-  throw Error(label+': invalid Reeflat release manifest');
- }
- return metadata;
 }
 
 async function githubRelease(tag,latest=false){
@@ -108,7 +98,7 @@ export async function readReleaseArtifacts(directory){
   throw Error('Incomplete release platform metadata');
  }
  const channel=metadata.reeflat.channel;
- const active={...find(names.manifest),key:'updates/v2/'+channel+'/latest.json',cache:channelCache};
+ const active={...find(names.manifest),key:activeReleaseKey(channel),cache:channelCache};
  return {assets,active,channel,version,tag,versionCode:android.versionCode,commit:metadata.reeflat.commit};
 }
 
@@ -237,9 +227,15 @@ export async function listR2ReleaseObjects(configuration){
  return [...keys.values()].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
 }
 
-async function retentionFeed(configuration,channel,publicCheck){
- const legacy=channel==='legacy';
- const key=legacy?'updates/preview/latest.json':'updates/v2/'+channel+'/latest.json';
+const retentionPointers={
+ stable:[activeReleaseKey('stable'),'stable'],
+ preview:[activeReleaseKey('preview'),'preview'],
+ legacyV2Stable:['updates/v2/stable/latest.json','stable',2],
+ legacyV2Preview:['updates/v2/preview/latest.json','preview',2],
+ legacyPreview:['updates/preview/latest.json','preview',1]
+};
+
+async function retentionFeed(configuration,[key,channel,historicalSchema],publicCheck){
  const origin=await retryRead('R2 '+key,()=>readPointer(configuration,key));
  if(publicCheck){
   const served=await retryRead('Public '+key,async()=>{
@@ -254,14 +250,16 @@ async function retentionFeed(configuration,channel,publicCheck){
  }
  if(!origin)return null;
  const {bytes,etag}=origin;
- const metadata=legacy?JSON.parse(bytes):manifestMetadata(bytes,key);
+ const metadata=historicalSchema?releaseDocument(bytes,key):manifestMetadata(bytes,key,channel);
  const {version}=metadata;
- if(!parseReleaseVersion(version)||metadata.reeflat?.channel!==(legacy?'preview':channel)||
-    metadata.reeflat.schema!==(legacy?1:2))throw Error('Invalid live channel: '+key);
+ if(!parseReleaseVersion(version)||metadata.reeflat?.channel!==channel||
+    historicalSchema&&(metadata.reeflat.schema!==historicalSchema||Object.hasOwn(metadata.reeflat,'format'))){
+  throw Error('Invalid live channel: '+key);
+ }
  const names=releaseAssetNames(version);
  const base='https://github.com/'+repository+'/releases/download/v'+version+'/';
  const {windowsSetup,windowsPortable,android}=metadata.reeflat;
- if((!legacy||windowsSetup)&&windowsSetup?.url!==base+names.setup||windowsPortable?.url!==base+names.portable||
+ if((historicalSchema!==1||windowsSetup)&&windowsSetup?.url!==base+names.setup||windowsPortable?.url!==base+names.portable||
     android?.url!==base+names.apk||metadata.platforms?.['windows-x86_64']?.url!==base+names.setup){
   throw Error('Unexpected live release references');
  }
@@ -269,9 +267,9 @@ async function retentionFeed(configuration,channel,publicCheck){
 }
 
 export async function retentionFeeds(configuration,publicCheck=true){
- const channels=['stable','preview','legacy'];
- const feeds=await Promise.all(channels.map(channel=>retentionFeed(configuration,channel,publicCheck)));
- return Object.fromEntries(channels.map((channel,index)=>[channel,feeds[index]]));
+ const feeds=await Promise.all(Object.entries(retentionPointers).map(async([name,pointer])=>
+  [name,await retentionFeed(configuration,pointer,publicCheck)]));
+ return Object.fromEntries(feeds);
 }
 
 export function liveRelease(feeds,version){
@@ -390,7 +388,7 @@ async function readPointer(configuration,key){
 
 async function readChannel(configuration,channel){
  if(channel!=='stable'&&channel!=='preview')throw Error('Invalid update channel');
- const pointer=await readPointer(configuration,'updates/v2/'+channel+'/latest.json');
+ const pointer=await readPointer(configuration,activeReleaseKey(channel));
  if(!pointer)return null;
  const {etag,bytes}=pointer;
  const metadata=manifestMetadata(bytes,'Existing R2 '+channel);
@@ -412,6 +410,7 @@ async function writeAndConfirm(operation,expected,write,confirm){
 export async function stageR2Release(plan,configuration,journal=writeAndConfirm){
  const verified=[];
  for(const asset of plan.assets){
+  if(releaseObjectVersion(asset.key)!==plan.version)throw Error('Invalid release object key');
   const status=await retryRead('R2 '+asset.key,async()=>{
    const result=await signedRequest(configuration,'HEAD',asset);
    if(result.status!==200&&result.status!==404)throw httpFailure('R2 '+asset.name,result);
@@ -436,6 +435,9 @@ export async function stageR2Release(plan,configuration,journal=writeAndConfirm)
 }
 
 export async function activateR2Release(plan,configuration,expected,journal=writeAndConfirm){
+ if(plan.active.key!==activeReleaseKey(plan.channel)||manifestMetadata(plan.active.bytes,'Active manifest',plan.channel).version!==plan.version){
+  throw Error('Invalid release pointer');
+ }
  await verifyPublishedRelease(plan);
  const readCurrent=async()=>{
   const current=await readR2Channel(configuration,plan.channel);

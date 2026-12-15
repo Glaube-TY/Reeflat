@@ -69,6 +69,9 @@ tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
 }
 
 dependencies {
+    implementation('com.google.code.gson:gson:2.11.0') {
+        exclude group: 'com.google.errorprone', module: 'error_prone_annotations'
+    }
     implementation 'androidx.appcompat:appcompat:1.7.1'
     implementation 'androidx.activity:activity:1.11.0'
     implementation 'androidx.webkit:webkit:1.14.0'

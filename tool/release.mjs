@@ -10,6 +10,7 @@ import {parseArgs} from 'node:util';
 import {appVersion,appVersionFiles,projectAppVersion} from './app-version.mjs';
 import {releaseJournal,retryRead} from './release-transaction.mjs';
 import {gh,githubReleases,publishArtifacts,repository} from './release-publication.mjs';
+import {activeReleaseKey} from './release-format.mjs';
 import {readR2Channel,readReleaseArtifacts,r2Credentials} from './release-r2.mjs';
 import {inspectRetention,pruneR2,retentionCount} from './release-retention.mjs';
 import {buildReleasePackages,releaseSigning,verifyReleaseSignatures} from './release-signing.mjs';
@@ -372,7 +373,7 @@ export async function main(args=process.argv.slice(2)){
     (previousChannel?.etag??null)!==(plan.previousChannel?.etag??null))throw Error('The R2 channel advanced after planning');
   console.log(JSON.stringify({tag:plan.tag,channel:plan.channel,androidVersionCode:plan.androidVersionCode,
    source:plan.revision??plan.base,title:plan.title,notesSha256:plan.notesHash,gitHub:repository,
-   r2:'reeflat-releases/updates/v2/'+plan.channel+'/latest.json',keep:plan.keep,assets:Object.values(releaseAssetNames(plan.version)),phase:plan.phase},null,2));
+   r2:'reeflat-releases/'+activeReleaseKey(plan.channel),keep:plan.keep,assets:Object.values(releaseAssetNames(plan.version)),phase:plan.phase},null,2));
   if(request['dry-run']){
    console.log('Dry run complete. Git, GitHub and R2 reads only.');
    return;

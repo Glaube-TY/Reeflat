@@ -151,15 +151,15 @@ final class ReeflatUpdates {
         diagnostic = null;
         JSONObject checked = new JSONObject(network.check(context.getFilesDir().getCanonicalPath(), BuildConfig.VERSION_NAME, channel));
         diagnostic = checked.optJSONObject("diagnostic");
-        JSONObject payload = checked.optJSONObject("manifest");
-        if (payload == null) {
+        if (!checked.has("manifest")) {
             return switch (diagnostic.optString("stage")) {
                 case "stale" -> "ahead";
                 case "empty" -> "empty";
                 default -> "unavailable";
             };
         }
-        offer = ReleaseUpdate.parse(payload, diagnostic, channel, context.getPackageName(), BuildConfig.VERSION_NAME,
+        if (!(checked.opt("manifest") instanceof String raw)) throw new IOException();
+        offer = ReleaseUpdate.parse(raw, diagnostic, channel, context.getPackageName(), BuildConfig.VERSION_NAME,
             BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT, Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a"));
         return offer == null ? "current" : "available";
     }

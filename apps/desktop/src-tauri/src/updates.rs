@@ -11,12 +11,12 @@ use tauri::{Manager, Url, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::{oneshot, Mutex};
 
-const RELEASES: &str = "https://github.com/Glaube-TY/Reeflat/releases";
+use manifest::{installer_metadata, release_channel, RELEASES};
 const MIRROR: &str = "https://dl.reeflat.cn/releases";
-const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
 
 mod diagnostics;
 mod handoff;
+mod manifest;
 mod transfer;
 pub(crate) use transfer::cleanup;
 
@@ -149,28 +149,11 @@ impl Updates {
     }
 }
 
-fn release_channel(version: &Version) -> Option<&'static str> {
-    if !version.build.is_empty()
-        || [version.major, version.minor, version.patch]
-            .iter()
-            .any(|part| *part > 999_999_999)
-    {
-        return None;
-    }
-    if version.pre.is_empty() {
-        return Some("stable");
-    }
-    let number = version.pre.as_str().strip_prefix("rc.")?;
-    let ordinal: u32 = number.parse().ok()?;
-    (ordinal > 0 && ordinal < 1_000_000_000 && ordinal.to_string() == number).then_some("preview")
-}
-
 fn admit(current: &Version, version: &str, channel: &str, metadata: &Value, url: &Url) -> bool {
     Version::parse(version)
         .is_ok_and(|version| version > *current && release_channel(&version) == Some(channel))
         && release_channel(current).is_some()
-        && metadata["reeflat"]["schema"] == 2
-        && metadata["reeflat"]["channel"] == channel
+        && manifest::matches(&metadata["reeflat"], channel)
         && url.as_str() == format!("{RELEASES}/download/v{version}/Reeflat_{version}_x64-setup.exe")
 }
 
@@ -184,18 +167,6 @@ fn asset_url(source: &str, version: &str) -> Url {
         "{origin}/v{version}/Reeflat_{version}_x64-setup.exe"
     ))
     .expect("fixed update source and admitted SemVer")
-}
-
-fn installer_metadata(metadata: &Value) -> Option<(usize, &str)> {
-    let windows = &metadata["reeflat"]["windowsSetup"];
-    let size = usize::try_from(windows["size"].as_u64()?).ok()?;
-    let digest = windows["sha256"].as_str()?;
-    ((1..=MAX_INSTALLER_BYTES).contains(&size)
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then_some((size, digest))
 }
 
 fn product_link(target: &str) -> Option<&'static str> {
@@ -461,8 +432,8 @@ async fn perform(
             .await;
         let diagnostic = reply["result"]["diagnostic"].clone();
         *host.updates.diagnostic.lock().unwrap() = diagnostic.clone();
-        let metadata = reply["result"]["manifest"].clone();
-        if reply["ok"] != true || metadata.is_null() {
+        let raw = reply["result"]["manifest"].as_str().unwrap_or_default();
+        if reply["ok"] != true || raw.is_empty() {
             let state = match diagnostic["stage"].as_str() {
                 Some("stale") => "ahead",
                 Some("empty") => "empty",
@@ -473,6 +444,9 @@ async fn perform(
         }
         let updater = app.updater_builder().no_proxy().build();
         let Ok(updater) = updater else {
+            return rejected("update_unavailable");
+        };
+        let Some(metadata) = manifest::parse(raw.as_bytes(), channel) else {
             return rejected("update_unavailable");
         };
         match updater.restore_update(metadata) {
@@ -630,7 +604,7 @@ mod tests {
         let manifest = json!({
             "version":"2.0.0", "notes":notes, "pub_date":"2025-01-01T00:00:00Z",
             "platforms":{"windows-x86_64":{"url":url,"signature":"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWDVxWnZkUFNlcFBGMnpzanZQL0wvVFF0QkxSbldSdmFxKzRvbUsxVUV1Z3RRcC9VU3JHaUkxdjc2MnNEeTNpZDNhb3I3YlJDOUVUeWVvdDZsTUhIcldvWjVoalVNMVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkxNjQ5MDUxCWZpbGU6cGF5bG9hZAl2ZXJzaW9uOjIuMC4wCkREcTJDTE9FbDVjUW1DMmVKUkhsblpQVlZpT1pzdTFDanBQS1FvZWk0QS9YQmZrRHFHTzBCK1FNcmNySGdFUTVxVjNtbmU3NXRkRldoSnBxVVhoOUFBPT0="}},
-            "reeflat":{"schema":2,"channel":"stable","display":{"title":"Test"},
+            "reeflat":{"format":"reeflat-release","schema":1,"channel":"stable","display":{"title":"Test"},
                 "windowsSetup":{"url":url,"size":4,"sha256":transfer::hex(&Sha256::digest(b"test"))}}
         });
         let update = updater.restore_update(manifest.clone()).unwrap().unwrap();
@@ -700,8 +674,9 @@ mod tests {
 
     #[test]
     fn update_requires_newer_version_in_requested_channel() {
-        let stable = json!({"reeflat":{"schema":2,"channel":"stable"}});
-        let preview = json!({"reeflat":{"schema":2,"channel":"preview"}});
+        let stable = json!({"reeflat":{"format":"reeflat-release","schema":1,"channel":"stable"}});
+        let preview =
+            json!({"reeflat":{"format":"reeflat-release","schema":1,"channel":"preview"}});
         let asset = |version: &str| {
             Url::parse(&format!(
                 "{RELEASES}/download/v{version}/Reeflat_{version}_x64-setup.exe"
