@@ -277,6 +277,7 @@ pub async fn dispatch(
             "network":host.updates.diagnostic(),
             "edition":if crate::app_id()==crate::DEV_APP_ID {"development"} else if native::installed() {"installed"} else {"portable"}}),
         ),
+        "update.reportBoot" => host.updates.report_boot(&host, &scope).await,
         "update.check" | "update.download" | "update.install" | "update.open" | "update.auto"
         | "update.snapshot" | "update.configure" | "update.logs" | "update.cancel" => {
             crate::updates::dispatch(&host, &window, action, &input).await

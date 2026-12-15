@@ -12,7 +12,6 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -20,15 +19,9 @@ use std::{
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    Storage::FileSystem::{
-        GetDiskFreeSpaceExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    },
-    System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
-    },
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 #[derive(Default)]
@@ -186,18 +179,21 @@ fn budget(size: u64, cache: u64, installation: u64) -> Result<(), Failure> {
 }
 
 struct Artifact {
+    handed_off: bool,
     path: PathBuf,
     _directory: File,
 }
 impl Drop for Artifact {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.handed_off {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 pub(super) struct Candidate {
     file: File,
-    _artifact: Artifact,
+    artifact: Artifact,
 }
 
 struct Integrity<'a> {
@@ -285,30 +281,67 @@ impl Candidate {
         update.integrity().verify(&self.file).is_ok()
     }
 
-    pub(super) fn install(&self, pending: &Pending) -> Result<(), &'static str> {
-        unsafe {
-            let mapping = CreateFileMappingW(
-                self.file.as_raw_handle(),
-                std::ptr::null(),
-                PAGE_READONLY,
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if mapping.is_null() {
-                return Err("update_shutdown_failed");
-            }
-            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, pending.size);
-            CloseHandle(mapping);
-            if view.Value.is_null() {
-                return Err("update_shutdown_failed");
-            }
-            let bytes = std::slice::from_raw_parts(view.Value.cast::<u8>(), pending.size);
-            let result = pending.update.install(bytes);
-            UnmapViewOfFile(view);
-            result.map_err(|_| "update_shutdown_failed")
-        }
+    pub(super) fn install(&mut self, arguments: &[std::ffi::OsString]) -> Result<(), &'static str> {
+        std::process::Command::new(&self.artifact.path)
+            .args(arguments)
+            .spawn()
+            .map_err(|_| "update_shutdown_failed")?;
+        self.artifact.handed_off = true;
+        Ok(())
     }
+}
+
+pub(super) fn installer_args(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Vec<std::ffi::OsString>, &'static str> {
+    let launch = crate::Launch::read(arguments).map_err(|_| "update_unavailable")?;
+    let mut args: Vec<std::ffi::OsString> = vec!["/P".into(), "/UPDATE".into(), "/R".into()];
+    if launch.workspace.is_some() || launch.choose || launch.trace {
+        args.push("/ARGS".into());
+    }
+    if let Some(path) = launch.workspace {
+        let value = path.to_str().ok_or("update_unavailable")?;
+        if value.chars().any(|c| c.is_control() || c == '"') || value.encode_utf16().count() > 700 {
+            return Err("update_unavailable");
+        }
+        args.push("--workspace".into());
+        args.push(path.into_os_string());
+    }
+    if launch.choose {
+        args.push("--choose-workspace".into());
+    }
+    if launch.trace {
+        args.push("--trace-lifecycle".into());
+    }
+    Ok(args)
+}
+
+#[test]
+fn only_forward_verified_arguments() {
+    let args = |words: &[&str]| installer_args(words.iter().map(std::ffi::OsString::from));
+    assert_eq!(args(&["-Embedding"]).unwrap(), ["/P", "/UPDATE", "/R"]);
+    let directory = r"C:\Work Files\中文\";
+    assert_eq!(
+        args(&["--workspace", directory, "--trace-lifecycle"]).unwrap(),
+        [
+            "/P",
+            "/UPDATE",
+            "/R",
+            "/ARGS",
+            "--workspace",
+            directory,
+            "--trace-lifecycle"
+        ]
+    );
+    assert_eq!(
+        args(&["--choose-workspace"]).unwrap().last().unwrap(),
+        "--choose-workspace"
+    );
+    for invalid in ["relative", "C:\\a\n", "C:\\a\0", "C:\\a\" /D=bad"] {
+        assert!(args(&["--workspace", invalid]).is_err());
+    }
+    assert!(args(&["/S"]).is_err());
+    assert!(args(&["--workspace"]).is_err());
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
@@ -395,6 +428,7 @@ impl Transfer<'_> {
             .share_mode(0)
             .open(&path)?;
         artifact = Artifact {
+            handed_off: false,
             path,
             _directory: lock,
         };
@@ -491,7 +525,7 @@ impl Transfer<'_> {
         self.expected.verify(&file)?;
         Ok(Candidate {
             file,
-            _artifact: artifact,
+            artifact: artifact,
         })
     }
 }
@@ -677,7 +711,7 @@ mod tests {
         assert_eq!(progress[progress.len() - 2], Some(SIZE));
         assert!((3..=24).contains(&progress.len()));
         assert!(!control.cancel(&task));
-        let path = candidate._artifact.path.clone();
+        let path = candidate.artifact.path.clone();
         assert_eq!(fs::metadata(&path).unwrap().len(), SIZE as u64);
         assert!(OpenOptions::new().write(true).open(&path).is_err());
         assert!(fs::remove_file(&path).is_err());

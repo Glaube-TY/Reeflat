@@ -6,7 +6,7 @@ use std::{
 };
 
 const LIMIT: usize = 65536;
-const RETENTION: u64 = 14 * 86400000;
+pub(super) const RETENTION: u64 = 14 * 86400000;
 
 fn encode(row: &Value, now: u64) -> Option<String> {
     let stamp = row["ts"].as_u64()?;
@@ -21,17 +21,17 @@ fn encode(row: &Value, now: u64) -> Option<String> {
     let fields = &[
         ("platform", "windows"),
         ("edition", "installed portable development"),
-        ("event", "check download install"),
+        ("event", "check download install verify"),
         ("channel", "stable preview"),
         ("source", "none r2 github"),
         ("route", "none direct proxy"),
         (
             "stage",
-            "available current empty ahead unavailable ready handoff verifying cancelled failed restart_required",
+            "available current empty ahead unavailable ready handoff verifying cancelled failed restart_required verified incomplete external_change safe_mode",
         ),
         (
             "code",
-            "ok update_unavailable update_download_failed update_shutdown_failed update_snapshot_failed update_drain_timeout update_drafts_pending cancelled insufficient_storage",
+            "ok update_unavailable update_download_failed update_shutdown_failed update_snapshot_failed update_drain_timeout update_drafts_pending cancelled insufficient_storage update_incomplete safe_mode_automatic safe_mode_manual",
         ),
         ("elapsedBucket", "<500ms <2s <10s >=10s"),
     ];

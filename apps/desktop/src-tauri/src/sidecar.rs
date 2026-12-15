@@ -465,6 +465,13 @@ impl Sidecar {
         })
     }
 
+    pub async fn confirm_update(&self, target: &str) -> Value {
+        let id = Uuid::new_v4().to_string();
+        let frame = json!({"format":1,"id":id,"nativeUpdate":"confirm","target":target});
+        self.exchange(id, frame, FRAME_LIMIT, "nativeUpdate", None)
+            .await
+    }
+
     pub fn release_update(&self) {
         let frame = json!({"format":1,"id":Uuid::new_v4().to_string(),"nativeUpdate":"release","target":""});
         let writer = self.state.gate.lock().unwrap().writes.clone();

@@ -810,6 +810,10 @@ fn run_desktop() -> Result<(), Failure> {
                 quitting: AtomicBool::new(false),
                 updates: updates::Updates::default(),
             });
+            host.updates.read_boot(
+                &host.installation.profile,
+                &app.package_info().version.to_string(),
+            );
             updates::cleanup(&host.installation.profile);
             app.manage(host.clone());
             let (startup, policy, target) = tauri::async_runtime::block_on(async {

@@ -53,6 +53,7 @@ type snapshotRotation struct {
 	writes      atomic.Uint64
 	saved       uint64
 	proven      string
+	releaseID   string
 	lastFailure atomic.Int64
 }
 
@@ -336,6 +337,12 @@ func (r *Root) rotateSnapshots(ctx context.Context) error {
 	record, err := r.captureSnapshot(ctx, filepath.Join(path, "verified"))
 	if err != nil {
 		return err
+	}
+	if pin.ID != "" && pin.ID == r.rotation.releaseID && record.Created > pin.Pinned {
+		if err := r.unpinUpdate(); err != nil {
+			return err
+		}
+		pin.ID = ""
 	}
 	if err := r.trimSnapshots(ctx, record.ID, pin.ID); err != nil {
 		return err

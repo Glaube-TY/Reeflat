@@ -403,6 +403,8 @@ func run() error {
 					switch command.Action {
 					case "inspect":
 						response.Result = catalogHost.UpdateActivity()
+					case "confirm":
+						response.Result = catalogHost.ConfirmUpdate(ctx, command.Target)
 					case "prepare":
 						response.Code = catalogHost.PrepareUpdate(ctx, command.Target)
 					case "release":

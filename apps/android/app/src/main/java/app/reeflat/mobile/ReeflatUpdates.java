@@ -54,6 +54,11 @@ final class ReeflatUpdates {
             try { android.system.Os.rename(source.getPath(), destination.getPath()); }
             catch (android.system.ErrnoException failure) { throw new IOException(failure); }
         });
+        readBoot();
+    }
+
+    void readBoot() {
+        journal.readBoot(BuildConfig.VERSION_NAME, BuildConfig.DEBUG ? "debug" : "release", System.currentTimeMillis());
     }
 
     static synchronized ReeflatUpdates shared(android.app.Application application) {
@@ -76,6 +81,8 @@ final class ReeflatUpdates {
     private JSObject publish(String phase, JSONObject prefs, String code, String event, long started) {
         JSObject next = new JSObject();
         next.put("sequence", ++sequence);
+        next.put("bootPending", journal.bootPending());
+        if (journal.notice() != null) next.put("postUpdate", journal.notice());
         next.put("phase", phase);
         if ("downloading".equals(phase)) {
             next.put("progress", new JSObject().put("receivedBytes", receivedBytes).put("totalBytes", offer.size()));
@@ -116,6 +123,7 @@ final class ReeflatUpdates {
     void returned(ReeflatPlugin plugin) {
         if (state == null || !"handoff".equals(state.optString("phase"))) return;
         boolean restored = plugin.restoreHost();
+        if (restored) readBoot();
         publish(restored ? "ready" : "restart_required", state.optJSONObject("preferences"), restored ? null : "update_shutdown_failed");
     }
 
@@ -160,6 +168,13 @@ final class ReeflatUpdates {
         if (locked()) return state;
         JSONObject prefs = snapshot().getJSONObject("preferences");
         String channel = prefs.getString("channel");
+        if ("reportBoot".equals(action)) {
+            if (!journal.bootPending()) return state;
+            String outcome = plugin.confirmUpdate();
+            if (outcome.isEmpty()) return state;
+            journal.finishBoot(BuildConfig.VERSION_NAME, BuildConfig.DEBUG ? "debug" : "release", outcome, System.currentTimeMillis());
+            return publish(state.getString("phase"), prefs, state.optString("code", ""));
+        }
         boolean automatic = "auto".equals(action);
         boolean checking = automatic || "check".equals(action);
         long start = android.os.SystemClock.elapsedRealtime();

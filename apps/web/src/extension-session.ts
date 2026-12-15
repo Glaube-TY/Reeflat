@@ -4,7 +4,9 @@ import {confirm,notify} from '../../../sdk/plugin/ui.js';
 import {gateExtension,nativeInvoke,readPlugins,type PluginRow} from './native';
 import {extensionsSettled} from './extension-loading';
 
-interface SafetyState {safeMode:boolean;automatic:boolean;context:string}
+import {reportUpdateBoot} from './updates';
+
+interface SafetyState {safeMode:boolean;automatic:boolean;context:string;starting:boolean;activating:boolean}
 const heartbeat=(context:string,stage:'shell'|'active')=>nativeInvoke<SafetyState>('platform.safety.heartbeat',{context,stage});
 
 export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',prepareClose:()=>Promise<boolean>) {
@@ -24,6 +26,7 @@ export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',
    const initial=await nativeInvoke<SafetyState>('platform.safety.read',{});
    if(!current)return;
    if(!initial.context||typeof initial.safeMode!=='boolean')throw Error('invalid_safety_state');
+   if(initial.safeMode)reportUpdateBoot(initial);
    setSafety(initial);
    const state=await heartbeat(initial.context,'shell');
    if(!current)return;
@@ -46,6 +49,7 @@ export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',
    sending=true;
    try{
     const state=await heartbeat(safety.context,'active');
+    if(current&&state.context===safety.context)reportUpdateBoot(state);
     if(current&&(state.context!==safety.context||state.safeMode!==safety.safeMode)&&!closing.current&&await canRestart.current())location.reload();
    }catch{}finally{sending=false;}
   };

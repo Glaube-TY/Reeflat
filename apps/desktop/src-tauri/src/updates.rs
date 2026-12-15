@@ -16,6 +16,7 @@ const MIRROR: &str = "https://dl.reeflat.cn/releases";
 const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
 
 mod diagnostics;
+mod handoff;
 mod transfer;
 pub(crate) use transfer::cleanup;
 
@@ -29,7 +30,7 @@ fn now() -> u64 {
 fn edition() -> &'static str {
     if crate::app_id() == crate::DEV_APP_ID {
         "development"
-    } else if native::installed() {
+    } else if crate::app_id() == crate::APP_ID && native::installed() {
         "installed"
     } else {
         "portable"
@@ -72,16 +73,50 @@ pub struct Updates {
     diagnostic: std::sync::Mutex<Value>,
     state: std::sync::Mutex<Value>,
     logs: std::sync::Mutex<()>,
+    boot: std::sync::Mutex<handoff::Boot>,
     started: AtomicBool,
     failures: std::sync::Mutex<[u8; 2]>,
 }
 
 impl Updates {
+    pub(crate) fn read_boot(&self, profile: &std::path::Path, actual: &str) {
+        *self.boot.lock().unwrap() =
+            handoff::Boot::read(&profile.join("logs"), actual, now(), edition());
+    }
+    pub(crate) async fn report_boot(&self, host: &Host, scope: &crate::Workspace) -> Value {
+        let Ok(_guard) = self.pending.try_lock() else {
+            return rejected("busy");
+        };
+        let target = self.boot.lock().unwrap().target();
+        let Some(target) = target else {
+            return accepted(self.snapshot());
+        };
+        if scope.root.as_os_str().is_empty() || self.snapshot().is_null() {
+            return rejected("busy");
+        }
+        let reply = scope.kernel.confirm_update(&target).await;
+        let outcome = reply["result"].as_str().unwrap_or_default();
+        if reply["ok"] != true || outcome.is_empty() {
+            return rejected("busy");
+        }
+        {
+            let _logs = self.logs.lock().unwrap();
+            self.boot.lock().unwrap().finish(
+                &host.installation.profile.join("logs"),
+                &target,
+                outcome,
+                now(),
+                edition(),
+            );
+        }
+        accepted(self.publish(host, self.snapshot()))
+    }
     fn snapshot(&self) -> Value {
         self.state.lock().unwrap().clone()
     }
 
     fn advance(&self, mut next: Value) -> Value {
+        self.boot.lock().unwrap().enrich(&mut next);
         let mut state = self.state.lock().unwrap();
         next["sequence"] = json!(state["sequence"].as_u64().unwrap_or(0) + 1);
         *state = next.clone();
@@ -396,7 +431,12 @@ pub async fn dispatch(
         let _lock = updates.logs.lock().unwrap();
         let _ = diagnostics::journal(&logs, now(), Some(&record));
     }
-    accepted(updates.publish(host, state))
+    let next = updates.publish(host, state);
+    if action == "update.install" && phase == "handoff" {
+        host.quitting.store(true, Ordering::Release);
+        window.app_handle().exit(0);
+    }
+    accepted(next)
 }
 
 async fn perform(
@@ -494,6 +534,10 @@ async fn perform(
         update.candidate = None;
         return rejected("update_download_failed");
     }
+    let arguments = match transfer::installer_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(code) => return rejected(code),
+    };
     host.updates.draining.store(true, Ordering::Release);
     let outcome = async {
         let mut windows = UpdateWindows::prepare(app, host, &update.update.version).await?;
@@ -506,7 +550,19 @@ async fn perform(
         })
         .map_err(|_| "update_shutdown_failed")?;
         complete.await.map_err(|_| "update_shutdown_failed")?;
-        candidate.install(update)
+        handoff::begin(
+            &host.installation.profile.join("logs"),
+            &app.package_info().version.to_string(),
+            &update.update.version,
+            &update.channel,
+            now(),
+        )
+        .map_err(|_| "update_shutdown_failed")?;
+        update
+            .candidate
+            .as_mut()
+            .ok_or("update_shutdown_failed")?
+            .install(&arguments)
     }
     .await;
     host.updates.draining.store(false, Ordering::Release);

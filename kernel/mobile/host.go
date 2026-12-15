@@ -196,6 +196,15 @@ func (h *Host) ServiceReady() {
 	}
 }
 
+func (h *Host) ConfirmUpdate(target string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed.Load() || h.plugins == nil || h.backend != "android" {
+		return ""
+	}
+	return h.plugins.ConfirmUpdate(h.life, target)
+}
+
 func (h *Host) PrepareUpdate(target string) string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

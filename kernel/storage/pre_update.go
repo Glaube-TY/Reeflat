@@ -236,6 +236,7 @@ func (r *Root) EnsurePreUpdateSnapshot(ctx context.Context, target string) (Snap
 	if actual, err := r.updatePin(ctx); err != nil || actual != pin {
 		return Snapshot{}, errors.Join(ErrGroupUnproven, err)
 	}
+	r.rotation.releaseID = ""
 	r.rotation.proven = item.ID
 	r.rotation.saved = version
 	return item, r.trimSnapshots(ctx, "", item.ID)
@@ -251,18 +252,30 @@ func (r *Root) ReleasePreUpdateSnapshot(ctx context.Context) error {
 	if err != nil || pin.ID == "" {
 		return err
 	}
+	if pin.Target != contract.CurrentAppVersion() {
+		return ErrConflict
+	}
 	list, err := r.verifiedSnapshots(true)
 	if err != nil {
 		return err
 	}
 	for _, item := range list {
 		if item.Kind == "hot" && item.ID != pin.ID && item.Created > pin.Pinned {
-			if err := r.dir.Remove(preUpdatePath); err != nil {
+			if err := r.unpinUpdate(); err != nil {
 				return err
 			}
-			r.rotation.proven = ""
 			return r.trimSnapshots(ctx, "", "")
 		}
 	}
+	r.rotation.releaseID = pin.ID
 	return ErrConflict
+}
+
+func (r *Root) unpinUpdate() error {
+	if err := r.dir.Remove(preUpdatePath); err != nil {
+		return err
+	}
+	r.rotation.proven = ""
+	r.rotation.releaseID = ""
+	return r.synchronizeDirectory(snapshotDirectory)
 }

@@ -8,7 +8,7 @@ import {tauriCall,tauriHost} from './tauri-host';
 import type {ApplicationUpdate,NetworkDiagnostic,ReleaseChannel,UpdateChoice,UpdateRequest} from './native';
 import {SettingSelect} from './SettingSelect';
 import {UpdateDetails} from './UpdateDetails';
-import {requestUpdate,updateLogs,useUpdate} from './updates';
+import {dismissPostUpdate,requestUpdate,updateLogs,useUpdate} from './updates';
 
 type Row=[MessageKey,string];
 const releasePage={target:'releases',label:'settings.releasePage',href:'https://github.com/Glaube-TY/Reeflat/releases'} as const;
@@ -119,6 +119,14 @@ function LicenseIndex({locale}:{locale:Language}){
   {text&&<textarea data-rf-part="diagnostic-preview" aria-label={translate(locale,'settings.licenses')} rows={14} value={text} readOnly/>}
   {error&&<p role="alert">{translate(locale,'settings.licensesUnavailable')}</p>}
  </>;
+}
+
+function BootNotice({locale,notice}:{locale:Language;notice:NonNullable<ApplicationUpdate['postUpdate']>}){
+ const keys={incomplete:'settings.bootIncomplete',verified:'settings.bootVerified',safe_mode_manual:'settings.bootManual',safe_mode_automatic:'settings.bootAutomatic'} as const;
+ return <div data-rf-part="setting-row" data-post-update={notice.outcome}>
+  <span role="status">{translate(locale,keys[notice.outcome],[notice.targetVersion,notice.fromVersion])}</span>
+  <button type="button" data-rf-variant="text" onClick={dismissPostUpdate}>{translate(locale,'settings.dismissBoot')}</button>
+ </div>;
 }
 
 function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationUpdate}){
@@ -235,6 +243,7 @@ export default function AboutDiagnostics({locale,preference}:{locale:Language;pr
     <div><h2 id="about-product-name">Reeflat</h2><p>{translate(locale,'settings.aboutDescription')}</p></div>
    </header>
    {version&&<p data-rf-part="about-version"><span>{translate(locale,'settings.softwareVersion')} {version}</span>{preview&&<span data-rf-ui="badge" data-rf-size="sm">{translate(locale,'settings.releasePreview')}</span>}</p>}
+   {snapshot?.postUpdate&&<BootNotice locale={locale} notice={snapshot.postUpdate}/>}
    {tauriHost||mobileHost?snapshot?<UpdateControls locale={locale} snapshot={snapshot}/>:<p role="status">{translate(locale,'settings.updateUnavailable')}</p>:<>
     {rows?.filter(([key])=>key==='settings.buildCommit'||key==='settings.kernelVersion').map(([key,value])=><p key={key} data-rf-part="about-version">{translate(locale,key)} {value}</p>)}
     <UpdateDetails locale={locale}/>

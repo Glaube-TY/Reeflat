@@ -5,6 +5,7 @@ import {newerUpdate} from './update-state';
 import type {ApplicationUpdate,UpdateRequest} from './native';
 
 let snapshot:ApplicationUpdate|undefined;
+let dismissed:ApplicationUpdate['postUpdate'];
 const subscriptions=new Set<()=>void>();
 function subscribe(listener:()=>void){
  subscriptions.add(listener);
@@ -14,8 +15,23 @@ export const useUpdate=()=>useSyncExternalStore(subscribe,()=>snapshot);
 
 function receive(next:ApplicationUpdate){
  if(!next||snapshot===newerUpdate(snapshot,next))return;
- snapshot=next;
+ const notice=next.postUpdate;
+ snapshot=notice&&dismissed&&notice.outcome===dismissed.outcome&&notice.targetVersion===dismissed.targetVersion&&notice.fromVersion===dismissed.fromVersion
+  ?{...next,postUpdate:undefined}:next;
  for(const listener of subscriptions)listener();
+}
+
+export function dismissPostUpdate(){
+ if(!snapshot?.postUpdate)return;
+ dismissed=snapshot.postUpdate;
+ snapshot={...snapshot,postUpdate:undefined};
+ for(const listener of subscriptions)listener();
+}
+
+export function reportUpdateBoot(state:{safeMode:boolean;starting:boolean;activating:boolean}){
+ if(snapshot?.bootPending&&(state.safeMode||state.starting===false&&state.activating===false)){
+  void requestUpdate({action:'reportBoot'}).catch(()=>{});
+ }
 }
 
 export async function requestUpdate(request:UpdateRequest){

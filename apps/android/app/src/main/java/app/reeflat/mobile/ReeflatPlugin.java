@@ -561,6 +561,11 @@ public class ReeflatPlugin extends Plugin {
         }
     }
 
+    String confirmUpdate() throws Exception {
+        if (closed || preparing || coordinator.paused()) return "";
+        return lease.ready.get(30, TimeUnit.SECONDS).confirmUpdate(BuildConfig.VERSION_NAME);
+    }
+
     String startInstaller(String channel, String version, boolean preflight) throws Exception {
         Activity activity = getActivity();
         Intent intent = updates.installation(activity, channel, version);
@@ -593,12 +598,15 @@ public class ReeflatPlugin extends Plugin {
             return null;
         });
         try {
+            if (!permission) updates.journal.begin(BuildConfig.VERSION_NAME, version, channel, System.currentTimeMillis());
             activity.runOnUiThread(start);
             start.get();
             return result;
         } catch (Exception failure) {
             if (permission) throw failure;
-            return restoreHost() ? "update_unavailable" : "update_shutdown_failed";
+            if (!restoreHost()) return "update_shutdown_failed";
+            updates.readBoot();
+            return "update_unavailable";
         }
     }
 

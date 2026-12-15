@@ -3,6 +3,7 @@ import {copyFile,mkdir,readFile,stat,writeFile} from 'node:fs/promises';
 import {isAbsolute,join,resolve,toNamespacedPath} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
+import {writeInstallerBranding} from './installer-branding.mjs';
 import {writeDesktopIcon} from './desktop-icon.mjs';
 import {appVersion,goVersionFlags} from './app-version.mjs';
 
@@ -89,12 +90,15 @@ export async function buildDesktop(scratch,application,lock,installer){
  const configPath=join(scratch,'tauri-build.json');
  const config={build:{frontendDist:toNamespacedPath(web)},bundle:{externalBin:[join(assets,'reeflat-kernel')],icon:[join(assets,'reeflat.ico')]}};
  if(installer){
+  await writeInstallerBranding(assets);
   config.identifier='app.reeflat.desktop';
   config.productName='Reeflat';
   config.mainBinaryName='Reeflat';
   Object.assign(config.bundle,{active:true,targets:['nsis'],createUpdaterArtifacts:true,licenseFile:join(root,'LICENSE'),
    resources:{[join(web,'licenses')]:'licenses'},windows:{webviewInstallMode:{type:'downloadBootstrapper',silent:true},
-    nsis:{installMode:'currentUser',installerHooks:join(desktop,'src-tauri','installer.nsh')}}});
+    nsis:{installMode:'currentUser',languages:['SimpChinese','English'],displayLanguageSelector:false,
+     installerIcon:join(assets,'reeflat.ico'),headerImage:join(assets,'nsis-header.bmp'),sidebarImage:join(assets,'nsis-sidebar.bmp'),
+     template:join(desktop,'src-tauri','nsis','installer.nsi'),installerHooks:join(desktop,'src-tauri','installer.nsh')}}});
  }
  await writeFile(configPath,JSON.stringify(config));
  const tauriCli=join(root,'node_modules','@tauri-apps','cli','tauri.js');

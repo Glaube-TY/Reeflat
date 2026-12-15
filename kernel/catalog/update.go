@@ -5,8 +5,35 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
+
+func (h *Host) ConfirmUpdate(ctx context.Context, target string) string {
+	if target != contract.CurrentAppVersion() || h.closed.Load() || h.safety == nil || contract.IsReadOnly(ctx) {
+		return ""
+	}
+	status := h.safetyStatus()
+	if status.SafeMode {
+		if status.Automatic {
+			return "safe_mode_automatic"
+		}
+		return "safe_mode_manual"
+	}
+	if status.Starting || status.Activating || status.TimedOut {
+		return ""
+	}
+	_, done := h.root.UpdateGate.Enter(ctx, false)
+	if done == nil {
+		return ""
+	}
+	defer done()
+	err := h.root.ReleasePreUpdateSnapshot(ctx)
+	if err != nil && !errors.Is(err, storage.ErrConflict) {
+		return ""
+	}
+	return "verified"
+}
 
 func (h *Host) UpdateActivity() storage.UpdateActivity {
 	activity := h.root.UpdateGate.Inspect()
