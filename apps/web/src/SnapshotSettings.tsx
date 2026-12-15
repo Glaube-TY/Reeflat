@@ -5,7 +5,7 @@ import {nativeInvoke} from './native';
 import {SettingsGroup} from './SettingsGroup';
 
 type Snapshot={id:string;kind:'cold'|'hot';createdAt:number};
-type SnapshotList={items:Snapshot[];lastFailure:number;formatVersion:number;offline:boolean};
+type SnapshotList={items:Snapshot[];lastFailure:number;formatVersion:number;snapshotsSupported:boolean;offline:boolean};
 
 function SnapshotRow({snapshot,context,locale}:{snapshot:Snapshot;context:string;locale:Language}){
  const control=useRef<DialogControl>(null),working=useRef(false);
@@ -61,8 +61,8 @@ export function SnapshotSettings({context,locale}:{context:string;locale:Languag
  return <SettingsGroup title={translate(locale,'settings.snapshotTitle')}>
   <div data-rf-part="setting-row">
    <div data-rf-part="setting-copy">
-    {snapshots?<><strong>{translate(locale,snapshots.formatVersion===3?'settings.snapshotSchedule':'settings.snapshotLegacy')}</strong>
-     {snapshots.formatVersion===3&&<p>{translate(locale,'settings.snapshotRetention')}</p>}
+    {snapshots?<><strong>{translate(locale,snapshots.snapshotsSupported?'settings.snapshotSchedule':'settings.snapshotLegacy')}</strong>
+     {snapshots.snapshotsSupported&&<p>{translate(locale,'settings.snapshotRetention')}</p>}
      {snapshots.offline&&<div data-rf-ui="settings-diagnostic">{translate(locale,'settings.snapshotOffline')}</div>}
      {snapshots.lastFailure>0&&<div role="alert" data-rf-ui="settings-diagnostic">{translate(locale,'settings.snapshotDelayed')}</div>}
     </>:<span role="status">{translate(locale,failed?'settings.snapshotReadFailed':'settings.snapshotLoading')}</span>}

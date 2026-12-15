@@ -42,27 +42,13 @@ func (r *Root) serviceNetwork(ctx context.Context, device string) (ServiceNetwor
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ServiceNetwork{}, value, "", err
 	}
-	if err == nil && (len(body) > 4096 || contract.Decode([]byte(body), &value) != nil || value.Format != 1 && value.Format != 2 || value.Port < 0 || value.Port > 65535 || value.Protector == "" || value.Sealed == "") {
+	if err == nil && (len(body) > 4096 || contract.Decode([]byte(body), &value) != nil || value.Format != 1 || value.Port < 1024 || value.Port > 65535 || value.Protector == "" || value.Sealed == "") {
 		return ServiceNetwork{}, value, "", ErrIncompatible
 	}
-	port := value.Port
-	if value.Format < 2 {
-		var previousPort sql.NullInt64
-		err = r.db["core"].QueryRowContext(ctx, "SELECT json_extract(value_json,'$.port') FROM app_settings WHERE scope=? AND setting_key='sync-hub-host'", "device:"+device).Scan(&previousPort)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return ServiceNetwork{}, value, "", err
-		}
-		if previousPort.Valid && previousPort.Int64 != 0 {
-			port = int(previousPort.Int64)
-		}
+	if errors.Is(err, sql.ErrNoRows) {
+		value.Port = DefaultServicePort
 	}
-	if port == 0 {
-		port = DefaultServicePort
-	}
-	if port < 1024 || port > 65535 {
-		return ServiceNetwork{}, value, "", ErrIncompatible
-	}
-	return ServiceNetwork{Port: port, RemoteEnabled: value.RemoteEnabled}, value, body, nil
+	return ServiceNetwork{Port: value.Port, RemoteEnabled: value.RemoteEnabled}, value, body, nil
 }
 
 func (r *Root) ServiceNetwork(ctx context.Context, device string) (ServiceNetwork, error) {
@@ -161,7 +147,7 @@ func (r *Root) SetLocalAPI(ctx context.Context, device, state string, enabled bo
 		}
 		envelope = &localAPIEnvelope{Format: 1, Protector: r.nativeSecrets.Kind(), Sealed: base64.RawStdEncoding.EncodeToString(sealed)}
 	}
-	envelope.Format = 2
+	envelope.Format = 1
 	envelope.RemoteEnabled = remote
 	envelope.Enabled = enabled
 	envelope.Port = port

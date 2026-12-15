@@ -12,6 +12,7 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/account"
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
@@ -188,43 +189,36 @@ func (r *Root) SignSpaceJoinProbe(ctx context.Context, probe syncv1.SpaceJoinPro
 	return base64.RawURLEncoding.EncodeToString(signature), err
 }
 
-func (r *Root) rollbackInterruptedSpaceJoin() error {
-	if _, err := r.dir.Lstat(spaceJoinPrevious); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if _, err := r.dir.Lstat(spaceJoinJournal); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if err := r.check(spaceJoinPrevious, false); err != nil {
-		return err
-	}
-	if _, err := r.dir.Lstat("database"); err == nil {
-		if err := r.check(spaceJoinStage, false); err != nil {
-			return err
+func (r *Root) checkPendingJoin() error {
+	sealed, err := r.read(spaceJoinJournal, 16384)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := r.dir.Lstat(spaceJoinStage); !errors.Is(err, os.ErrNotExist) {
+			return ErrGroupUnproven
 		}
-		if err := r.dir.Rename("database", spaceJoinStage+"/database"); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if err := r.dir.Rename(spaceJoinPrevious, "database"); err != nil {
-		return err
+	if r.generation.JoinReceipt == digest(sealed) {
+		return nil
 	}
-	return errors.Join(r.synchronizeDirectory("."), r.synchronizeDirectory(spaceJoinTransfers))
+	source := &Root{coreID: r.generation.Core, spaceID: r.generation.Space, localDeviceID: r.generation.Device}
+	_, err = source.decodeSpaceJoin(context.Background(), r.nativeSecrets, sealed)
+	return err
+}
+
+func (r *Root) decodeSpaceJoin(ctx context.Context, secrets platform.SecretProtector, sealed []byte) (spaceJoinPlan, error) {
+	body, err := secrets.Unprotect(ctx, sealed, r.spaceJoinScope())
+	var plan spaceJoinPlan
+	if err != nil || contract.Decode(body, &plan) != nil || !r.validSpaceJoin(plan) {
+		return spaceJoinPlan{}, errors.Join(ErrIncompatible, err)
+	}
+	return plan, nil
 }
 
 func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan) error {
 	if _, err := r.dir.Lstat(spaceJoinJournal); errors.Is(err, os.ErrNotExist) {
-		if _, err := r.dir.Lstat(spaceJoinPrevious); err == nil {
-			return r.cleanSpaceJoin()
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
 		return nil
 	} else if err != nil {
 		return err
@@ -236,20 +230,16 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 	if r.nativeSecrets == nil {
 		return ErrForbidden
 	}
-	if r.generation != nil && r.generation.JoinReceipt == digest(sealed) {
-		if err := r.removeSpaceJoinJournal(); err != nil {
-			return err
-		}
-		return r.cleanSpaceJoin()
+	if r.generation.JoinReceipt == digest(sealed) {
+		return r.finishSpaceJoin()
 	}
-	body, err := r.nativeSecrets.Unprotect(ctx, sealed, r.spaceJoinScope())
-	var plan spaceJoinPlan
-	if err != nil || contract.Decode(body, &plan) != nil || !r.validSpaceJoin(plan) {
-		return errors.Join(ErrIncompatible, err)
+	plan, err := r.decodeSpaceJoin(ctx, r.nativeSecrets, sealed)
+	if err != nil {
+		return err
 	}
 	if err := r.CheckEmptyForSpaceJoin(ctx); err != nil {
 		if errors.Is(err, ErrSpaceNotEmpty) {
-			return r.removeSpaceJoinJournal()
+			return r.finishSpaceJoin()
 		}
 		return err
 	}
@@ -258,7 +248,7 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 		return err
 	}
 	if saved.Session == nil || saved.Session.AccountID() != plan.Binding.AccountID {
-		return r.removeSpaceJoinJournal()
+		return r.finishSpaceJoin()
 	}
 	if err := r.check(spaceJoinStage, true); err != nil {
 		return err
@@ -267,7 +257,7 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 		return err
 	}
 	stagePath := filepath.Join(r.path, filepath.FromSlash(spaceJoinStage))
-	candidate, err := openRootWithOptions(stagePath, r.nativeSecrets, rootOpenOptions{create: true, identity: &plan, universal: r.generation != nil}, modules...)
+	candidate, err := openRootWithOptions(stagePath, r.nativeSecrets, rootOpenOptions{create: true, identity: &plan}, modules...)
 	if err != nil {
 		return err
 	}
@@ -296,58 +286,13 @@ func (r *Root) applyPendingSpaceJoin(ctx context.Context, modules ...*ModulePlan
 	if err := r.closeSpaceJoinStores(); err != nil {
 		return err
 	}
-	if r.generation != nil {
-		if err := r.installJoinedGeneration(candidate, sealed); err != nil {
-			if errors.Is(err, ErrUnknown) {
-				return err
-			}
-			return errors.Join(err, r.closeSpaceJoinStores(), r.removeSpaceJoinJournal(), r.cleanSpaceJoin())
-		}
-		if err := r.removeSpaceJoinJournal(); err != nil {
+	if err := r.installJoinedGeneration(candidate, sealed); err != nil {
+		if errors.Is(err, ErrUnknown) {
 			return err
 		}
-		return r.cleanSpaceJoin()
+		return errors.Join(err, r.closeSpaceJoinStores(), r.finishSpaceJoin())
 	}
-	if err := r.dir.Rename("database", spaceJoinPrevious); err != nil {
-		return err
-	}
-	swap := r.installSpaceJoinStores()
-	if swap != nil {
-		closeErr := r.closeSpaceJoinStores()
-		recovery := r.rollbackInterruptedSpaceJoin()
-		if recovery != nil || closeErr != nil {
-			return errors.Join(swap, recovery, closeErr)
-		}
-		if err := r.removeSpaceJoinJournal(); err != nil {
-			return errors.Join(swap, err)
-		}
-		return errors.Join(swap, r.cleanSpaceJoin())
-	}
-	if err := r.removeSpaceJoinJournal(); err != nil {
-		return err
-	}
-	return r.cleanSpaceJoin()
-}
-
-func (r *Root) installSpaceJoinStores() error {
-	if err := errors.Join(r.synchronizeDirectory("."), r.synchronizeDirectory(spaceJoinTransfers)); err != nil {
-		return err
-	}
-	if r.fail != nil {
-		if err := r.fail("before-space-join-promote"); err != nil {
-			return err
-		}
-	}
-	if err := r.dir.Rename(spaceJoinStage+"/database", "database"); err != nil {
-		return err
-	}
-	if err := errors.Join(r.synchronizeDirectory("."), r.synchronizeDirectory(spaceJoinStage)); err != nil {
-		return err
-	}
-	if err := r.openJoinedStores(); err != nil {
-		return err
-	}
-	return r.inspectManifest()
+	return r.finishSpaceJoin()
 }
 
 func (r *Root) installJoinedGeneration(candidate *Root, journal []byte) error {
@@ -377,6 +322,9 @@ func (r *Root) installJoinedGeneration(candidate *Root, journal []byte) error {
 	}
 	r.generation = nil
 	if err := r.chooseGeneration(next); err != nil {
+		return err
+	}
+	if err := r.useSchema(candidate.definition); err != nil {
 		return err
 	}
 	if err := r.openJoinedStores(); err != nil {
@@ -428,16 +376,17 @@ func (r *Root) removeSpaceJoinJournal() error {
 	return r.synchronizeDirectory(spaceJoinTransfers)
 }
 
-func (r *Root) cleanSpaceJoin() error {
-	for _, path := range []string{spaceJoinStage, spaceJoinPrevious} {
-		if err := r.check(path, true); err != nil {
-			return err
-		}
-		if err := r.dir.RemoveAll(path); err != nil {
-			return err
-		}
+func (r *Root) finishSpaceJoin() error {
+	if err := r.check(spaceJoinStage, true); err != nil {
+		return err
 	}
-	return r.synchronizeDirectory(spaceJoinTransfers)
+	if err := r.dir.RemoveAll(spaceJoinStage); err != nil {
+		return err
+	}
+	if err := r.synchronizeDirectory(spaceJoinTransfers); err != nil {
+		return err
+	}
+	return r.removeSpaceJoinJournal()
 }
 
 func (r *Root) copySpaceJoinPreferences(ctx context.Context, candidate *Root) error {

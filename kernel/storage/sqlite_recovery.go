@@ -142,7 +142,7 @@ func (r *Root) inspectDatabases() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	shadow := &Root{path: path, dir: dir, db: make(map[string]*sql.DB), definition: r.definition}
+	shadow := &Root{path: path, dir: dir, db: make(map[string]*sql.DB), definition: r.definition, generation: r.generation}
 	defer func() { resultErr = errors.Join(resultErr, shadow.Close()) }()
 	shadow.rootPin, err = pinDirectory(path, true)
 	if err != nil {
@@ -151,14 +151,16 @@ func (r *Root) inspectDatabases() (resultErr error) {
 	if err := dir.Mkdir("database", 0700); err != nil {
 		return err
 	}
-	shadow.databasePin, err = pinDirectory(filepath.Join(path, "database"), true)
-	if err != nil {
+	if err := shadow.newGenerationDirectory(); err != nil {
+		return err
+	}
+	if err := shadow.pinStores(); err != nil {
 		return err
 	}
 	proofs := []inspectionFile{}
 	remaining := maxSQLiteInspectionBytes
 	for _, source := range files {
-		target := "database/" + filepath.Base(source)
+		target := source
 		if strings.HasSuffix(source, "-shm") {
 			target = filepath.Base(source)
 		}
@@ -173,7 +175,7 @@ func (r *Root) inspectDatabases() (resultErr error) {
 		return err
 	}
 	for _, name := range databaseNames {
-		wal, err := dir.Open("database/" + name + ".sqlite-wal")
+		wal, err := dir.Open(shadow.storeFile(name) + "-wal")
 		if err == nil {
 			info, statErr := wal.Stat()
 			if statErr == nil {

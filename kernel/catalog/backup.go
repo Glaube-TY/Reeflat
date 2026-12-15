@@ -53,10 +53,11 @@ func (h *Host) backupDefinitions() []broker.Definition {
 					items = append(items, item)
 				}
 				return map[string]any{
-					"formatVersion": h.root.FormatVersion(),
-					"offline":       h.root.RecoveryOffline(),
-					"lastFailure":   lastFailure,
-					"items":         items,
+					"formatVersion":      h.root.FormatVersion(),
+					"snapshotsSupported": h.root.SnapshotsSupported(),
+					"offline":            h.root.RecoveryOffline(),
+					"lastFailure":        lastFailure,
+					"items":              items,
 				}, nil
 			},
 		},

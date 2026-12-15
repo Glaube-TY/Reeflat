@@ -58,8 +58,10 @@ type Action struct {
 	Code             string            `json:"code,omitempty"`
 }
 
+const confirmationVersion = 1
+
 type Confirmation struct {
-	Version        int      `json:"version,omitempty"`
+	Version        int      `json:"version"`
 	ID             string   `json:"id"`
 	SessionID      string   `json:"sessionId"`
 	RunID          string   `json:"runId"`
@@ -232,22 +234,15 @@ func (s *Service) taskProjects(ctx context.Context, installationID string, tasks
 func planFingerprint(plan Confirmation) (string, error) {
 	actions := make([]any, len(plan.Actions))
 	for index, action := range plan.Actions {
-		parameters := []any{action.ID, action.Title, action.PlanDay, action.DueAt, action.Priority, action.ProjectID, action.ProjectName}
-		if plan.Version >= 2 {
-			parameters = append(parameters, action.Kind, action.PluginKey, action.InstallationID, action.PackageDigest, action.Operation, action.Outcome, string(action.Arguments), action.Preview, action.Mood, action.Source)
-		}
-		if plan.Version == 3 {
-			parameters = append(parameters, action.Safety)
-			for _, field := range action.Allocate {
-				parameters = append(parameters, field)
-			}
+		parameters := []any{action.ID, action.Title, action.PlanDay, action.DueAt, action.Priority, action.ProjectID, action.ProjectName,
+			action.Kind, action.PluginKey, action.InstallationID, action.PackageDigest, action.Operation, action.Outcome,
+			string(action.Arguments), action.Preview, action.Mood, action.Source, action.Safety}
+		for _, field := range action.Allocate {
+			parameters = append(parameters, field)
 		}
 		actions[index] = parameters
 	}
-	parameters := []any{plan.Owner, plan.ID, plan.RunID, plan.SessionID, plan.InstallationID, actions}
-	if plan.Version == 3 {
-		parameters = append(parameters, plan.Automatic)
-	}
+	parameters := []any{plan.Owner, plan.ID, plan.RunID, plan.SessionID, plan.InstallationID, actions, plan.Automatic}
 	if plan.Transport != "" {
 		parameters = append(parameters, plan.Transport)
 	}
@@ -357,7 +352,7 @@ func (s *Service) proposeActions(ctx context.Context, sessionID, runID, planID s
 		if err != nil {
 			return plan, err
 		}
-		if plan.Status != "pending" || plan.Version != 3 || plan.RunID != runID || plan.Automatic {
+		if plan.Status != "pending" || plan.Version != confirmationVersion || plan.RunID != runID || plan.Automatic {
 			return plan, busy
 		}
 	} else {
@@ -372,7 +367,7 @@ func (s *Service) proposeActions(ctx context.Context, sessionID, runID, planID s
 		if err != nil {
 			return plan, err
 		}
-		plan = Confirmation{Version: 3, ID: id, SessionID: sessionID, RunID: runID, Owner: s.store.Scope(), Automatic: automatic, Status: "pending"}
+		plan = Confirmation{Version: confirmationVersion, ID: id, SessionID: sessionID, RunID: runID, Owner: s.store.Scope(), Automatic: automatic, Status: "pending"}
 	}
 	if len(actions) == 0 || len(plan.Actions)+len(actions) > 8 {
 		return Confirmation{}, invalid
@@ -443,8 +438,12 @@ func (s *Service) confirmation(ctx context.Context, id string) (Confirmation, er
 	if !found {
 		return plan, storage.ErrNotFound
 	}
+	return s.validateConfirmation(plan, id)
+}
+
+func (s *Service) validateConfirmation(plan Confirmation, id string) (Confirmation, error) {
 	fingerprint, err := planFingerprint(plan)
-	if err != nil || plan.Owner != s.store.Scope() || plan.ID != id || plan.Fingerprint != fingerprint || plan.Version != 0 && plan.Version != 2 && plan.Version != 3 {
+	if err != nil || plan.Owner != s.store.Scope() || plan.ID != id || plan.Fingerprint != fingerprint || plan.Version != confirmationVersion {
 		return Confirmation{}, storage.ErrIncompatible
 	}
 	for _, action := range plan.Actions {
@@ -470,6 +469,9 @@ func (s *Service) Confirmations(ctx context.Context, sessionID string) ([]Confir
 	result := make([]Confirmation, 0, len(plans))
 	for _, plan := range plans {
 		if sessionID != "" && plan.SessionID == sessionID || sessionID == "" && slices.Contains([]string{"pending", "working", "unknown"}, plan.Status) {
+			if _, err := s.validateConfirmation(plan, plan.ID); err != nil {
+				return nil, err
+			}
 			result = append(result, plan)
 		}
 	}

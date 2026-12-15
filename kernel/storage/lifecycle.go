@@ -19,7 +19,6 @@ var (
 	ErrIdentityLost  = fmt.Errorf("workspace_identity_lost: %w", ErrIncompatible)
 	ErrGroupUnproven = fmt.Errorf("workspace_group_unproven: %w", ErrIncompatible)
 	ErrNameConflict  = fmt.Errorf("workspace_name_conflict: %w", ErrIncompatible)
-	errStateLayout   = fmt.Errorf("state_layout: %w", ErrIncompatible)
 )
 
 func WorkspaceErrorCode(err error) string {
@@ -52,13 +51,12 @@ func WorkspaceErrorCode(err error) string {
 }
 
 type WorkspaceIntent struct {
-	AllowLegacyFallback bool
-	Selected            bool
-	Initialize          bool
-	ExpectedID          string
-	Confirm             func(string) bool
-	ServerKey           []byte
-	Welcome             bool
+	Selected   bool
+	Initialize bool
+	ExpectedID string
+	Confirm    func(string) bool
+	ServerKey  []byte
+	Welcome    bool
 }
 
 type WorkspaceProbe struct {
@@ -125,25 +123,7 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 		return nil, ErrIdentityLost
 	}
 	options := rootOpenOptions{create: create, workspace: &intent}
-	var plans []*ModulePlan
-	if !create && !probe.Manifest && intent.Welcome {
-		plans, err = formatTwoPlans()
-		if err != nil {
-			return nil, err
-		}
-	}
-	root, err := openRootWithOptions(directory, secrets, options, plans...)
-	if !create && !errors.Is(err, ErrUpgradeFailed) && (errors.Is(err, errStateLayout) || intent.Selected && errors.Is(err, ErrGroupUnproven)) {
-		if len(plans) == 0 {
-			plans, err = formatTwoPlans()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			plans = nil
-		}
-		root, err = openRootWithOptions(directory, secrets, options, plans...)
-	}
+	root, err := openRootWithOptions(directory, secrets, options)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +135,7 @@ func OpenWorkspace(directory string, secrets platform.SecretProtector, intent Wo
 		return nil, err
 	}
 	reopen := WorkspaceIntent{ExpectedID: space}
-	root, err = openRootWithOptions(directory, secrets, rootOpenOptions{workspace: &reopen}, plans...)
+	root, err = openRootWithOptions(directory, secrets, rootOpenOptions{workspace: &reopen})
 	if err != nil {
 		return nil, err
 	}

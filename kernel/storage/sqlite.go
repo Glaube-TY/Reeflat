@@ -57,18 +57,16 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 				return err
 			}
 		}
-		if r.generation != nil || name == "core" || name == "state" {
-			connection.WALHook(func(conn *sqlite3.Conn, schema string, pages int) error {
-				r.rotation.writes.Add(1)
-				if r.trackWrites.Load() && (name == "core" || name == "state") {
-					r.savedAt.Store(time.Now().UnixNano())
-				}
-				if pages >= 1000 {
-					_, _, _ = conn.WALCheckpoint(schema, sqlite3.CHECKPOINT_PASSIVE)
-				}
-				return nil
-			})
-		}
+		connection.WALHook(func(conn *sqlite3.Conn, schema string, pages int) error {
+			r.rotation.writes.Add(1)
+			if r.trackWrites.Load() && (name == "core" || name == "state") {
+				r.savedAt.Store(time.Now().UnixNano())
+			}
+			if pages >= 1000 {
+				_, _, _ = conn.WALCheckpoint(schema, sqlite3.CHECKPOINT_PASSIVE)
+			}
+			return nil
+		})
 		file, err := connection.FileControl("main", sqlite3.FCNTL_FILE_POINTER)
 		if err != nil {
 			return err

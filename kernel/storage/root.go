@@ -3,8 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
-
 	"errors"
 	"fmt"
 	"github.com/Glaube-TY/Reeflat/kernel/platform"
@@ -89,9 +89,23 @@ type Root struct {
 	fail func(string) error
 }
 
+var isolatedSecrets = sync.OnceValues(func() (platform.SecretProtector, error) {
+	if native := platform.NewSecretProtector(); native != nil {
+		return native, nil
+	}
+	key := make([]byte, 32)
+	defer clear(key)
+	rand.Read(key)
+	return platform.NewAESSecretProtector(key)
+})
+
 // OpenIsolated is the explicitly marked validation entry point; ordinary spaces use Open.
 func OpenIsolated(directory string, create bool, modules ...*ModulePlan) (*Root, error) {
-	return OpenIsolatedWithNative(directory, create, nil, modules...)
+	secrets, err := isolatedSecrets()
+	if err != nil {
+		return nil, err
+	}
+	return OpenIsolatedWithNative(directory, create, secrets, modules...)
 }
 
 // OpenIsolatedWithNative supplies host-owned secret protection before cold admission.
@@ -106,7 +120,6 @@ func Open(directory string, create bool, secrets platform.SecretProtector, modul
 type rootOpenOptions struct {
 	fail                         func(string) error
 	create, fixture, inspectOnly bool
-	universal                    bool
 	workspace                    *WorkspaceIntent
 	identity                     *spaceJoinPlan
 }
@@ -117,14 +130,10 @@ func openRoot(directory string, create bool, secrets platform.SecretProtector, f
 
 func openRootWithOptions(directory string, secrets platform.SecretProtector, options rootOpenOptions, modules ...*ModulePlan) (_ *Root, resultErr error) {
 	create, fixture, inspectOnly, identity := options.create, options.fixture, options.inspectOnly, options.identity
-	var definition *platformDefinition
-	var err error
-	modern := create && (options.workspace != nil || options.universal)
-	if modern {
-		definition, err = universalDefinition(modules)
-	} else {
-		definition, err = modulePlatform(modules)
+	if secrets == nil {
+		return nil, ErrGroupUnproven
 	}
+	definition, err := universalDefinition(modules)
 	if err != nil {
 		return nil, err
 	}
@@ -225,9 +234,18 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 		if _, err := dir.Lstat(".reeflat-migration-fixture"); !errors.Is(err, os.ErrNotExist) {
 			return nil, ErrIncompatible
 		}
-		if err := root.inspectManifest(); err != nil {
-			if inspectOnly || !errors.Is(err, os.ErrNotExist) {
-				return nil, err
+	}
+	if !create {
+		manifestErr := root.inspectManifest()
+		if manifestErr != nil && !errors.Is(manifestErr, os.ErrNotExist) {
+			return nil, manifestErr
+		}
+		if err := root.checkWorkspaceLayout(); err != nil {
+			return nil, err
+		}
+		if manifestErr != nil {
+			if fixture || inspectOnly {
+				return nil, manifestErr
 			}
 			if !selected {
 				return nil, ErrGroupUnproven
@@ -241,10 +259,8 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			repairManifest = true
 			root.startupAdmission = nil
 		}
-	}
-	if !create && !fixture {
-		if _, err := dir.Lstat(".reeflat-creating"); !errors.Is(err, os.ErrNotExist) {
-			return nil, ErrIncompatible
+		if err := root.checkPendingJoin(); err != nil {
+			return nil, err
 		}
 	}
 	if err := root.check(".kernel.lock", true); err != nil {
@@ -289,11 +305,6 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			return nil, err
 		}
 	}
-	if !create && !inspectOnly && !repairManifest {
-		if err := root.rollbackInterruptedSpaceJoin(); err != nil {
-			return nil, err
-		}
-	}
 	for _, name := range []string{"database", "plugins", "themes", "files", "files/.platform", "files/.platform/recovery", "files/.platform/transfers"} {
 		if create {
 			if err := root.dir.Mkdir(name, 0700); err != nil {
@@ -318,7 +329,7 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if modern {
+	if create {
 		root.generation, err = newGeneration()
 		if err != nil {
 			return nil, err
@@ -348,16 +359,14 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 		}
 		// Inspect all stores before allowing any writable connection or journal change.
 		var indexImage []byte
-		if inspectOnly || repairManifest || !root.consumeCleanAdmission() {
-			if err := root.inspectDatabases(); err != nil {
-				if inspectOnly || repairManifest || fixture || !errors.Is(err, os.ErrNotExist) {
-					return nil, err
-				}
-				root.startupAdmission = nil
-				indexImage, err = root.missingIndexImage()
-				if err != nil {
-					return nil, err
-				}
+		if err := root.inspectDatabases(); err != nil {
+			if inspectOnly || repairManifest || fixture || !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			root.startupAdmission = nil
+			indexImage, err = root.missingIndexImage()
+			if err != nil {
+				return nil, err
 			}
 		}
 		if options.workspace != nil && options.workspace.ExpectedID != "" && options.workspace.ExpectedID != root.spaceID {
@@ -379,25 +388,8 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 				return nil, err
 			}
 		}
-		if options.workspace != nil && root.generation == nil {
-			if err := root.upgradeWorkspace(); err != nil {
-				if !options.workspace.AllowLegacyFallback || errors.Is(err, ErrUnknown) || errors.Is(err, ErrExternal) || root.generation != nil {
-					return nil, errors.Join(ErrUpgradeFailed, err)
-				}
-				space, device := root.spaceID, root.localDeviceID
-				if check := root.inspectManifest(); check != nil || root.generation != nil {
-					return nil, errors.Join(ErrUpgradeFailed, err, check)
-				}
-				if check := root.inspectDatabases(); check != nil || root.spaceID != space || root.localDeviceID != device {
-					return nil, errors.Join(ErrUpgradeFailed, err, check)
-				}
-			}
-		}
-		if !fixture && root.startupAdmission != nil && root.startupAdmission.cleanFiles != nil {
-			if err := root.dir.Remove(cleanAdmissionPath); err != nil {
-				return nil, err
-			}
-			if err := root.synchronizeDirectory("files/.platform"); err != nil {
+		if !fixture {
+			if err := root.consumeCleanAdmission(); err != nil {
 				return nil, err
 			}
 		}

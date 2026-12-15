@@ -2,9 +2,7 @@ package storage
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -121,11 +119,7 @@ func (r *Root) openDatabaseConnection(name string, create bool) (_ *sql.DB, resu
 			return nil, err
 		}
 	}
-	if startup := r.startupAdmission; startup != nil && startup.cleanFiles != nil {
-		if !r.cleanStoreUnchanged(name, startup.cleanFiles) {
-			return nil, ErrExternal
-		}
-	} else if create || r.inspectedStoreImage(name) == "" {
+	if create || r.inspectedStoreImage(name) == "" {
 		if err := r.verifyStore(db, name); err != nil {
 			return nil, err
 		}
@@ -144,7 +138,7 @@ func (r *Root) initializeStore(db *sql.DB, name string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec("PRAGMA user_version=" + strconv.Itoa(r.storeVersion())); err != nil {
+	if _, err := tx.Exec("PRAGMA user_version=" + strconv.Itoa(currentFormat)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -162,13 +156,10 @@ func (r *Root) verifyStoreContents(db *sql.DB, name string) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != r.storeVersion() {
+	if version != currentFormat {
 		return ErrIncompatible
 	}
 	description, err := schemaDescription(db)
-	if err == nil && name == "state" && !bytes.Equal(description, r.definition.Stores[name].canonical) {
-		return errStateLayout
-	}
 	if err != nil || !bytes.Equal(description, r.definition.Stores[name].canonical) {
 		return errors.Join(ErrIncompatible, err)
 	}
@@ -218,11 +209,9 @@ func (r *Root) initializePlatform(welcome bool) error {
 			return err
 		}
 	}
-	if r.definition.universal {
-		for _, plan := range r.definition.modules {
-			if _, err := tx.Exec("INSERT INTO plugin_contracts VALUES(?,?)", plan.key, string(plan.canonical)); err != nil {
-				return err
-			}
+	for _, plan := range r.definition.modules {
+		if _, err := tx.Exec("INSERT INTO plugin_contracts VALUES(?,?)", plan.key, string(plan.canonical)); err != nil {
+			return err
 		}
 	}
 	if welcome {
@@ -242,10 +231,7 @@ func (r *Root) initializePlatform(welcome bool) error {
 	if err := r.initializeDeviceIdentity(seconds); err != nil {
 		return err
 	}
-	if r.generation != nil {
-		return r.initializeGeneration(now, coreID, stateID)
-	}
-	return r.writeManifest(now)
+	return r.initializeGeneration(now, coreID, stateID)
 }
 
 func (r *Root) bindIndex(db *sql.DB, stateID string, seconds int64) error {
@@ -280,10 +266,8 @@ func (r *Root) missingIndexImage() ([]byte, error) {
 	if err := r.bindIndex(index, r.stateID, time.Now().Unix()); err != nil {
 		return nil, err
 	}
-	if r.generation != nil {
-		if err := r.generation.bind(index, "index", 1); err != nil {
-			return nil, err
-		}
+	if err := r.generation.bind(index, "index", 1); err != nil {
+		return nil, err
 	}
 	if err := r.verifyStoreContents(index, "index"); err != nil {
 		return nil, err
@@ -291,22 +275,9 @@ func (r *Root) missingIndexImage() ([]byte, error) {
 	return sqliteImage(index)
 }
 
-func (r *Root) writeManifest(now time.Time) error {
-	manifest, err := json.Marshal(map[string]any{
-		"format": rootFormat, "formatVersion": rootFormatVersion,
-		"createdAt": now.Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z"),
-	})
-	if err != nil {
-		return err
-	}
-	return r.exclusiveWrite("reeflat.json", manifest)
-}
-
 func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
-	if r.generation != nil {
-		if err := r.generation.verify(db, name); err != nil {
-			return err
-		}
+	if err := r.generation.verify(db, name); err != nil {
+		return err
 	}
 	switch name {
 	case "core":
@@ -328,7 +299,7 @@ func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
 		if err := r.readDeviceIdentity(db); err != nil {
 			return err
 		}
-		if g := r.generation; g != nil && (g.Core != id || g.Space != r.spaceID || g.Device != r.localDeviceID) {
+		if g := r.generation; g.Core != id || g.Space != r.spaceID || g.Device != r.localDeviceID {
 			return ErrGroupUnproven
 		}
 		if err := validateDeviceLayouts(db); err != nil {
@@ -351,16 +322,14 @@ func (r *Root) verifyStoreMetadata(db *sql.DB, name string) error {
 			return ErrIncompatible
 		}
 		r.stateID = id
-		if g := r.generation; g != nil {
-			if g.State != id {
-				return ErrGroupUnproven
-			}
-			if err := r.loadRecordContracts(db); err != nil {
-				return err
-			}
-			if err := r.verifyRecordConstraints(db); err != nil {
-				return err
-			}
+		if r.generation.State != id {
+			return ErrGroupUnproven
+		}
+		if err := r.loadRecordContracts(db); err != nil {
+			return err
+		}
+		if err := r.verifyRecordConstraints(db); err != nil {
+			return err
 		}
 		identity, err := schemaRows(db, "SELECT * FROM shared_state_schema_identity")
 		if err != nil || len(identity) != 1 {
@@ -431,18 +400,6 @@ func (r *Root) admitPlatform() error {
 }
 
 func (r *Root) admitPlatformStores() error {
-	if startup := r.startupAdmission; startup != nil && startup.cleanFiles != nil {
-		db := r.db["state"]
-		if err := r.verifyImmutableFileClosure(db); err != nil {
-			return err
-		}
-		proof, err := r.journalValidationState(context.Background(), db)
-		if err != nil {
-			return err
-		}
-		r.managedGraphCookie, r.stateCookie = &proof, proof.schemaVersion
-		return nil
-	}
 	for _, name := range []string{"core", "state", "index", "runtime"} {
 		db := r.db[name]
 		if prior := r.inspectedStoreImage(name); prior != "" {
@@ -471,36 +428,4 @@ func (r *Root) inspectManifest() error {
 		return err
 	}
 	return r.chooseGeneration(manifest)
-}
-
-func validateManifest(manifest []byte) error {
-	var value map[string]any
-	if contract.Decode(manifest, &value) != nil || value["format"] != rootFormat {
-		return ErrIncompatible
-	}
-	version, ok := value["formatVersion"].(json.Number)
-	if !ok {
-		return ErrIncompatible
-	}
-	format, err := version.Int64()
-	if err != nil || format < 1 {
-		return ErrIncompatible
-	}
-	if format != rootFormatVersion && format != currentFormat {
-		return ErrUnsupportedFormat
-	}
-	if features, present := value["requiredFeatures"]; present {
-		list, ok := features.([]any)
-		if !ok || len(list) > 0 {
-			return ErrUnsupportedFormat
-		}
-	}
-	created, ok := value["createdAt"].(string)
-	if !ok {
-		return ErrIncompatible
-	}
-	if _, err := time.Parse(time.RFC3339Nano, created); err != nil {
-		return ErrIncompatible
-	}
-	return nil
 }

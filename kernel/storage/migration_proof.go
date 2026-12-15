@@ -2,117 +2,24 @@ package storage
 
 import (
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
 	"os"
-	"strings"
-
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
-type migrationCount struct {
-	Rows    int    `json:"rows"`
-	Deleted int    `json:"deleted"`
-	IDs     string `json:"orderedIdHash"`
-	Records string `json:"recordHash"`
-}
-
-type migrationProof struct {
-	Source    Snapshot                  `json:"coldBackup"`
-	Target    string                    `json:"generation"`
-	Before    map[string]migrationCount `json:"before"`
-	After     map[string]migrationCount `json:"after"`
-	Protected map[string]string         `json:"preservedTables"`
-}
-
-func fingerprintRecords(plan *RowPlan, records []any) (migrationCount, error) {
-	result := migrationCount{Rows: len(records)}
-	ids, values := sha256.New(), sha256.New()
-	for _, item := range records {
-		row := item.(map[string]any)
-		record, err := plan.EncodeRow(row)
-		if err != nil {
-			return result, err
-		}
-		payload, err := contract.CanonicalJSON(record)
-		if err != nil {
-			return result, err
-		}
-		if row["deleted_at"] != nil {
-			result.Deleted++
-		}
-		io.WriteString(ids, row[sqlField(plan.spec.idKey)].(string)+"\n")
-		values.Write(payload)
-		values.Write([]byte{'\n'})
-	}
-	result.IDs = hex.EncodeToString(ids.Sum(nil))
-	result.Records = hex.EncodeToString(values.Sum(nil))
-	return result, nil
-}
-
-func protectedTables(db *sql.DB, store string) (map[string]string, error) {
-	items, err := schemaRows(db, `SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name`)
+func (r *Root) verifySource(expected map[string]inspectionFile) error {
+	current, _, err := r.migrationInventory()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	proofs := map[string]string{}
-	for _, item := range items {
-		table := item.(map[string]any)["name"].(string)
-		if !sqlIdentifier.MatchString(table) {
-			return nil, ErrIncompatible
-		}
-		if table == "store_generation" || table == "shared_state_schema_identity" || table == "index_metadata" || strings.HasPrefix(table, "module_") || table == "plugin_metadata" || table == "plugin_contracts" || table == "plugin_records" || table == "plugin_record_references" || table == "plugin_unique_keys" {
-			continue
-		}
-		rows, err := db.Query("SELECT * FROM " + quoteSQL(table) + " NOT INDEXED")
-		if err != nil {
-			return nil, err
-		}
-		columns, err := rows.Columns()
-		if err != nil {
-			return nil, errors.Join(err, rows.Close())
-		}
-		hash := sha256.New()
-		values, slots := make([]any, len(columns)), make([]any, len(columns))
-		for i := range slots {
-			slots[i] = &values[i]
-		}
-		for rows.Next() {
-			if err := rows.Scan(slots...); err != nil {
-				return nil, errors.Join(err, rows.Close())
-			}
-			for _, value := range values {
-				switch source := value.(type) {
-				case []byte:
-					fmt.Fprintf(hash, "b%d:", len(source))
-					hash.Write(source)
-				case string:
-					fmt.Fprintf(hash, "s%d:", len(source))
-					io.WriteString(hash, source)
-				default:
-					fmt.Fprintf(hash, "%T:%v\n", value, value)
-				}
-			}
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return nil, err
-		}
-		proofs[store+"."+table] = hex.EncodeToString(hash.Sum(nil))
+	if !maps.EqualFunc(expected, current, func(a, b inspectionFile) bool {
+		return a.SHA256 == b.SHA256 && unchangedAdmissionFile(a.info, b.info)
+	}) {
+		return ErrExternal
 	}
-	return proofs, nil
-}
-
-func (receipt *migrationProof) verifyTables(db *sql.DB, store string, expected map[string]string) error {
-	after, err := protectedTables(db, store)
-	if err != nil || !maps.Equal(expected, after) {
-		return errors.Join(ErrExternal, err)
-	}
-	maps.Copy(receipt.Protected, after)
 	return nil
 }
 
@@ -121,7 +28,7 @@ func (r *Root) migrationInventory() (map[string]inspectionFile, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	files = append(files, "reeflat.json")
+	files = append(files, "reeflat.json", generationFloor)
 	for _, directory := range []string{"files", "themes", "plugins", "icons"} {
 		if _, err := r.dir.Lstat(directory); errors.Is(err, os.ErrNotExist) && directory != "files" {
 			continue

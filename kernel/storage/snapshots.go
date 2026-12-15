@@ -34,9 +34,6 @@ func (s snapshotRestore) matches(root *Root) bool {
 	if root.spaceID != s.record.Space || root.localDeviceID != s.record.Device {
 		return false
 	}
-	if root.generation == nil {
-		return s.record.Kind == "cold" && s.record.Generation == ""
-	}
 	return s.record.Kind == "hot" && s.record.Generation == root.generation.Generation
 }
 
@@ -58,14 +55,13 @@ type snapshotRotation struct {
 }
 
 type Snapshot struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind"`
-	Created       int64  `json:"createdAt"`
-	Space         string `json:"spaceId"`
-	Device        string `json:"deviceId"`
-	Generation    string `json:"generation"`
-	LegacyModules bool   `json:"legacyModules"`
-	SHA256        string `json:"sha256"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Created    int64  `json:"createdAt"`
+	Space      string `json:"spaceId"`
+	Device     string `json:"deviceId"`
+	Generation string `json:"generation"`
+	SHA256     string `json:"sha256"`
 }
 
 func snapshotPath(id string) string { return snapshotDirectory + "/" + id }
@@ -98,7 +94,7 @@ func (r *Root) readSnapshot(id string, verify bool) (Snapshot, error) {
 	}
 	encoded, err := r.nativeSecrets.Unprotect(context.Background(), sealed, "reeflat-snapshot:"+id)
 	if err != nil || contract.Decode(encoded, &snapshot) != nil || snapshot.ID != id || snapshot.Space != r.spaceID || snapshot.Device != r.localDeviceID || snapshot.Created <= 0 ||
-		snapshot.Kind != "cold" && snapshot.Kind != "hot" || snapshot.Kind == "hot" && (r.generation == nil || snapshot.Generation != r.generation.Generation) {
+		snapshot.Kind != "hot" || snapshot.Generation != r.generation.Generation {
 		return Snapshot{}, ErrGroupUnproven
 	}
 	if verify {
@@ -177,16 +173,8 @@ func (r *Root) Snapshots() ([]Snapshot, int64, error) {
 }
 
 func (r *Root) extractSnapshot(ctx context.Context, record Snapshot, destination string, verifyOnly bool) error {
-	var plans []*ModulePlan
-	var err error
-	if record.LegacyModules {
-		plans, err = formatTwoPlans()
-		if err != nil {
-			return err
-		}
-	}
 	name := snapshotPath(record.ID) + ".zip"
-	if err = r.check(name, false); err != nil {
+	if err := r.check(name, false); err != nil {
 		return err
 	}
 	file, err := r.dir.Open(name)
@@ -214,7 +202,7 @@ func (r *Root) extractSnapshot(ctx context.Context, record Snapshot, destination
 		}
 		defer clear(key)
 	}
-	_, err = prepareBackupRestoreArchive(ctx, archive, destination, r.nativeSecrets, key, snapshotRestore{record: &record, verifyOnly: verifyOnly}, plans...)
+	_, err = prepareBackupRestoreArchive(ctx, archive, destination, r.nativeSecrets, key, snapshotRestore{record: &record, verifyOnly: verifyOnly})
 	return err
 }
 
@@ -269,13 +257,7 @@ func (r *Root) captureSnapshot(ctx context.Context, target string) (Snapshot, er
 	if r.rotation.writes.Load() != version {
 		return record, ErrConflict
 	}
-	record = Snapshot{ID: id, Space: r.spaceID, Device: r.localDeviceID, Created: meta.CreatedAt, Kind: "cold"}
-	if r.generation != nil {
-		record.Generation = r.generation.Generation
-		record.Kind = "hot"
-	} else {
-		record.LegacyModules = len(r.definition.modules) > 0
-	}
+	record = Snapshot{ID: id, Space: r.spaceID, Device: r.localDeviceID, Created: meta.CreatedAt, Kind: "hot", Generation: r.generation.Generation}
 	record.SHA256, err = r.archiveHash(id)
 	if err != nil {
 		return record, err
@@ -383,11 +365,8 @@ func (r *Root) trimSnapshots(ctx context.Context, newest, pinned string) error {
 }
 
 func (r *Root) startSnapshots() {
-	if r.generation == nil || r.nativeSecrets == nil {
+	if !r.SnapshotsSupported() || r.nativeSecrets == nil {
 		return
-	}
-	if seal, ok := r.readCleanSeal(); !ok || seal.SnapshotPending || seal.SpaceID != r.spaceID || seal.DeviceID != r.localDeviceID {
-		r.rotation.writes.Add(1)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.rotation.cancel = cancel

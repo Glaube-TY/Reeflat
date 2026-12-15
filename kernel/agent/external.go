@@ -307,7 +307,7 @@ func (s *Service) prepareExternal(ctx context.Context, sessionID, transport, req
 		return Confirmation{}, false, err
 	}
 	action.ID, action.Status = requestID, "pending"
-	plan := Confirmation{Version: 3, ID: requestID, SessionID: sessionID, Owner: s.store.Scope(), Transport: transport, Status: "pending", Actions: []Action{action}}
+	plan := Confirmation{Version: confirmationVersion, ID: requestID, SessionID: sessionID, Owner: s.store.Scope(), Transport: transport, Status: "pending", Actions: []Action{action}}
 	if err := s.checkAction(ctx, plan, action); err != nil {
 		return Confirmation{}, false, err
 	}

@@ -296,8 +296,23 @@ func (r *Root) projectMarkdownBranches(ctx context.Context, tx *sql.Tx, unit syn
 			return projected, result, err
 		}
 		_, projected, err = r.buildWriterSyncUnit(ctx, tx, unit.Rule, newest.Writer, newest.TimeStamp, inputs)
-		if err != nil || result.State == "merged" {
+		if err != nil {
 			return projected, result, err
+		}
+		if result.State == "merged" {
+			for _, change := range projected.Changes {
+				if change.EntityKey != row.EntityKey {
+					continue
+				}
+				updated := change.Fields["updatedAt"]
+				if newest.After(updated.Clock) {
+					updated.Clock = newest
+					change.Fields["updatedAt"] = updated
+					err = writeSyncEntity(ctx, tx, change.Entity)
+				}
+				return projected, result, err
+			}
+			return projected, result, ErrIncompatible
 		}
 		current, err = readSyncEntity(ctx, tx, row.EntityKey)
 		if err != nil || current == nil {

@@ -120,29 +120,19 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 		}
 		return errors.Join(add(name, file), file.Close())
 	}
-	if snapshot && r.generation == nil {
-		files, _, err := r.databaseInspectionFiles()
-		if err != nil {
+	for _, name := range databaseNames {
+		if err := r.backupDatabase(ctx, parentPath, name, add); err != nil {
 			return nil, err
 		}
-		for _, name := range files {
-			if err := addRootFile(name); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		for _, name := range databaseNames {
-			if err := r.backupDatabase(ctx, parentPath, name, add); err != nil {
-				return nil, err
-			}
-		}
-
 	}
 	if _, err := r.dir.Lstat("database/manifest.json"); err == nil {
 		if err := addRootFile("database/manifest.json"); err != nil {
 			return nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := addRootFile(generationFloor); err != nil {
 		return nil, err
 	}
 	if err := addRootFile("reeflat.json"); err != nil {
@@ -298,12 +288,6 @@ func (r *Root) prepareBackup(ctx context.Context, targetDir string, openArchive 
 	if contract.IsReadOnly(ctx) {
 		return BackupMetadata{}, ErrForbidden
 	}
-	var plans []*ModulePlan
-	if !r.definition.universal {
-		for _, key := range r.definition.moduleKeys() {
-			plans = append(plans, r.definition.modules[key])
-		}
-	}
 	key, err := r.restoreServerKey()
 	if err != nil {
 		return BackupMetadata{}, err
@@ -314,7 +298,7 @@ func (r *Root) prepareBackup(ctx context.Context, targetDir string, openArchive 
 		return BackupMetadata{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeArchive()) }()
-	return prepareBackupRestoreArchive(ctx, archive, targetDir, r.nativeSecrets, key, snapshotRestore{}, plans...)
+	return prepareBackupRestoreArchive(ctx, archive, targetDir, r.nativeSecrets, key, snapshotRestore{})
 }
 
 // RestoreBackup opens a prepared recovery copy using the original native protector when needed.
@@ -413,13 +397,6 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 
 	root, err := openRoot(filepath.Join(parentPath, stage), false, secrets, false, true, plans...)
-	if len(plans) == 0 && !meta.Snapshot && errors.Is(err, errStateLayout) {
-		legacy, planErr := formatTwoPlans()
-		if planErr != nil {
-			return BackupMetadata{}, planErr
-		}
-		root, err = openRoot(filepath.Join(parentPath, stage), false, secrets, false, true, legacy...)
-	}
 	if err != nil {
 		return BackupMetadata{}, fmt.Errorf("validate restored workspace: %w", err)
 	}

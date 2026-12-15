@@ -13,36 +13,51 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
-const currentFormat = 3
+const generationPurpose = "reeflat-workspace-generation:1"
 
 var ErrInsufficientStorage = errors.New("insufficient_storage")
 
-func (r *Root) FormatVersion() int {
-	if r.generation != nil {
-		return currentFormat
-	}
-	return rootFormatVersion
-}
+func (r *Root) FormatVersion() int { return currentFormat }
 
-func (r *Root) storeVersion() int {
-	if r.definition.universal {
-		return currentFormat
-	}
-	return storeUserVersion
-}
+func (r *Root) SnapshotsSupported() bool { return r.generation != nil }
 
 const generationFolder = "database/generations"
-const generationFloor = "database/format-3"
+const generationFloor = "database/format-workspace-1"
+
+func (r *Root) checkWorkspaceLayout() error {
+	if err := r.verifyGenerationFormat(); err != nil {
+		return err
+	}
+	for _, name := range []string{"database/format-3", ".reeflat-creating", spaceJoinPrevious} {
+		if _, err := r.dir.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(ErrGroupUnproven, err)
+		}
+	}
+	for _, name := range databaseNames {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			if _, err := r.dir.Lstat("database/" + name + ".sqlite" + suffix); !errors.Is(err, os.ErrNotExist) {
+				return errors.Join(ErrGroupUnproven, err)
+			}
+		}
+	}
+	for _, name := range []string{cleanAdmissionPath, admissionSealPath} {
+		if _, err := r.admissionSeal(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
 
 func (r *Root) rememberGenerationFormat() error {
-	if r.generation == nil {
-		return nil
-	}
 	if _, err := r.dir.Lstat(generationFloor); errors.Is(err, os.ErrNotExist) {
 		return r.exclusiveWrite(generationFloor, nil)
 	} else if err != nil {
 		return err
 	}
+	return r.verifyGenerationFormat()
+}
+
+func (r *Root) verifyGenerationFormat() error {
 	marker, err := r.read(generationFloor, 256)
 	if err != nil || len(marker) != 0 && string(marker) != rootFormat {
 		return errors.Join(ErrGroupUnproven, err)
@@ -81,9 +96,6 @@ func newGeneration() (*storeGeneration, error) {
 }
 
 func (r *Root) storeDirectory() string {
-	if r.generation == nil {
-		return "database"
-	}
 	return generationFolder + "/" + r.generation.Generation
 }
 
@@ -142,15 +154,16 @@ func (g *storeGeneration) verify(db *sql.DB, name string) error {
 
 func (r *Root) encodeGeneration() ([]byte, error) {
 	manifest := generationManifest{storeGeneration: *r.generation}
-	if r.nativeSecrets != nil {
-		source, err := json.Marshal(r.generation)
-		if err != nil {
-			return nil, err
-		}
-		manifest.Seal, err = r.nativeSecrets.Protect(context.Background(), source, "reeflat-store-generation:3")
-		if err != nil || len(manifest.Seal) == 0 {
-			return nil, errors.Join(ErrGroupUnproven, err)
-		}
+	if r.nativeSecrets == nil {
+		return nil, ErrGroupUnproven
+	}
+	source, err := json.Marshal(r.generation)
+	if err != nil {
+		return nil, err
+	}
+	manifest.Seal, err = r.nativeSecrets.Protect(context.Background(), source, generationPurpose)
+	if err != nil || len(manifest.Seal) == 0 {
+		return nil, errors.Join(ErrGroupUnproven, err)
 	}
 	return json.Marshal(manifest)
 }
@@ -163,14 +176,8 @@ func (r *Root) chooseGeneration(source []byte) error {
 	if err := json.Unmarshal(source, &manifest); err != nil {
 		return ErrIncompatible
 	}
-	if manifest.Version != currentFormat {
-		if r.generation != nil || manifest.Generation != "" || manifest.Group != "" || manifest.Seal != nil || manifest.JoinReceipt != "" {
-			return ErrGroupUnproven
-		}
-		if _, err := r.dir.Lstat(generationFloor); !errors.Is(err, os.ErrNotExist) {
-			return ErrGroupUnproven
-		}
-		return nil
+	if manifest.Format != rootFormat || manifest.Version != currentFormat {
+		return ErrUnsupportedFormat
 	}
 	g := manifest.storeGeneration
 	identifiers := make(map[string]bool)
@@ -183,46 +190,29 @@ func (r *Root) chooseGeneration(source []byte) error {
 	if r.generation != nil && *r.generation != g {
 		return ErrGroupUnproven
 	}
-	if r.nativeSecrets != nil {
-		plain, err := r.nativeSecrets.Unprotect(context.Background(), manifest.Seal, "reeflat-store-generation:3")
-		if err != nil {
-			return errors.Join(ErrGroupUnproven, err)
-		}
-		expected, err := json.Marshal(g)
-		if err != nil || !bytes.Equal(plain, expected) {
-			return ErrGroupUnproven
-		}
-	} else if len(manifest.Seal) > 0 {
+	if r.nativeSecrets == nil || len(manifest.Seal) == 0 {
 		return ErrGroupUnproven
 	}
-	if r.generation == nil {
-		definition, err := universalDefinition(nil)
-		if err != nil {
-			return err
-		}
-		if err := r.useSchema(definition); err != nil {
-			return err
-		}
-		r.generation = &g
+	plain, err := r.nativeSecrets.Unprotect(context.Background(), manifest.Seal, generationPurpose)
+	if err != nil {
+		return errors.Join(ErrGroupUnproven, err)
 	}
+	expected, err := json.Marshal(g)
+	if err != nil || !bytes.Equal(plain, expected) {
+		return ErrGroupUnproven
+	}
+	r.generation = &g
 	return nil
 }
 
 func (r *Root) missingGeneration() error {
-	if _, err := r.dir.Lstat(generationFolder); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if r.nativeSecrets == nil {
+	if err := r.check(generationFolder, false); err != nil || r.nativeSecrets == nil {
 		return ErrGroupUnproven
 	}
-	definition, err := universalDefinition(nil)
-	if err != nil {
-		return err
-	}
-	if err := r.useSchema(definition); err != nil {
-		return err
+	for _, name := range []string{spaceJoinJournal, spaceJoinStage} {
+		if _, err := r.dir.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return ErrGroupUnproven
+		}
 	}
 	proof, ok := r.readCleanSeal()
 	if !ok || len(proof.Original) == 0 || digest(proof.Original) != proof.Manifest || r.chooseGeneration(proof.Original) != nil || r.generation == nil {
@@ -243,7 +233,7 @@ func (r *Root) initializeGeneration(now time.Time, core, state string) error {
 			return err
 		}
 	}
-	if err := r.setInitialLedgerPolicy(r.db["state"], false); err != nil {
+	if err := r.setInitialLedgerPolicy(r.db["state"]); err != nil {
 		return err
 	}
 	encoded, err := r.encodeGeneration()

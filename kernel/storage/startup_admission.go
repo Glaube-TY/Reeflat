@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -15,7 +16,6 @@ import (
 )
 
 type startupAdmission struct {
-	cleanFiles                                   []inspectionFile
 	inspectedCore, inspectedState, checkingState string
 	checkingDB                                   *sql.DB
 	proof                                        journalValidation
@@ -42,7 +42,7 @@ func (r *Root) cleanAdmissionScope() string {
 	if build, ok := debug.ReadBuildInfo(); ok {
 		io.WriteString(hash, build.String())
 	}
-	return "reeflat-clean-admission:1:" + digest([]byte(r.path)) + ":" + hex.EncodeToString(hash.Sum(nil))
+	return "reeflat-workspace-clean-admission:1:" + digest([]byte(r.path)) + ":" + hex.EncodeToString(hash.Sum(nil))
 }
 
 func (r *Root) cleanDatabaseImages() ([]inspectionFile, [4]string, error) {
@@ -84,15 +84,18 @@ func unchangedAdmissionFile(before, after os.FileInfo) bool {
 		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
-func (r *Root) cleanStoreUnchanged(name string, files []inspectionFile) bool {
-	path := r.storeFile(name)
-	for _, file := range files {
-		if file.Path == path {
-			info, err := r.dir.Lstat(path)
-			return err == nil && unchangedAdmissionFile(file.info, info)
-		}
+const admissionHeader = rootFormat + "\x00"
+
+func (r *Root) admissionSeal(path string) ([]byte, error) {
+	encoded, err := r.read(path, 4096+int64(len(admissionHeader)))
+	if err != nil {
+		return nil, err
 	}
-	return false
+	seal, ok := bytes.CutPrefix(encoded, []byte(admissionHeader))
+	if !ok || len(seal) == 0 {
+		return nil, ErrGroupUnproven
+	}
+	return seal, nil
 }
 
 func (r *Root) readCleanSeal() (cleanStartupSeal, bool) {
@@ -100,7 +103,7 @@ func (r *Root) readCleanSeal() (cleanStartupSeal, bool) {
 	if r.nativeSecrets == nil {
 		return admission, false
 	}
-	seal, err := r.read(cleanAdmissionPath, 4096)
+	seal, err := r.admissionSeal(cleanAdmissionPath)
 	if err != nil {
 		return admission, false
 	}
@@ -135,28 +138,21 @@ func (r *Root) cleanProof() (cleanStartupSeal, []inspectionFile, bool) {
 	return admission, files, true
 }
 
-func (r *Root) consumeCleanAdmission() bool {
-	if r.generation != nil {
-		if _, dirty, err := r.databaseInspectionFiles(); dirty || err != nil {
-			r.rotation.writes.Add(1)
-		}
-		return false
+func (r *Root) consumeCleanAdmission() error {
+	seal, ok := r.readCleanSeal()
+	_, dirty, err := r.databaseInspectionFiles()
+	if err != nil {
+		return err
 	}
-	admission, files, ok := r.cleanProof()
-	if !ok {
-		return false
+	if dirty || !ok || seal.SnapshotPending || seal.SpaceID != r.spaceID || seal.DeviceID != r.localDeviceID {
+		r.rotation.writes.Add(1)
 	}
-	manifest, err := r.read("reeflat.json", 4096)
-	if err != nil || digest(manifest) != admission.Manifest {
-		return false
+	if err := r.dir.Remove(cleanAdmissionPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
 	}
-	if _, dirty, err := r.databaseInspectionFiles(); err != nil || dirty {
-		return false
-	}
-	r.coreID, r.stateID = admission.CoreID, admission.StateID
-	r.spaceID, r.localDeviceID = admission.SpaceID, admission.DeviceID
-	r.startupAdmission.cleanFiles = files
-	return true
+	return r.synchronizeDirectory("files/.platform")
 }
 
 func (r *Root) prepareCleanAdmission() *cleanStartupSeal {
@@ -228,7 +224,7 @@ func (r *Root) inspectedStoreImage(name string) string {
 const admissionSealPath = "files/.platform/state-admission.seal"
 
 func (r *Root) admissionSealScope() string {
-	return "reeflat-state-admission:1:" + r.definition.State.Fingerprint + ":" + r.coreID + ":" + r.stateID + ":" + r.localDeviceID
+	return "reeflat-workspace-state-admission:1:" + r.definition.State.Fingerprint + ":" + r.coreID + ":" + r.stateID + ":" + r.localDeviceID
 }
 
 func (r *Root) admitSealedState(db *sql.DB, stateImage string) (bool, error) {
@@ -237,7 +233,7 @@ func (r *Root) admitSealedState(db *sql.DB, stateImage string) (bool, error) {
 		startup.inspectedCore == "" || stateImage == "" {
 		return false, nil
 	}
-	seal, err := r.read(admissionSealPath, 4096)
+	seal, err := r.admissionSeal(admissionSealPath)
 	if err != nil {
 		return false, nil
 	}
@@ -274,7 +270,7 @@ func (r *Root) storeAdmissionSeal(path string, seal []byte) {
 		if !info.Mode().IsRegular() {
 			return
 		}
-		if _, err := r.read(path, 4096); err != nil {
+		if _, err := r.admissionSeal(path); err != nil {
 			return
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -285,7 +281,7 @@ func (r *Root) storeAdmissionSeal(path string, seal []byte) {
 		return
 	}
 	pending := path + "-" + id
-	if err := r.exclusiveWrite(pending, seal); err != nil {
+	if err := r.exclusiveWrite(pending, append([]byte(admissionHeader), seal...)); err != nil {
 		return
 	}
 	if err := r.dir.Rename(pending, path); err != nil {
