@@ -15,13 +15,10 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
-type SyncRequest struct {
-	Batch syncv1.Batch
-	Hash  string
-}
+type SyncRequest = syncv1.PushRequest
 
 func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string) (syncv1.Receipt, error) {
-	replies, err := r.SyncPushGroup(ctx, peer, []SyncRequest{{batch, hash}})
+	replies, err := r.SyncPushGroup(ctx, peer, []SyncRequest{{Batch: batch, Hash: hash}})
 	if len(replies) == 0 {
 		return syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}, err
 	}
@@ -29,6 +26,14 @@ func (r *Root) SyncPush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batc
 }
 
 func (r *Root) SyncPushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest) ([]syncv1.Receipt, error) {
+	return r.syncPushRequests(ctx, peer, requests, false)
+}
+
+func (r *Root) SyncPushWindow(ctx context.Context, peer syncv1.Peer, requests []SyncRequest) ([]syncv1.Receipt, error) {
+	return r.syncPushRequests(ctx, peer, requests, true)
+}
+
+func (r *Root) syncPushRequests(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, stopOnBlock bool) ([]syncv1.Receipt, error) {
 	var accepted []syncv1.Receipt
 	for len(requests) > 0 {
 		var group syncGroup
@@ -38,17 +43,20 @@ func (r *Root) SyncPushGroup(ctx context.Context, peer syncv1.Peer, requests []S
 			}
 		}
 		n := max(1, group.count)
-		replies, err := r.pushGroup(ctx, peer, requests[:n], group.files && n > 1)
+		replies, err := r.pushGroup(ctx, peer, requests[:n], group.files && n > 1, stopOnBlock)
 		if err != nil {
 			return accepted, err
 		}
 		accepted = append(accepted, replies...)
+		if stopOnBlock && syncv1.StopsWindow(replies[len(replies)-1]) {
+			break
+		}
 		requests = requests[n:]
 	}
 	return accepted, nil
 }
 
-func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string) (syncv1.Receipt, error) {
+func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, objects *[]syncv1.BlobRef) (syncv1.Receipt, error) {
 	reply := syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}
 	if len(batch.Units) != 1 || !contract.IsID(peer.DeviceID) || !syncv1.ValidDigest(hash) || batch.Epoch != peer.Epoch || batch.Validate() != nil {
 		return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_request"}
@@ -63,9 +71,6 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 	past, err := r.syncReceipt(ctx, r.db["state"], peer.DeviceID, batch.RequestID, hash)
 	if err != nil {
 		return reply, err
-	}
-	if past != nil {
-		return *past, nil
 	}
 	var blobs []syncv1.BlobRef
 	for _, unit := range batch.Units {
@@ -107,6 +112,9 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 			blobs = append(blobs, change.Blobs...)
 		}
 	}
+	if past != nil {
+		return *past, nil
+	}
 	missing, err := r.SyncMissing(ctx, peer, blobs)
 	if err != nil {
 		return reply, err
@@ -114,26 +122,37 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 	if len(missing) > 0 {
 		return reply, &syncv1.ProtocolError{Status: 409, Code: "missing_blob", RequestID: &batch.RequestID, Retryable: true, Details: map[string]any{"missing": missing}}
 	}
-	if err := r.promoteSyncBlobs(ctx, peer, blobs); err != nil {
-		return reply, err
-	}
-	if err := r.stageSyncFileObjects(ctx, batch); err != nil {
-		return reply, err
-	}
+	*objects = blobs
 	return reply, nil
 }
 
-func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, queueFiles bool) ([]syncv1.Receipt, error) {
-	stage, flush := r.objectStage(ctx)
+func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, queueFiles, stopOnBlock bool) ([]syncv1.Receipt, error) {
 	replies := make([]syncv1.Receipt, len(requests))
+	objects := make([][]syncv1.BlobRef, len(requests))
+	independent := queueFiles
+	seen := map[string]bool{}
 	for i, req := range requests {
-		reply, err := r.preparePush(stage, peer, req.Batch, req.Hash)
+		reply, err := r.preparePush(ctx, peer, req.Batch, req.Hash, &objects[i])
 		if err != nil {
 			return nil, err
 		}
 		replies[i] = reply
+		for _, ref := range objects[i] {
+			if seen[ref.SHA256] {
+				independent = false
+			}
+			seen[ref.SHA256] = true
+		}
 	}
-	if err := flush(); err != nil {
+	if err := r.stageObjects(ctx, len(objects), independent, func(work context.Context, index int) error {
+		if len(objects[index]) == 0 {
+			return nil
+		}
+		if err := r.promoteSyncBlobs(work, peer, objects[index]); err != nil {
+			return err
+		}
+		return r.stageSyncFileObjects(work, requests[index].Batch)
+	}); err != nil {
 		return nil, err
 	}
 	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
@@ -179,6 +198,10 @@ func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncR
 			return err
 		}); err != nil {
 			return nil, err
+		}
+		if stopOnBlock && syncv1.StopsWindow(replies[i]) {
+			replies = replies[:i+1]
+			break
 		}
 	}
 	if len(entries) == 0 {

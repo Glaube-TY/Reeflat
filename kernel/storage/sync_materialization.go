@@ -23,6 +23,9 @@ type presentationGroup struct {
 func (g *presentationGroup) close() error {
 	var err error
 	for _, job := range g.files {
+		if job.work.syncedStage != nil {
+			err = errors.Join(err, job.work.syncedStage.close())
+		}
 		err = errors.Join(err, job.work.directory.close())
 	}
 	return err

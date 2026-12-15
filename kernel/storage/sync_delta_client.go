@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -58,12 +59,27 @@ type syncOutgoingCandidate struct {
 }
 
 func (r *Root) NextSyncOutgoing(ctx context.Context, epoch string) (*SyncOutgoing, error) {
+	window, err := r.ClaimSyncWindow(ctx, epoch, 1)
+	if len(window) == 0 {
+		return nil, err
+	}
+	return &window[0], err
+}
+
+func (r *Root) ClaimSyncWindow(ctx context.Context, epoch string, limit int) ([]SyncOutgoing, error) {
+	if limit < 1 || limit > syncv1.MaxPushFrames {
+		return nil, ErrIncompatible
+	}
+
 	defer syncv1.Measure(ctx, "queue")()
 retry:
 	for ctx.Err() == nil {
+		var selected []syncOutgoingCandidate
+		size := 1
 		position := syncOutgoingPosition{sent: true, order: -1}
 		blocked := map[syncv1.EntityKey]bool{}
 		var revision int64 = -1
+	scan:
 		for {
 			candidates, observed, err := r.readSyncOutgoing(ctx, epoch, position)
 			if err != nil {
@@ -74,9 +90,12 @@ retry:
 			}
 			revision = observed
 			if len(candidates) == 0 {
-				return nil, nil
+				break
 			}
 			for _, candidate := range candidates {
+				if len(selected) > 0 && (candidate.sent != selected[0].sent || size+4+len(candidate.Body) > syncv1.MaxEnvelopeBytes) {
+					break scan
+				}
 				position = candidate.syncOutgoingPosition
 				request := &candidate.SyncOutgoing
 				if digest(request.Body) != candidate.hash || syncv1.Decode(request.Body, &request.Batch) != nil ||
@@ -100,16 +119,29 @@ retry:
 						continue
 					}
 				}
-				marked, err := r.markSyncOutgoing(ctx, epoch, candidate, revision)
-				if err != nil {
-					return nil, err
+
+				selected = append(selected, candidate)
+				size += 4 + len(candidate.Body)
+				if len(selected) == limit {
+					break scan
 				}
-				if !marked {
-					continue retry
-				}
-				return request, nil
 			}
 		}
+		if len(selected) == 0 {
+			return nil, nil
+		}
+		marked, err := r.claimOutgoing(ctx, epoch, selected, revision)
+		if err != nil {
+			return nil, err
+		}
+		if !marked {
+			continue retry
+		}
+		window := make([]SyncOutgoing, len(selected))
+		for i := range selected {
+			window[i] = selected[i].SyncOutgoing
+		}
+		return window, nil
 	}
 	return nil, ctx.Err()
 }
@@ -160,7 +192,7 @@ func outgoingPage(ctx context.Context, db *sql.DB, query, epoch string, after in
 	return candidates, rows.Err()
 }
 
-func (r *Root) markSyncOutgoing(ctx context.Context, epoch string, candidate syncOutgoingCandidate, revision int64) (bool, error) {
+func (r *Root) claimOutgoing(ctx context.Context, epoch string, selected []syncOutgoingCandidate, revision int64) (bool, error) {
 	lockWait := syncv1.Measure(ctx, "root.wait")
 	r.mu.Lock()
 	lockWait()
@@ -173,22 +205,30 @@ func (r *Root) markSyncOutgoing(ctx context.Context, epoch string, candidate syn
 		return false, err
 	}
 	db := r.db["state"]
-	if candidate.sent {
-		var unchanged bool
-		err := db.QueryRowContext(ctx, `SELECT total_changes()=? AND EXISTS (
-			SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=? AND status='sent' AND body_sha256=? AND body=?)`,
-			revision, epoch, candidate.RequestID, candidate.hash, candidate.Body).Scan(&unchanged)
-		return unchanged, err
-	}
+
 	defer syncv1.Measure(ctx, "state.claim")()
-	result, err := db.ExecContext(ctx, `UPDATE sync_outbox SET status='sent'
-		WHERE total_changes()=? AND epoch=? AND request_id=? AND status='queued' AND body_sha256=? AND body=?`,
-		revision, epoch, candidate.RequestID, candidate.hash, candidate.Body)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	count, err := result.RowsAffected()
-	return count == 1, err
+	defer tx.Rollback()
+	var current int64
+	if err = tx.QueryRowContext(ctx, "SELECT total_changes()").Scan(&current); err != nil || current != revision {
+		return false, err
+	}
+	for _, candidate := range selected {
+		if candidate.sent {
+			var exists bool
+			if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=? AND status='sent' AND body_sha256=? AND body=?)", epoch, candidate.RequestID, candidate.hash, candidate.Body).Scan(&exists); err != nil || !exists {
+				return false, err
+			}
+			continue
+		}
+		if err = requireOne(tx.ExecContext(ctx, "UPDATE sync_outbox SET status='sent' WHERE epoch=? AND request_id=? AND status='queued' AND body_sha256=? AND body=?", epoch, candidate.RequestID, candidate.hash, candidate.Body)); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 func syncBatchKeys(batch syncv1.Batch) []syncv1.EntityKey {
@@ -247,7 +287,19 @@ func (r *Root) syncOutgoingReady(ctx context.Context, batch syncv1.Batch) (bool,
 }
 
 func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) error {
-	if !contract.IsID(receipt.RequestID) {
+	return r.ConfirmSyncWindow(ctx, nil, []syncv1.Receipt{receipt})
+}
+
+func (r *Root) ConfirmSyncWindow(ctx context.Context, window []SyncOutgoing, receipts []syncv1.Receipt) error {
+	if len(receipts) == 0 || len(receipts) > syncv1.MaxPushFrames || window != nil && (len(receipts) > len(window) || len(receipts) < len(window) && !syncv1.StopsWindow(receipts[len(receipts)-1])) {
+		return ErrIncompatible
+	}
+	for i, receipt := range receipts {
+		if !contract.IsID(receipt.RequestID) || window != nil && (receipt.RequestID != window[i].RequestID || i+1 < len(receipts) && syncv1.StopsWindow(receipt)) {
+			return ErrIncompatible
+		}
+	}
+	if window == nil && len(receipts) != 1 {
 		return ErrIncompatible
 	}
 	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
@@ -272,55 +324,67 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 	if err := r.guardState(ctx, tx); err != nil {
 		return err
 	}
-	var source []byte
-	if err := tx.QueryRowContext(ctx, "SELECT body FROM sync_outbox WHERE request_id=? AND status='sent'", receipt.RequestID).Scan(&source); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	var sent syncv1.Batch
-	if syncv1.Decode(source, &sent) != nil || len(sent.Units) != len(receipt.Results) {
-		return ErrIncompatible
-	}
-	if err := r.guardSyncEpoch(ctx, sent.Epoch); err != nil {
-		return err
-	}
-	status := "terminal"
 	invalid := false
-	for index, result := range receipt.Results {
-		if result.State == "received" && result.Code == "projection_invalid" {
-			if receipt.ServerSeq == nil || *receipt.ServerSeq == 0 || len(result.Entities) != 0 || len(result.ConflictIDs) != 0 {
-				return ErrIncompatible
+	for i, receipt := range receipts {
+		var source []byte
+		if err := tx.QueryRowContext(ctx, "SELECT body FROM sync_outbox WHERE request_id=? AND status='sent'", receipt.RequestID).Scan(&source); err != nil {
+			if window == nil && errors.Is(err, sql.ErrNoRows) {
+				return nil
 			}
-			if err := r.retireInvalidCreation(ctx, tx, sent); err != nil {
-				return err
-			}
-			invalid = true
-			status = "blocked"
+			return err
 		}
-		switch result.State {
-		case "accepted", "unchanged", "merged", "received":
-			if sent.Units[index].FileResolution != nil && result.State != "accepted" {
-				status = "blocked"
-			}
-		case "conflict":
-			contract := r.projection.Load()
-			if sent.Units[index].FileResolution != nil || contract != nil && contract.BlockDependents != nil && contract.BlockDependents(sent.Units[index]) {
-				status = "blocked"
-			}
-		case "rejected":
-			status = "blocked"
-		default:
+		if window != nil && !bytes.Equal(window[i].Body, source) {
+			return ErrConflict
+		}
+		var sent syncv1.Batch
+		if syncv1.Decode(source, &sent) != nil || len(sent.Units) != len(receipt.Results) {
 			return ErrIncompatible
 		}
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE sync_outbox SET status=?,server_seq=? WHERE request_id=? AND status='sent'", status, receipt.ServerSeq, receipt.RequestID); err != nil {
-		return err
-	}
-	if status == "terminal" {
-		if _, err := tx.ExecContext(ctx, "UPDATE sync_cursor SET last_confirmed_at=? WHERE space_id=? AND epoch=?", time.Now().UnixMilli(), r.spaceID, sent.Epoch); err != nil {
+		if err := r.guardSyncEpoch(ctx, sent.Epoch); err != nil {
 			return err
+		}
+		status := "terminal"
+		for index, result := range receipt.Results {
+			if result.State == "received" && result.Code == "projection_invalid" {
+				if receipt.ServerSeq == nil || *receipt.ServerSeq == 0 || len(result.Entities) != 0 || len(result.ConflictIDs) != 0 {
+					return ErrIncompatible
+				}
+				if err := r.retireInvalidCreation(ctx, tx, sent); err != nil {
+					return err
+				}
+				invalid = true
+				status = "blocked"
+			}
+			switch result.State {
+			case "accepted", "unchanged", "merged", "received":
+				if sent.Units[index].FileResolution != nil && result.State != "accepted" {
+					status = "blocked"
+				}
+			case "conflict":
+				contract := r.projection.Load()
+				if sent.Units[index].FileResolution != nil || contract != nil && contract.BlockDependents != nil && contract.BlockDependents(sent.Units[index]) {
+					status = "blocked"
+				}
+			case "rejected":
+				status = "blocked"
+			default:
+				return ErrIncompatible
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE sync_outbox SET status=?,server_seq=? WHERE request_id=? AND status='sent'", status, receipt.ServerSeq, receipt.RequestID); err != nil {
+			return err
+		}
+		if status == "terminal" {
+			if _, err := tx.ExecContext(ctx, "UPDATE sync_cursor SET last_confirmed_at=? WHERE space_id=? AND epoch=?", time.Now().UnixMilli(), r.spaceID, sent.Epoch); err != nil {
+				return err
+			}
+		}
+	}
+	if len(window) > len(receipts) {
+		for _, unexecuted := range window[len(receipts):] {
+			if err = requireOne(tx.ExecContext(ctx, "UPDATE sync_outbox SET status='queued' WHERE status='sent' AND request_id=? AND body=?", unexecuted.RequestID, unexecuted.Body)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
@@ -337,7 +401,8 @@ func (r *Root) ReceiveSyncEntry(ctx context.Context, epoch string, raw []byte, e
 	return err
 }
 
-func (r *Root) stageReceived(ctx context.Context, epoch string, entry syncv1.Entry, fetch func([]syncv1.BlobRef) error) error {
+func syncEntryBlobs(entry syncv1.Entry) []syncv1.BlobRef {
+
 	var refs []syncv1.BlobRef
 	seen := map[syncv1.BlobRef]bool{}
 	add := func(values ...syncv1.BlobRef) {
@@ -362,12 +427,7 @@ func (r *Root) stageReceived(ctx context.Context, epoch string, entry syncv1.Ent
 			add(change.References()...)
 		}
 	}
-	if len(refs) > 0 {
-		if err := fetch(refs); err != nil {
-			return err
-		}
-	}
-	return r.stageSyncCommitted(ctx, epoch, entry.Units)
+	return refs
 }
 
 func (r *Root) ApplySyncEntry(ctx context.Context, epoch string, raw []byte, domains map[string]int) error {
@@ -519,11 +579,6 @@ func (r *Root) projectReceived(ctx context.Context, tx *sql.Tx, epoch string, en
 		blockSyncUnit(unit, blocked)
 	}
 	var envelope struct{ Units []json.RawMessage }
-	if len(raw) != 0 {
-		if err := json.Unmarshal(raw, &envelope); err != nil || len(envelope.Units) != len(entry.Units) {
-			return result, ErrIncompatible
-		}
-	}
 	for index, unit := range entry.Units {
 		if original := unit.Original; original != nil {
 			signed := original.Transaction
@@ -542,6 +597,11 @@ func (r *Root) projectReceived(ctx context.Context, tx *sql.Tx, epoch string, en
 			}
 			var body []byte
 			if len(raw) != 0 {
+				if envelope.Units == nil {
+					if err := json.Unmarshal(raw, &envelope); err != nil || len(envelope.Units) != len(entry.Units) {
+						return result, ErrIncompatible
+					}
+				}
 				body = envelope.Units[index]
 			} else {
 				body, err = syncv1.Encode(unit)

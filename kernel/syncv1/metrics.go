@@ -142,6 +142,21 @@ func Timed(ctx context.Context, stage string, operation func() error) error {
 	return operation()
 }
 
+func TransferWorker(ctx context.Context) context.Context {
+	if parent := trace(ctx); parent != nil {
+		return parent.metrics.Work(ctx)
+	}
+	return ctx
+}
+
+func JoinTransfers(ctx context.Context, workers []context.Context) {
+	if parent := trace(ctx); parent != nil {
+		for _, worker := range workers {
+			parent.transferred += Transferred(worker)
+		}
+	}
+}
+
 func Transferred(ctx context.Context) int64 {
 	if work := trace(ctx); work != nil {
 		return work.transferred

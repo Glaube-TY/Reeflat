@@ -9,7 +9,6 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	sqlite3 "github.com/ncruces/go-sqlite3"
-	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
 	"github.com/ncruces/go-sqlite3/util/vfsutil"
 	"github.com/ncruces/go-sqlite3/vfs"
@@ -20,7 +19,7 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 	if !vfs.SupportsFileLocking || !vfs.SupportsSharedMemory {
 		return nil, ErrIncompatible
 	}
-	return driver.Open(uri, func(connection *sqlite3.Conn) error {
+	return openSyncStore(name, uri, func(connection *sqlite3.Conn) error {
 		if name == "core" {
 			r.coreRevision.Add(1)
 			connection.PreUpdateHook(func(change sqlite3.PreUpdateData) {

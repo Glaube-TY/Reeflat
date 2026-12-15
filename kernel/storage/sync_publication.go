@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -84,6 +85,9 @@ func (r *Root) queuePublication(ctx context.Context, tx *sql.Tx, epoch string, b
 	if err != nil {
 		return err
 	}
+	if span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan); span != nil {
+		span.raw, span.pending = raw, queue
+	}
 	return requireOne(tx.ExecContext(ctx, "UPDATE sync_cursor SET pending_entry=? WHERE space_id=? AND epoch=? AND last_applied_seq=? AND pending_entry IS NULL", raw, r.spaceID, epoch, before))
 }
 
@@ -132,7 +136,10 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 		return err
 	}
 	var queue syncPublication
-	if json.Unmarshal(pending, &queue) != nil {
+	if span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan); span != nil && span.raw != nil && bytes.Equal(pending, span.raw) {
+		queue = span.pending
+		span.raw, span.pending = nil, syncPublication{}
+	} else if json.Unmarshal(pending, &queue) != nil {
 		return ErrIncompatible
 	}
 	entries, err := r.publicationEntries(ctx, db, queue, epoch, before)

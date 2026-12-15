@@ -68,6 +68,7 @@ type Root struct {
 
 	publicationIO      chan struct{}
 	syncGroupLimit     atomic.Int64
+	syncGroupQuick     int
 	stateConnection    atomic.Uint64
 	runtimeConnection  atomic.Uint64
 	projectionRevision atomic.Uint64

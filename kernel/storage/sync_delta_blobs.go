@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -132,6 +133,18 @@ func (r *Root) SyncMissing(ctx context.Context, peer syncv1.Peer, refs []syncv1.
 }
 
 func (r *Root) SyncPutBlob(ctx context.Context, peer syncv1.Peer, ref syncv1.BlobRef, source io.Reader) (bool, error) {
+	return r.putSyncBlob(ctx, peer, ref, source, false)
+}
+
+func (r *Root) StageSyncDownload(ctx context.Context, peer syncv1.Peer, ref syncv1.BlobRef, source io.Reader) error {
+	if peer.DeviceID != r.DeviceID() {
+		return ErrForbidden
+	}
+	_, err := r.putSyncBlob(ctx, peer, ref, source, true)
+	return err
+}
+
+func (r *Root) putSyncBlob(ctx context.Context, peer syncv1.Peer, ref syncv1.BlobRef, source io.Reader, download bool) (bool, error) {
 	binding, err := r.ReadSyncBinding(ctx)
 	if err != nil {
 		return false, err
@@ -143,6 +156,10 @@ func (r *Root) SyncPutBlob(ctx context.Context, peer syncv1.Peer, ref syncv1.Blo
 		return false, &syncv1.ProtocolError{Status: 400, Code: "invalid_blob_digest"}
 	}
 	parent := syncBlobDirectory + "/" + peer.DeviceID
+	if download {
+		target := syncBlobDirectory + "/durable/" + ref.SHA256
+		return r.receiveSyncBlob(ctx, parent, target, ref, source)
+	}
 	return r.receiveSyncBlob(ctx, parent, r.syncStagedPath(peer, ref.SHA256), ref, source)
 }
 
@@ -153,6 +170,11 @@ func (r *Root) receiveSyncBlob(ctx context.Context, parent, target string, ref s
 	}
 	if err = r.ensureDirectory(parent); err != nil && !errors.Is(err, os.ErrExist) {
 		return false, err
+	}
+	if destination := path.Dir(target); destination != parent {
+		if err := r.ensureDirectory(destination); err != nil {
+			return false, err
+		}
 	}
 	id, err := contract.NewID()
 	if err != nil {
@@ -184,11 +206,18 @@ func (r *Root) receiveSyncBlob(ctx context.Context, parent, target string, ref s
 	if err = r.dir.Rename(temporary, target); err != nil {
 		return false, err
 	}
+	if path.Dir(target) != parent {
+		return true, nil
+	}
 	return true, syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(parent) })
 }
 
 func (r *Root) PromoteReceivedSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef) error {
-	return r.promoteSyncBlobs(ctx, peer, refs)
+	stage, flush := r.objectStage(ctx)
+	if err := r.promoteSyncBlobs(stage, peer, refs); err != nil {
+		return err
+	}
+	return flush()
 }
 
 func (r *Root) promoteSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef) error {
@@ -211,9 +240,13 @@ func (r *Root) promoteSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []sy
 		if !ref.Valid() {
 			return ErrTypedRow
 		}
-		if _, size, err := r.syncBlobPath(ctx, ref.SHA256); err == nil && size == int64(ref.Bytes) {
-			continue
-		} else if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+		if _, err := r.dir.Lstat(destination + "/" + ref.SHA256); errors.Is(err, os.ErrNotExist) {
+			if _, size, err := r.syncBlobPath(ctx, ref.SHA256); err == nil && size == int64(ref.Bytes) {
+				continue
+			} else if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
 		if err := r.copyVerifiedSyncBlob(ctx, destination+"/"+ref.SHA256, r.syncStagedPath(peer, ref.SHA256), ref); err != nil {

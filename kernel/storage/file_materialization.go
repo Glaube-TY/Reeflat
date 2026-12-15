@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -31,6 +32,7 @@ type fileMaterialization struct {
 	record          *fileProjection
 	initialLocation string
 	group           *presentationGroup
+	syncedStage     *heldFile
 	parent          string
 }
 
@@ -225,6 +227,15 @@ func (w *fileMaterialization) flushVisible(control *fileControl) (resultErr erro
 	if !matchesPresentation(file, control) {
 		return ErrExternal
 	}
+	if w.syncedStage != nil {
+		initial, err := w.syncedStage.file.Stat()
+		if err != nil {
+			return err
+		}
+		if os.SameFile(initial, file.handle.identity) && initial.ModTime().Equal(w.syncedStage.identity.ModTime()) {
+			return file.handle.verify()
+		}
+	}
 	return pinnedSync(w.ctx, "file.sync", file.handle.synchronize)
 }
 func (w *fileMaterialization) restoreBackup(base *fileControl) (resultErr error) {
@@ -353,7 +364,11 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, output.close()) }()
+	defer func() {
+		if w.syncedStage != output {
+			resultErr = errors.Join(resultErr, output.close())
+		}
+	}()
 	if err := output.write(content); err != nil {
 		return err
 	}
@@ -369,6 +384,13 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 	moved, err := output.moveNoReplace("staging-" + w.record.stagingID)
 	if err != nil {
 		return err
+	}
+	if moved && w.group != nil && runtime.GOOS != "windows" {
+		output.identity, err = output.file.Stat()
+		if err != nil {
+			return err
+		}
+		w.syncedStage = output
 	}
 	if !moved {
 		collision, err := w.open("staging-" + w.record.stagingID)

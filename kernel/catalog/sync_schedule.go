@@ -173,9 +173,10 @@ func (h *Host) leaseWindow(link *syncLink, grant syncv1.Welcome, sent time.Time)
 }
 
 type syncRemainder struct {
-	link  *syncLink
-	after syncv1.Sequence
-	page  syncv1.Page
+	link       *syncLink
+	after      syncv1.Sequence
+	page       syncv1.Page
+	prefetched storage.SyncPage
 }
 
 type syncSlice struct {
@@ -251,10 +252,11 @@ func (h *Host) transferSync(ctx context.Context, current syncGeneration, push bo
 		return h.syncPull(ctx, current.link, current.domains, turn)
 	}
 	for ctx.Err() == nil {
-		sent, err := h.syncPush(ctx, current.link)
-		if err != nil || !sent {
+		sent, err := h.sendWindow(ctx, current.link, max(1, syncv1.MaxPushFrames-turn.count))
+		if err != nil || sent == 0 {
 			return err
 		}
+		turn.count += sent - 1
 		if turn.advance(ctx) {
 			return ctx.Err()
 		}
@@ -285,6 +287,7 @@ func (h *Host) scheduleSync(parent context.Context, active syncGeneration, local
 	var turn *syncSlice
 	var remainder syncRemainder
 	var generation *syncLink
+	var stopTransfer context.CancelFunc
 	var previous time.Time
 	var idleReset <-chan time.Time
 	var replay bool
@@ -306,8 +309,9 @@ func (h *Host) scheduleSync(parent context.Context, active syncGeneration, local
 			current, push, slice := active, direction == 0, turn
 			recoverHeld := replay
 			replay = false
+			work, done := context.WithDeadline(ctx, current.link.deadline)
+			stopTransfer = done
 			tasks.Go(func() {
-				work, done := context.WithDeadline(ctx, current.link.deadline)
 				defer done()
 				work = h.syncMetrics.Work(work)
 				end := syncv1.Measure(work, name)
@@ -357,6 +361,9 @@ func (h *Host) scheduleSync(parent context.Context, active syncGeneration, local
 				}
 				return result.err
 			}
+			if stopTransfer != nil {
+				stopTransfer()
+			}
 			old := active
 			active = result.next
 			replay = true
@@ -367,6 +374,11 @@ func (h *Host) scheduleSync(parent context.Context, active syncGeneration, local
 			h.setSyncProgress(epoch, "renewed", &active.link.grant.LatestSeq, false)
 			pending[1] = true
 		case err := <-finished:
+			stopTransfer = nil
+			if generation != active.link && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				pending[direction] = true
+				err = nil
+			}
 			if turn.count > 0 {
 				backoff.transfer = 0
 				idleReset = nil

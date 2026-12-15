@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +27,7 @@ import (
 )
 
 type syncLink struct {
+	window            bool
 	deadline, renewAt time.Time
 	base              string
 	client            *http.Client
@@ -429,6 +429,11 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 		return nil, err
 	}
 	link.grant = grant
+	if grant.Maintenance.Stage == "active" {
+		if err := link.negotiate(ctx); err != nil {
+			return nil, err
+		}
+	}
 	for domain, version := range domains {
 		if grant.Domains[domain] != version {
 			delete(domains, domain)
@@ -583,53 +588,8 @@ func openSyncFeed(ctx context.Context, link *syncLink, notify chan<- struct{}) (
 }
 
 func (h *Host) syncPush(ctx context.Context, link *syncLink) (bool, error) {
-	inflight, err := h.root.NextSyncOutgoing(ctx, link.binding.Epoch)
-	if err != nil || inflight == nil {
-		return false, err
-	}
-	peer := syncv1.Peer{DeviceID: h.root.DeviceID(), Epoch: link.binding.Epoch}
-	refs := []syncv1.BlobRef{}
-	seen := make(map[syncv1.BlobRef]bool)
-	for _, unit := range inflight.Batch.Units {
-		if unit.FileResolution != nil && unit.FileResolution.Blob != nil {
-			refs = append(refs, *unit.FileResolution.Blob)
-		}
-		for _, change := range unit.Changes {
-			for _, ref := range change.Blobs {
-				if !seen[ref] {
-					refs = append(refs, ref)
-					seen[ref] = true
-				}
-			}
-		}
-	}
-	for page := range slices.Chunk(refs, syncv1.MaxChanges) {
-		finishEncode := syncv1.Measure(ctx, "encode")
-		body, err := json.Marshal(syncv1.BlobList{Epoch: peer.Epoch, Blobs: page})
-		finishEncode()
-		if err != nil {
-			return false, err
-		}
-		var reply struct{ Missing []syncv1.BlobRef }
-		status, err := link.exchange(ctx, http.MethodPost, "/blobs/missing", body, &reply, true)
-		if err != nil || status != http.StatusOK {
-			return false, errors.Join(account.ErrUnavailable, err)
-		}
-		for _, ref := range reply.Missing {
-			if err := h.uploadSyncBlob(ctx, link, peer, ref); err != nil {
-				return false, err
-			}
-		}
-	}
-	var receipt syncv1.Receipt
-	status, err := link.exchange(ctx, http.MethodPost, "/push", inflight.Body, &receipt, true)
-	if err != nil || status != http.StatusOK || receipt.RequestID != inflight.RequestID {
-		return false, errors.Join(account.ErrUnavailable, err)
-	}
-	if err := h.root.ConfirmSyncOutgoing(ctx, receipt); err != nil {
-		return false, err
-	}
-	return true, nil
+	n, err := h.sendWindow(ctx, link, syncv1.MaxPushFrames)
+	return n > 0, err
 }
 
 func (h *Host) uploadSyncBlob(ctx context.Context, link *syncLink, peer syncv1.Peer, ref syncv1.BlobRef) error {
@@ -667,10 +627,12 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			Code          string `json:"error"`
 		}
 		status := http.StatusOK
+		var prefetched storage.SyncPage
 		if turn != nil && turn.remainder != nil && turn.remainder.link == link && turn.remainder.after == after {
 			reply.Page = turn.remainder.page
+			prefetched = turn.remainder.prefetched
 		} else {
-			status, err = link.exchange(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=16", nil, &reply, true)
+			status, err = link.exchange(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=64", nil, &reply, true)
 		}
 		if turn != nil && turn.remainder != nil {
 			*turn.remainder = syncRemainder{}
@@ -703,16 +665,25 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 		}
 		h.setSyncProgress(peer.Epoch, "pull", &reply.LatestSeq, false)
 		for index := 0; index < len(reply.Entries); {
-			end := len(reply.Entries)
-			if turn != nil {
-				end = min(end, index+max(1, 16-turn.count))
+			if len(prefetched) == 0 {
+				page, refs, err := storage.DecodeSyncPage(ctx, reply.Entries[index:], after+1)
+				if err != nil {
+					return err
+				}
+				if err := h.downloadSyncBlobs(ctx, link, peer, refs); err != nil {
+					return err
+				}
+				prefetched = page
 			}
-			n, err := h.root.ReceiveSyncPage(ctx, peer.Epoch, reply.Entries[index:end], after+1, domains, func(ctx context.Context, refs []syncv1.BlobRef) error {
-				return h.downloadSyncBlobs(ctx, link, peer, refs)
-			})
+			end := len(prefetched)
+			if turn != nil {
+				end = min(end, max(1, 16-turn.count))
+			}
+			n, err := h.root.ApplySyncPage(ctx, peer.Epoch, prefetched[:end], domains, nil)
 			if err != nil {
 				return err
 			}
+			prefetched = prefetched[n:]
 			index += n
 			after += syncv1.Sequence(n)
 			if turn != nil {
@@ -721,7 +692,7 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			if turn.advance(ctx) {
 				if turn.remainder != nil && index < len(reply.Entries) {
 					reply.Entries = reply.Entries[index:]
-					*turn.remainder = syncRemainder{link, after, reply.Page}
+					*turn.remainder = syncRemainder{link, after, reply.Page, prefetched}
 				}
 				return ctx.Err()
 			}
@@ -768,11 +739,18 @@ func (h *Host) syncBaseline(ctx context.Context, link *syncLink, peer syncv1.Pee
 }
 
 func (h *Host) downloadSyncBlobs(ctx context.Context, link *syncLink, peer syncv1.Peer, refs []syncv1.BlobRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	refs, err := uniqueBlobs(refs)
+	if err != nil {
+		return err
+	}
 	missing, err := h.root.SyncMissing(ctx, peer, refs)
 	if err != nil {
 		return err
 	}
-	for _, ref := range missing {
+	if err := transferBlobs(ctx, missing, func(ctx context.Context, ref syncv1.BlobRef) error {
 		call, cancel := context.WithTimeout(ctx, 45*time.Second)
 		response, err := link.request(call, http.MethodGet, "/blobs/"+ref.SHA256, nil, 0, "")
 		if err != nil {
@@ -787,12 +765,12 @@ func (h *Host) downloadSyncBlobs(ctx context.Context, link *syncLink, peer syncv
 			}
 			return storage.ErrIncompatible
 		}
-		_, err = h.root.SyncPutBlob(call, peer, ref, response.Body)
+		err = h.root.StageSyncDownload(call, peer, ref, response.Body)
 		response.Body.Close()
 		cancel()
-		if err != nil {
-			return err
-		}
+		return err
+	}); err != nil {
+		return err
 	}
 	return h.root.PromoteReceivedSyncBlobs(ctx, peer, refs)
 }

@@ -261,9 +261,9 @@ func Endpoint(r *http.Request) (string, bool) {
 		return "", false
 	}
 	switch path {
-	case "handshake", "space-join", "push", "blobs/missing":
+	case "handshake", "space-join", "push", "blobs/missing", "push-window":
 		return path, r.Method == http.MethodPost
-	case "pull", "events":
+	case "pull", "events", "capabilities":
 		return path, r.Method == http.MethodGet
 	}
 	digest, blob := strings.CutPrefix(path, "blobs/")
@@ -305,6 +305,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	peer := Peer{DeviceID: grant.DeviceID, Epoch: grant.Epoch, Generation: grant.Generation, Expires: grant.Expires, Domains: grant.Domains}
 	ctx := r.Context()
 	switch endpoint {
+	case "capabilities", "push-window":
+		if err := s.serveWindow(w, r, peer); err != nil {
+			writeError(w, err)
+		}
 	case "push":
 		body, err := readBody(w, r, MaxBatchBytes)
 		if err != nil {
@@ -688,7 +692,19 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, grant lease) {
 	}
 }
 
+var servingBlobs = make(chan struct{}, BlobWorkers())
+
 func (s *Server) blob(w http.ResponseWriter, r *http.Request, peer Peer, hash string) {
+	select {
+	case servingBlobs <- struct{}{}:
+		defer func() { <-servingBlobs }()
+	case <-r.Context().Done():
+		return
+	}
+	if time.Now().UnixMilli() >= peer.Expires {
+		writeError(w, &ProtocolError{Status: 401, Code: "unauthenticated"})
+		return
+	}
 	if !ValidDigest(hash) {
 		writeError(w, &ProtocolError{Status: 400, Code: "invalid_blob_digest"})
 		return

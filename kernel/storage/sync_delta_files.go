@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -125,6 +127,45 @@ func (r *Root) copyVerifiedSyncBlob(ctx context.Context, target, source string, 
 }
 
 type syncParentsKey struct{}
+
+var stagingObjects = make(chan struct{}, syncv1.BlobWorkers())
+
+func (r *Root) stageObjects(ctx context.Context, count int, independent bool, stage func(context.Context, int) error) error {
+	work, flush := r.objectStage(ctx)
+	if !independent || count < 2 {
+		for i := range count {
+			if err := stage(work, i); err != nil {
+				return err
+			}
+		}
+		return flush()
+	}
+	var workers sync.WaitGroup
+	parents := make([]map[string]bool, count)
+	failures := make([]error, count)
+	for i := range count {
+		workers.Go(func() {
+			select {
+			case stagingObjects <- struct{}{}:
+				defer func() { <-stagingObjects }()
+			case <-ctx.Done():
+				failures[i] = ctx.Err()
+				return
+			}
+			parents[i] = map[string]bool{}
+			worker := context.WithValue(syncv1.TransferWorker(ctx), syncParentsKey{}, parents[i])
+			failures[i] = stage(worker, i)
+		})
+	}
+	workers.Wait()
+	for i, err := range failures {
+		if err != nil {
+			return err
+		}
+		maps.Copy(work.Value(syncParentsKey{}).(map[string]bool), parents[i])
+	}
+	return flush()
+}
 
 func (r *Root) syncObjectParent(ctx context.Context, parent string) error {
 	if parents, ok := ctx.Value(syncParentsKey{}).(map[string]bool); ok {
@@ -245,7 +286,7 @@ func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
 
 func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) (resultErr error) {
 	var group *presentationGroup
-	if len(units) <= 4 {
+	if len(units) <= 8 {
 		group = &presentationGroup{parents: map[string]*directoryPin{}, paths: map[string]bool{}}
 		defer func() { resultErr = errors.Join(resultErr, group.close()) }()
 	}

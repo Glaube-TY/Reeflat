@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,7 +24,12 @@ func (r *Root) groupLimit(files bool) int {
 		n = 8
 	}
 	if files {
-		return min(2, n)
+		switch runtime.GOOS {
+		case "windows":
+			return min(2, n)
+		case "android":
+			return min(4, n)
+		}
 	}
 	return n
 }
@@ -56,8 +62,10 @@ func (r *Root) includeUnit(group *syncGroup, unit *syncv1.Unit, domains map[stri
 		if change.Wire() == "platform:managed-file" {
 			keys[change.Wire()+"/"+change.ID] = true
 			var location string
-			if json.Unmarshal(change.Fields["logicalPath"].Value, &location) == nil && location != "" {
-				keys["path/"+strings.ToLower(location)] = true
+			for _, field := range []string{"path", "logicalPath"} {
+				if json.Unmarshal(change.Fields[field].Value, &location) == nil && location != "" {
+					keys["path/"+strings.ToLower(location)] = true
+				}
 			}
 		}
 	}
@@ -92,6 +100,8 @@ type syncWriteSpan struct {
 	start   time.Time
 	longest time.Duration
 	queued  bool
+	raw     []byte
+	pending syncPublication
 }
 
 func (r *Root) measureSyncWrite(ctx context.Context, epoch string, n int) (context.Context, func()) {
@@ -144,12 +154,35 @@ func pinnedSync(ctx context.Context, stage string, flush func() error) error {
 }
 
 func (r *Root) observeGroup(ctx context.Context, elapsed time.Duration, n int) {
-	if n > 1 && elapsed > 100*time.Millisecond {
+	if elapsed > 100*time.Millisecond {
+		r.syncGroupQuick = 0
+		if n <= 1 {
+			return
+		}
 		limit := int64(n / 2)
 		if current := r.syncGroupLimit.Load(); current == 0 || limit < current {
 			r.syncGroupLimit.Store(limit)
 			syncv1.Count(ctx, "group.shrink", 1)
 		}
+		return
+	}
+	limit := int(r.syncGroupLimit.Load())
+	if limit == 0 || n < limit {
+		return
+	}
+	if elapsed >= 60*time.Millisecond {
+		r.syncGroupQuick = 0
+		return
+	}
+	r.syncGroupQuick++
+	if r.syncGroupQuick == 4 {
+		r.syncGroupQuick = 0
+		if limit >= 4 {
+			r.syncGroupLimit.Store(0)
+		} else {
+			r.syncGroupLimit.Store(int64(limit + 1))
+		}
+		syncv1.Count(ctx, "group.recover", 1)
 	}
 }
 
@@ -169,24 +202,63 @@ type syncInput struct {
 	raw   []byte
 }
 
-func (r *Root) ReceiveSyncPage(ctx context.Context, epoch string, raw []json.RawMessage, first syncv1.Sequence, domains map[string]int, fetch func(context.Context, []syncv1.BlobRef) error) (int, error) {
-	var group syncGroup
-	var inputs []syncInput
+type SyncPage []syncInput
+
+func DecodeSyncPage(ctx context.Context, raw []json.RawMessage, first syncv1.Sequence) (SyncPage, []syncv1.BlobRef, error) {
+	var page SyncPage
+	var refs []syncv1.BlobRef
+	var size int64
 	var bytes int
+	defer syncv1.Measure(ctx, "decode")()
 	for i, body := range raw {
-		if i >= 16 || bytes+len(body) > syncv1.MaxPullBytes {
+		if i >= 64 || i > 0 && bytes+len(body) > 1<<20 {
 			break
 		}
 		var entry syncv1.Entry
-		if syncv1.Timed(ctx, "decode", func() error { return json.Unmarshal(body, &entry) }) != nil || entry.Seq != first+syncv1.Sequence(i) || entry.Seq < 1 {
-			return 0, ErrIncompatible
+		if len(body) > syncv1.MaxPullBytes || json.Unmarshal(body, &entry) != nil || entry.Seq != first+syncv1.Sequence(i) || entry.Seq < 1 {
+			return nil, nil, ErrIncompatible
 		}
+		next := syncEntryBlobs(entry)
+		for _, ref := range next {
+			if !ref.Valid() {
+				return nil, nil, ErrIncompatible
+			}
+			size += int64(ref.Bytes)
+		}
+		if i > 0 && (size > 1<<20 || len(refs)+len(next) > syncv1.MaxChanges) {
+			break
+		}
+		page = append(page, syncInput{entry, body})
+		refs = append(refs, next...)
+		bytes += len(body)
+	}
+	if len(page) == 0 {
+		return nil, nil, ErrIncompatible
+	}
+	return page, refs, nil
+}
+
+func (r *Root) ReceiveSyncPage(ctx context.Context, epoch string, raw []json.RawMessage, first syncv1.Sequence, domains map[string]int, fetch func(context.Context, []syncv1.BlobRef) error) (int, error) {
+	page, _, err := DecodeSyncPage(ctx, raw, first)
+	if err != nil {
+		return 0, err
+	}
+	return r.ApplySyncPage(ctx, epoch, page, domains, fetch)
+}
+
+func (r *Root) ApplySyncPage(ctx context.Context, epoch string, page SyncPage, domains map[string]int, fetch func(context.Context, []syncv1.BlobRef) error) (int, error) {
+	var group syncGroup
+	var inputs []syncInput
+	for i, input := range page {
+		if i >= 16 {
+			break
+		}
+		entry := input.entry
 		eligible := len(entry.Units) == 1 && r.includeUnit(&group, entry.Units[0].Original, domains)
 		if !eligible && i != 0 {
 			break
 		}
-		inputs = append(inputs, syncInput{entry, body})
-		bytes += len(body)
+		inputs = append(inputs, input)
 		if !eligible {
 			break
 		}
@@ -194,17 +266,22 @@ func (r *Root) ReceiveSyncPage(ctx context.Context, epoch string, raw []json.Raw
 	if len(inputs) == 0 {
 		return 0, ErrIncompatible
 	}
-	stage, flush := r.objectStage(ctx)
 	for i, input := range inputs {
-		if err := r.stageReceived(stage, epoch, input.entry, func(refs []syncv1.BlobRef) error { return fetch(stage, refs) }); err != nil {
-			return 0, err
+		if fetch != nil {
+			if refs := syncEntryBlobs(input.entry); len(refs) > 0 {
+				if err := fetch(ctx, refs); err != nil {
+					return 0, err
+				}
+			}
 		}
 		if syncv1.Transferred(ctx) >= 1<<20 {
 			inputs = inputs[:i+1]
 			break
 		}
 	}
-	if err := flush(); err != nil {
+	if err := r.stageObjects(ctx, len(inputs), group.files, func(stage context.Context, index int) error {
+		return r.stageSyncCommitted(stage, epoch, inputs[index].entry.Units)
+	}); err != nil {
 		return 0, err
 	}
 	return len(inputs), r.applyReceived(ctx, epoch, inputs, domains, false)
