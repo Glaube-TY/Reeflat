@@ -52,6 +52,16 @@ func (h *Host) shellReady(ctx context.Context, instance string) error {
 	if err := h.ActivateExtensions(ctx); err != nil {
 		return err
 	}
+	if h.coldPending.Load() {
+		if !h.SafeMode() {
+			if err := h.initializeCold(ctx); err != nil {
+				return err
+			}
+		}
+		if err := h.startServices(ctx); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

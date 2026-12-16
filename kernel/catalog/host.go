@@ -49,6 +49,7 @@ type Host struct {
 	syncService       atomic.Pointer[syncAuthority]
 	syncSigningKey    atomic.Pointer[account.EntitlementKey]
 	syncClientRunning atomic.Bool
+	coldPending       atomic.Bool
 	updateMu          sync.Mutex
 	syncWake          chan struct{}
 	syncNetworkMu     sync.Mutex
@@ -168,17 +169,35 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 			host.Close()
 			return nil, err
 		}
+	} else if !host.SafeMode() {
+		binding, err := host.coldBinding(ctx)
+		if err != nil {
+			host.Close()
+			return nil, err
+		}
+		if binding != nil {
+			host.coldPending.Store(true)
+			return host, nil
+		}
 	}
-	if err := host.background.start(); err != nil {
+	if err := host.startServices(ctx); err != nil {
 		host.Close()
 		return nil, err
 	}
+	return host, nil
+}
+
+func (host *Host) startServices(ctx context.Context) error {
+	if err := host.background.start(); err != nil {
+		return err
+	}
+	host.coldPending.Store(false)
 	if access := host.syncAccount.Load(); access != nil && access.life != nil {
 		host.resumeAccountSync(access.life)
 	}
 	host.startRelay(ctx)
 	go host.watchAccountLogin()
-	return host, nil
+	return nil
 }
 func (h *Host) current(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

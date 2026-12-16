@@ -135,7 +135,7 @@ func (h *Host) wakeSync() {
 }
 
 func (h *Host) resumeAccountSync(ctx context.Context) {
-	if !h.syncClientRunning.CompareAndSwap(false, true) {
+	if h.coldPending.Load() || !h.syncClientRunning.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {

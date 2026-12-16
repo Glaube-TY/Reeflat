@@ -13,18 +13,26 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
-func (h *Host) initializeCold(ctx context.Context) error {
+func (h *Host) coldBinding(ctx context.Context) (*storage.SyncBinding, error) {
 	if access := h.syncAccount.Load(); access == nil || access.life == nil || h.account == nil {
-		return nil
+		return nil, nil
 	}
 	binding, err := h.root.ReadSyncBinding(ctx)
 	if err != nil || binding == nil || binding.Role != "client" || binding.Paused || h.root.SpaceJoinPending() {
-		return err
+		return nil, err
 	}
 	if err := h.root.ColdEligible(ctx, binding.Epoch); err != nil {
 		if errors.Is(err, storage.ErrSpaceNotEmpty) {
-			return nil
+			return nil, nil
 		}
+		return nil, err
+	}
+	return binding, nil
+}
+
+func (h *Host) initializeCold(ctx context.Context) error {
+	binding, err := h.coldBinding(ctx)
+	if err != nil || binding == nil {
 		return err
 	}
 	for _, address := range []string{binding.Address, binding.RemoteAddress} {
