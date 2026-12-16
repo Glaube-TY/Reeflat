@@ -43,6 +43,10 @@ func (r *Root) groupLimit(files bool) int {
 }
 
 func (r *Root) includeUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int) bool {
+	return r.includeBoundedUnit(group, unit, domains, 0)
+}
+
+func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int, limit int) bool {
 	if unit == nil || unit.Transaction == nil || unit.WorkspaceClear != nil || unit.FileResolution != nil || mobileHomeFileID(*unit) != "" || !r.projectionAvailable(transactionOwner(*unit)) || !syncAllowed(domains, transactionOwner(*unit)) {
 		return false
 	}
@@ -62,7 +66,10 @@ func (r *Root) includeUnit(group *syncGroup, unit *syncv1.Unit, domains map[stri
 			size += int64(ref.Bytes)
 		}
 	}
-	if files > 1 || group.count != 0 && group.files != (files > 0) || group.count >= r.groupLimit(files > 0) || group.bytes+size > 4<<20 {
+	if limit == 0 {
+		limit = r.groupLimit(files > 0)
+	}
+	if files > 1 || group.count != 0 && group.files != (files > 0) || group.count >= limit || group.bytes+size > 4<<20 {
 		return false
 	}
 	keys := entityDependencies(*unit)

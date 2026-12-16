@@ -286,7 +286,7 @@ func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
 
 func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) (resultErr error) {
 	var group *presentationGroup
-	if len(units) <= 8 {
+	if len(units) <= 64 {
 		group = &presentationGroup{parents: map[string]*directoryPin{}, paths: map[string]bool{}}
 		defer func() { resultErr = errors.Join(resultErr, group.close()) }()
 		group.initial = make(projectionBatch)

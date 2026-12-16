@@ -164,6 +164,10 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 			host.Close()
 			return nil, err
 		}
+		if err := host.initializeCold(ctx); err != nil {
+			host.Close()
+			return nil, err
+		}
 	}
 	if err := host.background.start(); err != nil {
 		host.Close()

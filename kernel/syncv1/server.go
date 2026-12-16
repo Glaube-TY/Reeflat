@@ -263,7 +263,7 @@ func Endpoint(r *http.Request) (string, bool) {
 	switch path {
 	case "handshake", "space-join", "push", "blobs/missing", "push-window":
 		return path, r.Method == http.MethodPost
-	case "pull", "events", "capabilities":
+	case "pull", "events", "capabilities", "cold-v1", "cold-v1/pack":
 		return path, r.Method == http.MethodGet
 	}
 	digest, blob := strings.CutPrefix(path, "blobs/")
@@ -305,6 +305,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	peer := Peer{DeviceID: grant.DeviceID, Epoch: grant.Epoch, Generation: grant.Generation, Expires: grant.Expires, Domains: grant.Domains}
 	ctx := r.Context()
 	switch endpoint {
+	case "cold-v1", "cold-v1/pack":
+		source, supported := s.Backend.(ColdSource)
+		if !supported || grant.ReadOnly || peer.Domains["platform"] != 1 || peer.Domains["content"] != 1 {
+			writeError(w, &ProtocolError{Status: 409, Code: "cold_unavailable"})
+			return
+		}
+		cut, err := source.ColdPosition(ctx, peer)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if endpoint == "cold-v1" {
+			writeJSON(w, http.StatusOK, cut)
+			return
+		}
+		if r.URL.Query().Get("cut") != cut.ID() {
+			writeError(w, &ProtocolError{Status: 409, Code: "cold_changed", Retryable: true})
+			return
+		}
+		w.Header().Set("Content-Type", ColdMedia)
+		w.WriteHeader(http.StatusOK)
+		if flush, ok := w.(http.Flusher); ok {
+			flush.Flush()
+		}
+		if err := source.ExportCold(ctx, peer, cut, w); err != nil {
+			return
+		}
 	case "capabilities", "push-window":
 		if err := s.serveWindow(w, r, peer); err != nil {
 			writeError(w, err)
