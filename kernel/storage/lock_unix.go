@@ -47,11 +47,25 @@ func lockFile(file *os.File) error {
 	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 }
 
+type heldFileID struct{}
+
+func (f *heldFile) singleFileInfo() (os.FileInfo, error) {
+	held, err := f.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return held, checkLinkCount(f.file, held)
+}
+
 func singleLink(file *os.File) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
+	return checkLinkCount(file, info)
+}
+
+func checkLinkCount(_ *os.File, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 {
 		return ErrUnsafePath

@@ -671,9 +671,9 @@ func (r *Root) verifyDirectoryPins() error {
 		if len(pin.nodes) < depth || !os.SameFile(held, pin.nodes[len(pin.nodes)-depth].identity) {
 			return ErrUnsafePath
 		}
-		held, err = pin.file().Stat()
+		held = pin.nodes[len(pin.nodes)-1].identity
 		current, currentErr = r.dir.Stat(r.storeDirectory())
-		if err != nil || currentErr != nil || !os.SameFile(held, current) {
+		if currentErr != nil || !os.SameFile(held, current) {
 			return ErrUnsafePath
 		}
 	}

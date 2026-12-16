@@ -32,10 +32,13 @@ func (g *presentationGroup) close() error {
 }
 
 func (g *presentationGroup) barrier(ctx context.Context, r *Root, checkpoint string) error {
+	var previous *directoryPin
 	for _, job := range g.files {
-		if err := job.work.directory.verify(); err != nil {
+		parent := job.work.directory
+		if err := parent.verifyAlongside(previous); err != nil {
 			return err
 		}
+		previous = parent
 	}
 	for _, parent := range g.parents {
 		if err := pinnedSync(ctx, "directory.sync", parent.synchronize); err != nil {

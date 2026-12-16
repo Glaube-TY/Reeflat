@@ -162,6 +162,9 @@ func verifyDirectoryNode(node directoryNode) error {
 	return nil
 }
 func (p *directoryPin) file() *os.File { return p.nodes[len(p.nodes)-1].file }
+func (p *directoryPin) verifyAlongside(_ *directoryPin) error {
+	return p.verify()
+}
 func (p *directoryPin) verify() error {
 	if p == nil || len(p.nodes) == 0 {
 		return ErrUnsafePath

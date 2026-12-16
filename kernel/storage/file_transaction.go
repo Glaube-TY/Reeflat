@@ -50,13 +50,15 @@ const managedFileColumns = "f.file_id,f.module_key,f.file_extension,f.logical_pa
 	"v.request_id,v.request_digest,v.expected_state,v.content_deleted,v.revision,v.created_at,v.updated_at,v.deleted_at," +
 	"o.content_hash,o.size,o.mime,o.relative_path,o.deleted_at"
 
+const managedFileLookupSQL = "SELECT " + managedFileColumns +
+	" FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id JOIN file_objects o ON o.object_id=v.object_id " +
+	"WHERE f.module_key=? AND "
+
 func (r *Root) managedFileRecord(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, module, predicate string, arguments ...any) (*fileRecord, error) {
 	args := append([]any{module}, arguments...)
-	row := db.QueryRowContext(ctx, "SELECT "+managedFileColumns+
-		" FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id JOIN file_objects o ON o.object_id=v.object_id "+
-		"WHERE f.module_key=? AND "+predicate, args...)
+	row := db.QueryRowContext(ctx, managedFileLookupSQL+predicate, args...)
 	record, err := scanManagedFileRecord(row, nil)
 	if errors.Is(err, sql.ErrNoRows) {
 		if predicate == "f.file_id=? AND v.revision=f.revision" {
@@ -256,26 +258,47 @@ func (s *Session) requireFileStorageClaims(ctx context.Context, runtime sqlQuery
 	return nil
 }
 
+const stateIdentitySQL = "SELECT (SELECT schema_version FROM pragma_schema_version)," +
+	"(SELECT count(*) FROM shared_state_schema_identity),schema_shape_fingerprint,module_descriptions_json," +
+	"reeflat_root_file_unchanged(),total_changes() FROM shared_state_schema_identity WHERE singleton_key='shared-state'"
+
 func (r *Root) guardStateSchema(ctx context.Context, tx interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) error {
+}) (int64, error) {
 	var cookie, count, unchanged int64
+	var changes int64
 	var shape, descriptions string
-	err := tx.QueryRowContext(ctx, "SELECT (SELECT schema_version FROM pragma_schema_version),"+
-		"(SELECT count(*) FROM shared_state_schema_identity),schema_shape_fingerprint,module_descriptions_json,"+
-		"reeflat_root_file_unchanged() FROM shared_state_schema_identity WHERE singleton_key='shared-state'").
-		Scan(&cookie, &count, &shape, &descriptions, &unchanged)
+	err := tx.QueryRowContext(ctx, stateIdentitySQL).
+		Scan(&cookie, &count, &shape, &descriptions, &unchanged, &changes)
 	if err != nil || cookie != r.stateCookie || count != 1 || unchanged != 1 ||
 		shape != r.definition.State.Fingerprint || descriptions != r.definition.State.ModuleDescriptionsJSON {
-		return errors.Join(ErrIncompatible, err)
+		return 0, errors.Join(ErrIncompatible, err)
 	}
-	return nil
+	return changes, nil
 }
 
 func (r *Root) guardState(ctx context.Context, tx interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) error {
-	return r.guardStateSchema(ctx, tx)
+	_, err := r.guardStateSchema(ctx, tx)
+	return err
+}
+
+const stateReadFenceSQL = "SELECT (SELECT schema_version FROM pragma_schema_version),reeflat_root_file_unchanged(),total_changes(),(SELECT query_only FROM pragma_query_only)"
+
+func (r *Root) guardStateRead(ctx context.Context, tx *sql.Tx) (func() error, error) {
+	changes, err := r.guardStateSchema(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		var cookie, unchanged, current, readOnly int64
+		err := tx.QueryRowContext(ctx, stateReadFenceSQL).Scan(&cookie, &unchanged, &current, &readOnly)
+		if err != nil || cookie != r.stateCookie || unchanged != 1 || current != changes || readOnly != 1 {
+			return errors.Join(ErrIncompatible, err)
+		}
+		return nil
+	}, nil
 }
 
 type fileCollectionObservation struct {

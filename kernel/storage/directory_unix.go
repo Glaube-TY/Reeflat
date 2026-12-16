@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -96,13 +97,24 @@ func pinDirectory(path string, writable bool) (_ *directoryPin, resultErr error)
 }
 func (p *directoryPin) file() *os.File { return p.nodes[len(p.nodes)-1].file }
 func (p *directoryPin) verify() error {
+	return p.verifyAlongside(nil)
+}
+func (p *directoryPin) verifyAlongside(previous *directoryPin) error {
 	if p == nil || len(p.nodes) == 0 {
 		return ErrUnsafePath
 	}
-	for _, node := range p.nodes {
-		held, err := node.file.Stat()
-		current, pathErr := os.Lstat(node.path)
-		if err != nil || pathErr != nil || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(held, node.identity) || !os.SameFile(held, current) {
+	for i, node := range p.nodes {
+		initial, ok := node.identity.Sys().(*syscall.Stat_t)
+		var held, current syscall.Stat_t
+		if !ok || syscall.Fstat(int(node.file.Fd()), &held) != nil || held.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
+			held.Dev != initial.Dev || held.Ino != initial.Ino {
+			return ErrUnsafePath
+		}
+		if previous != nil && i < len(previous.nodes) && previous.nodes[i].path == node.path && os.SameFile(previous.nodes[i].identity, node.identity) {
+			continue
+		}
+		if syscall.Lstat(node.path, &current) != nil || current.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
+			held.Dev != current.Dev || held.Ino != current.Ino {
 			return ErrUnsafePath
 		}
 	}

@@ -61,6 +61,15 @@ func (w *fileMaterialization) open(leaf string) (*presentedFile, error) {
 	if err := w.check(); err != nil {
 		return nil, err
 	}
+	return w.openAfterCheck(leaf)
+}
+func (w *fileMaterialization) openAfterCheck(leaf string) (*presentedFile, error) {
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := w.session.checkAdmission(); err != nil {
+		return nil, err
+	}
 	handle, err := w.directory.openFile(leaf, false, true)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -72,7 +81,7 @@ func (w *fileMaterialization) open(leaf string) (*presentedFile, error) {
 	if w.session.owner == "notes" {
 		limit = syncv1.MaxMarkdownBytes
 	}
-	content, err := handle.read(limit)
+	content, err := handle.readAfterOpen(limit)
 	if err != nil {
 		return nil, errors.Join(err, handle.close())
 	}
@@ -81,19 +90,34 @@ func (w *fileMaterialization) open(leaf string) (*presentedFile, error) {
 func matchesPresentation(file *presentedFile, control *fileControl) bool {
 	return file != nil && control != nil && int64(len(file.content)) == control.Size && digest(file.content) == control.ContentHash
 }
-func (w *fileMaterialization) present(control *fileControl) (_ bool, resultErr error) {
+func (w *fileMaterialization) present(control *fileControl) (bool, error) {
 	if control == nil {
 		return false, nil
 	}
-	file, err := w.open(w.leaf(control))
-	if err != nil {
+	if err := w.check(); err != nil {
 		return false, err
 	}
+	matched, _, err := w.inspectFile(control)
+	return matched, err
+}
+func (w *fileMaterialization) inspectAfterCheck(control *fileControl) (matches, missing bool, resultErr error) {
+	if w.session.selection != nil || w.session.recordParent != nil {
+		if err := w.check(); err != nil {
+			return false, false, err
+		}
+	}
+	return w.inspectFile(control)
+}
+func (w *fileMaterialization) inspectFile(control *fileControl) (matches, missing bool, resultErr error) {
+	file, err := w.openAfterCheck(w.leaf(control))
+	if err != nil {
+		return false, false, err
+	}
 	if file == nil {
-		return control.ContentDeleted, nil
+		return control.ContentDeleted, true, nil
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.handle.close()) }()
-	return !control.ContentDeleted && matchesPresentation(file, control), nil
+	return !control.ContentDeleted && matchesPresentation(file, control), false, nil
 }
 func (w *fileMaterialization) absent(leaf string) (bool, error) {
 	file, err := w.open(leaf)
@@ -132,8 +156,12 @@ func (r *Root) fileObjectBytes(control *fileControl) ([]byte, error) {
 	}
 	return content, nil
 }
-func (w *fileMaterialization) save(next *fileProjection) error {
-	if err := w.check(); err != nil {
+func (w *fileMaterialization) saveAfterCheck(next *fileProjection) error {
+	if w.group == nil || w.session.selection != nil || w.session.recordParent != nil {
+		if err := w.check(); err != nil {
+			return err
+		}
+	} else if err := errors.Join(w.ctx.Err(), w.session.checkAdmission()); err != nil {
 		return err
 	}
 	if next.location == "" {
@@ -273,7 +301,7 @@ func (w *fileMaterialization) settle() error {
 		}
 	}
 	var visible *fileControl
-	targetPresent, err := w.present(target)
+	targetPresent, _, err := w.inspectAfterCheck(target)
 	if err != nil {
 		return err
 	}
@@ -343,13 +371,13 @@ func (w *fileMaterialization) settle() error {
 	next.target = nil
 	next.stagingID = ""
 	next.backupID = ""
-	return w.save(&next)
+	return w.saveAfterCheck(&next)
 }
 func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (resultErr error) {
 	if target.ContentDeleted {
 		return nil
 	}
-	staged, err := w.open("staging-" + w.record.stagingID)
+	staged, err := w.openAfterCheck("staging-" + w.record.stagingID)
 	if err != nil {
 		return err
 	}
@@ -369,7 +397,7 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 			resultErr = errors.Join(resultErr, output.close())
 		}
 	}()
-	if err := output.write(content); err != nil {
+	if err := output.writeAfterCreate(content); err != nil {
 		return err
 	}
 	if err := pinnedSync(w.ctx, "file.sync", output.synchronize); err != nil {
@@ -520,7 +548,7 @@ func (w *fileMaterialization) switchStage() error {
 	next := *pending
 	next.revision++
 	next.phase = "published"
-	if err := w.save(&next); err != nil {
+	if err := w.saveAfterCheck(&next); err != nil {
 		return err
 	}
 
@@ -588,7 +616,7 @@ func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl
 			return err
 		}
 	}
-	present, err := w.present(&desired)
+	present, missing, err := w.inspectAfterCheck(&desired)
 	if err != nil {
 		return err
 	}
@@ -614,7 +642,7 @@ func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl
 		}
 		if w.record == nil || !same {
 			next := &fileProjection{installation: w.session.installation, module: w.session.owner, fileID: desired.FileID, revision: revision + 1, phase: "ready", baseline: &desired}
-			if err := w.save(next); err != nil {
+			if err := w.saveAfterCheck(next); err != nil {
 				return err
 			}
 		}
@@ -627,14 +655,8 @@ func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl
 			if !present {
 				return ErrExternal
 			}
-		} else {
-			absent, err := w.absent(w.leaf(&desired))
-			if err != nil {
-				return err
-			}
-			if !absent {
-				return ErrExternal
-			}
+		} else if !missing {
+			return ErrExternal
 		}
 		stage, err := contract.NewID()
 		if err != nil {
@@ -646,7 +668,12 @@ func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl
 		}
 		next := &fileProjection{installation: w.session.installation, module: w.session.owner, fileID: desired.FileID, revision: revision + 1, phase: "preparing", baseline: base, target: &desired, stagingID: stage, backupID: backup}
 		w.group = group
-		if err := w.save(next); err != nil {
+		if group != nil {
+			if err := w.check(); err != nil {
+				return err
+			}
+		}
+		if err := w.saveAfterCheck(next); err != nil {
 			return err
 		}
 		if group != nil {

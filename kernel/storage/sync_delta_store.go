@@ -152,6 +152,8 @@ func readSyncEntity(ctx context.Context, db stateReader, key syncv1.EntityKey) (
 	return entity, nil
 }
 
+const writeSyncClockSQL = "INSERT INTO sync_entity_clock(domain,type,entity_id,revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,type,entity_id) DO UPDATE SET revision=excluded.revision,deleted=excluded.deleted,tombstone_stamp=excluded.tombstone_stamp,fields=excluded.fields,opaque=excluded.opaque,blobs=excluded.blobs,conflicts=excluded.conflicts"
+
 func writeSyncEntity(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) error {
 	var tombstone []byte
 	var err error
@@ -177,7 +179,7 @@ func writeSyncEntity(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) erro
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO sync_entity_clock(domain,type,entity_id,revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,type,entity_id) DO UPDATE SET revision=excluded.revision,deleted=excluded.deleted,tombstone_stamp=excluded.tombstone_stamp,fields=excluded.fields,opaque=excluded.opaque,blobs=excluded.blobs,conflicts=excluded.conflicts", entity.Domain, entity.Type, entity.ID, entity.Revision, entity.Deleted, tombstone, fields, opaque, blobs, conflicts)
+	_, err = tx.ExecContext(ctx, writeSyncClockSQL, entity.Domain, entity.Type, entity.ID, entity.Revision, entity.Deleted, tombstone, fields, opaque, blobs, conflicts)
 	return err
 }
 

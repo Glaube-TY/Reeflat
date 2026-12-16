@@ -31,13 +31,41 @@ func lockFile(file *os.File) error {
 		0, 1, 0, &windows.Overlapped{})
 }
 
-func singleLink(file *os.File) error {
+type heldFileID struct {
+	volume, high, low uint32
+}
+
+func singleFileID(file *os.File) (heldFileID, error) {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
-		return err
+		return heldFileID{}, err
 	}
-	if info.NumberOfLinks != 1 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return ErrUnsafePath
+	if info.NumberOfLinks != 1 || info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return heldFileID{}, ErrUnsafePath
 	}
-	return nil
+	return heldFileID{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
+}
+
+func (f *heldFile) singleFileInfo() (os.FileInfo, error) {
+	id, err := singleFileID(f.file)
+	if err != nil {
+		return nil, err
+	}
+	if f.identity == nil {
+		f.fileID = id
+		return f.file.Stat()
+	}
+	if f.fileID != id {
+		return nil, ErrUnsafePath
+	}
+	return f.identity, nil
+}
+
+func singleLink(file *os.File) error {
+	_, err := singleFileID(file)
+	return err
+}
+
+func checkLinkCount(file *os.File, _ os.FileInfo) error {
+	return singleLink(file)
 }

@@ -165,7 +165,7 @@ func verifyImmutableObject(directory *os.Root, id string, expectedSize int64, ex
 	if err != nil || !os.SameFile(initial, before) || before.Size() != expectedSize {
 		return errors.Join(ErrIncompatible, err)
 	}
-	if err := singleLink(input); err != nil {
+	if err := checkLinkCount(input, before); err != nil {
 		return err
 	}
 	hash := sha256.New()

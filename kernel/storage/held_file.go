@@ -16,6 +16,7 @@ type heldFile struct {
 	parent   *directoryPin
 	path     string
 	identity os.FileInfo
+	fileID   heldFileID
 	movable  bool
 	created  bool
 }
@@ -49,36 +50,45 @@ func (p *directoryPin) openFile(leaf string, create, movable bool) (*heldFile, e
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
+	held := &heldFile{file: file, parent: p, path: filepath.Join(p.nodes[len(p.nodes)-1].path, leaf), movable: movable || create, created: create}
+	held.identity, err = held.verifiedIdentity()
 	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	held := &heldFile{file: file, parent: p, path: filepath.Join(p.nodes[len(p.nodes)-1].path, leaf), identity: info, movable: movable || create, created: create}
-	if err := held.verify(); err != nil {
 		file.Close()
 		return nil, err
 	}
 	return held, nil
 }
 func (f *heldFile) verify() error {
-	if err := f.parent.verify(); err != nil {
+	held, err := f.verifiedIdentity()
+	if err != nil {
 		return err
 	}
-	if err := singleLink(f.file); err != nil {
-		return err
-	}
-	held, err := f.file.Stat()
-	current, pathErr := os.Lstat(f.path)
-	if err != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(held, f.identity) || !os.SameFile(held, current) {
+	if !os.SameFile(held, f.identity) {
 		return ErrUnsafePath
 	}
 	return nil
+}
+func (f *heldFile) verifiedIdentity() (os.FileInfo, error) {
+	if err := f.parent.verify(); err != nil {
+		return nil, err
+	}
+	held, err := f.singleFileInfo()
+	if err != nil {
+		return nil, err
+	}
+	current, pathErr := os.Lstat(f.path)
+	if pathErr != nil || !held.Mode().IsRegular() || !current.Mode().IsRegular() || !os.SameFile(held, current) {
+		return nil, ErrUnsafePath
+	}
+	return held, nil
 }
 func (f *heldFile) read(maximum int64) ([]byte, error) {
 	if err := f.verify(); err != nil {
 		return nil, err
 	}
+	return f.readAfterOpen(maximum)
+}
+func (f *heldFile) readAfterOpen(maximum int64) ([]byte, error) {
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -92,11 +102,14 @@ func (f *heldFile) read(maximum int64) ([]byte, error) {
 	return content, nil
 }
 func (f *heldFile) write(content []byte) error {
-	if !f.created {
-		return ErrForbidden
-	}
 	if err := f.verify(); err != nil {
 		return err
+	}
+	return f.writeAfterCreate(content)
+}
+func (f *heldFile) writeAfterCreate(content []byte) error {
+	if !f.created {
+		return ErrForbidden
 	}
 	if _, err := io.Copy(f.file, bytes.NewReader(content)); err != nil {
 		return err
@@ -125,8 +138,10 @@ func (f *heldFile) moveToNoReplace(destination *directoryPin, leaf string) (bool
 	if err := f.verify(); err != nil {
 		return false, err
 	}
-	if err := destination.verify(); err != nil {
-		return false, err
+	if destination != f.parent {
+		if err := destination.verify(); err != nil {
+			return false, err
+		}
 	}
 	moved, err := moveHeldFile(f, destination, leaf)
 	if err != nil || !moved {

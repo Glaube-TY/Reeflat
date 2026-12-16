@@ -287,9 +287,32 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 		return err
 	}
 
+	span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan)
+	grouped := span != nil && span.root == r && span.queued && len(changes) > 1
 	for _, change := range changes {
-		if err = change.session.writeProjection(ctx, tx, totals, change.before, change.after); err != nil {
+		s := change.session
+		if s.root != r || s.selection != nil || s.recordParent != nil {
+			grouped = false
+		}
+	}
+	if grouped {
+		if err := requireOpenStore(r.db["core"]); err != nil {
 			return err
+		}
+	}
+	for _, change := range changes {
+		if err = change.session.writeProjection(ctx, tx, totals, change.before, change.after, grouped); err != nil {
+			return err
+		}
+	}
+	if grouped {
+		if err := requireOpenStore(r.db["core"]); err != nil {
+			return err
+		}
+		for _, change := range changes {
+			if err := change.session.checkAdmission(); err != nil {
+				return err
+			}
 		}
 	}
 	if err = syncv1.Timed(ctx, "runtime.commit", tx.Commit); err == nil {
@@ -298,7 +321,17 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 	return err
 }
 
-func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *projectionTotals, previous, next *fileProjection) error {
+func (s *Session) projectionAdmission(grouped bool) error {
+	if !grouped {
+		return s.allowed(true)
+	}
+	if !s.write {
+		return ErrForbidden
+	}
+	return s.checkAdmission()
+}
+
+func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *projectionTotals, previous, next *fileProjection, grouped bool) error {
 
 	if err := next.validate(); err != nil {
 		return err
@@ -313,7 +346,7 @@ func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *proje
 	if next.revision != revision || next.installation != s.installation || next.module != s.owner {
 		return ErrConflict
 	}
-	if err := s.allowed(true); err != nil {
+	if err := s.projectionAdmission(grouped); err != nil {
 		return err
 	}
 	descriptor, err := next.descriptor()
@@ -346,7 +379,7 @@ func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *proje
 	if err := totals.adjust(next, int64(len(descriptor)), 1); err != nil {
 		return err
 	}
-	if err := s.allowed(true); err != nil {
+	if err := s.projectionAdmission(grouped); err != nil {
 		return err
 	}
 	totals.stamp.revision++

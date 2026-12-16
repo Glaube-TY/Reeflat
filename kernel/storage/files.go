@@ -65,12 +65,16 @@ func (s *Session) allowed(write bool) error {
 	return nil
 }
 
-func (s *Session) Current() error {
-	if err := s.root.RequireRuntime(); err != nil {
-		return err
-	}
+func (s *Session) checkAdmission() error {
 	if s.revoked.Load() || s.root.closed.Load() || s.epoch != nil && s.epoch.Load() != s.generation {
 		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Session) Current() error {
+	if err := s.checkAdmission(); err != nil {
+		return err
 	}
 	if err := requireOpenStore(s.root.db["core"]); err != nil {
 		return err
@@ -83,8 +87,8 @@ func (s *Session) currentSelection(ctx context.Context, db interface {
 	if s.recordParent != nil {
 		return s.recordParent.currentSelection(ctx, db)
 	}
-	if s.revoked.Load() || s.root.closed.Load() || s.epoch != nil && s.epoch.Load() != s.generation {
-		return ErrForbidden
+	if err := s.checkAdmission(); err != nil {
+		return err
 	}
 	if s.selection == nil {
 		return nil

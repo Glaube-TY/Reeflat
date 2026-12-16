@@ -149,9 +149,11 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 					return
 				}
 				held, statErr := file.Stat()
-				linkErr := singleLink(file)
+				if statErr == nil {
+					statErr = checkLinkCount(file, held)
+				}
 				closeErr := file.Close()
-				ctx.ResultBool(statErr == nil && linkErr == nil && closeErr == nil && os.SameFile(opened, held))
+				ctx.ResultBool(statErr == nil && closeErr == nil && os.SameFile(opened, held))
 			})
 	})
 }

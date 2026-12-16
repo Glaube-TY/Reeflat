@@ -117,7 +117,8 @@ func (s *Session) GetRecord(ctx context.Context, request RecordGetRequest) (map[
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err := r.guardState(ctx, tx); err != nil {
+	verifyRead, err := r.guardStateRead(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
 	from, args := s.dataSource(plan)
@@ -157,7 +158,7 @@ func (s *Session) GetRecord(ctx context.Context, request RecordGetRequest) (map[
 	if !s.DataReadAllowed() {
 		return nil, ErrForbidden
 	}
-	if err := r.guardState(ctx, tx); err != nil {
+	if err := verifyRead(); err != nil {
 		return nil, err
 	}
 	if err := s.RecordContextCurrent(ctx); err != nil {
@@ -336,7 +337,8 @@ func (s *Session) ListRecords(ctx context.Context, request RecordListRequest) (R
 		return RecordPage{}, err
 	}
 	defer tx.Rollback()
-	if err := r.guardState(ctx, tx); err != nil {
+	verifyRead, err := r.guardStateRead(ctx, tx)
+	if err != nil {
 		return RecordPage{}, err
 	}
 	vector, err := recordQueryVector(ctx, tx, scope.queryDomains(s.owner))
@@ -515,7 +517,7 @@ func (s *Session) ListRecords(ctx context.Context, request RecordListRequest) (R
 	if !s.DataReadAllowed() {
 		return RecordPage{}, ErrForbidden
 	}
-	if err := r.guardState(ctx, tx); err != nil {
+	if err := verifyRead(); err != nil {
 		return RecordPage{}, err
 	}
 	if err := s.RecordContextCurrent(ctx); err != nil {

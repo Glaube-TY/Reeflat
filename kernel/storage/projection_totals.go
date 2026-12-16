@@ -58,10 +58,12 @@ func (b *projectionTotals) adjust(p *fileProjection, length, delta int64) error 
 	return nil
 }
 
+const versionStampSQL = "SELECT (SELECT data_version FROM pragma_data_version),(SELECT schema_version FROM pragma_schema_version)"
+
 func (r *Root) takeProjectionTotals(ctx context.Context, tx *sql.Tx) (*projectionTotals, error) {
 	defer syncv1.Measure(ctx, "projectionBudget")()
 	stamp := projectionStamp{connection: r.runtimeConnection.Load(), revision: r.projectionRevision.Load()}
-	if err := tx.QueryRowContext(ctx, "SELECT (SELECT data_version FROM pragma_data_version),(SELECT schema_version FROM pragma_schema_version)").Scan(&stamp.external, &stamp.schema); err != nil {
+	if err := tx.QueryRowContext(ctx, versionStampSQL).Scan(&stamp.external, &stamp.schema); err != nil {
 		return nil, err
 	}
 	if current := r.projectionQuota.Swap(nil); current != nil && current.stamp == stamp {
