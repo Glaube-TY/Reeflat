@@ -14,7 +14,7 @@ import (
 
 type syncConnector struct {
 	driver.Connector
-	initialize func(*sqlite3.Conn) error
+	initialize func(*sqlite3.Conn, *syncConnection) error
 }
 
 type sqliteConnection interface {
@@ -34,7 +34,8 @@ type sqliteStatement interface {
 
 type syncConnection struct {
 	sqliteConnection
-	idle map[string]sqliteStatement
+	idle      map[string]sqliteStatement
+	unchanged func() bool
 }
 
 type syncStatement struct {
@@ -44,9 +45,9 @@ type syncStatement struct {
 	failed bool
 }
 
-func openSyncStore(name, uri string, initialize func(*sqlite3.Conn) error) (*sql.DB, error) {
+func openSyncStore(name, uri string, initialize func(*sqlite3.Conn, *syncConnection) error) (*sql.DB, error) {
 	if name != "core" && name != "state" && name != "runtime" || strings.Contains(uri, "mode=ro") {
-		return sqlitedriver.Open(uri, initialize)
+		return sqlitedriver.Open(uri, func(conn *sqlite3.Conn) error { return initialize(conn, nil) })
 	}
 	connector, err := (&sqlitedriver.SQLite{}).OpenConnector(uri)
 	if err != nil {
@@ -66,12 +67,13 @@ func (s syncConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	raw := sqlite.Raw()
 	old := raw.SetInterrupt(ctx)
-	err = s.initialize(raw)
+	managed := &syncConnection{sqliteConnection: sqlite, idle: make(map[string]sqliteStatement)}
+	err = s.initialize(raw, managed)
 	raw.SetInterrupt(old)
 	if err != nil {
 		return nil, errors.Join(err, connection.Close())
 	}
-	return &syncConnection{sqlite, make(map[string]sqliteStatement)}, nil
+	return managed, nil
 }
 
 func cacheableStatement(query string) bool {

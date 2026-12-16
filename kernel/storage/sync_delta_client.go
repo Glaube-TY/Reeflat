@@ -879,6 +879,9 @@ func (r *Root) commitReceived(ctx context.Context, tx *sql.Tx, epoch string, bef
 	} else if err := requireOne(tx.ExecContext(ctx, "UPDATE sync_cursor SET last_applied_seq=?,last_confirmed_at=? WHERE space_id=? AND epoch=? AND last_applied_seq=? AND pending_entry IS NULL", entries[len(entries)-1].Seq, time.Now().UnixMilli(), r.spaceID, epoch, before)); err != nil {
 		return err
 	}
+	if err := r.guardState(ctx, tx); err != nil {
+		return err
+	}
 	if err := syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return err
 	}

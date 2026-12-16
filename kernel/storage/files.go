@@ -260,7 +260,17 @@ func (s *Session) putRequest(ctx context.Context, request PutRequest) (fileWrite
 }
 
 func (r *Root) ensureManagedObjectDirectory(owner string) error {
-	for _, directory := range []string{"files/" + owner, "files/" + owner + "/.reeflat", "files/" + owner + "/.reeflat/versions"} {
+	versions := "files/" + owner + "/.reeflat/versions"
+	if err := r.check(versions, false); err == nil {
+		info, err := r.dir.Lstat(versions)
+		if err != nil || !info.IsDir() {
+			return ErrUnsafePath
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, directory := range []string{"files/" + owner, "files/" + owner + "/.reeflat", versions} {
 		if err := r.ensureDirectory(directory); err != nil {
 			return err
 		}

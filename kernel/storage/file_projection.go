@@ -85,7 +85,10 @@ func (p *fileProjection) encodeDescriptor() ([]byte, error) {
 	if p.backupID != "" {
 		backup = p.backupID
 	}
-	return contract.CanonicalJSON(map[string]any{"baseline": base, "target": target, "stagingId": stage, "backupId": backup, "location": p.location, "nextLocation": p.nextLocation})
+	return contract.CanonicalJSON(contract.OrderedObject{
+		{"backupId", backup}, {"baseline", base}, {"location", p.location},
+		{"nextLocation", p.nextLocation}, {"stagingId", stage}, {"target", target},
+	})
 }
 func (p *fileProjection) validate() error {
 	if !contract.IsID(p.installation) {
@@ -321,6 +324,9 @@ func (r *Root) readProjections(ctx context.Context, batch projectionBatch) error
 			batch[key] = record
 		}
 	}
+	if err := requireOpenStore(tx); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -358,7 +364,7 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 	}
 
 	span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan)
-	grouped := span != nil && span.root == r && span.queued && len(changes) > 1
+	grouped := span != nil && span.root == r && span.queued
 	for _, change := range changes {
 		s := change.session
 		if s.root != r || s.selection != nil || s.recordParent != nil {
@@ -366,7 +372,7 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 		}
 	}
 	if grouped {
-		if err := requireOpenStore(r.db["core"]); err != nil {
+		if err := r.checkPinnedStore(ctx, "core"); err != nil {
 			return err
 		}
 	}
@@ -375,8 +381,11 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 			return err
 		}
 	}
+	if err := requireOpenStore(tx); err != nil {
+		return err
+	}
 	if grouped {
-		if err := requireOpenStore(r.db["core"]); err != nil {
+		if err := r.checkPinnedStore(ctx, "core"); err != nil {
 			return err
 		}
 		for _, change := range changes {

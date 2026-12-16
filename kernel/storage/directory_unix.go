@@ -99,11 +99,21 @@ func (p *directoryPin) file() *os.File { return p.nodes[len(p.nodes)-1].file }
 func (p *directoryPin) verify() error {
 	return p.verifyAlongside(nil)
 }
+func (p *directoryPin) verifyLeaf() error {
+	if p == nil || len(p.nodes) == 0 {
+		return ErrUnsafePath
+	}
+	return p.verifyNodes(len(p.nodes)-1, nil)
+}
 func (p *directoryPin) verifyAlongside(previous *directoryPin) error {
 	if p == nil || len(p.nodes) == 0 {
 		return ErrUnsafePath
 	}
-	for i, node := range p.nodes {
+	return p.verifyNodes(0, previous)
+}
+func (p *directoryPin) verifyNodes(start int, previous *directoryPin) error {
+	for i := start; i < len(p.nodes); i++ {
+		node := p.nodes[i]
 		initial, ok := node.identity.Sys().(*syscall.Stat_t)
 		var held, current syscall.Stat_t
 		if !ok || syscall.Fstat(int(node.file.Fd()), &held) != nil || held.Mode&syscall.S_IFMT != syscall.S_IFDIR ||

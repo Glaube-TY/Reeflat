@@ -82,22 +82,25 @@ func validateFileState(token *string, moduleKey string) error {
 	return nil
 }
 
-func (c fileControl) value() map[string]any {
-	value := map[string]any{
-		"moduleKey": c.ModuleKey, "fileId": c.FileID, "versionId": c.VersionID, "objectId": c.ObjectID,
-		"requestId": c.RequestID, "expectedRevision": c.ExpectedRevision, "contentHash": c.ContentHash,
-		"size": c.Size, "fileExtension": c.Extension, "mime": nil, "contentDeleted": c.ContentDeleted, "expectedState": nil,
-	}
-	if c.RelativePath != "" {
-		value["path"] = c.RelativePath
-	}
+func (c fileControl) value() contract.OrderedObject {
+	var mime, expected any
 	if c.MIME != nil {
-		value["mime"] = *c.MIME
+		mime = *c.MIME
 	}
 	if c.ExpectedState != nil {
-		value["expectedState"] = *c.ExpectedState
+		expected = *c.ExpectedState
 	}
-	return value
+	fields := contract.OrderedObject{
+		{"contentDeleted", c.ContentDeleted}, {"contentHash", c.ContentHash},
+		{"expectedRevision", c.ExpectedRevision}, {"expectedState", expected},
+		{"fileExtension", c.Extension}, {"fileId", c.FileID}, {"mime", mime},
+		{"moduleKey", c.ModuleKey}, {"objectId", c.ObjectID}, {"path", c.RelativePath},
+		{"requestId", c.RequestID}, {"size", c.Size}, {"versionId", c.VersionID},
+	}
+	if c.RelativePath == "" {
+		fields = append(fields[:9], fields[10:]...)
+	}
+	return fields
 }
 
 func (c fileControl) digest() (string, error) {

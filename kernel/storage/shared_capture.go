@@ -13,7 +13,7 @@ import (
 type sharedRowAdapter struct {
 	plan                        *RowPlan
 	wireType, table, primaryKey string
-	columns                     []rowColumn
+	columns, ordered            []rowColumn
 	selectByIDSQL               string
 }
 
@@ -24,6 +24,10 @@ func (adapter sharedRowAdapter) withLookup() sharedRowAdapter {
 	for i, column := range adapter.columns {
 		columns[i] = quoteSQL(column.name)
 	}
+	adapter.ordered = append([]rowColumn(nil), adapter.columns...)
+	sort.Slice(adapter.ordered, func(i, j int) bool {
+		return contract.CanonicalKeyLess(adapter.ordered[i].field, adapter.ordered[j].field)
+	})
 	adapter.selectByIDSQL = "SELECT " + strings.Join(columns, ",") + " FROM " + adapter.source() + " WHERE " + quoteSQL(adapter.primaryKey) + "=? LIMIT 1"
 	return adapter
 }
@@ -122,9 +126,17 @@ func (adapter sharedRowAdapter) captureRows(ctx context.Context, db sqlQueryer) 
 }
 
 func (adapter sharedRowAdapter) mutation(row map[string]any) (contract.Mutation, error) {
-	payload, err := encodeRowColumns(adapter.columns, row)
-	if err != nil {
-		return contract.Mutation{}, err
+	if len(adapter.ordered) == 0 || len(row) != len(adapter.ordered) {
+		return contract.Mutation{}, ErrTypedRow
+	}
+	payload := make(contract.OrderedObject, len(adapter.ordered))
+	for i, column := range adapter.ordered {
+		raw, ok := row[column.name]
+		value, err := column.encode(raw)
+		if !ok || err != nil {
+			return contract.Mutation{}, ErrTypedRow
+		}
+		payload[i].Key, payload[i].Value = column.field, value
 	}
 	id, ok := row[adapter.primaryKey].(string)
 	if !ok {
@@ -134,7 +146,7 @@ func (adapter sharedRowAdapter) mutation(row map[string]any) (contract.Mutation,
 	if row["deleted_at"] != nil {
 		operation = "delete"
 	}
-	return contract.NewMutation(adapter.wireType, id, operation, payload)
+	return contract.NewOrderedMutation(adapter.wireType, id, operation, payload)
 }
 
 // Decode the same declared columns used by capture; row and graph validators retain the storage constraints.

@@ -36,9 +36,6 @@ func (r *Root) groupLimit(files bool) int {
 	if n == 0 {
 		n = 8
 	}
-	if runtime.GOOS == "android" {
-		return min(4, n)
-	}
 	if files && runtime.GOOS == "windows" {
 		return min(2, n)
 	}
@@ -170,7 +167,10 @@ func (control *syncGroupControl) observe(ctx context.Context, elapsed time.Durat
 		if n <= 1 {
 			return
 		}
-		limit := int64(n / 2)
+		limit := int64(n - 1)
+		if elapsed > 150*time.Millisecond {
+			limit = int64(n / 2)
+		}
 		if current := control.limit.Load(); current == 0 || limit < current {
 			control.limit.Store(limit)
 			syncv1.Count(ctx, "group.shrink", 1)
@@ -188,7 +188,7 @@ func (control *syncGroupControl) observe(ctx context.Context, elapsed time.Durat
 	control.quick++
 	if control.quick == 4 {
 		control.quick = 0
-		if limit >= 4 {
+		if limit >= 7 {
 			control.limit.Store(0)
 		} else {
 			control.limit.Store(int64(limit + 1))

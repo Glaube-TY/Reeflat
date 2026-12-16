@@ -26,10 +26,24 @@ type Mutation struct {
 }
 
 func NewMutation(entityType, entityID, operation string, payload map[string]any) (Mutation, error) {
+	if payload == nil {
+		return Mutation{}, ErrSharedContract
+	}
+	return freezeMutation(entityType, entityID, operation, payload)
+}
+
+func NewOrderedMutation(entityType, entityID, operation string, payload OrderedObject) (Mutation, error) {
+	if payload == nil {
+		return Mutation{}, ErrSharedContract
+	}
+	return freezeMutation(entityType, entityID, operation, payload)
+}
+
+func freezeMutation(entityType, entityID, operation string, payload any) (Mutation, error) {
 	trimmed := strings.TrimFunc(entityID, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
 	if !wireTypePattern.MatchString(entityType) || !utf8.ValidString(entityID) ||
 		entityID == "" || entityID != trimmed || len(utf16.Encode([]rune(entityID))) > 512 ||
-		(operation != "upsert" && operation != "delete") || payload == nil {
+		(operation != "upsert" && operation != "delete") {
 		return Mutation{}, ErrSharedContract
 	}
 	var canonical bytes.Buffer

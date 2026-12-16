@@ -20,6 +20,24 @@ func CanonicalJSON(value any) ([]byte, error) {
 	return out.Bytes(), err
 }
 
+type OrderedObject []struct {
+	Key   string
+	Value any
+}
+
+func CanonicalKeyLess(a, b string) bool {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] == b[i] {
+			continue
+		}
+		if a[i] < utf8.RuneSelf || b[i] < utf8.RuneSelf {
+			return a[i] < b[i]
+		}
+		return slicesLess(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+	}
+	return len(a) < len(b)
+}
+
 func appendCanonical(out *bytes.Buffer, value any, depth int) error {
 	if depth > 128 {
 		return errors.New("canonical JSON depth exceeded")
@@ -76,27 +94,30 @@ func appendCanonical(out *bytes.Buffer, value any, depth int) error {
 			}
 		}
 		out.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(v))
-		allASCII := true
-		for key := range v {
-			keys = append(keys, key)
-			if allASCII {
-				for i := 0; i < len(key); i++ {
-					if key[i] >= utf8.RuneSelf {
-						allASCII = false
-						break
-					}
+	case OrderedObject:
+		out.WriteByte('{')
+		for i, field := range v {
+			if i > 0 {
+				if !CanonicalKeyLess(v[i-1].Key, field.Key) {
+					return errors.New("invalid canonical field order")
 				}
+				out.WriteByte(',')
+			}
+			if err := appendString(out, field.Key); err != nil {
+				return err
+			}
+			out.WriteByte(':')
+			if err := appendCanonical(out, field.Value, depth+1); err != nil {
+				return err
 			}
 		}
-		if allASCII {
-			sort.Strings(keys)
-		} else {
-			sort.Slice(keys, func(i, j int) bool {
-				return slicesLess(utf16.Encode([]rune(keys[i])), utf16.Encode([]rune(keys[j])))
-			})
+		out.WriteByte('}')
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
 		}
+		sort.Slice(keys, func(i, j int) bool { return CanonicalKeyLess(keys[i], keys[j]) })
 		out.WriteByte('{')
 		for i, key := range keys {
 			if i != 0 {

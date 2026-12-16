@@ -70,7 +70,13 @@ func graphValue(ctx context.Context, tx stateReader, key string, target any) (bo
 }
 
 func saveGraphValue(ctx context.Context, tx *sql.Tx, key string, value any) error {
-	body, err := json.Marshal(value)
+	var body []byte
+	var err error
+	if record, ok := value.(transactionRecord); ok {
+		body, err = marshalSyncValue(record)
+	} else {
+		body, err = json.Marshal(value)
+	}
 	if err != nil {
 		return err
 	}

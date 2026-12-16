@@ -4,9 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"maps"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -154,6 +158,93 @@ func readSyncEntity(ctx context.Context, db stateReader, key syncv1.EntityKey) (
 
 const writeSyncClockSQL = "INSERT INTO sync_entity_clock(domain,type,entity_id,revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,type,entity_id) DO UPDATE SET revision=excluded.revision,deleted=excluded.deleted,tombstone_stamp=excluded.tombstone_stamp,fields=excluded.fields,opaque=excluded.opaque,blobs=excluded.blobs,conflicts=excluded.conflicts"
 
+var syncEncoding = jsonv2.WithMarshalers(jsonv2.JoinMarshalers(
+	jsonv2.MarshalToFunc(writeSyncFields[syncv1.Field]),
+	jsonv2.MarshalToFunc(writeSyncFields[syncv1.FieldChange]),
+))
+
+func marshalSyncValue(value any) ([]byte, error) {
+	return jsonv2.Marshal(value, json.DefaultOptionsV1(), syncEncoding)
+}
+
+func appendFieldClock(dst []byte, clock syncv1.TimeStamp, writer *string) ([]byte, error) {
+	if clock.Millis < 0 {
+		return nil, ErrIncompatible
+	}
+	dst = append(dst, '[', '"')
+	dst = strconv.AppendInt(dst, int64(clock.Millis), 10)
+	dst = append(dst, '"', ',')
+	dst = strconv.AppendUint(dst, uint64(clock.Logical), 10)
+	if writer != nil {
+		dst = append(dst, ',')
+		before := len(dst)
+		quoted, err := jsontext.AppendQuote(dst, *writer)
+		if err != nil {
+			encoded, err := json.Marshal(*writer)
+			if err != nil {
+				return nil, err
+			}
+			quoted = append(dst[:before], encoded...)
+		}
+		dst = quoted
+	}
+	return append(dst, ']'), nil
+}
+
+func writeSyncFields[T syncv1.Field | syncv1.FieldChange](enc *jsontext.Encoder, fields map[string]T) error {
+	if fields == nil {
+		return enc.WriteToken(jsontext.Null)
+	}
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	scratch := enc.AvailableBuffer()
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if err := enc.WriteToken(jsontext.String(name)); err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		var clock syncv1.TimeStamp
+		var writer *string
+		var base *syncv1.Stamp
+		switch field := any(fields[name]).(type) {
+		case syncv1.Field:
+			raw, clock, writer = field.Value, field.Clock.TimeStamp, &field.Clock.Writer
+		case syncv1.FieldChange:
+			raw, clock, base = field.Value, field.Clock, field.Base
+		}
+		body := append(scratch[:0], `{"value":`...)
+		if raw == nil {
+			body = append(body, "null"...)
+		} else if !json.Valid(raw) {
+			return ErrIncompatible
+		} else {
+			body = append(body, raw...)
+		}
+		if writer == nil {
+			body = append(body, `,"base":`...)
+			if base == nil {
+				body = append(body, "null"...)
+			} else {
+				var err error
+				body, err = appendFieldClock(body, base.TimeStamp, &base.Writer)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		body, err := appendFieldClock(append(body, `,"clock":`...), clock, writer)
+		if err != nil {
+			return err
+		}
+		scratch = append(body, '}')
+		if err := enc.WriteValue(scratch); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
+}
+
 func writeSyncEntity(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) error {
 	var tombstone []byte
 	var err error
@@ -163,7 +254,7 @@ func writeSyncEntity(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) erro
 			return err
 		}
 	}
-	fields, err := json.Marshal(entity.Fields)
+	fields, err := marshalSyncValue(entity.Fields)
 	if err != nil {
 		return err
 	}

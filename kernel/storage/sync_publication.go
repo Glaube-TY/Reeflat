@@ -81,7 +81,7 @@ func (r *Root) queuePublication(ctx context.Context, tx *sql.Tx, epoch string, b
 		queue.Units = append(queue.Units, entry.Units...)
 		queue.Items = append(queue.Items, publicationItem{entry.Seq, entry.WriterID, entry.RequestID, len(queue.Units), targets})
 	}
-	raw, err := json.Marshal(queue)
+	raw, err := marshalSyncValue(queue)
 	if err != nil {
 		return err
 	}
@@ -189,6 +189,9 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 		}
 	}
 	if err = requireOne(tx.ExecContext(ctx, "UPDATE sync_cursor SET last_applied_seq=?,pending_entry=NULL,last_confirmed_at=? WHERE space_id=? AND epoch=? AND last_applied_seq=? AND pending_entry=?", after, time.Now().UnixMilli(), r.spaceID, epoch, before, pending)); err != nil {
+		return err
+	}
+	if err := r.guardState(ctx, tx); err != nil {
 		return err
 	}
 	if err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {

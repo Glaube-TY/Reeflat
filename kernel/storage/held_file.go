@@ -40,10 +40,14 @@ func validFileLeaf(name string) bool {
 }
 
 func (p *directoryPin) openFile(leaf string, create, movable bool) (*heldFile, error) {
+	return p.openRelative(leaf, create, movable, p.verify)
+}
+
+func (p *directoryPin) openRelative(leaf string, create, movable bool, verifyParent func() error) (*heldFile, error) {
 	if !validFileLeaf(leaf) {
 		return nil, ErrUnsafePath
 	}
-	if err := p.verify(); err != nil {
+	if err := verifyParent(); err != nil {
 		return nil, err
 	}
 	file, err := openHeldFile(p, leaf, create, movable)
@@ -72,6 +76,9 @@ func (f *heldFile) verifiedIdentity() (os.FileInfo, error) {
 	if err := f.parent.verify(); err != nil {
 		return nil, err
 	}
+	return f.identityAfterParent()
+}
+func (f *heldFile) identityAfterParent() (os.FileInfo, error) {
 	held, err := f.singleFileInfo()
 	if err != nil {
 		return nil, err

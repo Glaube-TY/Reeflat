@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 
@@ -33,6 +34,7 @@ type fileMaterialization struct {
 	initialLocation string
 	group           *presentationGroup
 	syncedStage     *heldFile
+	visible         *fileControl
 	parent          string
 }
 
@@ -48,6 +50,9 @@ func (w *fileMaterialization) leaf(control *fileControl) string {
 func (w *fileMaterialization) check() error {
 	if err := w.ctx.Err(); err != nil {
 		return err
+	}
+	if w.group != nil && w.session.selection == nil && w.session.recordParent == nil {
+		return w.session.projectionAdmission(true)
 	}
 	return w.authority.check(w.ctx)
 }
@@ -70,7 +75,11 @@ func (w *fileMaterialization) openAfterCheck(leaf string) (*presentedFile, error
 	if err := w.session.checkAdmission(); err != nil {
 		return nil, err
 	}
-	handle, err := w.directory.openFile(leaf, false, true)
+	verifyParent := w.directory.verify
+	if w.group != nil {
+		verifyParent = w.directory.verifyLeaf
+	}
+	handle, err := w.directory.openRelative(leaf, false, true, verifyParent)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -109,6 +118,9 @@ func (w *fileMaterialization) inspectAfterCheck(control *fileControl) (matches, 
 	return w.inspectFile(control)
 }
 func (w *fileMaterialization) inspectFile(control *fileControl) (matches, missing bool, resultErr error) {
+	if verified, err := w.verifiedVisible(control); verified || err != nil {
+		return verified, false, err
+	}
 	file, err := w.openAfterCheck(w.leaf(control))
 	if err != nil {
 		return false, false, err
@@ -200,7 +212,7 @@ func (w *fileMaterialization) synchronize() error {
 		return err
 	}
 	if w.group != nil {
-		if err := w.directory.verify(); err != nil {
+		if err := w.directory.verifyLeaf(); err != nil {
 			return err
 		}
 		w.group.parents[w.parent] = w.directory
@@ -240,9 +252,30 @@ func (w *fileMaterialization) discardPrivate(target *fileControl) (resultErr err
 	}
 	return file.handle.discard()
 }
+func (w *fileMaterialization) verifiedVisible(control *fileControl) (bool, error) {
+	if w.visible == nil || w.visible.FileID != control.FileID || w.visible.VersionID != control.VersionID || w.visible.ContentHash != control.ContentHash || w.leaf(w.visible) != w.leaf(control) {
+		return false, nil
+	}
+	if err := w.check(); err != nil {
+		return false, err
+	}
+	held := w.syncedStage
+	if err := held.parent.verifyLeaf(); err != nil {
+		return false, err
+	}
+	current, err := held.identityAfterParent()
+	if err != nil || !os.SameFile(held.identity, current) || current.Size() != control.Size || !current.ModTime().Equal(held.identity.ModTime()) {
+		return false, errors.Join(ErrExternal, err)
+	}
+	return reflect.DeepEqual(held.identity.Sys(), current.Sys()), nil
+}
+
 func (w *fileMaterialization) flushVisible(control *fileControl) (resultErr error) {
 	if control == nil || control.ContentDeleted {
 		return nil
+	}
+	if verified, err := w.verifiedVisible(control); verified || err != nil {
+		return err
 	}
 	file, err := w.open(w.leaf(control))
 	if err != nil {
@@ -382,6 +415,10 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 		return err
 	}
 	if staged != nil {
+		if w.group != nil && matchesPresentation(staged, target) {
+			w.syncedStage = staged.handle
+			return nil
+		}
 		defer func() { resultErr = errors.Join(resultErr, staged.handle.close()) }()
 		if !matchesPresentation(staged, target) {
 			return ErrExternal
@@ -400,9 +437,17 @@ func (w *fileMaterialization) stageBytes(target *fileControl, content []byte) (r
 	if err := output.writeAfterCreate(content); err != nil {
 		return err
 	}
+	if w.group != nil {
+		w.syncedStage = output
+		return nil
+	}
 	if err := pinnedSync(w.ctx, "file.sync", output.synchronize); err != nil {
 		return err
 	}
+	return w.promoteStage(target, output)
+}
+
+func (w *fileMaterialization) promoteStage(target *fileControl, output *heldFile) error {
 	if err := w.fail("projection-private"); err != nil {
 		return err
 	}
@@ -477,6 +522,15 @@ func (w *fileMaterialization) publish(target *fileControl) (resultErr error) {
 		return err
 	}
 	if moved {
+		if held := w.syncedStage; held != nil {
+			held.path = staged.handle.path
+			current, err := held.verifiedIdentity()
+			if err != nil || !os.SameFile(held.identity, current) || current.Size() != target.Size || !held.identity.ModTime().Equal(current.ModTime()) {
+				return errors.Join(ErrExternal, err)
+			}
+			held.identity = current
+			w.visible = target
+		}
 		return nil
 	}
 	collision, err := w.open(w.leaf(target))
@@ -565,8 +619,10 @@ func (w *fileMaterialization) current(desired fileControl) error {
 	if err := w.check(); err != nil {
 		return err
 	}
-	if err := w.session.root.guardState(w.ctx, w.session.root.db["state"]); err != nil {
-		return err
+	if w.group == nil {
+		if err := w.session.root.guardState(w.ctx, w.session.root.db["state"]); err != nil {
+			return err
+		}
 	}
 	latest, err := w.session.root.managedFileRecord(w.ctx, w.session.root.db["state"], desired.ModuleKey, "f.file_id=? AND v.revision=f.revision", desired.FileID)
 	if err != nil || latest.control.VersionID != desired.VersionID {

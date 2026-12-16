@@ -14,11 +14,12 @@ type presentationJob struct {
 }
 
 type presentationGroup struct {
-	initial projectionBatch
-	files   []presentationJob
-	parents map[string]*directoryPin
-	paths   map[string]bool
-	changes []projectionChange
+	revision uint64
+	initial  projectionBatch
+	files    []presentationJob
+	parents  map[string]*directoryPin
+	paths    map[string]bool
+	changes  []projectionChange
 }
 
 func (g *presentationGroup) close() error {
@@ -32,17 +33,89 @@ func (g *presentationGroup) close() error {
 	return err
 }
 
-func (g *presentationGroup) barrier(ctx context.Context, r *Root, checkpoint string) error {
+func (g *presentationGroup) guard(ctx context.Context, r *Root) error {
+	if r.closed.Load() || r.coreRevision.Load() != g.revision {
+		return ErrForbidden
+	}
+	if err := r.guardState(ctx, r.db["state"]); err != nil {
+		return err
+	}
+	for _, name := range []string{"core", "runtime"} {
+		if err := r.checkPinnedStore(ctx, name); err != nil {
+			return err
+		}
+	}
+	if r.coreRevision.Load() != g.revision {
+		return ErrForbidden
+	}
 	var previous *directoryPin
 	for _, job := range g.files {
+		if err := job.work.check(); err != nil {
+			return err
+		}
 		parent := job.work.directory
 		if err := parent.verifyAlongside(previous); err != nil {
 			return err
 		}
 		previous = parent
 	}
+	return nil
+}
+
+func (g *presentationGroup) flushStages(ctx context.Context, r *Root) error {
+	if err := pinnedSync(ctx, "file.batch", func() error {
+		for _, job := range g.files {
+			if err := job.work.session.checkAdmission(); err != nil {
+				return err
+			}
+			if err := syncv1.Timed(ctx, "file.sync", job.work.syncedStage.synchronize); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := g.guard(ctx, r); err != nil {
+		return err
+	}
+	for _, job := range g.files {
+		if err := job.work.syncedStage.verify(); err != nil {
+			return err
+		}
+	}
+	for _, job := range g.files {
+		w := job.work
+		staged := w.syncedStage
+		w.syncedStage = nil
+		var err error
+		if staged.created {
+			err = w.promoteStage(&job.target, staged)
+		}
+		if w.syncedStage == nil {
+			err = errors.Join(err, staged.close())
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *presentationGroup) barrier(ctx context.Context, r *Root, checkpoint string) error {
+	if len(g.parents) == 0 && len(g.changes) == 0 {
+		return r.fileWriteCheckpoint(ctx, checkpoint)
+	}
+	if len(g.parents) == 0 {
+		if err := g.guard(ctx, r); err != nil {
+			return err
+		}
+	}
 	for _, parent := range g.parents {
 		if err := pinnedSync(ctx, "directory.sync", parent.synchronize); err != nil {
+			return err
+		}
+		if err := g.guard(ctx, r); err != nil {
 			return err
 		}
 	}
@@ -58,6 +131,7 @@ func (g *presentationGroup) publish(ctx context.Context, r *Root) error {
 	if len(g.files) == 0 {
 		return nil
 	}
+	g.revision = r.coreRevision.Load()
 	if err := g.barrier(ctx, r, "sync-preparing"); err != nil {
 		return err
 	}
@@ -68,6 +142,9 @@ func (g *presentationGroup) publish(ctx context.Context, r *Root) error {
 		if err := job.work.stageBytes(&job.target, job.content); err != nil {
 			return err
 		}
+	}
+	if err := g.flushStages(ctx, r); err != nil {
+		return err
 	}
 	if err := g.barrier(ctx, r, "sync-staging"); err != nil {
 		return err
@@ -104,6 +181,9 @@ func (g *presentationGroup) publish(ctx context.Context, r *Root) error {
 		final[projectionKey{job.work.session.owner, job.target.FileID}] = nil
 	}
 	if err := r.readProjections(ctx, final); err != nil {
+		return err
+	}
+	if err := g.guard(ctx, r); err != nil {
 		return err
 	}
 	for _, job := range g.files {

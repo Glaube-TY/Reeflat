@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -19,7 +20,7 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 	if !vfs.SupportsFileLocking || !vfs.SupportsSharedMemory {
 		return nil, ErrIncompatible
 	}
-	return openSyncStore(name, uri, func(connection *sqlite3.Conn) error {
+	return openSyncStore(name, uri, func(connection *sqlite3.Conn, managed *syncConnection) error {
 		if name == "core" {
 			r.coreRevision.Add(1)
 			connection.PreUpdateHook(func(change sqlite3.PreUpdateData) {
@@ -130,31 +131,46 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 		if !ok {
 			return ErrIncompatible
 		}
+		unchanged := func() bool {
+			relative := r.storeFile(name)
+			opened, openErr := physical.Stat()
+			current, pathErr := r.dir.Lstat(relative)
+			if openErr != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+				return false
+			}
+			file, err := r.dir.Open(relative)
+			if err != nil {
+				return false
+			}
+			held, statErr := file.Stat()
+			if statErr == nil {
+				statErr = checkLinkCount(file, held)
+			}
+			closeErr := file.Close()
+			return statErr == nil && closeErr == nil && os.SameFile(opened, held)
+		}
+		if managed != nil {
+			managed.unchanged = unchanged
+		}
 		return connection.CreateFunction("reeflat_root_file_unchanged", 0, sqlite3.DIRECTONLY,
 			func(ctx sqlite3.Context, _ ...sqlite3.Value) {
-				relative := r.storeFile(name)
-				if err := r.verifyDirectoryPins(); err != nil {
-					ctx.ResultBool(false)
-					return
-				}
-				opened, openErr := physical.Stat()
-				current, pathErr := r.dir.Lstat(relative)
-				if openErr != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) {
-					ctx.ResultBool(false)
-					return
-				}
-				file, err := r.dir.Open(relative)
-				if err != nil {
-					ctx.ResultBool(false)
-					return
-				}
-				held, statErr := file.Stat()
-				if statErr == nil {
-					statErr = checkLinkCount(file, held)
-				}
-				closeErr := file.Close()
-				ctx.ResultBool(statErr == nil && closeErr == nil && os.SameFile(opened, held))
+				ctx.ResultBool(r.verifyDirectoryPins() == nil && unchanged())
 			})
+	})
+}
+
+func (r *Root) checkPinnedStore(ctx context.Context, name string) error {
+	conn, err := r.db[name].Conn(ctx)
+	if err != nil {
+		return errors.Join(ErrIncompatible, err)
+	}
+	defer conn.Close()
+	return conn.Raw(func(raw any) error {
+		managed, ok := raw.(*syncConnection)
+		if !ok || managed.unchanged == nil || !managed.unchanged() {
+			return ErrIncompatible
+		}
+		return nil
 	})
 }
 
