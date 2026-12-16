@@ -8,8 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"strconv"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -41,7 +44,12 @@ func (r *Root) coldBatch(ctx context.Context, epoch string, domains map[string]i
 		}
 		if n == 0 {
 			n = 1
-			group.files = hasSyncFileChanges(page[0].entry.Units)
+			for _, change := range page[0].entry.Units[0].Original.Changes {
+				if change.Wire() == "platform:managed-file" {
+					group.files = true
+					break
+				}
+			}
 		}
 		stage := syncv1.Measure(ctx, "cold.immutable")
 		err := r.stageObjects(ctx, n, group.files, func(work context.Context, i int) error { return r.stageSyncCommitted(work, epoch, page[i].entry.Units) })
@@ -57,6 +65,56 @@ func (r *Root) coldBatch(ctx context.Context, epoch string, domains map[string]i
 		}
 		page = page[n:]
 	}
+	return nil
+}
+
+var coldClocks = jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, stamp *syncv1.TimeStamp) error {
+	begin, err := d.ReadToken()
+	if err != nil || begin.Kind() != '[' {
+		return ErrIncompatible
+	}
+	millis, err := d.ReadToken()
+	if err != nil || millis.Kind() != '"' {
+		return ErrIncompatible
+	}
+	stamp.Millis, err = syncv1.ParseSequence(millis.String())
+	if err != nil {
+		return err
+	}
+	logical, err := d.ReadToken()
+	if err != nil || logical.Kind() != '0' {
+		return ErrIncompatible
+	}
+	n, err := strconv.ParseUint(logical.String(), 10, 16)
+	if err != nil {
+		return err
+	}
+	stamp.Logical = uint16(n)
+	end, err := d.ReadToken()
+	if err != nil || end.Kind() != ']' {
+		return ErrIncompatible
+	}
+	return nil
+}))
+
+func decodeColdOriginal(body []byte, entry *syncv1.Entry) error {
+	var wire struct {
+		Seq       syncv1.Sequence `json:"seq"`
+		WriterID  string          `json:"writerId"`
+		RequestID string          `json:"requestId"`
+		Units     []struct {
+			Original       *syncv1.Unit           `json:"original"`
+			WorkspaceClear *syncv1.WorkspaceClear `json:"workspaceClear"`
+		} `json:"units"`
+	}
+	if err := jsonv2.Unmarshal(body, &wire, coldClocks); err != nil || len(wire.Units) != 1 {
+		return ErrIncompatible
+	}
+	u := wire.Units[0]
+	if u.WorkspaceClear != nil && u.WorkspaceClear.Stamp.Writer != wire.WriterID {
+		return ErrIncompatible
+	}
+	*entry = syncv1.Entry{Seq: wire.Seq, WriterID: wire.WriterID, RequestID: wire.RequestID, Units: []syncv1.CommittedUnit{{Original: u.Original}}}
 	return nil
 }
 
@@ -115,8 +173,41 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 		}
 	}
 	var page SyncPage
+	var group syncGroup
+	var objects []coldObject
 	var history []byte
 	total = 0
+	flush := func() error {
+		if len(page) == 0 {
+			return nil
+		}
+		defer syncv1.Measure(ctx, "cold.derive")()
+		if group.count > 0 {
+			applied, err := r.applyColdCreations(ctx, cut.Epoch, page, objects)
+			if err != nil {
+				return err
+			}
+			if applied {
+				page, objects, group, total = nil, nil, syncGroup{}, 0
+				return nil
+			}
+			for _, object := range objects {
+				if err := r.coldObjects(ctx, bytes.NewReader(object.content), []syncv1.BlobRef{object.ref}); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := r.dir.Lstat(syncBlobDirectory + "/durable"); err == nil {
+			if err := r.synchronizeDirectory(syncBlobDirectory + "/durable"); err != nil {
+				return err
+			}
+		}
+		if err := r.coldBatch(ctx, cut.Epoch, domains, page); err != nil {
+			return err
+		}
+		page, objects, group, total = nil, nil, syncGroup{}, 0
+		return nil
+	}
 	for seq := cut.FloorSeq + 1; seq <= cut.LatestSeq; seq++ {
 		proof, err := readColdFrame(content, 1024)
 		if err != nil {
@@ -135,30 +226,43 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 		if err != nil {
 			return err
 		}
-		if err := syncv1.Timed(ctx, "cold.decode", func() error { return json.Unmarshal(body, &entry) }); err != nil || entry.Seq != seq || entry.WriterID != author.Writer || !contract.IsID(entry.RequestID) || len(entry.Units) != 1 {
+		if err := syncv1.Timed(ctx, "cold.decode", func() error { return decodeColdOriginal(body, &entry) }); err != nil || entry.Seq != seq || entry.WriterID != author.Writer || !contract.IsID(entry.RequestID) || len(entry.Units) != 1 {
 			return ErrIncompatible
 		}
 		unit := entry.Units[0]
 		if unit.Original == nil || unit.Original.Transaction == nil || !bytes.Equal(unit.Original.Transaction.PublicKey, author.Key) || syncUnitUnavailable(unit, domains, nil) || !r.projectionAvailable(transactionOwner(*unit.Original)) {
 			return ErrForbidden
 		}
-		if err := r.coldObjects(ctx, content, syncEntryBlobs(entry)); err != nil {
-			return err
+		refs := syncEntryBlobs(entry)
+		object, direct := coldObjectFor(unit.Original, refs)
+		direct = direct && r.coldCreation(unit.Original)
+		if len(page) > 0 && (direct != (group.count > 0) || total+len(body) > 4<<20 || len(page) >= 128) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if direct && !r.includeBoundedUnit(&group, unit.Original, domains, 128) {
+			if err := flush(); err != nil {
+				return err
+			}
+			direct = r.includeBoundedUnit(&group, unit.Original, domains, 128)
+		}
+		if !direct {
+			if err := r.coldObjects(ctx, content, refs); err != nil {
+				return err
+			}
+		} else if object.name != "" {
+			object.content = make([]byte, int(object.ref.Bytes))
+			if _, err := io.ReadFull(content, object.content); err != nil || digest(object.content) != object.ref.SHA256 {
+				return ErrIncompatible
+			}
+			objects = append(objects, object)
 		}
 		page = append(page, syncInput{entry, body})
 		total += len(body)
-		if total >= 4<<20 || len(page) >= 128 || seq == cut.LatestSeq {
-			if _, err := r.dir.Lstat(syncBlobDirectory + "/durable"); err == nil {
-				if err := r.synchronizeDirectory(syncBlobDirectory + "/durable"); err != nil {
-					return err
-				}
-			}
-			if err := syncv1.Timed(ctx, "cold.derive", func() error { return r.coldBatch(ctx, cut.Epoch, domains, page) }); err != nil {
-				return err
-			}
-			page = nil
-			total = 0
-		}
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	if hex.EncodeToString(history) != cut.History {
 		return ErrForbidden

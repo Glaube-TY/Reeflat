@@ -471,6 +471,10 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 	if err != nil {
 		return err
 	}
+	return r.installSyncRow(ctx, tx, tx, adapter, entity, baseline, peer, written, current)
+}
+
+func (r *Root) installSyncRow(ctx context.Context, tx *sql.Tx, writer stateWriter, adapter sharedRowAdapter, entity syncv1.Entity, baseline bool, peer syncv1.Peer, written projectionRows, current *contract.Mutation) error {
 	var prior map[string]any
 	if current != nil {
 		prior = current.Payload()
@@ -622,7 +626,7 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 				return ErrTypedRow
 			}
 		}
-		if err := adapter.plan.save(ctx, tx, row, revision); err != nil {
+		if err := adapter.plan.save(ctx, writer, row, revision); err != nil {
 			return err
 		}
 		if written != nil {
@@ -643,7 +647,7 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 			updates = append(updates, name+"=excluded."+name)
 		}
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO "+quoteSQL(adapter.table)+"("+strings.Join(columns, ",")+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",")+") ON CONFLICT("+quoteSQL(adapter.primaryKey)+") DO UPDATE SET "+strings.Join(updates, ","), values...)
+	_, err := writer.ExecContext(ctx, "INSERT INTO "+quoteSQL(adapter.table)+"("+strings.Join(columns, ",")+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",")+") ON CONFLICT("+quoteSQL(adapter.primaryKey)+") DO UPDATE SET "+strings.Join(updates, ","), values...)
 	return dataConstraint(err)
 }
 

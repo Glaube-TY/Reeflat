@@ -69,7 +69,7 @@ func graphValue(ctx context.Context, tx stateReader, key string, target any) (bo
 	return true, json.Unmarshal([]byte(source), target)
 }
 
-func saveGraphValue(ctx context.Context, tx *sql.Tx, key string, value any) error {
+func saveGraphValue(ctx context.Context, tx stateWriter, key string, value any) error {
 	var body []byte
 	var err error
 	if record, ok := value.(transactionRecord); ok {

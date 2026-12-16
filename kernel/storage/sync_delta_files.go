@@ -25,18 +25,10 @@ func (r *Root) stageSyncFileObjects(ctx context.Context, batch syncv1.Batch) err
 			if change.Wire() != "platform:file-object" || len(change.Blobs) == 0 {
 				continue
 			}
-			var relative string
-			if err := json.Unmarshal(change.Fields["relativePath"].Value, &relative); err != nil {
-				return ErrTypedRow
-			}
-			if !validSyncObjectPath(relative, change.ID) {
-				return ErrForbidden
-			}
 			ref := change.Blobs[0]
-			var contentHash string
-			var size int64
-			if json.Unmarshal(change.Fields["contentHash"].Value, &contentHash) != nil || contentHash != ref.SHA256 || json.Unmarshal(change.Fields["size"].Value, &size) != nil || size != int64(ref.Bytes) {
-				return ErrTypedRow
+			relative, err := syncObjectLocation(change)
+			if err != nil {
+				return err
 			}
 			source := syncBlobDirectory + "/durable/" + ref.SHA256
 			if err := r.check(source, true); err != nil {
@@ -57,6 +49,22 @@ func (r *Root) stageSyncFileObjects(ctx context.Context, batch syncv1.Batch) err
 		}
 	}
 	return nil
+}
+
+func syncObjectLocation(change syncv1.Change) (string, error) {
+	var relative, contentHash string
+	var size int64
+	if json.Unmarshal(change.Fields["relativePath"].Value, &relative) != nil {
+		return "", ErrTypedRow
+	}
+	if !validSyncObjectPath(relative, change.ID) {
+		return "", ErrForbidden
+	}
+	ref := change.Blobs[0]
+	if json.Unmarshal(change.Fields["contentHash"].Value, &contentHash) != nil || contentHash != ref.SHA256 || json.Unmarshal(change.Fields["size"].Value, &size) != nil || size != int64(ref.Bytes) {
+		return "", ErrTypedRow
+	}
+	return relative, nil
 }
 
 func validSyncObjectPath(relative, objectID string) bool {

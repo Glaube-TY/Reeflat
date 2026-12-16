@@ -245,7 +245,7 @@ func writeSyncFields[T syncv1.Field | syncv1.FieldChange](enc *jsontext.Encoder,
 	return enc.WriteToken(jsontext.EndObject)
 }
 
-func writeSyncEntity(ctx context.Context, tx *sql.Tx, entity syncv1.Entity) error {
+func writeSyncEntity(ctx context.Context, tx stateWriter, entity syncv1.Entity) error {
 	var tombstone []byte
 	var err error
 	if entity.Tombstone != nil {

@@ -57,6 +57,9 @@ func (op *ProjectionOperation) Depend(write bool, name string, parts ...string) 
 }
 
 func (op *ProjectionOperation) Record(ctx context.Context, kind, id string) (map[string]any, error) {
+	if coldFuture(ctx, id) {
+		return nil, ErrConflict
+	}
 	record, err := op.written.read(ctx, op.root, op.tx, op.Owner+":"+kind, id)
 	if err != nil || record == nil {
 		return nil, errors.Join(ErrNotFound, err)
@@ -71,12 +74,18 @@ type ProjectionFile struct {
 }
 
 func (op *ProjectionOperation) Path(ctx context.Context, id string) (string, error) {
+	if coldFuture(ctx, id) {
+		return "", ErrConflict
+	}
 	var path string
 	err := op.tx.QueryRowContext(ctx, "SELECT coalesce(logical_path,'') FROM managed_files WHERE module_key=? AND file_id=?", op.Owner, id).Scan(&path)
 	return path, err
 }
 
 func (op *ProjectionOperation) File(ctx context.Context, id string, previous bool) (ProjectionFile, error) {
+	if coldFuture(ctx, id) {
+		return ProjectionFile{}, ErrConflict
+	}
 	record, err := op.root.managedFileRecord(ctx, op.tx, op.Owner, "f.file_id=? AND v.revision=f.revision", id)
 	if err != nil {
 		return ProjectionFile{}, err
@@ -102,6 +111,9 @@ func (op *ProjectionOperation) File(ctx context.Context, id string, previous boo
 }
 
 func (op *ProjectionOperation) Files(ctx context.Context) (*ProjectionFiles, error) {
+	if coldFuture(ctx, "") {
+		return nil, ErrConflict
+	}
 	return op.root.projectionFiles(ctx, op.tx, op.Owner)
 }
 
@@ -148,6 +160,9 @@ func (op *ProjectionOperation) Setting(ctx context.Context, key string) (string,
 }
 
 func (op *ProjectionOperation) FileAt(ctx context.Context, path string) (ProjectionFile, error) {
+	if coldFuture(ctx, "") {
+		return ProjectionFile{}, ErrConflict
+	}
 	var id string
 	if err := op.tx.QueryRowContext(ctx, "SELECT file_id FROM managed_files WHERE module_key=? AND logical_path=? AND deleted_at IS NULL", op.Owner, path).Scan(&id); err != nil {
 		return ProjectionFile{}, ErrNotFound

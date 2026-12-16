@@ -294,7 +294,7 @@ func (p *RowPlan) constraints(row map[string]any) (map[int]string, map[string]st
 	return keys, targets, nil
 }
 
-func (p *RowPlan) save(ctx context.Context, tx *sql.Tx, row map[string]any, prior any) error {
+func (p *RowPlan) save(ctx context.Context, tx stateWriter, row map[string]any, prior any) error {
 	payload, err := p.encodedFields(row)
 	if err != nil {
 		return err
