@@ -615,6 +615,12 @@ func (h *Host) uploadSyncBlob(ctx context.Context, link *syncLink, peer syncv1.P
 }
 
 func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]int, turn *syncSlice) error {
+	continuing := false
+	defer func() {
+		if !continuing || ctx.Err() != nil {
+			h.background.setRemotePull(false)
+		}
+	}()
 	after, err := h.root.SyncAfterSeq(ctx, link.binding.Epoch)
 	if err != nil {
 		return err
@@ -664,6 +670,9 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			return storage.ErrIncompatible
 		}
 		h.setSyncProgress(peer.Epoch, "pull", &reply.LatestSeq, false)
+		if reply.HasMore || len(reply.Entries) > 1 {
+			h.background.setRemotePull(true)
+		}
 		for index := 0; index < len(reply.Entries); {
 			if len(prefetched) == 0 {
 				page, refs, err := storage.DecodeSyncPage(ctx, reply.Entries[index:], after+1)
@@ -690,6 +699,7 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 				turn.count += n - 1
 			}
 			if turn.advance(ctx) {
+				continuing = index < len(reply.Entries) || reply.HasMore
 				if turn.remainder != nil && index < len(reply.Entries) {
 					reply.Entries = reply.Entries[index:]
 					*turn.remainder = syncRemainder{link, after, reply.Page, prefetched}

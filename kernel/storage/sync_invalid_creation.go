@@ -85,7 +85,7 @@ func (r *Root) retireInvalidCreation(ctx context.Context, tx *sql.Tx, sent syncv
 			return ErrIncompatible
 		}
 		entity.Deleted, entity.Tombstone = true, &stamp
-		if err := r.installSyncEntity(ctx, tx, r.sharedRows[entity.Wire()], *entity, false, syncv1.Peer{}); err != nil {
+		if err := r.installSyncEntity(ctx, tx, r.sharedRows[entity.Wire()], *entity, false, syncv1.Peer{}, nil); err != nil {
 			return err
 		}
 		if err := writeSyncEntity(ctx, tx, *entity); err != nil {

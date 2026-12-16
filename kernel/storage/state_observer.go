@@ -9,8 +9,9 @@ import (
 )
 
 type SyncStateEvent struct {
-	Kind    string `json:"kind"`
-	SpaceID string `json:"spaceId"`
+	immediate bool
+	Kind      string `json:"kind"`
+	SpaceID   string `json:"spaceId"`
 	syncv1.EntityKey
 	Revision     syncv1.Sequence `json:"revision"`
 	QueryVersion string          `json:"queryVersion"`
@@ -18,6 +19,22 @@ type SyncStateEvent struct {
 	RequestID    string          `json:"requestId"`
 	ServerSeq    syncv1.Sequence `json:"serverSeq"`
 	WorkspaceID  string          `json:"workspaceId,omitempty"`
+}
+
+func RemoteInvalidations(events []SyncStateEvent) bool {
+	for _, event := range events {
+		if event.immediate || event.Origin != "sync" || event.Kind != "entity.changed" && event.Kind != "query.changed" {
+			return false
+		}
+		if event.Domain == "platform" {
+			switch event.Type {
+			case "managed-file", "managed-file-version", "file-object", "entity-ownership":
+			default:
+				return false
+			}
+		}
+	}
+	return len(events) > 0
 }
 
 func (r *Root) ObserveState() (<-chan []SyncStateEvent, func(), error) {
@@ -124,7 +141,11 @@ func (r *Root) publishStateEvents(events []SyncStateEvent) {
 				if len(pending) == 0 || len(events) == 0 {
 					pending = append(pending, SyncStateEvent{})
 				}
-				observer <- MergeSyncStateEvents(pending, events)
+				merged := MergeSyncStateEvents(pending, events)
+				if len(merged) > 0 && (!RemoteInvalidations(pending) || !RemoteInvalidations(events)) {
+					merged[0].immediate = true
+				}
+				observer <- merged
 			default:
 				observer <- events
 			}

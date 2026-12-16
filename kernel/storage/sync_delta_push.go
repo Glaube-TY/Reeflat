@@ -43,7 +43,7 @@ func (r *Root) syncPushRequests(ctx context.Context, peer syncv1.Peer, requests 
 			}
 		}
 		n := max(1, group.count)
-		replies, err := r.pushGroup(ctx, peer, requests[:n], group.files && n > 1, stopOnBlock)
+		replies, err := r.pushGroup(ctx, peer, requests[:n], group.files, stopOnBlock)
 		if err != nil {
 			return accepted, err
 		}
@@ -126,9 +126,10 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 	return reply, nil
 }
 
-func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, queueFiles, stopOnBlock bool) ([]syncv1.Receipt, error) {
+func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, files, stopOnBlock bool) ([]syncv1.Receipt, error) {
 	replies := make([]syncv1.Receipt, len(requests))
 	objects := make([][]syncv1.BlobRef, len(requests))
+	queueFiles := files && len(requests) > 1
 	independent := queueFiles
 	seen := map[string]bool{}
 	for i, req := range requests {
@@ -163,7 +164,7 @@ func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncR
 	r.mu.Lock()
 	lockWait()
 	defer r.mu.Unlock()
-	ctx, finish := r.measureSyncWrite(ctx, peer.Epoch, len(requests))
+	ctx, finish := r.measureSyncWrite(ctx, peer.Epoch, len(requests), files)
 	defer finish()
 	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.publishSyncPendingLocked(ctx, peer.Epoch); err != nil {
@@ -310,7 +311,7 @@ func (r *Root) commitSyncPush(ctx context.Context, tx *sql.Tx, peer syncv1.Peer,
 	return reply, nil
 }
 
-func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
+func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, unit syncv1.Unit, written projectionRows) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
 
 	if unit.FileResolution != nil {
 		accepted, hasFiles, err := r.applyFileResolution(ctx, tx, unit.Transaction, *unit.FileResolution)
@@ -379,7 +380,7 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 				return reject("invalid_domain_change")
 			}
 		}
-		if err := r.installSyncEntity(ctx, tx, adapter, next, false, peer); err != nil {
+		if err := r.installSyncEntity(ctx, tx, adapter, next, false, peer, written); err != nil {
 			if errors.Is(err, ErrConflict) || errors.Is(err, ErrIncompatible) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrTypedRow) || errors.Is(err, ErrBodyTooLarge) {
 				return reject("invalid_domain_change")
 			}
@@ -408,7 +409,7 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 			result.State = outcome
 		}
 	}
-	if err := r.validateSyncUnit(ctx, tx, unit, accepted.Changes); err != nil {
+	if err := r.validateSyncUnit(ctx, tx, unit, accepted.Changes, written); err != nil {
 		return reject("invalid_domain_change")
 	}
 	return accepted, result, domains, hasFiles, nil
@@ -456,7 +457,7 @@ func syncRowRank(wire string) int {
 		return 4
 	}
 }
-func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter sharedRowAdapter, entity syncv1.Entity, baseline bool, peer syncv1.Peer) error {
+func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter sharedRowAdapter, entity syncv1.Entity, baseline bool, peer syncv1.Peer, written projectionRows) error {
 	if adapter.table != "entity_ownerships" {
 		var domain, kind, classes string
 		var container, purged sql.NullString
@@ -613,14 +614,25 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 		}
 	}
 	if adapter.plan != nil {
-		if current == nil {
-			return adapter.plan.save(ctx, tx, row, nil)
+		var revision any
+		if current != nil {
+			var ok bool
+			revision, ok = wireInteger(prior["revision"])
+			if !ok {
+				return ErrTypedRow
+			}
 		}
-		revision, ok := wireInteger(prior["revision"])
-		if !ok {
-			return ErrTypedRow
+		if err := adapter.plan.save(ctx, tx, row, revision); err != nil {
+			return err
 		}
-		return adapter.plan.save(ctx, tx, row, revision)
+		if written != nil {
+			value, err := adapter.mutation(row)
+			if err != nil {
+				return err
+			}
+			written[[2]string{adapter.wireType, entity.ID}] = value
+		}
+		return nil
 	}
 	columns, values, updates := []string{}, []any{}, []string{}
 	for _, column := range adapter.columns {
@@ -635,7 +647,7 @@ func (r *Root) installSyncEntity(ctx context.Context, tx *sql.Tx, adapter shared
 	return dataConstraint(err)
 }
 
-func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, accepted []syncv1.CommittedChange) error {
+func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, accepted []syncv1.CommittedChange, written projectionRows) error {
 	workspace := false
 	for _, change := range unit.Changes {
 		if change.Wire() == "platform:workspace" || change.Wire() == "platform:workspace-panel" {
@@ -648,7 +660,7 @@ func (r *Root) validateSyncUnit(ctx context.Context, tx *sql.Tx, unit syncv1.Uni
 			if json.Unmarshal(change.Fields["ownerDomainKey"].Value, &domain) != nil || json.Unmarshal(change.Fields["entityTypeKey"].Value, &kind) != nil {
 				return ErrTypedRow
 			}
-			row, err := r.captureJournalRow(ctx, tx, domain+":"+kind, change.ID)
+			row, err := written.read(ctx, r, tx, domain+":"+kind, change.ID)
 			if err != nil || row == nil {
 				return errors.Join(ErrForbidden, err)
 			}

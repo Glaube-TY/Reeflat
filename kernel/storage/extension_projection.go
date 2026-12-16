@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
@@ -21,12 +22,22 @@ type ProjectionContract struct {
 	Describe        func(context.Context, *ProjectionOperation) error
 }
 
+type projectionRows map[[2]string]contract.Mutation
+
+func (rows projectionRows) read(ctx context.Context, r *Root, tx *sql.Tx, wire, id string) (*contract.Mutation, error) {
+	if mutation, ok := rows[[2]string{wire, id}]; ok {
+		return &mutation, nil
+	}
+	return r.captureJournalRow(ctx, tx, wire, id)
+}
+
 type ProjectionOperation struct {
-	Owner string
-	Unit  syncv1.Unit
-	root  *Root
-	tx    *sql.Tx
-	keys  map[string]bool
+	written projectionRows
+	Owner   string
+	Unit    syncv1.Unit
+	root    *Root
+	tx      *sql.Tx
+	keys    map[string]bool
 }
 
 func (r *Root) SetProjectionContract(contract *ProjectionContract) { r.projection.Store(contract) }
@@ -46,7 +57,7 @@ func (op *ProjectionOperation) Depend(write bool, name string, parts ...string) 
 }
 
 func (op *ProjectionOperation) Record(ctx context.Context, kind, id string) (map[string]any, error) {
-	record, err := op.root.captureJournalRow(ctx, op.tx, op.Owner+":"+kind, id)
+	record, err := op.written.read(ctx, op.root, op.tx, op.Owner+":"+kind, id)
 	if err != nil || record == nil {
 		return nil, errors.Join(ErrNotFound, err)
 	}
@@ -95,6 +106,10 @@ func (op *ProjectionOperation) Files(ctx context.Context) (*ProjectionFiles, err
 }
 
 func (r *Root) projectionKeys(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, keys map[string]bool) error {
+	return r.describeProjection(ctx, tx, unit, keys, nil)
+}
+
+func (r *Root) describeProjection(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, keys map[string]bool, written projectionRows) error {
 	owner := transactionOwner(unit)
 	for _, change := range unit.Changes {
 		if change.Domain != "platform" && change.Domain != owner {
@@ -120,7 +135,7 @@ func (r *Root) projectionKeys(ctx context.Context, tx *sql.Tx, unit syncv1.Unit,
 	if contract == nil || !contract.Available(owner) {
 		return ErrForbidden
 	}
-	return contract.Describe(ctx, &ProjectionOperation{Owner: owner, Unit: unit, root: r, tx: tx, keys: keys})
+	return contract.Describe(ctx, &ProjectionOperation{Owner: owner, Unit: unit, root: r, tx: tx, keys: keys, written: written})
 }
 
 func (op *ProjectionOperation) Setting(ctx context.Context, key string) (string, error) {
@@ -140,9 +155,9 @@ func (op *ProjectionOperation) FileAt(ctx context.Context, path string) (Project
 	return op.File(ctx, id, false)
 }
 
-func (r *Root) validateProjection(ctx context.Context, tx *sql.Tx, unit syncv1.Unit) error {
+func (r *Root) validateProjection(ctx context.Context, tx *sql.Tx, unit syncv1.Unit, written projectionRows) error {
 	keys := entityDependencies(unit)
-	if err := r.projectionKeys(ctx, tx, unit, keys); err != nil {
+	if err := r.describeProjection(ctx, tx, unit, keys, written); err != nil {
 		return err
 	}
 	if unit.Transaction == nil || len(keys) != len(unit.Transaction.Dependencies) {

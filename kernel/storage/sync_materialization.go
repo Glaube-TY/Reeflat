@@ -14,6 +14,7 @@ type presentationJob struct {
 }
 
 type presentationGroup struct {
+	initial projectionBatch
 	files   []presentationJob
 	parents map[string]*directoryPin
 	paths   map[string]bool
@@ -98,12 +99,19 @@ func (g *presentationGroup) publish(ctx context.Context, r *Root) error {
 	if err := g.barrier(ctx, r, "sync-ready"); err != nil {
 		return err
 	}
+	final := make(projectionBatch, len(g.files))
+	for _, job := range g.files {
+		final[projectionKey{job.work.session.owner, job.target.FileID}] = nil
+	}
+	if err := r.readProjections(ctx, final); err != nil {
+		return err
+	}
 	for _, job := range g.files {
 		w := job.work
 		if err := w.current(job.target); err != nil {
 			return err
 		}
-		projection, err := w.session.projection(ctx, job.target.FileID)
+		projection, err := w.session.checkedProjection(final[projectionKey{w.session.owner, job.target.FileID}])
 		if err != nil {
 			return err
 		}

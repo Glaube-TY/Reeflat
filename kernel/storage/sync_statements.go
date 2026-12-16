@@ -133,7 +133,7 @@ JOIN file_objects o ON o.object_id=v.object_id WHERE f.file_id=?`,
 }
 
 func (c *syncConnection) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	if !cacheableStatement(query) {
+	if !cacheableStatement(query) && (len(query) > 4096 || strings.Contains(query, ";") || !strings.HasPrefix(query, "SELECT ") || ctx.Value(sharedLookupKey{}) != query) {
 		return c.sqliteConnection.PrepareContext(ctx, query)
 	}
 	if err := ctx.Err(); err != nil {

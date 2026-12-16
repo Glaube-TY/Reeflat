@@ -310,14 +310,20 @@ func (r *Root) persistLocalSyncUnit(ctx context.Context, tx *sql.Tx, binding Syn
 		return err
 	}
 	if unit.FileResolution == nil {
-		state, err := r.receiveTransaction(ctx, tx, binding.Epoch, r.localDeviceID, request, unit)
+		var ready transactionRecord
+		state, err := r.receiveForProjection(ctx, tx, binding.Epoch, r.localDeviceID, request, unit, &ready)
 		if err != nil {
 			return err
 		}
 		if state != "ready" {
 			return ErrConflict
 		}
-		if err := r.markTransaction(ctx, tx, unit.Transaction.ID, "applied"); err != nil {
+		if ready.Unit.Transaction == nil {
+			err = r.markTransaction(ctx, tx, unit.Transaction.ID, "applied")
+		} else {
+			err = finishTransaction(ctx, tx, ready, "applied")
+		}
+		if err != nil {
 			return err
 		}
 		committed.Original = &unit

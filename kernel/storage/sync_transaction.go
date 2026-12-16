@@ -180,6 +180,10 @@ func (r *Root) verifyTransaction(ctx context.Context, space, epoch, writer, requ
 }
 
 func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer, request string, unit syncv1.Unit) (string, error) {
+	return r.receiveForProjection(ctx, tx, epoch, writer, request, unit, nil)
+}
+
+func (r *Root) receiveForProjection(ctx context.Context, tx *sql.Tx, epoch, writer, request string, unit syncv1.Unit, ready *transactionRecord) (string, error) {
 	space, err := r.transactionSpace(ctx, tx, epoch)
 	if err != nil {
 		return "", err
@@ -314,6 +318,10 @@ func (r *Root) receiveTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 			}
 		}
 	}
+	if ready != nil && !waiting && record.State == "waiting" {
+		*ready = record
+		return "ready", nil
+	}
 	if err := saveGraphValue(ctx, tx, key, record); err != nil {
 		return "", err
 	}
@@ -327,9 +335,15 @@ func (r *Root) markTransaction(ctx context.Context, tx *sql.Tx, id, state string
 	key := "v2tx:" + id
 	var record transactionRecord
 	found, err := graphValue(ctx, tx, key, &record)
-	if err != nil || !found {
+	if err != nil || !found || record.Unit.Transaction == nil || record.Unit.Transaction.ID != id {
 		return errors.Join(ErrIncompatible, err)
 	}
+	return finishTransaction(ctx, tx, record, state)
+}
+
+func finishTransaction(ctx context.Context, tx *sql.Tx, record transactionRecord, state string) error {
+	id := record.Unit.Transaction.ID
+	key := "v2tx:" + id
 	if record.State == state {
 		return nil
 	}

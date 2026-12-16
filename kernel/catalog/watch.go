@@ -15,7 +15,7 @@ import (
 )
 
 func coalesceSyncChanges(ctx context.Context, signal <-chan []storage.SyncStateEvent, changes []storage.SyncStateEvent) ([]storage.SyncStateEvent, bool) {
-	if len(changes) == 0 || changes[0].Origin != "sync" {
+	if !storage.RemoteInvalidations(changes) {
 		return changes, true
 	}
 	timer := time.NewTimer(12 * time.Millisecond)
@@ -33,7 +33,7 @@ func coalesceSyncChanges(ctx context.Context, signal <-chan []storage.SyncStateE
 			if len(next) == 0 {
 				return append(changes, storage.SyncStateEvent{}), true
 			}
-			if next[0].Origin != "sync" {
+			if !storage.RemoteInvalidations(next) {
 				return append(changes, next...), true
 			}
 			changes = storage.MergeSyncStateEvents(changes, next)
@@ -52,6 +52,7 @@ type backgroundHub struct {
 	subscriptions            map[string]*readSubscription
 	notifications            map[*binding]*notificationWork
 	notificationRunning      bool
+	remotePull               bool
 	notificationWorkers      sync.WaitGroup
 	notificationBurstAt      time.Time
 	notificationBursts       int
@@ -156,7 +157,7 @@ func (hub *backgroundHub) start() error {
 				if generic {
 					hub.invalidate(nil)
 				} else {
-					hub.invalidateDomains(nil, domains, localNotes)
+					hub.invalidateChanges(nil, domains, localNotes, storage.RemoteInvalidations(changes))
 				}
 				if next, err := hub.host.root.ReconcileState(hub.life, ""); err == nil {
 					state = next
@@ -238,6 +239,10 @@ func (hub *backgroundHub) invalidate(provider *binding) {
 }
 
 func (hub *backgroundHub) invalidateDomains(provider *binding, domains map[string]bool, localNotes bool) {
+	hub.invalidateChanges(provider, domains, localNotes, false)
+}
+
+func (hub *backgroundHub) invalidateChanges(provider *binding, domains map[string]bool, localNotes, remote bool) {
 	select {
 	case hub.wakeSignal <- struct{}{}:
 	default:
@@ -251,8 +256,7 @@ func (hub *backgroundHub) invalidateDomains(provider *binding, domains map[strin
 	}
 	for source, work := range hub.notifications {
 		if (provider == nil || source == provider) && (domains == nil || domains[source.record.Key()]) {
-			work.dirty = true
-			work.next = time.Now().Add(40 * time.Millisecond)
+			work.invalidate(time.Now(), remote && hub.remotePull)
 		}
 	}
 	// A transient native UI hint; readers still use their original authorization and data authority.

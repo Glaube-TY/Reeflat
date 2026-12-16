@@ -579,9 +579,11 @@ func (w *fileMaterialization) run(desired fileControl, previous *fileControl, co
 }
 func (w *fileMaterialization) prepare(desired fileControl, previous *fileControl, content []byte, group *presentationGroup) error {
 	var err error
-	w.record, err = w.session.projection(w.ctx, desired.FileID)
-	if err != nil {
-		return err
+	if group == nil {
+		w.record, err = w.session.projection(w.ctx, desired.FileID)
+		if err != nil {
+			return err
+		}
 	}
 	if w.record != nil && w.record.phase != "ready" {
 		if err := w.settle(); err != nil {
@@ -694,12 +696,31 @@ func (s *Session) materialize(ctx context.Context, desired fileControl, previous
 func (s *Session) materializeGroup(ctx context.Context, desired fileControl, previous *fileControl, content []byte, initialLocation string, group *presentationGroup) (resultErr error) {
 	defer syncv1.Measure(ctx, "materialize")()
 	r := s.root
-	projection, err := s.projection(ctx, desired.FileID)
+	var projection *fileProjection
+	var loaded bool
+	var err error
+	if group != nil {
+		key := projectionKey{s.owner, desired.FileID}
+		projection, loaded = group.initial[key]
+		delete(group.initial, key)
+	}
+	if loaded {
+		projection, err = s.checkedProjection(projection)
+	} else {
+		projection, err = s.projection(ctx, desired.FileID)
+	}
 	if err != nil {
 		return err
 	}
+	if group != nil && projection != nil && projection.phase != "ready" {
+		group.initial = nil
+	}
 	if projection != nil && projection.nextLocation != "" && projection.nextLocation != projection.location {
 		if err := s.finishFileRelocation(ctx, projection); err != nil {
+			return err
+		}
+		projection, err = s.projection(ctx, desired.FileID)
+		if err != nil {
 			return err
 		}
 	}
@@ -723,6 +744,7 @@ func (s *Session) materializeGroup(ctx context.Context, desired fileControl, pre
 		}
 	}()
 	work := s.presentationWork(ctx, directory)
+	work.record = projection
 	work.initialLocation = initialLocation
 	work.parent = parent
 	if group != nil {
@@ -739,6 +761,9 @@ func (s *Session) materializeGroup(ctx context.Context, desired fileControl, pre
 		group.files = append(group.files, presentationJob{work, desired, content})
 		directory = nil
 		return nil
+	}
+	if group != nil {
+		group.initial = nil
 	}
 	if desired.ContentDeleted {
 		err := directory.close()

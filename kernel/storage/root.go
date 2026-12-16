@@ -67,8 +67,8 @@ type Root struct {
 	joinIdentity  *spaceJoinPlan
 
 	publicationIO      chan struct{}
-	syncGroupLimit     atomic.Int64
-	syncGroupQuick     int
+	recordGroups       syncGroupControl
+	fileGroups         syncGroupControl
 	stateConnection    atomic.Uint64
 	runtimeConnection  atomic.Uint64
 	projectionRevision atomic.Uint64

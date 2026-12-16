@@ -60,7 +60,7 @@ func (peer *PeerSync) projectFilePair(ctx context.Context, tx *sql.Tx, source sy
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT file_pair"); err != nil {
 		return empty, false, err
 	}
-	projected, result, _, _, err := r.mergeSyncUnit(ctx, tx, source, op.Unit)
+	projected, result, _, _, err := r.mergeSyncUnit(ctx, tx, source, op.Unit, nil)
 	if err != nil {
 		return empty, false, err
 	}
@@ -82,7 +82,7 @@ func (peer *PeerSync) projectFilePair(ctx context.Context, tx *sql.Tx, source sy
 	if !valid {
 		return rollback()
 	}
-	if err := r.validateProjection(ctx, tx, op.Unit); err != nil {
+	if err := r.validateProjection(ctx, tx, op.Unit, nil); err != nil {
 		if !projectionRejected(err) {
 			return empty, false, err
 		}
@@ -128,7 +128,7 @@ func (peer *PeerSync) projectFilePair(ctx context.Context, tx *sql.Tx, source sy
 			return empty, false, err
 		}
 
-		if err := r.validateProjection(ctx, tx, op.Unit); err != nil {
+		if err := r.validateProjection(ctx, tx, op.Unit, nil); err != nil {
 			if !projectionRejected(err) {
 				return empty, false, err
 			}

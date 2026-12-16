@@ -280,6 +280,7 @@ func (h *Host) scheduleSync(parent context.Context, active syncGeneration, local
 		active.stop()
 		<-active.closed
 		tasks.Wait()
+		h.background.setRemotePull(false)
 	}()
 	epoch := active.link.binding.Epoch
 	pending := [2]bool{true, true}

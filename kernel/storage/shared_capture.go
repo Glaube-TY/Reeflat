@@ -14,6 +14,18 @@ type sharedRowAdapter struct {
 	plan                        *RowPlan
 	wireType, table, primaryKey string
 	columns                     []rowColumn
+	selectByIDSQL               string
+}
+
+type sharedLookupKey struct{}
+
+func (adapter sharedRowAdapter) withLookup() sharedRowAdapter {
+	columns := make([]string, len(adapter.columns))
+	for i, column := range adapter.columns {
+		columns[i] = quoteSQL(column.name)
+	}
+	adapter.selectByIDSQL = "SELECT " + strings.Join(columns, ",") + " FROM " + adapter.source() + " WHERE " + quoteSQL(adapter.primaryKey) + "=? LIMIT 1"
+	return adapter
 }
 
 func platformSharedAdapters(definition *platformDefinition) ([]sharedRowAdapter, error) {
@@ -57,7 +69,7 @@ func platformSharedAdapters(definition *platformDefinition) ([]sharedRowAdapter,
 		if !names[primary] || byTable[table].table != "" {
 			return nil, ErrIncompatible
 		}
-		byTable[table] = adapter
+		byTable[table] = adapter.withLookup()
 	}
 	result := make([]sharedRowAdapter, 0, len(byTable))
 	for _, table := range definition.State.TableOrder {
@@ -166,11 +178,8 @@ func (r *Root) captureJournalRow(ctx context.Context, db sqlQueryer, wire, id st
 	if !ok {
 		return nil, ErrIncompatible
 	}
-	columns := make([]string, len(adapter.columns))
-	for i, column := range adapter.columns {
-		columns[i] = quoteSQL(column.name)
-	}
-	rows, err := queryRows(ctx, db, "SELECT "+strings.Join(columns, ",")+" FROM "+adapter.source()+" WHERE "+quoteSQL(adapter.primaryKey)+"=? LIMIT 1", id)
+	query := adapter.selectByIDSQL
+	rows, err := queryRows(context.WithValue(ctx, sharedLookupKey{}, query), db, query, id)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}

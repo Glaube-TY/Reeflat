@@ -492,10 +492,10 @@ func (r *Root) ApplySyncBaseline(ctx context.Context, epoch string, sequence syn
 }
 
 func (r *Root) applySyncEntries(ctx context.Context, epoch string, entry *syncv1.Entry, raw []byte, domains map[string]int, baseline bool) error {
-	return r.applyReceived(ctx, epoch, []syncInput{{*entry, raw}}, domains, baseline)
+	return r.applyReceived(ctx, epoch, []syncInput{{*entry, raw}}, domains, baseline, hasSyncFileChanges(entry.Units))
 }
 
-func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInput, domains map[string]int, baseline bool) error {
+func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInput, domains map[string]int, baseline, files bool) error {
 	if err := syncv1.Timed(ctx, "shared.wait", func() error { return r.beginSharedWrite(ctx) }); err != nil {
 		return err
 	}
@@ -504,7 +504,7 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 	r.mu.Lock()
 	lockWait()
 	defer r.mu.Unlock()
-	ctx, finish := r.measureSyncWrite(ctx, epoch, len(inputs))
+	ctx, finish := r.measureSyncWrite(ctx, epoch, len(inputs), files)
 	defer finish()
 	defer syncv1.Measure(ctx, "root.held")()
 	if err := r.guardSyncEpoch(ctx, epoch); err != nil {
@@ -528,6 +528,7 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 		return err
 	}
 	entries := make([]syncv1.Entry, 0, len(inputs))
+	var view heldSyncView
 	for _, input := range inputs {
 		if input.entry.Seq <= after {
 			continue
@@ -536,7 +537,7 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 			return ErrConflict
 		}
 		if err := syncItem(ctx, tx, func() error {
-			entry, err := r.projectReceived(ctx, tx, epoch, &input.entry, input.raw, domains, baseline)
+			entry, err := r.projectReceived(ctx, tx, epoch, &input.entry, input.raw, domains, baseline, &view)
 			if err == nil {
 				entries = append(entries, entry)
 			}
@@ -559,24 +560,33 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 	return nil
 }
 
-func (r *Root) projectReceived(ctx context.Context, tx *sql.Tx, epoch string, entry *syncv1.Entry, raw []byte, domains map[string]int, baseline bool) (result syncv1.Entry, err error) {
+type heldSyncView struct {
+	entries []heldSyncEntry
+	blocked map[string]bool
+}
+
+func (r *Root) projectReceived(ctx context.Context, tx *sql.Tx, epoch string, entry *syncv1.Entry, raw []byte, domains map[string]int, baseline bool, view *heldSyncView) (result syncv1.Entry, err error) {
 	advanced := map[string]bool{}
 	committed := []syncv1.CommittedUnit{}
-	var held []heldSyncEntry
-	if err := r.readHeldSyncEntries(ctx, tx, epoch, &held); err != nil {
-		return result, err
+	if view.blocked == nil {
+		if err := r.readHeldSyncEntries(ctx, tx, epoch, &view.entries); err != nil {
+			return result, err
+		}
+		view.blocked = map[string]bool{}
+		if !baseline {
+			for _, pending := range view.entries {
+				var unit syncv1.CommittedUnit
+				if err := syncv1.Decode(pending.Body, &unit); err != nil {
+					return result, ErrIncompatible
+				}
+				blockSyncUnit(unit, view.blocked)
+			}
+		}
 	}
+	held, blocked := view.entries, view.blocked
 	heldChanged := baseline && len(held) != 0
 	if baseline {
 		held = nil
-	}
-	blocked := map[string]bool{}
-	for _, entry := range held {
-		var unit syncv1.CommittedUnit
-		if err := syncv1.Decode(entry.Body, &unit); err != nil {
-			return result, ErrIncompatible
-		}
-		blockSyncUnit(unit, blocked)
 	}
 	var envelope struct{ Units []json.RawMessage }
 	for index, unit := range entry.Units {
@@ -621,6 +631,7 @@ func (r *Root) projectReceived(ctx context.Context, tx *sql.Tx, epoch string, en
 		committed = append(committed, unit)
 	}
 	if heldChanged {
+		*view = heldSyncView{}
 		if err := r.writeHeldSyncEntries(ctx, tx, epoch, held); err != nil {
 			return result, err
 		}
@@ -814,7 +825,7 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 		if !known || adapter.table == "shared_state_schema_identity" || !change.EntityKey.Valid() {
 			return ErrIncompatible
 		}
-		if err := r.installSyncEntity(ctx, tx, adapter, change.Entity, baseline, syncv1.Peer{Epoch: epoch}); err != nil {
+		if err := r.installSyncEntity(ctx, tx, adapter, change.Entity, baseline, syncv1.Peer{Epoch: epoch}, nil); err != nil {
 			return err
 		}
 		if err := writeSyncEntity(ctx, tx, change.Entity); err != nil {

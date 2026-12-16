@@ -179,8 +179,8 @@ func (hub *backgroundHub) nextScheduled() (scheduledWork, time.Duration) {
 		}
 	}
 	for source, work := range hub.notifications {
-		if !source.closed.Load() && !source.backgroundFailed.Load() && source.busy.Load() == 0 && !work.next.IsZero() {
-			remaining := max(0, time.Until(work.next))
+		if due := work.scheduledAt(); !source.closed.Load() && !source.backgroundFailed.Load() && source.busy.Load() == 0 && !due.IsZero() {
+			remaining := max(0, time.Until(due))
 			if next == nil || remaining < delay {
 				next, delay = work, remaining
 			}

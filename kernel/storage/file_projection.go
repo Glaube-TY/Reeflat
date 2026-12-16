@@ -28,9 +28,50 @@ type fileProjection struct {
 	baseline, target                    *fileControl
 	stagingID, backupID                 string
 	location, nextLocation              string
+	encoded                             *projectionEncoding
+}
+
+type projectionControlKey struct {
+	control        fileControl
+	mime, expected string
+	present        bool
+}
+
+func controlKey(control *fileControl) projectionControlKey {
+	if control == nil {
+		return projectionControlKey{}
+	}
+	key := projectionControlKey{control: *control, present: true}
+	if control.MIME != nil {
+		key.mime = *control.MIME
+	}
+	if control.ExpectedState != nil {
+		key.expected = *control.ExpectedState
+	}
+	return key
+}
+
+type projectionEncoding struct {
+	baseline, target              projectionControlKey
+	stage, backup, location, next string
+	body, hash                    string
 }
 
 func (p *fileProjection) descriptor() ([]byte, error) {
+	baseline, targetKey := controlKey(p.baseline), controlKey(p.target)
+	if cached := p.encoded; cached != nil && cached.baseline == baseline && cached.target == targetKey &&
+		cached.stage == p.stagingID && cached.backup == p.backupID && cached.location == p.location && cached.next == p.nextLocation {
+		return []byte(cached.body), nil
+	}
+	body, err := p.encodeDescriptor()
+	if err != nil {
+		return nil, err
+	}
+	p.encoded = &projectionEncoding{baseline, targetKey, p.stagingID, p.backupID, p.location, p.nextLocation, string(body), digest(body)}
+	return body, nil
+}
+
+func (p *fileProjection) encodeDescriptor() ([]byte, error) {
 	var base, target, stage, backup any
 	if p.baseline != nil {
 		base = p.baseline.value()
@@ -146,8 +187,8 @@ func projectionFromRow(row map[string]any) (*fileProjection, error) {
 	if err := readPresentationDescriptor(p, descriptor); err != nil {
 		return nil, err
 	}
-	if err := p.validate(); err != nil {
-		return nil, err
+	if !contract.IsID(p.installation) {
+		return nil, ErrIncompatible
 	}
 	return p, nil
 }
@@ -223,39 +264,68 @@ func validateFileProjections(db sqlQueryer) error {
 	}
 	return nil
 }
+
+type projectionKey struct {
+	module, fileID string
+}
+
+type projectionBatch map[projectionKey]*fileProjection
+
 func (s *Session) projection(ctx context.Context, fileID string) (*fileProjection, error) {
-	db := s.root.db["runtime"]
-	if err := requireOpenStore(db); err != nil {
+	key := projectionKey{s.owner, fileID}
+	batch := projectionBatch{key: nil}
+	if err := s.root.readProjections(ctx, batch); err != nil {
 		return nil, err
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	totals, err := s.root.takeProjectionTotals(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := queryRows(ctx, tx, "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=? AND file_id=?", s.owner, fileID)
-	if err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	s.root.projectionQuota.CompareAndSwap(nil, totals)
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	if len(rows) != 1 {
-		return nil, ErrIncompatible
-	}
-	record, err := projectionFromRow(rows[0].(map[string]any))
-	if err != nil || record.installation != s.installation {
+	return s.checkedProjection(batch[key])
+}
+
+func (s *Session) checkedProjection(record *fileProjection) (*fileProjection, error) {
+	if record != nil && record.installation != s.installation {
 		return nil, ErrIncompatible
 	}
 	return record, nil
+}
+
+func (r *Root) readProjections(ctx context.Context, batch projectionBatch) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	db := r.db["runtime"]
+	if err := requireOpenStore(db); err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	totals, err := r.takeProjectionTotals(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for key := range batch {
+		rows, err := queryRows(ctx, tx, "SELECT "+projectionColumns+" FROM plugin_file_projections WHERE module_key=? AND file_id=?", key.module, key.fileID)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 1 {
+			return ErrIncompatible
+		}
+		batch[key] = nil
+		if len(rows) == 1 {
+			record, err := projectionFromRow(rows[0].(map[string]any))
+			if err != nil || record.module != key.module || record.fileID != key.fileID {
+				return ErrIncompatible
+			}
+			batch[key] = record
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	r.projectionQuota.CompareAndSwap(nil, totals)
+	return nil
 }
 
 type projectionChange struct {
@@ -356,13 +426,13 @@ func (s *Session) writeProjection(ctx context.Context, tx *sql.Tx, totals *proje
 	var result sql.Result
 	var before []byte
 	if previous == nil {
-		result, err = tx.ExecContext(ctx, "INSERT INTO plugin_file_projections(installation_id,module_key,file_id,revision,phase,descriptor,descriptor_hash,byte_count) VALUES(?,?,?,?,?,?,?,?)", next.installation, next.module, next.fileID, next.revision, next.phase, string(descriptor), digest(descriptor), len(descriptor))
+		result, err = tx.ExecContext(ctx, "INSERT INTO plugin_file_projections(installation_id,module_key,file_id,revision,phase,descriptor,descriptor_hash,byte_count) VALUES(?,?,?,?,?,?,?,?)", next.installation, next.module, next.fileID, next.revision, next.phase, string(descriptor), next.encoded.hash, len(descriptor))
 	} else {
 		before, err = previous.descriptor()
 		if err != nil {
 			return err
 		}
-		result, err = tx.ExecContext(ctx, "UPDATE plugin_file_projections SET revision=?,phase=?,descriptor=?,descriptor_hash=?,byte_count=? WHERE installation_id=? AND module_key=? AND file_id=? AND revision=? AND descriptor_hash=? AND phase=? AND descriptor=? AND byte_count=?", next.revision, next.phase, string(descriptor), digest(descriptor), len(descriptor), previous.installation, previous.module, previous.fileID, previous.revision, digest(before), previous.phase, string(before), len(before))
+		result, err = tx.ExecContext(ctx, "UPDATE plugin_file_projections SET revision=?,phase=?,descriptor=?,descriptor_hash=?,byte_count=? WHERE installation_id=? AND module_key=? AND file_id=? AND revision=? AND descriptor_hash=? AND phase=? AND descriptor=? AND byte_count=?", next.revision, next.phase, string(descriptor), next.encoded.hash, len(descriptor), previous.installation, previous.module, previous.fileID, previous.revision, previous.encoded.hash, previous.phase, string(before), len(before))
 	}
 	if err != nil {
 		return err

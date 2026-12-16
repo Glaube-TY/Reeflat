@@ -247,13 +247,14 @@ func validAlarmToken(token string) bool {
 }
 
 type notificationWork struct {
-	hub        *backgroundHub
-	source     *binding
-	next       time.Time
-	code       string
-	dirty      bool
-	generation uint64
-	projected  bool
+	remoteFirst, remoteNext time.Time
+	hub                     *backgroundHub
+	source                  *binding
+	next                    time.Time
+	code                    string
+	dirty                   bool
+	generation              uint64
+	projected               bool
 }
 
 func (hub *backgroundHub) addNotifications(source *binding) error {
@@ -283,6 +284,56 @@ func (hub *backgroundHub) notificationChanged() {
 	hub.wake()
 }
 
+func (work *notificationWork) invalidate(now time.Time, remote bool) {
+	if remote && !work.dirty && work.code == "" {
+		if work.remoteFirst.IsZero() {
+			work.remoteFirst = now
+		}
+		work.remoteNext = now.Add(250 * time.Millisecond)
+		if deadline := work.remoteFirst.Add(time.Second); deadline.Before(work.remoteNext) {
+			work.remoteNext = deadline
+		}
+		return
+	}
+	work.remoteFirst, work.remoteNext = time.Time{}, time.Time{}
+	work.dirty = true
+	if next := now.Add(40 * time.Millisecond); work.next.IsZero() || next.Before(work.next) {
+		work.next = next
+	}
+}
+
+func (work *notificationWork) scheduledAt() time.Time {
+	if !work.remoteNext.IsZero() && (work.next.IsZero() || work.remoteNext.Before(work.next)) {
+		return work.remoteNext
+	}
+	return work.next
+}
+
+func (hub *backgroundHub) setRemotePull(active bool) {
+	if hub == nil {
+		return
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.remotePull == active {
+		return
+	}
+	hub.remotePull = active
+	if !active {
+		for _, work := range hub.notifications {
+			if !work.remoteNext.IsZero() {
+				work.remoteFirst, work.remoteNext = time.Time{}, time.Time{}
+				work.dirty = true
+				work.next = time.Now()
+			}
+		}
+		select {
+		case hub.wakeSignal <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (work *notificationWork) process() {
 	hub, source := work.hub, work.source
 	hub.mu.Lock()
@@ -290,6 +341,8 @@ func (work *notificationWork) process() {
 		hub.mu.Unlock()
 		return
 	}
+	work.dirty = work.dirty || !work.remoteNext.IsZero()
+	work.remoteFirst, work.remoteNext = time.Time{}, time.Time{}
 	_, done := hub.host.root.UpdateGate.Enter(hub.life, false)
 	if done == nil || hub.notificationRunning {
 		if done != nil {

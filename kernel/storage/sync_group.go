@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -18,18 +19,28 @@ type syncGroup struct {
 	bytes int64
 }
 
+type syncGroupControl struct {
+	limit atomic.Int64
+	quick int
+}
+
+func (r *Root) groupControl(files bool) *syncGroupControl {
+	if files {
+		return &r.fileGroups
+	}
+	return &r.recordGroups
+}
+
 func (r *Root) groupLimit(files bool) int {
-	n := int(r.syncGroupLimit.Load())
+	n := int(r.groupControl(files).limit.Load())
 	if n == 0 {
 		n = 8
 	}
-	if files {
-		switch runtime.GOOS {
-		case "windows":
-			return min(2, n)
-		case "android":
-			return min(4, n)
-		}
+	if runtime.GOOS == "android" {
+		return min(4, n)
+	}
+	if files && runtime.GOOS == "windows" {
+		return min(2, n)
 	}
 	return n
 }
@@ -104,12 +115,12 @@ type syncWriteSpan struct {
 	pending syncPublication
 }
 
-func (r *Root) measureSyncWrite(ctx context.Context, epoch string, n int) (context.Context, func()) {
+func (r *Root) measureSyncWrite(ctx context.Context, epoch string, n int, files bool) (context.Context, func()) {
 	span := &syncWriteSpan{root: r, epoch: epoch, start: time.Now()}
 	return context.WithValue(ctx, syncSpanKey{}, span), func() {
 		elapsed := time.Since(span.start)
 		syncv1.ObserveLock(ctx, elapsed)
-		r.observeGroup(ctx, max(span.longest, elapsed), n)
+		r.groupControl(files).observe(ctx, max(span.longest, elapsed), n)
 	}
 }
 
@@ -153,34 +164,34 @@ func pinnedSync(ctx context.Context, stage string, flush func() error) error {
 	return r.guardSyncEpoch(ctx, span.epoch)
 }
 
-func (r *Root) observeGroup(ctx context.Context, elapsed time.Duration, n int) {
+func (control *syncGroupControl) observe(ctx context.Context, elapsed time.Duration, n int) {
 	if elapsed > 100*time.Millisecond {
-		r.syncGroupQuick = 0
+		control.quick = 0
 		if n <= 1 {
 			return
 		}
 		limit := int64(n / 2)
-		if current := r.syncGroupLimit.Load(); current == 0 || limit < current {
-			r.syncGroupLimit.Store(limit)
+		if current := control.limit.Load(); current == 0 || limit < current {
+			control.limit.Store(limit)
 			syncv1.Count(ctx, "group.shrink", 1)
 		}
 		return
 	}
-	limit := int(r.syncGroupLimit.Load())
+	limit := int(control.limit.Load())
 	if limit == 0 || n < limit {
 		return
 	}
 	if elapsed >= 60*time.Millisecond {
-		r.syncGroupQuick = 0
+		control.quick = 0
 		return
 	}
-	r.syncGroupQuick++
-	if r.syncGroupQuick == 4 {
-		r.syncGroupQuick = 0
+	control.quick++
+	if control.quick == 4 {
+		control.quick = 0
 		if limit >= 4 {
-			r.syncGroupLimit.Store(0)
+			control.limit.Store(0)
 		} else {
-			r.syncGroupLimit.Store(int64(limit + 1))
+			control.limit.Store(int64(limit + 1))
 		}
 		syncv1.Count(ctx, "group.recover", 1)
 	}
@@ -266,6 +277,10 @@ func (r *Root) ApplySyncPage(ctx context.Context, epoch string, page SyncPage, d
 	if len(inputs) == 0 {
 		return 0, ErrIncompatible
 	}
+	if group.count == 0 {
+		group.files = hasSyncFileChanges(inputs[0].entry.Units)
+	}
+	startBytes := syncv1.Transferred(ctx)
 	for i, input := range inputs {
 		if fetch != nil {
 			if refs := syncEntryBlobs(input.entry); len(refs) > 0 {
@@ -274,7 +289,7 @@ func (r *Root) ApplySyncPage(ctx context.Context, epoch string, page SyncPage, d
 				}
 			}
 		}
-		if syncv1.Transferred(ctx) >= 1<<20 {
+		if syncv1.Transferred(ctx)-startBytes >= 1<<20 {
 			inputs = inputs[:i+1]
 			break
 		}
@@ -284,5 +299,5 @@ func (r *Root) ApplySyncPage(ctx context.Context, epoch string, page SyncPage, d
 	}); err != nil {
 		return 0, err
 	}
-	return len(inputs), r.applyReceived(ctx, epoch, inputs, domains, false)
+	return len(inputs), r.applyReceived(ctx, epoch, inputs, domains, false, group.files)
 }

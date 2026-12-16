@@ -126,7 +126,7 @@ func (r *Root) projectEdit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, un
 				adjusted.Changes[i].BaseRevision = &next
 			}
 		}
-		projected, result, domains, _, err = r.mergeSyncUnit(ctx, tx, peer, adjusted)
+		projected, result, domains, _, err = r.mergeSyncUnit(ctx, tx, peer, adjusted, nil)
 		if err == nil && result.State != "rejected" && result.State != "conflict" {
 			result.State = "merged"
 		}
@@ -142,7 +142,7 @@ func (r *Root) projectEdit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, un
 				err = ErrForbidden
 			}
 		} else {
-			err = r.validateProjection(ctx, tx, unit)
+			err = r.validateProjection(ctx, tx, unit, nil)
 		}
 	}
 	if err == nil && result.State == "merged" {

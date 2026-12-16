@@ -210,7 +210,7 @@ func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginD
 }
 
 func (p *RowPlan) adapter() sharedRowAdapter {
-	return sharedRowAdapter{wireType: p.WireType(), table: "plugin_records", primaryKey: sqlField(p.spec.idKey), columns: p.columns, plan: p}
+	return sharedRowAdapter{wireType: p.WireType(), table: "plugin_records", primaryKey: sqlField(p.spec.idKey), columns: p.columns, plan: p}.withLookup()
 }
 
 func (a sharedRowAdapter) source() string {

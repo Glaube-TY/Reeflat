@@ -19,7 +19,8 @@ func projectionRejected(err error) bool {
 func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, request string, unit syncv1.Unit) (syncv1.CommittedUnit, syncv1.Result, map[string]bool, bool, error) {
 	original := syncv1.CommittedUnit{Kind: unit.Kind, Rule: unit.Rule, Original: &unit}
 	receipt := syncv1.Result{State: "received", Entities: []syncv1.EntityVersion{}, ConflictIDs: []string{}}
-	state, err := r.receiveTransaction(ctx, tx, peer.Epoch, peer.DeviceID, request, unit)
+	var ready transactionRecord
+	state, err := r.receiveForProjection(ctx, tx, peer.Epoch, peer.DeviceID, request, unit, &ready)
 	if err != nil {
 		return original, receipt, nil, false, err
 	}
@@ -48,10 +49,12 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 			return accepted, result, domains, files, err
 		}
 	} else {
-		accepted, result, domains, files, err = r.mergeSyncUnit(ctx, tx, peer, unit)
+		written := make(projectionRows)
+		accepted, result, domains, files, err = r.mergeSyncUnit(ctx, tx, peer, unit, written)
 		if err == nil && result.State != "rejected" {
-			err = r.validateProjection(ctx, tx, unit)
+			err = r.validateProjection(ctx, tx, unit, written)
 		}
+		clear(written)
 	}
 	if err != nil || result.State == "rejected" || result.State == "conflict" {
 		if _, rollback := tx.ExecContext(ctx, "ROLLBACK TO sync_unit"); rollback != nil {
@@ -76,6 +79,9 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 	}
 	if _, err = tx.ExecContext(ctx, "RELEASE sync_unit"); err != nil {
 		return original, receipt, nil, false, err
+	}
+	if ready.Unit.Transaction != nil {
+		return accepted, result, domains, files, finishTransaction(ctx, tx, ready, state)
 	}
 	return accepted, result, domains, files, r.markTransaction(ctx, tx, id, state)
 }

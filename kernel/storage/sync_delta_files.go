@@ -289,6 +289,24 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 	if len(units) <= 8 {
 		group = &presentationGroup{parents: map[string]*directoryPin{}, paths: map[string]bool{}}
 		defer func() { resultErr = errors.Join(resultErr, group.close()) }()
+		group.initial = make(projectionBatch)
+		for _, unit := range units {
+			if len(unit.Changes) > 64 {
+				continue
+			}
+			for _, change := range unit.Changes {
+				if change.Wire() == "platform:managed-file" {
+					var owner string
+					if err := r.db["state"].QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&owner); err != nil {
+						return err
+					}
+					group.initial[projectionKey{owner, change.ID}] = nil
+				}
+			}
+		}
+		if err := r.readProjections(ctx, group.initial); err != nil {
+			return err
+		}
 	}
 	defer syncv1.Measure(ctx, "publishFiles")()
 	for _, unit := range units {
@@ -310,7 +328,18 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 			}
 			installation := r.coreID
 			previousProjection := true
-			err = r.db["runtime"].QueryRowContext(ctx, "SELECT installation_id FROM plugin_file_projections WHERE module_key=? AND file_id=?", owner, change.ID).Scan(&installation)
+			var snapshot *fileProjection
+			var loaded bool
+			if group != nil {
+				snapshot, loaded = group.initial[projectionKey{owner, change.ID}]
+			}
+			if !loaded {
+				err = r.db["runtime"].QueryRowContext(ctx, "SELECT installation_id FROM plugin_file_projections WHERE module_key=? AND file_id=?", owner, change.ID).Scan(&installation)
+			} else if snapshot == nil {
+				err = sql.ErrNoRows
+			} else {
+				installation = snapshot.installation
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				previousProjection = false
 				recordOwner := recordConflictOwner(record.control)
@@ -321,6 +350,9 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 					}
 					index := slices.IndexFunc(records, func(record *PluginInstallation) bool { return record.Key() == recordOwner })
 					if index < 0 {
+						if group != nil {
+							group.initial = nil
+						}
 						installation, err = r.admitExtensionForSyncProjection(ctx, recordOwner)
 						if err != nil {
 							return err
@@ -347,6 +379,9 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 			batch := group
 			if record.control.ContentDeleted || len(unit.Changes) > 64 {
 				batch = nil
+				if group != nil {
+					group.initial = nil
+				}
 			}
 			if err := session.materializeGroup(ctx, record.control, previous, contents, record.control.RelativePath, batch); err != nil {
 				return err
