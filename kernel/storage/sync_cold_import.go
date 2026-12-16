@@ -177,33 +177,42 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 	var objects []coldObject
 	var history []byte
 	total = 0
+	var pending <-chan error
+	wait := func() error {
+		if pending == nil {
+			return nil
+		}
+		err := <-pending
+		pending = nil
+		return err
+	}
+	defer wait()
 	flush := func() error {
 		if len(page) == 0 {
 			return nil
 		}
-		defer syncv1.Measure(ctx, "cold.derive")()
+		var prepared *coldPreparation
 		if group.count > 0 {
-			applied, err := r.applyColdCreations(ctx, cut.Epoch, page, objects)
+			var err error
+			prepared, err = r.prepareCreations(ctx, cut.Epoch, page)
 			if err != nil {
 				return err
 			}
-			if applied {
-				page, objects, group, total = nil, nil, syncGroup{}, 0
-				return nil
-			}
-			for _, object := range objects {
-				if err := r.coldObjects(ctx, bytes.NewReader(object.content), []syncv1.BlobRef{object.ref}); err != nil {
-					return err
-				}
-			}
 		}
-		if _, err := r.dir.Lstat(syncBlobDirectory + "/durable"); err == nil {
-			if err := r.synchronizeDirectory(syncBlobDirectory + "/durable"); err != nil {
+		if err := wait(); err != nil {
+			return err
+		}
+		if prepared == nil {
+			if err := r.commitColdPage(ctx, cut.Epoch, domains, page, objects, nil); err != nil {
 				return err
 			}
-		}
-		if err := r.coldBatch(ctx, cut.Epoch, domains, page); err != nil {
-			return err
+		} else {
+			done := make(chan error, 1)
+			pending = done
+			work := syncv1.TransferWorker(ctx)
+			go func(batch SyncPage, files []coldObject) {
+				done <- r.commitColdPage(work, cut.Epoch, domains, batch, files, prepared)
+			}(page, objects)
 		}
 		page, objects, group, total = nil, nil, syncGroup{}, 0
 		return nil
@@ -248,6 +257,9 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 			direct = r.includeBoundedUnit(&group, unit.Original, domains, 128)
 		}
 		if !direct {
+			if err := wait(); err != nil {
+				return err
+			}
 			if err := r.coldObjects(ctx, content, refs); err != nil {
 				return err
 			}
@@ -264,6 +276,9 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 	if err := flush(); err != nil {
 		return err
 	}
+	if err := wait(); err != nil {
+		return err
+	}
 	if hex.EncodeToString(history) != cut.History {
 		return ErrForbidden
 	}
@@ -275,6 +290,27 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 		return ErrIncompatible
 	}
 	return r.verifyCold(ctx, cut)
+}
+
+func (r *Root) commitColdPage(ctx context.Context, epoch string, domains map[string]int, page SyncPage, objects []coldObject, prepared *coldPreparation) error {
+	defer syncv1.Measure(ctx, "cold.derive")()
+	if prepared != nil {
+		applied, err := r.applyColdCreations(ctx, epoch, page, objects, prepared)
+		if err != nil || applied {
+			return err
+		}
+		for _, object := range objects {
+			if err := r.coldObjects(ctx, bytes.NewReader(object.content), []syncv1.BlobRef{object.ref}); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := r.dir.Lstat(syncBlobDirectory + "/durable"); err == nil {
+		if err := r.synchronizeDirectory(syncBlobDirectory + "/durable"); err != nil {
+			return err
+		}
+	}
+	return r.coldBatch(ctx, epoch, domains, page)
 }
 
 func (r *Root) verifyCold(ctx context.Context, cut syncv1.ColdCut) error {

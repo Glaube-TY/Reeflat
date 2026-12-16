@@ -14,7 +14,7 @@ type sharedRowAdapter struct {
 	plan                        *RowPlan
 	wireType, table, primaryKey string
 	columns, ordered            []rowColumn
-	selectByIDSQL               string
+	selectByIDSQL, upsertSQL    string
 }
 
 type sharedLookupKey struct{}
@@ -23,6 +23,15 @@ func (adapter sharedRowAdapter) withLookup() sharedRowAdapter {
 	columns := make([]string, len(adapter.columns))
 	for i, column := range adapter.columns {
 		columns[i] = quoteSQL(column.name)
+	}
+	if adapter.plan == nil {
+		updates := make([]string, 0, len(columns))
+		for i, name := range columns {
+			if adapter.columns[i].name != adapter.primaryKey {
+				updates = append(updates, name+"=excluded."+name)
+			}
+		}
+		adapter.upsertSQL = "INSERT INTO " + quoteSQL(adapter.table) + "(" + strings.Join(columns, ",") + ") VALUES(" + strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",") + ") ON CONFLICT(" + quoteSQL(adapter.primaryKey) + ") DO UPDATE SET " + strings.Join(updates, ",")
 	}
 	adapter.ordered = append([]rowColumn(nil), adapter.columns...)
 	sort.Slice(adapter.ordered, func(i, j int) bool {

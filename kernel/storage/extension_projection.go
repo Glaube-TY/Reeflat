@@ -77,6 +77,11 @@ func (op *ProjectionOperation) Path(ctx context.Context, id string) (string, err
 	if coldFuture(ctx, id) {
 		return "", ErrConflict
 	}
+	if records := recordsIn(ctx, op.tx); records != nil {
+		if head := records.heads[id]; head != nil && head.control.ModuleKey == op.Owner {
+			return head.control.RelativePath, nil
+		}
+	}
 	var path string
 	err := op.tx.QueryRowContext(ctx, "SELECT coalesce(logical_path,'') FROM managed_files WHERE module_key=? AND file_id=?", op.Owner, id).Scan(&path)
 	return path, err
@@ -129,11 +134,19 @@ func (r *Root) describeProjection(ctx context.Context, tx *sql.Tx, unit syncv1.U
 		}
 		switch change.Wire() {
 		case "platform:managed-file":
+			if records := recordsIn(ctx, tx); records != nil {
+				if head := records.heads[change.ID]; head != nil && head.control.ModuleKey == owner {
+					continue
+				}
+			}
 			var key string
 			if err := tx.QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&key); err != nil || owner != key {
 				return errors.Join(ErrForbidden, err)
 			}
 		case "platform:file-object":
+			if records := recordsIn(ctx, tx); records != nil && records.owners[change.ID] == owner && owner != "" {
+				continue
+			}
 			var path string
 			if err := tx.QueryRowContext(ctx, "SELECT relative_path FROM file_objects WHERE object_id=?", change.ID).Scan(&path); err != nil || !strings.HasPrefix(path, owner+"/") {
 				return ErrForbidden

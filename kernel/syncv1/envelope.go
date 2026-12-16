@@ -9,8 +9,10 @@ import (
 	"runtime"
 )
 
-const MaxPushFrames = 16
-const MaxEnvelopeBytes = MaxBatchBytes + 4*MaxPushFrames + 1
+const MaxPushFrames = 64
+const MaxEnvelopeBytes = MaxBatchBytes + 4*16 + 1
+const BulkHeader = "Reeflat-Bulk"
+const BlobWindowMedia = "application/vnd.reeflat.blobs-v1"
 const EnvelopeMedia = "application/vnd.reeflat.push-v1"
 
 type Capabilities struct {
@@ -19,7 +21,7 @@ type Capabilities struct {
 	Bytes   int `json:"bytes"`
 }
 
-func PushLimits() Capabilities { return Capabilities{1, MaxPushFrames, MaxEnvelopeBytes} }
+func PushLimits() Capabilities { return Capabilities{1, 16, MaxEnvelopeBytes} }
 
 type WindowReply struct {
 	Receipts []Receipt `json:"receipts"`
@@ -56,7 +58,7 @@ func EncodeWindow(bodies [][]byte) ([]byte, error) {
 	return out, nil
 }
 
-func decodeWindow(raw []byte, epoch string) ([]PushRequest, error) {
+func decodeFrames(raw []byte) ([][]byte, error) {
 	invalid := &ProtocolError{Status: 400, Code: "invalid_envelope"}
 	if len(raw) < 1 || len(raw) > MaxEnvelopeBytes || raw[0] == 0 || raw[0] > MaxPushFrames {
 		return nil, invalid
@@ -77,6 +79,15 @@ func decodeWindow(raw []byte, epoch string) ([]PushRequest, error) {
 	if len(raw) != 0 {
 		return nil, invalid
 	}
+	return frames, nil
+}
+
+func decodeWindow(raw []byte, epoch string) ([]PushRequest, error) {
+	frames, err := decodeFrames(raw)
+	if err != nil {
+		return nil, err
+	}
+	invalid := &ProtocolError{Status: 400, Code: "invalid_envelope"}
 	requests := make([]PushRequest, len(frames))
 	for i, frame := range frames {
 		batch := &requests[i].Batch
@@ -92,6 +103,45 @@ func decodeWindow(raw []byte, epoch string) ([]PushRequest, error) {
 	return requests, nil
 }
 
+type blobWindowBackend interface {
+	SyncPutBlobs(context.Context, Peer, []BlobRef, [][]byte) error
+}
+
+func (s *Server) serveBlobWindow(w http.ResponseWriter, r *http.Request, peer Peer) error {
+	backend, ok := s.Backend.(blobWindowBackend)
+	if !ok || r.Header.Get("Content-Type") != BlobWindowMedia {
+		return &ProtocolError{Status: 415, Code: "invalid_envelope"}
+	}
+	raw, err := readBody(w, r, MaxEnvelopeBytes)
+	if err != nil {
+		return err
+	}
+	frames, err := decodeFrames(raw)
+	if err != nil {
+		return err
+	}
+	refs := make([]BlobRef, len(frames))
+	seen := make(map[string]bool, len(frames))
+	for i, frame := range frames {
+		if len(frame) < 64 {
+			return &ProtocolError{Status: 400, Code: "invalid_blob_digest"}
+		}
+		hash := string(frame[:64])
+		frames[i] = frame[64:]
+		sum := sha256.Sum256(frames[i])
+		if seen[hash] || hex.EncodeToString(sum[:]) != hash {
+			return &ProtocolError{Status: 400, Code: "invalid_blob_digest"}
+		}
+		seen[hash] = true
+		refs[i] = BlobRef{SHA256: hash, Bytes: Sequence(len(frames[i]))}
+	}
+	if err := backend.SyncPutBlobs(r.Context(), peer, refs, frames); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 func (s *Server) serveWindow(w http.ResponseWriter, r *http.Request, peer Peer) error {
 	backend, ok := s.Backend.(pushBackend)
 	if !ok {
@@ -99,6 +149,9 @@ func (s *Server) serveWindow(w http.ResponseWriter, r *http.Request, peer Peer) 
 		return nil
 	}
 	if r.Method == http.MethodGet {
+		if _, ok := s.Backend.(blobWindowBackend); ok {
+			w.Header().Set(BulkHeader, "v1-64")
+		}
 		writeJSON(w, http.StatusOK, PushLimits())
 		return nil
 	}

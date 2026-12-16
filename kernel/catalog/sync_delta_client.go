@@ -27,7 +27,7 @@ import (
 )
 
 type syncLink struct {
-	window            bool
+	window, bulk      bool
 	deadline, renewAt time.Time
 	base              string
 	client            *http.Client

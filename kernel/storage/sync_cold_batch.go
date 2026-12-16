@@ -14,6 +14,64 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
+type coldRecordKey struct{}
+type coldRecords struct {
+	tx     *sql.Tx
+	heads  map[string]*fileRecord
+	owners map[string]string
+}
+
+func recordsIn(ctx context.Context, tx *sql.Tx) *coldRecords {
+	records, _ := ctx.Value(coldRecordKey{}).(*coldRecords)
+	if records == nil || records.tx != tx {
+		return nil
+	}
+	return records
+}
+
+func loadColdRecords(ctx context.Context, tx *sql.Tx, units []syncv1.CommittedUnit) error {
+	records := recordsIn(ctx, tx)
+	byModule := map[string][]any{}
+	for _, unit := range units {
+		for _, change := range unit.Changes {
+			if change.Wire() == "platform:managed-file" {
+				owner := transactionOwner(*unit.Original)
+				byModule[owner] = append(byModule[owner], change.ID)
+			}
+		}
+	}
+	for module, ids := range byModule {
+		query := managedFileLookupSQL + "v.revision=f.revision AND f.file_id IN (?" + strings.Repeat(",?", len(ids)-1) + ")"
+		rows, err := tx.QueryContext(ctx, query, append([]any{module}, ids...)...)
+		if err != nil {
+			return err
+		}
+		count := 0
+		for rows.Next() {
+			record, err := scanManagedFileRecord(rows, nil)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			control := record.control
+			if records.heads[control.FileID] != nil {
+				rows.Close()
+				return ErrIncompatible
+			}
+			records.heads[control.FileID] = record
+			records.owners[control.ObjectID] = control.ModuleKey
+			count++
+		}
+		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
+			return err
+		}
+		if count != len(ids) {
+			return ErrIncompatible
+		}
+	}
+	return nil
+}
+
 type coldFutureRows struct{}
 
 func coldFuture(ctx context.Context, id string) bool {
@@ -116,15 +174,19 @@ func (r *Root) coldCreation(unit *syncv1.Unit) bool {
 	return len(resources) == len(ownership) && maps.Equal(ownership, resources) && file == versionFile && object == versionObject && (file == "") == (object == "")
 }
 
-func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, page SyncPage, objects []coldObject) ([]syncv1.CommittedUnit, error) {
-	space, err := r.transactionSpace(ctx, tx, epoch)
-	if err != nil {
-		return nil, err
-	}
-	var graph, clocks, rows coldInserts
+type coldPreparation struct {
+	space         string
+	graph, clocks coldInserts
+	units         []syncv1.CommittedUnit
+	advanced      map[string]int
+}
+
+func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage) (*coldPreparation, error) {
+	defer syncv1.Measure(ctx, "cold.prepare")()
+	space := page[0].entry.Units[0].Original.Transaction.SpaceID
+	var graph, clocks coldInserts
 	units := make([]syncv1.CommittedUnit, len(page))
 	advanced := map[string]int{}
-	written := make(projectionRows)
 	for i, input := range page {
 		entry := input.entry
 		original := *entry.Units[0].Original
@@ -165,6 +227,19 @@ func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, pa
 		}
 		units[i] = accepted
 	}
+
+	return &coldPreparation{space, graph, clocks, units, advanced}, nil
+}
+
+func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, prepared *coldPreparation, objects []coldObject) ([]syncv1.CommittedUnit, error) {
+	space, err := r.transactionSpace(ctx, tx, epoch)
+	if err != nil || space != prepared.space {
+		return nil, errors.Join(ErrForbidden, err)
+	}
+	graph, clocks := &prepared.graph, &prepared.clocks
+	units, advanced := prepared.units, prepared.advanced
+	written := make(projectionRows)
+	var rows coldInserts
 	if err := graph.flush(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -192,6 +267,11 @@ func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, pa
 			}
 		}
 		if err := rows.flush(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	if len(objects) > 0 {
+		if err := loadColdRecords(ctx, tx, units); err != nil {
 			return nil, err
 		}
 	}
@@ -224,7 +304,7 @@ func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, pa
 	return units, nil
 }
 
-func (r *Root) applyColdCreations(ctx context.Context, epoch string, page SyncPage, objects []coldObject) (bool, error) {
+func (r *Root) applyColdCreations(ctx context.Context, epoch string, page SyncPage, objects []coldObject, prepared *coldPreparation) (bool, error) {
 	if err := r.beginSharedWrite(ctx); err != nil {
 		return false, err
 	}
@@ -245,7 +325,8 @@ func (r *Root) applyColdCreations(ctx context.Context, epoch string, page SyncPa
 	if err = r.guardState(ctx, tx); err != nil {
 		return false, err
 	}
-	units, err := r.deriveCreations(ctx, tx, epoch, page, objects)
+	ctx = context.WithValue(ctx, coldRecordKey{}, &coldRecords{tx: tx, heads: map[string]*fileRecord{}, owners: map[string]string{}})
+	units, err := r.deriveCreations(ctx, tx, epoch, prepared, objects)
 	if errors.Is(err, ErrConflict) {
 		return false, nil
 	}

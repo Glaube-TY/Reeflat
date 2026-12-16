@@ -275,7 +275,7 @@ func (r *Root) ExportCold(ctx context.Context, peer syncv1.Peer, cut syncv1.Cold
 		}
 		for _, raw := range page.Entries {
 			var entry syncv1.Entry
-			if json.Unmarshal(raw, &entry) != nil || entry.Seq != after+1 || len(entry.Units) != 1 || entry.Units[0].Original == nil {
+			if decodeColdOriginal(raw, &entry) != nil || entry.Seq != after+1 || len(entry.Units) != 1 || entry.Units[0].Original == nil {
 				return ErrIncompatible
 			}
 			proof, err := r.coldProof(ctx, cut.Epoch, entry.WriterID, authors)

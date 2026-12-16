@@ -24,7 +24,7 @@ func (link *syncLink) negotiate(ctx context.Context) error {
 		return err
 	}
 	defer reply.Body.Close()
-	link.window = false
+	link.window, link.bulk = false, false
 	if reply.StatusCode == http.StatusNotFound {
 		return nil
 	}
@@ -40,6 +40,7 @@ func (link *syncLink) negotiate(ctx context.Context) error {
 		return storage.ErrIncompatible
 	}
 	link.window = true
+	link.bulk = reply.Header.Get(syncv1.BulkHeader) == "v1-64"
 	return nil
 }
 
@@ -152,9 +153,68 @@ func uniqueBlobs(refs []syncv1.BlobRef) ([]syncv1.BlobRef, error) {
 	return distinct, nil
 }
 
+func (h *Host) uploadMissing(ctx context.Context, link *syncLink, peer syncv1.Peer, refs []syncv1.BlobRef) error {
+	var singles []syncv1.BlobRef
+	for link.bulk && len(refs) > 1 {
+		n, size := 0, int64(1)
+		for _, ref := range refs {
+			size += 68 + int64(ref.Bytes)
+			if n == syncv1.MaxPushFrames || size > syncv1.MaxEnvelopeBytes {
+				break
+			}
+			n++
+		}
+		if n < 2 {
+			singles = append(singles, refs[0])
+			refs = refs[1:]
+			continue
+		}
+		frames := make([][]byte, n)
+		for i, ref := range refs[:n] {
+			stream, length, err := h.root.SyncGetBlob(ctx, peer, ref.SHA256)
+			if err != nil {
+				return err
+			}
+			if length != int64(ref.Bytes) {
+				stream.Close()
+				return storage.ErrExternal
+			}
+			frame := make([]byte, 64+length)
+			copy(frame, ref.SHA256)
+			_, err = io.ReadFull(stream, frame[64:])
+			if err = errors.Join(err, stream.Close()); err != nil {
+				return err
+			}
+			frames[i] = frame
+		}
+		raw, err := syncv1.EncodeWindow(frames)
+		if err != nil {
+			return err
+		}
+		call, cancel := context.WithTimeout(ctx, 45*time.Second)
+		reply, err := link.request(call, http.MethodPost, "/blob-window", bytes.NewReader(raw), int64(len(raw)), syncv1.BlobWindowMedia)
+		if err != nil {
+			cancel()
+			return err
+		}
+		if reply.StatusCode != http.StatusNoContent {
+			err = responseFailure(reply)
+		}
+		reply.Body.Close()
+		cancel()
+		if err != nil {
+			return err
+		}
+		refs = refs[n:]
+	}
+	return transferBlobs(ctx, append(singles, refs...), func(work context.Context, ref syncv1.BlobRef) error { return h.uploadSyncBlob(work, link, peer, ref) })
+}
+
 func (h *Host) sendWindow(ctx context.Context, link *syncLink, limit int) (int, error) {
 	if !link.window {
 		limit = 1
+	} else if !link.bulk {
+		limit = min(limit, syncv1.PushLimits().Frames)
 	}
 	window, err := h.root.ClaimSyncWindow(ctx, link.binding.Epoch, limit)
 	if err != nil || len(window) == 0 {
@@ -198,9 +258,7 @@ func (h *Host) sendWindow(ctx context.Context, link *syncLink, limit int) (int, 
 				return 0, storage.ErrIncompatible
 			}
 		}
-		if err := transferBlobs(ctx, missing, func(work context.Context, ref syncv1.BlobRef) error {
-			return h.uploadSyncBlob(work, link, peer, ref)
-		}); err != nil {
+		if err := h.uploadMissing(ctx, link, peer, missing); err != nil {
 			return 0, err
 		}
 	}

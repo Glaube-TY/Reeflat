@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -136,6 +137,16 @@ func (r *Root) SyncPutBlob(ctx context.Context, peer syncv1.Peer, ref syncv1.Blo
 	return r.putSyncBlob(ctx, peer, ref, source, false)
 }
 
+func (r *Root) SyncPutBlobs(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef, bodies [][]byte) error {
+	if len(refs) < 1 || len(refs) > syncv1.MaxPushFrames || len(refs) != len(bodies) {
+		return ErrIncompatible
+	}
+	return r.stageObjects(ctx, len(refs), true, func(work context.Context, i int) error {
+		_, err := r.SyncPutBlob(work, peer, refs[i], bytes.NewReader(bodies[i]))
+		return err
+	})
+}
+
 func (r *Root) StageSyncDownload(ctx context.Context, peer syncv1.Peer, ref syncv1.BlobRef, source io.Reader) error {
 	if peer.DeviceID != r.DeviceID() {
 		return ErrForbidden
@@ -209,7 +220,7 @@ func (r *Root) receiveSyncBlob(ctx context.Context, parent, target string, ref s
 	if path.Dir(target) != parent {
 		return true, nil
 	}
-	return true, syncv1.Timed(ctx, "directory.sync", func() error { return r.synchronizeDirectory(parent) })
+	return true, r.syncObjectParent(ctx, parent)
 }
 
 func (r *Root) PromoteReceivedSyncBlobs(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef) error {

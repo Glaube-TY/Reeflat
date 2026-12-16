@@ -261,7 +261,7 @@ func Endpoint(r *http.Request) (string, bool) {
 		return "", false
 	}
 	switch path {
-	case "handshake", "space-join", "push", "blobs/missing", "push-window":
+	case "handshake", "space-join", "push", "blobs/missing", "push-window", "blob-window":
 		return path, r.Method == http.MethodPost
 	case "pull", "events", "capabilities", "cold-v1", "cold-v1/pack":
 		return path, r.Method == http.MethodGet
@@ -331,6 +331,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := source.ExportCold(ctx, peer, cut, w); err != nil {
 			return
+		}
+	case "blob-window":
+		if err := s.serveBlobWindow(w, r, peer); err != nil {
+			writeError(w, err)
 		}
 	case "capabilities", "push-window":
 		if err := s.serveWindow(w, r, peer); err != nil {

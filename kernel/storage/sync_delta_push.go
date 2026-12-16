@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"maps"
 	"slices"
@@ -483,10 +484,23 @@ func (r *Root) installSyncRow(ctx context.Context, tx *sql.Tx, writer stateWrite
 	for _, column := range adapter.columns {
 		value, set := prior[column.field]
 		if field, ok := entity.Fields[column.field]; ok {
-			decoder := json.NewDecoder(strings.NewReader(string(field.Value)))
-			decoder.UseNumber()
-			if err := decoder.Decode(&value); err != nil {
-				return ErrTypedRow
+			raw := jsontext.Value(field.Value)
+			switch raw.Kind() {
+			case '"', 'n', 't', 'f':
+				if err := json.Unmarshal(raw, &value); err != nil {
+					return ErrTypedRow
+				}
+			case '0':
+				if !json.Valid(raw) {
+					return ErrTypedRow
+				}
+				value = json.Number(strings.TrimSpace(string(raw)))
+			default:
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.UseNumber()
+				if err := decoder.Decode(&value); err != nil {
+					return ErrTypedRow
+				}
 			}
 			set = true
 		}
@@ -638,16 +652,18 @@ func (r *Root) installSyncRow(ctx context.Context, tx *sql.Tx, writer stateWrite
 		}
 		return nil
 	}
-	columns, values, updates := []string{}, []any{}, []string{}
-	for _, column := range adapter.columns {
-		name := quoteSQL(column.name)
-		columns = append(columns, name)
-		values = append(values, row[column.name])
-		if column.name != adapter.primaryKey {
-			updates = append(updates, name+"=excluded."+name)
+	if _, cold := writer.(*coldInserts); cold && written != nil && adapter.table != "entity_ownerships" {
+		mutation, err := adapter.mutation(row)
+		if err != nil {
+			return err
 		}
+		written[[2]string{adapter.wireType, entity.ID}] = mutation
 	}
-	_, err := writer.ExecContext(ctx, "INSERT INTO "+quoteSQL(adapter.table)+"("+strings.Join(columns, ",")+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",")+") ON CONFLICT("+quoteSQL(adapter.primaryKey)+") DO UPDATE SET "+strings.Join(updates, ","), values...)
+	values := make([]any, len(adapter.columns))
+	for i, column := range adapter.columns {
+		values[i] = row[column.name]
+	}
+	_, err := writer.ExecContext(ctx, adapter.upsertSQL, values...)
 	return dataConstraint(err)
 }
 

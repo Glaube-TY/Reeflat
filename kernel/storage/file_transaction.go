@@ -57,6 +57,15 @@ const managedFileLookupSQL = "SELECT " + managedFileColumns +
 func (r *Root) managedFileRecord(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, module, predicate string, arguments ...any) (*fileRecord, error) {
+	if tx, ok := db.(*sql.Tx); ok && predicate == "f.file_id=? AND v.revision=f.revision" && len(arguments) == 1 {
+		if records := recordsIn(ctx, tx); records != nil {
+			id, _ := arguments[0].(string)
+			if record := records.heads[id]; record != nil && record.control.ModuleKey == module {
+				head := *record
+				return &head, nil
+			}
+		}
+	}
 	args := append([]any{module}, arguments...)
 	row := db.QueryRowContext(ctx, managedFileLookupSQL+predicate, args...)
 	record, err := scanManagedFileRecord(row, nil)
