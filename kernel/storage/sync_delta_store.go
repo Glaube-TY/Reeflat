@@ -63,6 +63,9 @@ func validSyncBinding(binding SyncBinding) bool {
 }
 
 func (r *Root) ConfigureSyncBinding(ctx context.Context, binding SyncBinding) error {
+	if r.generation != nil && r.generation.Features.Sparse() {
+		return ErrUnsupportedFormat
+	}
 	if r.recoveryOffline || contract.IsReadOnly(ctx) || !validSyncBinding(binding) {
 		return ErrForbidden
 	}

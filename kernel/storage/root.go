@@ -125,6 +125,7 @@ func Open(directory string, create bool, secrets platform.SecretProtector, modul
 }
 
 type rootOpenOptions struct {
+	sparse                       bool
 	fail                         func(string) error
 	create, fixture, inspectOnly bool
 	workspace                    *WorkspaceIntent
@@ -266,6 +267,9 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			repairManifest = true
 			root.startupAdmission = nil
 		}
+		if !inspectOnly && options.sparse != root.generation.Features.Sparse() {
+			return nil, ErrUnsupportedFormat
+		}
 		if err := root.checkPendingJoin(); err != nil {
 			return nil, err
 		}
@@ -340,6 +344,12 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 		root.generation, err = newGeneration()
 		if err != nil {
 			return nil, err
+		}
+		if options.sparse {
+			root.generation.Features = sparseFeatures
+			if err = root.useSparseSchema(); err != nil {
+				return nil, err
+			}
 		}
 		if err = root.newGenerationDirectory(); err != nil {
 			return nil, err

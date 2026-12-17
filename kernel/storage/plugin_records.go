@@ -57,6 +57,10 @@ var recordDDL = []string{
 }
 
 var universalSchema = sync.OnceValues(func() (*platformDefinition, error) {
+	return buildUniversalSchema(nil)
+})
+
+func buildUniversalSchema(extra map[string][]string) (*platformDefinition, error) {
 	base, err := platformSchema()
 	if err != nil {
 		return nil, err
@@ -69,6 +73,7 @@ var universalSchema = sync.OnceValues(func() (*platformDefinition, error) {
 		if name == "state" {
 			statements = append(statements, recordDDL...)
 		}
+		statements = append(statements, extra[name]...)
 		db, err := driver.Open(":memory:", fts5.Register)
 		if err != nil {
 			return nil, err
@@ -88,7 +93,7 @@ var universalSchema = sync.OnceValues(func() (*platformDefinition, error) {
 	schema.State.Fingerprint = digest(schema.Stores["state"].canonical)
 	schema.universal = true
 	return &schema, nil
-})
+}
 
 func universalDefinition(plans []*ModulePlan) (*platformDefinition, error) {
 	schema, err := universalSchema()

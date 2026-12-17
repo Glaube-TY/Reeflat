@@ -23,6 +23,8 @@ const backupMetadataPath = "backup_metadata.json"
 const serverKeyPath = "files/.platform/server.key"
 
 type BackupMetadata struct {
+	Features storeFeatures `json:"requiredFeatures,omitempty"`
+
 	Format       int    `json:"format"`
 	BackupID     string `json:"backupId"`
 	DataSpaceID  string `json:"dataSpaceId"`
@@ -64,6 +66,11 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 		return nil, err
 	}
 
+	if r.generation != nil && r.generation.Features.Sparse() {
+		if err := r.inspectManifest(); err != nil {
+			return nil, err
+		}
+	}
 	id, err := contract.NewID()
 	if err != nil {
 		return nil, err
@@ -91,6 +98,9 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 
 	zw := zip.NewWriter(archive.file)
 	meta := &BackupMetadata{Format: 1, BackupID: id, DataSpaceID: r.spaceID, CreatedAt: time.Now().Unix(), Snapshot: snapshot}
+	if r.generation != nil {
+		meta.Features = r.generation.Features
+	}
 	add := func(name string, input io.Reader) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -303,8 +313,12 @@ func (r *Root) prepareBackup(ctx context.Context, targetDir string, openArchive 
 
 // RestoreBackup opens a prepared recovery copy using the original native protector when needed.
 func RestoreBackup(ctx context.Context, backupPath, targetDir string, secrets platform.SecretProtector, plans ...*ModulePlan) (*Root, error) {
-	if _, err := prepareBackupRestore(ctx, backupPath, targetDir, secrets, nil, plans...); err != nil {
+	meta, err := prepareBackupRestore(ctx, backupPath, targetDir, secrets, nil, plans...)
+	if err != nil {
 		return nil, err
+	}
+	if meta.Features.Sparse() {
+		return OpenSparse(targetDir, false, secrets)
 	}
 	return Open(targetDir, false, secrets, plans...)
 }
@@ -400,7 +414,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	if err != nil {
 		return BackupMetadata{}, fmt.Errorf("validate restored workspace: %w", err)
 	}
-	if root.SpaceID() != meta.DataSpaceID || !recovery.matches(root) {
+	if root.SpaceID() != meta.DataSpaceID || !recovery.matches(root) || root.generation.Features != meta.Features {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, root.Close())
 	}
 	if len(key) != 0 {

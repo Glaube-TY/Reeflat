@@ -42,7 +42,7 @@ func classifyManifest(manifest []byte) workspaceFormat {
 		return formatFuture
 	}
 	if features, present := value["requiredFeatures"]; present {
-		if list, valid := features.([]any); !valid || len(list) > 0 {
+		if list, valid := features.([]any); !valid || len(list) > 1 || len(list) == 1 && list[0] != sparseFeature {
 			return formatFuture
 		}
 	}

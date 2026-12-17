@@ -66,6 +66,8 @@ func (r *Root) verifyGenerationFormat() error {
 }
 
 type storeGeneration struct {
+	Features storeFeatures `json:"requiredFeatures,omitempty"`
+
 	Format      string `json:"format"`
 	Version     int    `json:"formatVersion"`
 	Created     string `json:"createdAt"`
@@ -200,6 +202,14 @@ func (r *Root) chooseGeneration(source []byte) error {
 	expected, err := json.Marshal(g)
 	if err != nil || !bytes.Equal(plain, expected) {
 		return ErrGroupUnproven
+	}
+	if r.generation != nil {
+		return nil
+	}
+	if g.Features.Sparse() {
+		if err := r.useSparseSchema(); err != nil {
+			return err
+		}
 	}
 	r.generation = &g
 	return nil
