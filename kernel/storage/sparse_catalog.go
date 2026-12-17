@@ -11,14 +11,10 @@ import (
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	f "github.com/Glaube-TY/Reeflat/kernel/foundation"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
-type SparseDescriptor struct {
-	f.Description
-	Definition        *f.Definition
-	Timeline, Unique  bool
-	Target, Successor string
-}
+type SparseDescriptor = syncv1.SparseDescriptor
 
 type sparseCatalog map[string]SparseDescriptor
 

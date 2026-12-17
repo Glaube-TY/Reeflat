@@ -46,6 +46,9 @@ func (f *storeFeatures) UnmarshalJSON(raw []byte) error {
 var sparseSchema = sync.OnceValues(func() (*platformDefinition, error) {
 	return buildUniversalSchema(map[string][]string{
 		"state": {
+			`CREATE TABLE sparse_groups(entity TEXT NOT NULL,field TEXT NOT NULL,group_id TEXT NOT NULL,PRIMARY KEY(entity,field)) STRICT`,
+			`CREATE TABLE sparse_replica(singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,watermark INTEGER NOT NULL,proof TEXT NOT NULL) STRICT`,
+			`CREATE TABLE sparse_journal(id TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE,envelope TEXT NOT NULL,pending INTEGER NOT NULL CHECK(pending IN (0,1)),isolation TEXT NOT NULL) STRICT`,
 			`CREATE TABLE sparse_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,catalog TEXT NOT NULL) STRICT`,
 			`INSERT INTO sparse_clock VALUES(1,0,'')`,
 			`CREATE TABLE sparse_editions(id TEXT PRIMARY KEY,version INTEGER NOT NULL UNIQUE) STRICT`,
@@ -71,6 +74,7 @@ var sparseSchema = sync.OnceValues(func() (*platformDefinition, error) {
 			`CREATE TABLE sparse_terms(field TEXT NOT NULL,kind TEXT NOT NULL,term TEXT NOT NULL,business_time TEXT NOT NULL,created_at INTEGER NOT NULL,entity_id TEXT NOT NULL,PRIMARY KEY(field,kind,term,business_time,created_at,entity_id)) STRICT`,
 		},
 		"runtime": {
+			`CREATE TABLE sparse_import(singleton INTEGER PRIMARY KEY CHECK(singleton=1),target TEXT NOT NULL,base TEXT NOT NULL,cut TEXT NOT NULL,endpoint TEXT NOT NULL,phase TEXT NOT NULL) STRICT`,
 			`CREATE TABLE sparse_uploads(request TEXT PRIMARY KEY,subject TEXT NOT NULL,dataset TEXT NOT NULL,attachment TEXT NOT NULL,version_id TEXT NOT NULL,object_id TEXT NOT NULL,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND 67108864),received INTEGER NOT NULL CHECK(received BETWEEN 0 AND bytes),prefix_hash TEXT NOT NULL,stage TEXT NOT NULL UNIQUE,lease INTEGER NOT NULL) STRICT`,
 		},
 	})
@@ -94,6 +98,9 @@ func OpenSparse(directory string, create bool, secrets platform.SecretProtector)
 }
 
 func (r *Root) sparseTx(ctx context.Context, write bool, run func(*sql.Tx) error) error {
+	return r.sparseTransaction(ctx, write, false, run)
+}
+func (r *Root) sparseTransaction(ctx context.Context, write, replica bool, run func(*sql.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -121,6 +128,15 @@ func (r *Root) sparseTx(ctx context.Context, write bool, run func(*sql.Tx) error
 	defer tx.Rollback()
 	if err = r.guardState(ctx, tx); err != nil {
 		return err
+	}
+	if write && !replica {
+		var bound bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_replica)").Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
+			return ErrForbidden
+		}
 	}
 	if err = run(tx); err != nil {
 		return err

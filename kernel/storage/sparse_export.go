@@ -33,7 +33,11 @@ func (r *Root) exportSparse(ctx context.Context, out io.Writer, view *SparseView
 	if out == nil {
 		return f.ErrInvalid
 	}
-	return r.sparseTx(ctx, false, func(tx *sql.Tx) error {
+	return r.sparseTx(ctx, false, sparseExportWriter(ctx, out, view, fields))
+}
+
+func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fields []string) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error {
 		hash := sha256.New()
 		encoder := json.NewEncoder(io.MultiWriter(out, hash))
 		emit := func(kind string, content any) error {
@@ -107,6 +111,8 @@ func (r *Root) exportSparse(ctx context.Context, out io.Writer, view *SparseView
 		}
 		if view == nil {
 			for _, part := range []struct{ kind, query string }{
+				{"signedTransaction", "SELECT json_object('id',id,'isolation',isolation,'envelope',json(envelope)) FROM sparse_journal WHERE pending=0 ORDER BY id"},
+				{"fieldConflict", "SELECT json_object('entity',entity,'field',field,'id',group_id) FROM sparse_groups ORDER BY entity,field"},
 				{"edition", "SELECT json_object('id',id,'version',version) FROM sparse_editions ORDER BY version"},
 				{"description", "SELECT json_object('version',version,'descriptor',json(body)) FROM sparse_descriptions ORDER BY version,id"},
 				{"identity", "SELECT json_object('id',id,'kind',kind,'source',source,'parent',parent,'createdBy',created_by) FROM sparse_ids ORDER BY id"},
@@ -139,5 +145,5 @@ func (r *Root) exportSparse(ctx context.Context, out io.Writer, view *SparseView
 			return err
 		}
 		return json.NewEncoder(out).Encode(sparseLine{"sha256", hex.EncodeToString(hash.Sum(nil))})
-	})
+	}
 }
