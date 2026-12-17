@@ -71,6 +71,9 @@ func (m SparseMember) check(t v.SparseTransaction) error {
 		return f.ErrDenied
 	}
 	for _, op := range t.Operations {
+		if op.Manifest == nil && (op.Predecessor != "" || op.Name != "" || op.MIME != "") {
+			return f.ErrInvalid
+		}
 		if op.Action == "describe" || op.Action == "reinstate" {
 			if !m.Schema || op.Descriptor == nil || op.Descriptor.Source != m.Source || op.Entity != "" || op.Collection != "" || len(op.Writes)+len(op.Reads) != 0 || op.Strict || op.Manifest != nil {
 				return f.ErrDenied
@@ -114,7 +117,7 @@ func (m SparseMember) check(t v.SparseTransaction) error {
 				return f.ErrInvalid
 			}
 			for _, value := range op.Writes {
-				if value.Kind != f.Reference || value.Scalar != op.Manifest.AttachmentID {
+				if value.Kind != f.Reference || value.Scalar != op.Manifest.VersionID || !validFileLeaf(op.Name) || strings.ContainsAny(op.Name, "/\\") || len(op.MIME) > 255 || !strings.Contains(op.MIME, "/") || strings.ContainsAny(op.MIME, "\r\n") {
 					return f.ErrInvalid
 				}
 			}
@@ -310,6 +313,29 @@ func (e *sparseEvent) derive(prior sparseGraph, member SparseMember) ([][]string
 					return nil, f.ErrDenied
 				}
 				key := id + "/" + field
+				if m := op.Manifest; m != nil {
+					if d.Target != "" {
+						return nil, f.ErrInvalid
+					}
+					found := false
+					for _, ancestor := range prior {
+						for j, other := range ancestor.Transaction.Operations {
+							old := other.Manifest
+							if old == nil || old.AttachmentID != m.AttachmentID {
+								continue
+							}
+							if other.Entity != id || other.Writes[field].Kind != f.Reference || op.Predecessor == "" {
+								return nil, f.ErrReuse
+							}
+							if old.VersionID == op.Predecessor && slices.Contains(b.heads[key], fmt.Sprintf("%s/%d", ancestor.id, j)) {
+								found = true
+							}
+						}
+					}
+					if op.Predecessor != "" && !found {
+						return nil, f.ErrParent
+					}
+				}
 				need("catalog/" + field)
 				need(key)
 				if len(b.heads[key]) > 1 && op.Action != "resolve" && d.Definition.Kind != f.Set {

@@ -41,6 +41,7 @@ type Root struct {
 	cancelIndex     context.CancelFunc
 	recoveryOffline bool
 	mu              sync.Mutex
+	attachments     sparseStorage
 	sharedWrites    sync.Mutex
 	peerWork        sync.Mutex
 
@@ -519,6 +520,8 @@ func (r *Root) Close() error {
 	}
 	r.rotation.mu.Lock()
 	defer r.rotation.mu.Unlock()
+	r.attachments.gate.Lock()
+	defer r.attachments.gate.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for r.publicationIO != nil {

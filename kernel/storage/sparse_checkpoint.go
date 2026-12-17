@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	f "github.com/Glaube-TY/Reeflat/kernel/foundation"
 	v "github.com/Glaube-TY/Reeflat/kernel/syncv1"
@@ -16,11 +15,6 @@ type SparsePack struct {
 	Signature          []byte
 }
 
-func (pack SparsePack) signingBytes() ([]byte, error) {
-	pack.Signature = nil
-	body, err := json.Marshal(pack)
-	return append([]byte("reeflat/sparse-records@1/checkpoint\n"), body...), err
-}
 func (s *SparseReplica) verifyPack(pack SparsePack) error {
 	if err := s.hello.Accept(pack.Checkpoint.Hello); err != nil {
 		return err
@@ -138,10 +132,16 @@ func (s *SparseReplica) Import(ctx context.Context, stage *Root, cut, tail Spars
 	if err = marker("building"); err != nil {
 		return empty, err
 	}
+	if _, err = isolated.FetchSparse(ctx, s, cut); err != nil {
+		return empty, err
+	}
 	if _, err = isolated.accept(ctx, first.Hello, first.Entries, nil, &first); err != nil {
 		return empty, err
 	}
 	if err = marker("tail"); err != nil {
+		return empty, err
+	}
+	if _, err = isolated.FetchSparse(ctx, s, tail); err != nil {
 		return empty, err
 	}
 	if _, err = isolated.accept(ctx, end.Hello, end.Entries, &first.Proof, &end); err != nil {

@@ -57,8 +57,17 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 		return nil, ErrUnsafePath
 	}
 
+	r.attachments.gate.RLock()
+	defer r.attachments.gate.RUnlock()
+	r.attachments.backup.Lock()
+	defer r.attachments.backup.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			r.mu.Unlock()
+		}
+	}()
 	if r.closed.Load() {
 		return nil, ErrConflict
 	}
@@ -106,7 +115,7 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 			return err
 		}
 		method := uint16(zip.Deflate)
-		if snapshot {
+		if snapshot || strings.HasPrefix(name, sparseObjects+"/") {
 			method = zip.Store
 		}
 		entry, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
@@ -148,6 +157,7 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 	if err := addRootFile("reeflat.json"); err != nil {
 		return nil, err
 	}
+	var largeFiles []string
 	for _, directory := range []string{"files", "plugins", "themes", "icons"} {
 		if _, err := r.dir.Lstat(directory); errors.Is(err, os.ErrNotExist) && directory != "files" {
 			continue
@@ -163,10 +173,32 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 			if !entry.Type().IsRegular() {
 				return ErrUnsafePath
 			}
+			if meta.Features.Sparse() && (strings.HasPrefix(name, sparseObjects+"/") || strings.HasPrefix(name, sparseIncoming+"/")) {
+				largeFiles = append(largeFiles, name)
+				return nil
+			}
 			return addRootFile(name)
 		})
 		if err != nil {
 			return nil, err
+		}
+	}
+	if meta.Features.Sparse() {
+		refs, err := sparseReferences(ctx, r.db["state"])
+		if err != nil {
+			return nil, err
+		}
+		locked = false
+		r.mu.Unlock()
+		for hash, size := range refs {
+			if err = r.checkObject(ctx, hash, size, io.Discard); err != nil {
+				return nil, err
+			}
+		}
+		for _, name := range largeFiles {
+			if err = addRootFile(name); err != nil {
+				return nil, err
+			}
 		}
 	}
 	entry, err := zw.Create(backupMetadataPath)
@@ -361,6 +393,11 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 
 	parentPath := filepath.Dir(target)
+	if meta.Features.Sparse() {
+		if err := sparseRestoreBudget(parentPath, archive); err != nil {
+			return BackupMetadata{}, err
+		}
+	}
 	if err := os.MkdirAll(parentPath, 0700); err != nil {
 		return BackupMetadata{}, err
 	}
@@ -416,6 +453,15 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 	if root.SpaceID() != meta.DataSpaceID || !recovery.matches(root) || root.generation.Features != meta.Features {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, root.Close())
+	}
+	if meta.Features.Sparse() {
+		state, err := root.inspectDatabaseConnection("state")
+		if err != nil {
+			return BackupMetadata{}, errors.Join(err, root.Close())
+		}
+		if err = errors.Join(root.verifySparseFiles(ctx, state), state.Close()); err != nil {
+			return BackupMetadata{}, errors.Join(err, root.Close())
+		}
 	}
 	if len(key) != 0 {
 		if err := root.exclusiveWrite(serverKeyPath, key); err != nil {

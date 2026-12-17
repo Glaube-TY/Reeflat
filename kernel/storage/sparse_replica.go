@@ -284,6 +284,11 @@ func (s *SparseReplica) accept(ctx context.Context, peer v.SparseHello, entries 
 	if err := s.hello.Accept(peer); err != nil {
 		return outcome, err
 	}
+	s.root.attachments.gate.RLock()
+	defer s.root.attachments.gate.RUnlock()
+	if err := s.verifyObjects(ctx, entries); err != nil {
+		return outcome, err
+	}
 	err := s.root.sparseTransaction(ctx, true, true, func(tx *sql.Tx) error {
 		old, err := s.load(ctx, tx)
 		if err != nil {

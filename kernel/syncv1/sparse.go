@@ -49,6 +49,9 @@ type SparseOperation struct {
 	Reads                      []string
 	Strict                     bool
 	Manifest                   *f.Manifest
+	Predecessor                string `json:"predecessor,omitempty"`
+	Name                       string `json:"name,omitempty"`
+	MIME                       string `json:"mime,omitempty"`
 }
 type SparseTransaction struct {
 	Space, Epoch, Authorization, Author, Request, Dataset string

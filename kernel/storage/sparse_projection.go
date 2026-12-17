@@ -222,6 +222,9 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 				continue
 			}
 			for id, kind := range map[string]f.IdentityKind{m.AttachmentID: f.Attachment, m.VersionID: f.Version, m.ObjectID: f.Object} {
+				if kind == f.Attachment && op.Predecessor != "" {
+					continue
+				}
 				parent := e.Transaction.Dataset
 				if kind == f.Version {
 					parent = m.AttachmentID
@@ -233,7 +236,7 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_objects VALUES(?,?,?,?)", m.ObjectID, m.SHA256, m.Bytes, m.Layout); err != nil {
 				return "", false, err
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_attachments VALUES(?,?,?,NULL,'','',0)", m.VersionID, m.AttachmentID, m.ObjectID); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_attachments VALUES(?,?,?,NULLIF(?,''),?,?,0)", m.VersionID, m.AttachmentID, m.ObjectID, op.Predecessor, op.Name, op.MIME); err != nil {
 				return "", false, err
 			}
 			for field := range op.Writes {
