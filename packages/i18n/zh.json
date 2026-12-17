@@ -526,6 +526,7 @@
   "settings.updateReady": "更新已校验，可以安装。",
   "settings.updateAllowInstall": "授权安装来源后，返回并再次选择保存并更新。",
   "settings.updateDraftsPending": "请处理未确认的输入后重试。",
+  "settings.updateUpgradeRequired": "此更新需要当前客户端不支持的能力。请通过官方安装包升级。",
   "settings.updateUnavailable": "暂时无法检查或安装更新。",
   "settings.updateDownloadFailed": "下载或校验失败。请重试。",
   "settings.updateSaving": "正在保存输入并准备安装。",

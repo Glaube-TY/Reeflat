@@ -32,8 +32,21 @@ export function releaseDocument(bytes,label){
 
 const integer=(number,low,high)=>Number.isSafeInteger(number)&&number>=low&&number<=high;
 
+// Security selectors are only valid at their documented locations. Other display metadata stays extensible.
+export function checkReleaseFeatures(metadata){
+ const product=metadata?.reeflat, windows=metadata?.platforms?.['windows-x86_64'];
+ if(!product||!windows||Object.hasOwn(metadata,'requiredFeatures'))throw Error('Invalid feature envelope');
+ const features=Object.hasOwn(product,'requiredFeatures')?product.requiredFeatures:[];
+ if(!Array.isArray(features)||features.length>32||new Set(features).size!==features.length||
+    !features.every(f=>f==='windows-key-id@1'))throw Error('Unsupported requiredFeatures: upgrade required');
+ if(Object.keys(windows).some(k=>['publickey','algorithm','purpose','generation','signatures','signature','keyid'].includes(k.toLowerCase())&&k!=='signature'&&k!=='keyId')||
+    (Object.hasOwn(windows,'keyId')!==features.includes('windows-key-id@1'))||
+    (Object.hasOwn(windows,'keyId')&&(typeof windows.keyId!=='string'||!/^[A-Za-z0-9@+._:-]{1,128}$/.test(windows.keyId))))throw Error('Ambiguous or malformed installer signature');
+}
+
 export function manifestMetadata(bytes,label,requestedChannel){
  const metadata=releaseDocument(bytes,label);
+ checkReleaseFeatures(metadata);
  const version=parseReleaseVersion(metadata?.version);
  const product=metadata?.reeflat;
  if(!version||product?.format!=='reeflat-release'||product.schema!==1||product.channel!==version.channel||

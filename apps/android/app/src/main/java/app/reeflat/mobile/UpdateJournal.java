@@ -16,7 +16,7 @@ final class UpdateJournal {
         {"platform", "android"}, {"edition", "debug|release"}, {"event", "check|download|install|verify"},
         {"channel", "stable|preview"}, {"source", "none|github|r2"}, {"route", "none|direct|proxy"},
         {"stage", "available|current|empty|ahead|unavailable|ready|handoff|verifying|cancelled|failed|restart_required|incomplete|verified|external_change|safe_mode"},
-        {"code", "ok|update_unavailable|update_download_failed|permission|cancelled|insufficient_storage|update_snapshot_failed|update_drain_timeout|update_shutdown_failed|update_drafts_pending|update_incomplete|safe_mode_manual|safe_mode_automatic"},
+        {"code", "ok|update_unavailable|upgrade_required|update_download_failed|permission|cancelled|insufficient_storage|update_snapshot_failed|update_drain_timeout|update_shutdown_failed|update_drafts_pending|update_incomplete|safe_mode_manual|safe_mode_automatic"},
         {"elapsedBucket", "<500ms|<2s|<10s|>=10s"}, {"attemptId", "[a-f0-9A-F]{8,16}"}
     };
     private final File marker;

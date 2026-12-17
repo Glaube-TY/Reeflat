@@ -22,6 +22,28 @@ final class ReleaseJson {
         }
     }
 
+    static void checkFeatures(JSONObject payload, JSONObject product, JSONObject windows) throws IOException, JSONException {
+        if (payload.has("requiredFeatures")) throw new IOException("misplaced requiredFeatures");
+        boolean keyed = false;
+        if (product.has("requiredFeatures")) {
+            JSONArray list = product.optJSONArray("requiredFeatures");
+            if (list == null || list.length() > 32) throw new IOException("upgrade_required");
+            for (int i=0; i<list.length(); i++) {
+                if (keyed || !"windows-key-id@1".equals(list.get(i))) throw new IOException("upgrade_required");
+                keyed = true;
+            }
+        }
+        for (var it=windows.keys(); it.hasNext();) {
+            String key=it.next();
+            switch(key.toLowerCase(java.util.Locale.ROOT)) {
+                case "signature", "signatures", "keyid", "publickey", "algorithm", "purpose", "generation" -> {
+                    if (!"signature".equals(key) && !"keyId".equals(key)) throw new IOException("ambiguous signature");
+                }
+                default -> { }
+            }
+        }
+        if (windows.has("keyId") != keyed || keyed && (!(windows.opt("keyId") instanceof String id) || !id.matches("[A-Za-z0-9@+._:-]{1,128}"))) throw new IOException("invalid keyId");
+    }
     private static String unicode(String value) throws IOException {
         if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) throw new IOException();
         return value;

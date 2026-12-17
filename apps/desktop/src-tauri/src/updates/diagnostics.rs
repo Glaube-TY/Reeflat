@@ -31,7 +31,7 @@ fn encode(row: &Value, now: u64) -> Option<String> {
         ),
         (
             "code",
-            "ok update_unavailable update_download_failed update_shutdown_failed update_snapshot_failed update_drain_timeout update_drafts_pending cancelled insufficient_storage update_incomplete safe_mode_automatic safe_mode_manual",
+            "ok update_unavailable upgrade_required update_download_failed update_shutdown_failed update_snapshot_failed update_drain_timeout update_drafts_pending cancelled insufficient_storage update_incomplete safe_mode_automatic safe_mode_manual",
         ),
         ("elapsedBucket", "<500ms <2s <10s >=10s"),
     ];

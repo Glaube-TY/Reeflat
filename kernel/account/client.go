@@ -47,6 +47,7 @@ type Client struct {
 	life               context.Context
 	cancel             context.CancelFunc
 	closed             atomic.Bool
+	entitlementFloor   atomic.Int32
 	installation       atomic.Pointer[string]
 	workspaceDirectory atomic.Pointer[string]
 }
@@ -453,7 +454,7 @@ func (c *Client) RefreshBoundProof(ctx context.Context, current *Session, device
 	if !slices.Contains(current.entitlements, SelfHostedMultiDevice) {
 		return nil, ErrEntitlement
 	}
-	key, err := c.EntitlementKey(ctx)
+	keyDocument, err := c.send(ctx, http.MethodGet, "/api/entitlement-key", "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -469,10 +470,37 @@ func (c *Client) RefreshBoundProof(ctx context.Context, current *Session, device
 	if exactObject(source, []string{"token", "capability", "issuedAt"}, &reply) != nil {
 		return nil, responseFailure(http.MethodPost, ErrProtocol)
 	}
+	var keyState map[string]json.RawMessage
+	if contract.Decode(keyDocument, &keyState) != nil {
+		return nil, ErrProtocol
+	}
+	floor := 1
+	if raw, ok := keyState["minGeneration"]; ok {
+		if json.Unmarshal(raw, &floor) != nil || floor < 1 || floor > 2147483647 {
+			return nil, ErrProtocol
+		}
+	}
+	// Never move a live issuer connection back to an older trusted key-set floor.
+	if int32(floor) < c.entitlementFloor.Load() {
+		return nil, ErrProtocol
+	}
+	key, err := selectEntitlementKey(keyDocument, reply.Token, floor)
+	if err != nil {
+		return nil, err
+	}
 	claims, err := VerifyEntitlement(reply.Token, key, current.profile.ID, device.DeviceID, device.DataSpaceID, now)
 	stamp, stampErr := parseAccountTime(reply.IssuedAt)
 	if err != nil || stampErr != nil || reply.Capability != SelfHostedMultiDevice || stamp.Unix() != claims.IssuedAt {
 		return nil, responseFailure(http.MethodPost, ErrProtocol)
+	}
+	for {
+		previous := c.entitlementFloor.Load()
+		if int32(floor) < previous {
+			return nil, ErrProtocol
+		}
+		if int32(floor) == previous || c.entitlementFloor.CompareAndSwap(previous, int32(floor)) {
+			break
+		}
 	}
 	return &Proof{reply.Token, key, claims}, nil
 }

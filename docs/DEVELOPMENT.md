@@ -79,3 +79,9 @@ npm run release -- --prune-r2 --channel stable --keep 2 --apply "<fingerprint>"
 在仓库根运行 `docker compose build reeflat`。数据卷、访问配置和更新步骤见 [Docker 部署](DOCKER.md)。
 
 公开 CI 手动核对 Linux 源码和 Windows 开发构建。提交前执行受影响入口的检查。涉及安装、权限和数据恢复时，同时验证实际宿主及可恢复性。界面和扩展遵循[界面规范](DESIGN.md)、[数据契约](DATA.md)与[插件 SDK](PLUGIN_SDK.md)。
+
+### 更新与权益公钥轮换
+
+Windows 安装包按内置 `tool/windows-update-keys.json` 选择 Minisign 公钥。旧单钥清单固定使用 `legacyKeyId`；新清单在 `reeflat.requiredFeatures` 声明 `windows-key-id@1`，并在 `platforms.windows-x86_64.keyId` 标出签名键。清单不能提供信任公钥。先发布能识别新公钥的客户端，再切换签名；用 `REEFLAT_WINDOWS_SIGNING_KEY_ID` 选择已预置的热签或恢复公钥，密钥材料仍在受保护位置。恢复公钥需事先安全登记，未配置的槽不能验签。退役公钥标记 revoked 或提高最低代次。离线旧客户端无法保证即时撤销；失陷时通过独立可信渠道重新获取客户端。
+
+权益 Ed25519 验签公钥列表来自配置的 HTTPS 发行方或先前验证后保存的受保护凭证，不能从权益证明自行导入。未签名的 keyId 只用于定位，实际核对原始签名字节与声明。旧单钥来源归在第一代。`{"keys":[...],"minGeneration":N}` 中的下限由可信服务提供；同一运行期连接不接受已观察下限回退。重启后以新版编译策略或重新获取的可信服务状态为准，不将此保障描述为永久离线撤销。市场索引、发布者与权益、安装器均属独立用途；市场角色目前仅是契约预留，Android APK 继续由 Android 签名证书控制。

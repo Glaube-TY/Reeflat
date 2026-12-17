@@ -133,6 +133,41 @@ func approvedReleaseAsset(raw string) bool {
 	return false
 }
 
+var errReleaseFeatures = errors.New("update requires newer application")
+
+func releaseFeatureGate(manifest, product, windows map[string]any) error {
+	if _, misplaced := manifest["requiredFeatures"]; misplaced {
+		return ErrInvalid
+	}
+	keyed := false
+	if raw, present := product["requiredFeatures"]; present {
+		list, ok := raw.([]any)
+		if !ok || len(list) > 32 {
+			return errReleaseFeatures
+		}
+		for _, item := range list {
+			s, ok := item.(string)
+			if !ok || s != "windows-key-id@1" || keyed {
+				return errReleaseFeatures
+			}
+			keyed = true
+		}
+	}
+	for k := range windows {
+		switch strings.ToLower(k) {
+		case "signature", "signatures", "keyid", "publickey", "algorithm", "purpose", "generation":
+			if k != "signature" && k != "keyId" {
+				return ErrInvalid
+			}
+		}
+	}
+	id, present := windows["keyId"]
+	if present != keyed || present && !contract.ValidTrustID(releaseString(id)) {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func validateRelease(body []byte, channel string) (string, error) {
 	var manifest map[string]any
 	if len(body) > 64*1024 || contract.Decode(body, &manifest) != nil {
@@ -155,6 +190,9 @@ func validateRelease(body []byte, channel string) (string, error) {
 		}
 	}
 	windows := releaseObject(releaseObject(manifest["platforms"])["windows-x86_64"])
+	if err := releaseFeatureGate(manifest, product, windows); err != nil {
+		return "", err
+	}
 	setup := ReleaseAsset("github", version, "windows")
 	android := releaseObject(product["android"])
 	code := releaseInteger(android["versionCode"])
@@ -335,6 +373,9 @@ func (router *NetworkRouter) CheckRelease(parent context.Context, mode, current,
 		candidate, err := validateRelease(attempt.body, channel)
 		if err != nil {
 			result.Diagnostic.Stage = "manifest"
+			if errors.Is(err, errReleaseFeatures) {
+				result.Diagnostic.Stage = "upgrade_required"
+			}
 			return false
 		}
 		if version == "" {

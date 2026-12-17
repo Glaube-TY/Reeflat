@@ -184,7 +184,7 @@ func ErrorCode(err error) string {
 			return candidate.Error()
 		}
 	}
-	for _, candidate := range []error{storage.ErrUnknown, storage.ErrForbidden, storage.ErrNotFound, storage.ErrConflict, storage.ErrExternal, storage.ErrUnsafePath, storage.ErrSystemActionPending} {
+	for _, candidate := range []error{storage.ErrUnknown, storage.ErrForbidden, storage.ErrNotFound, storage.ErrConflict, storage.ErrExternal, storage.ErrUnsafePath, storage.ErrSystemActionPending, storage.ErrBackupUpgradeRequired} {
 		if errors.Is(err, candidate) {
 			return candidate.Error()
 		}

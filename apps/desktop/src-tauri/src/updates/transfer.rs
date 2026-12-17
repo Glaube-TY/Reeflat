@@ -255,15 +255,6 @@ impl Integrity<'_> {
     }
 }
 
-fn public_key() -> &'static str {
-    static CONFIG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    CONFIG.get_or_init(|| {
-        serde_json::from_str(include_str!("../../tauri.conf.json")).expect("updater configuration")
-    })["plugins"]["updater"]["pubkey"]
-        .as_str()
-        .unwrap_or_default()
-}
-
 impl Pending {
     fn integrity(&self) -> Integrity<'_> {
         Integrity {
@@ -271,7 +262,7 @@ impl Pending {
             digest: &self.sha256,
             version: &self.update.version,
             signature: &self.update.signature,
-            key: public_key(),
+            key: self.signing_key,
         }
     }
 }

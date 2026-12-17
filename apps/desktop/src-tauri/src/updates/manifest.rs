@@ -88,12 +88,56 @@ pub(super) fn matches(product: &Value, channel: &str) -> bool {
         && product["channel"].as_str() == Some(channel)
 }
 
+pub(super) fn feature_gate(raw: &Value) -> Option<()> {
+    let product = raw.get("reeflat")?.as_object()?;
+    let windows = raw.get("platforms")?.get("windows-x86_64")?.as_object()?;
+    if raw.get("requiredFeatures").is_some() {
+        return None;
+    }
+    let mut keyed = false;
+    if let Some(v) = product.get("requiredFeatures") {
+        let list = v.as_array()?;
+        if list.len() > 32 {
+            return None;
+        }
+        for f in list {
+            if keyed || f.as_str()? != "windows-key-id@1" {
+                return None;
+            }
+            keyed = true;
+        }
+    }
+    if windows.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "publickey"
+                | "algorithm"
+                | "purpose"
+                | "generation"
+                | "signatures"
+                | "signature"
+                | "keyid"
+        ) && k != "signature"
+            && k != "keyId"
+    }) {
+        return None;
+    }
+    if windows.contains_key("keyId") != keyed {
+        return None;
+    }
+    if keyed && !super::trust::valid_id(windows["keyId"].as_str()?) {
+        return None;
+    }
+    Some(())
+}
+
 pub(super) fn parse(raw: &[u8], channel: &str) -> Option<Value> {
     if raw.len() > 65536 {
         return None;
     }
     unique_keys(raw)?;
     let metadata: Value = serde_json::from_slice(raw).ok()?;
+    feature_gate(&metadata)?;
     let version = metadata["version"].as_str()?;
     let product = &metadata["reeflat"];
     let windows = &metadata["platforms"]["windows-x86_64"];

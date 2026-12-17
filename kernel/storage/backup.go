@@ -3,6 +3,8 @@ package storage
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,14 +27,17 @@ const serverKeyPath = "files/.platform/server.key"
 type BackupMetadata struct {
 	Features storeFeatures `json:"requiredFeatures"`
 
-	Format       int    `json:"format"`
-	BackupID     string `json:"backupId"`
-	DataSpaceID  string `json:"dataSpaceId"`
-	CreatedAt    int64  `json:"createdAt"`
-	FilesCount   int    `json:"filesCount"`
-	ObjectsCount int    `json:"objectsCount"`
-	ManifestHash string `json:"manifestHash,omitempty"`
-	Snapshot     bool   `json:"snapshot,omitempty"`
+	Format        string      `json:"format"`
+	Schema        int         `json:"schema"`
+	MinAppVersion string      `json:"minAppVersion"`
+	Scope         string      `json:"scope"`
+	Encryption    string      `json:"encryption"`
+	MemberIndex   backupIndex `json:"memberIndex"`
+	BackupID      string      `json:"backupId"`
+	DataSpaceID   string      `json:"dataSpaceId"`
+	CreatedAt     int64       `json:"createdAt"`
+	FilesCount    int         `json:"filesCount"`
+	Snapshot      bool        `json:"snapshot,omitempty"`
 }
 
 // CreateBackup captures committed SQLite pages and their files under the Root write lock.
@@ -106,7 +111,8 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 	}()
 
 	zw := zip.NewWriter(archive.file)
-	meta := &BackupMetadata{Format: 1, BackupID: id, DataSpaceID: r.spaceID, CreatedAt: time.Now().Unix(), Snapshot: snapshot}
+	var members []backupMember
+	meta := &BackupMetadata{Format: "reeflat-backup", Schema: 1, MinAppVersion: "0.0.4", Scope: "workspace-full", Encryption: "none", BackupID: id, DataSpaceID: r.spaceID, CreatedAt: time.Now().Unix(), Snapshot: snapshot}
 	if r.generation != nil {
 		meta.Features = r.generation.Features
 	}
@@ -122,9 +128,18 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(entry, backupReader{ctx, input}); err != nil {
+		if len(members) >= maxBackupMembers || !validBackupMember(name) {
+			return ErrIncompatible
+		}
+		h := sha256.New()
+		n, err := io.Copy(io.MultiWriter(entry, h), io.LimitReader(backupReader{ctx, input}, (1<<40)+1))
+		if n > 1<<40 {
+			return ErrIncompatible
+		}
+		if err != nil {
 			return err
 		}
+		members = append(members, backupMember{name, n, hex.EncodeToString(h.Sum(nil))})
 		meta.FilesCount++
 		return nil
 	}
@@ -200,6 +215,10 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 				return nil, err
 			}
 		}
+	}
+	meta.MemberIndex, err = writeBackupIndex(zw, members)
+	if err != nil {
+		return nil, err
 	}
 	entry, err := zw.Create(backupMetadataPath)
 	if err != nil {
@@ -379,14 +398,12 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	if err != nil {
 		return BackupMetadata{}, err
 	}
-	metaFile, err := archive.Open(backupMetadataPath)
+	meta, members, err := readBackupManifest(ctx, archive)
 	if err != nil {
 		return BackupMetadata{}, err
 	}
-	var meta BackupMetadata
-	err = json.NewDecoder(io.LimitReader(metaFile, 4096)).Decode(&meta)
-	if err := errors.Join(err, metaFile.Close()); err != nil || !meta.Features.Sparse() || meta.Format != 1 || meta.Snapshot != (recovery.record != nil) || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
-		return BackupMetadata{}, errors.Join(ErrIncompatible, err)
+	if meta.Snapshot != (recovery.record != nil) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
+		return BackupMetadata{}, ErrIncompatible
 	}
 
 	parentPath := filepath.Dir(target)
@@ -436,7 +453,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	if err != nil {
 		return BackupMetadata{}, err
 	}
-	err = unpackBackup(ctx, archive, dir, !recovery.verifyOnly)
+	err = unpackBackup(ctx, archive, dir, !recovery.verifyOnly, members)
 	if err == nil {
 		err = dir.WriteFile(".kernel.lock", nil, 0600)
 	}
@@ -540,7 +557,7 @@ func emptyRestoreTarget(target string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root, durable bool) error {
+func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root, durable bool, members map[string]backupMember) error {
 	for _, name := range []string{"database", "plugins", "themes", "files/.platform/recovery", "files/.platform/transfers"} {
 		if err := dir.MkdirAll(name, 0700); err != nil {
 			return err
@@ -557,7 +574,7 @@ func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root, durable boo
 			return err
 		}
 		name := strings.TrimSuffix(entry.Name, "/")
-		if name == backupMetadataPath || strings.EqualFold(name, serverKeyPath) {
+		if name == backupMetadataPath || name == backupIndexPath {
 			continue
 		}
 		if !fs.ValidPath(name) || !backupRootEntry(name) {
@@ -572,7 +589,7 @@ func unpackBackup(ctx context.Context, zr *zip.Reader, dir *os.Root, durable boo
 			if err := dir.MkdirAll(name, 0700); err != nil {
 				return err
 			}
-		} else if err := unpackBackupFile(ctx, dir, name, entry, durable); err != nil {
+		} else if err := unpackBackupFile(ctx, dir, name, entry, durable, members[name]); err != nil {
 			return err
 		}
 	}
@@ -591,7 +608,7 @@ func (r backupReader) Read(dst []byte) (int, error) {
 	return r.Reader.Read(dst)
 }
 
-func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip.File, durable bool) error {
+func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip.File, durable bool, expected backupMember) error {
 	if !entry.Mode().IsRegular() {
 		return ErrUnsafePath
 	}
@@ -606,7 +623,11 @@ func unpackBackupFile(ctx context.Context, dir *os.Root, name string, entry *zip
 	if err != nil {
 		return errors.Join(err, in.Close())
 	}
-	_, err = io.Copy(out, backupReader{ctx, in})
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h), backupReader{ctx, in})
+	if err == nil && (n != expected.Bytes || hex.EncodeToString(h.Sum(nil)) != expected.SHA256) {
+		err = ErrIncompatible
+	}
 	if err == nil && durable {
 		err = out.Sync()
 	}

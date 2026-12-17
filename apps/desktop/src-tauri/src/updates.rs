@@ -18,6 +18,7 @@ mod diagnostics;
 mod handoff;
 mod manifest;
 mod transfer;
+mod trust;
 pub(crate) use transfer::cleanup;
 
 fn now() -> u64 {
@@ -55,6 +56,7 @@ fn due(prefs: &Value, stamp: u64, started: bool) -> bool {
 }
 
 struct Pending {
+    signing_key: &'static str,
     update: Update,
     channel: String,
     candidate: Option<transfer::Candidate>,
@@ -361,7 +363,11 @@ pub async fn dispatch(
     };
     state["phase"] = json!(phase);
     state["code"] = if phase == "unavailable" {
-        json!("update_unavailable")
+        if checking && updates.diagnostic()["stage"] == "upgrade_required" {
+            json!("upgrade_required")
+        } else {
+            json!("update_unavailable")
+        }
     } else {
         reply["code"].clone()
     };
@@ -442,11 +448,13 @@ async fn perform(
             return accepted(json!({"unavailable":state=="unavailable","state":state,
                 "channel":channel,"installable":installed,"diagnostic":diagnostic}));
         }
-        let updater = app.updater_builder().no_proxy().build();
-        let Ok(updater) = updater else {
+        let Some(metadata) = manifest::parse(raw.as_bytes(), channel) else {
             return rejected("update_unavailable");
         };
-        let Some(metadata) = manifest::parse(raw.as_bytes(), channel) else {
+        let Some(key) = trust::compiled_key(&metadata) else {
+            return rejected("update_unavailable");
+        };
+        let Ok(updater) = app.updater_builder().pubkey(key).no_proxy().build() else {
             return rejected("update_unavailable");
         };
         match updater.restore_update(metadata) {
@@ -470,6 +478,7 @@ async fn perform(
                 let sha256 = sha256.to_owned();
                 update.download_url = asset_url(source, &version);
                 *pending = Some(Pending {
+                    signing_key: key,
                     update,
                     channel: channel.into(),
                     candidate: None,

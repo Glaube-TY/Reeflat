@@ -526,6 +526,7 @@
   "settings.updateReady": "The update is verified and ready to install.",
   "settings.updateAllowInstall": "Allow this source, then return and select Save and update again.",
   "settings.updateDraftsPending": "Resolve pending input before you retry.",
+  "settings.updateUpgradeRequired": "This update requires features this client does not support. Upgrade using an official installer.",
   "settings.updateUnavailable": "Could not check for or install updates.",
   "settings.updateDownloadFailed": "Download or verification failed. Try again.",
   "settings.updateSaving": "Saving input and preparing the installer.",

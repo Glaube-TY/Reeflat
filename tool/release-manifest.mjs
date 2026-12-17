@@ -1,3 +1,4 @@
+import {selectUpdateKey,windowsTrust} from './release-trust.mjs';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile,realpath,writeFile} from 'node:fs/promises';
@@ -61,9 +62,10 @@ async function writeRelease(windows,android,destination,notesFile){
  if(Buffer.byteLength(notes)>16000)throw Error('Release notes exceed 16000 UTF-8 bytes');
  const installerSignature=signature.bytes.toString('utf8').trim();
  if(!installerSignature)throw Error('Missing Windows installer signature');
+ const signingKey=selectUpdateKey(windowsTrust,process.env.REEFLAT_WINDOWS_SIGNING_KEY_ID);
  const manifest={version,notes,pub_date:new Date().toISOString(),
-  platforms:{'windows-x86_64':{url:prefix+setup,signature:installerSignature}},
-  reeflat:{format:'reeflat-release',schema:1,channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
+  platforms:{'windows-x86_64':{url:prefix+setup,signature:installerSignature,keyId:signingKey.keyId}},
+  reeflat:{format:'reeflat-release',schema:1,requiredFeatures:['windows-key-id@1'],channel,commit:desktop.sourceCommit,sourceDirty:desktop.sourceDirty,androidVersionCode,
    windowsSetup:{url:prefix+setup,sha256:installer.sha256,size:installer.size},
    windowsPortable:{url:prefix+portable,sha256:zip.sha256,size:zip.size},
    android:{packageId:'app.reeflat.mobile',versionCode:androidVersionCode,abi:'arm64-v8a',minSdk:24,url:prefix+apk,sha256:androidPackage.sha256,size:androidPackage.size}}};

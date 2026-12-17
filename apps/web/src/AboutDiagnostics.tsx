@@ -163,7 +163,7 @@ function UpdateControls({locale,snapshot}:{locale:Language;snapshot:ApplicationU
  if(phase==='restart_required')return <p role="alert" data-rf-part="setting-detail">{t('settings.updateRestartRequired')}</p>;
  const guidance:Partial<Record<string,MessageKey>>={
   update_snapshot_failed:'settings.updateSnapshotFailed',update_drain_timeout:'settings.updateDrainTimeout',
-  insufficient_storage:'settings.updateStorage',update_drafts_pending:'settings.updateDraftsPending',update_unavailable:'settings.updateUnavailable'
+  insufficient_storage:'settings.updateStorage',update_drafts_pending:'settings.updateDraftsPending',upgrade_required:'settings.updateUpgradeRequired',update_unavailable:'settings.updateUnavailable'
  };
  const message=error??guidance[code??'']??status[phase];
  const frequencies={manual:'settings.updateManual',startup:'settings.updateStartup',daily:'settings.updateDaily',weekly:'settings.updateWeekly'} as const;

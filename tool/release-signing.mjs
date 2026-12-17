@@ -1,3 +1,4 @@
+import {selectUpdateKey,windowsTrust} from './release-trust.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,realpath,stat,writeFile} from 'node:fs/promises';
@@ -48,7 +49,9 @@ export async function releaseSigning(){
   return value;
  };
  const desktop=JSON.parse(await readFile(join(root,'apps/desktop/src-tauri/tauri.conf.json'),'utf8'));
- const publicKey=desktop.plugins.updater.pubkey;
+ const selected=selectUpdateKey(windowsTrust,process.env.REEFLAT_WINDOWS_SIGNING_KEY_ID);
+ const publicKey=selected.publicKey;
+ if(selected.keyId===windowsTrust.legacyKeyId&&desktop.plugins.updater.pubkey!==publicKey)throw Error('Legacy updater configuration differs from trust policy');
  const existingKey=(await readFile(await trustedFile('windows-release.key.pub'),'utf8')).trim();
  if(existingKey!==publicKey)throw Error('Minisign public key differs from the updater key');
  const windows={TAURI_SIGNING_PRIVATE_KEY:await trustedFile('windows-release.key'),
@@ -78,7 +81,7 @@ export async function releaseSigning(){
   ['-exportcert','-alias',alias,'-keystore',android.REEFLAT_ANDROID_KEYSTORE,'-storepass:env','REEFLAT_ANDROID_STORE_PASSWORD'],
   {...buildEnvironment(),REEFLAT_ANDROID_STORE_PASSWORD:android.REEFLAT_ANDROID_STORE_PASSWORD});
  if(createHash('sha256').update(certificate).digest('hex')!==androidCertificate)throw Error('Android release certificate differs from the public signing identity');
- return {publicKey,windows,android,java,apksigner,r2File:await trustedFile('r2.env')};
+ return {publicKey,keyId:selected.keyId,windows,android,java,apksigner,r2File:await trustedFile('r2.env')};
 }
 
 export function buildReleasePackages(signing){
@@ -92,15 +95,14 @@ export async function verifyReleaseSignatures(directory,version,signing){
  const names=releaseAssetNames(version);
  const work=join(process.env.AGENT_TASK_TMP??join(root,'build/release-staging'),'release-verifier');
  await mkdir(work,{recursive:true});
- const publicKeyPath=join(work,'public-key.txt'),signaturePath=join(work,'signature.txt');
- await writeFile(publicKeyPath,Buffer.from(signing.publicKey,'base64'));
+ const signaturePath=join(work,'signature.txt');
  await writeFile(signaturePath,Buffer.from((await readFile(join(directory,names.signature),'utf8')).trim(),'base64'));
  const env=tauriBuildEnvironment(work);
  env.CARGO_HOME=process.env.CARGO_HOME??join(homedir(),'.cargo');
  const cargo=join(homedir(),'.cargo/bin/cargo.exe');
  command('Minisign installer and signed version verification',cargo,
   ['run','--quiet','--locked','--manifest-path','tool/release-verify/Cargo.toml','--',
-   join(directory,names.setup),version,publicKeyPath,signaturePath],env);
+   join(directory,names.setup),version,signing.keyId,signaturePath],env);
  const report=command('APK signature verification',signing.java,
   ['-jar',signing.apksigner,'verify','--print-certs',join(directory,names.apk)]).toString('utf8');
  const certificates=[...report.matchAll(/certificate SHA-256 digest: ([a-f0-9]{64})/gi)];

@@ -141,6 +141,11 @@ UUIDv7 保留在 Frontmatter 与内部索引中，重命名、移动不改变身
 
 备份在 Root 写锁下从 SQLite 一致快照流式归档四库，包含已提交的 WAL 内容、当前及历史对象、控制、回执和恢复输入。每次只暂存一份数据库映像。ZIP 保留受保护的数据，Docker 原保护密钥由部署方单独保管。
 
+完整灾备 ZIP 使用 `reeflat-backup` schema 1；不导入旧的数值 `format: 1`。根清单 `backup_metadata.json` 标明 `minAppVersion`、`scope: "workspace-full"`、`encryption: "none"`、`requiredFeatures: ["sparse-records@1"]`、备份/空间 ID 和以 Unix 秒计的 `createdAt`。ZIP 不提供加密；请单独保护备份和主机密钥。SHA-256 检查损坏，不认证备份来源。
+
+数据成员索引 `backup_members.ndjson` 每行记录一个成员的 `path`、`bytes`、`sha256`。元数据只引用索引的大小和摘要；索引不包含自身或元数据。先检查有界清单（64 KiB）与索引（64 MiB，至多 262144 项）、路径、重复成员及恢复目标，再暂存并逐成员验证内容，不覆盖非空目标。未知展示字段可忽略；未知必需能力、范围、加密模式或更高最低版本不能恢复。离线可读的稀疏 NDJSON 导出不是完整灾备包，不可用作 ZIP 恢复输入。
+
+
 恢复先在目标旁暂存并复用冷准入，核对空间身份、四库、签名历史及对象后再发布。恢复目录保留设备和实体 UUID、版本及内容。同一系统运行环境内，同一空间与设备身份只允许一个 Root 进入可写运行态。切换到恢复目录前关闭原空间，换设备仍走授权接收。
 
 SQLite 冷开先保留原文件并在受保护副本检查和恢复，再验证完整 Schema、身份、历史、回执及对象闭合。仅允许有效且完整提交的当前 WAL 前缀之后，出现相邻前代、盐值一致的尾帧；部分帧、当前代校验错误、混代和未知状态继续拒绝，不自动清空重建。格式依据：[SQLite WAL 格式](https://www.sqlite.org/fileformat2.html#walformat)。

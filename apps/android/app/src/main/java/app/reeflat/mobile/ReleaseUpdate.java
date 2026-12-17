@@ -28,6 +28,7 @@ final class ReleaseUpdate {
     private static void checkWindows(JSONObject payload, JSONObject product, String version) throws IOException, JSONException {
         String base = RELEASES + "/download/v" + version + "/Reeflat_" + version + "_x64-";
         JSONObject windows = payload.getJSONObject("platforms").getJSONObject("windows-x86_64");
+        ReleaseJson.checkFeatures(payload, product, windows);
         if (!text(windows, "url").equals(base + "setup.exe") || text(windows, "signature").trim().isEmpty()) throw new IOException();
         for (String field : new String[]{"windowsSetup", "windowsPortable"}) {
             JSONObject asset = product.getJSONObject(field);

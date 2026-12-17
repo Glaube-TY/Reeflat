@@ -189,7 +189,7 @@ final class ReeflatUpdates {
             try { phase = check(channel); }
             catch (Exception failure) { phase = "unavailable"; }
             boolean failed = "unavailable".equals(phase);
-            if (failed) code = "update_unavailable";
+            if (failed) code = diagnostic != null && "upgrade_required".equals(diagnostic.optString("stage")) ? "upgrade_required" : "update_unavailable";
             if (!failed || automatic) {
                 try {
                     prefs = preferences("record", new JSONObject().put("channel", channel).put("failures", policy.record(channel, failed)));
