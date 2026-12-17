@@ -159,6 +159,7 @@ var syncCounts = derivedIndex{
  CREATE TEMP TABLE sync_counts(space TEXT,epoch TEXT,domain TEXT,state TEXT NOT NULL,amount INTEGER NOT NULL,PRIMARY KEY(space,epoch,domain,state)) WITHOUT ROWID;
  CREATE INDEX temp.empty_counts ON sync_counts(amount) WHERE amount=0`,
 	sources: []derivedSource{
+		statusSource("sync_entity_clock", "'' AS space,'' AS epoch,'' AS domain,'attention' AS state,1 AS amount", "json_array_length(CAST(@conflicts AS TEXT))>0"),
 		statusSource("sync_outbox", "'' AS space,@epoch AS epoch,'' AS domain,'send' AS state,1 AS amount", "@status!='terminal'"),
 		statusSource("sync_cursor", "@space_id AS space,@epoch AS epoch,'' AS domain,'receive' AS state,(CASE WHEN @pending_entry IS NULL THEN 0 WHEN json_valid(CAST(@pending_entry AS TEXT)) THEN coalesce(json_array_length(CAST(@pending_entry AS TEXT),'$.Items'),1) ELSE 1 END)+coalesce(json_array_length(CAST(@held_entries AS TEXT)),0) AS amount", "1"),
 		statusSource("plugin_metadata", `coalesce(json_extract(@value,'$.Unit.transaction.spaceId'),'') AS space,

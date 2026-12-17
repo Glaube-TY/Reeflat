@@ -258,6 +258,12 @@ func writeSyncEntity(ctx context.Context, tx stateWriter, entity syncv1.Entity) 
 	if err != nil {
 		return err
 	}
+	if entity.Opaque == nil {
+		entity.Opaque = map[string]syncv1.Field{}
+	}
+	if entity.Blobs == nil {
+		entity.Blobs = []syncv1.BlobRef{}
+	}
 	opaque, err := syncv1.Encode(entity.Opaque)
 	if err != nil {
 		return err
@@ -487,6 +493,9 @@ func (r *Root) buildWriterSyncUnit(ctx context.Context, tx *sql.Tx, rule, writer
 		if input.before != nil {
 			before = input.before.Payload()
 		}
+		if after.Operation() == "delete" && (input.wire == "platform:workspace" || input.wire == "platform:workspace-panel") {
+			payload = nil
+		}
 		for name, value := range payload {
 			if name == recordSchemaField && current != nil {
 				if prior, found := current.Fields[name]; found {
@@ -582,7 +591,7 @@ func (r *Root) appendSyncLog(ctx context.Context, tx *sql.Tx, epoch, writer, req
 	if err != nil {
 		return 0, err
 	}
-	body, err := syncv1.Encode(syncv1.Entry{Seq: seq, WriterID: writer, RequestID: request, Units: units})
+	body, err := marshalSyncValue(syncv1.Entry{Seq: seq, WriterID: writer, RequestID: request, Units: units})
 	if err != nil {
 		return 0, err
 	}
@@ -594,6 +603,11 @@ func (r *Root) appendSyncLog(ctx context.Context, tx *sql.Tx, epoch, writer, req
 	}
 	if published {
 		err = r.advanceSyncVisible(ctx, tx, epoch)
+	} else if span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan); span != nil {
+		if span.bodies == nil {
+			span.bodies = make(map[syncv1.Sequence][]byte)
+		}
+		span.bodies[seq] = body
 	}
 	return seq, err
 }

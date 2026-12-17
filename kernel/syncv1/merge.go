@@ -77,6 +77,9 @@ func Merge(current *Entity, change Change, writer string, now time.Time, known f
 				merged = true
 			}
 			if !found || field.Clock.After(past.Clock) {
+				if name == "body" && change.Wire() == "platform:managed-file" && !concurrent && len(next.Conflicts) == 0 && len(change.Blobs) == 1 {
+					next.Blobs = nil
+				}
 				fields[name] = field
 				changed = true
 			}

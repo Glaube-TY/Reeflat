@@ -290,6 +290,42 @@ func (r *Root) ConfirmSyncOutgoing(ctx context.Context, receipt syncv1.Receipt) 
 	return r.ConfirmSyncWindow(ctx, nil, []syncv1.Receipt{receipt})
 }
 
+func matchesLocalCommit(unit syncv1.Unit, result syncv1.Result, writer string) bool {
+	if unit.Transaction == nil || unit.Transaction.WriterID != writer || unit.WorkspaceClear != nil || unit.FileResolution != nil || result.State != "accepted" || result.Code != "" || len(result.ConflictIDs) != 0 {
+		return false
+	}
+	if mobileHomeFileID(unit) != "" {
+		return len(result.Entities) == 0
+	}
+	versions := make(map[syncv1.EntityKey]syncv1.EntityVersion, len(result.Entities))
+	for _, version := range result.Entities {
+		versions[version.EntityKey] = version
+	}
+	if len(versions) != len(result.Entities) || len(versions) == 0 {
+		return false
+	}
+	for _, change := range unit.Changes {
+		if change.Op == "upsert" && len(change.Fields) == 0 {
+			continue
+		}
+		revision := syncv1.Sequence(1)
+		if change.BaseRevision != nil {
+			revision += *change.BaseRevision
+		}
+		version, ok := versions[change.EntityKey]
+		if !ok || version.Revision != revision || len(version.Clocks) != len(change.Fields) {
+			return false
+		}
+		for name, field := range change.Fields {
+			if version.Clocks[name] != (syncv1.Stamp{TimeStamp: field.Clock, Writer: writer}) {
+				return false
+			}
+		}
+		delete(versions, change.EntityKey)
+	}
+	return len(versions) == 0
+}
+
 func (r *Root) ConfirmSyncWindow(ctx context.Context, window []SyncOutgoing, receipts []syncv1.Receipt) error {
 	if len(receipts) == 0 || len(receipts) > syncv1.MaxPushFrames || window != nil && (len(receipts) > len(window) || len(receipts) < len(window) && !syncv1.StopsWindow(receipts[len(receipts)-1])) {
 		return ErrIncompatible
@@ -375,6 +411,25 @@ func (r *Root) ConfirmSyncWindow(ctx context.Context, window []SyncOutgoing, rec
 			return err
 		}
 		if status == "terminal" {
+			if window != nil && receipt.ServerSeq != nil && len(sent.Units) == 1 && matchesLocalCommit(sent.Units[0], receipt.Results[0], r.localDeviceID) {
+				if err := r.verifyTransaction(ctx, r.spaceID, sent.Epoch, r.localDeviceID, receipt.RequestID, sent.Units[0]); err != nil {
+					return err
+				}
+				applied, err := tx.ExecContext(ctx, `UPDATE sync_cursor SET last_applied_seq=?1,last_confirmed_at=?2
+					WHERE space_id=?3 AND epoch=?4 AND last_applied_seq=?1-1 AND pending_entry IS NULL
+					AND coalesce(json_array_length(CAST(held_entries AS TEXT)),0)=0
+					AND EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND setting_key=?5 AND json_extract(value,'$.State')='applied')`,
+					*receipt.ServerSeq, time.Now().UnixMilli(), r.spaceID, sent.Epoch, "v2tx:"+sent.Units[0].Transaction.ID)
+				if err != nil {
+					return err
+				}
+				if n, err := applied.RowsAffected(); err != nil {
+					return err
+				} else if n == 1 {
+					syncv1.Count(ctx, "window.local", 1)
+					continue
+				}
+			}
 			if _, err := tx.ExecContext(ctx, "UPDATE sync_cursor SET last_confirmed_at=? WHERE space_id=? AND epoch=?", time.Now().UnixMilli(), r.spaceID, sent.Epoch); err != nil {
 				return err
 			}

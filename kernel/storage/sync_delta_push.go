@@ -39,7 +39,15 @@ func (r *Root) syncPushRequests(ctx context.Context, peer syncv1.Peer, requests 
 	for len(requests) > 0 {
 		var group syncGroup
 		for _, req := range requests {
-			if len(req.Batch.Units) != 1 || !r.includeUnit(&group, &req.Batch.Units[0], peer.Domains) {
+			if len(req.Batch.Units) != 1 {
+				break
+			}
+			unit := &req.Batch.Units[0]
+			ordered := ""
+			if unit.Rule == "notes" {
+				ordered = coldNoteTree
+			}
+			if !r.includeBoundedUnit(&group, unit, peer.Domains, 0, ordered) {
 				break
 			}
 		}
@@ -57,17 +65,10 @@ func (r *Root) syncPushRequests(ctx context.Context, peer syncv1.Peer, requests 
 	return accepted, nil
 }
 
-func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.Batch, hash string, objects *[]syncv1.BlobRef) (syncv1.Receipt, error) {
+func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, member syncv1.Member, batch syncv1.Batch, hash string, objects *[]syncv1.BlobRef) (syncv1.Receipt, error) {
 	reply := syncv1.Receipt{RequestID: batch.RequestID, Results: []syncv1.Result{}}
 	if len(batch.Units) != 1 || !contract.IsID(peer.DeviceID) || !syncv1.ValidDigest(hash) || batch.Epoch != peer.Epoch || batch.Validate() != nil {
 		return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_request"}
-	}
-	binding, err := r.ReadSyncBinding(ctx)
-	if err != nil {
-		return reply, err
-	}
-	if binding == nil || binding.Role != "hub" || binding.Epoch != peer.Epoch {
-		return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
 	}
 	past, err := r.syncReceipt(ctx, r.db["state"], peer.DeviceID, batch.RequestID, hash)
 	if err != nil {
@@ -78,11 +79,7 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 		if err := r.verifyTransaction(ctx, r.spaceID, batch.Epoch, peer.DeviceID, batch.RequestID, unit); err != nil {
 			return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_transaction"}
 		}
-		member, err := r.SyncMember(ctx, peer.DeviceID)
-		if peer.Generation != "" && (err != nil || peer.Generation != member.Generation) {
-			return reply, &syncv1.ProtocolError{Status: 403, Code: "device_revoked"}
-		}
-		if err != nil || !bytes.Equal(member.PublicKey, unit.Transaction.PublicKey) || past == nil && unit.Transaction.MemberGeneration != member.Generation {
+		if !bytes.Equal(member.PublicKey, unit.Transaction.PublicKey) || past == nil && unit.Transaction.MemberGeneration != member.Generation {
 			return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
 		}
 		if choice := unit.FileResolution; choice != nil {
@@ -113,13 +110,17 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 					return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied", RequestID: &batch.RequestID}
 				}
 			}
-			blobs = append(blobs, change.Blobs...)
+			for _, ref := range change.Blobs {
+				if len(blobs) == 0 || blobs[len(blobs)-1] != ref {
+					blobs = append(blobs, ref)
+				}
+			}
 		}
 	}
 	if past != nil {
 		return *past, nil
 	}
-	missing, err := r.SyncMissing(ctx, peer, blobs)
+	missing, err := r.syncMissing(ctx, peer, blobs)
 	if err != nil {
 		return reply, err
 	}
@@ -130,23 +131,62 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 	return reply, nil
 }
 
+func (r *Root) pushCreations(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, requests []SyncRequest) ([]syncv1.CommittedUnit, error) {
+	page := make(SyncPage, len(requests))
+	for i, req := range requests {
+		unit := &req.Batch.Units[0]
+		if !r.coldCreation(unit) {
+			return nil, ErrConflict
+		}
+		for _, change := range unit.Changes {
+			if change.Patch != nil {
+				return nil, ErrConflict
+			}
+			if err := r.acceptRecordPlan(ctx, tx, change.EntityKey, change.Fields[recordSchemaField].Value); err != nil {
+				return nil, err
+			}
+		}
+		page[i].entry = syncv1.Entry{WriterID: peer.DeviceID, RequestID: req.Batch.RequestID, Units: []syncv1.CommittedUnit{{Original: unit}}}
+	}
+	prepared, err := r.prepareVerifiedCreations(ctx, peer.Epoch, page)
+	if err != nil {
+		return nil, err
+	}
+	defer syncv1.Measure(ctx, "push.derive")()
+	return r.deriveCreations(ctx, tx, peer.Epoch, prepared, nil)
+}
+
 func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncRequest, files, stopOnBlock bool) ([]syncv1.Receipt, error) {
+	binding, err := r.ReadSyncBinding(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if binding == nil || binding.Role != "hub" || binding.Epoch != peer.Epoch {
+		return nil, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
+	}
+	member, err := r.SyncMember(ctx, peer.DeviceID)
+	if peer.Generation != "" && (err != nil || peer.Generation != member.Generation) {
+		return nil, &syncv1.ProtocolError{Status: 403, Code: "device_revoked"}
+	}
+	if err != nil {
+		return nil, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
+	}
 	replies := make([]syncv1.Receipt, len(requests))
 	objects := make([][]syncv1.BlobRef, len(requests))
 	queueFiles := files && len(requests) > 1
 	independent := queueFiles
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for i, req := range requests {
-		reply, err := r.preparePush(ctx, peer, req.Batch, req.Hash, &objects[i])
+		reply, err := r.preparePush(ctx, peer, member, req.Batch, req.Hash, &objects[i])
 		if err != nil {
 			return nil, err
 		}
 		replies[i] = reply
 		for _, ref := range objects[i] {
-			if seen[ref.SHA256] {
+			if previous, ok := seen[ref.SHA256]; ok && previous != i {
 				independent = false
 			}
-			seen[ref.SHA256] = true
+			seen[ref.SHA256] = i
 		}
 	}
 	if err := r.stageObjects(ctx, len(objects), independent, func(work context.Context, index int) error {
@@ -200,7 +240,52 @@ func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncR
 	}
 
 	var entries []syncv1.Entry
-	for i, req := range requests {
+	if len(requests) > 1 && !slices.ContainsFunc(replies, func(reply syncv1.Receipt) bool { return reply.ServerSeq != nil }) {
+		if err := r.checkSyncWrite(ctx, tx, peer.Epoch); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT creations"); err != nil {
+			return nil, err
+		}
+		restore := r.stageRecordPlans()
+		created, attempt := r.pushCreations(ctx, tx, peer, requests)
+		restore(attempt == nil)
+		if attempt != nil {
+			if !projectionRejected(attempt) && !errors.Is(attempt, ErrDeclaration) {
+				return nil, attempt
+			}
+			if _, err := tx.ExecContext(ctx, "ROLLBACK TO creations"); err != nil {
+				return nil, err
+			}
+			syncv1.Count(ctx, "push.fallback", len(requests))
+		} else {
+			for i, unit := range created {
+				slices.SortStableFunc(unit.Changes, func(x, y syncv1.CommittedChange) int { return syncRowRank(x.Wire()) - syncRowRank(y.Wire()) })
+				result := syncv1.Result{State: "accepted", ConflictIDs: []string{}}
+				for _, change := range unit.Changes {
+					version := syncv1.EntityVersion{EntityKey: change.EntityKey, Revision: change.Revision, Clocks: map[string]syncv1.Stamp{}}
+					for name, field := range change.Fields {
+						version.Clocks[name] = field.Clock
+					}
+					for name, field := range change.Opaque {
+						version.Clocks[name] = field.Clock
+					}
+					result.Entities = append(result.Entities, version)
+				}
+				replies[i].Results = []syncv1.Result{result}
+				replies[i], err = r.storePushResult(ctx, tx, peer, requests[i].Hash, replies[i], &entries, []syncv1.CommittedUnit{unit}, files)
+				if err != nil {
+					return nil, err
+				}
+			}
+			syncv1.Count(ctx, "push.batched", len(created))
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE creations"); err != nil {
+			return nil, err
+		}
+	}
+	for i := len(entries); i < len(requests); i++ {
+		req := requests[i]
 		if err = syncItem(ctx, tx, func() error {
 			reply, err := r.commitSyncPush(ctx, tx, peer, req.Batch, req.Hash, replies[i], &entries, queueFiles)
 			replies[i] = reply
@@ -303,18 +388,25 @@ func (r *Root) commitSyncPush(ctx context.Context, tx *sql.Tx, peer syncv1.Peer,
 		if err := advanceQueryDomains(ctx, tx, domains); err != nil {
 			return reply, err
 		}
-		sequence, err := r.appendSyncLog(ctx, tx, peer.Epoch, peer.DeviceID, batch.RequestID, units, !pendingFiles)
+	}
+	return r.storePushResult(ctx, tx, peer, hash, reply, entries, units, pendingFiles)
+}
+
+func (r *Root) storePushResult(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, hash string, reply syncv1.Receipt, entries *[]syncv1.Entry, units []syncv1.CommittedUnit, pendingFiles bool) (syncv1.Receipt, error) {
+	defer syncv1.Measure(ctx, "push.log")()
+	if len(units) > 0 {
+		sequence, err := r.appendSyncLog(ctx, tx, peer.Epoch, peer.DeviceID, reply.RequestID, units, !pendingFiles)
 		if err != nil {
 			return reply, err
 		}
 		reply.ServerSeq = &sequence
-		*entries = append(*entries, syncv1.Entry{Seq: sequence, WriterID: peer.DeviceID, RequestID: batch.RequestID, Units: units})
+		*entries = append(*entries, syncv1.Entry{Seq: sequence, WriterID: peer.DeviceID, RequestID: reply.RequestID, Units: units})
 	}
 	source, err := json.Marshal(reply)
 	if err != nil {
 		return reply, err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO hub_sync_receipts(writer_id,request_id,body_sha256,result,server_seq) VALUES(?,?,?,?,?)", peer.DeviceID, batch.RequestID, hash, source, reply.ServerSeq); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO hub_sync_receipts(writer_id,request_id,body_sha256,result,server_seq) VALUES(?,?,?,?,?)", peer.DeviceID, reply.RequestID, hash, source, reply.ServerSeq); err != nil {
 		return reply, err
 	}
 	return reply, nil

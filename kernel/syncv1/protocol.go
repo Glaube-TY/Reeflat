@@ -103,10 +103,52 @@ type TimeStamp struct {
 	Logical uint16
 }
 
+func compactClock(source []byte, stamped bool) (Stamp, bool) {
+	var result Stamp
+	raw := string(source)
+	if !strings.HasPrefix(raw, `["`) || !strings.HasSuffix(raw, "]") {
+		return result, false
+	}
+	ms, logical, ok := strings.Cut(raw[2:len(raw)-1], `",`)
+	if !ok {
+		return result, false
+	}
+	if stamped {
+		var writer string
+		logical, writer, ok = strings.Cut(logical, `,"`)
+		if !ok || !strings.HasSuffix(writer, `"`) || !contract.IsID(writer[:len(writer)-1]) {
+			return result, false
+		}
+		result.Writer = writer[:len(writer)-1]
+	}
+	millis, err := ParseSequence(ms)
+	if err != nil {
+		return result, false
+	}
+	counter, err := strconv.ParseUint(logical, 10, 16)
+	if err != nil || len(logical) > 1 && logical[0] == '0' {
+		return result, false
+	}
+	result.TimeStamp = TimeStamp{millis, uint16(counter)}
+	return result, true
+}
+
+func (value TimeStamp) clockPrefix() []byte {
+	raw := strconv.AppendInt([]byte{'[', '"'}, int64(value.Millis), 10)
+	return strconv.AppendUint(append(raw, '"', ','), uint64(value.Logical), 10)
+}
+
 func (value TimeStamp) MarshalJSON() ([]byte, error) {
+	if value.Millis >= 0 {
+		return append(value.clockPrefix(), ']'), nil
+	}
 	return json.Marshal([2]any{value.Millis, value.Logical})
 }
 func (value *TimeStamp) UnmarshalJSON(source []byte) error {
+	if clock, ok := compactClock(source, false); ok {
+		*value = clock.TimeStamp
+		return nil
+	}
 	var parts []json.RawMessage
 	if json.Unmarshal(source, &parts) != nil || len(parts) != 2 {
 		return errors.New("invalid_clock")
@@ -123,9 +165,17 @@ type Stamp struct {
 }
 
 func (value Stamp) MarshalJSON() ([]byte, error) {
+	if value.Millis >= 0 && contract.IsID(value.Writer) {
+		raw := append(value.clockPrefix(), ',', '"')
+		return append(append(raw, value.Writer...), '"', ']'), nil
+	}
 	return json.Marshal([3]any{value.Millis, value.Logical, value.Writer})
 }
 func (value *Stamp) UnmarshalJSON(source []byte) error {
+	if clock, ok := compactClock(source, true); ok {
+		*value = clock
+		return nil
+	}
 	var parts []json.RawMessage
 	if json.Unmarshal(source, &parts) != nil || len(parts) != 3 {
 		return errors.New("invalid_clock")

@@ -230,6 +230,8 @@ func (r *Root) TransactionStatus(ctx context.Context) (TransactionStatus, error)
 			return status, ErrIncompatible
 		}
 		switch state {
+		case "attention":
+			continue
 		case "send":
 			status.PendingSend += count
 			continue

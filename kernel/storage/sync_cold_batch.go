@@ -192,6 +192,17 @@ type coldPreparation struct {
 }
 
 func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage) (*coldPreparation, error) {
+	for _, input := range page {
+		entry := input.entry
+		original := *entry.Units[0].Original
+		if err := r.verifyTransaction(ctx, page[0].entry.Units[0].Original.Transaction.SpaceID, epoch, entry.WriterID, entry.RequestID, original); err != nil {
+			return nil, err
+		}
+	}
+	return r.prepareVerifiedCreations(ctx, epoch, page)
+}
+
+func (r *Root) prepareVerifiedCreations(ctx context.Context, epoch string, page SyncPage) (*coldPreparation, error) {
 	defer syncv1.Measure(ctx, "cold.prepare")()
 	space := page[0].entry.Units[0].Original.Transaction.SpaceID
 	var graph, clocks coldInserts
@@ -200,9 +211,6 @@ func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage
 	for i, input := range page {
 		entry := input.entry
 		original := *entry.Units[0].Original
-		if err := r.verifyTransaction(ctx, space, epoch, entry.WriterID, entry.RequestID, original); err != nil {
-			return nil, err
-		}
 		t := original.Transaction
 		if err := saveGraphValue(ctx, &graph, "v2request:"+epoch+":"+entry.WriterID+":"+entry.RequestID, t.ID); err != nil {
 			return nil, err

@@ -31,6 +31,7 @@ type syncPublication struct {
 	Before syncv1.Sequence
 	Items  []publicationItem
 	Hub    bool
+	Hashes []string `json:"hashes,omitempty"`
 }
 
 func requireOne(result sql.Result, err error) error {
@@ -81,11 +82,28 @@ func (r *Root) queuePublication(ctx context.Context, tx *sql.Tx, epoch string, b
 		queue.Units = append(queue.Units, entry.Units...)
 		queue.Items = append(queue.Items, publicationItem{entry.Seq, entry.WriterID, entry.RequestID, len(queue.Units), targets})
 	}
-	raw, err := marshalSyncValue(queue)
+	stored := queue
+	span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan)
+	if hub && span != nil && len(span.bodies) == len(entries) {
+		for _, entry := range entries {
+			body := span.bodies[entry.Seq]
+			if len(body) == 0 || entry.WriterID == r.localDeviceID {
+				break
+			}
+			stored.Hashes = append(stored.Hashes, digest(body))
+		}
+		if len(stored.Hashes) == len(entries) {
+			stored.Units = nil
+			queue.Hashes = stored.Hashes
+		} else {
+			stored.Hashes = nil
+		}
+	}
+	raw, err := marshalSyncValue(stored)
 	if err != nil {
 		return err
 	}
-	if span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan); span != nil {
+	if span != nil {
 		span.raw, span.pending = raw, queue
 	}
 	return requireOne(tx.ExecContext(ctx, "UPDATE sync_cursor SET pending_entry=? WHERE space_id=? AND epoch=? AND last_applied_seq=? AND pending_entry IS NULL", raw, r.spaceID, epoch, before))
@@ -136,11 +154,36 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 		return err
 	}
 	var queue syncPublication
+	var bodies map[syncv1.Sequence][]byte
 	if span, _ := ctx.Value(syncSpanKey{}).(*syncWriteSpan); span != nil && span.raw != nil && bytes.Equal(pending, span.raw) {
 		queue = span.pending
+		bodies = span.bodies
 		span.raw, span.pending = nil, syncPublication{}
 	} else if json.Unmarshal(pending, &queue) != nil {
 		return ErrIncompatible
+	}
+	if len(queue.Hashes) != 0 {
+		if !queue.Hub || len(queue.Hashes) != len(queue.Items) {
+			return ErrIncompatible
+		}
+		if bodies == nil {
+			if len(queue.Units) != 0 {
+				return ErrIncompatible
+			}
+			bodies = make(map[syncv1.Sequence][]byte)
+			for i, item := range queue.Items {
+				var raw []byte
+				if err := db.QueryRowContext(ctx, "SELECT body FROM hub_sync_log WHERE server_seq=? AND published=0 AND writer_id=? AND request_id=?", item.Sequence, item.Writer, item.Request).Scan(&raw); err != nil {
+					return err
+				}
+				var entry syncv1.Entry
+				if digest(raw) != queue.Hashes[i] || json.Unmarshal(raw, &entry) != nil || entry.Seq != item.Sequence || entry.WriterID != item.Writer || entry.RequestID != item.Request || len(entry.Units) == 0 || len(queue.Units)+len(entry.Units) != item.End {
+					return ErrIncompatible
+				}
+				queue.Units = append(queue.Units, entry.Units...)
+				bodies[item.Sequence] = raw
+			}
+		}
 	}
 	entries, err := r.publicationEntries(ctx, db, queue, epoch, before)
 	if err != nil {
@@ -176,9 +219,12 @@ func (r *Root) finishSyncClientPublication(ctx context.Context, epoch string) er
 	if queue.Hub {
 		after = before
 		for _, entry := range entries {
-			body, err := syncv1.Encode(entry)
-			if err != nil {
-				return err
+			body := bodies[entry.Seq]
+			if body == nil {
+				body, err = syncv1.Encode(entry)
+				if err != nil {
+					return err
+				}
 			}
 			if err = markPublished(ctx, tx, entry.Seq, body); err != nil {
 				return err

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"runtime"
+	"sync"
 )
 
 const MaxPushFrames = 64
@@ -89,16 +90,32 @@ func decodeWindow(raw []byte, epoch string) ([]PushRequest, error) {
 	}
 	invalid := &ProtocolError{Status: 400, Code: "invalid_envelope"}
 	requests := make([]PushRequest, len(frames))
-	for i, frame := range frames {
-		batch := &requests[i].Batch
-		if Decode(frame, batch) != nil || len(batch.Units) != 1 || batch.Validate() != nil {
-			return nil, invalid
+	failures := make([]error, len(frames))
+	var workers sync.WaitGroup
+	count := min(BlobWorkers(), len(frames))
+	for worker := range count {
+		workers.Go(func() {
+			for i := worker; i < len(frames); i += count {
+				frame := frames[i]
+				batch := &requests[i].Batch
+				if Decode(frame, batch) != nil || len(batch.Units) != 1 || batch.Validate() != nil {
+					failures[i] = invalid
+					return
+				}
+				if batch.Epoch != epoch {
+					failures[i] = &ProtocolError{Status: 409, Code: "epoch_mismatch"}
+					return
+				}
+				hash := sha256.Sum256(frame)
+				requests[i].Hash = hex.EncodeToString(hash[:])
+			}
+		})
+	}
+	workers.Wait()
+	for _, err := range failures {
+		if err != nil {
+			return nil, err
 		}
-		if batch.Epoch != epoch {
-			return nil, &ProtocolError{Status: 409, Code: "epoch_mismatch"}
-		}
-		hash := sha256.Sum256(frame)
-		requests[i].Hash = hex.EncodeToString(hash[:])
 	}
 	return requests, nil
 }

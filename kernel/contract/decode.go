@@ -3,6 +3,7 @@ package contract
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"strconv"
@@ -34,58 +35,39 @@ func decodeBoundedNodes(source []byte, target any, maximum, maximumNodes int) er
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("invalid_argument")
 	}
-	check := json.NewDecoder(bytes.NewReader(source))
-	check.UseNumber()
+	check := jsontext.NewDecoder(bytes.NewReader(source))
 	nodes := 0
-	var visit func(int) error
-	visit = func(depth int) error {
-		nodes++
-		if depth > 64 || nodes > maximumNodes {
-			return errors.New("invalid_argument")
+	for {
+		depth := check.StackDepth()
+		token, err := check.ReadToken()
+		if errors.Is(err, jsontext.ErrDuplicateName) {
+			return errors.New("duplicate_json_key")
 		}
-		token, err := check.Token()
 		if err != nil {
 			return err
 		}
-		if number, ok := token.(json.Number); ok {
-			if _, err := canonicalNumber(number); err != nil {
-				return err
+		kind := token.Kind()
+		if kind == '"' {
+			if container, index := check.StackIndex(depth); container == '{' && index%2 == 1 {
+				continue
 			}
 		}
-		if token == json.Delim('{') {
-			keys := make(map[string]bool)
-			for check.More() {
-				key, err := check.Token()
-				if err != nil {
-					return err
-				}
-				name, ok := key.(string)
-				if !ok || keys[name] {
-					return errors.New("duplicate_json_key")
-				}
-				keys[name] = true
-				if err := visit(depth + 1); err != nil {
+		if kind != '}' && kind != ']' {
+			nodes++
+			if depth > 64 || nodes > maximumNodes {
+				return errors.New("invalid_argument")
+			}
+			if kind == '0' {
+				if _, err := canonicalNumber(json.Number(token.String())); err != nil {
 					return err
 				}
 			}
-			_, err = check.Token()
-			return err
 		}
-		if token == json.Delim('[') {
-			for check.More() {
-				if err := visit(depth + 1); err != nil {
-					return err
-				}
-			}
-			_, err = check.Token()
-			return err
+		if check.StackDepth() == 0 {
+			break
 		}
-		return nil
 	}
-	if err := visit(0); err != nil {
-		return err
-	}
-	if _, err := check.Token(); err != io.EOF {
+	if _, err := check.ReadToken(); err != io.EOF {
 		return errors.New("trailing_json_data")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(source))

@@ -116,6 +116,10 @@ func (r *Root) SyncMissing(ctx context.Context, peer syncv1.Peer, refs []syncv1.
 	if binding == nil || binding.Epoch != peer.Epoch || !contract.IsID(peer.DeviceID) {
 		return nil, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
 	}
+	return r.syncMissing(ctx, peer, refs)
+}
+
+func (r *Root) syncMissing(ctx context.Context, peer syncv1.Peer, refs []syncv1.BlobRef) ([]syncv1.BlobRef, error) {
 	missing := make([]syncv1.BlobRef, 0)
 	for _, ref := range refs {
 		if !ref.Valid() {

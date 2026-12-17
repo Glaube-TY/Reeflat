@@ -68,6 +68,9 @@ func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains m
 	}
 	if limit == 0 {
 		limit = r.groupLimit(files > 0)
+		if orderedKey == coldNoteTree && files == 1 && runtime.GOOS == "linux" && r.fileGroups.limit.Load() == 0 {
+			limit = 24
+		}
 	}
 	if files > 1 || group.count != 0 && group.files != (files > 0) || group.count >= limit || group.bytes+size > 4<<20 {
 		return false
@@ -120,6 +123,7 @@ type syncWriteSpan struct {
 	queued  bool
 	raw     []byte
 	pending syncPublication
+	bodies  map[syncv1.Sequence][]byte
 }
 
 func (r *Root) measureSyncWrite(ctx context.Context, epoch string, n int, files bool) (context.Context, func()) {
