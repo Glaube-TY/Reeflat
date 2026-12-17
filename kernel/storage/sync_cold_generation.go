@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -15,7 +16,39 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
+type coldStage string
+
+func (stage *coldStage) begin(next coldStage) {
+	if stage == nil {
+		return
+	}
+	stage.finish(nil)
+	*stage = next
+	log.Printf("cold stage=%s status=start", next)
+}
+
+func (stage coldStage) finish(err error) {
+	if stage == "" {
+		return
+	}
+	if err == nil {
+		log.Printf("cold stage=%s status=ok", stage)
+		return
+	}
+	reason := "internal"
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, ErrForbidden, ErrExternal, ErrUnsafePath, ErrGroupUnproven, ErrInsufficientStorage, ErrConflict, ErrIncompatible, ErrUnknown} {
+		if errors.Is(err, cause) {
+			reason = cause.Error()
+			break
+		}
+	}
+	log.Printf("cold stage=%s status=failed cause=%s", stage, reason)
+}
+
 func (r *Root) coldAdmission(ctx context.Context, epoch string) error {
+	if _, err := r.dir.Lstat(spaceJoinPrevious); !errors.Is(err, os.ErrNotExist) {
+		return ErrGroupUnproven
+	}
 	if r.recoveryOffline || r.nativeSecrets == nil || r.SpaceJoinPending() || r.generation == nil || r.generation.JoinReceipt == "" || contract.IsReadOnly(ctx) {
 		return ErrSpaceNotEmpty
 	}
@@ -30,9 +63,6 @@ func (r *Root) coldAdmission(ctx context.Context, epoch string) error {
 	}
 	if err := r.guardState(ctx, r.db["state"]); err != nil {
 		return err
-	}
-	if _, err := r.dir.Lstat(spaceJoinPrevious); !errors.Is(err, os.ErrNotExist) {
-		return ErrGroupUnproven
 	}
 	var dirty bool
 	if err := r.db["state"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*')").Scan(&dirty); err != nil || dirty {
@@ -130,13 +160,15 @@ func (r *Root) coldMove(stage, name string) error {
 	return errors.Join(r.synchronizeDirectory(parent), r.synchronizeDirectory(stage+"/"+parent))
 }
 
-func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity fs.FileInfo, previous []byte, cut syncv1.ColdCut) error {
+func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity fs.FileInfo, previous []byte, cut syncv1.ColdCut, phase *coldStage) error {
+	phase.begin("admission")
 	if err := r.coldAdmission(ctx, cut.Epoch); err != nil {
 		return err
 	}
 	if err := r.admitPlatform(); err != nil {
 		return err
 	}
+	phase.begin("seal")
 	if err := c.verifyDirectoryPins(); err != nil {
 		return err
 	}
@@ -154,10 +186,16 @@ func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity 
 	if err != nil || !os.SameFile(current, identity) || r.check(stage, false) != nil {
 		return ErrExternal
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	phase.begin("marker")
 	if err := r.exclusiveWrite(spaceJoinPrevious, next); err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx)
 	r.sealOnClose = false
+	phase.begin("move")
 	for _, folder := range []string{"files", "files/.platform", "plugins", "themes"} {
 		entries, err := fs.ReadDir(r.dir.FS(), stage+"/"+folder)
 		if err != nil {
@@ -185,6 +223,7 @@ func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity 
 	if err := r.fileWriteCheckpoint(ctx, "cold-before-switch"); err != nil {
 		return err
 	}
+	phase.begin("reopen")
 	for _, db := range r.db {
 		if err := db.Close(); err != nil {
 			return err
@@ -215,12 +254,15 @@ func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity 
 	r.projectionQuota.Store(nil)
 	r.installations.Store(nil)
 	r.stateGeneration++
+	phase.begin("verify")
 	if err := r.verifyCold(ctx, cut); err != nil {
 		return err
 	}
-	if err := r.publishGeneration(previous, next); err != nil {
+	phase.begin("manifest")
+	if err := r.publishGeneration(previous, next, phase); err != nil {
 		return err
 	}
+	phase.begin("clear_marker")
 	if err := r.fileWriteCheckpoint(ctx, "cold-after-switch"); err != nil {
 		return err
 	}
@@ -370,6 +412,9 @@ func (r *Root) ImportCold(ctx context.Context, cut syncv1.ColdCut, domains map[s
 	if err := r.fileWriteCheckpoint(ctx, "cold-tail"); err != nil {
 		return err
 	}
+	var phase coldStage
+	phase.begin("authorization")
+	defer func() { phase.finish(result) }()
 	end, err := confirm(ctx, c)
 	if err != nil {
 		return err
@@ -382,6 +427,7 @@ func (r *Root) ImportCold(ctx context.Context, cut syncv1.ColdCut, domains map[s
 	if identityCut.ID() != cut.ID() || end.LatestSeq == cut.LatestSeq && end.ID() != cut.ID() {
 		return ErrConflict
 	}
+	phase.begin("fence")
 	if end.LatestSeq != cut.LatestSeq {
 		if err := c.verifyCold(ctx, end); err != nil {
 			return err
@@ -397,5 +443,5 @@ func (r *Root) ImportCold(ctx context.Context, cut syncv1.ColdCut, domains map[s
 	if err != nil || after != before {
 		return errors.Join(ErrConflict, err)
 	}
-	return syncv1.Timed(ctx, "cold.publish", func() error { return r.publishCold(ctx, c, stage, identity, previous, end) })
+	return syncv1.Timed(ctx, "cold.publish", func() error { return r.publishCold(ctx, c, stage, identity, previous, end, &phase) })
 }

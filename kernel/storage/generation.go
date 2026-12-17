@@ -246,7 +246,7 @@ func (r *Root) initializeGeneration(now time.Time, core, state string) error {
 	return r.exclusiveWrite("reeflat.json", encoded)
 }
 
-func (r *Root) publishGeneration(previous, next []byte) error {
+func (r *Root) publishGeneration(previous, next []byte, phase *coldStage) error {
 	if err := r.verifyDirectoryPins(); err != nil {
 		return err
 	}
@@ -261,6 +261,7 @@ func (r *Root) publishGeneration(previous, next []byte) error {
 	if err = r.dir.Rename(path, "reeflat.json"); err != nil {
 		return err
 	}
+	phase.begin("parent_sync")
 	if err = r.synchronizeDirectory("."); err != nil {
 		return errors.Join(ErrUnknown, err)
 	}

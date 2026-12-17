@@ -330,7 +330,7 @@ func (r *Root) installJoinedGeneration(candidate *Root, journal []byte) error {
 	if err := r.openJoinedStores(); err != nil {
 		return err
 	}
-	return r.publishGeneration(previous, next)
+	return r.publishGeneration(previous, next, nil)
 }
 
 func (r *Root) openJoinedStores() error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
@@ -54,13 +55,19 @@ func (h *Host) shellReady(ctx context.Context, instance string) error {
 	}
 	if h.coldPending.Load() {
 		if !h.SafeMode() {
+			log.Print("cold stage=import status=start")
 			if err := h.initializeCold(ctx); err != nil {
+				log.Print("cold stage=import status=failed")
 				return err
 			}
+			log.Print("cold stage=import status=ok")
 		}
+		log.Print("cold stage=release status=start")
 		if err := h.startServices(ctx); err != nil {
+			log.Print("cold stage=release status=failed")
 			return err
 		}
+		log.Print("cold stage=release status=ok")
 	}
 	s.mu.Lock()
 	if s.closed {
