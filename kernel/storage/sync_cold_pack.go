@@ -58,13 +58,20 @@ func appendColdHistory(previous, proof, body []byte) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-func (r *Root) coldHistory(ctx context.Context, tx *sql.Tx, cut syncv1.ColdCut) (string, error) {
+type coldSnapshot struct {
+	proof     journalValidation
+	watermark syncv1.Watermark
+	state     string
+	history   string
+	authors   map[string][]byte
+}
+
+func (r *Root) coldHistory(ctx context.Context, tx *sql.Tx, cut syncv1.ColdCut, authors map[string][]byte) (string, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT server_seq,writer_id,body FROM hub_sync_log WHERE server_seq>? AND server_seq<=? AND published=1 ORDER BY server_seq", cut.FloorSeq, cut.LatestSeq)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
-	authors := map[string][]byte{}
 	var history []byte
 	after := cut.FloorSeq
 	for rows.Next() {
@@ -156,12 +163,39 @@ func (r *Root) ColdPosition(ctx context.Context, peer syncv1.Peer) (syncv1.ColdC
 	if !signed || cut.FloorSeq > 1 || cut.LatestSeq != latest || latest <= cut.FloorSeq {
 		return cut, &syncv1.ProtocolError{Status: 409, Code: "cold_unavailable"}
 	}
+	proof, err := r.journalValidationState(ctx, tx)
+	if err != nil {
+		return cut, err
+	}
+	authors := map[string][]byte{}
+	if prior := r.coldSnapshot.Load(); prior != nil && prior.proof == proof && prior.watermark == cut.Watermark {
+		matching := true
+		for writer, expected := range prior.authors {
+			current, err := r.coldProof(ctx, cut.Epoch, writer, authors)
+			if err != nil {
+				return cut, errors.Join(ErrForbidden, err)
+			}
+			if !bytes.Equal(current, expected) {
+				matching = false
+				break
+			}
+		}
+		if matching {
+			cut.State, cut.History = prior.state, prior.history
+			syncv1.Count(ctx, "cold.positionReused", 1)
+			return cut, verify()
+		}
+	}
 	cut.State, err = coldState(ctx, tx, nil)
 	if err != nil {
 		return cut, err
 	}
-	cut.History, err = r.coldHistory(ctx, tx, cut)
-	return cut, errors.Join(err, verify())
+	cut.History, err = r.coldHistory(ctx, tx, cut, authors)
+	if err = errors.Join(err, verify()); err != nil {
+		return cut, err
+	}
+	r.coldSnapshot.Store(&coldSnapshot{proof: proof, watermark: cut.Watermark, state: cut.State, history: cut.History, authors: authors})
+	return cut, nil
 }
 
 func coldFrame(dst io.Writer, body []byte) error {

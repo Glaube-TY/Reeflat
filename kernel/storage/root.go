@@ -84,6 +84,7 @@ type Root struct {
 	fileIndex          *fileIndexState
 	fileCollections    map[string]fileCollectionObservation
 	managedGraphCookie *journalValidation
+	coldSnapshot       atomic.Pointer[coldSnapshot]
 	stateSignals       map[chan []SyncStateEvent]struct{}
 	stateGeneration    uint64
 	syncSwitch         atomic.Pointer[SyncSwitchPlan]
