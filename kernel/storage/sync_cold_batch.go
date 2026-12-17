@@ -120,12 +120,22 @@ func (batch *coldInserts) flush(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+var coldNoteTree = projectionDependencyKey("notes", "tree", nil)
+
 func (r *Root) coldCreation(unit *syncv1.Unit) bool {
 	if unit.WorkspaceClear != nil || unit.FileResolution != nil || mobileHomeFileID(*unit) != "" || unit.Rule == syncv1.WorkspaceOrderRule || len(unit.Changes) == 0 || len(unit.Changes) > syncv1.MaxChanges {
 		return false
 	}
+	tree := false
 	for _, dep := range unit.Transaction.Dependencies {
-		if !dep.Write || dep.Head != "" || len(dep.Readers) != 0 || strings.HasPrefix(dep.Key, "op/") {
+		if !dep.Write || len(dep.Readers) != 0 {
+			return false
+		}
+		if dep.Key == coldNoteTree && unit.Rule == "notes" {
+			tree = true
+			continue
+		}
+		if dep.Head != "" || strings.HasPrefix(dep.Key, "op/") {
 			return false
 		}
 	}
@@ -171,7 +181,7 @@ func (r *Root) coldCreation(unit *syncv1.Unit) bool {
 			}
 		}
 	}
-	return len(resources) == len(ownership) && maps.Equal(ownership, resources) && file == versionFile && object == versionObject && (file == "") == (object == "")
+	return (!tree || file != "") && len(resources) == len(ownership) && maps.Equal(ownership, resources) && file == versionFile && object == versionObject && (file == "") == (object == "")
 }
 
 type coldPreparation struct {
@@ -201,6 +211,9 @@ func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage
 			return nil, err
 		}
 		for _, dep := range t.Dependencies {
+			if dep.Key == coldNoteTree {
+				continue
+			}
 			if err := saveGraphValue(ctx, &graph, headName(epoch, dep.Key), dependencyHead{Writer: t.ID}); err != nil {
 				return nil, err
 			}
@@ -231,6 +244,34 @@ func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage
 	return &coldPreparation{space, graph, clocks, units, advanced}, nil
 }
 
+func advanceColdNoteTree(ctx context.Context, tx *sql.Tx, epoch string, units []syncv1.CommittedUnit) error {
+	key := headName(epoch, coldNoteTree)
+	var head dependencyHead
+	changed := false
+	for _, unit := range units {
+		transaction := unit.Original.Transaction
+		for _, dep := range transaction.Dependencies {
+			if dep.Key != coldNoteTree {
+				continue
+			}
+			if !changed {
+				if _, err := graphValue(ctx, tx, key, &head); err != nil {
+					return err
+				}
+			}
+			if head.Writer != dep.Head || len(head.Readers) != 0 {
+				return ErrConflict
+			}
+			head = dependencyHead{Writer: transaction.ID}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return saveGraphValue(ctx, tx, key, head)
+}
+
 func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, prepared *coldPreparation, objects []coldObject) ([]syncv1.CommittedUnit, error) {
 	space, err := r.transactionSpace(ctx, tx, epoch)
 	if err != nil || space != prepared.space {
@@ -238,6 +279,9 @@ func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, pr
 	}
 	graph, clocks := &prepared.graph, &prepared.clocks
 	units, advanced := prepared.units, prepared.advanced
+	if err := advanceColdNoteTree(ctx, tx, epoch, units); err != nil {
+		return nil, err
+	}
 	written := make(projectionRows)
 	var rows coldInserts
 	if err := graph.flush(ctx, tx); err != nil {

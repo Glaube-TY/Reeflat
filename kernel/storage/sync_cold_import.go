@@ -37,7 +37,7 @@ func (r *Root) coldBatch(ctx context.Context, epoch string, domains map[string]i
 		var group syncGroup
 		n := 0
 		for _, input := range page {
-			if len(input.entry.Units) != 1 || !r.includeBoundedUnit(&group, input.entry.Units[0].Original, domains, 64) {
+			if len(input.entry.Units) != 1 || !r.includeBoundedUnit(&group, input.entry.Units[0].Original, domains, 64, "") {
 				break
 			}
 			n++
@@ -250,11 +250,11 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 				return err
 			}
 		}
-		if direct && !r.includeBoundedUnit(&group, unit.Original, domains, 128) {
+		if direct && !r.includeBoundedUnit(&group, unit.Original, domains, 128, coldNoteTree) {
 			if err := flush(); err != nil {
 				return err
 			}
-			direct = r.includeBoundedUnit(&group, unit.Original, domains, 128)
+			direct = r.includeBoundedUnit(&group, unit.Original, domains, 128, coldNoteTree)
 		}
 		if !direct {
 			if err := wait(); err != nil {

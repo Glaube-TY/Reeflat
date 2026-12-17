@@ -43,10 +43,10 @@ func (r *Root) groupLimit(files bool) int {
 }
 
 func (r *Root) includeUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int) bool {
-	return r.includeBoundedUnit(group, unit, domains, 0)
+	return r.includeBoundedUnit(group, unit, domains, 0, "")
 }
 
-func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int, limit int) bool {
+func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int, limit int, orderedKey string) bool {
 	if unit == nil || unit.Transaction == nil || unit.WorkspaceClear != nil || unit.FileResolution != nil || mobileHomeFileID(*unit) != "" || !r.projectionAvailable(transactionOwner(*unit)) || !syncAllowed(domains, transactionOwner(*unit)) {
 		return false
 	}
@@ -85,6 +85,9 @@ func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains m
 		}
 	}
 	for _, dep := range unit.Transaction.Dependencies {
+		if orderedKey != "" && dep.Key == orderedKey {
+			continue
+		}
 		if dep.Write && strings.Contains(dep.Key, "tree") {
 			return false
 		}

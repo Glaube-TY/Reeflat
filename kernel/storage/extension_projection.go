@@ -50,9 +50,13 @@ func (r *Root) projectionAvailable(owner string) bool {
 	return contract != nil && contract.Available(owner)
 }
 
-func (op *ProjectionOperation) Depend(write bool, name string, parts ...string) {
+func projectionDependencyKey(owner, name string, parts []string) string {
 	encoded, _ := json.Marshal(parts)
-	key := "op/" + op.Owner + "/" + name + "/" + digest(encoded)
+	return "op/" + owner + "/" + name + "/" + digest(encoded)
+}
+
+func (op *ProjectionOperation) Depend(write bool, name string, parts ...string) {
+	key := projectionDependencyKey(op.Owner, name, parts)
 	op.keys[key] = op.keys[key] || write
 }
 
