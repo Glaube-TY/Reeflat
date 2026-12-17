@@ -12,6 +12,8 @@ import (
 	"unicode/utf16"
 )
 
+const SparseRecordsFeature = "sparse-records@1"
+
 const MaxPluginOperations = 128
 const maxPluginAPIContracts = 8
 
@@ -95,6 +97,7 @@ type PluginInterval struct {
 
 // PluginDeclaration is metadata, never a principal. Hosts decode their own copy from protected package bytes.
 type PluginDeclaration struct {
+	RetiredFields                map[string]map[string]bool
 	Format                       int
 	SearchSources                []PluginSearchSource
 	MinAppVersion                string
@@ -147,11 +150,39 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 		return nil, ErrUnsupportedDeclaration
 	}
 	required := []string{"format", "key", "version", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
+	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources", "requiredFeatures", "retiredFields"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
 	p := &PluginDeclaration{Format: 1, Runtime: raw["runtime"].(string)}
 	p.decodeExtensionVersions(raw)
+	if features, present := raw["requiredFeatures"]; present {
+		items, ok := features.([]any)
+		if !ok || len(items) != 1 || items[0] != SparseRecordsFeature {
+			return nil, ErrUnsupportedDeclaration
+		}
+	}
+	if entries, present := raw["retiredFields"]; present {
+		groups, valid := entries.(map[string]any)
+		if !valid || len(groups) > 128 {
+			return nil, ErrPluginDeclaration
+		}
+		p.RetiredFields = map[string]map[string]bool{}
+		for key, group := range groups {
+			fields, ok := pluginList(group, 256)
+			if !ok || len(fields) == 0 || !CollectionTypeKey(key) || key == "reeflat-attachments" {
+				return nil, ErrPluginDeclaration
+			}
+			seen := map[string]bool{}
+			for _, item := range fields {
+				field, ok := item.(string)
+				if !ok || field == "" || len(field) > 128 || strings.ContainsRune(field, 0) || seen[field] || slices.Contains([]string{"entityId", "revision", "createdAt", "updatedAt", "deletedAt"}, field) {
+					return nil, ErrPluginDeclaration
+				}
+				seen[field] = true
+			}
+			p.RetiredFields[key] = seen
+		}
+	}
 	var ok bool
 	if value, exists := raw["environments"]; exists {
 		p.Environments, ok = decodeEnvironment(value)
@@ -245,6 +276,13 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 			return nil, ErrPluginDeclaration
 		}
 		var err error
+		for _, item := range types {
+			if row, ok := item.(map[string]any); ok {
+				if key, ok := row["key"].(string); ok && (p.RetiredFields[key] != nil || key == "reeflat-attachments") {
+					return nil, ErrPluginDeclaration
+				}
+			}
+		}
 		p.storage, err = CanonicalJSON(storage)
 		if err != nil || len(p.storage) > 65536 {
 			return nil, ErrPluginDeclaration

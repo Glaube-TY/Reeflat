@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	f "github.com/Glaube-TY/Reeflat/kernel/foundation"
 )
 
@@ -126,6 +126,16 @@ func storeSparseField(ctx context.Context, tx *sql.Tx, entity string, d SparseDe
 		if err != nil {
 			return err
 		}
+		if value.Kind == f.Decimal && term != "0" {
+			scale := value.Measure.Scale
+			for scale > 0 && strings.HasSuffix(term, "0") {
+				term = strings.TrimSuffix(term, "0")
+				scale--
+			}
+			if scale != 0 {
+				term += "e-" + strconv.Itoa(int(scale))
+			}
+		}
 		result, err := tx.ExecContext(ctx, "INSERT INTO sparse_claims VALUES(?,?,?) ON CONFLICT DO NOTHING", d.ID, term, entity)
 		if err != nil {
 			return err
@@ -182,8 +192,8 @@ func saveSparseRow(ctx context.Context, tx *sql.Tx, catalog sparseCatalog, row s
 			payload[id] = cell
 		}
 	}
+	row.BusinessTime = ""
 	if axis := catalog.timeline(row.Collection); axis != "" {
-		row.BusinessTime = ""
 		if stamp := payload[axis].Value; stamp.Kind == f.Instant {
 			key, err := sparseTerm(stamp)
 			if err != nil {
@@ -196,7 +206,7 @@ func saveSparseRow(ctx context.Context, tx *sql.Tx, catalog sparseCatalog, row s
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_records VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET revision=excluded.revision,business_time=excluded.business_time,payload=excluded.payload", row.Entity, row.Collection, row.Deleted, row.BusinessTime, row.CreatedAt, row.Revision, body); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_records("+sparseColumns+") VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET revision=excluded.revision,business_time=excluded.business_time,payload=excluded.payload", row.Entity, row.Collection, row.Deleted, row.BusinessTime, row.CreatedAt, row.Revision, body); err != nil {
 		return err
 	}
 	for field := range changes {
@@ -242,36 +252,14 @@ func walkSparse(ctx context.Context, tx *sql.Tx, collection string, visit func(s
 	}
 }
 
-func widenSparseField(ctx context.Context, tx *sql.Tx, catalog sparseCatalog, prior, next SparseDescriptor) error {
-	catalog[next.ID] = next
-	if prior.Unique {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_claims WHERE field=?", prior.ID); err != nil {
-			return err
-		}
+func sparseCellForDefinition(field *f.Definition, cell f.Cell) (f.Cell, error) {
+	value := cell.Value
+	if value.Kind == f.Missing || value.Kind == f.Clear || value.Kind == f.Null || value.Kind == field.Kind && value.Measure == field.Measure {
+		return cell, nil
 	}
-	return walkSparse(ctx, tx, next.Parent, func(row sparseRecord) error {
-		if len(row.Conflicts[next.ID]) != 0 {
-			return f.ErrConflict
-		}
-		cell := row.Cells[next.ID]
-		if cell.Head == "" || cell.Value.Kind == f.Clear || cell.Value.Kind == f.Null {
-			return nil
-		}
-		var element string
-		var err error
-		if next.Definition.Kind == f.Sequence {
-			if element, err = contract.NewID(); err != nil {
-				return err
-			}
-		}
-		converted, err := prior.Definition.Widen(*next.Definition, cell, element)
-		if err != nil {
-			return err
-		}
-		row.Cells[next.ID] = converted
-		row.Revision++
-		return saveSparseRow(ctx, tx, catalog, row, map[string]f.Cell{next.ID: cell}, map[string]f.Value{next.ID: converted.Value})
-	})
+	prior := f.Definition{ID: field.ID, Kind: value.Kind, Measure: value.Measure, Required: field.Required}
+	element := sparseDerivedID(cell.Head + "/" + field.ID)
+	return prior.Widen(*field, cell, element)
 }
 
 func (r *Root) RecordSparseConflict(ctx context.Context, entity, field, head string, candidate f.Cell) error {

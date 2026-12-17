@@ -69,7 +69,7 @@ func (publisher *Session) ReadPublishedEntity(ctx context.Context, consumer *Ses
 }
 
 func (publisher *Session) publishedEntityAddress(binding contract.PluginEntityBinding, id string) PublishedEntityAddress {
-	if binding.Kind == "files" || !publisher.hasTypedRecord(binding.TypeKey) {
+	if binding.Kind == "files" {
 		return PublishedEntityAddress{"platform", "platform", "managed-file", id}
 	}
 	return PublishedEntityAddress{"module", publisher.owner, binding.TypeKey, id}
@@ -127,24 +127,5 @@ func (publisher *Session) publishedEntityFile(ctx context.Context, tx *sql.Tx, b
 		}
 		return file, err
 	}
-	if binding.Kind != "records" || !publisher.DataReadAllowed() || !flexibleTypeKey(binding.TypeKey) {
-		return nil, ErrForbidden
-	}
-	path := publisher.flexibleTypePrefix(binding.TypeKey) + id + ".json"
-	r := publisher.root
-	// Identify the plugin and collection before consulting conflict state for the UUID.
-	file, err := r.managedFileRecord(ctx, tx, "platform", "f.file_id=? AND f.logical_path=? AND v.revision=f.revision", id, path)
-	if err != nil {
-		return nil, err
-	}
-	if file.control.Extension != "json" {
-		return nil, ErrIncompatible
-	}
-	if err := r.requireConflictFile(ctx, tx, "platform", id); err != nil {
-		return nil, err
-	}
-	if err := r.requireSyncFileVisible(ctx, tx, id); err != nil {
-		return nil, err
-	}
-	return file, nil
+	return nil, ErrForbidden
 }

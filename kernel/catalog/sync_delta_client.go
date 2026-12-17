@@ -285,7 +285,7 @@ func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, bin
 	if err != nil {
 		return syncv1.SpaceJoinTarget{}, false, err
 	}
-	probe := syncv1.SpaceJoinProbe{Protocol: syncv1.CurrentProtocol, SpaceID: device.DataSpaceID, DeviceID: device.DeviceID, Platform: h.backend, Entitlement: signed.Token, Nonce: nonce}
+	probe := syncv1.SpaceJoinProbe{RequiredFeatures: syncv1.CurrentFeatures, Protocol: syncv1.CurrentProtocol, SpaceID: device.DataSpaceID, DeviceID: device.DeviceID, Platform: h.backend, Entitlement: signed.Token, Nonce: nonce}
 	if binding.Epoch != "" {
 		probe.Epoch = &binding.Epoch
 	}
@@ -356,7 +356,7 @@ func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, bin
 			return syncv1.SpaceJoinTarget{}, false, errors.New("hub_unreachable")
 		}
 	}
-	if reply.Protocol != syncv1.CurrentProtocol || !contract.IsID(reply.SpaceID) || !contract.IsID(reply.Epoch) ||
+	if reply.Protocol != syncv1.CurrentProtocol || !reply.RequiredFeatures.Sparse() || !contract.IsID(reply.SpaceID) || !contract.IsID(reply.Epoch) ||
 		binding.Epoch != "" && binding.Epoch != reply.Epoch {
 		return syncv1.SpaceJoinTarget{}, false, errors.New("hub_invalid_response")
 	}
@@ -388,7 +388,7 @@ func (h *Host) manualSyncEpoch(ctx context.Context, session *account.Session, bi
 	if err != nil {
 		return "", err
 	}
-	if status == http.StatusOK && reply.Protocol == syncv1.CurrentProtocol && reply.SpaceID == h.root.SpaceID() && contract.IsID(reply.Epoch) && reply.Lease != "" {
+	if status == http.StatusOK && reply.Protocol == syncv1.CurrentProtocol && reply.RequiredFeatures.Sparse() && reply.SpaceID == h.root.SpaceID() && contract.IsID(reply.Epoch) && reply.Lease != "" {
 		return reply.Epoch, nil
 	}
 	return "", &syncv1.ProtocolError{Status: status, Code: reply.Code}
@@ -414,7 +414,7 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 		return nil, &syncv1.ProtocolError{Status: status, Code: result.Code}
 	}
 	grant := result.Welcome
-	if grant.Protocol != syncv1.CurrentProtocol || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" {
+	if grant.Protocol != syncv1.CurrentProtocol || !grant.RequiredFeatures.Sparse() || grant.SpaceID != h.root.SpaceID() || grant.Epoch != link.binding.Epoch || grant.Lease == "" {
 		return nil, storage.ErrIncompatible
 	}
 	if err := h.leaseWindow(link, grant, sent); err != nil {
@@ -540,7 +540,7 @@ func (h *Host) signedSyncHandshake(ctx context.Context, binding storage.SyncBind
 	if err != nil {
 		return nil, nil, err
 	}
-	request := syncv1.Handshake{Protocol: syncv1.CurrentProtocol, Position: position, SpaceID: h.root.SpaceID(), DeviceID: h.root.DeviceID(), Platform: h.backend, Epoch: epoch, AfterSeq: after, Domains: domains, Entitlement: signed.Token, Nonce: nonce}
+	request := syncv1.Handshake{RequiredFeatures: syncv1.CurrentFeatures, Protocol: syncv1.CurrentProtocol, Position: position, SpaceID: h.root.SpaceID(), DeviceID: h.root.DeviceID(), Platform: h.backend, Epoch: epoch, AfterSeq: after, Domains: domains, Entitlement: signed.Token, Nonce: nonce}
 	identity, err := h.root.SyncDeviceIdentity(ctx, h.secrets, nonce, true)
 	if err != nil {
 		return nil, nil, err

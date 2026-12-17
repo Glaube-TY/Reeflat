@@ -24,9 +24,6 @@ func (r *Root) PluginDataVersion(ctx context.Context, key string) (int64, error)
 	if !contract.PluginKey(key) || r.closed.Load() {
 		return 0, ErrForbidden
 	}
-	if !r.definition.universal {
-		return 0, nil
-	}
 	var raw string
 	err := r.db["state"].QueryRowContext(ctx, "SELECT value FROM plugin_metadata WHERE plugin_key=? AND setting_key='dataSchemaVersion'", key).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -46,7 +43,7 @@ func (r *Root) CheckPluginVersion(ctx context.Context, declaration *contract.Plu
 	if code := declaration.CompatibilityIssue(); code != "" {
 		return 0, errors.New(code)
 	}
-	if declaration.ExtensionKind() != "plugin" || !r.definition.universal {
+	if declaration.ExtensionKind() != "plugin" {
 		return 0, nil
 	}
 	stored, err := r.PluginDataVersion(ctx, declaration.Key)
@@ -56,7 +53,7 @@ func (r *Root) CheckPluginVersion(ctx context.Context, declaration *contract.Plu
 	if stored == 0 && declaration.DataSchemaVersion > 1 {
 		var prior bool
 		key := declaration.Key
-		err := r.db["state"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM plugin_contracts WHERE plugin_key=?) OR EXISTS(SELECT 1 FROM managed_files WHERE module_key=?) OR EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key=?)", key, key, key).Scan(&prior)
+		err := r.db["state"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM record_collections WHERE plugin_key=?) OR EXISTS(SELECT 1 FROM managed_files WHERE module_key=?) OR EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key=?)", key, key, key).Scan(&prior)
 		if err != nil {
 			return 0, err
 		}
@@ -77,9 +74,6 @@ func (r *Root) bindPluginVersion(ctx context.Context, declaration *contract.Plug
 	stored, err := r.CheckPluginVersion(ctx, declaration)
 	if err != nil {
 		return err
-	}
-	if !r.definition.universal {
-		return nil
 	}
 	commitVersion := func(store stateWriter) error {
 		if stored != 0 || declaration.ExtensionKind() != "plugin" {

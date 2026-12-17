@@ -32,9 +32,6 @@ func (s *Session) fileRecord(ctx context.Context, db stateReader, predicate stri
 	if err != nil {
 		return nil, err
 	}
-	if s.recordParent != nil && !strings.HasPrefix(record.control.RelativePath, s.recordParent.flexibleRecordPrefix()) {
-		return nil, ErrForbidden
-	}
 	if strings.HasPrefix(predicate, "f.") {
 		if err := s.root.requireSyncFileVisible(ctx, db, record.control.FileID); err != nil {
 			if errors.Is(err, ErrUnknown) && record.previous != nil {

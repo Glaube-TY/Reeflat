@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
+	"maps"
 	"slices"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -210,6 +212,7 @@ func (s *Session) recordDataRejection(ctx context.Context, intent *dataIntent, c
 }
 
 type journalRow struct {
+	patch    *syncv1.RecordPatch
 	wire, id string
 	before   *contract.Mutation
 	check    bool
@@ -217,6 +220,9 @@ type journalRow struct {
 
 func (s *Session) journalRecordInputs(ctx context.Context, tx *sql.Tx, command RecordMutation) ([]journalRow, error) {
 	rows := []journalRow{{wire: s.owner + ":" + command.TypeKey, id: command.EntityID, check: command.Operation == "check"}}
+	if command.Operation == "patch" {
+		rows[0].patch = &syncv1.RecordPatch{ReadHeads: command.ReadHeads, Fields: slices.Sorted(maps.Keys(command.Values))}
+	}
 	if command.Operation == "create" {
 		rows = append(rows, journalRow{wire: "platform:entity-ownership", id: command.EntityID})
 	}

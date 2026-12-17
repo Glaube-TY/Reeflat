@@ -32,30 +32,32 @@ type MaintenancePosition struct {
 }
 
 type MaintenanceSeal struct {
-	DecisionID string   `json:"decisionId"`
-	SealSeq    Sequence `json:"sealSeq"`
-	SealHash   string   `json:"sealHash"`
-	Stage      string   `json:"stage"`
-	Receipt    *Receipt `json:"receipt,omitempty"`
+	MemberGeneration string   `json:"memberGeneration,omitempty"`
+	DecisionID       string   `json:"decisionId"`
+	SealSeq          Sequence `json:"sealSeq"`
+	SealHash         string   `json:"sealHash"`
+	Stage            string   `json:"stage"`
+	Receipt          *Receipt `json:"receipt,omitempty"`
 }
 
 type Handshake struct {
-	Protocol        int                  `json:"protocol"`
-	SpaceID         string               `json:"spaceId"`
-	DeviceID        string               `json:"deviceId"`
-	Platform        string               `json:"platform,omitempty"`
-	Epoch           *string              `json:"epoch"`
-	AfterSeq        Sequence             `json:"afterSeq"`
-	Domains         map[string]int       `json:"domains"`
-	Position        *MaintenancePosition `json:"position,omitempty"`
-	Entitlement     string               `json:"entitlement"`
-	Nonce           string               `json:"nonce"`
-	DevicePublicKey string               `json:"devicePublicKey,omitempty"`
-	DeviceSignature string               `json:"deviceSignature"`
+	RequiredFeatures RequiredFeatures     `json:"requiredFeatures"`
+	Protocol         int                  `json:"protocol"`
+	SpaceID          string               `json:"spaceId"`
+	DeviceID         string               `json:"deviceId"`
+	Platform         string               `json:"platform,omitempty"`
+	Epoch            *string              `json:"epoch"`
+	AfterSeq         Sequence             `json:"afterSeq"`
+	Domains          map[string]int       `json:"domains"`
+	Position         *MaintenancePosition `json:"position,omitempty"`
+	Entitlement      string               `json:"entitlement"`
+	Nonce            string               `json:"nonce"`
+	DevicePublicKey  string               `json:"devicePublicKey,omitempty"`
+	DeviceSignature  string               `json:"deviceSignature"`
 }
 
 func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
-	if request.Protocol != CurrentProtocol {
+	if request.Protocol != CurrentProtocol || !request.RequiredFeatures.Sparse() {
 		return nil, &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	request.DeviceSignature = ""
@@ -75,6 +77,7 @@ func (request Handshake) SigningBytes(serverKey string) ([]byte, error) {
 }
 
 type Welcome struct {
+	RequiredFeatures RequiredFeatures `json:"requiredFeatures"`
 	Watermark
 	Protocol         int             `json:"protocol"`
 	SpaceID          string          `json:"spaceId"`
@@ -418,7 +421,7 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 	if Decode(body, &probe) != nil {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
-	if probe.Protocol != CurrentProtocol {
+	if probe.Protocol != CurrentProtocol || !probe.RequiredFeatures.Sparse() {
 		return &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	if !contract.IsID(probe.SpaceID) || !contract.IsID(probe.DeviceID) ||
@@ -464,7 +467,7 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 	if err := s.consumeSpaceJoinNonce(probe.Nonce, now, time.Unix(claims.IssuedAt+120, 0)); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, SpaceJoinTarget{Protocol: CurrentProtocol, SpaceID: trust.SpaceID, Epoch: trust.Epoch})
+	writeJSON(w, http.StatusOK, SpaceJoinTarget{RequiredFeatures: CurrentFeatures, Protocol: CurrentProtocol, SpaceID: trust.SpaceID, Epoch: trust.Epoch})
 	return nil
 }
 
@@ -498,7 +501,7 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 	if Decode(body, &request) != nil {
 		return &ProtocolError{Status: 400, Code: "invalid_request"}
 	}
-	if request.Protocol != CurrentProtocol {
+	if request.Protocol != CurrentProtocol || !request.RequiredFeatures.Sparse() {
 		return &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	if !contract.IsID(request.SpaceID) || !contract.IsID(request.DeviceID) || !contract.IsID(request.Nonce) ||
@@ -591,7 +594,7 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, Welcome{Watermark: mark, Protocol: CurrentProtocol, Maintenance: seal, SpaceID: trust.SpaceID, ServerTimeMs: Sequence(now.UnixMilli()), Lease: token, LeaseExpiresAtMs: Sequence(expires), Domains: domains, BaselineRequired: request.AfterSeq < mark.FloorSeq})
+	writeJSON(w, http.StatusOK, Welcome{RequiredFeatures: CurrentFeatures, Watermark: mark, Protocol: CurrentProtocol, Maintenance: seal, SpaceID: trust.SpaceID, ServerTimeMs: Sequence(now.UnixMilli()), Lease: token, LeaseExpiresAtMs: Sequence(expires), Domains: domains, BaselineRequired: request.AfterSeq < mark.FloorSeq})
 	return nil
 }
 

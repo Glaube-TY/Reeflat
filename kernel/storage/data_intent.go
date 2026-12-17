@@ -16,20 +16,22 @@ const maxDataIntentBytes int64 = 8 * 1024 * 1024
 var dataRejections = []string{"invalid_argument", "not_found", "conflict", "forbidden", "capability_unavailable"}
 
 type RecordMutation struct {
-	Operation        string         `json:"operation"`
-	TypeKey          string         `json:"typeKey"`
-	EntityID         string         `json:"entityId"`
-	ExpectedRevision int64          `json:"expectedRevision"`
-	Values           map[string]any `json:"values"`
-	Replace          bool           `json:"replace,omitempty"`
+	ReadHeads        map[string]string `json:"readHeads,omitempty"`
+	Operation        string            `json:"operation"`
+	TypeKey          string            `json:"typeKey"`
+	EntityID         string            `json:"entityId"`
+	ExpectedRevision int64             `json:"expectedRevision"`
+	Values           map[string]any    `json:"values"`
+	Replace          bool              `json:"replace,omitempty"`
 }
 type RecordWriteRequest struct {
-	RequestID        string         `json:"requestId"`
-	TypeKey          string         `json:"typeKey"`
-	EntityID         string         `json:"entityId"`
-	ExpectedRevision int64          `json:"expectedRevision,omitempty"`
-	Values           map[string]any `json:"values,omitempty"`
-	Replace          bool           `json:"replace,omitempty"`
+	ReadHeads        map[string]string `json:"readHeads,omitempty"`
+	RequestID        string            `json:"requestId"`
+	TypeKey          string            `json:"typeKey"`
+	EntityID         string            `json:"entityId"`
+	ExpectedRevision int64             `json:"expectedRevision,omitempty"`
+	Values           map[string]any    `json:"values,omitempty"`
+	Replace          bool              `json:"replace,omitempty"`
 }
 type RecordCommitRequest struct {
 	RequestID string           `json:"requestId"`
@@ -37,29 +39,44 @@ type RecordCommitRequest struct {
 }
 
 func (m RecordMutation) value() map[string]any {
-	return map[string]any{"operation": m.Operation, "typeKey": m.TypeKey, "entityId": m.EntityID, "expectedRevision": m.ExpectedRevision, "values": m.Values}
+	body := map[string]any{"operation": m.Operation, "typeKey": m.TypeKey, "entityId": m.EntityID, "expectedRevision": m.ExpectedRevision, "values": m.Values}
+	if m.Replace {
+		body["replace"] = true
+	}
+	if m.ReadHeads != nil {
+		heads := map[string]any{}
+		for key, head := range m.ReadHeads {
+			heads[key] = head
+		}
+		body["readHeads"] = heads
+	}
+	return body
 }
 func (m RecordMutation) validate(batch bool) error {
-	if m.Replace || !machineKey(m.TypeKey) || !contract.IsID(m.EntityID) || m.ExpectedRevision < 0 || m.ExpectedRevision > maxSafeInteger ||
-		m.Operation == "create" && m.ExpectedRevision != 0 || m.Operation != "create" && m.ExpectedRevision == 0 ||
-		!slices.Contains([]string{"create", "update", "delete", "restore", "check"}, m.Operation) || !batch && m.Operation == "check" ||
-		m.Values == nil || len(m.Values) > 32 || (m.Operation == "delete" || m.Operation == "check" || !batch && m.Operation == "restore") && len(m.Values) != 0 {
-		return errors.New("invalid_argument")
-	}
-	for key, value := range m.Values {
-		if !fieldKeyPattern.MatchString(key) {
+	if m.Operation == "patch" {
+		if batch || len(m.Values) == 0 || len(m.ReadHeads) == 0 || len(m.ReadHeads) > 256 {
 			return errors.New("invalid_argument")
 		}
-		switch value.(type) {
-		case nil, string, bool:
-		default:
-			integer, ok := wireInteger(value)
-			if !ok || integer < -maxSafeInteger || integer > maxSafeInteger {
+		for name := range m.Values {
+			if _, ok := m.ReadHeads[name]; !ok {
 				return errors.New("invalid_argument")
 			}
 		}
+		for name, head := range m.ReadHeads {
+			if !flexibleRecordKey(name) || flexibleRecordMetadata(name) || head != "" && !contract.IsID(head) {
+				return errors.New("invalid_argument")
+			}
+		}
+	} else if m.ReadHeads != nil {
+		return errors.New("invalid_argument")
 	}
-	return nil
+	if m.Replace && m.Operation != "update" || !flexibleTypeKey(m.TypeKey) || !contract.IsID(m.EntityID) || m.ExpectedRevision < 0 || m.ExpectedRevision > maxSafeInteger ||
+		(m.Operation == "create" || m.Operation == "patch") != (m.ExpectedRevision == 0) ||
+		!slices.Contains([]string{"create", "update", "patch", "delete", "restore", "check"}, m.Operation) || !batch && m.Operation == "check" ||
+		m.Values == nil || len(m.Values) > 32 || (m.Operation == "delete" || m.Operation == "check" || !batch && m.Operation == "restore") && len(m.Values) != 0 {
+		return errors.New("invalid_argument")
+	}
+	return flexibleRecordValues(m.Values)
 }
 
 type dataIntent struct {
@@ -97,13 +114,23 @@ func decodeDataCommands(body []byte) ([]RecordMutation, bool, error) {
 			return nil, false, errors.New("invalid_argument")
 		}
 		for _, entry := range entries {
-			if len(entry) != 5 {
+			if entry["operation"] == nil || entry["typeKey"] == nil || entry["entityId"] == nil || entry["expectedRevision"] == nil || entry["values"] == nil || len(entry) != 5 && !(len(entry) == 6 && entry["replace"] != nil) {
 				return nil, false, errors.New("invalid_argument")
 			}
 		}
 	} else {
 		var command RecordMutation
-		if len(raw) != 5 || contract.Decode(body, &command) != nil {
+		expected := 5
+		if raw["replace"] != nil {
+			expected++
+		}
+		if operation == "patch" {
+			expected++
+			if raw["expectedRevision"] == nil {
+				return nil, false, errors.New("invalid_argument")
+			}
+		}
+		if raw["expectedRevision"] == nil || raw["values"] == nil || len(raw) != expected || contract.Decode(body, &command) != nil {
 			return nil, false, errors.New("invalid_argument")
 		}
 		commands = []RecordMutation{command}
@@ -167,6 +194,8 @@ func validDataResults(commands []RecordMutation, revisions []int64) bool {
 			if revision != 1 {
 				return false
 			}
+		case "patch":
+			continue
 		case "check":
 			if revision != command.ExpectedRevision {
 				return false

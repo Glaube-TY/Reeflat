@@ -56,13 +56,22 @@ func (v *SparseView) visible(row sparseRecord, catalog sparseCatalog, fields []s
 	visible := SparseRow{Entity: row.Entity, Revision: row.Revision, Cells: map[string]f.Cell{}, ReadOnly: map[string]bool{}, Conflicts: map[string][]f.Cell{}}
 	for _, id := range fields {
 		d := catalog[id]
-		cell := row.Cells[id]
+		cell, err := sparseCellForDefinition(d.Definition, row.Cells[id])
+		if err != nil {
+			return SparseRow{}, err
+		}
 		if _, err := d.Definition.Resolve(cell, false); err != nil {
 			return SparseRow{}, err
 		}
 		visible.Cells[id] = cell
 		if len(row.Conflicts[id]) != 0 {
-			visible.Conflicts[id] = row.Conflicts[id]
+			for _, candidate := range row.Conflicts[id] {
+				converted, err := sparseCellForDefinition(d.Definition, candidate)
+				if err != nil {
+					return SparseRow{}, err
+				}
+				visible.Conflicts[id] = append(visible.Conflicts[id], converted)
+			}
 		}
 		if !v.allowed(id, f.Write) || len(row.Conflicts[id]) != 0 || d.Successor != "" || sparseTypeChanged(v.catalog[id], d) {
 			visible.ReadOnly[id] = true
@@ -122,17 +131,25 @@ func (v *SparseView) RebuildProjection(ctx context.Context, field string) error 
 			return err
 		}
 		defer insert.Close()
+		axis := catalog.timeline(a.Collection)
 		err = walkSparse(ctx, tx, a.Collection, func(row sparseRecord) error {
 			if len(row.Conflicts[field]) != 0 {
 				return f.ErrConflict
 			}
-			value, err := d.Resolve(row.Cells[field], false)
+			cell, err := sparseCellForDefinition(d, row.Cells[field])
+			if err != nil {
+				return err
+			}
+			value, err := d.Resolve(cell, false)
 			if err != nil || value.Kind == f.Null || value.Kind == f.Missing {
 				return err
 			}
 			term, err := sparseTerm(value)
 			if err != nil {
 				return err
+			}
+			if row.Cells[axis].Value.Kind != f.Instant {
+				row.BusinessTime = ""
 			}
 			_, err = insert.ExecContext(ctx, field, value.Kind, term, row.BusinessTime, row.CreatedAt, row.Entity)
 			return err
@@ -249,7 +266,25 @@ func (v *SparseView) page(ctx context.Context, tx *sql.Tx, catalog sparseCatalog
 		return page, f.ErrConflict
 	}
 	q.After = after
+	recordSource := "sparse_records"
+	for _, descriptor := range catalog {
+		if descriptor.Parent != collection || !descriptor.Timeline || !descriptor.Retired {
+			continue
+		}
+		stamp := "''"
+		if axis != "" {
+			if !contract.IsID(axis) {
+				return page, f.ErrInvalid
+			}
+			stamp = "CASE WHEN json_type(payload,'$.\"" + axis + "\"') IS NOT NULL THEN business_time ELSE '' END"
+		}
+		recordSource = "(SELECT " + strings.Replace(sparseColumns, "business_time", stamp+" AS business_time", 1) + " FROM sparse_records)"
+		break
+	}
 	source := sparseRange
+	if recordSource != "sparse_records" {
+		source = " FROM " + recordSource + " WHERE collection=? AND deleted=0"
+	}
 	prefix := []any{collection}
 	connection := tx
 	if match := q.Match; match != nil {
@@ -312,7 +347,7 @@ func (v *SparseView) page(ctx context.Context, tx *sql.Tx, catalog sparseCatalog
 		if err = rows.Err(); err != nil || len(args) == 1 {
 			return page, err
 		}
-		source = " FROM sparse_records WHERE collection=? AND deleted=0 AND entity_id IN (" + strings.Repeat("?,", len(args)-2) + "?) ORDER BY business_time,created_at,entity_id"
+		source = " FROM " + recordSource + " WHERE collection=? AND deleted=0 AND entity_id IN (" + strings.Repeat("?,", len(args)-2) + "?) ORDER BY business_time,created_at,entity_id"
 	}
 	records, err := sparseRows(ctx, tx, "SELECT "+sparseColumns+source, args...)
 	if err != nil {

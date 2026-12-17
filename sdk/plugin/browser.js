@@ -116,6 +116,10 @@ export function connectView() {
   const allocate=()=>invoke('identity.allocate',null);
   return Object.freeze({
     ...createStorage(invoke,allocate),
+    readRecordBasis:(typeKey,entityId)=>invoke('data.get',{typeKey,entityId,withHeads:true}),
+    patchRecord:(typeKey,entityId,options)=>invoke('data.patch',{...options,typeKey,entityId}),
+    writeAttachmentChunk:request=>invoke('data.attachment.write',request),
+    readAttachmentChunk:request=>invoke('data.attachment.read',request),
     openCollection:createCollectionStore(invoke,allocate),
     openConflictResolver:(options={})=>call('view.conflicts',options),
     listFileConflicts:(options={})=>invoke('files.conflicts.list',options),

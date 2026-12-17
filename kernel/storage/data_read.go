@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -51,11 +50,8 @@ func (r *Root) checkPluginPlan(declaration *contract.PluginDeclaration, plan *Mo
 		}
 	}
 	approved := r.definition.modules[declaration.Key]
-	if approved != nil && (r.definition.universal && plan == nil || plan != nil && !bytes.Equal(approved.canonical, plan.canonical)) {
-		return contract.ErrUnsupportedDeclaration
-	}
-	if !r.definition.universal && approved == nil && plan != nil && slices.ContainsFunc(declaration.Views, func(view contract.PluginView) bool { return view.Kind == "component" }) {
-		return contract.ErrUnsupportedDeclaration
+	if _, err := mergeRecordPlan(approved, plan); err != nil {
+		return err
 	}
 	return nil
 }
@@ -68,10 +64,10 @@ func (s *Session) hasTypedRecord(key string) bool {
 }
 
 func (s *Session) dataRowPlan(key string) (*RowPlan, error) {
-	if !s.DataReadAllowed() || s.dataPlan == nil {
+	if !s.DataReadAllowed() {
 		return nil, ErrForbidden
 	}
-	plan := s.dataPlan.rows[key]
+	plan := s.recordView(key)
 	if plan == nil {
 		return nil, errors.New("invalid_argument")
 	}
@@ -85,15 +81,13 @@ func (s *Session) dataSource(plan *RowPlan) (string, []any) {
 }
 
 type RecordGetRequest struct {
+	WithHeads      bool   `json:"withHeads,omitempty"`
 	TypeKey        string `json:"typeKey"`
 	EntityID       string `json:"entityId"`
 	IncludeDeleted bool   `json:"includeDeleted,omitempty"`
 }
 
 func (s *Session) GetRecord(ctx context.Context, request RecordGetRequest) (map[string]any, error) {
-	if !s.hasTypedRecord(request.TypeKey) {
-		return s.getFlexibleRecord(ctx, request)
-	}
 	plan, err := s.dataRowPlan(request.TypeKey)
 	if err != nil {
 		return nil, err
@@ -144,6 +138,29 @@ func (s *Session) GetRecord(ctx context.Context, request RecordGetRequest) (map[
 		result, err = plan.EncodeRow(rows[0].(map[string]any))
 		if err != nil {
 			return nil, errors.Join(ErrIncompatible, err)
+		}
+		if plan.open {
+			var fields map[string]any
+			if contract.Decode([]byte(result["valuesJson"].(string)), &fields) != nil {
+				return nil, ErrIncompatible
+			}
+			delete(result, "valuesJson")
+			for key, val := range fields {
+				if s.hiddenFields(request.TypeKey)[key] {
+					continue
+				}
+				result[key] = val
+			}
+		}
+		if request.WithHeads {
+			heads, err := plan.readHeads(ctx, tx, request.EntityID)
+			if err != nil {
+				return nil, err
+			}
+			for key := range s.hiddenFields(request.TypeKey) {
+				delete(heads, key)
+			}
+			result = map[string]any{"record": result, "readHeads": heads}
 		}
 		encoded, err := contract.MarshalJSON(result)
 		if err != nil || len(encoded) > maxRecordReplyBytes {

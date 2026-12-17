@@ -138,7 +138,7 @@ func WithViewQuery(ctx context.Context) context.Context {
 func viewQueryAllowed(id string) bool {
 	switch id {
 	case "ui.view.context", "ui.view.state.read", "identity.allocate", "system.status", "system.environment",
-		"data.get", "data.list", "config.read", "files.list", "files.lookup", "files.recent", "files.read", "files.read.chunk",
+		"data.get", "data.list", "data.attachment.read", "config.read", "files.list", "files.lookup", "files.recent", "files.read", "files.read.chunk",
 		"files.search", "files.index.filtered", "files.index.branch", "files.index.references", "files.index.summaries",
 		"files.conflicts.list", "files.conflicts.versions", "files.conflicts.read", "files.conflicts.outcome",
 		"entities.list", "entities.resolve", "entities.describe", "api.discover", "api.invoke", "api.calendar.sources", "api.calendar.items":

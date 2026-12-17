@@ -22,6 +22,27 @@ import (
 func (r *Root) stageSyncFileObjects(ctx context.Context, batch syncv1.Batch) error {
 	for _, unit := range batch.Units {
 		for _, change := range unit.Changes {
+			if change.Type == attachmentCollection && change.Domain != "platform" {
+				ref, err := attachmentBlob(change.Fields["valuesJson"].Value, change.ID)
+				if err != nil || !ref.Valid() || len(change.Blobs) != 1 || ref != change.Blobs[0] {
+					return ErrTypedRow
+				}
+				if err = r.ensureDirectory(sparseObjects); err != nil {
+					return err
+				}
+				target := sparseObjects + "/" + ref.SHA256
+				source := syncBlobDirectory + "/durable/" + ref.SHA256
+				if _, err = r.dir.Lstat(source); errors.Is(err, os.ErrNotExist) {
+					source, _, err = r.syncBlobPath(ctx, ref.SHA256)
+					if err != nil {
+						return err
+					}
+				}
+				if err = r.copyVerifiedSyncBlob(ctx, target, source, ref); err != nil {
+					return err
+				}
+				continue
+			}
 			if change.Wire() != "platform:file-object" || len(change.Blobs) == 0 {
 				continue
 			}
@@ -350,7 +371,7 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 			}
 			if errors.Is(err, sql.ErrNoRows) {
 				previousProjection = false
-				recordOwner := recordConflictOwner(record.control)
+				recordOwner := record.control.ModuleKey
 				if recordOwner != "platform" {
 					records, err := r.pluginInstallations(ctx, r.localDeviceID)
 					if err != nil {

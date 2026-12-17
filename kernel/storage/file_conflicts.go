@@ -14,7 +14,7 @@ import (
 )
 
 type FileConflictTarget struct {
-	FileID, Path, TypeKey, EntityID string
+	FileID, Path string
 }
 
 func DecodeFileConflictTarget(source json.RawMessage) (FileConflictTarget, error) {
@@ -23,7 +23,7 @@ func DecodeFileConflictTarget(source json.RawMessage) (FileConflictTarget, error
 		return target, nil
 	}
 	var fields map[string]string
-	if len(source) > 1024 || contract.Decode(source, &fields) != nil || len(fields) > 2 {
+	if len(source) > 1024 || contract.Decode(source, &fields) != nil || len(fields) > 1 {
 		return target, errors.New("invalid_argument")
 	}
 	for name, value := range fields {
@@ -38,64 +38,25 @@ func DecodeFileConflictTarget(source json.RawMessage) (FileConflictTarget, error
 			if validDataPath(value) {
 				continue
 			}
-		case "typeKey":
-			target.TypeKey = value
-			if flexibleTypeKey(value) {
-				continue
-			}
-		case "entityId":
-			target.EntityID = value
-			if contract.IsID(value) {
-				continue
-			}
 		}
 		return FileConflictTarget{}, errors.New("invalid_argument")
 	}
-	if (target.TypeKey == "") != (target.EntityID == "") || len(fields) == 2 && target.EntityID == "" {
-		return FileConflictTarget{}, errors.New("invalid_argument")
-	}
 	return target, nil
-}
-
-func recordConflictOwner(file fileControl) string {
-	if file.ModuleKey != "platform" {
-		return file.ModuleKey
-	}
-	relative, ok := strings.CutPrefix(file.RelativePath, "records/")
-	if !ok {
-		return "platform"
-	}
-	owner, relative, ok := strings.Cut(relative, "/")
-	if !ok || owner == "platform" || !contract.PluginKey(owner) {
-		return "platform"
-	}
-	folder, name, ok := strings.Cut(relative, "/")
-	typeKey, typed := strings.CutPrefix(folder, "t-")
-	if !ok || !typed || !flexibleTypeKey(typeKey) || !contract.IsID(file.FileID) || name != file.FileID+".json" {
-		return "platform"
-	}
-	return owner
 }
 
 func (s *Session) conflictReadAllowed() error {
 	if err := s.Current(); err != nil {
 		return err
 	}
-	if !s.read && !s.dataRead {
+	if !s.read {
 		return ErrForbidden
 	}
 	return nil
 }
 
 func (s *Session) fileConflictAccess(file fileControl, write bool) error {
-	if recordConflictOwner(file) != s.owner {
+	if file.ModuleKey != s.owner {
 		return ErrForbidden
-	}
-	if file.ModuleKey == "platform" && s.owner != "platform" {
-		if !s.dataRead || write && !s.dataWrite {
-			return ErrForbidden
-		}
-		return s.Current()
 	}
 	if err := s.allowed(false); err != nil {
 		return err

@@ -70,7 +70,10 @@ func (v *SparseView) ReadAttachment(ctx context.Context, entity, field, version 
 	if err != nil {
 		return err
 	}
-	if !sparseDigest(hash) || offset > size || length > size-offset {
+	return r.readSparseRange(ctx, hash, size, offset, length, out)
+}
+func (r *Root) readSparseRange(ctx context.Context, hash string, size, offset, length int64, out io.Writer) error {
+	if offset < 0 || length < 0 || !sparseDigest(hash) || offset > size || length > size-offset {
 		return f.ErrInvalid
 	}
 	file, err := r.openSparseFile(sparseObjects+"/"+hash, size)
@@ -114,7 +117,7 @@ func sparseReferences(ctx context.Context, db *sql.DB) (map[string]int64, error)
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	entries, err := db.QueryContext(ctx, "SELECT envelope FROM sparse_journal")
+	entries, err := db.QueryContext(ctx, "SELECT envelope FROM sparse_journal UNION ALL SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'sparse-review:*'")
 	if err != nil {
 		return nil, err
 	}

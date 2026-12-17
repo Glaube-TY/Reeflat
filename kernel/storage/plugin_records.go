@@ -5,98 +5,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
+	"reflect"
 	"strings"
-	"sync"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
-	"github.com/ncruces/go-sqlite3/driver"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
-const bindingDDL = `CREATE TABLE store_generation (
- role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),
- space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,
- store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,
- committed INTEGER NOT NULL CHECK(committed IN (0,1))
-) STRICT`
-
-var recordDDL = []string{
-	`CREATE TABLE plugin_contracts (
- plugin_key TEXT PRIMARY KEY NOT NULL, declaration TEXT NOT NULL CHECK(json_valid(declaration))
- ) STRICT`,
-	`CREATE TABLE plugin_metadata (
- plugin_key TEXT NOT NULL, setting_key TEXT NOT NULL, value TEXT NOT NULL,
- PRIMARY KEY(plugin_key,setting_key)
- ) STRICT`,
-	`CREATE TABLE plugin_records (
- entity_id TEXT PRIMARY KEY NOT NULL REFERENCES entity_ownerships(entity_id) DEFERRABLE INITIALLY DEFERRED,
- plugin_key TEXT NOT NULL REFERENCES plugin_contracts(plugin_key),
- type_key TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
- created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),
- deleted_at INTEGER CHECK(deleted_at IS NULL OR deleted_at BETWEEN created_at AND updated_at),
- payload TEXT NOT NULL CHECK(json_valid(payload) AND json_type(payload)='object'),
- UNIQUE(plugin_key,type_key,entity_id)
- ) STRICT`,
-	`CREATE TRIGGER record_owner_immutable BEFORE UPDATE ON plugin_records
- WHEN NEW.entity_id<>OLD.entity_id OR NEW.plugin_key<>OLD.plugin_key OR NEW.type_key<>OLD.type_key OR NEW.created_at<>OLD.created_at
- BEGIN SELECT RAISE(ABORT,'Record identity is immutable'); END`,
-	`CREATE TABLE plugin_unique_keys (
- plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL,
- key_index INTEGER NOT NULL, key_value TEXT NOT NULL,
- PRIMARY KEY(plugin_key,type_key,key_index,key_value),
- UNIQUE(entity_id,key_index),
- FOREIGN KEY(plugin_key,type_key,entity_id) REFERENCES plugin_records(plugin_key,type_key,entity_id)
- ) STRICT`,
-	`CREATE TABLE plugin_record_references (
- plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL, field_key TEXT NOT NULL,
- target_type TEXT NOT NULL, target_id TEXT NOT NULL,
- PRIMARY KEY(entity_id,field_key),
- FOREIGN KEY(plugin_key,type_key,entity_id) REFERENCES plugin_records(plugin_key,type_key,entity_id),
- FOREIGN KEY(plugin_key,target_type,target_id) REFERENCES plugin_records(plugin_key,type_key,entity_id) DEFERRABLE INITIALLY DEFERRED
- ) STRICT`,
-}
-
-var universalSchema = sync.OnceValues(func() (*platformDefinition, error) {
-	return buildUniversalSchema(nil)
-})
-
-func buildUniversalSchema(extra map[string][]string) (*platformDefinition, error) {
-	base, err := platformSchema()
-	if err != nil {
-		return nil, err
-	}
-	schema := *base
-	schema.Stores = make(map[string]*platformStore)
-	for _, name := range databaseNames {
-		statements := append([]string{}, base.Stores[name].Statements...)
-		statements = append(statements, bindingDDL)
-		if name == "state" {
-			statements = append(statements, recordDDL...)
-		}
-		statements = append(statements, extra[name]...)
-		db, err := driver.Open(":memory:", fts5.Register)
-		if err != nil {
-			return nil, err
-		}
-		db.SetMaxOpenConns(1)
-		for _, statement := range statements {
-			if _, err = db.Exec(statement); err != nil {
-				return nil, errors.Join(err, db.Close())
-			}
-		}
-		canonical, err := schemaDescription(db)
-		if err = errors.Join(err, db.Close()); err != nil {
-			return nil, err
-		}
-		schema.Stores[name] = &platformStore{Statements: statements, canonical: canonical}
-	}
-	schema.State.Fingerprint = digest(schema.Stores["state"].canonical)
-	schema.universal = true
-	return &schema, nil
-}
-
 func universalDefinition(plans []*ModulePlan) (*platformDefinition, error) {
-	schema, err := universalSchema()
+	if len(plans) > 128 {
+		return nil, ErrDeclaration
+	}
+	schema, err := platformSchema()
 	if err != nil {
 		return nil, err
 	}
@@ -120,38 +40,152 @@ func logicalPlan(key string, declaration []byte) (*ModulePlan, error) {
 	if err != nil || !bytes.Equal(plan.canonical, declaration) {
 		return nil, ErrDeclaration
 	}
-	for _, row := range plan.rows {
-		row.generic = true
-	}
-	plan.statements = nil
 	return plan, nil
 }
 
-func (r *Root) loadRecordContracts(db *sql.DB) error {
-	rows, err := schemaRows(db, "SELECT plugin_key,declaration FROM plugin_contracts")
-	if err != nil || len(rows) > 128 {
-		return errors.Join(ErrIncompatible, err)
+func mergeRecordPlan(stored, view *ModulePlan) (*ModulePlan, error) {
+	if stored == nil {
+		return view, nil
 	}
-	if len(r.definition.modules) > 0 && len(rows) != len(r.definition.modules) {
-		return ErrIncompatible
+	if view == nil && len(stored.canonical) == 0 {
+		return stored, nil
 	}
-	for _, value := range rows {
-		item := value.(map[string]any)
-		key := item["plugin_key"].(string)
-		source := item["declaration"].(string)
-		if present := r.definition.modules[key]; present != nil {
-			if string(present.canonical) != source {
-				return ErrIncompatible
+	if view == nil {
+		return nil, contract.ErrUnsupportedDeclaration
+	}
+	if stored.schemaHash == view.schemaHash {
+		return stored, nil
+	}
+	merged := map[string]storageType{}
+	for key, row := range stored.rows {
+		if row.open {
+			if view.rows[key] != nil {
+				return nil, contract.ErrUnsupportedDeclaration
 			}
 			continue
 		}
-		plan, err := logicalPlan(key, []byte(source))
+		merged[key] = row.spec
+	}
+	for key, row := range view.rows {
+		next := row.spec
+		previous, found := merged[key]
+		if !found {
+			merged[key] = next
+			continue
+		}
+		if previous.idKey != next.idKey || !reflect.DeepEqual(previous.reference, next.reference) || !reflect.DeepEqual(previous.unique, next.unique) || !reflect.DeepEqual(previous.activeUnique, next.activeUnique) {
+			return nil, contract.ErrUnsupportedDeclaration
+		}
+		next.fields = maps.Clone(next.fields)
+		for field, prior := range previous.fields {
+			current, exists := next.fields[field]
+			if !exists {
+				if !prior.nullable {
+					return nil, contract.ErrUnsupportedDeclaration
+				}
+				next.fields[field] = prior
+				continue
+			}
+			if prior.kind != current.kind || prior.target != current.target || current.min > prior.min || current.max < prior.max || prior.nullable && !current.nullable {
+				return nil, contract.ErrUnsupportedDeclaration
+			}
+		}
+		for field, current := range next.fields {
+			if _, exists := previous.fields[field]; !exists && !current.nullable {
+				return nil, contract.ErrUnsupportedDeclaration
+			}
+		}
+		merged[key] = next
+	}
+	values := make([]any, 0, len(merged))
+	for _, item := range merged {
+		values = append(values, item.value())
+	}
+	joined, err := collectionPlan(stored.key, values)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range stored.rows {
+		if row.open {
+			joined = includeOpenRow(joined, row)
+		}
+	}
+	return joined, nil
+}
+
+func collectionPlan(key string, values []any) (*ModulePlan, error) {
+	source, err := contract.CanonicalJSON(map[string]any{"format": 1, "types": values})
+	if err != nil {
+		return nil, err
+	}
+	return CompileModuleStorage(key, source)
+}
+
+func storeCollections(ctx context.Context, tx *sql.Tx, plan *ModulePlan) error {
+	if err := declareRecordFields(ctx, tx, plan); err != nil {
+		return err
+	}
+	for _, kind := range plan.order {
+		var definition any = plan.rows[kind].spec.value()
+		if plan.rows[kind].open {
+			definition = map[string]any{"key": kind, "open": true}
+		}
+		value, err := contract.CanonicalJSON(definition)
 		if err != nil {
 			return err
 		}
-		r.registerRecordPlan(plan)
+		if _, err = tx.ExecContext(ctx, "INSERT INTO record_collections VALUES(?,?,?,?,?) ON CONFLICT(plugin_key,type_key) DO UPDATE SET declaration=excluded.declaration WHERE declaration<>excluded.declaration", plan.key, kind, recordSourceID(plan.key), recordCollectionID(plan.key, kind), string(value)); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (r *Root) loadRecordContracts(db *sql.DB) error {
+	rows, err := schemaRows(db, "SELECT plugin_key,type_key,declaration FROM record_collections ORDER BY plugin_key,type_key LIMIT 2049")
+	if err != nil || len(rows) > 2048 {
+		return errors.Join(ErrIncompatible, err)
+	}
+	groups := map[string][]any{}
+	var open []*RowPlan
+	for _, value := range rows {
+		row := value.(map[string]any)
+		key := row["plugin_key"].(string)
+		var declaration map[string]any
+		if contract.Decode([]byte(row["declaration"].(string)), &declaration) != nil || declaration["key"] != row["type_key"] {
+			return ErrIncompatible
+		}
+		if declaration["open"] == true {
+			p := openRow(key, row["type_key"].(string))
+			if p == nil {
+				return ErrIncompatible
+			}
+			open = append(open, p)
+			continue
+		}
+		groups[key] = append(groups[key], declaration)
+	}
+	if len(groups) > 128 {
+		return ErrIncompatible
+	}
+	plans := map[string]*ModulePlan{}
+	for key, values := range groups {
+		plan, err := collectionPlan(key, values)
+		if err != nil {
+			return err
+		}
+		if view := r.definition.modules[key]; view != nil {
+			if _, err = mergeRecordPlan(plan, view); err != nil {
+				return errors.Join(ErrIncompatible, err)
+			}
+		}
+		plans[key] = plan
+	}
+	for _, p := range open {
+		plans[p.module] = includeOpenRow(plans[p.module], p)
+	}
+	r.definition.modules = plans
+	return r.useSchema(r.definition)
 }
 
 func (r *Root) registerRecordPlan(plan *ModulePlan) {
@@ -162,29 +196,23 @@ func (r *Root) registerRecordPlan(plan *ModulePlan) {
 }
 
 func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginDeclaration, commitVersion func(stateWriter) error) error {
-	if declaration.StorageJSON() == nil || r.definition.modules[declaration.Key] != nil {
+	stored := r.definition.modules[declaration.Key]
+	if declaration.StorageJSON() == nil {
 		return commitVersion(r.db["state"])
 	}
-	if len(r.definition.modules) >= 128 {
+	if stored == nil && len(r.definition.modules) >= 128 {
 		return ErrDeclaration
 	}
 	plan, err := compilePluginStorage(declaration)
 	if err != nil {
 		return err
 	}
-	plan, err = logicalPlan(plan.key, plan.canonical)
+	plan, err = mergeRecordPlan(stored, plan)
 	if err != nil {
 		return err
 	}
-	session := Session{owner: plan.key}
-	for kind := range plan.rows {
-		var fileBacked bool
-		if err := r.db["state"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM managed_files WHERE module_key='platform' AND instr(logical_path,?)=1)", session.flexibleTypePrefix(kind)).Scan(&fileBacked); err != nil {
-			return err
-		}
-		if fileBacked {
-			return commitVersion(r.db["state"])
-		}
+	if stored != nil && stored.schemaHash == plan.schemaHash {
+		return commitVersion(r.db["state"])
 	}
 	epoch, err := contract.NewID()
 	if err != nil {
@@ -198,10 +226,10 @@ func (r *Root) bindRecordPlan(ctx context.Context, declaration *contract.PluginD
 	if err = r.guardState(ctx, tx); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO plugin_contracts VALUES(?,?)", plan.key, string(plan.canonical)); err != nil {
+	if err = storeCollections(ctx, tx, plan); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO domain_query_states VALUES(?,?,0)", plan.key, epoch); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO domain_query_states VALUES(?,?,0) ON CONFLICT(domain_key) DO UPDATE SET context_epoch=excluded.context_epoch,revision=0", plan.key, epoch); err != nil {
 		return err
 	}
 	if err = commitVersion(tx); err != nil {
@@ -226,34 +254,29 @@ func (a sharedRowAdapter) source() string {
 }
 
 func (p *RowPlan) source() string {
-	if !p.generic {
-		return quoteSQL(p.table)
+	if p.open {
+		return "(SELECT r.entity_id,r.revision,r.created_at,r.updated_at,r.deleted_at,CAST(" + openValuesSQL + " AS BLOB) AS values_json FROM sparse_records r JOIN record_collections c ON c.collection=r.collection AND json_extract(c.declaration,'$.open')=1 WHERE r.collection=\x27" + p.collectionID() + "\x27)"
 	}
 	projection := []string{"entity_id AS " + quoteSQL(sqlField(p.spec.idKey)), "revision", "created_at", "updated_at", "deleted_at"}
 	for _, column := range p.columns[5:] {
-		expression := "json_extract(payload,'$.\"" + column.name + "\"')"
+		path := "$.\"" + p.fieldID(column.field) + "\".Value."
+		expression := "json_extract(payload,'" + path + "Scalar')"
+		kind := "json_extract(payload,'" + path + "Kind')"
+		switch column.kind {
+		case "int":
+			expression = "CAST(" + expression + " AS INTEGER)"
+		case "bool":
+			expression = "(" + expression + "='true')"
+		case "dateTime":
+			expression = "unixepoch(json_extract(payload,'" + path + "Time.UTC'))"
+		}
+		expression = "CASE WHEN " + kind + "<>'null' THEN " + expression + " END"
 		if column.blob {
 			expression = "CAST(" + expression + " AS BLOB)"
 		}
 		projection = append(projection, expression+" AS "+quoteSQL(column.name))
 	}
 	return "(SELECT " + strings.Join(projection, ",") + " FROM plugin_records WHERE plugin_key='" + p.module + "' AND type_key='" + p.spec.key + "')"
-}
-
-func (p *RowPlan) encodedFields(row map[string]any) (string, error) {
-	if _, err := p.EncodeRow(row); err != nil {
-		return "", err
-	}
-	fields := make(map[string]any, len(p.spec.fields))
-	for _, column := range p.columns[5:] {
-		value := row[column.name]
-		if binary, ok := value.([]byte); ok {
-			value = string(binary)
-		}
-		fields[column.name] = value
-	}
-	encoded, err := contract.CanonicalJSON(fields)
-	return string(encoded), err
 }
 
 func (p *RowPlan) referenceTarget(field string) string {
@@ -300,24 +323,21 @@ func (p *RowPlan) constraints(row map[string]any) (map[int]string, map[string]st
 }
 
 func (p *RowPlan) save(ctx context.Context, tx stateWriter, row map[string]any, prior any) error {
-	payload, err := p.encodedFields(row)
+	err := p.saveRecord(ctx, tx, row, prior)
 	if err != nil {
 		return err
 	}
+	if p.spec.key == attachmentCollection {
+		direct, ok := tx.(*sql.Tx)
+		if !ok {
+			return ErrIncompatible
+		}
+		if err = p.storeAttachment(ctx, direct, row, prior); err != nil {
+			return err
+		}
+	}
 	id := row[sqlField(p.spec.idKey)]
-	if prior == nil {
-		_, err = tx.ExecContext(ctx, `INSERT INTO plugin_records(entity_id,plugin_key,type_key,revision,created_at,updated_at,deleted_at,payload) VALUES(?,?,?,?,?,?,?,?)`, id, p.module, p.spec.key, row["revision"], row["created_at"], row["updated_at"], row["deleted_at"], payload)
-		if err != nil {
-			return dataConstraint(err)
-		}
-	} else {
-		result, err := tx.ExecContext(ctx, `UPDATE plugin_records SET revision=?,updated_at=?,deleted_at=?,payload=? WHERE entity_id=? AND plugin_key=? AND type_key=? AND revision=? AND created_at=?`, row["revision"], row["updated_at"], row["deleted_at"], payload, id, p.module, p.spec.key, prior, row["created_at"])
-		if err != nil {
-			return dataConstraint(err)
-		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return errors.Join(ErrConflict, err)
-		}
+	if prior != nil {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_unique_keys WHERE entity_id=?", id); err != nil {
 			return err
 		}
@@ -388,7 +408,7 @@ func (r *Root) verifyRecordConstraints(db sqlQueryer) error {
 			for _, item := range records {
 				row := item.(map[string]any)
 				id := row[sqlField(p.spec.idKey)].(string)
-				payload, err := p.encodedFields(row)
+				payload, err := p.recordPayload(row, payloads[id])
 				if err != nil || payloads[id] != payload {
 					return errors.Join(ErrIncompatible, err)
 				}

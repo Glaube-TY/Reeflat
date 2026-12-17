@@ -12,7 +12,31 @@ import (
 	"strings"
 )
 
-const SparseFeature = "sparse-records@1"
+const SparseFeature = contract.SparseRecordsFeature
+
+type RequiredFeatures string
+
+const CurrentFeatures RequiredFeatures = SparseFeature
+
+func (features RequiredFeatures) Sparse() bool { return features == CurrentFeatures }
+
+func (features RequiredFeatures) MarshalJSON() ([]byte, error) {
+	if !features.Sparse() {
+		return nil, f.ErrUnsupported
+	}
+	return json.Marshal([]string{SparseFeature})
+}
+func (features *RequiredFeatures) UnmarshalJSON(raw []byte) error {
+	if err := f.Sync.CheckFeatures(raw, map[string]bool{SparseFeature: true}); err != nil {
+		return err
+	}
+	var names []string
+	if err := json.Unmarshal(raw, &names); err != nil || !slices.Equal(names, []string{SparseFeature}) {
+		return f.ErrUnsupported
+	}
+	*features = CurrentFeatures
+	return nil
+}
 
 type SparseHello struct {
 	Space, Epoch, Authorization string

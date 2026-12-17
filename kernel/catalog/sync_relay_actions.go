@@ -422,7 +422,7 @@ func (h *Host) activateRelay(ctx context.Context, request relayInput, phase stri
 		if err != nil {
 			return err
 		}
-		invite.Trust = syncpeer.Trust{Scope: syncpeer.Scope{SpaceID: device.DataSpaceID, ModeEpoch: epoch, Protocol: syncpeer.ProtocolVersion}, AccountID: proof.Claims().AccountID,
+		invite.Trust = syncpeer.Trust{Scope: syncpeer.Scope{RequiredFeatures: syncpeer.CurrentFeatures, SpaceID: device.DataSpaceID, ModeEpoch: epoch, Protocol: syncpeer.ProtocolVersion}, AccountID: proof.Claims().AccountID,
 			Issuer: proof.Claims().Issuer, EntitlementKey: proof.TrustedKey(), Administrator: public}
 		member, err := newRelayMember(invite.Trust, device.DeviceID, public)
 		if err != nil {

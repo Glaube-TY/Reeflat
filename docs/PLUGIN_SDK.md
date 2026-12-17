@@ -100,7 +100,7 @@ scope 默认为 shared。`scope:'device'` 写入 files/<pluginKey>/.local，不�
 
 SDK 保存记住读到的 revision/hash，外部变化返回 conflict/external_change。错误保留 requestId/fileId/scope；`dataWriteOutcome` 核对原结果，不自动生成新请求重试。设备/外部写入可通过 `pendingScopedData` 找回请求，`reconcileScopedData` 显式验证并完成同一受保护原请求，`cancelScopedData` 只取消尚未发布的上传；`forgetScopedData` 仅移除已知终态回执，Unknown 或未完成输入仍由平台拒绝清理。已准备但未确认的输入不能当缓存清掉。当前单文件有界上限为 1 MiB，大于单帧的数据走现有分块上传。自有文件上传状态返回插件内的相对 path，便于核对受保护原输入属于哪个实体，不返回私有 Root。
 
-通用记录通过 `data.own.read`、`data.own.write` 授权使用 `createRecord/updateRecord/deleteRecord/restoreRecord/getRecord/listRecords`。`typeKey` 是插件自己的集合名，由小写字母、数字及分隔符 `.`、`_`、`-` 组成，以字母开头且最多 126 字符。平台按安装身份确定插件归属。`values` 接受 JSON 字段，记录的 `entityId`、`revision`、`createdAt`、`updatedAt` 与 `deletedAt` 由平台提供。更新默认合并顶层字段，`replace: true` 整份替换业务字段，可移除旧字段。记录内容最多 12 KiB。更新、删除和恢复使用原实体与 CAS，`recordWriteOutcome` 核对原请求。
+通用记录通过 `data.own.read`、`data.own.write` 授权使用 `createRecord/updateRecord/deleteRecord/restoreRecord/getRecord/listRecords`。`typeKey` 是插件自己的集合名，由小写字母、数字及分隔符 `.`、`_`、`-` 组成，以字母开头且最多 126 字符。平台按安装身份确定插件归属。`values` 接受 JSON 字段，记录的 `entityId`、`revision`、`createdAt`、`updatedAt` 与 `deletedAt` 由平台提供。更新默认合并顶层字段，`replace: true` 整份替换业务字段，可移除旧字段。合并后的通用记录最多 12 KiB。单次写入含命令头和读取依据最多 7168 字节。更新、删除和恢复使用原实体与 CAS，`recordWriteOutcome` 核对原请求。
 
 ### 同步依赖键
 
@@ -157,15 +157,38 @@ QuickJS 从根入口导入 `openCollection(typeKey)`。独立 View 调用 `conne
 
 冲突使该修订失效。界面可请用户重读后再提交。Unknown 阻止同一实体的后续读取和写入。`localPending()` 返回此 SDK 会话中的阻塞项。`pending()` 返回持久化原请求 ID。`outcome(requestId)` 核对原请求。确认或拒绝回执解除阻塞。空回执继续保留 Unknown。`forget(requestId)` 在平台报告原请求不存在时再次核对。仅空回执且实体无在途写入时，SDK 解除此类阻塞。
 
-View 的 `openConflictResolver` 可接收自有 `fileId`、相对 `path`，或 `typeKey` 与 `entityId`。宿主通过 View 身份限定作用域。同步冲突使用原版本选择和回执。CAS 冲突可选择重新加载。弹窗沿用宿主浮层栈。调用方保留编辑输入。
+View 的 `openConflictResolver` 接收自有 `fileId` 或相对 `path`。传入 `typeKey` 与 `entityId` 时，View 提示重读记录并保留草稿。宿主通过 View 身份限定作用域。同步冲突使用原版本选择和回执。CAS 冲突可选择重新加载。弹窗沿用宿主浮层栈。调用方保留编辑输入。
 
 `isConflictError` 和 `isUnknownOutcomeError` 识别写入状态。`recoverWriteFailure(error, handlers)` 在 Unknown 时调用 `checkOutcome(requestId)`。冲突时可打开宿主弹窗。用户选择恢复或重载后，调用 `reload`。调用方决定如何处理草稿。SDK 核对过程不会重复提交原写入。
 
 插件可在 `entitySources` 中用 `binding: {kind: "records", typeKey: "contact"}` 发布自己的通用记录集合。引用沿用记录 UUID，平台只暴露已声明用途所需的身份、版本和状态。显示标题等业务信息由来源插件的 `describeOperation` 提供。
 
-通用记录复用现有受管对象、版本和同步协议。SQL 按插件归属、集合和顶层字段查询，安装插件或新增通用字段时沿用现有空间结构。宿主按集合路由。同一插件可以继续使用已有声明式集合，并通过相同接口增加自己的通用集合。声明式集合继续校验字段和引用。
+所有记录共享稀疏行存、目录和事务。宿主从安装身份确定归属。插件清单可声明 `"requiredFeatures": ["sparse-records@1"]`。宿主拒绝重复或未知的必需能力。插件无需指定记录后端。受管文件接口继续处理文档和文件。
 
-`commitRecords` 支持同一插件跨集合批量写入，最多 32 个不同 UUID。通用记录可创建、更新、删除、恢复，或通过 `check` 校验版本。普通更新合并字段，`replace: true` 替换整份字段。同一批中的集合使用同一种存储。混合声明式集合与通用集合的批次在写入前拒绝。所有版本校验、记录更新和总回执一起落盘，任意一条失败时整批回滚。中断后可查询 `recordWriteOutcome`，也可用同一 `requestId` 和原参数重试。已有回执时返回原结果，改变原参数会报告冲突。中枢按已提交的实体与原子单元接收增量。
+### 字段演进和编辑
+
+声明式集合可增加可空字段。移除可空字段会隐藏该字段。通用集合在 `manifest/data.json` 中声明 `"retiredFields": {"paper": ["oldVenue"]}`。读取结果和读取依据会隐藏该字段。插件不能用它筛选、排序或写入。整份替换仍保留隐藏值。恢复相同字段名可重新读取原值。禁止复用旧标识表达新的含义。
+
+`updateRecord` 校验整行修订。`readRecordBasis(typeKey, entityId)` 同时返回记录和字段读取依据。调用方只提交本次操作依赖的字段。所有写入字段都须提供依据。缺少依据时宿主拒绝写入。依据已过期时保留原输入，重读后由用户决定。
+
+```js
+const basis = await readRecordBasis('paper', entityId)
+if (basis) {
+  await patchRecord('paper', entityId, {
+    requestId,
+    readHeads: {title: basis.readHeads.title},
+    values: {title}
+  })
+}
+```
+
+### 受管附件
+
+`writeAttachmentChunk` 使用 `data.own.write`。每帧重复相同的请求标识、名称、媒体类型和清单。清单包含附件、版本、对象三个独立 UUID、字节数、小写 SHA-256 和 `layout: 'whole'`。整件上限为 64 MiB。每帧 `contentBase64` 解码后最多 8192 字节。首次写入使用 `expectedRevision: 0`。替换时还要指定前一版本的 `predecessor` 和当前修订。
+
+不传内容时可取得已接收字节数。按返回的 `received` 设置下一帧的 `offset`。空对象使用空字符串提交。只有 `complete: true` 才返回写入回执。最终回执丢失时先用 `recordWriteOutcome` 核对。宿主保留集合名 `reeflat-attachments`。插件使用 `readAttachmentChunk({attachmentId, versionId, offset})` 读取自有附件。此操作需要 `data.own.read`。按解码后的长度推进偏移。读到 `totalBytes` 时停止。
+
+`commitRecords` 支持同一插件跨集合批量写入，最多 32 个不同 UUID。通用记录可创建、更新、删除、恢复，或通过 `check` 校验版本。普通更新合并字段，`replace: true` 替换整份字段。同一批可混合声明式集合和通用集合。字段补丁单独提交。所有版本校验、记录更新和总回执一起落盘，任意一条失败时整批回滚。中断后可查询 `recordWriteOutcome`，也可用同一 `requestId` 和原参数重试。已有回执时返回原结果，改变原参数会报告冲突。中枢按已提交的实体与原子单元接收增量。
 
 `listRecords` 的 `filters` 为 AND，`anyFilters` 为最多 8 组非空 AND 条件的 OR，并与 `filters` 合取。两者合计最多 32 条。通用记录可以筛选顶层标量字段，缺失字段按空值处理。`contains` 对文本做 ASCII 大小写不敏感的字面匹配。`orderBy` 默认按创建时间，空值排在末尾，实体 ID 保证同值排序稳定。游标绑定筛选条件、排序方向、数据版本和授权上下文。授权始终先于计数、排序及分页。
 

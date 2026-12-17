@@ -7,7 +7,7 @@ const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]
 const sections = {
   'views.json': ['views', 'defaultViewKey', 'maxInstances'],
   'api.json': ['operations', 'providedApis', 'apiDependencies'],
-  'data.json': ['storage', 'collections', 'syncDependencies'],
+  'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
   'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources', 'searchSources'],
@@ -257,6 +257,21 @@ export async function readPluginManifest(root) {
   }
   for (const [key, value] of Object.entries(defaults)) {
     if (!Object.hasOwn(manifest, key)) manifest[key] = value;
+  }
+  if (Object.hasOwn(manifest, 'requiredFeatures') && (!Array.isArray(manifest.requiredFeatures) ||
+      manifest.requiredFeatures.length !== 1 || manifest.requiredFeatures[0] !== 'sparse-records@1')) {
+    throw new Error('plugin.json: unsupported requiredFeatures');
+  }
+  if (Object.hasOwn(manifest, 'retiredFields')) {
+    const groups = manifest.retiredFields;
+    if (!groups || typeof groups !== 'object' || Array.isArray(groups) || Object.keys(groups).length > 128 ||
+        Object.entries(groups).some(([key, fields]) => !/^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key) || key.length > 126 || key === 'reeflat-attachments' ||
+          manifest.storage?.types?.some(type => type.key === key) ||
+          !Array.isArray(fields) || !fields.length || fields.length > 256 || new Set(fields).size !== fields.length ||
+          fields.some(name => typeof name !== 'string' || !name || name.includes('\0') || Buffer.byteLength(name) > 128 ||
+            ['entityId','revision','createdAt','updatedAt','deletedAt'].includes(name)))) {
+      throw new Error('manifest/data.json: invalid retiredFields');
+    }
   }
   checkReferences(manifest);
   checkPlacement(manifest);

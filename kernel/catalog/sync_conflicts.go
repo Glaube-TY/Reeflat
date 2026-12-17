@@ -20,7 +20,7 @@ func (h *Host) syncConflictDefinitions() []broker.Definition {
 		description := "List retained single-file sync conflicts and original versions without selecting a winner."
 		output := `{"type":"object","properties":{"items":{"type":"array","items":{"type":"object"}},"unresolved":{"type":"integer"}},"required":["items","unresolved"],"additionalProperties":false}`
 		if operation == "list" {
-			properties += `,"target":{"type":"object","properties":{"fileId":{"type":"string","format":"uuid"},"path":{"type":"string","maxLength":512},"typeKey":{"type":"string","maxLength":126},"entityId":{"type":"string","format":"uuid"}},"additionalProperties":false}`
+			properties += `,"target":{"type":"object","properties":{"fileId":{"type":"string","format":"uuid"},"path":{"type":"string","maxLength":512}},"additionalProperties":false}`
 		}
 		if operation == "version" {
 			properties += `,"fingerprint":{"type":"string","pattern":"^sha256:[a-f0-9]{64}$"},"transactionId":{"type":"string","format":"uuid"},"offset":{"type":"integer","minimum":0,"default":0}`

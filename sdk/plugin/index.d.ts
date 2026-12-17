@@ -49,6 +49,8 @@ export interface PluginManifestMetadata {
   readonly format:1;
   readonly minAppVersion:string;
   readonly dataSchemaVersion?:number;
+  readonly requiredFeatures?:readonly ['sparse-records@1'];
+  readonly retiredFields?:Readonly<Record<string, readonly string[]>>;
   readonly appIcon?:string;
 }
 export type BentoSize = 'S' | 'W';
@@ -261,7 +263,8 @@ export type ModuleDataWriteOutcome = {
   readonly requestId: string; readonly createdAt: string;
   readonly outcome: 'unknown' | 'confirmed' | 'rejected'; readonly error: string | null;
 } & ({
-  readonly operation: 'create' | 'update' | 'delete' | 'restore';
+  readonly operation: 'create' | 'update' | 'delete' | 'restore' | 'patch';
+  readonly readHeads?: RecordReadHeads;
   readonly typeKey: string; readonly entityId: string; readonly expectedRevision: number;
   readonly replace?: boolean;
   readonly values: ModuleDataValues; readonly result: ModuleDataWriteAck | null;
@@ -274,10 +277,36 @@ export type ModuleDataWriteOutcome = {
 export function commitRecords(request: {
   requestId: string; mutations: readonly ModuleRecordMutation[];
 }): Promise<readonly ModuleDataWriteAck[]>;
-export function createRecord(typeKey: string,
-  options: {entityId: string; requestId: string; values: ModuleDataValues}): Promise<ModuleDataWriteAck>;
-export function updateRecord(typeKey: string, entityId: string,
-  options: {requestId: string; expectedRevision: number; values: ModuleDataValues; replace?: boolean}): Promise<ModuleDataWriteAck>;
+export function createRecord<Values extends ModuleDataValues = ModuleDataValues>(typeKey: string,
+  options: {entityId: string; requestId: string; values: Values}): Promise<ModuleDataWriteAck>;
+export interface AttachmentManifest {
+ readonly attachmentId: string;
+ readonly versionId: string;
+ readonly objectId: string;
+ readonly bytes: number;
+ readonly sha256: string;
+ readonly layout: 'whole';
+}
+export interface AttachmentWrite {
+ readonly manifest: AttachmentManifest;
+ readonly requestId: string;
+ readonly expectedRevision: number;
+ readonly predecessor?: string;
+ readonly name: string;
+ readonly mime: string;
+ readonly offset: number;
+ readonly contentBase64?: string;
+}
+export function writeAttachmentChunk(request: AttachmentWrite): Promise<
+ {received: number; complete: false} | {received: number; complete: true; receipt: ModuleDataWriteAck}>;
+export function readAttachmentChunk(request: {attachmentId: string; versionId: string; offset: number}): Promise<{
+ contentBase64: string; totalBytes: number; offset: number; sha256: string;
+}>;
+export type RecordReadHeads = Readonly<Record<string, string>>;
+export function readRecordBasis<T extends ModuleDataRecord = ModuleDataRecord>(typeKey: string, entityId: string): Promise<{readonly record: T; readonly readHeads: RecordReadHeads} | null>;
+export function patchRecord(typeKey: string, entityId: string, options: {requestId: string; readHeads: RecordReadHeads; values: ModuleDataValues}): Promise<ModuleDataWriteAck>;
+export function updateRecord<Values extends ModuleDataValues = ModuleDataValues>(typeKey: string, entityId: string,
+  options: {requestId: string; expectedRevision: number; values: Partial<Values>; replace?: boolean}): Promise<ModuleDataWriteAck>;
 export function deleteRecord(typeKey: string, entityId: string,
   options: {requestId: string; expectedRevision: number}): Promise<ModuleDataWriteAck>;
 export function restoreRecord(typeKey: string, entityId: string,
@@ -362,7 +391,7 @@ export function fileConflictOutcome(options:FileConflictSelection):Promise<FileC
  * Optional path changes only the readable location, preserving the immutable file ID and receipts.
  * checkOnly validates availability without writing; revision 0 checks a new ID.
  * External divergent bytes conflict and remain intact. This never retries a business commit. */
-export function materializeFile(fileId: string, options: {revision: number; path?:string; checkOnly?:boolean}): Promise<{
+export function materializeFile<const Path extends string = string>(fileId: string, options: {revision: number; path?: Path extends `/${string}` | `${string}\\${string}` | `${string}:${string}` | '..' | `../${string}` | `${string}/../${string}` | `${string}/..` ? never : Path; checkOnly?:boolean}): Promise<{
   readonly status: 'ready' | 'available'; readonly fileId: string; readonly revision: number; readonly versionId: string;
 }>;
 /** Capture one own readable candidate into protected input, with a known presentation base.

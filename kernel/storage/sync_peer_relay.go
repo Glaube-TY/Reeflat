@@ -38,6 +38,11 @@ func (r *Root) CheckRelayRoot(ctx context.Context) error {
 }
 
 func (r *Root) checkEmptyPeerRoot(ctx context.Context, db stateReader) error {
+	if used, err := r.hasSparseState(ctx, db); err != nil {
+		return err
+	} else if used {
+		return ErrPeerRootNotEmpty
+	}
 	var retained bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND
 		(setting_key GLOB 'v2tx:*' OR setting_key GLOB 'v2head:*' OR setting_key GLOB 'v2request:*'))

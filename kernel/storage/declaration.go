@@ -168,7 +168,7 @@ func decodeStorageType(value any) (storageType, error) {
 	id, idOK := raw["idKey"].(string)
 	fields, fieldsOK := raw["fields"].(map[string]any)
 	reserved := func(key string) bool {
-		return slices.Contains([]string{"revision", "createdAt", "updatedAt", "deletedAt"}, key)
+		return slices.Contains([]string{recordSchemaField, "revision", "createdAt", "updatedAt", "deletedAt"}, key)
 	}
 	if !idOK || !fieldKeyPattern.MatchString(id) || reserved(id) || id == "relationId" ||
 		!fieldsOK || len(fields) == 0 || len(fields) > 32 {

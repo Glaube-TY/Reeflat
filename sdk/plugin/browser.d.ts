@@ -19,6 +19,10 @@ export interface ViewLifecycle {
  onCreate?(handler:()=>Promise<void>):()=>void;
 }
 export function connectView(): {
+ readRecordBasis: typeof import('./index.js').readRecordBasis;
+ patchRecord: typeof import('./index.js').patchRecord;
+ writeAttachmentChunk: typeof import('./index.js').writeAttachmentChunk;
+ readAttachmentChunk: typeof import('./index.js').readAttachmentChunk;
  openCollection: typeof import('./index.js').openCollection;
  openConflictResolver(options?:ConflictResolverOptions):Promise<ConflictResolution>;
  listFileConflicts: typeof import('./index.js').listFileConflicts;

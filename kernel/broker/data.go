@@ -42,6 +42,24 @@ func decodeDataArgs(input json.RawMessage, target any, required ...string) (map[
 
 func (d *Directory) registerData() {
 	definitions := []Definition{
+		{Descriptor{OperationID: "data.attachment.read", DomainOperationKey: "read"}, func(ctx context.Context, input json.RawMessage) (any, error) {
+			var request storage.AttachmentRead
+			if _, err := decodeDataArgs(input, &request, "attachmentId", "versionId", "offset"); err != nil {
+				return nil, err
+			}
+			session := fileSession(ctx)
+			value, err := session.ReadAttachment(ctx, request)
+			return recordReceipt(ctx, session, value, false), err
+		}},
+		{Descriptor{OperationID: "data.attachment.write", DomainOperationKey: "write"}, func(ctx context.Context, input json.RawMessage) (any, error) {
+			var request storage.AttachmentWrite
+			if _, err := decodeDataArgs(input, &request, "requestId", "expectedRevision", "manifest", "offset", "name", "mime"); err != nil {
+				return nil, err
+			}
+			session := fileSession(ctx)
+			value, changed, err := session.WriteAttachment(ctx, request)
+			return recordReceipt(ctx, session, value, changed), err
+		}},
 		{Descriptor{OperationID: "data.get", DomainOperationKey: "read"}, func(ctx context.Context, input json.RawMessage) (any, error) {
 			var request storage.RecordGetRequest
 			if _, err := decodeDataArgs(input, &request, "typeKey", "entityId"); err != nil {
@@ -133,11 +151,13 @@ func dataWriteDefinitions() []Definition {
 			return fileSession(ctx).PendingRecordWrites(ctx)
 		}},
 	}
-	for _, operation := range []string{"create", "update", "delete", "restore"} {
+	for _, operation := range []string{"create", "update", "patch", "delete", "restore"} {
 		definitions = append(definitions, Definition{Descriptor{OperationID: "data." + operation, DomainOperationKey: "write"}, func(ctx context.Context, input json.RawMessage) (any, error) {
 			var request storage.RecordWriteRequest
 			required := []string{"requestId", "typeKey", "entityId"}
-			if operation != "create" {
+			if operation == "patch" {
+				required = append(required, "values", "readHeads")
+			} else if operation != "create" {
 				required = append(required, "expectedRevision")
 			}
 			if operation == "create" || operation == "update" {

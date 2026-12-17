@@ -150,73 +150,65 @@ func (r *Root) DefineSparse(ctx context.Context, source f.SourceBinding, base st
 	if err != nil {
 		return "", err
 	}
-	err = r.sparseTx(ctx, true, func(tx *sql.Tx) error {
-		var version int64
-		var current string
-		if err := tx.QueryRowContext(ctx, "SELECT revision,catalog FROM sparse_clock").Scan(&version, &current); err != nil {
-			return err
-		}
-		if base != current {
-			return f.ErrConflict
-		}
-		catalog, err := readSparseCatalog(ctx, tx, "")
-		if err != nil {
-			return err
-		}
-		registry := f.Registry{}
-		for id, d := range catalog {
-			registry[id] = d.Identity
-		}
-		version++
-		changed := map[string]bool{}
-		for _, d := range changes {
-			if changed[d.ID] {
-				return f.ErrReuse
-			}
-			changed[d.ID] = true
-			if err = source.Register(registry, d.Identity); err != nil {
-				return err
-			}
-			if err = catalog.validate(d, confirmed); err != nil {
-				return err
-			}
-			prior, exists := catalog[d.ID]
-			if !exists {
-				if err = claimSparseID(ctx, tx, d.Identity); err != nil {
-					return err
-				}
-			} else if d.Kind == f.Field && sparseTypeChanged(prior, d) {
-				if err = widenSparseField(ctx, tx, catalog, prior, d); err != nil {
-					return err
-				}
-			}
-			if prior.Timeline && !prior.Retired && d.Retired {
-				if _, err = tx.ExecContext(ctx, "UPDATE sparse_records SET business_time='' WHERE collection=?", d.Parent); err != nil {
-					return err
-				}
-			}
-			body, err := json.Marshal(d)
-			if err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_catalog VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version", d.ID, string(body), version); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_descriptions VALUES(?,?,?)", d.ID, version, string(body)); err != nil {
-				return err
-			}
-			catalog[d.ID] = d
-		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_editions VALUES(?,?)", edition, version); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "UPDATE sparse_clock SET revision=?,catalog=?", version, edition)
-		return err
-	})
+	err = r.sparseTx(ctx, true, func(tx *sql.Tx) error { return defineSparse(ctx, tx, source, base, edition, confirmed, changes) })
 	if err != nil {
 		return "", err
 	}
 	return edition, nil
+}
+func defineSparse(ctx context.Context, tx *sql.Tx, source f.SourceBinding, base, edition string, confirmed bool, changes []SparseDescriptor) error {
+	var version int64
+	var current string
+	if err := tx.QueryRowContext(ctx, "SELECT revision,catalog FROM sparse_clock").Scan(&version, &current); err != nil {
+		return err
+	}
+	if base != current {
+		return f.ErrConflict
+	}
+	catalog, err := readSparseCatalog(ctx, tx, "")
+	if err != nil {
+		return err
+	}
+	registry := f.Registry{}
+	for id, d := range catalog {
+		registry[id] = d.Identity
+	}
+	version++
+	changed := map[string]bool{}
+	for _, d := range changes {
+		if changed[d.ID] {
+			return f.ErrReuse
+		}
+		changed[d.ID] = true
+		if err = source.Register(registry, d.Identity); err != nil {
+			return err
+		}
+		if err = catalog.validate(d, confirmed); err != nil {
+			return err
+		}
+		_, exists := catalog[d.ID]
+		if !exists {
+			if err = claimSparseID(ctx, tx, d.Identity); err != nil {
+				return err
+			}
+		}
+		body, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_catalog VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version", d.ID, string(body), version); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_descriptions VALUES(?,?,?)", d.ID, version, string(body)); err != nil {
+			return err
+		}
+		catalog[d.ID] = d
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_editions VALUES(?,?)", edition, version); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE sparse_clock SET revision=?,catalog=?", version, edition)
+	return err
 }
 
 func sparseTypeChanged(a, b SparseDescriptor) bool {

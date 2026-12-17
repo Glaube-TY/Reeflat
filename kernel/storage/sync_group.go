@@ -47,7 +47,7 @@ func (r *Root) includeUnit(group *syncGroup, unit *syncv1.Unit, domains map[stri
 }
 
 func (r *Root) includeBoundedUnit(group *syncGroup, unit *syncv1.Unit, domains map[string]int, limit int, orderedKey string) bool {
-	if unit == nil || unit.Transaction == nil || unit.WorkspaceClear != nil || unit.FileResolution != nil || mobileHomeFileID(*unit) != "" || !r.projectionAvailable(transactionOwner(*unit)) || !syncAllowed(domains, transactionOwner(*unit)) {
+	if unit == nil || unit.Transaction == nil || unit.WorkspaceClear != nil || unit.FileResolution != nil || mobileHomeFileID(*unit) != "" || !r.canProject(*unit) || !syncAllowed(domains, transactionOwner(*unit)) {
 		return false
 	}
 	files := 0

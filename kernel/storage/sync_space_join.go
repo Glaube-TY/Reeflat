@@ -43,6 +43,15 @@ func (r *Root) CheckEmptyForSpaceJoin(ctx context.Context) error {
 	return r.checkEmptyForSpaceJoinLocked(ctx)
 }
 
+func (r *Root) hasSparseState(ctx context.Context, db stateReader) (bool, error) {
+	var retained bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_ids WHERE kind NOT IN ('dataset','collection','field') OR source NOT IN (SELECT source FROM record_collections)) OR EXISTS(SELECT 1 FROM sparse_replica) OR EXISTS(SELECT 1 FROM sparse_journal)").Scan(&retained); err != nil || retained {
+		return retained, err
+	}
+	err := r.db["runtime"].QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_uploads) OR EXISTS(SELECT 1 FROM sparse_import)").Scan(&retained)
+	return retained, err
+}
+
 func (r *Root) checkEmptyForSpaceJoinLocked(ctx context.Context) error {
 	if r.closed.Load() {
 		return ErrForbidden
@@ -58,6 +67,11 @@ func (r *Root) checkEmptyForSpaceJoinLocked(ctx context.Context) error {
 	if binding, err := readPeerBinding(ctx, r.db["state"], r.spaceID); err != nil {
 		return err
 	} else if binding != nil {
+		return ErrSpaceNotEmpty
+	}
+	if used, err := r.hasSparseState(ctx, r.db["state"]); err != nil {
+		return err
+	} else if used {
 		return ErrSpaceNotEmpty
 	}
 	prefs, err := readWorkspacePreferences(ctx, r.db["state"])

@@ -40,7 +40,6 @@ type Session struct {
 	recordDeclaration   *contract.PluginDeclaration
 	dataRead            bool
 	dataWrite           bool
-	recordParent        *Session
 	dialogAllowed       bool
 	notificationAllowed bool
 }
@@ -84,9 +83,6 @@ func (s *Session) Current() error {
 func (s *Session) currentSelection(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) error {
-	if s.recordParent != nil {
-		return s.recordParent.currentSelection(ctx, db)
-	}
 	if err := s.checkAdmission(); err != nil {
 		return err
 	}

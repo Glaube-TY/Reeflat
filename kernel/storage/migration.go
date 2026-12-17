@@ -51,6 +51,9 @@ func classifyManifest(manifest []byte) workspaceFormat {
 		return formatCorrupt
 	}
 	if version == currentFormat {
+		if list, valid := value["requiredFeatures"].([]any); !valid || len(list) != 1 {
+			return formatUnsupported
+		}
 		return formatCurrent
 	}
 	if workspaceMigrations[version] != nil {

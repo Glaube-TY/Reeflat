@@ -367,7 +367,7 @@ func (r *Root) saveProjections(ctx context.Context, changes []projectionChange) 
 	grouped := span != nil && span.root == r && span.queued
 	for _, change := range changes {
 		s := change.session
-		if s.root != r || s.selection != nil || s.recordParent != nil {
+		if s.root != r || s.selection != nil {
 			grouped = false
 		}
 	}

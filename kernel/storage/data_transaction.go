@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -36,10 +35,10 @@ func (s *Session) dataIntentGuard(ctx context.Context, runtime interface{ QueryR
 	return requireOpenStore(runtime)
 }
 func (s *Session) writeRecordPlan(key string) (*RowPlan, error) {
-	if !s.DataWriteAllowed() || s.dataPlan == nil {
+	if !s.DataWriteAllowed() {
 		return nil, ErrForbidden
 	}
-	plan := s.dataPlan.rows[key]
+	plan := s.recordView(key)
 	if plan == nil {
 		return nil, errors.New("invalid_argument")
 	}
@@ -138,9 +137,16 @@ func dataConstraint(err error) error {
 }
 
 func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMutation, now int64) (map[string]any, bool, error) {
-	plan, err := s.writeRecordPlan(command.TypeKey)
+	view, err := s.writeRecordPlan(command.TypeKey)
 	if err != nil {
 		return nil, false, err
+	}
+	plan := view
+	if !view.open {
+		plan = s.root.definition.modules[s.owner].rows[command.TypeKey]
+	}
+	if plan == nil {
+		return nil, false, ErrIncompatible
 	}
 	idColumn := sqlField(plan.spec.idKey)
 	var row map[string]any
@@ -153,11 +159,20 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, false, err
 		}
-		fields, err := decodeDataValues(plan, command.Values, true)
+		if plan.open {
+			command.Values, err = plan.expandFields(ctx, s.recordDeclaration, tx, command, nil)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		fields, err := decodeDataValues(view, command.Values, true)
 		if err != nil {
 			return nil, false, err
 		}
 		row = map[string]any{idColumn: command.EntityID, "revision": int64(1), "created_at": now, "updated_at": now, "deleted_at": nil}
+		for _, column := range plan.columns[5:] {
+			row[column.name] = nil
+		}
 		for key, value := range fields {
 			row[key] = value
 		}
@@ -173,20 +188,8 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 		if _, err := tx.ExecContext(ctx, "INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)", command.EntityID, s.owner, command.TypeKey); err != nil {
 			return nil, false, dataConstraint(err)
 		}
-		if plan.generic {
-			if err := plan.save(ctx, tx, row, nil); err != nil {
-				return nil, false, err
-			}
-		} else {
-			names, marks, arguments := []string{}, []string{}, []any{}
-			for _, column := range plan.columns {
-				names = append(names, quoteSQL(column.name))
-				marks = append(marks, "?")
-				arguments = append(arguments, row[column.name])
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO "+quoteSQL(plan.table)+" ("+strings.Join(names, ",")+") VALUES ("+strings.Join(marks, ",")+")", arguments...); err != nil {
-				return nil, false, dataConstraint(err)
-			}
+		if err := plan.save(ctx, tx, row, nil); err != nil {
+			return nil, false, err
 		}
 		return map[string]any{plan.spec.idKey: command.EntityID, "revision": int64(1)}, true, nil
 	}
@@ -201,7 +204,14 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 		return nil, false, ErrNotFound
 	}
 	revision, _ := sqlInteger(row["revision"])
-	if revision != command.ExpectedRevision {
+	if command.Operation == "patch" {
+		if !s.DataReadAllowed() {
+			return nil, false, ErrForbidden
+		}
+		if err = view.checkHeads(ctx, tx, command); err != nil {
+			return nil, false, err
+		}
+	} else if revision != command.ExpectedRevision {
 		return nil, false, ErrConflict
 	}
 	if err := s.requireDataReferences(ctx, tx, plan, row, false); err != nil {
@@ -214,7 +224,13 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 	if command.Operation == "update" && row["deleted_at"] != nil || command.Operation == "restore" && len(command.Values) != 0 && row["deleted_at"] == nil {
 		return nil, false, ErrConflict
 	}
-	fields, err := decodeDataValues(plan, command.Values, false)
+	if plan.open && command.Operation != "delete" {
+		command.Values, err = plan.expandFields(ctx, s.recordDeclaration, tx, command, row)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	fields, err := decodeDataValues(view, command.Values, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -251,27 +267,8 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 	if err := s.requireDataReferences(ctx, tx, plan, row, false); err != nil {
 		return nil, false, err
 	}
-	if plan.generic {
-		if err := plan.save(ctx, tx, row, revision); err != nil {
-			return nil, false, err
-		}
-	} else {
-		sets, arguments := []string{}, []any{}
-		for _, column := range plan.columns {
-			if column.name == idColumn || column.name == "created_at" {
-				continue
-			}
-			sets = append(sets, quoteSQL(column.name)+"=?")
-			arguments = append(arguments, row[column.name])
-		}
-		arguments = append(arguments, command.EntityID, revision)
-		result, err := tx.ExecContext(ctx, "UPDATE "+quoteSQL(plan.table)+" SET "+strings.Join(sets, ",")+" WHERE "+quoteSQL(idColumn)+"=? AND revision=?", arguments...)
-		if err != nil {
-			return nil, false, dataConstraint(err)
-		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return nil, false, errors.Join(ErrConflict, err)
-		}
+	if err := plan.save(ctx, tx, row, revision); err != nil {
+		return nil, false, err
 	}
 	ack["revision"] = revision + 1
 	return ack, true, nil
@@ -319,6 +316,9 @@ func (s *Session) commitRecordPlan(ctx context.Context, intent *dataIntent) (_ [
 		ack, mutationChanged, err := s.mutateRecord(ctx, tx, command, now)
 		if err != nil {
 			return nil, false, err
+		}
+		if intent.batch && r.fail != nil && r.fail("after-data-batch-member") != nil {
+			return nil, false, ErrUnknown
 		}
 		results = append(results, ack)
 		changed = changed || mutationChanged

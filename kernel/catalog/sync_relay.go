@@ -23,7 +23,7 @@ type relaySettings struct {
 	Location       s3relay.Location               `json:"location"`
 	Secrets        []byte                         `json:"credentials"`
 	Master         []byte                         `json:"master,omitempty"`
-	Admission      s3relay.Invitation             `json:"admission"`
+	Admission      s3relay.Invitation             `json:"admission,omitzero"`
 	Phase          string                         `json:"phase,omitempty"`
 	Paused         bool                           `json:"paused"`
 	LastChecked    time.Time                      `json:"lastChecked,omitzero"`

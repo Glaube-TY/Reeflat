@@ -63,9 +63,6 @@ func validSyncBinding(binding SyncBinding) bool {
 }
 
 func (r *Root) ConfigureSyncBinding(ctx context.Context, binding SyncBinding) error {
-	if r.generation != nil && r.generation.Features.Sparse() {
-		return ErrUnsupportedFormat
-	}
 	if r.recoveryOffline || contract.IsReadOnly(ctx) || !validSyncBinding(binding) {
 		return ErrForbidden
 	}
@@ -471,7 +468,7 @@ func (r *Root) buildWriterSyncUnit(ctx context.Context, tx *sql.Tx, rule, writer
 		if err != nil {
 			return syncv1.Unit{}, syncv1.CommittedUnit{}, err
 		}
-		change := syncv1.Change{EntityKey: syncv1.EntityKey{Domain: domain, Type: kind, ID: input.id}, Op: "upsert", Fields: map[string]syncv1.FieldChange{}}
+		change := syncv1.Change{Patch: input.patch, EntityKey: syncv1.EntityKey{Domain: domain, Type: kind, ID: input.id}, Op: "upsert", Fields: map[string]syncv1.FieldChange{}}
 		entity := syncv1.Entity{EntityKey: change.EntityKey, Fields: map[string]syncv1.Field{}, Opaque: map[string]syncv1.Field{}, Blobs: []syncv1.BlobRef{}}
 		if current != nil {
 			change.BaseRevision = &current.Revision
@@ -485,12 +482,20 @@ func (r *Root) buildWriterSyncUnit(ctx context.Context, tx *sql.Tx, rule, writer
 			unit.Changes = append(unit.Changes, change)
 			continue
 		}
-		payload := after.Payload()
+		payload := r.recordSyncPayload(*after)
 		before := map[string]any{}
 		if input.before != nil {
 			before = input.before.Payload()
 		}
 		for name, value := range payload {
+			if name == recordSchemaField && current != nil {
+				if prior, found := current.Fields[name]; found {
+					var known string
+					if json.Unmarshal(prior.Value, &known) == nil && known == value {
+						continue
+					}
+				}
+			}
 			homePath := input.wire == "platform:managed-file" && name == "path" && value == mobileHomePath && payload["moduleKey"] == "platform"
 			if current != nil && equalDataValue(before[name], value) && !homePath && !(rule == syncv1.WorkspaceOrderRule && name == "sortOrder") {
 				continue
@@ -543,6 +548,14 @@ func (r *Root) buildWriterSyncUnit(ctx context.Context, tx *sql.Tx, rule, writer
 		}
 		if change.Op == "upsert" && len(change.Fields) == 0 {
 			continue
+		}
+		if kind == attachmentCollection && domain != "platform" {
+			ref, err := attachmentBlob(entity.Fields["valuesJson"].Value, input.id)
+			if err != nil {
+				return syncv1.Unit{}, syncv1.CommittedUnit{}, err
+			}
+			change.Blobs = []syncv1.BlobRef{ref}
+			entity.Blobs = change.Blobs
 		}
 		if input.wire == "platform:file-object" {
 			hash, _ := payload["contentHash"].(string)

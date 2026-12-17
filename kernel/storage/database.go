@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"net/url"
@@ -210,7 +211,7 @@ func (r *Root) initializePlatform(welcome bool) error {
 		}
 	}
 	for _, plan := range r.definition.modules {
-		if _, err := tx.Exec("INSERT INTO plugin_contracts VALUES(?,?)", plan.key, string(plan.canonical)); err != nil {
+		if err := storeCollections(context.Background(), tx, plan); err != nil {
 			return err
 		}
 	}

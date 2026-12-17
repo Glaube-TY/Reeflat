@@ -96,12 +96,11 @@ func platformSharedAdapters(definition *platformDefinition) ([]sharedRowAdapter,
 	if len(byTable) != 0 {
 		return nil, ErrIncompatible
 	}
-	if definition.universal {
-		for _, key := range definition.moduleKeys() {
-			module := definition.modules[key]
-			for _, kind := range module.order {
-				result = append(result, module.rows[kind].adapter())
-			}
+
+	for _, key := range definition.moduleKeys() {
+		module := definition.modules[key]
+		for _, kind := range module.order {
+			result = append(result, module.rows[kind].adapter())
 		}
 	}
 	return result, nil

@@ -79,7 +79,10 @@ func (r *Root) preparePush(ctx context.Context, peer syncv1.Peer, batch syncv1.B
 			return reply, &syncv1.ProtocolError{Status: 400, Code: "invalid_transaction"}
 		}
 		member, err := r.SyncMember(ctx, peer.DeviceID)
-		if err != nil || !bytes.Equal(member.PublicKey, unit.Transaction.PublicKey) {
+		if peer.Generation != "" && (err != nil || peer.Generation != member.Generation) {
+			return reply, &syncv1.ProtocolError{Status: 403, Code: "device_revoked"}
+		}
+		if err != nil || !bytes.Equal(member.PublicKey, unit.Transaction.PublicKey) || past == nil && unit.Transaction.MemberGeneration != member.Generation {
 			return reply, &syncv1.ProtocolError{Status: 403, Code: "scope_denied"}
 		}
 		if choice := unit.FileResolution; choice != nil {
@@ -188,6 +191,10 @@ func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncR
 		return nil, err
 	}
 	defer tx.Rollback()
+	keepPlans := false
+	finishPlans := r.stageRecordPlans()
+	defer func() { finishPlans(keepPlans) }()
+
 	if err = r.guardState(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -222,6 +229,7 @@ func (r *Root) pushGroup(ctx context.Context, peer syncv1.Peer, requests []SyncR
 	if err = syncv1.Timed(ctx, "state.commit", func() error { return r.commitSharedState(tx) }); err != nil {
 		return nil, err
 	}
+	keepPlans = true
 	if pending {
 		if err = r.finishSyncClientPublication(ctx, peer.Epoch); err != nil {
 			return nil, syncPendingError(entries[0].RequestID, err)
@@ -342,6 +350,11 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 			return reject("stale_revision")
 		}
 	}
+	for _, change := range unit.Changes {
+		if err := r.acceptRecordPlan(ctx, tx, change.EntityKey, change.Fields[recordSchemaField].Value); err != nil {
+			return reject("invalid_domain_change")
+		}
+	}
 	changes := slices.Clone(unit.Changes)
 	slices.SortStableFunc(changes, func(x, y syncv1.Change) int { return syncRowRank(x.Wire()) - syncRowRank(y.Wire()) })
 	for _, change := range changes {
@@ -363,15 +376,31 @@ func (r *Root) mergeSyncUnit(ctx context.Context, tx *sql.Tx, peer syncv1.Peer, 
 		if unit.Rule == syncv1.WorkspaceOrderRule && (current == nil || current.Deleted) {
 			return reject("stale_revision")
 		}
-		if (current == nil) != (change.BaseRevision == nil) || current != nil && *change.BaseRevision != current.Revision {
+		if change.Patch == nil && ((current == nil) != (change.BaseRevision == nil) || current != nil && *change.BaseRevision != current.Revision) {
 			return reject("stale_revision")
 		}
 		known := func(name string) bool {
-			return change.Wire() == "platform:managed-file" && name == "body" || slices.ContainsFunc(adapter.columns, func(column rowColumn) bool { return column.field == name })
+			return adapter.plan != nil && name == recordSchemaField || change.Wire() == "platform:managed-file" && name == "body" || slices.ContainsFunc(adapter.columns, func(column rowColumn) bool { return column.field == name })
 		}
-		next, outcome, err := syncv1.Merge(current, change, peer.DeviceID, time.Now(), known)
+		var next syncv1.Entity
+		var outcome string
+		if change.Patch != nil {
+			next, outcome, err = adapter.plan.mergePatch(ctx, tx, current, change, peer.DeviceID)
+			if errors.Is(err, ErrConflict) {
+				return reject("stale_revision")
+			}
+		} else {
+			next, outcome, err = syncv1.Merge(current, change, peer.DeviceID, time.Now(), known)
+		}
 		if err != nil {
 			return reject(err.Error())
+		}
+		if change.Type == attachmentCollection {
+			ref, err := attachmentBlob(next.Fields["valuesJson"].Value, change.ID)
+			if err != nil || len(change.Blobs) != 1 || change.Blobs[0] != ref || change.Op != "upsert" {
+				return reject("invalid_domain_change")
+			}
+			next.Blobs = []syncv1.BlobRef{ref}
 		}
 		if outcome == "unchanged" {
 			continue
@@ -638,6 +667,15 @@ func (r *Root) installSyncRow(ctx context.Context, tx *sql.Tx, writer stateWrite
 			revision, ok = wireInteger(prior["revision"])
 			if !ok {
 				return ErrTypedRow
+			}
+		}
+		if adapter.plan.open {
+			var fields map[string]any
+			if contract.Decode(row["values_json"].([]byte), &fields) != nil {
+				return ErrTypedRow
+			}
+			if _, err := adapter.plan.expandFields(ctx, nil, tx, RecordMutation{Values: fields}, nil); err != nil {
+				return err
 			}
 		}
 		if err := adapter.plan.save(ctx, writer, row, revision); err != nil {

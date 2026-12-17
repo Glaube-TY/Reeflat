@@ -18,19 +18,16 @@ type flexibleRecordCursor struct {
 	Offset     int    `json:"offset"`
 }
 
-type flexibleRecordQuery struct {
-	args               []any
-	usesPayload        bool
-	metadataRestricted bool
-	indexed            bool
+type openRecordQuery struct {
+	args []any
 }
 
-func (q *flexibleRecordQuery) bind(value any) string {
+func (q *openRecordQuery) bind(value any) string {
 	q.args = append(q.args, value)
 	return "?" + strconv.Itoa(len(q.args))
 }
 
-func (q *flexibleRecordQuery) field(field string) (value, kind string) {
+func (q *openRecordQuery) field(field string) (value, kind string) {
 	switch field {
 	case "entityId":
 		return "file_id", "'text'"
@@ -40,26 +37,19 @@ func (q *flexibleRecordQuery) field(field string) (value, kind string) {
 		column := map[string]string{"createdAt": "created_at", "updatedAt": "updated_at", "deletedAt": "deleted_at"}[field]
 		return "strftime('%Y-%m-%dT%H:%M:%SZ'," + column + ",'unixepoch')", "CASE WHEN " + column + " IS NULL THEN 'null' ELSE 'text' END"
 	}
-	q.usesPayload = true
 	key := q.bind(field)
-	if q.indexed {
-		return "(SELECT scalar FROM record_fields WHERE scope=?1 AND file_id=records.file_id AND field=" + key + ")", ""
-	}
 	source := " FROM json_each(payload) WHERE key=" + key
 	return "(SELECT value" + source + " AND type NOT IN ('array','object'))",
 		"coalesce((SELECT CASE type WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' ELSE type END" + source + "),'null')"
 }
 
-func (q *flexibleRecordQuery) filter(filter RecordFilter) (string, error) {
+func (q *openRecordQuery) filter(filter RecordFilter) (string, error) {
 	if !flexibleRecordKey(filter.Field) {
 		return "", errors.New("invalid_argument")
 	}
 	encoded, err := contract.CanonicalJSON(filter.Value)
 	if err != nil || len(encoded) == 0 || encoded[0] == '{' || encoded[0] == '[' {
 		return "", errors.New("invalid_argument")
-	}
-	if q.indexed && !flexibleRecordMetadata(filter.Field) {
-		return q.indexedFilter(filter, string(encoded))
 	}
 	value, kind := q.field(filter.Field)
 	arg := q.bind(string(encoded))
@@ -86,7 +76,7 @@ func (q *flexibleRecordQuery) filter(filter RecordFilter) (string, error) {
 	return "", errors.New("invalid_argument")
 }
 
-func (q *flexibleRecordQuery) where(request RecordListRequest) (string, string, error) {
+func (q *openRecordQuery) where(request RecordListRequest) (string, string, error) {
 	encoded, err := contract.MarshalJSON(map[string]any{"filters": request.Filters, "anyFilters": request.AnyFilters})
 	if err != nil || len(encoded) > 7168 || len(request.Filters) > 32 || len(request.AnyFilters) > 8 {
 		return "", "", errors.New("invalid_argument")
@@ -98,7 +88,6 @@ func (q *flexibleRecordQuery) where(request RecordListRequest) (string, string, 
 			return "", "", err
 		}
 		if flexibleRecordMetadata(filter.Field) {
-			q.metadataRestricted = true
 			metadata = append(metadata, part)
 		} else {
 			common = append(common, part)
@@ -127,7 +116,7 @@ func (q *flexibleRecordQuery) where(request RecordListRequest) (string, string, 
 	return strings.Join(metadata, " AND "), strings.Join(common, " AND "), nil
 }
 
-func (q *flexibleRecordQuery) statement(request RecordListRequest, limit, offset int) (string, error) {
+func (q *openRecordQuery) statement(request RecordListRequest, limit, offset int) (string, error) {
 	metadata, where, err := q.where(request)
 	if err != nil {
 		return "", err
@@ -140,24 +129,30 @@ func (q *flexibleRecordQuery) statement(request RecordListRequest, limit, offset
 	if request.Descending {
 		order = "sort_value IS NULL,sort_value DESC,file_id DESC"
 	}
-	payload, owned := "NULL", flexibleOwnedRecords
-	if q.indexed {
-		owned = "SELECT file_id,revision,created_at,updated_at,deleted_at,object_id,content_hash,size FROM record_heads WHERE scope=?1"
-	} else if q.usesPayload {
-		payload = "reeflat_plugin_record_values(object_id,content_hash,size)"
-	}
+	owned := "SELECT r.entity_id AS file_id,r.revision,r.created_at,r.updated_at,r.deleted_at," + openValuesSQL + " AS payload FROM sparse_records r JOIN entity_ownerships o ON o.entity_id=r.entity_id JOIN record_collections c ON c.collection=r.collection AND json_extract(c.declaration,'$.open')=1 WHERE r.collection=?1 AND o.data_class=\x27module\x27 AND o.owner_domain_key=?2 AND o.entity_type_key=?3 AND o.container_entity_id IS NULL AND o.purged_at IS NULL AND r.deleted=?4"
 	return "WITH owned AS (" + owned + ")," +
-		"records AS MATERIALIZED (SELECT owned.*, " + payload + " AS payload FROM owned WHERE " + metadata + ")," +
+		"records AS MATERIALIZED (SELECT owned.* FROM owned WHERE " + metadata + ")," +
 		"filtered AS MATERIALIZED (SELECT *, " + sortValue + " AS sort_value FROM records WHERE " + where + ")," +
 		"page AS (SELECT * FROM filtered ORDER BY " + order + " LIMIT " + q.bind(limit+1) + " OFFSET " + q.bind(offset) + ")," +
 		"total AS (SELECT count(*) AS n FROM filtered) " +
-		"SELECT n,file_id,revision,created_at,updated_at,deleted_at,object_id,content_hash,size,payload FROM total LEFT JOIN page ON true ORDER BY " + order, nil
+		"SELECT n,file_id,revision,created_at,updated_at,deleted_at,payload FROM total LEFT JOIN page ON true ORDER BY " + order, nil
 }
 
 func (s *Session) listFlexibleRecords(ctx context.Context, request RecordListRequest) (RecordPage, error) {
 	if !flexibleTypeKey(request.TypeKey) || request.Limit < 0 || request.Limit > 128 ||
 		request.OrderBy != "" && !flexibleRecordKey(request.OrderBy) {
 		return RecordPage{}, errors.New("invalid_argument")
+	}
+	hidden := s.hiddenFields(request.TypeKey)
+	if hidden[request.OrderBy] {
+		return RecordPage{}, ErrForbidden
+	}
+	for _, group := range append(request.AnyFilters[:len(request.AnyFilters):len(request.AnyFilters)], request.Filters) {
+		for _, filter := range group {
+			if hidden[filter.Field] {
+				return RecordPage{}, ErrForbidden
+			}
+		}
 	}
 	limit := request.Limit
 	if limit == 0 {
@@ -194,32 +189,12 @@ func (s *Session) listFlexibleRecords(ctx context.Context, request RecordListReq
 		position.Offset = received.Offset
 	}
 
-	prefix := s.flexibleTypePrefix(request.TypeKey)
-	q := flexibleRecordQuery{args: []any{prefix, strings.TrimSuffix(prefix, "/") + "0", request.Deleted}}
+	q := openRecordQuery{args: []any{recordCollectionID(s.owner, request.TypeKey), s.owner, request.TypeKey, request.Deleted}}
 	query, err := q.statement(request, limit, position.Offset)
 	if err != nil {
 		return RecordPage{}, err
 	}
 	db := r.db["state"]
-	if q.usesPayload {
-		scope := prefix + strconv.FormatBool(request.Deleted)
-		index, err := r.indexFlexibleRecords(ctx, scope, q.args[:3], !q.metadataRestricted)
-		if err != nil {
-			return RecordPage{}, err
-		}
-		if index != nil {
-			q = flexibleRecordQuery{args: []any{scope}, indexed: true}
-			query, err = q.statement(request, limit, position.Offset)
-			if err != nil {
-				return RecordPage{}, err
-			}
-			db = index
-		}
-	}
-	pending, err := r.syncUnpublishedFiles(ctx, r.db["state"])
-	if err != nil {
-		return RecordPage{}, err
-	}
 	rows, err := db.QueryContext(ctx, query, q.args...)
 	if err != nil {
 		return RecordPage{}, err
@@ -227,33 +202,22 @@ func (s *Session) listFlexibleRecords(ctx context.Context, request RecordListReq
 	defer rows.Close()
 	page := RecordPage{Items: []map[string]any{}, QueryVector: map[string]map[string]any{"platform": {"epoch": r.stateID, "revision": r.stateGeneration}}}
 	for rows.Next() {
-		var id, objectID, hash, values sql.NullString
-		var revision, created, updated, deleted, size sql.NullInt64
-		if err := rows.Scan(&page.TotalCount, &id, &revision, &created, &updated, &deleted, &objectID, &hash, &size, &values); err != nil {
+		var id, values sql.NullString
+		var revision, created, updated, deleted sql.NullInt64
+		if err := rows.Scan(&page.TotalCount, &id, &revision, &created, &updated, &deleted, &values); err != nil {
 			return RecordPage{}, err
 		}
 		if !id.Valid || len(page.Items) == limit {
 			break
 		}
-		if pending[id.String] {
-			return RecordPage{}, ErrUnknown
+		var fields map[string]any
+		if !values.Valid || contract.Decode([]byte(values.String), &fields) != nil {
+			return RecordPage{}, ErrIncompatible
 		}
-		var doc flexibleRecordDocument
-		if values.Valid {
-			if contract.Decode([]byte(values.String), &doc.Values) != nil {
-				return RecordPage{}, ErrIncompatible
-			}
-		} else {
-			source, err := r.flexibleRecordBytes(objectID.String, hash.String, size.Int64)
-			if err != nil {
-				return RecordPage{}, err
-			}
-			doc, err = decodeFlexibleRecord(source)
-			if err != nil {
-				return RecordPage{}, err
-			}
+		for key := range hidden {
+			delete(fields, key)
 		}
-		item := flexibleRecordResult(doc.Values, id.String, revision.Int64, created.Int64, updated.Int64, deleted.Valid)
+		item := flexibleRecordResult(fields, id.String, revision.Int64, created.Int64, updated.Int64, deleted.Valid)
 		page.Items = append(page.Items, item)
 		copyPosition := position
 		copyPosition.Offset += len(page.Items)

@@ -51,7 +51,7 @@ func (w *fileMaterialization) check() error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	if w.group != nil && w.session.selection == nil && w.session.recordParent == nil {
+	if w.group != nil && w.session.selection == nil {
 		return w.session.projectionAdmission(true)
 	}
 	return w.authority.check(w.ctx)
@@ -110,7 +110,7 @@ func (w *fileMaterialization) present(control *fileControl) (bool, error) {
 	return matched, err
 }
 func (w *fileMaterialization) inspectAfterCheck(control *fileControl) (matches, missing bool, resultErr error) {
-	if w.session.selection != nil || w.session.recordParent != nil {
+	if w.session.selection != nil {
 		if err := w.check(); err != nil {
 			return false, false, err
 		}
@@ -169,7 +169,7 @@ func (r *Root) fileObjectBytes(control *fileControl) ([]byte, error) {
 	return content, nil
 }
 func (w *fileMaterialization) saveAfterCheck(next *fileProjection) error {
-	if w.group == nil || w.session.selection != nil || w.session.recordParent != nil {
+	if w.group == nil || w.session.selection != nil {
 		if err := w.check(); err != nil {
 			return err
 		}

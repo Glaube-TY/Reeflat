@@ -83,7 +83,6 @@ type Root struct {
 	pluginEpochs       map[string]*atomic.Uint64
 	fileIndex          *fileIndexState
 	fileCollections    map[string]fileCollectionObservation
-	flexibleIndex      *flexibleRecordIndex
 	managedGraphCookie *journalValidation
 	stateSignals       map[chan []SyncStateEvent]struct{}
 	stateGeneration    uint64
@@ -126,7 +125,6 @@ func Open(directory string, create bool, secrets platform.SecretProtector, modul
 }
 
 type rootOpenOptions struct {
-	sparse                       bool
 	fail                         func(string) error
 	create, fixture, inspectOnly bool
 	workspace                    *WorkspaceIntent
@@ -268,9 +266,6 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 			repairManifest = true
 			root.startupAdmission = nil
 		}
-		if !inspectOnly && options.sparse != root.generation.Features.Sparse() {
-			return nil, ErrUnsupportedFormat
-		}
 		if err := root.checkPendingJoin(); err != nil {
 			return nil, err
 		}
@@ -345,12 +340,6 @@ func openRootWithOptions(directory string, secrets platform.SecretProtector, opt
 		root.generation, err = newGeneration()
 		if err != nil {
 			return nil, err
-		}
-		if options.sparse {
-			root.generation.Features = sparseFeatures
-			if err = root.useSparseSchema(); err != nil {
-				return nil, err
-			}
 		}
 		if err = root.newGenerationDirectory(); err != nil {
 			return nil, err
@@ -544,14 +533,6 @@ func (r *Root) Close() error {
 	}
 	clear(r.stateSignals)
 	var failures []error
-	if r.flexibleIndex != nil {
-		for _, projection := range r.flexibleIndex.scopes {
-			if projection.db != nil {
-				failures = append(failures, projection.db.Close())
-			}
-		}
-		r.flexibleIndex = nil
-	}
 	seal := r.prepareCleanAdmission()
 	for _, db := range r.db {
 		failures = append(failures, db.Close())

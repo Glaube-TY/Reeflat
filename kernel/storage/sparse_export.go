@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	f "github.com/Glaube-TY/Reeflat/kernel/foundation"
 )
@@ -33,10 +34,10 @@ func (r *Root) exportSparse(ctx context.Context, out io.Writer, view *SparseView
 	if out == nil {
 		return f.ErrInvalid
 	}
-	return r.sparseTx(ctx, false, sparseExportWriter(ctx, out, view, fields))
+	return r.sparseTx(ctx, false, sparseExportWriter(ctx, out, view, fields, false))
 }
 
-func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fields []string) func(*sql.Tx) error {
+func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fields []string, replicated bool) func(*sql.Tx) error {
 	return func(tx *sql.Tx) error {
 		hash := sha256.New()
 		encoder := json.NewEncoder(io.MultiWriter(out, hash))
@@ -57,6 +58,23 @@ func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fi
 		}
 		if err != nil {
 			return err
+		}
+		if replicated {
+			rows, err := tx.QueryContext(ctx, "SELECT id FROM sparse_catalog WHERE version>=0")
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err = rows.Scan(&id); err != nil {
+					return err
+				}
+				delete(catalog, id)
+			}
+			if err = rows.Err(); err != nil {
+				return err
+			}
 		}
 		if err = emit("format", map[string]any{"version": sparseFeature, "restricted": view != nil, "checksum": "sha256 of preceding UTF-8 lines including LF", "numbers": "coefficient * 10^-Scale", "missing": "absent cell", "time": "UTC with precision, zone and local day"}); err != nil {
 			return err
@@ -97,6 +115,29 @@ func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fi
 		}
 		err = walkSparse(ctx, tx, collection, func(row sparseRecord) error {
 			if view == nil {
+				if replicated && catalog[row.Collection].ID == "" {
+					return nil
+				}
+				if row.Cells[catalog.timeline(row.Collection)].Value.Kind != f.Instant {
+					row.BusinessTime = ""
+				}
+				for _, id := range slices.Sorted(maps.Keys(row.Cells)) {
+					original := row.Cells[id]
+					field := catalog[id].Definition
+					if field == nil {
+						return f.ErrInvalid
+					}
+					cell, err := sparseCellForDefinition(field, original)
+					if err != nil {
+						return err
+					}
+					if cell.Value.Kind != original.Value.Kind || cell.Value.Measure != original.Value.Measure {
+						if err = emit("originalCell", map[string]any{"entity": row.Entity, "field": id, "cell": original}); err != nil {
+							return err
+						}
+						row.Cells[id] = cell
+					}
+				}
 				return emit("record", row)
 			}
 			filtered, err := view.visible(row, catalog, fields)
@@ -122,6 +163,18 @@ func sparseExportWriter(ctx context.Context, out io.Writer, view *SparseView, fi
 				{"attachment", "SELECT json_object('id',attachment,'version',version_id,'object',object_id,'predecessor',predecessor,'name',name,'mime',mime,'deleted',deleted) FROM sparse_attachments ORDER BY version_id"},
 				{"asset", "SELECT json_object('entity',entity,'field',field,'version',version_id) FROM sparse_assets ORDER BY entity,field,version_id"},
 			} {
+				if replicated {
+					switch part.kind {
+					case "edition", "description":
+						part.query = strings.Replace(part.query, " ORDER BY", " WHERE version<0 ORDER BY", 1)
+					case "attachment", "asset":
+						part.query = strings.Replace(part.query, " ORDER BY", " WHERE version_id NOT IN (SELECT id FROM sparse_ids WHERE source IN (SELECT source FROM record_collections)) ORDER BY", 1)
+					case "object":
+						part.query = strings.Replace(part.query, " ORDER BY", " WHERE object_id NOT IN (SELECT id FROM sparse_ids WHERE source IN (SELECT source FROM record_collections)) ORDER BY", 1)
+					case "identity":
+						part.query = strings.Replace(part.query, " ORDER BY", " WHERE source NOT IN (SELECT source FROM record_collections) ORDER BY", 1)
+					}
+				}
 				rows, err := tx.QueryContext(ctx, part.query)
 				if err != nil {
 					return err

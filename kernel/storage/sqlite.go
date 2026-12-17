@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 	sqlite3 "github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
 	"github.com/ncruces/go-sqlite3/util/vfsutil"
@@ -82,27 +81,6 @@ func (r *Root) openSQLite(name, uri string) (*sql.DB, error) {
 				}
 			})
 			if err := connection.CreateFunction("reeflat_state_rollback", 0, sqlite3.DIRECTONLY, func(ctx sqlite3.Context, _ ...sqlite3.Value) { ctx.ResultInt64(rollbacks) }); err != nil {
-				return err
-			}
-			if err := connection.CreateFunction("reeflat_plugin_record_values", 3, sqlite3.DIRECTONLY,
-				func(ctx sqlite3.Context, args ...sqlite3.Value) {
-					source, err := r.flexibleRecordBytes(args[0].Text(), args[1].Text(), args[2].Int64())
-					if err != nil {
-						ctx.ResultError(err)
-						return
-					}
-					record, err := decodeFlexibleRecord(source)
-					if err != nil {
-						ctx.ResultError(err)
-						return
-					}
-					value, err := contract.CanonicalJSON(record.Values)
-					if err != nil {
-						ctx.ResultError(err)
-						return
-					}
-					ctx.ResultText(string(value))
-				}); err != nil {
 				return err
 			}
 		}

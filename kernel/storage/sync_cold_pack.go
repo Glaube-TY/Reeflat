@@ -21,7 +21,8 @@ import (
 )
 
 const coldBlockSize = 1 << 20
-const coldPackLimit = 512 << 20
+const coldPackLimit int64 = sparseCapacity + (512 << 20)
+const coldSegmentSize = 64 << 20
 
 type coldAuthor struct {
 	Writer string
@@ -188,16 +189,35 @@ func readColdFrame(src io.Reader, limit int) ([]byte, error) {
 }
 
 type coldBlocks struct {
-	dst   io.Writer
-	chain []byte
-	size  int
+	dst     io.Writer
+	chain   []byte
+	size    int64
+	segment int
 }
 
+func (blocks *coldBlocks) closeSegment() error {
+	if blocks.segment != coldSegmentSize {
+		return nil
+	}
+	if err := coldFrame(blocks.dst, nil); err != nil {
+		return err
+	}
+	blocks.chain = coldChain(blocks.chain, []byte("segment"))
+	if _, err := blocks.dst.Write(blocks.chain); err != nil {
+		return err
+	}
+	blocks.segment = 0
+	return nil
+}
 func (blocks *coldBlocks) Write(body []byte) (int, error) {
 	total := len(body)
 	for len(body) > 0 {
-		n := min(len(body), coldBlockSize)
-		blocks.size += n
+		if err := blocks.closeSegment(); err != nil {
+			return 0, err
+		}
+		n := min(len(body), coldBlockSize, coldSegmentSize-blocks.segment)
+		blocks.segment += n
+		blocks.size += int64(n)
 		if blocks.size > coldPackLimit {
 			return 0, ErrBodyTooLarge
 		}
@@ -301,6 +321,9 @@ func (r *Root) ExportCold(ctx context.Context, peer syncv1.Peer, cut syncv1.Cold
 	if err != nil || current.Generation != peer.Generation || time.Now().UnixMilli() >= peer.Expires {
 		return ErrForbidden
 	}
+	if err := blocks.closeSegment(); err != nil {
+		return err
+	}
 	signature, err := r.signSyncBytes(ctx, coldSeal(blocks.chain))
 	if err != nil {
 		return err
@@ -338,7 +361,8 @@ func receiveColdPack(ctx context.Context, src io.Reader, cut syncv1.ColdCut, dst
 		return ErrIncompatible
 	}
 	chain := []byte(cut.ID())
-	size := 0
+	var size int64
+	segment := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -348,9 +372,22 @@ func receiveColdPack(ctx context.Context, src io.Reader, cut syncv1.ColdCut, dst
 			return err
 		}
 		if len(body) == 0 {
-			break
+			if segment != coldSegmentSize {
+				break
+			}
+			chain = coldChain(chain, []byte("segment"))
+			var marker [32]byte
+			if _, err = io.ReadFull(src, marker[:]); err != nil || !bytes.Equal(marker[:], chain) {
+				return ErrIncompatible
+			}
+			segment = 0
+			continue
 		}
-		size += len(body)
+		segment += len(body)
+		if segment > coldSegmentSize {
+			return ErrBodyTooLarge
+		}
+		size += int64(len(body))
 		syncv1.Count(ctx, "cold.bytes", len(body))
 		if size > coldPackLimit {
 			return ErrBodyTooLarge

@@ -523,6 +523,9 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 	if err := r.guardState(ctx, tx); err != nil {
 		return err
 	}
+	keepPlans := false
+	finishPlans := r.stageRecordPlans()
+	defer func() { finishPlans(keepPlans) }()
 	var after syncv1.Sequence
 	if err = tx.QueryRowContext(ctx, "SELECT last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?", r.spaceID, epoch).Scan(&after); err != nil {
 		return err
@@ -552,6 +555,7 @@ func (r *Root) applyReceived(ctx context.Context, epoch string, inputs []syncInp
 	if err = r.commitReceived(ctx, tx, epoch, after, entries); err != nil {
 		return err
 	}
+	keepPlans = true
 	syncv1.Count(ctx, "pull.groups", 1)
 	syncv1.Count(ctx, "pull.entries", len(entries))
 	if len(entries) > 1 {
@@ -819,6 +823,11 @@ func (r *Root) installCommittedSyncUnit(ctx context.Context, tx *sql.Tx, epoch s
 	if err := r.retainDisplacedSyncFileVersions(ctx, tx, unit); err != nil {
 		return err
 	}
+	for _, change := range unit.Changes {
+		if err := r.acceptRecordPlan(ctx, tx, change.EntityKey, change.Fields[recordSchemaField].Value); err != nil {
+			return err
+		}
+	}
 	slices.SortStableFunc(unit.Changes, func(x, y syncv1.CommittedChange) int { return syncRowRank(x.Wire()) - syncRowRank(y.Wire()) })
 	for _, change := range unit.Changes {
 		adapter, known := r.sharedRows[change.Wire()]
@@ -917,7 +926,7 @@ func (r *Root) stageSyncCommitted(ctx context.Context, epoch string, units []syn
 		}
 		input := syncv1.Unit{}
 		for _, change := range unit.Changes {
-			if change.Wire() != "platform:file-object" {
+			if change.Wire() != "platform:file-object" && change.Type != attachmentCollection {
 				continue
 			}
 			fields := map[string]syncv1.FieldChange{}

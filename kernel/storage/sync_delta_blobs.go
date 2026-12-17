@@ -44,6 +44,13 @@ func (r *Root) syncBlobPathIn(ctx context.Context, db stateReader, hash string) 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", 0, err
 	}
+	err = db.QueryRowContext(ctx, "SELECT bytes FROM sparse_objects WHERE sha256=? LIMIT 1", hash).Scan(&size)
+	if err == nil {
+		return sparseObjects + "/" + hash, size, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", 0, err
+	}
 	name = syncBlobDirectory + "/durable/" + hash
 	info, err := r.dir.Lstat(name)
 	if err != nil {

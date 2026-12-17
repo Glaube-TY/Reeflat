@@ -21,7 +21,6 @@ type platformStore struct {
 }
 
 type platformDefinition struct {
-	universal  bool
 	modules    map[string]*ModulePlan
 	Format     int                       "json:\"format\""
 	Provenance map[string]any            "json:\"provenance,omitempty\""

@@ -381,6 +381,7 @@ func (r *Root) SealSyncMember(ctx context.Context, epoch, device, generation str
 			}
 		}
 		seal = decision.MaintenanceSeal
+		seal.MemberGeneration = generation
 		if position != nil && position.RequestID != "" {
 			if !contract.IsID(position.RequestID) || !syncv1.ValidDigest(position.RequestHash) {
 				return ErrForbidden
@@ -438,7 +439,7 @@ func (r *Root) SyncMaintenancePosition(ctx context.Context, epoch string, after 
 }
 
 func (r *Root) AcceptSyncSeal(ctx context.Context, epoch string, seal syncv1.MaintenanceSeal) error {
-	if !contract.IsID(seal.DecisionID) || !syncv1.ValidDigest(seal.SealHash) || seal.SealSeq < 0 || seal.Stage != "sealed" && seal.Stage != "active" {
+	if !contract.IsID(seal.MemberGeneration) || !contract.IsID(seal.DecisionID) || !syncv1.ValidDigest(seal.SealHash) || seal.SealSeq < 0 || seal.Stage != "sealed" && seal.Stage != "active" {
 		return ErrIncompatible
 	}
 	seal.Receipt = nil
@@ -448,6 +449,9 @@ func (r *Root) AcceptSyncSeal(ctx context.Context, epoch string, seal syncv1.Mai
 		}
 		if decision.DecisionID != "" && (decision.DecisionID != seal.DecisionID || decision.SealHash != seal.SealHash || decision.SealSeq != seal.SealSeq) {
 			return ErrConflict
+		}
+		if decision.MemberGeneration != "" && decision.MemberGeneration != seal.MemberGeneration && review.Pending+review.Unknown+review.Conflicts != 0 {
+			return ErrSyncSwitchUnsettled
 		}
 		if decision.Stage != "active" && seal.Stage == "active" && review.Pending+review.Unknown+review.Conflicts != 0 {
 			return ErrSyncSwitchUnsettled

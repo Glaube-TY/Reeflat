@@ -388,14 +388,7 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 	if err := r.bindPluginVersion(ctx, declaration); err != nil {
 		return nil, err
 	}
-	approvedPlan := r.definition.modules[current.key]
-	declaredStorage := declaration.StorageJSON() != nil
-	if !r.definition.universal && current.source == PluginBundled && declaredStorage != (approvedPlan != nil) {
-		return nil, contract.ErrUnsupportedDeclaration
-	}
-	if !declaredStorage {
-		approvedPlan = nil
-	}
+	approvedPlan := current.plan
 	identity := current.device + ":" + current.key
 	if r.pluginEpochs == nil {
 		r.pluginEpochs = make(map[string]*atomic.Uint64)

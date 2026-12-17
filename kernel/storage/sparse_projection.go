@@ -50,16 +50,78 @@ func mergeSparseSet(versions []sparseChoice) (f.Value, error) {
 	return merged, nil
 }
 
-func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, error) {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_groups"); err != nil {
+func (g sparseGraph) catalogAppend(ctx context.Context, tx *sql.Tx, watermark int) (bool, error) {
+	if watermark < 1 || watermark >= len(g) {
+		return false, nil
+	}
+	for _, event := range g[watermark:] {
+		if event.blocked != "" {
+			return false, nil
+		}
+		for _, op := range event.Transaction.Operations {
+			if op.Descriptor == nil {
+				return false, nil
+			}
+		}
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT j.id,j.isolation FROM sparse_journal j JOIN sparse_receipts r ON j.request=r.request WHERE j.pending=0 ORDER BY r.revision")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id, isolation string
+		if err = rows.Scan(&id, &isolation); err != nil {
+			return false, err
+		}
+		if n >= watermark || id != g[n].id || isolation != g[n].blocked {
+			return false, nil
+		}
+		n++
+	}
+	return n == watermark, rows.Err()
+}
+
+func (g sparseGraph) project(ctx context.Context, tx *sql.Tx, watermark int) (string, bool, error) {
+	catalogOnly, err := g.catalogAppend(ctx, tx, watermark)
+	if err != nil {
 		return "", false, err
 	}
-	for _, table := range []string{"assets", "attachments", "objects", "links", "claims", "items", "history", "conflicts", "receipts", "records", "descriptions", "catalog", "editions", "ids"} {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_"+table); err != nil {
+	if !catalogOnly {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_groups"); err != nil {
 			return "", false, err
+		}
+		for _, table := range []string{"links", "claims", "items", "history", "conflicts", "receipts"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_"+table); err != nil {
+				return "", false, err
+			}
+		}
+		for _, statement := range []string{
+			"DELETE FROM sparse_assets WHERE version_id NOT IN (SELECT id FROM sparse_ids WHERE source IN (SELECT source FROM record_collections))",
+			"DELETE FROM sparse_attachments WHERE version_id NOT IN (SELECT id FROM sparse_ids WHERE source IN (SELECT source FROM record_collections))",
+			"DELETE FROM sparse_objects WHERE object_id NOT IN (SELECT id FROM sparse_ids WHERE source IN (SELECT source FROM record_collections))",
+			"DELETE FROM sparse_records WHERE collection NOT IN (SELECT collection FROM record_collections)",
+			"DELETE FROM sparse_descriptions WHERE version<0",
+			"DELETE FROM sparse_catalog WHERE version<0",
+			"DELETE FROM sparse_editions WHERE version<0",
+			"DELETE FROM sparse_ids WHERE source NOT IN (SELECT source FROM record_collections)",
+		} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return "", false, err
+			}
 		}
 	}
 	b := g.snapshot()
+	for _, member := range b.registry {
+		var protected bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_ids WHERE id=? AND source IN (SELECT source FROM record_collections)) OR EXISTS(SELECT 1 FROM record_collections WHERE source=?)", member.ID, member.Source).Scan(&protected); err != nil {
+			return "", false, err
+		}
+		if protected {
+			return "", false, f.ErrReuse
+		}
+	}
 	rows := map[string]*sparseRecord{}
 	versions := map[string]map[string][]sparseChoice{}
 	edition := ""
@@ -73,6 +135,9 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 		for i, op := range t.Operations {
 			head := e.head(i)
 			if d := op.Descriptor; d != nil {
+				if catalogOnly && n < watermark {
+					continue
+				}
 				if _, ok := b.registry[d.ID]; !ok {
 					return "", false, f.ErrInvalid
 				}
@@ -83,7 +148,7 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 				if err != nil {
 					return "", false, err
 				}
-				version := n*256 + i + 1
+				version := int64(n*256+i+1) - (1 << 52)
 				if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_catalog VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,body=excluded.body", d.ID, body, version); err != nil {
 					return "", false, err
 				}
@@ -101,8 +166,10 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 			}
 			id := op.Entity
 			if op.Action == "create" {
-				if err := claimSparseID(ctx, tx, b.registry[id]); err != nil {
-					return "", false, err
+				if !catalogOnly {
+					if err := claimSparseID(ctx, tx, b.registry[id]); err != nil {
+						return "", false, err
+					}
 				}
 				rows[id] = &sparseRecord{Collection: op.Collection, CreatedAt: int64(n*256 + i + 1), SparseRow: SparseRow{Entity: id, Cells: map[string]f.Cell{}}}
 				versions[id] = map[string][]sparseChoice{}
@@ -114,26 +181,22 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 			row.Revision++
 			row.Deleted = !b.life[id]
 			for key, value := range op.Writes {
-				d := b.catalog[key].Definition
 				cell := f.Cell{Head: head, Value: value}
-				if value.Kind != f.Null && value.Kind != f.Clear && (value.Kind != d.Kind || value.Measure != d.Measure) {
-					prior := f.Definition{ID: key, Kind: value.Kind, Measure: value.Measure, Required: d.Required}
-					converted, err := prior.Widen(*d, cell, e.head(i+256))
-					if err != nil {
-						return "", false, err
-					}
-					cell = converted
-				}
 				versions[id][key] = append(versions[id][key], sparseChoice{e, cell})
 			}
+		}
+		if catalogOnly && n < watermark {
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_receipts VALUES(?,?,?,?)", t.Request, e.id, t.Operations[0].Entity, n+1); err != nil {
 			return "", false, err
 		}
 	}
-	for _, row := range rows {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_records VALUES(?,?,?,'',?,?,'{}')", row.Entity, row.Collection, row.Deleted, row.CreatedAt, row.Revision); err != nil {
-			return "", false, err
+	if !catalogOnly {
+		for _, row := range rows {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_records("+sparseColumns+") VALUES(?,?,?,'',?,?,'{}')", row.Entity, row.Collection, row.Deleted, row.CreatedAt, row.Revision); err != nil {
+				return "", false, err
+			}
 		}
 	}
 	conflicted := false
@@ -143,18 +206,27 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 			var active []sparseChoice
 			variants := map[string]bool{}
 			for i, choice := range history {
-				body, err := sparseBody(choice.cell)
-				if err != nil {
-					return "", false, err
-				}
-				if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_history VALUES(?,?,?,?)", id, field, i+1, body); err != nil {
-					return "", false, err
+				if !catalogOnly {
+					body, err := sparseBody(choice.cell)
+					if err != nil {
+						return "", false, err
+					}
+					if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_history VALUES(?,?,?,?)", id, field, i+1, body); err != nil {
+						return "", false, err
+					}
 				}
 				if slices.ContainsFunc(history[i+1:], func(later sparseChoice) bool { return later.event.past[choice.event.id] }) {
 					continue
 				}
 				active = append(active, choice)
-				raw, _ := sparseBody(choice.cell.Value)
+				resolved, err := sparseCellForDefinition(b.catalog[field].Definition, choice.cell)
+				if err != nil {
+					return "", false, err
+				}
+				raw, err := sparseBody(resolved.Value)
+				if err != nil {
+					return "", false, err
+				}
 				variants[raw] = true
 			}
 			cell := active[0].cell
@@ -173,6 +245,9 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 						return "", false, err
 					}
 					candidates = append(candidates, choice.cell.Head+digest([]byte(body)))
+					if catalogOnly {
+						continue
+					}
 					if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_conflicts VALUES(?,?,?,?)", id, field, choice.cell.Head, body); err != nil {
 						return "", false, err
 					}
@@ -183,14 +258,19 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 					return "", false, err
 				}
 				proof = append(proof, fmt.Sprintf("%s/%s/%s", id, field, group))
-				if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_groups VALUES(?,?,?)", id, field, group); err != nil {
-					return "", false, err
+				if !catalogOnly {
+					if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_groups VALUES(?,?,?)", id, field, group); err != nil {
+						return "", false, err
+					}
 				}
 			}
 			row.Cells[field] = cell
 			if !row.Deleted {
 				changes[field] = cell.Value
 			}
+		}
+		if catalogOnly {
+			continue
 		}
 		if err := saveSparseRow(ctx, tx, b.catalog, *row, nil, changes); err != nil {
 			return "", false, err
@@ -212,41 +292,43 @@ func (g sparseGraph) project(ctx context.Context, tx *sql.Tx) (string, bool, err
 			}
 		}
 	}
-	for _, e := range g {
-		if e.blocked != "" {
-			continue
-		}
-		for _, op := range e.Transaction.Operations {
-			m := op.Manifest
-			if m == nil {
+	if !catalogOnly {
+		for _, e := range g {
+			if e.blocked != "" {
 				continue
 			}
-			for id, kind := range map[string]f.IdentityKind{m.AttachmentID: f.Attachment, m.VersionID: f.Version, m.ObjectID: f.Object} {
-				if kind == f.Attachment && op.Predecessor != "" {
+			for _, op := range e.Transaction.Operations {
+				m := op.Manifest
+				if m == nil {
 					continue
 				}
-				parent := e.Transaction.Dataset
-				if kind == f.Version {
-					parent = m.AttachmentID
+				for id, kind := range map[string]f.IdentityKind{m.AttachmentID: f.Attachment, m.VersionID: f.Version, m.ObjectID: f.Object} {
+					if kind == f.Attachment && op.Predecessor != "" {
+						continue
+					}
+					parent := e.Transaction.Dataset
+					if kind == f.Version {
+						parent = m.AttachmentID
+					}
+					if err := claimSparseID(ctx, tx, f.Identity{ID: id, Kind: kind, Source: b.catalog[op.Collection].Source, Parent: parent, CreatedBy: e.Transaction.Request}); err != nil {
+						return "", false, err
+					}
 				}
-				if err := claimSparseID(ctx, tx, f.Identity{ID: id, Kind: kind, Source: b.catalog[op.Collection].Source, Parent: parent, CreatedBy: e.Transaction.Request}); err != nil {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_objects VALUES(?,?,?,?)", m.ObjectID, m.SHA256, m.Bytes, m.Layout); err != nil {
 					return "", false, err
 				}
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_objects VALUES(?,?,?,?)", m.ObjectID, m.SHA256, m.Bytes, m.Layout); err != nil {
-				return "", false, err
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_attachments VALUES(?,?,?,NULLIF(?,''),?,?,0)", m.VersionID, m.AttachmentID, m.ObjectID, op.Predecessor, op.Name, op.MIME); err != nil {
-				return "", false, err
-			}
-			for field := range op.Writes {
-				if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_assets VALUES(?,?,?)", op.Entity, field, m.VersionID); err != nil {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_attachments VALUES(?,?,?,NULLIF(?,''),?,?,0)", m.VersionID, m.AttachmentID, m.ObjectID, op.Predecessor, op.Name, op.MIME); err != nil {
 					return "", false, err
+				}
+				for field := range op.Writes {
+					if _, err := tx.ExecContext(ctx, "INSERT INTO sparse_assets VALUES(?,?,?)", op.Entity, field, m.VersionID); err != nil {
+						return "", false, err
+					}
 				}
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE sparse_clock SET revision=?,catalog=?", len(g), edition); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE sparse_clock SET revision=revision+1,catalog=?", edition); err != nil {
 		return "", false, err
 	}
 	slices.Sort(proof)

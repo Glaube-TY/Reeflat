@@ -79,7 +79,7 @@ func (r *Root) captureSyncSeed(ctx context.Context, tx *sql.Tx, epoch string) (m
 		}
 		domain, typ, _ := strings.Cut(record.EntityType(), ":")
 		key := syncv1.EntityKey{Domain: domain, Type: typ, ID: record.EntityID()}
-		payload := record.Payload()
+		payload := r.recordSyncPayload(record)
 		entity := syncv1.Entity{EntityKey: key, Revision: 1, Fields: make(map[string]syncv1.Field, len(payload))}
 		if revision, ok := wireInteger(payload["revision"]); ok && revision > 0 {
 			entity.Revision = syncv1.Sequence(revision)
@@ -90,6 +90,13 @@ func (r *Root) captureSyncSeed(ctx context.Context, tx *sql.Tx, epoch string) (m
 				return nil, err
 			}
 			entity.Fields[name] = syncv1.Field{Value: raw, Clock: writer}
+		}
+		if key.Type == attachmentCollection && key.Domain != "platform" {
+			ref, err := attachmentBlob(entity.Fields["valuesJson"].Value, key.ID)
+			if err != nil {
+				return nil, err
+			}
+			entity.Blobs = []syncv1.BlobRef{ref}
 		}
 		if record.Operation() == "delete" {
 			entity.Deleted, entity.Tombstone = true, &writer

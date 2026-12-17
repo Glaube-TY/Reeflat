@@ -17,6 +17,7 @@ import (
 
 const MaxAuthors = 128
 const ProtocolVersion = syncv1.CurrentProtocol
+const CurrentFeatures = syncv1.CurrentFeatures
 
 var (
 	ErrProtocol    = errors.New("protocol_version")
@@ -29,9 +30,10 @@ var (
 )
 
 type Scope struct {
-	Protocol  int    `json:"protocol"`
-	SpaceID   string `json:"spaceId"`
-	ModeEpoch string `json:"modeEpoch"`
+	RequiredFeatures syncv1.RequiredFeatures `json:"requiredFeatures"`
+	Protocol         int                     `json:"protocol"`
+	SpaceID          string                  `json:"spaceId"`
+	ModeEpoch        string                  `json:"modeEpoch"`
 }
 
 func (scope Scope) Valid() bool {
@@ -39,7 +41,7 @@ func (scope Scope) Valid() bool {
 }
 
 func (scope Scope) Current() bool {
-	return scope.Protocol == ProtocolVersion && contract.IsID(scope.SpaceID) && contract.IsID(scope.ModeEpoch) && scope.SpaceID != scope.ModeEpoch
+	return scope.Protocol == ProtocolVersion && scope.RequiredFeatures.Sparse() && contract.IsID(scope.SpaceID) && contract.IsID(scope.ModeEpoch) && scope.SpaceID != scope.ModeEpoch
 }
 
 func (scope Scope) signedBytes(kind string, value any) ([]byte, error) {

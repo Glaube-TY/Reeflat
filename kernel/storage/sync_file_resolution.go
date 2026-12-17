@@ -98,8 +98,7 @@ func (r *Root) readFileConflicts(ctx context.Context, session *Session, target F
 }
 
 func syncFileTarget(target FileConflictTarget, file fileControl) bool {
-	return (target.FileID == "" || target.FileID == file.FileID) && (target.Path == "" || target.Path == file.RelativePath) &&
-		(target.EntityID == "" || target.EntityID == file.FileID && path.Base(path.Dir(file.RelativePath)) == "t-"+target.TypeKey)
+	return (target.FileID == "" || target.FileID == file.FileID) && (target.Path == "" || target.Path == file.RelativePath)
 }
 func syncConflictFingerprint(entity syncv1.Entity) string {
 	encoded, _ := json.Marshal(entity.Conflicts)

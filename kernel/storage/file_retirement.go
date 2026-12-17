@@ -32,7 +32,7 @@ func (r *Root) retireFileHistory(ctx context.Context, fileID, module string) err
 	if err = r.guardState(ctx, tx); err != nil {
 		return err
 	}
-	rows, err := queryRows(ctx, tx, "SELECT v.version_id,v.object_id FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id WHERE f.file_id=? AND f.module_key=? AND v.revision<f.revision AND NOT(f.module_key='platform' AND f.logical_path LIKE 'records/%')", fileID, module)
+	rows, err := queryRows(ctx, tx, "SELECT v.version_id,v.object_id FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id WHERE f.file_id=? AND f.module_key=? AND v.revision<f.revision", fileID, module)
 	if err != nil {
 		return err
 	}

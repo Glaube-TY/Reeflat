@@ -8,6 +8,7 @@ import (
 	"regexp"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 )
 
 var sqlIdentifier = regexp.MustCompile("^[a-z_][a-z0-9_]*$")
@@ -108,4 +109,60 @@ func canonicalHash(value any) (string, error) {
 	}
 	hash := sha256.Sum256(encoded)
 	return hex.EncodeToString(hash[:]), nil
+}
+
+const sparseFeature = syncv1.SparseFeature
+
+type storeFeatures = syncv1.RequiredFeatures
+
+const sparseFeatures = syncv1.CurrentFeatures
+
+func (r *Root) sparseTx(ctx context.Context, write bool, run func(*sql.Tx) error) error {
+	return r.sparseTransaction(ctx, write, false, run)
+}
+func (r *Root) sparseTransaction(ctx context.Context, write, replica bool, run func(*sql.Tx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if write {
+		if contract.IsReadOnly(ctx) {
+			return ErrForbidden
+		}
+		if err := r.beginSharedWrite(ctx); err != nil {
+			return err
+		}
+		defer r.sharedWrites.Unlock()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed.Load() || r.generation == nil || !r.generation.Features.Sparse() {
+		return ErrForbidden
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tx, err := r.db["state"].BeginTx(ctx, &sql.TxOptions{ReadOnly: !write})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = r.guardState(ctx, tx); err != nil {
+		return err
+	}
+	if write && !replica {
+		var bound bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_replica)").Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
+			return ErrForbidden
+		}
+	}
+	if err = run(tx); err != nil {
+		return err
+	}
+	if !write {
+		return nil
+	}
+	return r.commitSharedState(tx)
 }

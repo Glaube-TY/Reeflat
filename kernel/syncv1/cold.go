@@ -8,7 +8,7 @@ import (
 	"io"
 )
 
-const ColdMedia = "application/vnd.reeflat.cold-v1"
+const ColdMedia = "application/vnd.reeflat.cold-v1+segments"
 
 type ColdCut struct {
 	Watermark

@@ -233,13 +233,20 @@ func (r *Root) seedSyncCheckpoint(ctx context.Context, tx *sql.Tx, epoch string)
 		domain, kind, _ := strings.Cut(record.EntityType(), ":")
 		key := syncv1.EntityKey{Domain: domain, Type: kind, ID: record.EntityID()}
 		entity := syncv1.Entity{EntityKey: key, Revision: 1, Fields: map[string]syncv1.Field{}}
-		payload := record.Payload()
+		payload := r.recordSyncPayload(record)
 		for name, value := range payload {
 			raw, err := contract.CanonicalJSON(value)
 			if err != nil {
 				return err
 			}
 			entity.Fields[name] = syncv1.Field{Value: raw, Clock: winner}
+		}
+		if key.Type == attachmentCollection && key.Domain != "platform" {
+			ref, err := attachmentBlob(entity.Fields["valuesJson"].Value, key.ID)
+			if err != nil {
+				return err
+			}
+			entity.Blobs = []syncv1.BlobRef{ref}
 		}
 		if record.Operation() == "delete" {
 			entity.Deleted, entity.Tombstone = true, &winner

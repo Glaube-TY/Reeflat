@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -26,10 +27,11 @@ const (
 )
 
 type sparseStorage struct {
-	backup sync.RWMutex
-	gate   sync.RWMutex
-	mu     sync.Mutex
-	active map[string]bool
+	backup   sync.RWMutex
+	gate     sync.RWMutex
+	mu       sync.Mutex
+	active   map[string]bool
+	prefixes map[string]hash.Hash
 }
 type uploadSlot struct {
 	request, path, prefix string
@@ -85,12 +87,8 @@ func (s *SparseReplica) objectAuthority(ctx context.Context, entry v.SparseEnvel
 		return empty, "", err
 	}
 	t := entry.Transaction
-	member := s.members[t.Author]
-	id, err := entry.Verify(s.hello, member.Key)
+	id, _, err := s.verifyEntry(entry)
 	if err != nil {
-		return empty, "", err
-	}
-	if err = member.check(t); err != nil {
 		return empty, "", err
 	}
 	if index < 0 || index >= len(t.Operations) || t.Operations[index].Manifest == nil {
@@ -181,16 +179,42 @@ func (s *SparseReplica) Upload(ctx context.Context, entry v.SparseEnvelope, inde
 	if r.closed.Load() {
 		return 0, ErrConflict
 	}
+	if err = r.sparseTx(ctx, false, func(tx *sql.Tx) error {
+		var bound bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sparse_replica WHERE binding=?)", s.binding).Scan(&bound); err != nil {
+			return err
+		}
+		if !bound {
+			return f.ErrDenied
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
 	if err = r.streamObject(ctx, m, io.Discard); err == nil {
 		return m.Bytes, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
-	slot, err := r.reserveSparse(ctx, entry.Transaction, m, id)
+	return r.writeSparseObject(ctx, entry.Transaction, m, id, offset, src, func() error { return s.authorize(ctx, s.hello) }, false)
+}
+func (r *Root) writeSparseObject(ctx context.Context, t v.SparseTransaction, m f.Manifest, id string, offset int64, src io.Reader, authorize func() error, framed bool) (int64, error) {
+	store := &r.attachments
+	slot, err := r.reserveSparse(ctx, t, m, id)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { store.mu.Lock(); delete(store.active, slot.request); store.mu.Unlock() }()
+	if framed && slot.offset == m.Bytes && slot.prefix == m.SHA256 {
+		if err = r.streamObject(ctx, m, io.Discard); err == nil {
+			return m.Bytes, authorize()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+	}
+	if framed && src == nil {
+		return slot.offset, nil
+	}
 	if err = r.check(slot.path, true); err != nil {
 		return 0, err
 	}
@@ -206,12 +230,31 @@ func (s *SparseReplica) Upload(ctx context.Context, entry v.SparseEnvelope, inde
 	if err = singleLink(file); err != nil {
 		return 0, err
 	}
-	hash := sha256.New()
-	n, err := sparseCopy(ctx, hash, file, slot.offset)
+	var prefix hash.Hash
+	if framed {
+		store.mu.Lock()
+		prefix = store.prefixes[slot.path]
+		delete(store.prefixes, slot.path)
+		store.mu.Unlock()
+	}
+	n := int64(0)
+	if prefix == nil || hex.EncodeToString(prefix.Sum(nil)) != slot.prefix {
+		prefix = sha256.New()
+		n, err = sparseCopy(ctx, prefix, file, slot.offset)
+	} else {
+		info, statErr := file.Stat()
+		if statErr != nil {
+			return 0, statErr
+		}
+		if info.Size() < slot.offset {
+			return 0, ErrIncompatible
+		}
+		n, err = file.Seek(slot.offset, io.SeekStart)
+	}
 	if err != nil {
 		return 0, err
 	}
-	if n != slot.offset || hex.EncodeToString(hash.Sum(nil)) != slot.prefix {
+	if n != slot.offset || hex.EncodeToString(prefix.Sum(nil)) != slot.prefix {
 		return 0, ErrIncompatible
 	}
 	if err = file.Truncate(n); err != nil {
@@ -227,7 +270,7 @@ func (s *SparseReplica) Upload(ctx context.Context, entry v.SparseEnvelope, inde
 		if err := file.Sync(); err != nil {
 			return err
 		}
-		_, err := r.db["runtime"].ExecContext(ctx, "UPDATE sparse_uploads SET received=?,prefix_hash=?,lease=? WHERE request=?", n, hex.EncodeToString(hash.Sum(nil)), time.Now().Add(24*time.Hour).Unix(), slot.request)
+		_, err := r.db["runtime"].ExecContext(ctx, "UPDATE sparse_uploads SET received=?,prefix_hash=?,lease=? WHERE request=?", n, hex.EncodeToString(prefix.Sum(nil)), time.Now().Add(24*time.Hour).Unix(), slot.request)
 		return err
 	}
 	buf := make([]byte, sparseBuffer)
@@ -244,7 +287,7 @@ func (s *SparseReplica) Upload(ctx context.Context, entry v.SparseEnvelope, inde
 			if _, err = file.Write(buf[:size]); err != nil {
 				return n, err
 			}
-			hash.Write(buf[:size])
+			prefix.Write(buf[:size])
 			n += int64(size)
 			pending += int64(size)
 		} else if readErr == nil {
@@ -264,15 +307,39 @@ func (s *SparseReplica) Upload(ctx context.Context, entry v.SparseEnvelope, inde
 		}
 	}
 	if n != m.Bytes {
+		if framed {
+			store.mu.Lock()
+			if store.prefixes == nil || len(store.prefixes) >= 16 {
+				store.prefixes = map[string]hash.Hash{}
+			}
+			store.prefixes[slot.path] = prefix
+			store.mu.Unlock()
+		}
 		return n, io.ErrUnexpectedEOF
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
+	if hex.EncodeToString(prefix.Sum(nil)) != m.SHA256 {
 		if _, err = r.db["runtime"].ExecContext(ctx, "UPDATE sparse_uploads SET received=0,prefix_hash=? WHERE request=?", digest(nil), slot.request); err != nil {
 			return 0, err
 		}
 		return 0, ErrIncompatible
 	}
-	if err = s.authorize(ctx, s.hello); err != nil {
+	if framed {
+		if _, err = file.Seek(0, io.SeekStart); err != nil {
+			return n, err
+		}
+		checked := sha256.New()
+		copied, err := sparseCopy(ctx, checked, file, m.Bytes+1)
+		if err != nil {
+			return n, err
+		}
+		if copied != m.Bytes || hex.EncodeToString(checked.Sum(nil)) != m.SHA256 {
+			if _, err = r.db["runtime"].ExecContext(ctx, "UPDATE sparse_uploads SET received=0,prefix_hash=? WHERE request=?", digest(nil), slot.request); err != nil {
+				return 0, err
+			}
+			return 0, ErrIncompatible
+		}
+	}
+	if err = authorize(); err != nil {
 		return n, err
 	}
 	if err = file.Sync(); err != nil {

@@ -59,8 +59,12 @@ export function readFileWriteTextChunk(requestId, options = {}) {
 export function readFileChunk(fileId, options = {}) { return globalThis.reeflat.readFileChunk(fileId, options); }
 export function readTextFile(fileId, options = {}) { return globalThis.reeflat.readTextFile(fileId, options); }
 export function readBase64File(fileId, options = {}) { return globalThis.reeflat.readBase64File(fileId, options); }
+export function writeAttachmentChunk(request) { return globalThis.reeflat.writeAttachmentChunk(request); }
+export function readAttachmentChunk(request) { return globalThis.reeflat.readAttachmentChunk(request); }
 export function commitRecords(request) { return globalThis.reeflat.commitRecords(request); }
 export function createRecord(typeKey, options) { return globalThis.reeflat.createRecord(typeKey, options); }
+export function patchRecord(typeKey, entityId, options) { return globalThis.reeflat.patchRecord(typeKey, entityId, options); }
+export function readRecordBasis(typeKey, entityId) { return getRecord(typeKey, entityId, {withHeads:true}); }
 export function updateRecord(typeKey, entityId, options) { return globalThis.reeflat.updateRecord(typeKey, entityId, options); }
 export function deleteRecord(typeKey, entityId, options) { return globalThis.reeflat.deleteRecord(typeKey, entityId, options); }
 export function restoreRecord(typeKey, entityId, options) { return globalThis.reeflat.restoreRecord(typeKey, entityId, options); }
@@ -77,6 +81,7 @@ export const openCollection = createCollectionStore((operation, input) => {
     case 'data.list': return listRecords(typeKey, options);
     case 'data.get': return getRecord(typeKey, entityId, options);
     case 'data.create': return createRecord(typeKey, {entityId, ...options});
+    case 'data.patch': return patchRecord(typeKey, entityId, options);
     case 'data.update': return updateRecord(typeKey, entityId, options);
     case 'data.delete': return deleteRecord(typeKey, entityId, options);
     case 'data.restore': return restoreRecord(typeKey, entityId, options);

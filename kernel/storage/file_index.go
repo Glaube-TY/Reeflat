@@ -361,7 +361,7 @@ func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (F
 	if err != nil || observed != source || status != "ready" {
 		return FileSearchPage{}, ErrIndexNotReady
 	}
-	if request.Markdown && (!request.Literal || s.owner != "notes" || s.recordParent != nil) {
+	if request.Markdown && (!request.Literal || s.owner != "notes") {
 		return FileSearchPage{}, ErrForbidden
 	}
 	scope := fileSearchScope{request.Markdown, s.cursorContext, s.owner, source, build, query, limit, request.Literal}

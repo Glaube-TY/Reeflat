@@ -34,6 +34,13 @@ func (peer *PeerSync) blobLocation(ctx context.Context, ref syncv1.BlobRef) (str
 	var size int64
 	err = peer.root.db["state"].QueryRowContext(ctx, "SELECT relative_path,size FROM file_objects WHERE content_hash=? ORDER BY object_id LIMIT 1", ref.SHA256).Scan(&relative, &size)
 	if errors.Is(err, sql.ErrNoRows) {
+		err = peer.root.db["state"].QueryRowContext(ctx, "SELECT bytes FROM sparse_objects WHERE sha256=? LIMIT 1", ref.SHA256).Scan(&size)
+		if err == nil && int64(ref.Bytes) == size {
+			return sparseObjects + "/" + ref.SHA256, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
 		return "", syncpeer.ErrWaiting
 	}
 	if err != nil {
@@ -159,7 +166,7 @@ func (peer *PeerSync) retry(ctx context.Context) error {
 
 func (peer *PeerSync) materialize(ctx context.Context, op syncpeer.Operation) (bool, error) {
 	r := peer.root
-	if !r.projectionAvailable(transactionOwner(op.Unit)) {
+	if !r.canProject(op.Unit) {
 		return false, nil
 	}
 	source := syncv1.Peer{DeviceID: op.Writer, Epoch: peer.binding.Trust.ModeEpoch}

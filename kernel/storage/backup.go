@@ -23,7 +23,7 @@ const backupMetadataPath = "backup_metadata.json"
 const serverKeyPath = "files/.platform/server.key"
 
 type BackupMetadata struct {
-	Features storeFeatures `json:"requiredFeatures,omitempty"`
+	Features storeFeatures `json:"requiredFeatures"`
 
 	Format       int    `json:"format"`
 	BackupID     string `json:"backupId"`
@@ -345,12 +345,9 @@ func (r *Root) prepareBackup(ctx context.Context, targetDir string, openArchive 
 
 // RestoreBackup opens a prepared recovery copy using the original native protector when needed.
 func RestoreBackup(ctx context.Context, backupPath, targetDir string, secrets platform.SecretProtector, plans ...*ModulePlan) (*Root, error) {
-	meta, err := prepareBackupRestore(ctx, backupPath, targetDir, secrets, nil, plans...)
+	_, err := prepareBackupRestore(ctx, backupPath, targetDir, secrets, nil, plans...)
 	if err != nil {
 		return nil, err
-	}
-	if meta.Features.Sparse() {
-		return OpenSparse(targetDir, false, secrets)
 	}
 	return Open(targetDir, false, secrets, plans...)
 }
@@ -388,7 +385,7 @@ func prepareBackupRestoreArchive(ctx context.Context, archive *zip.Reader, targe
 	}
 	var meta BackupMetadata
 	err = json.NewDecoder(io.LimitReader(metaFile, 4096)).Decode(&meta)
-	if err := errors.Join(err, metaFile.Close()); err != nil || meta.Format != 1 || meta.Snapshot != (recovery.record != nil) || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
+	if err := errors.Join(err, metaFile.Close()); err != nil || !meta.Features.Sparse() || meta.Format != 1 || meta.Snapshot != (recovery.record != nil) || !contract.IsID(meta.DataSpaceID) || recovery.record != nil && (recovery.record.Space != meta.DataSpaceID || recovery.record.Created != meta.CreatedAt) {
 		return BackupMetadata{}, errors.Join(ErrIncompatible, err)
 	}
 

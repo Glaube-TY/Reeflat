@@ -146,7 +146,8 @@ export function BrowserPluginView({row,view,locale,visible,size,options,onCardFa
       conflictPending=true;
       try{
        const context=browserPresentation().context;
-       const checked=await hostInvoke<{items:ViewConflictPrompt['items']}>('platform.sync.conflicts.list',{context,surfaceId,target:args});
+       const recordTarget=Object.keys(args).length===2&&typeof args.typeKey==='string'&&typeof args.entityId==='string';
+       const checked=recordTarget?{ok:true as const,result:{items:[]}}:await hostInvoke<{items:ViewConflictPrompt['items']}>('platform.sync.conflicts.list',{context,surfaceId,target:args});
        if(closed||!showing.current)throw Error('view_unavailable');
        if(!checked.ok||!checked.result)reply=checked;
        else reply={ok:true,result:await openBrowserConflictDialog({context,surfaceId,moduleKey:view.moduleKey,language:localeRef.current,target:args,items:checked.result.items},conflictLifetime.signal)};

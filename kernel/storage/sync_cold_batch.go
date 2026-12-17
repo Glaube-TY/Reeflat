@@ -176,7 +176,7 @@ func (r *Root) coldCreation(unit *syncv1.Unit) bool {
 				return false
 			}
 		default:
-			if c.Domain != owner || r.sharedRows[c.Wire()].plan == nil {
+			if c.Domain != owner || c.Type == attachmentCollection || r.sharedRows[c.Wire()].plan == nil {
 				return false
 			}
 		}
@@ -223,7 +223,7 @@ func (r *Root) prepareCreations(ctx context.Context, epoch string, page SyncPage
 		for _, change := range original.Changes {
 			adapter := r.sharedRows[change.Wire()]
 			known := func(name string) bool {
-				return change.Wire() == "platform:managed-file" && name == "body" || slices.ContainsFunc(adapter.columns, func(c rowColumn) bool { return c.field == name })
+				return adapter.plan != nil && name == recordSchemaField || change.Wire() == "platform:managed-file" && name == "body" || slices.ContainsFunc(adapter.columns, func(c rowColumn) bool { return c.field == name })
 			}
 			entity, outcome, err := syncv1.Merge(nil, change, entry.WriterID, time.Now(), known)
 			if err != nil || outcome == "conflict" || outcome == "unchanged" || adapter.table == "" {
@@ -308,6 +308,11 @@ func (r *Root) deriveCreations(ctx context.Context, tx *sql.Tx, epoch string, pr
 				if err := r.installSyncRow(ctx, tx, &rows, r.sharedRows[change.Wire()], change.Entity, false, peer, written, nil); err != nil {
 					return nil, err
 				}
+			}
+		}
+		if rank == 4 && len(rows.order) > 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE sparse_clock SET revision=revision+1"); err != nil {
+				return nil, err
 			}
 		}
 		if err := rows.flush(ctx, tx); err != nil {

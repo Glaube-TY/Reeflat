@@ -157,7 +157,7 @@ func (s *SparseReplica) ReadSegments(ctx context.Context, in io.Reader) (SparseP
 			return empty, f.ErrReuse
 		}
 		seen[entry.Transaction.Request] = true
-		if _, err = entry.Verify(s.hello, s.members[entry.Transaction.Author].Key); err != nil {
+		if _, _, err = s.verifyEntry(entry); err != nil {
 			return empty, err
 		}
 		pack.Checkpoint.Entries = append(pack.Checkpoint.Entries, entry)
@@ -234,7 +234,7 @@ func (s *SparseReplica) FetchIncremental(ctx context.Context, source *SparseRepl
 	}
 	err := source.root.sparseTx(ctx, false, func(tx *sql.Tx) error {
 		for _, entry := range entries {
-			id, err := entry.Verify(source.hello, source.members[entry.Transaction.Author].Key)
+			id, _, err := source.verifyEntry(entry)
 			if err != nil {
 				return err
 			}
@@ -263,12 +263,86 @@ func (s *SparseReplica) fetchEntries(ctx context.Context, source *SparseReplica,
 	if err := s.authorize(ctx, s.hello); err != nil {
 		return 0, err
 	}
+	source.root.attachments.gate.RLock()
+	defer source.root.attachments.gate.RUnlock()
+	return s.fetchObjects(ctx, entries, func(work context.Context, _ string, _ int, m f.Manifest, offset int64) (io.ReadCloser, error) {
+		if err := source.authorize(work, source.hello); err != nil {
+			return nil, err
+		}
+		return source.openSparseRange(m, offset)
+	})
+}
+
+type SparseObjectSource func(context.Context, string, int, f.Manifest, int64) (io.ReadCloser, error)
+
+type sparseRangeReader struct {
+	*io.SectionReader
+	file *os.File
+}
+
+func (reader *sparseRangeReader) Close() error { return reader.file.Close() }
+
+func (s *SparseReplica) OpenSparseObject(ctx context.Context, peer v.SparseHello, transaction string, index int, offset int64) (io.ReadCloser, error) {
+	if err := s.hello.Accept(peer); err != nil {
+		return nil, err
+	}
+	if offset < 0 || !sparseDigest(transaction) {
+		return nil, f.ErrInvalid
+	}
+	s.root.attachments.gate.RLock()
+	defer s.root.attachments.gate.RUnlock()
+	var manifest f.Manifest
+	err := s.root.sparseTx(ctx, false, func(tx *sql.Tx) error {
+		var body []byte
+		if err := tx.QueryRowContext(ctx, "SELECT envelope FROM sparse_journal JOIN sparse_replica ON binding=? WHERE id=? AND pending=0", s.binding, transaction).Scan(&body); err != nil {
+			return err
+		}
+		entry, err := v.DecodeSparse(body)
+		if err != nil {
+			return err
+		}
+		m, id, err := s.objectAuthority(ctx, entry, index)
+		if err != nil {
+			return err
+		}
+		if id != transaction || offset > m.Bytes {
+			return f.ErrInvalid
+		}
+		manifest = m
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.openSparseRange(manifest, offset)
+}
+func (s *SparseReplica) openSparseRange(manifest f.Manifest, offset int64) (io.ReadCloser, error) {
+	file, err := s.root.openSparseFile(sparseObjects+"/"+manifest.SHA256, manifest.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	return &sparseRangeReader{io.NewSectionReader(file, offset, manifest.Bytes-offset), file}, nil
+}
+
+func (s *SparseReplica) FetchSparseObjects(ctx context.Context, pack SparsePack, open SparseObjectSource) (int64, error) {
+	if err := s.verifyPack(pack); err != nil {
+		return 0, err
+	}
+	return s.fetchObjects(ctx, pack.Checkpoint.Entries, open)
+}
+
+func (s *SparseReplica) fetchObjects(ctx context.Context, entries []v.SparseEnvelope, open SparseObjectSource) (int64, error) {
+	if open == nil {
+		return 0, f.ErrInvalid
+	}
+	if err := s.authorize(ctx, s.hello); err != nil {
+		return 0, err
+	}
 	objects, err := s.objects(ctx, entries)
 	if err != nil {
 		return 0, err
 	}
-	source.root.attachments.gate.RLock()
-	defer source.root.attachments.gate.RUnlock()
+
 	var transferred atomic.Int64
 	for start := 0; start < len(objects); start += 2 {
 		batch := objects[start:min(start+2, len(objects))]
@@ -289,19 +363,20 @@ func (s *SparseReplica) fetchEntries(ctx context.Context, source *SparseReplica,
 					return err
 				}
 			}
-			if err = source.authorize(work, source.hello); err != nil {
-				return err
-			}
-			file, err := source.root.openSparseFile(sparseObjects+"/"+m.SHA256, m.Bytes)
+			id, _, err := s.verifyEntry(obj.entry)
 			if err != nil {
 				return err
 			}
-			defer file.Close()
-			reader := io.NewSectionReader(file, offset, m.Bytes-offset)
-			_, err = s.Upload(work, obj.entry, obj.index, offset, reader)
-			n, _ := reader.Seek(0, io.SeekCurrent)
-			transferred.Add(n)
-			return err
+			reader, err := open(work, id, obj.index, m, offset)
+			if err != nil {
+				return err
+			}
+			if reader == nil {
+				return io.ErrUnexpectedEOF
+			}
+			n, err := s.Upload(work, obj.entry, obj.index, offset, reader)
+			transferred.Add(max(n-offset, 0))
+			return errors.Join(err, reader.Close())
 		})
 		if err != nil {
 			return transferred.Load(), err

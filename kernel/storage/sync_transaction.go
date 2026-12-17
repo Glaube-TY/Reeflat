@@ -43,6 +43,13 @@ func transactionOwner(unit syncv1.Unit) string {
 func entityDependencies(unit syncv1.Unit) map[string]bool {
 	keys := map[string]bool{}
 	for _, change := range unit.Changes {
+		if change.Patch != nil {
+			keys[change.Wire()+"/"+change.ID] = false
+			for field := range change.Patch.ReadHeads {
+				keys["op/"+change.Domain+"/field/"+change.ID+"/"+sparseDerivedID(field)] = slices.Contains(change.Patch.Fields, field)
+			}
+			continue
+		}
 		keys[change.Wire()+"/"+change.ID] = change.Op != "upsert" || len(change.Fields) != 0
 	}
 	if clear := unit.WorkspaceClear; clear != nil {
@@ -113,7 +120,29 @@ func (r *Root) prepareTransaction(ctx context.Context, tx *sql.Tx, epoch, writer
 	if err != nil {
 		return err
 	}
-	t := &syncv1.Transaction{SpaceID: space, Epoch: epoch, WriterID: writer, RequestID: request, PublicKey: material.public}
+	var grant string
+	peer, err := readPeerBinding(ctx, tx, r.spaceID)
+	if err != nil {
+		return err
+	}
+	if peer != nil && peer.Trust.ModeEpoch == epoch {
+		grant = peer.Local.Generation
+	} else {
+		decision, err := readSyncDecision(ctx, tx, epoch)
+		if err != nil {
+			return err
+		}
+		grant = decision.MemberGeneration
+		if grant == "" && writer == r.localDeviceID {
+			member, lookup := r.readSyncMember(ctx, r.db["core"], epoch, writer)
+			if lookup == nil {
+				grant = member.Generation
+			} else if lookup != ErrNotFound {
+				return lookup
+			}
+		}
+	}
+	t := &syncv1.Transaction{MemberGeneration: grant, SpaceID: space, Epoch: epoch, WriterID: writer, RequestID: request, PublicKey: material.public}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
 		var head dependencyHead
 		if _, err := graphValue(ctx, tx, headName(epoch, key), &head); err != nil {
@@ -157,6 +186,11 @@ func (r *Root) verifyTransaction(ctx context.Context, space, epoch, writer, requ
 	end()
 	if !valid {
 		return ErrForbidden
+	}
+	for _, change := range unit.Changes {
+		if !validPatchChange(change) || change.Patch != nil && len(unit.Changes) != 1 {
+			return ErrForbidden
+		}
 	}
 	required := entityDependencies(unit)
 	last := ""
@@ -223,8 +257,7 @@ func (r *Root) receiveForProjection(ctx context.Context, tx *sql.Tx, epoch, writ
 	if fileID := mobileHomeFileID(unit); fileID != "" {
 		return r.receiveMobileHome(ctx, tx, record, fileID)
 	}
-	owner := transactionOwner(unit)
-	waiting := !r.projectionAvailable(owner)
+	waiting := !r.canProject(unit)
 	branches := map[string]bool{}
 	var collision string
 	for _, dep := range t.Dependencies {

@@ -620,7 +620,7 @@ func (s *Session) listFileBatch(ctx context.Context, request FileListRequest, bu
 	r := s.root
 	scanning := request.BodyQuery != ""
 	if scanning {
-		if s.owner != "notes" || !s.FileSearchAllowed() || s.recordParent != nil {
+		if s.owner != "notes" || !s.FileSearchAllowed() {
 			return FilePage{}, ErrForbidden
 		}
 		if !request.NewestUpdated || request.Extension != "md" || len(request.BodyQuery) > 1024 || !utf8.ValidString(request.BodyQuery) {

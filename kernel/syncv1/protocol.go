@@ -32,25 +32,27 @@ var fieldPattern = regexp.MustCompile("^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 func ValidDigest(value string) bool { return digestPattern.MatchString(value) }
 
 type SpaceJoinProbe struct {
-	Protocol        int     `json:"protocol"`
-	SpaceID         string  `json:"spaceId"`
-	DeviceID        string  `json:"deviceId"`
-	Platform        string  `json:"platform,omitempty"`
-	Epoch           *string `json:"epoch,omitempty"`
-	Entitlement     string  `json:"entitlement"`
-	Nonce           string  `json:"nonce"`
-	DevicePublicKey string  `json:"devicePublicKey"`
-	DeviceSignature string  `json:"deviceSignature"`
+	RequiredFeatures RequiredFeatures `json:"requiredFeatures"`
+	Protocol         int              `json:"protocol"`
+	SpaceID          string           `json:"spaceId"`
+	DeviceID         string           `json:"deviceId"`
+	Platform         string           `json:"platform,omitempty"`
+	Epoch            *string          `json:"epoch,omitempty"`
+	Entitlement      string           `json:"entitlement"`
+	Nonce            string           `json:"nonce"`
+	DevicePublicKey  string           `json:"devicePublicKey"`
+	DeviceSignature  string           `json:"deviceSignature"`
 }
 
 type SpaceJoinTarget struct {
-	Protocol int    `json:"protocol"`
-	SpaceID  string `json:"spaceId"`
-	Epoch    string `json:"epoch"`
+	RequiredFeatures RequiredFeatures `json:"requiredFeatures"`
+	Protocol         int              `json:"protocol"`
+	SpaceID          string           `json:"spaceId"`
+	Epoch            string           `json:"epoch"`
 }
 
 func (probe SpaceJoinProbe) SigningBytes(serverKey string) ([]byte, error) {
-	if probe.Protocol != CurrentProtocol {
+	if probe.Protocol != CurrentProtocol || !probe.RequiredFeatures.Sparse() {
 		return nil, &ProtocolError{Status: 426, Code: "protocol_version"}
 	}
 	probe.DeviceSignature = ""
@@ -190,7 +192,12 @@ func (key EntityKey) Valid() bool {
 	return contract.PluginKey(key.Domain) && contract.PluginKey(key.Type) && contract.IsID(key.ID)
 }
 
+type RecordPatch struct {
+	ReadHeads map[string]string `json:"readHeads"`
+	Fields    []string          `json:"fields"`
+}
 type Change struct {
+	Patch *RecordPatch `json:"patch,omitempty"`
 	EntityKey
 	Op           string                 `json:"op"`
 	BaseRevision *Sequence              `json:"baseRevision"`
@@ -248,14 +255,15 @@ type Dependency struct {
 }
 
 type Transaction struct {
-	ID           string       `json:"id"`
-	SpaceID      string       `json:"spaceId"`
-	Epoch        string       `json:"epoch"`
-	WriterID     string       `json:"writerId"`
-	RequestID    string       `json:"requestId"`
-	Dependencies []Dependency `json:"dependencies"`
-	PublicKey    []byte       `json:"publicKey"`
-	Signature    []byte       `json:"signature"`
+	MemberGeneration string       `json:"memberGeneration,omitempty"`
+	ID               string       `json:"id"`
+	SpaceID          string       `json:"spaceId"`
+	Epoch            string       `json:"epoch"`
+	WriterID         string       `json:"writerId"`
+	RequestID        string       `json:"requestId"`
+	Dependencies     []Dependency `json:"dependencies"`
+	PublicKey        []byte       `json:"publicKey"`
+	Signature        []byte       `json:"signature"`
 }
 
 type Unit struct {

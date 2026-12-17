@@ -35,7 +35,7 @@ func (s *Session) observeDataIntent(intent *dataIntent) (any, error) {
 	}
 	results := make([]map[string]any, len(intent.commands))
 	for i, command := range intent.commands {
-		plan := s.dataPlan.rows[command.TypeKey]
+		plan := s.recordView(command.TypeKey)
 		if plan == nil {
 			return nil, ErrIncompatible
 		}
@@ -184,14 +184,32 @@ func (s *Session) writeRecords(ctx context.Context, request string, commands []R
 		return nil, false, err
 	}
 	for _, command := range frozen {
+		if command.TypeKey == attachmentCollection && ctx.Value(attachmentIntent{}) != true {
+			return nil, false, ErrForbidden
+		}
 		plan, err := s.writeRecordPlan(command.TypeKey)
 		if err != nil {
 			return nil, false, err
 		}
-		for field := range command.Values {
-			if _, ok := plan.spec.fields[field]; !ok {
-				return nil, false, errors.New("invalid_argument")
+		if plan.open {
+			for key := range s.hiddenFields(command.TypeKey) {
+				if _, exists := command.Values[key]; exists {
+					return nil, false, ErrForbidden
+				}
+				if _, exists := command.ReadHeads[key]; exists {
+					return nil, false, ErrForbidden
+				}
 			}
+			if err := flexibleRecordValues(command.Values); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		if command.Replace {
+			return nil, false, errors.New("invalid_argument")
+		}
+		if _, err := decodeDataValues(plan, command.Values, command.Operation == "create"); err != nil {
+			return nil, false, err
 		}
 	}
 	types := make([]string, len(frozen))
@@ -212,7 +230,7 @@ func (s *Session) writeRecords(ctx context.Context, request string, commands []R
 	if err := s.dataWriteGuard(ctx, r.db["runtime"]); err != nil {
 		return nil, false, err
 	}
-	if err := s.requireRecordIntentStore(ctx, request, true); err != nil {
+	if err := s.registerFields(ctx, frozen); err != nil {
 		return nil, false, err
 	}
 	now := time.Now().UTC().Unix()
@@ -229,6 +247,9 @@ func (s *Session) writeRecords(ctx context.Context, request string, commands []R
 		value, err := s.observeDataIntent(intent)
 		return value, false, err
 	}
+	if err := s.validateCollectionInput(ctx, frozen); err != nil {
+		return nil, false, err
+	}
 	retained, fresh, err := s.protectDataIntent(ctx, intent)
 	if err != nil {
 		return nil, false, err
@@ -241,8 +262,11 @@ func (s *Session) writeRecords(ctx context.Context, request string, commands []R
 		if err != nil {
 			return nil, false, err
 		}
-		value, err := s.observeDataIntent(retained)
-		return value, false, err
+		if !batch || retained.outcome != "unknown" {
+			value, err := s.observeDataIntent(retained)
+			return value, false, err
+		}
+		intent = retained
 	}
 	results, changed, writeErr := s.commitRecordPlan(ctx, intent)
 	if writeErr != nil {
@@ -278,53 +302,16 @@ func (s *Session) writeRecords(ctx context.Context, request string, commands []R
 	return results[0], changed, nil
 }
 
-// Called with the Root write lock. Uncommitted requests in either journal reserve the ID.
-func (s *Session) requireRecordIntentStore(ctx context.Context, request string, typed bool) error {
-	if s.dataPlan == nil {
-		return nil
-	}
-	query := "SELECT EXISTS(SELECT 1 FROM plugin_data_write_intents WHERE request_id=? AND installation_id=? AND module_key=?)"
-	args := []any{request, s.installation, s.owner}
-	if typed {
-		query = "SELECT EXISTS(SELECT 1 FROM plugin_file_write_intents WHERE request_id=? AND installation_id=? AND module_key='platform' AND substr(logical_path,1,length(?))=?)"
-		prefix := s.flexibleRecordPrefix()
-		args = []any{request, s.installation, prefix, prefix}
-	}
-	var found bool
-	if err := s.root.db["runtime"].QueryRowContext(ctx, query, args...).Scan(&found); err != nil {
-		return err
-	}
-	if found {
-		return ErrConflict
-	}
-	return nil
-}
-
 func (s *Session) WriteRecord(ctx context.Context, operation string, request RecordWriteRequest) (any, bool, error) {
-	if !s.hasTypedRecord(request.TypeKey) {
-		return s.writeFlexibleRecord(ctx, operation, request)
-	}
-	if request.Replace {
-		return nil, false, errors.New("invalid_argument")
-	}
 	values := request.Values
 	if (operation == "delete" || operation == "restore") && values == nil {
 		values = map[string]any{}
 	}
-	return s.writeRecords(ctx, request.RequestID, []RecordMutation{{Operation: operation, TypeKey: request.TypeKey, EntityID: request.EntityID, ExpectedRevision: request.ExpectedRevision, Values: values}}, false)
+	return s.writeRecords(ctx, request.RequestID, []RecordMutation{{Replace: request.Replace, ReadHeads: request.ReadHeads, Operation: operation, TypeKey: request.TypeKey, EntityID: request.EntityID, ExpectedRevision: request.ExpectedRevision, Values: values}}, false)
 }
 func (s *Session) CommitRecords(ctx context.Context, request RecordCommitRequest) (any, bool, error) {
 	if len(request.Mutations) == 0 {
 		return nil, false, errors.New("invalid_argument")
-	}
-	typed := s.hasTypedRecord(request.Mutations[0].TypeKey)
-	for _, mutation := range request.Mutations {
-		if s.hasTypedRecord(mutation.TypeKey) != typed || typed && mutation.Replace {
-			return nil, false, errors.New("invalid_argument")
-		}
-	}
-	if !typed {
-		return s.commitFlexibleRecords(ctx, request)
 	}
 	return s.writeRecords(ctx, request.RequestID, request.Mutations, true)
 }
@@ -333,10 +320,6 @@ func (s *Session) PendingRecordWrites(ctx context.Context) ([]string, error) {
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	flexible, err := s.flexibleRecordFiles().pendingFileWritesLocked(ctx)
-	if err != nil || s.dataPlan == nil {
-		return flexible, err
-	}
 	if err := s.dataIntentGuard(ctx, r.db["runtime"]); err != nil {
 		return nil, err
 	}
@@ -358,15 +341,12 @@ func (s *Session) PendingRecordWrites(ctx context.Context) ([]string, error) {
 	if err := s.dataIntentGuard(ctx, s.root.db["runtime"]); err != nil {
 		return nil, err
 	}
-	return append(ids, flexible...), nil
+	return ids, nil
 }
 func (s *Session) RecordWriteOutcome(ctx context.Context, request string) (map[string]any, error) {
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s.dataPlan == nil {
-		return s.flexibleRecordOutcomeLocked(ctx, request)
-	}
 	if err := s.dataIntentGuard(ctx, s.root.db["runtime"]); err != nil {
 		return nil, err
 	}
@@ -381,7 +361,7 @@ func (s *Session) RecordWriteOutcome(ctx context.Context, request string) (map[s
 		return nil, err
 	}
 	if intent == nil || intent.installation != s.installation || intent.module != s.owner {
-		return s.flexibleRecordOutcomeLocked(ctx, request)
+		return nil, nil
 	}
 	intent, err = s.verifiedDataIntent(ctx, intent)
 	if err != nil {
@@ -420,15 +400,6 @@ func (s *Session) RecordWriteOutcome(ctx context.Context, request string) (map[s
 	return report, nil
 }
 func (s *Session) ForgetRecordWrite(ctx context.Context, request string) error {
-	if s.dataPlan != nil {
-		if err := s.forgetTypedRecordWrite(ctx, request); !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
-	return s.forgetFlexibleRecordWrite(ctx, request)
-}
-
-func (s *Session) forgetTypedRecordWrite(ctx context.Context, request string) error {
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()

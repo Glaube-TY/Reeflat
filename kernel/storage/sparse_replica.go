@@ -17,6 +17,8 @@ import (
 
 type SparseReplica struct {
 	root      *Root
+	previous  *SparseReplica
+	sealed    map[string]bool
 	hello     v.SparseHello
 	members   map[string]SparseMember
 	binding   string
@@ -36,7 +38,7 @@ type SparseOutcome struct {
 	Proof     string
 }
 
-func (r *Root) BindSparse(ctx context.Context, hello v.SparseHello, members map[string]SparseMember, authorize func(context.Context, v.SparseHello) error) (*SparseReplica, error) {
+func (r *Root) sparsePolicy(ctx context.Context, hello v.SparseHello, members map[string]SparseMember, authorize func(context.Context, v.SparseHello) error, seals []SparseSeal) (*SparseReplica, error) {
 	if err := hello.Accept(hello); err != nil {
 		return nil, err
 	}
@@ -72,7 +74,32 @@ func (r *Root) BindSparse(ctx context.Context, hello v.SparseHello, members map[
 	if err != nil {
 		return nil, err
 	}
-	replica := &SparseReplica{r, hello, members, binding, authorize}
+	replica := &SparseReplica{root: r, hello: hello, members: members, binding: binding, authorize: authorize}
+	if err = replica.attachHistory(ctx, seals); err != nil {
+		return nil, err
+	}
+	return replica, nil
+}
+func (r *Root) BindSparse(ctx context.Context, hello v.SparseHello, members map[string]SparseMember, authorize func(context.Context, v.SparseHello) error, seals ...SparseSeal) (*SparseReplica, error) {
+	if len(seals) > 64 {
+		return nil, f.ErrDenied
+	}
+	replica, err := r.sparsePolicy(ctx, hello, members, authorize, seals)
+	if err != nil {
+		return nil, err
+	}
+	return replica.bind(ctx, seals)
+}
+func (replica *SparseReplica) bind(ctx context.Context, seals []SparseSeal) (*SparseReplica, error) {
+	r, binding, authorize, hello := replica.root, replica.binding, replica.authorize, replica.hello
+	if len(seals) > 0 {
+		r.attachments.gate.Lock()
+		defer r.attachments.gate.Unlock()
+		if err := replica.verifyObjects(ctx, seals[len(seals)-1].Cut.Checkpoint.Entries); err != nil {
+			return nil, err
+		}
+	}
+	var err error
 	err = r.sparseTransaction(ctx, true, true, func(tx *sql.Tx) error {
 		if err := authorize(ctx, hello); err != nil {
 			return err
@@ -80,6 +107,11 @@ func (r *Root) BindSparse(ctx context.Context, hello v.SparseHello, members map[
 		var stored string
 		err := tx.QueryRowContext(ctx, "SELECT binding FROM sparse_replica").Scan(&stored)
 		if err == nil {
+			if replica.previous != nil && stored == replica.previous.binding && len(seals) > 0 {
+				cut := seals[len(seals)-1].Cut.Checkpoint
+
+				return replica.advance(ctx, tx, cut)
+			}
 			if stored != binding {
 				return f.ErrDenied
 			}
@@ -88,12 +120,19 @@ func (r *Root) BindSparse(ctx context.Context, hello v.SparseHello, members map[
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, "INSERT INTO sparse_replica SELECT 1,?,0,'' FROM sparse_clock WHERE revision=0", binding)
+		initial := binding
+		if len(seals) > 0 {
+			initial = replica.previous.binding
+		}
+		result, err := tx.ExecContext(ctx, "INSERT INTO sparse_replica SELECT 1,?,0,'' FROM sparse_clock WHERE NOT EXISTS(SELECT 1 FROM sparse_ids WHERE source NOT IN (SELECT source FROM record_collections))", initial)
 		if err != nil {
 			return err
 		}
 		if n, err := result.RowsAffected(); n != 1 || err != nil {
 			return errors.Join(f.ErrConflict, err)
+		}
+		if len(seals) > 0 {
+			return replica.advance(ctx, tx, seals[len(seals)-1].Cut.Checkpoint)
 		}
 		return nil
 	})
@@ -130,16 +169,14 @@ func (s *SparseReplica) load(ctx context.Context, tx *sql.Tx) ([]v.SparseEnvelop
 func (s *SparseReplica) graph(ctx context.Context, entries []v.SparseEnvelope) (sparseGraph, map[string]*sparseEvent, error) {
 	waiting := map[string]*sparseEvent{}
 	requests := map[string]string{}
+	authors := map[string]SparseMember{}
 	for _, entry := range entries {
 		t := entry.Transaction
-		member := s.members[t.Author]
-		id, err := entry.Verify(s.hello, member.Key)
+		id, member, err := s.verifyEntry(entry)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err = member.check(t); err != nil {
-			return nil, nil, err
-		}
+		authors[id] = member
 		if prev := requests[t.Request]; prev != "" && prev != id {
 			return nil, nil, f.ErrReuse
 		}
@@ -163,9 +200,16 @@ func (s *SparseReplica) graph(ctx context.Context, entries []v.SparseEnvelope) (
 			if err != nil {
 				return nil, nil, err
 			}
+			if t.Authorization == s.hello.Authorization {
+				for sealed := range s.sealed {
+					if !seen[sealed] {
+						return nil, nil, f.ErrParent
+					}
+				}
+			}
 			prior.isolate()
 			e.past = seen
-			deps, err := e.derive(prior, s.members[t.Author])
+			deps, err := e.derive(prior, authors[id])
 			if err != nil {
 				return nil, nil, err
 			}
@@ -195,7 +239,7 @@ func (s *SparseReplica) graph(ctx context.Context, entries []v.SparseEnvelope) (
 
 func sparseExportHash(ctx context.Context, tx *sql.Tx) (string, error) {
 	hash := sha256.New()
-	if err := sparseExportWriter(ctx, hash, nil, nil)(tx); err != nil {
+	if err := sparseExportWriter(ctx, hash, nil, nil, true)(tx); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -327,7 +371,7 @@ func (s *SparseReplica) accept(ctx context.Context, peer v.SparseHello, entries 
 			outcome.Status = "pending"
 			outcome.Missing = slices.Sorted(maps.Keys(missing))
 			for _, entry := range entries {
-				id, err := entry.Verify(s.hello, s.members[entry.Transaction.Author].Key)
+				id, _, err := s.verifyEntry(entry)
 				if err != nil {
 					return err
 				}
@@ -352,7 +396,7 @@ func (s *SparseReplica) accept(ctx context.Context, peer v.SparseHello, entries 
 			outcome.Status = "duplicate"
 		}
 		if len(g) != outcome.Watermark {
-			proof, conflicted, err := g.project(ctx, tx)
+			proof, conflicted, err := g.project(ctx, tx, outcome.Watermark)
 			if err != nil {
 				return err
 			}
@@ -365,17 +409,8 @@ func (s *SparseReplica) accept(ctx context.Context, peer v.SparseHello, entries 
 		if end != nil && (end.Watermark != outcome.Watermark || end.Proof != outcome.Proof) {
 			return f.ErrConflict
 		}
-		if _, err = tx.ExecContext(ctx, "DELETE FROM sparse_journal"); err != nil {
+		if err = storeSparseJournal(ctx, tx, g, pending); err != nil {
 			return err
-		}
-		for _, e := range append(g, slices.Collect(maps.Values(pending))...) {
-			raw, err := sparseBody(e.SparseEnvelope)
-			if err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_journal VALUES(?,?,?,?,?)", e.id, e.Transaction.Request, raw, pending[e.id] != nil, e.blocked); err != nil {
-				return err
-			}
 		}
 		if end != nil {
 			actual, err := sparseExportHash(ctx, tx)
@@ -396,4 +431,19 @@ func (s *SparseReplica) accept(ctx context.Context, peer v.SparseHello, entries 
 		return SparseOutcome{}, err
 	}
 	return outcome, nil
+}
+func storeSparseJournal(ctx context.Context, tx *sql.Tx, g sparseGraph, pending map[string]*sparseEvent) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sparse_journal"); err != nil {
+		return err
+	}
+	for _, e := range append(g, slices.Collect(maps.Values(pending))...) {
+		raw, err := sparseBody(e.SparseEnvelope)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO sparse_journal VALUES(?,?,?,?,?)", e.id, e.Transaction.Request, raw, pending[e.id] != nil, e.blocked); err != nil {
+			return err
+		}
+	}
+	return nil
 }

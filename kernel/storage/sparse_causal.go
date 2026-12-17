@@ -29,7 +29,11 @@ type sparseEvent struct {
 type sparseGraph []*sparseEvent
 
 func (e *sparseEvent) head(i int) string {
-	h := digest([]byte(fmt.Sprintf("%s/%d", e.id, i)))
+	return sparseDerivedID(fmt.Sprintf("%s/%d", e.id, i))
+}
+
+func sparseDerivedID(identity string) string {
+	h := digest([]byte(identity))
 	return h[:8] + "-" + h[8:12] + "-7" + h[13:16] + "-8" + h[17:20] + "-" + h[20:32]
 }
 func (g sparseGraph) tips() []string {

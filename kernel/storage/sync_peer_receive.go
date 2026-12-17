@@ -41,6 +41,9 @@ func (peer *PeerSync) prepare(ctx context.Context, request string, units []syncp
 	for index := range units {
 		mutation := &units[index]
 		if mutation.Unit.Transaction != nil {
+			if mutation.Unit.Transaction.MemberGeneration != peer.binding.Local.Generation {
+				return nil, syncpeer.ErrDenied
+			}
 			continue
 		}
 		if err := peer.commit(ctx, func(tx *sql.Tx) error {
@@ -144,6 +147,15 @@ func (peer *PeerSync) receive(ctx context.Context, wire []byte, now time.Time, l
 	})
 	if err != nil {
 		return err
+	}
+	member, err := peer.member(ctx, sealed.Writer)
+	if err != nil {
+		return err
+	}
+	for _, mutation := range sealed.Units {
+		if mutation.Unit.Transaction == nil || mutation.Unit.Transaction.MemberGeneration != member.Generation {
+			return syncpeer.ErrDenied
+		}
 	}
 	stream := sealed.StreamID
 	var head PeerHead

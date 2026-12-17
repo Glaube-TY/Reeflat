@@ -66,7 +66,7 @@ func (r *Root) verifyGenerationFormat() error {
 }
 
 type storeGeneration struct {
-	Features storeFeatures `json:"requiredFeatures,omitempty"`
+	Features storeFeatures `json:"requiredFeatures"`
 
 	Format      string `json:"format"`
 	Version     int    `json:"formatVersion"`
@@ -94,7 +94,7 @@ func newGeneration() (*storeGeneration, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &storeGeneration{Format: rootFormat, Version: currentFormat, Generation: id, Group: group}, nil
+	return &storeGeneration{Features: sparseFeatures, Format: rootFormat, Version: currentFormat, Generation: id, Group: group}, nil
 }
 
 func (r *Root) storeDirectory() string {
@@ -178,7 +178,7 @@ func (r *Root) chooseGeneration(source []byte) error {
 	if err := json.Unmarshal(source, &manifest); err != nil {
 		return ErrIncompatible
 	}
-	if manifest.Format != rootFormat || manifest.Version != currentFormat {
+	if manifest.Format != rootFormat || manifest.Version != currentFormat || !manifest.Features.Sparse() {
 		return ErrUnsupportedFormat
 	}
 	g := manifest.storeGeneration
@@ -205,11 +205,6 @@ func (r *Root) chooseGeneration(source []byte) error {
 	}
 	if r.generation != nil {
 		return nil
-	}
-	if g.Features.Sparse() {
-		if err := r.useSparseSchema(); err != nil {
-			return err
-		}
 	}
 	r.generation = &g
 	return nil

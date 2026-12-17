@@ -101,7 +101,9 @@ func (s *SparseReplica) Import(ctx context.Context, stage *Root, cut, tail Spars
 	if err != nil {
 		return empty, err
 	}
-	isolated, err := stage.BindSparse(ctx, s.hello, s.members, s.authorize)
+	clone := *s
+	clone.root = stage
+	isolated, err := clone.bind(ctx, nil)
 	if err != nil {
 		return empty, err
 	}

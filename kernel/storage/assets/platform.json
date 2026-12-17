@@ -25,7 +25,8 @@
         "CREATE TRIGGER sync_pairing_intent_immutable_delete BEFORE DELETE ON app_settings WHEN OLD.scope LIKE 'sync-pairing:%' BEGIN SELECT RAISE(ABORT,'Immutable sync pairing intent'); END",
         "CREATE TABLE local_device_identity (singleton_key TEXT PRIMARY KEY CHECK(singleton_key='local'),data_space_id TEXT NOT NULL,device_id TEXT NOT NULL,created_at INTEGER NOT NULL,signing_public_key BLOB,signing_protector TEXT,signing_secret BLOB)",
         "CREATE TRIGGER local_device_identity_fixed BEFORE UPDATE ON local_device_identity WHEN old.singleton_key<>new.singleton_key OR old.data_space_id<>new.data_space_id OR old.device_id<>new.device_id OR old.created_at<>new.created_at OR old.signing_public_key IS NOT NULL BEGIN SELECT RAISE(ABORT,'immutable_identity'); END",
-        "CREATE TRIGGER local_device_identity_no_delete BEFORE DELETE ON local_device_identity BEGIN SELECT RAISE(ABORT,'immutable_identity'); END"
+        "CREATE TRIGGER local_device_identity_no_delete BEFORE DELETE ON local_device_identity BEGIN SELECT RAISE(ABORT,'immutable_identity'); END",
+        "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT"
       ],
       "description": {
         "master": [
@@ -93,6 +94,12 @@
             "name": "resource_library_bindings",
             "sql": "CREATE TABLE \"resource_library_bindings\" (\"library_id\" TEXT NOT NULL, \"device_id\" TEXT NOT NULL, \"binding_kind\" TEXT NOT NULL, \"root_location\" TEXT NOT NULL, \"display_name\" TEXT NULL, \"updated_at\" INTEGER NOT NULL, PRIMARY KEY (\"library_id\", \"device_id\"))",
             "tbl_name": "resource_library_bindings",
+            "type": "table"
+          },
+          {
+            "name": "store_generation",
+            "sql": "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT",
+            "tbl_name": "store_generation",
             "type": "table"
           },
           {
@@ -1056,12 +1063,130 @@
                 "unique": 1
               }
             ]
+          },
+          "store_generation": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "role",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "space_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "device_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "generation",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "store_group_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "core_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "state_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "committed",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "role",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_store_generation_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
           }
         }
       }
     },
     "state": {
       "statements": [
+        "CREATE TABLE sparse_groups(entity TEXT NOT NULL,field TEXT NOT NULL,group_id TEXT NOT NULL,PRIMARY KEY(entity,field)) STRICT",
+        "CREATE TABLE sparse_replica(singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,watermark INTEGER NOT NULL,proof TEXT NOT NULL) STRICT",
+        "CREATE TABLE sparse_journal(id TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE,envelope TEXT NOT NULL,pending INTEGER NOT NULL CHECK(pending IN (0,1)),isolation TEXT NOT NULL) STRICT",
+        "CREATE TABLE sparse_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,catalog TEXT NOT NULL) STRICT",
+        "INSERT INTO sparse_clock VALUES(1,0,'')",
+        "CREATE TABLE sparse_editions(id TEXT PRIMARY KEY,version INTEGER NOT NULL UNIQUE) STRICT",
+        "CREATE TABLE sparse_ids(id TEXT PRIMARY KEY,kind TEXT NOT NULL,source TEXT NOT NULL,parent TEXT NOT NULL,created_by TEXT NOT NULL) STRICT",
+        "CREATE TABLE sparse_catalog(id TEXT PRIMARY KEY REFERENCES sparse_ids,body TEXT NOT NULL CHECK(json_valid(body)),version INTEGER NOT NULL) STRICT",
+        "CREATE TABLE sparse_descriptions(id TEXT NOT NULL REFERENCES sparse_ids,version INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(id,version)) STRICT",
+        "CREATE TABLE sparse_records(entity_id TEXT PRIMARY KEY REFERENCES sparse_ids,collection TEXT NOT NULL REFERENCES sparse_catalog,deleted INTEGER NOT NULL CHECK(deleted IN (0,1)),business_time TEXT NOT NULL,created_at INTEGER NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),updated_at INTEGER,deleted_at INTEGER,payload TEXT NOT NULL CHECK(json_valid(payload))) STRICT",
+        "CREATE INDEX sparse_timeline ON sparse_records(collection,deleted,business_time,created_at,entity_id)",
+        "CREATE INDEX sparse_collection ON sparse_records(collection,deleted,entity_id)",
+        "CREATE TABLE sparse_items(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,element TEXT NOT NULL REFERENCES sparse_ids,position INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,position),UNIQUE(element)) STRICT",
+        "CREATE TABLE sparse_claims(field TEXT NOT NULL REFERENCES sparse_catalog,normalized TEXT NOT NULL,entity TEXT NOT NULL REFERENCES sparse_records,PRIMARY KEY(field,normalized),UNIQUE(entity,field)) STRICT",
+        "CREATE TABLE sparse_links(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,target TEXT NOT NULL REFERENCES sparse_records,PRIMARY KEY(entity,field,target)) STRICT",
+        "CREATE INDEX sparse_inbound ON sparse_links(target)",
+        "CREATE TABLE sparse_history(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,revision INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,revision)) STRICT",
+        "CREATE TABLE sparse_conflicts(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,head TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,head)) STRICT",
+        "CREATE TABLE sparse_receipts(request TEXT PRIMARY KEY,digest TEXT NOT NULL,entity TEXT NOT NULL,revision INTEGER NOT NULL) STRICT",
+        "CREATE TABLE sparse_objects(object_id TEXT PRIMARY KEY REFERENCES sparse_ids,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND 67108864),layout TEXT NOT NULL) STRICT",
+        "CREATE TABLE sparse_attachments(version_id TEXT PRIMARY KEY REFERENCES sparse_ids,attachment TEXT NOT NULL REFERENCES sparse_ids,object_id TEXT NOT NULL REFERENCES sparse_objects,predecessor TEXT REFERENCES sparse_attachments,name TEXT NOT NULL,mime TEXT NOT NULL,deleted INTEGER NOT NULL CHECK(deleted IN (0,1))) STRICT",
+        "CREATE TABLE sparse_assets(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,version_id TEXT NOT NULL REFERENCES sparse_attachments,PRIMARY KEY(entity,field,version_id)) STRICT",
         "CREATE TABLE \"state_metadata\" (\"metadata_key\" TEXT NOT NULL, \"database_id\" TEXT NOT NULL, \"shared_state_schema_version\" INTEGER NOT NULL, \"created_at\" INTEGER NOT NULL, \"updated_at\" INTEGER NOT NULL, PRIMARY KEY (\"metadata_key\"), CHECK(metadata_key='state' AND shared_state_schema_version=1))",
         "CREATE TABLE \"workspaces\" (\"workspace_id\" TEXT NOT NULL, \"name\" TEXT NOT NULL, \"icon_key\" TEXT NULL, \"sort_order\" INTEGER NOT NULL DEFAULT 0, \"created_at\" INTEGER NOT NULL, \"updated_at\" INTEGER NOT NULL, \"deleted_at\" INTEGER NULL, PRIMARY KEY (\"workspace_id\"))",
         "CREATE TABLE \"workspace_panels\" (\"panel_id\" TEXT NOT NULL, \"workspace_id\" TEXT NOT NULL, \"module_key\" TEXT NOT NULL, \"view_key\" TEXT NOT NULL, \"created_at\" INTEGER NOT NULL, \"updated_at\" INTEGER NOT NULL, \"deleted_at\" INTEGER NULL, PRIMARY KEY (\"panel_id\"), FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id))",
@@ -1094,7 +1219,14 @@
         "CREATE TABLE hub_sync_log (server_seq INTEGER PRIMARY KEY CHECK(server_seq>0),writer_id TEXT NOT NULL,request_id TEXT NOT NULL,body BLOB NOT NULL,published INTEGER NOT NULL CHECK(published IN (0,1)),created_at INTEGER NOT NULL,UNIQUE(writer_id,request_id))",
         "CREATE INDEX hub_sync_pending_publication ON hub_sync_log(server_seq) WHERE published=0",
         "CREATE TABLE hub_sync_receipts (writer_id TEXT NOT NULL,request_id TEXT NOT NULL,body_sha256 TEXT NOT NULL,result BLOB NOT NULL,server_seq INTEGER CHECK(server_seq>0),PRIMARY KEY(writer_id,request_id))",
-        "CREATE TABLE hub_sync_checkpoint (checkpoint_seq INTEGER NOT NULL CHECK(checkpoint_seq>=0),domain TEXT NOT NULL,type TEXT NOT NULL,entity_id TEXT NOT NULL,body BLOB NOT NULL,replaced_at INTEGER,PRIMARY KEY(checkpoint_seq,domain,type,entity_id))"
+        "CREATE TABLE hub_sync_checkpoint (checkpoint_seq INTEGER NOT NULL CHECK(checkpoint_seq>=0),domain TEXT NOT NULL,type TEXT NOT NULL,entity_id TEXT NOT NULL,body BLOB NOT NULL,replaced_at INTEGER,PRIMARY KEY(checkpoint_seq,domain,type,entity_id))",
+        "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT",
+        "CREATE TABLE record_collections (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, source TEXT NOT NULL, collection TEXT NOT NULL UNIQUE REFERENCES sparse_catalog(id), declaration TEXT NOT NULL CHECK(json_valid(declaration)),\n PRIMARY KEY(plugin_key,type_key)\n ) STRICT",
+        "CREATE TABLE plugin_metadata (\n plugin_key TEXT NOT NULL, setting_key TEXT NOT NULL, value TEXT NOT NULL,\n PRIMARY KEY(plugin_key,setting_key)\n ) STRICT",
+        "CREATE VIEW plugin_records AS SELECT r.entity_id,c.plugin_key,c.type_key,r.revision,r.created_at,r.updated_at,r.deleted_at,r.payload FROM sparse_records r JOIN record_collections c ON r.collection=c.collection",
+        "CREATE TRIGGER record_owner_immutable BEFORE UPDATE ON sparse_records WHEN NEW.entity_id<>OLD.entity_id OR NEW.collection<>OLD.collection OR NEW.created_at<>OLD.created_at BEGIN SELECT RAISE(ABORT,'Record identity is immutable'); END",
+        "CREATE TABLE plugin_unique_keys (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL,\n key_index INTEGER NOT NULL, key_value TEXT NOT NULL,\n PRIMARY KEY(plugin_key,type_key,key_index,key_value),\n UNIQUE(entity_id,key_index),\n FOREIGN KEY(entity_id) REFERENCES sparse_records(entity_id), FOREIGN KEY(entity_id,plugin_key,type_key) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED\n ) STRICT",
+        "CREATE TABLE plugin_record_references (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL, field_key TEXT NOT NULL,\n target_type TEXT NOT NULL, target_id TEXT NOT NULL,\n PRIMARY KEY(entity_id,field_key),\n FOREIGN KEY(entity_id) REFERENCES sparse_records(entity_id), FOREIGN KEY(entity_id,plugin_key,type_key) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED,\n FOREIGN KEY(target_id) REFERENCES sparse_records(entity_id) DEFERRABLE INITIALLY DEFERRED, FOREIGN KEY(target_id,plugin_key,target_type) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED\n ) STRICT"
       ],
       "description": {
         "master": [
@@ -1120,6 +1252,24 @@
             "name": "managed_files_path",
             "sql": "CREATE UNIQUE INDEX managed_files_path ON managed_files(module_key,(CASE WHEN logical_path='' THEN file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END ELSE logical_path END) COLLATE NOCASE)",
             "tbl_name": "managed_files",
+            "type": "index"
+          },
+          {
+            "name": "sparse_collection",
+            "sql": "CREATE INDEX sparse_collection ON sparse_records(collection,deleted,entity_id)",
+            "tbl_name": "sparse_records",
+            "type": "index"
+          },
+          {
+            "name": "sparse_inbound",
+            "sql": "CREATE INDEX sparse_inbound ON sparse_links(target)",
+            "tbl_name": "sparse_links",
+            "type": "index"
+          },
+          {
+            "name": "sparse_timeline",
+            "sql": "CREATE INDEX sparse_timeline ON sparse_records(collection,deleted,business_time,created_at,entity_id)",
+            "tbl_name": "sparse_records",
             "type": "index"
           },
           {
@@ -1195,15 +1345,153 @@
             "type": "table"
           },
           {
+            "name": "plugin_metadata",
+            "sql": "CREATE TABLE plugin_metadata (\n plugin_key TEXT NOT NULL, setting_key TEXT NOT NULL, value TEXT NOT NULL,\n PRIMARY KEY(plugin_key,setting_key)\n ) STRICT",
+            "tbl_name": "plugin_metadata",
+            "type": "table"
+          },
+          {
+            "name": "plugin_record_references",
+            "sql": "CREATE TABLE plugin_record_references (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL, field_key TEXT NOT NULL,\n target_type TEXT NOT NULL, target_id TEXT NOT NULL,\n PRIMARY KEY(entity_id,field_key),\n FOREIGN KEY(entity_id) REFERENCES sparse_records(entity_id), FOREIGN KEY(entity_id,plugin_key,type_key) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED,\n FOREIGN KEY(target_id) REFERENCES sparse_records(entity_id) DEFERRABLE INITIALLY DEFERRED, FOREIGN KEY(target_id,plugin_key,target_type) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED\n ) STRICT",
+            "tbl_name": "plugin_record_references",
+            "type": "table"
+          },
+          {
+            "name": "plugin_unique_keys",
+            "sql": "CREATE TABLE plugin_unique_keys (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, entity_id TEXT NOT NULL,\n key_index INTEGER NOT NULL, key_value TEXT NOT NULL,\n PRIMARY KEY(plugin_key,type_key,key_index,key_value),\n UNIQUE(entity_id,key_index),\n FOREIGN KEY(entity_id) REFERENCES sparse_records(entity_id), FOREIGN KEY(entity_id,plugin_key,type_key) REFERENCES entity_ownerships(entity_id,owner_domain_key,entity_type_key) DEFERRABLE INITIALLY DEFERRED\n ) STRICT",
+            "tbl_name": "plugin_unique_keys",
+            "type": "table"
+          },
+          {
+            "name": "record_collections",
+            "sql": "CREATE TABLE record_collections (\n plugin_key TEXT NOT NULL, type_key TEXT NOT NULL, source TEXT NOT NULL, collection TEXT NOT NULL UNIQUE REFERENCES sparse_catalog(id), declaration TEXT NOT NULL CHECK(json_valid(declaration)),\n PRIMARY KEY(plugin_key,type_key)\n ) STRICT",
+            "tbl_name": "record_collections",
+            "type": "table"
+          },
+          {
             "name": "shared_state_schema_identity",
             "sql": "CREATE TABLE \"shared_state_schema_identity\" (\"singleton_key\" TEXT NOT NULL, \"schema_shape_fingerprint\" TEXT NOT NULL, \"module_descriptions_json\" TEXT NOT NULL, PRIMARY KEY (\"singleton_key\"), CHECK(singleton_key='shared-state'), CHECK(length(schema_shape_fingerprint)=64 AND schema_shape_fingerprint NOT GLOB '*[^0-9a-f]*'), CHECK(length(CAST(module_descriptions_json AS BLOB))<=131072), CHECK(json_valid(module_descriptions_json) AND json_type(module_descriptions_json)='object'))",
             "tbl_name": "shared_state_schema_identity",
             "type": "table"
           },
           {
+            "name": "sparse_assets",
+            "sql": "CREATE TABLE sparse_assets(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,version_id TEXT NOT NULL REFERENCES sparse_attachments,PRIMARY KEY(entity,field,version_id)) STRICT",
+            "tbl_name": "sparse_assets",
+            "type": "table"
+          },
+          {
+            "name": "sparse_attachments",
+            "sql": "CREATE TABLE sparse_attachments(version_id TEXT PRIMARY KEY REFERENCES sparse_ids,attachment TEXT NOT NULL REFERENCES sparse_ids,object_id TEXT NOT NULL REFERENCES sparse_objects,predecessor TEXT REFERENCES sparse_attachments,name TEXT NOT NULL,mime TEXT NOT NULL,deleted INTEGER NOT NULL CHECK(deleted IN (0,1))) STRICT",
+            "tbl_name": "sparse_attachments",
+            "type": "table"
+          },
+          {
+            "name": "sparse_catalog",
+            "sql": "CREATE TABLE sparse_catalog(id TEXT PRIMARY KEY REFERENCES sparse_ids,body TEXT NOT NULL CHECK(json_valid(body)),version INTEGER NOT NULL) STRICT",
+            "tbl_name": "sparse_catalog",
+            "type": "table"
+          },
+          {
+            "name": "sparse_claims",
+            "sql": "CREATE TABLE sparse_claims(field TEXT NOT NULL REFERENCES sparse_catalog,normalized TEXT NOT NULL,entity TEXT NOT NULL REFERENCES sparse_records,PRIMARY KEY(field,normalized),UNIQUE(entity,field)) STRICT",
+            "tbl_name": "sparse_claims",
+            "type": "table"
+          },
+          {
+            "name": "sparse_clock",
+            "sql": "CREATE TABLE sparse_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,catalog TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_clock",
+            "type": "table"
+          },
+          {
+            "name": "sparse_conflicts",
+            "sql": "CREATE TABLE sparse_conflicts(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,head TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,head)) STRICT",
+            "tbl_name": "sparse_conflicts",
+            "type": "table"
+          },
+          {
+            "name": "sparse_descriptions",
+            "sql": "CREATE TABLE sparse_descriptions(id TEXT NOT NULL REFERENCES sparse_ids,version INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(id,version)) STRICT",
+            "tbl_name": "sparse_descriptions",
+            "type": "table"
+          },
+          {
+            "name": "sparse_editions",
+            "sql": "CREATE TABLE sparse_editions(id TEXT PRIMARY KEY,version INTEGER NOT NULL UNIQUE) STRICT",
+            "tbl_name": "sparse_editions",
+            "type": "table"
+          },
+          {
+            "name": "sparse_groups",
+            "sql": "CREATE TABLE sparse_groups(entity TEXT NOT NULL,field TEXT NOT NULL,group_id TEXT NOT NULL,PRIMARY KEY(entity,field)) STRICT",
+            "tbl_name": "sparse_groups",
+            "type": "table"
+          },
+          {
+            "name": "sparse_history",
+            "sql": "CREATE TABLE sparse_history(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,revision INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,revision)) STRICT",
+            "tbl_name": "sparse_history",
+            "type": "table"
+          },
+          {
+            "name": "sparse_ids",
+            "sql": "CREATE TABLE sparse_ids(id TEXT PRIMARY KEY,kind TEXT NOT NULL,source TEXT NOT NULL,parent TEXT NOT NULL,created_by TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_ids",
+            "type": "table"
+          },
+          {
+            "name": "sparse_items",
+            "sql": "CREATE TABLE sparse_items(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,element TEXT NOT NULL REFERENCES sparse_ids,position INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(entity,field,position),UNIQUE(element)) STRICT",
+            "tbl_name": "sparse_items",
+            "type": "table"
+          },
+          {
+            "name": "sparse_journal",
+            "sql": "CREATE TABLE sparse_journal(id TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE,envelope TEXT NOT NULL,pending INTEGER NOT NULL CHECK(pending IN (0,1)),isolation TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_journal",
+            "type": "table"
+          },
+          {
+            "name": "sparse_links",
+            "sql": "CREATE TABLE sparse_links(entity TEXT NOT NULL REFERENCES sparse_records,field TEXT NOT NULL REFERENCES sparse_catalog,target TEXT NOT NULL REFERENCES sparse_records,PRIMARY KEY(entity,field,target)) STRICT",
+            "tbl_name": "sparse_links",
+            "type": "table"
+          },
+          {
+            "name": "sparse_objects",
+            "sql": "CREATE TABLE sparse_objects(object_id TEXT PRIMARY KEY REFERENCES sparse_ids,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND 67108864),layout TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_objects",
+            "type": "table"
+          },
+          {
+            "name": "sparse_receipts",
+            "sql": "CREATE TABLE sparse_receipts(request TEXT PRIMARY KEY,digest TEXT NOT NULL,entity TEXT NOT NULL,revision INTEGER NOT NULL) STRICT",
+            "tbl_name": "sparse_receipts",
+            "type": "table"
+          },
+          {
+            "name": "sparse_records",
+            "sql": "CREATE TABLE sparse_records(entity_id TEXT PRIMARY KEY REFERENCES sparse_ids,collection TEXT NOT NULL REFERENCES sparse_catalog,deleted INTEGER NOT NULL CHECK(deleted IN (0,1)),business_time TEXT NOT NULL,created_at INTEGER NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),updated_at INTEGER,deleted_at INTEGER,payload TEXT NOT NULL CHECK(json_valid(payload))) STRICT",
+            "tbl_name": "sparse_records",
+            "type": "table"
+          },
+          {
+            "name": "sparse_replica",
+            "sql": "CREATE TABLE sparse_replica(singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,watermark INTEGER NOT NULL,proof TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_replica",
+            "type": "table"
+          },
+          {
             "name": "state_metadata",
             "sql": "CREATE TABLE \"state_metadata\" (\"metadata_key\" TEXT NOT NULL, \"database_id\" TEXT NOT NULL, \"shared_state_schema_version\" INTEGER NOT NULL, \"created_at\" INTEGER NOT NULL, \"updated_at\" INTEGER NOT NULL, PRIMARY KEY (\"metadata_key\"), CHECK(metadata_key='state' AND shared_state_schema_version=1))",
             "tbl_name": "state_metadata",
+            "type": "table"
+          },
+          {
+            "name": "store_generation",
+            "sql": "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT",
+            "tbl_name": "store_generation",
             "type": "table"
           },
           {
@@ -1285,6 +1573,12 @@
             "type": "trigger"
           },
           {
+            "name": "record_owner_immutable",
+            "sql": "CREATE TRIGGER record_owner_immutable BEFORE UPDATE ON sparse_records WHEN NEW.entity_id<>OLD.entity_id OR NEW.collection<>OLD.collection OR NEW.created_at<>OLD.created_at BEGIN SELECT RAISE(ABORT,'Record identity is immutable'); END",
+            "tbl_name": "sparse_records",
+            "type": "trigger"
+          },
+          {
             "name": "workspace_panels_immutable",
             "sql": "CREATE TRIGGER workspace_panels_immutable BEFORE UPDATE ON \"workspace_panels\" WHEN NEW.\"panel_id\" IS NOT OLD.\"panel_id\" OR NEW.\"created_at\" IS NOT OLD.\"created_at\" BEGIN SELECT RAISE(ABORT,'Canonical identity/address is immutable'); END",
             "tbl_name": "workspace_panels",
@@ -1295,6 +1589,12 @@
             "sql": "CREATE TRIGGER workspaces_immutable BEFORE UPDATE ON \"workspaces\" WHEN NEW.\"workspace_id\" IS NOT OLD.\"workspace_id\" OR NEW.\"created_at\" IS NOT OLD.\"created_at\" BEGIN SELECT RAISE(ABORT,'Canonical identity/address is immutable'); END",
             "tbl_name": "workspaces",
             "type": "trigger"
+          },
+          {
+            "name": "plugin_records",
+            "sql": "CREATE VIEW plugin_records AS SELECT r.entity_id,c.plugin_key,c.type_key,r.revision,r.created_at,r.updated_at,r.deleted_at,r.payload FROM sparse_records r JOIN record_collections c ON r.collection=c.collection",
+            "tbl_name": "plugin_records",
+            "type": "view"
           }
         ],
         "tables": {
@@ -2589,6 +2889,525 @@
               }
             ]
           },
+          "plugin_metadata": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "plugin_key",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "setting_key",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "value",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "plugin_key",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "setting_key",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_plugin_metadata_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "plugin_record_references": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "plugin_key",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "type_key",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "entity_id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "field_key",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "target_type",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "target_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "target_id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "entity_ownerships",
+                "to": "entity_id"
+              },
+              {
+                "from": "plugin_key",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 1,
+                "table": "entity_ownerships",
+                "to": "owner_domain_key"
+              },
+              {
+                "from": "target_type",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 2,
+                "table": "entity_ownerships",
+                "to": "entity_type_key"
+              },
+              {
+                "from": "target_id",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": "entity_id"
+              },
+              {
+                "from": "entity_id",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "entity_ownerships",
+                "to": "entity_id"
+              },
+              {
+                "from": "plugin_key",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 1,
+                "table": "entity_ownerships",
+                "to": "owner_domain_key"
+              },
+              {
+                "from": "type_key",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 2,
+                "table": "entity_ownerships",
+                "to": "entity_type_key"
+              },
+              {
+                "from": "entity_id",
+                "id": 3,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": "entity_id"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field_key",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_plugin_record_references_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "plugin_unique_keys": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "plugin_key",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "type_key",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "entity_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "key_index",
+                "notnull": 1,
+                "pk": 3,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "key_value",
+                "notnull": 1,
+                "pk": 4,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "entity_id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "entity_ownerships",
+                "to": "entity_id"
+              },
+              {
+                "from": "plugin_key",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 1,
+                "table": "entity_ownerships",
+                "to": "owner_domain_key"
+              },
+              {
+                "from": "type_key",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 2,
+                "table": "entity_ownerships",
+                "to": "entity_type_key"
+              },
+              {
+                "from": "entity_id",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": "entity_id"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "key_index",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_plugin_unique_keys_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "plugin_key",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "type_key",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "key_index",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": 4,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "key_value",
+                    "seqno": 3
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 4
+                  }
+                ],
+                "name": "sqlite_autoindex_plugin_unique_keys_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "record_collections": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "plugin_key",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "type_key",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "source",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "collection",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "declaration",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "collection",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": "id"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "plugin_key",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "type_key",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_record_collections_2",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "collection",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_record_collections_1",
+                "origin": "u",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
           "shared_state_schema_identity": {
             "columns": [
               {
@@ -2644,6 +3463,1708 @@
                 "unique": 1
               }
             ]
+          },
+          "sparse_assets": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "version_id",
+                "notnull": 1,
+                "pk": 3,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "version_id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_attachments",
+                "to": null
+              },
+              {
+                "from": "field",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "version_id",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_assets_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_attachments": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "version_id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "attachment",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "object_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "predecessor",
+                "notnull": 0,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "name",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "mime",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "deleted",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "predecessor",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_attachments",
+                "to": null
+              },
+              {
+                "from": "object_id",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_objects",
+                "to": null
+              },
+              {
+                "from": "attachment",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              },
+              {
+                "from": "version_id",
+                "id": 3,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "version_id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_attachments_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_catalog": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "body",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "version",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_catalog_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_claims": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "normalized",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "entity",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              },
+              {
+                "from": "field",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_claims_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "normalized",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_claims_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_clock": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "singleton",
+                "notnull": 0,
+                "pk": 1,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "revision",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "catalog",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": []
+          },
+          "sparse_conflicts": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "head",
+                "notnull": 1,
+                "pk": 3,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "body",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "field",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "head",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_conflicts_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_descriptions": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "version",
+                "notnull": 1,
+                "pk": 2,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "body",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "version",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_descriptions_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_editions": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "version",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "version",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_editions_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_editions_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_groups": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "group_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 2
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_groups_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_history": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "revision",
+                "notnull": 1,
+                "pk": 3,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "body",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "field",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "revision",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_history_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_ids": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "kind",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "source",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "parent",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "created_by",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_ids_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_items": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "element",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "position",
+                "notnull": 1,
+                "pk": 3,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "body",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "element",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              },
+              {
+                "from": "field",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "element",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_items_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "position",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_items_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_journal": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "request",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "envelope",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "pending",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "isolation",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "request",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_journal_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_journal_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_links": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "target",
+                "notnull": 1,
+                "pk": 3,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "target",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              },
+              {
+                "from": "field",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity",
+                "id": 2,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_records",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "target",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sparse_inbound",
+                "origin": "c",
+                "partial": 0,
+                "seq": 0,
+                "unique": 0
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "target",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_links_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_objects": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "object_id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "sha256",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "bytes",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "layout",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "object_id",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "object_id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_objects_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_receipts": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "request",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "digest",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "entity",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "revision",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "request",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_receipts_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_records": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "entity_id",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "collection",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "deleted",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "business_time",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "created_at",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "revision",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "updated_at",
+                "notnull": 0,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "deleted_at",
+                "notnull": 0,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 8,
+                "dflt_value": null,
+                "name": "payload",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [
+              {
+                "from": "collection",
+                "id": 0,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_catalog",
+                "to": null
+              },
+              {
+                "from": "entity_id",
+                "id": 1,
+                "match": "NONE",
+                "on_delete": "NO ACTION",
+                "on_update": "NO ACTION",
+                "seq": 0,
+                "table": "sparse_ids",
+                "to": null
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "collection",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "deleted",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 3
+                  }
+                ],
+                "name": "sparse_collection",
+                "origin": "c",
+                "partial": 0,
+                "seq": 0,
+                "unique": 0
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "collection",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "deleted",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "business_time",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": 4,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "created_at",
+                    "seqno": 3
+                  },
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 4
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 5
+                  }
+                ],
+                "name": "sparse_timeline",
+                "origin": "c",
+                "partial": 0,
+                "seq": 1,
+                "unique": 0
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_records_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 2,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_replica": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "singleton",
+                "notnull": 0,
+                "pk": 1,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "binding",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "watermark",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "proof",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": []
           },
           "state_metadata": {
             "columns": [
@@ -2710,6 +5231,102 @@
                   }
                 ],
                 "name": "sqlite_autoindex_state_metadata_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "store_generation": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "role",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "space_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "device_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "generation",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "store_group_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "core_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "state_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "committed",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "role",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_store_generation_1",
                 "origin": "pk",
                 "partial": 0,
                 "seq": 0,
@@ -3286,6 +5903,8 @@
     },
     "index": {
       "statements": [
+        "CREATE TABLE sparse_projection(field TEXT PRIMARY KEY,revision INTEGER NOT NULL) STRICT",
+        "CREATE TABLE sparse_terms(field TEXT NOT NULL,kind TEXT NOT NULL,term TEXT NOT NULL,business_time TEXT NOT NULL,created_at INTEGER NOT NULL,entity_id TEXT NOT NULL,PRIMARY KEY(field,kind,term,business_time,created_at,entity_id)) STRICT",
         "CREATE TABLE \"domain_search_entities\" (\"row_id\" INTEGER PRIMARY KEY, \"owner_domain_key\" TEXT NOT NULL, \"owner_entity_type_key\" TEXT NOT NULL, \"root_entity_id\" TEXT NOT NULL, \"entity_kind\" TEXT NOT NULL CHECK (entity_kind IN ('root', 'block')), \"entity_id\" TEXT NOT NULL, \"block_id\" TEXT, \"title\" TEXT NOT NULL, \"plain_text\" TEXT NOT NULL, \"root_updated_at\" INTEGER NOT NULL, UNIQUE(owner_domain_key, entity_id), CHECK((entity_kind = 'root' AND entity_id = root_entity_id AND block_id IS NULL)OR(entity_kind = 'block' AND entity_id = block_id)))",
         "CREATE TABLE \"domain_content_tags\" (\"owner_domain_key\" TEXT NOT NULL, \"root_entity_id\" TEXT NOT NULL, \"block_id\" TEXT NOT NULL, \"tag_text\" TEXT NOT NULL, \"occurrence_count\" INTEGER NOT NULL CHECK (occurrence_count > 0), \"root_updated_at\" INTEGER NOT NULL, PRIMARY KEY(owner_domain_key, root_entity_id, block_id, tag_text))",
         "CREATE TABLE \"domain_search_metadata\" (\"owner_domain_key\" TEXT PRIMARY KEY NOT NULL, \"source_state_database_id\" TEXT NOT NULL, \"source_shape_fingerprint\" TEXT NOT NULL, \"provider_identity\" TEXT NOT NULL, \"index_shape_identity\" TEXT NOT NULL, \"source_boundary\" TEXT NOT NULL, \"applied_dependency_vector\" TEXT NOT NULL, \"build_context\" TEXT NOT NULL, \"status\" TEXT NOT NULL CHECK (status IN ('built', 'ready')), \"updated_at\" INTEGER NOT NULL)",
@@ -3293,7 +5912,8 @@
         "CREATE INDEX domain_tags_text ON domain_content_tags (owner_domain_key, tag_text, root_entity_id)",
         "CREATE TABLE \"index_metadata\" (\"metadata_key\" TEXT PRIMARY KEY NOT NULL, \"index_schema_version\" INTEGER NOT NULL CHECK (index_schema_version = 1), \"source_state_database_id\" TEXT NOT NULL, \"source_shape_fingerprint\" TEXT NOT NULL, \"status\" TEXT NOT NULL CHECK (status IN ('bound')), \"updated_at\" INTEGER NOT NULL)",
         "CREATE TABLE managed_file_search_metadata(module_key TEXT PRIMARY KEY NOT NULL,source_proof TEXT NOT NULL,build_id TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('building','ready')))",
-        "CREATE VIRTUAL TABLE managed_file_search_fts USING fts5(module_key UNINDEXED,file_id UNINDEXED,version_id UNINDEXED,file_created_at UNINDEXED,content,tokenize='unicode61')"
+        "CREATE VIRTUAL TABLE managed_file_search_fts USING fts5(module_key UNINDEXED,file_id UNINDEXED,version_id UNINDEXED,file_created_at UNINDEXED,content,tokenize='unicode61')",
+        "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT"
       ],
       "description": {
         "master": [
@@ -3373,6 +5993,24 @@
             "name": "managed_file_search_metadata",
             "sql": "CREATE TABLE managed_file_search_metadata(module_key TEXT PRIMARY KEY NOT NULL,source_proof TEXT NOT NULL,build_id TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('building','ready')))",
             "tbl_name": "managed_file_search_metadata",
+            "type": "table"
+          },
+          {
+            "name": "sparse_projection",
+            "sql": "CREATE TABLE sparse_projection(field TEXT PRIMARY KEY,revision INTEGER NOT NULL) STRICT",
+            "tbl_name": "sparse_projection",
+            "type": "table"
+          },
+          {
+            "name": "sparse_terms",
+            "sql": "CREATE TABLE sparse_terms(field TEXT NOT NULL,kind TEXT NOT NULL,term TEXT NOT NULL,business_time TEXT NOT NULL,created_at INTEGER NOT NULL,entity_id TEXT NOT NULL,PRIMARY KEY(field,kind,term,business_time,created_at,entity_id)) STRICT",
+            "tbl_name": "sparse_terms",
+            "type": "table"
+          },
+          {
+            "name": "store_generation",
+            "sql": "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT",
+            "tbl_name": "store_generation",
             "type": "table"
           }
         ],
@@ -4186,12 +6824,278 @@
                 "unique": 1
               }
             ]
+          },
+          "sparse_projection": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "revision",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_projection_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "sparse_terms": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "field",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "kind",
+                "notnull": 1,
+                "pk": 2,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "term",
+                "notnull": 1,
+                "pk": 3,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "business_time",
+                "notnull": 1,
+                "pk": 4,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "created_at",
+                "notnull": 1,
+                "pk": 5,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "entity_id",
+                "notnull": 1,
+                "pk": 6,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "field",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": 1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "kind",
+                    "seqno": 1
+                  },
+                  {
+                    "cid": 2,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "term",
+                    "seqno": 2
+                  },
+                  {
+                    "cid": 3,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "business_time",
+                    "seqno": 3
+                  },
+                  {
+                    "cid": 4,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "created_at",
+                    "seqno": 4
+                  },
+                  {
+                    "cid": 5,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "entity_id",
+                    "seqno": 5
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 6
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_terms_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
+          },
+          "store_generation": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "role",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "space_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "device_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "generation",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "store_group_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "core_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "state_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "committed",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "role",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_store_generation_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
           }
         }
       }
     },
     "runtime": {
       "statements": [
+        "CREATE TABLE sparse_import(singleton INTEGER PRIMARY KEY CHECK(singleton=1),target TEXT NOT NULL,base TEXT NOT NULL,cut TEXT NOT NULL,endpoint TEXT NOT NULL,phase TEXT NOT NULL) STRICT",
+        "CREATE TABLE sparse_uploads(request TEXT PRIMARY KEY,subject TEXT NOT NULL,dataset TEXT NOT NULL,attachment TEXT NOT NULL,version_id TEXT NOT NULL,object_id TEXT NOT NULL,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND 67108864),received INTEGER NOT NULL CHECK(received BETWEEN 0 AND bytes),prefix_hash TEXT NOT NULL,stage TEXT NOT NULL UNIQUE,lease INTEGER NOT NULL) STRICT",
         "CREATE TABLE \"runtime_metadata\" (\"metadata_key\" TEXT NOT NULL, \"runtime_schema_version\" INTEGER NOT NULL, \"source_state_database_id\" TEXT NOT NULL, \"applied_knowledge_revision\" INTEGER NOT NULL, \"status\" TEXT NOT NULL, \"last_rebuild_at\" INTEGER NULL, \"updated_at\" INTEGER NOT NULL, PRIMARY KEY (\"metadata_key\"))",
         "CREATE TABLE \"scheduled_jobs\" (\"scheduled_job_id\" TEXT NOT NULL, \"source_kind\" TEXT NOT NULL, \"source_id\" TEXT NOT NULL, \"device_id\" TEXT NOT NULL, \"next_fire_at\" INTEGER NOT NULL, \"platform_notification_id\" TEXT NULL, \"last_delivered_at\" INTEGER NULL, \"last_result\" TEXT NULL, \"updated_at\" INTEGER NOT NULL, \"resolved_task_id\" TEXT NULL, \"intent_generation\" INTEGER NULL, PRIMARY KEY (\"scheduled_job_id\"), UNIQUE (source_kind, source_id, device_id), CHECK ((source_kind = 'task-series-reminder' AND resolved_task_id IS NOT NULL AND intent_generation IS NOT NULL AND intent_generation >= 0) OR (source_kind IN ('knowledge-reminder', 'task-reminder') AND resolved_task_id IS NULL AND intent_generation IS NULL)), CHECK (source_kind IN ('knowledge-reminder', 'task-reminder', 'task-series-reminder')))",
         "CREATE TABLE \"reminder_projection_states\" (\"source_kind\" TEXT NOT NULL, \"device_id\" TEXT NOT NULL, \"source_state_database_id\" TEXT NOT NULL, \"status\" TEXT NOT NULL, \"last_reconcile_at\" INTEGER NULL, \"updated_at\" INTEGER NOT NULL, PRIMARY KEY (\"source_kind\", \"device_id\"), CHECK (source_kind IN ('knowledge-reminder', 'task-reminder', 'task-series-reminder')), CHECK (status IN ('ready', 'stale', 'failed')))",
@@ -4207,7 +7111,8 @@
         "CREATE INDEX scheduled_jobs_due ON scheduled_jobs (source_kind, device_id, next_fire_at)",
         "CREATE TABLE platform_command_intents (request_id TEXT NOT NULL PRIMARY KEY CHECK(typeof(request_id)='text' AND length(request_id)=36),device_key TEXT NOT NULL CHECK(typeof(device_key)='text' AND length(device_key) BETWEEN 1 AND 128),operation_key TEXT NOT NULL CHECK(operation_key IN ('workspace','preferences')),input_json TEXT NOT NULL CHECK(typeof(input_json)='text' AND length(CAST(input_json AS BLOB)) BETWEEN 1 AND 32768 AND json_valid(input_json)),request_fingerprint TEXT NOT NULL CHECK(typeof(request_fingerprint)='text' AND length(request_fingerprint)=64 AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),created_at INTEGER NOT NULL CHECK(typeof(created_at)='integer' AND created_at BETWEEN 0 AND 253402300799))",
         "CREATE TRIGGER platform_command_intents_immutable_update BEFORE UPDATE ON platform_command_intents BEGIN SELECT RAISE(ABORT,'immutable platform input'); END",
-        "CREATE TABLE plugin_scoped_file_requests (\n request_id TEXT NOT NULL PRIMARY KEY,\n installation_id TEXT NOT NULL,\n module_key TEXT NOT NULL,\n path TEXT NOT NULL,\n scope TEXT NOT NULL CHECK(scope IN ('device','external')),\n expected_hash TEXT,\n total_bytes INTEGER NOT NULL CHECK(total_bytes>=0 AND total_bytes<=1048576),\n deleting INTEGER NOT NULL CHECK(deleting IN (0,1)),\n body BLOB NOT NULL CHECK(typeof(body)='blob' AND length(body)<=total_bytes),\n revision INTEGER NOT NULL CHECK(revision>=0),\n phase TEXT NOT NULL CHECK(phase IN ('uploading','prepared','committed')),\n created_at INTEGER NOT NULL\n)"
+        "CREATE TABLE plugin_scoped_file_requests (\n request_id TEXT NOT NULL PRIMARY KEY,\n installation_id TEXT NOT NULL,\n module_key TEXT NOT NULL,\n path TEXT NOT NULL,\n scope TEXT NOT NULL CHECK(scope IN ('device','external')),\n expected_hash TEXT,\n total_bytes INTEGER NOT NULL CHECK(total_bytes>=0 AND total_bytes<=1048576),\n deleting INTEGER NOT NULL CHECK(deleting IN (0,1)),\n body BLOB NOT NULL CHECK(typeof(body)='blob' AND length(body)<=total_bytes),\n revision INTEGER NOT NULL CHECK(revision>=0),\n phase TEXT NOT NULL CHECK(phase IN ('uploading','prepared','committed')),\n created_at INTEGER NOT NULL\n)",
+        "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT"
       ],
       "description": {
         "master": [
@@ -4299,6 +7204,24 @@
             "name": "scheduled_jobs",
             "sql": "CREATE TABLE \"scheduled_jobs\" (\"scheduled_job_id\" TEXT NOT NULL, \"source_kind\" TEXT NOT NULL, \"source_id\" TEXT NOT NULL, \"device_id\" TEXT NOT NULL, \"next_fire_at\" INTEGER NOT NULL, \"platform_notification_id\" TEXT NULL, \"last_delivered_at\" INTEGER NULL, \"last_result\" TEXT NULL, \"updated_at\" INTEGER NOT NULL, \"resolved_task_id\" TEXT NULL, \"intent_generation\" INTEGER NULL, PRIMARY KEY (\"scheduled_job_id\"), UNIQUE (source_kind, source_id, device_id), CHECK ((source_kind = 'task-series-reminder' AND resolved_task_id IS NOT NULL AND intent_generation IS NOT NULL AND intent_generation >= 0) OR (source_kind IN ('knowledge-reminder', 'task-reminder') AND resolved_task_id IS NULL AND intent_generation IS NULL)), CHECK (source_kind IN ('knowledge-reminder', 'task-reminder', 'task-series-reminder')))",
             "tbl_name": "scheduled_jobs",
+            "type": "table"
+          },
+          {
+            "name": "sparse_import",
+            "sql": "CREATE TABLE sparse_import(singleton INTEGER PRIMARY KEY CHECK(singleton=1),target TEXT NOT NULL,base TEXT NOT NULL,cut TEXT NOT NULL,endpoint TEXT NOT NULL,phase TEXT NOT NULL) STRICT",
+            "tbl_name": "sparse_import",
+            "type": "table"
+          },
+          {
+            "name": "sparse_uploads",
+            "sql": "CREATE TABLE sparse_uploads(request TEXT PRIMARY KEY,subject TEXT NOT NULL,dataset TEXT NOT NULL,attachment TEXT NOT NULL,version_id TEXT NOT NULL,object_id TEXT NOT NULL,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND 67108864),received INTEGER NOT NULL CHECK(received BETWEEN 0 AND bytes),prefix_hash TEXT NOT NULL,stage TEXT NOT NULL UNIQUE,lease INTEGER NOT NULL) STRICT",
+            "tbl_name": "sparse_uploads",
+            "type": "table"
+          },
+          {
+            "name": "store_generation",
+            "sql": "CREATE TABLE store_generation (\n role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('core','state','runtime','index')),\n space_id TEXT NOT NULL, device_id TEXT NOT NULL, generation TEXT NOT NULL,\n store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,\n committed INTEGER NOT NULL CHECK(committed IN (0,1))\n) STRICT",
+            "tbl_name": "store_generation",
             "type": "table"
           },
           {
@@ -5995,6 +8918,309 @@
                 "unique": 1
               }
             ]
+          },
+          "sparse_import": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "singleton",
+                "notnull": 0,
+                "pk": 1,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "target",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "base",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "cut",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "endpoint",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "phase",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": []
+          },
+          "sparse_uploads": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "request",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "subject",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "dataset",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "attachment",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "version_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "object_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "sha256",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "bytes",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 8,
+                "dflt_value": null,
+                "name": "received",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              },
+              {
+                "cid": 9,
+                "dflt_value": null,
+                "name": "prefix_hash",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 10,
+                "dflt_value": null,
+                "name": "stage",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 11,
+                "dflt_value": null,
+                "name": "lease",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 10,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "stage",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_uploads_2",
+                "origin": "u",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              },
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "request",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_sparse_uploads_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 1,
+                "unique": 1
+              }
+            ]
+          },
+          "store_generation": {
+            "columns": [
+              {
+                "cid": 0,
+                "dflt_value": null,
+                "name": "role",
+                "notnull": 1,
+                "pk": 1,
+                "type": "TEXT"
+              },
+              {
+                "cid": 1,
+                "dflt_value": null,
+                "name": "space_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 2,
+                "dflt_value": null,
+                "name": "device_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 3,
+                "dflt_value": null,
+                "name": "generation",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 4,
+                "dflt_value": null,
+                "name": "store_group_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 5,
+                "dflt_value": null,
+                "name": "core_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 6,
+                "dflt_value": null,
+                "name": "state_id",
+                "notnull": 1,
+                "pk": 0,
+                "type": "TEXT"
+              },
+              {
+                "cid": 7,
+                "dflt_value": null,
+                "name": "committed",
+                "notnull": 1,
+                "pk": 0,
+                "type": "INTEGER"
+              }
+            ],
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  {
+                    "cid": 0,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 1,
+                    "name": "role",
+                    "seqno": 0
+                  },
+                  {
+                    "cid": -1,
+                    "coll": "BINARY",
+                    "desc": 0,
+                    "key": 0,
+                    "name": null,
+                    "seqno": 1
+                  }
+                ],
+                "name": "sqlite_autoindex_store_generation_1",
+                "origin": "pk",
+                "partial": 0,
+                "seq": 0,
+                "unique": 1
+              }
+            ]
           }
         }
       }
@@ -6249,7 +9475,7 @@
         "increment": "authenticated-original-command-input-and-same-state-apply"
       }
     },
-    "fingerprint": "3a3d528b18cfcd2f6f222e23ee002a5ae5789c383005bb1671324d183c968a23",
+    "fingerprint": "be7a772926558528b4c9e3b8a2ac402ec30e7adcd14918310098b3579c751126",
     "adapters": [
       {
         "wireType": "platform:user-preferences",

@@ -102,7 +102,7 @@ func cacheableStatement(query string) bool {
 		`SELECT v.version_id,v.object_id,o.content_hash,coalesce(v.previous_version_id,'')
 FROM managed_files f JOIN managed_file_versions v ON f.file_id=v.file_id AND f.revision=v.revision
 JOIN file_objects o ON o.object_id=v.object_id WHERE f.file_id=?`,
-		"INSERT INTO plugin_records(entity_id,plugin_key,type_key,revision,created_at,updated_at,deleted_at,payload) VALUES(?,?,?,?,?,?,?,?)",
+		"INSERT INTO sparse_records(entity_id,collection,deleted,business_time,created_at,revision,payload,updated_at,deleted_at) VALUES(?,?,?,?,?,?,?,?,?)",
 		"UPDATE plugin_file_projections SET revision=?,phase=?,descriptor=?,descriptor_hash=?,byte_count=? WHERE installation_id=? AND module_key=? AND file_id=? AND revision=? AND descriptor_hash=? AND phase=? AND descriptor=? AND byte_count=?",
 		"SELECT module_key FROM managed_files WHERE file_id=?",
 		"SELECT context_epoch,revision FROM domain_query_states WHERE domain_key=?",

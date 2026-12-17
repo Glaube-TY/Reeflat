@@ -239,7 +239,7 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 			return ErrIncompatible
 		}
 		unit := entry.Units[0]
-		if unit.Original == nil || unit.Original.Transaction == nil || !bytes.Equal(unit.Original.Transaction.PublicKey, author.Key) || syncUnitUnavailable(unit, domains, nil) || !r.projectionAvailable(transactionOwner(*unit.Original)) {
+		if unit.Original == nil || unit.Original.Transaction == nil || !bytes.Equal(unit.Original.Transaction.PublicKey, author.Key) || syncUnitUnavailable(unit, domains, nil) || !r.canProject(*unit.Original) {
 			return ErrForbidden
 		}
 		refs := syncEntryBlobs(entry)
@@ -391,7 +391,7 @@ func (r *Root) ExtendColdHistory(previous string, raw json.RawMessage) (string, 
 		return "", ErrIncompatible
 	}
 	unit := entry.Units[0].Original
-	if unit == nil || unit.Transaction == nil || !r.projectionAvailable(transactionOwner(*unit)) {
+	if unit == nil || unit.Transaction == nil || !r.canProject(*unit) {
 		return "", ErrForbidden
 	}
 	proof, err := json.Marshal(coldAuthor{entry.WriterID, unit.Transaction.PublicKey})

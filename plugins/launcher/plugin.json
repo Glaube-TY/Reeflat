@@ -3,6 +3,7 @@
   "format": 1,
   "minAppVersion": "0.0.4",
   "dataSchemaVersion": 1,
+  "requiredFeatures": ["sparse-records@1"],
   "key": "launcher",
   "appIcon": "assets/app-icon.webp",
   "description": {

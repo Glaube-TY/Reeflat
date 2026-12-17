@@ -212,10 +212,14 @@ func (peer *PeerSync) commit(ctx context.Context, write func(*sql.Tx) error) err
 	if err := r.guardState(ctx, tx); err != nil {
 		return err
 	}
+	finishPlans := r.stageRecordPlans()
 	if err := write(tx); err != nil {
+		finishPlans(false)
 		return err
 	}
-	return r.commitSharedState(tx)
+	err = r.commitSharedState(tx)
+	finishPlans(err == nil)
+	return err
 }
 
 func (peer *PeerSync) member(ctx context.Context, device string) (syncpeer.SignedMember, error) {

@@ -162,6 +162,16 @@ func (r *Root) describeProjection(ctx context.Context, tx *sql.Tx, unit syncv1.U
 	}
 	contract := r.projection.Load()
 	if contract == nil || !contract.Available(owner) {
+		if signedRecordUnit(unit) {
+			for _, dep := range unit.Transaction.Dependencies {
+				if strings.HasPrefix(dep.Key, "op/"+owner+"/") {
+					if _, exists := keys[dep.Key]; !exists {
+						keys[dep.Key] = dep.Write
+					}
+				}
+			}
+			return nil
+		}
 		return ErrForbidden
 	}
 	return contract.Describe(ctx, &ProjectionOperation{Owner: owner, Unit: unit, root: r, tx: tx, keys: keys, written: written})

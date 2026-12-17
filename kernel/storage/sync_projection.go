@@ -38,6 +38,9 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT sync_unit"); err != nil {
 		return original, receipt, nil, false, err
 	}
+	keepPlans := false
+	finishPlans := r.stageRecordPlans()
+	defer func() { finishPlans(keepPlans) }()
 	var accepted syncv1.CommittedUnit
 	var result syncv1.Result
 	var domains map[string]bool
@@ -46,6 +49,7 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 		accepted, result, domains, files, err = r.projectEdit(ctx, tx, peer, unit)
 		if err == nil && (result.State == "merged" || result.State == "conflict") {
 			_, err = tx.ExecContext(ctx, "RELEASE sync_unit")
+			keepPlans = err == nil
 			return accepted, result, domains, files, err
 		}
 	} else {
@@ -74,6 +78,7 @@ func (r *Root) projectTransaction(ctx context.Context, tx *sql.Tx, peer syncv1.P
 		}
 		accepted, result, domains, files = original, receipt, nil, false
 	} else {
+		keepPlans = true
 		state = "applied"
 		accepted.Original = &unit
 	}
@@ -140,7 +145,7 @@ func (r *Root) replayWaiting(ctx context.Context, epoch string) (bool, error) {
 		if t == nil {
 			return false, ErrIncompatible
 		}
-		if t.Epoch != epoch || !r.projectionAvailable(transactionOwner(record.Unit)) {
+		if t.Epoch != epoch || !r.canProject(record.Unit) {
 			continue
 		}
 		peer := syncv1.Peer{DeviceID: t.WriterID, Epoch: t.Epoch}
