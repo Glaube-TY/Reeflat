@@ -12,6 +12,7 @@ import (
 )
 
 type ProjectionContract struct {
+	BeginReplay     func(context.Context) (context.Context, func())
 	EditField       func(syncv1.Unit, syncv1.Change) string
 	BlockDependents func(syncv1.Unit) bool
 	PairFile        func(syncv1.Unit) string

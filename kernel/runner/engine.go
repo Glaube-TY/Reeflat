@@ -31,8 +31,8 @@ var quickJS = sync.OnceValues(func() ([]byte, error) {
 	return io.ReadAll(reader)
 })
 
-var windowsCompilerCache = wazero.NewCompilationCache()
-var windowsCompilerMu sync.Mutex
+var sharedCompilerCache = wazero.NewCompilationCache()
+var sharedCompilerMu sync.Mutex
 
 const (
 	MaxLinearMemory = 32 * 1024 * 1024
@@ -74,10 +74,10 @@ func newEngine(ctx context.Context, interpreter bool) (_ *Engine, resultErr erro
 	if interpreter {
 		config = wazero.NewRuntimeConfigInterpreter()
 	}
-	if runtime.GOOS == "windows" && !interpreter {
-		windowsCompilerMu.Lock()
-		defer windowsCompilerMu.Unlock()
-		config = config.WithCompilationCache(windowsCompilerCache)
+	if (runtime.GOOS == "windows" || runtime.GOOS == "android") && !interpreter {
+		sharedCompilerMu.Lock()
+		defer sharedCompilerMu.Unlock()
+		config = config.WithCompilationCache(sharedCompilerCache)
 	}
 	host := wazero.NewRuntimeWithConfig(ctx, config.WithMemoryLimitPages(MaxLinearMemory/65536).WithCloseOnContextDone(true))
 	defer func() {

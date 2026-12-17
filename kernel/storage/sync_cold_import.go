@@ -172,6 +172,11 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 			return err
 		}
 	}
+	if projection := r.projection.Load(); projection != nil && projection.BeginReplay != nil {
+		var finish func()
+		ctx, finish = projection.BeginReplay(ctx)
+		defer finish()
+	}
 	var page SyncPage
 	var group syncGroup
 	var objects []coldObject

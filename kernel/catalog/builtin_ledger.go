@@ -17,6 +17,27 @@ func (h *Host) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syn
 	return h.root.OpenPeerSync(ctx, trust, local, proof, now)
 }
 
+type projectionReplayKey struct{}
+
+type ledgerReplay struct {
+	pkg     *contract.PackageEnvelope
+	service *runner.Service
+	files   *storage.ProjectionFiles
+}
+
+func (replay *ledgerReplay) close() {
+	if replay.service != nil {
+		replay.service.Close()
+		replay.service = nil
+	}
+	replay.files = nil
+}
+
+func beginProjectionReplay(ctx context.Context) (context.Context, func()) {
+	replay := &ledgerReplay{}
+	return context.WithValue(ctx, projectionReplayKey{}, replay), replay.close
+}
+
 func (h *Host) validateLedger(ctx context.Context, ledger *storage.ProjectionFiles, strict bool) error {
 	h.mu.Lock()
 	pkg := h.bundled["accounting"]
@@ -25,6 +46,31 @@ func (h *Host) validateLedger(ctx context.Context, ledger *storage.ProjectionFil
 	if !h.activated.Load() || h.SafeMode() || pkg == nil || selected == nil || selected.closed.Load() || selected.backgroundFailed.Load() {
 		return storage.ErrForbidden
 	}
+	replay, _ := ctx.Value(projectionReplayKey{}).(*ledgerReplay)
+	if replay == nil {
+		replay = &ledgerReplay{}
+		defer replay.close()
+	}
+	if replay.pkg != pkg {
+		replay.close()
+		replay.pkg = pkg
+	}
+	replay.files = ledger
+	defer func() { replay.files = nil }()
+	if replay.service == nil {
+		if err := h.startLedgerValidation(ctx, replay); err != nil {
+			return err
+		}
+	}
+	err := validateAccounts(ctx, replay.service, strict)
+	if err != nil {
+		replay.close()
+	}
+	return err
+}
+
+func (h *Host) startLedgerValidation(ctx context.Context, replay *ledgerReplay) error {
+	pkg := replay.pkg
 	declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())
 	if err != nil {
 		return err
@@ -38,7 +84,7 @@ func (h *Host) validateLedger(ctx context.Context, ledger *storage.ProjectionFil
 		return err
 	}
 	service, err := engine.NewBulkService(ctx, declaration, string(source), func(_ context.Context, method string, input json.RawMessage) runner.HostReply {
-		value, err := ledger.Read(method, input)
+		value, err := replay.files.Read(method, input)
 		if err == nil {
 			var raw []byte
 			raw, err = contract.MarshalJSON(value)
@@ -51,7 +97,11 @@ func (h *Host) validateLedger(ctx context.Context, ledger *storage.ProjectionFil
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	replay.service = service
+	return nil
+}
+
+func validateAccounts(ctx context.Context, service *runner.Service, strict bool) error {
 	input := json.RawMessage("{}")
 	seen := map[string]bool{}
 	for {
