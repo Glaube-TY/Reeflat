@@ -29,7 +29,7 @@ type accountBrowserFlow struct {
 
 func (h *Host) accountDefinitions() []broker.Definition {
 	definitions := []broker.Definition{}
-	for _, operation := range []string{"status", "portal", "login", "register", "methods", "profile.read", "profile.update", "devices.read", "identity.unlink", "installation.release", "workspace-device.revoke", "code.send", "code.verify", "login.limit.status", "login.replace", "login.cancel", "browser.start", "wechat.start", "browser.poll", "refresh", "logout", "revoke", "proof", "proof.status", "proofs", "entitlement.redeem"} {
+	for _, operation := range []string{"status", "portal", "login", "register", "methods", "profile.read", "profile.update", "devices.read", "grants.read", "identity.unlink", "installation.release", "workspace-device.revoke", "code.send", "code.verify", "login.limit.status", "login.replace", "login.cancel", "browser.start", "wechat.start", "browser.poll", "refresh", "logout", "revoke", "proof", "proof.status", "proofs", "entitlement.redeem"} {
 		mode := "write"
 		if accountReadOperation(operation) {
 			mode = "read"
@@ -74,7 +74,7 @@ func (h *Host) accountDefinitions() []broker.Definition {
 	return definitions
 }
 func accountReadOperation(operation string) bool {
-	return operation == "status" || operation == "portal" || operation == "login.limit.status" || operation == "proof.status" || operation == "proofs" || operation == "devices.read" || operation == "methods" || operation == "profile.read"
+	return operation == "status" || operation == "portal" || operation == "login.limit.status" || operation == "proof.status" || operation == "proofs" || operation == "devices.read" || operation == "grants.read" || operation == "methods" || operation == "profile.read"
 }
 
 func (h *Host) accountCall(ctx context.Context, operation string, input json.RawMessage) (any, error) {
@@ -293,6 +293,8 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 		return withRefresh(func(session *account.Session) (any, error) { return h.account.Profile(ctx, session, edit) })
 	case "devices.read":
 		return h.account.Devices(ctx, stored.Session, h.root.SpaceID())
+	case "grants.read":
+		return h.account.GrantHistory(ctx, stored.Session)
 	case "identity.unlink", "installation.release", "workspace-device.revoke":
 		return withRefresh(func(session *account.Session) (any, error) {
 			switch operation {

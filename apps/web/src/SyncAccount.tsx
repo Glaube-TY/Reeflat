@@ -25,6 +25,14 @@ type Devices={
 type Methods={identities:Identity[];actions:Partial<Record<typeof actionKey[Mode],boolean>>;summary?:{installation:string;session:string};email:boolean;phone:boolean;wechat:boolean;linked:{email:string;phone:string;wechat:boolean}|null};
 type Scan={uri:string;code:string;expiresAt:string};
 type DeviceLimit={limit:number;devices:{id:string;displayName:string;platform:string;lastSeenAt:string}[];pendingDeviceId?:string};
+type Coverage={state:'none'|'permanent'|'term_active'|'term_expired';endsAt:string|null};
+type EntitlementKey='self_hosted_sync'|'official_cloud_hub';
+type History={
+ effectiveAccess:{selfHostedSync:Coverage;officialCloudHub:Coverage};
+ grants:{grantId:string;entitlementKey:EntitlementKey;endsAt:string|null;status:'active'|'expired'|'revoked';sourceType:'redemption'|'admin_grant'|'migration_backfill'}[];
+ redemptions:{redemptionId:string;entitlementKey:EntitlementKey;grantType:'permanent'|'term';redeemedAt:string}[];
+};
+const entitlementLabel=(key:EntitlementKey,zh:boolean)=>translate(zh,key==='official_cloud_hub'?'account.cloudHub':'account.benefit');
 type RedemptionReply={status?:SyncAccountState;redemption:{replayed:boolean};authorizationPending:boolean};
 type Props={
  value:SyncAccountState;context?:string;locale:'zh'|'en';busy:boolean;blocked:boolean;active?:boolean;joining?:boolean;
@@ -155,6 +163,17 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  const [deviceState,setDeviceState]=useState<{scope:string;value?:Devices}>();
  const [deviceRevision,refreshDevices]=useReducer((key:number)=>key+1,0);
  const devices=deviceState?.scope===scope?deviceState.value:undefined;
+ const [historyState,setHistory]=useState<{scope:string;value?:History}>();
+ const [historyRevision,refreshHistory]=useReducer((key:number)=>key+1,0);
+ const history=historyState?.scope===scope?historyState.value:undefined;
+ useEffect(()=>{
+  if(!signedIn||!active||!context||!managed)return;
+  let current=true;
+  void nativeInvoke<History>('platform.account.grants.read',{context}).then(value=>{
+   if(current)setHistory({scope,value});
+  },()=>{if(current)setHistory({scope});});
+  return()=>{current=false;};
+ },[scope,signedIn,active,context,managed,historyRevision]);
  useEffect(()=>{
   if(!signedIn||!active||!context||!managed)return;
   let current=true;
@@ -391,7 +410,8 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    throw cause;
   });
   if(lastScope.current!==scope)return;
-  if(action==='refresh'&&redemptionFeedback?.confirmed){
+  if(action==='refresh')refreshHistory();
+   if(action==='refresh'&&redemptionFeedback?.confirmed){
    setRedemptionFeedback({code:result.authorizationPending?'authorization_pending':'confirmed',confirmed:true});
   }
   if(action==='status'&&result.signedIn===signedIn){
@@ -415,6 +435,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
     if(lastScope.current!==scope)return;
     setRedemptionFeedback({code:!result.status?'refresh_pending':result.authorizationPending?'authorization_pending':result.redemption.replayed?'replayed':'confirmed',confirmed:true});
     if(result.status)onAccountChange(result.status);
+     refreshHistory();
    }catch(cause){
     if(lastScope.current!==scope)return;
     const code=cause instanceof OperationError?cause.code:'unknown';
@@ -501,16 +522,17 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  ] as const;
 
  const licensed=value.entitlements.includes('selfHostedMultiDevice');
- const permanent=value.account?.membership==='permanent';
+ const effectiveSync=history?.effectiveAccess.selfHostedSync;
+ const permanent=effectiveSync?effectiveSync.state==='permanent':value.account?.membership==='permanent';
  const expiry=Date.parse(value.account?.expiresAt??'');
- const membershipState=value.account?.membershipState;
+ const membershipState=effectiveSync?.state??value.account?.membershipState;
  const membershipLabel=permanent?translate(zh,'sync.membershipPermanent'):
   membershipState==='term_active'&&Number.isFinite(expiry)?translate(zh,'sync.membershipTermUntil',[
    new Date(expiry).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'})
   ]):membershipState==='term_expired'?translate(zh,'sync.membershipExpired'):
   membershipState==='none'?translate(zh,'sync.membershipNone'):
   translate(zh,licensed?'sync.multiDeviceAccessGranted':'sync.multiDeviceAccessNotGranted');
- const canRedeem=Boolean(active&&context&&value.redemptionAvailable&&!permanent);
+ const canRedeem=Boolean(active&&context&&value.redemptionAvailable);
  const redemptionLabel=translate(zh,'sync.redeemMembership');
  const redemptionWait=Math.max(0,Math.ceil((redemptionRetryAt-now)/1000));
  const feedbackMessage=redemptionFeedback&&(redemptionWait?
@@ -573,6 +595,15 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    <SettingsGroup title={translate(zh,'account.membership')}><div data-rf-part="setting-row">{access}
     <button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>accountAction('refresh')}>{translate(zh, "sync.refreshAccess")}</button></div>
     {licensed&&<p data-rf-part="setting-row">{translate(zh,'sync.multiDeviceAccessGranted')} · {translate(zh,'account.benefit')}</p>}
+    {history&&history.effectiveAccess.officialCloudHub.state!=='none'&&<div data-rf-part="setting-row"><span>{translate(zh,'account.cloudHub')}</span><span>{
+     history.effectiveAccess.officialCloudHub.state==='permanent'?translate(zh,'sync.membershipPermanent'):
+     history.effectiveAccess.officialCloudHub.state==='term_expired'?translate(zh,'sync.membershipExpired'):
+     liveDate(history.effectiveAccess.officialCloudHub.endsAt??'')
+    }</span></div>}
+    {history?.grants.map(grant=><div key={grant.grantId} data-rf-part="setting-row">
+     <span>{entitlementLabel(grant.entitlementKey,zh)} · {grant.endsAt?liveDate(grant.endsAt):translate(zh,'sync.membershipPermanent')}</span>
+     <span>{translate(zh,grant.status==='active'?'account.active':grant.status==='revoked'?'account.grantRevoked':'sync.membershipExpired')} · {translate(zh,grant.sourceType==='admin_grant'?'account.sourceAdmin':grant.sourceType==='redemption'?'account.sourceRedemption':'account.sourceBackfill')}</span>
+    </div>)}
    </SettingsGroup>
    <SettingsGroup title={translate(zh,'account.devices')}>
     <div data-rf-part="setting-row">{translate(zh,'account.installation')}<span>{translate(zh,status?.summary?.installation==='associated'?'account.associated':'account.unknown')}</span></div>
@@ -621,8 +652,12 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
     </span>}
    </div>
    {redemptionFeedback?.confirmed&&feedbackMessage?<p data-rf-ui="help" role="status">{feedbackMessage}</p>:
-    (permanent||!value.redemptionAvailable)&&<p data-rf-ui="help">{translate(zh,permanent?'sync.membershipPermanentNoCode':'sync.redemptionUnavailable')}</p>}
-   <p data-rf-part="setting-row">{translate(zh,'account.historyInfo')}</p></SettingsGroup>
+    !value.redemptionAvailable&&<p data-rf-ui="help">{translate(zh,'sync.redemptionUnavailable')}</p>}
+   {history?history.redemptions.length?history.redemptions.map(record=><div key={record.redemptionId} data-rf-part="setting-row">
+    <span>{entitlementLabel(record.entitlementKey,zh)} · {translate(zh,record.grantType==='permanent'?'sync.membershipPermanent':'account.grantTerm')}</span>
+    <span><time dateTime={record.redeemedAt}>{liveDate(record.redeemedAt)}</time> · {translate(zh,'account.redeemed')}</span>
+   </div>):<p data-rf-part="setting-row">{translate(zh,'account.historyEmpty')}</p>:
+    historyState?.scope===scope?<p data-rf-part="setting-row" role="status">{translate(zh,'account.historyUnavailable')}</p>:null}</SettingsGroup>
    {!mode&&feedback}
   </>:<>
    <SettingsGroup title={translate(zh,'account.security')}><div data-rf-part="account-signin">
