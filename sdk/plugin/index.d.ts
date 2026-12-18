@@ -90,7 +90,7 @@ export function registerView(key: string): void;
 /** Opens from a live host View; returns immediately without holding a guest invocation.
  * Confirmation/cancellation later invokes the declared resultOperation with
  * {requestId, confirmed, context}, using a new View request and current authorization.
- * Requires ui.dialog; background and other-plugin calls cannot borrow a View. */
+ * Background and other-plugin calls cannot borrow a View. */
 /** full: complete editor; compact: basic writing/live preview; input: source input without toolbar. */
 export type MarkdownEditorProfile = 'full' | 'compact' | 'input';
 /** Shared editor controls. A supplied mode is fixed; toolbar:false removes formatting tools and commands. */
@@ -155,7 +155,7 @@ export type NativeDialogPrompt = {readonly title: LocalizedText} & (
 export function openDialog(prompt: NativeDialogPrompt,
   resultOperation: string, context: JsonValue, completionOperation?: string): Promise<{readonly requestId: string}>;
 export function newId(): Promise<string>;
-/** Public operations from a declared provider/contract, filtered by actual read/write grants. */
+/** Public operations from a declared provider/contract, filtered by the API dependency. */
 export function discoverApi(provider: string, apiContractKey: string): Promise<JsonValue>;
 /** Invokes the discovered operation ID over the same Broker; no caller, scopes or storage selector. */
 /** A manifest's calendarSource names a provided read operation with this input and result. */
@@ -194,8 +194,7 @@ export function registerSettings(): void;
 /** Register a declared periodic background callback; the returned disposer cancels this generation's resource. */
 export function registerInterval(key: string, handler: () => void | Promise<void>): () => void;
 
-/** Owned records require data.own.read or data.own.write and Host authorization.
- * Shared records without a bundled storage plan use entityId and plugin-defined JSON fields. */
+/** Shared records without a bundled storage plan use entityId and plugin-defined JSON fields. */
 export type ModuleDataValue = string | number | boolean | null |
   readonly ModuleDataValue[] | {readonly [field: string]: ModuleDataValue};
 export type ModuleDataRecord = Readonly<Record<string, ModuleDataValue>> & {
@@ -356,7 +355,6 @@ export function recoverWriteFailure<Outcome, Latest>(error:unknown, handlers:{
   {kind:'conflict'; action:'resolved'|'reload'; latest:Latest} | {kind:'conflict'; action:'dismissed'}>;
 
 
-/** Own managed files require declared files.own.read/write and an actual Host grant. */
 export type FileMetadata = {
   readonly fileId: string; readonly versionId: string; readonly requestId: string;
   readonly revision: number; readonly fileExtension: string; readonly mime: string | null;
@@ -411,7 +409,7 @@ export function beginFileWrite(request: FileWriteIdentity & {totalBytes: number}
 /** JSON correlation only; valid solely in the current confirmed editor callback. */
 export type DialogTextReference = {readonly inputId: string; readonly revision: number; readonly contentHash: string};
 /** Copy the pinned source prefix, apply ordered UTF-8 byte edits, then append confirmed text.
- * Both own read/write grants and a fresh request ID are required. Uses the original bounded capture.
+ * A fresh request ID is required. Uses the original bounded capture.
  * Never repeat an uncertain preparation: inspect fileWriteState. Commit uses commitFileWrite. */
 export function prepareFileWriteFromDialog(request: FileWriteIdentity & {
   input: DialogTextReference; prefixEdits?: readonly {start: number; end: number; text: string}[];
@@ -424,7 +422,7 @@ export function prepareTextFileEdits(request: {fileId:string;requestId:string;ex
 export function appendFileWrite(request: {requestId: string; revision: number; offset: number} &
   ({text: string; contentBase64?: never} | {contentBase64: string; text?: never})): Promise<FileWriteProgress>;
 export function fileWriteState(requestId: string): Promise<FileWriteProgress | FileWriteOutcome>;
-/** Protected received source; both own write and read grants. Null revision means immutable pending intent. */
+/** Protected received source. Null revision means immutable pending intent. */
 export function readFileWriteChunk(requestId: string, options?: {offset?: number; revision?: number}): Promise<{
   readonly requestId: string; readonly fileId: string; readonly revision: number | null;
   readonly contentHash: string;
@@ -452,7 +450,6 @@ export function readFileChunk(fileId: string, options?: {offset?: number; revisi
 export function readTextFileChunk(fileId: string, options?: {offset?: number; revision?: number; deleted?: boolean;maxTextBytes?:number}): Promise<FileMetadata & {
   readonly offset: number; readonly text: string; readonly nextOffset: number | null;
 }>;
-/** Same protected-input read/write grants and upload revision as readFileWriteChunk. */
 export function readFileWriteTextChunk(requestId: string, options?: {offset?: number; revision?: number;maxTextBytes?:number}): Promise<
   Omit<Awaited<ReturnType<typeof readFileWriteChunk>>, 'contentBase64'> & {readonly text: string}
 >;
@@ -460,16 +457,16 @@ export function readTextFile(fileId: string, options?: { revision?: number; dele
 export function readBase64File(fileId: string, options?: { revision?: number; deleted?: boolean }): Promise<FileMetadata & { contentBase64: string }>;
 export type FileDisplay = {title:string;icon:string|null};
 type FileDisplaySource = {versionId:string;contentHash:string};
-/** includeDisplay requires files.own.search and includes the current source identity even on a cache miss. */
+/** includeDisplay includes the current source identity even on a cache miss. */
 export function recentFiles(options: {
   pathPrefix:string;fileExtension:string;limit:number;offset?:number;sortBy?:'updated'|'created';ascendingWindow?:number;includeDisplay?:boolean;
 }):Promise<{fileId:string;path:string;updatedAt:string;createdAt:string;source?:FileDisplaySource&{revision:number;display?:FileDisplay}}[]>;
-/** Requires files.own.search. Matches display title and exact tag within the own live path and MIME scope.
+/** Matches display title and exact tag within the own live path and MIME scope.
  * Populate missing projections for their returned source versions before retrying the same page. State identifies the file collection snapshot. */
 export function filteredFileDisplays(options:Parameters<typeof recentFiles>[0]&{
  filter:{title?:string;tag?:string;mime:string;scanAfter?:{at?:never;fileId?:never}|{at:string;fileId:string}};
 }):Promise<{items:Awaited<ReturnType<typeof recentFiles>>;missing:Awaited<ReturnType<typeof recentFiles>>;state:string}>;
-/** Rebuildable display metadata for up to five current own versions, under files.own.search. */
+/** Rebuildable display metadata for up to five current own versions. */
 export function cacheFileDisplays(items:readonly (FileDisplaySource&FileDisplay&{fileId:string;tags?:readonly string[];branch?:{parentId:string;updated:string}})[]):Promise<void>;
 export function fileBranch(options:{parentId:string;fileExtension:string;mime:string;limit:number;state?:string;offset?:number}):Promise<{
  items:readonly (FileDisplay&{fileId:string;versionId:string;revision:number;tags:readonly string[];updated:string})[];
@@ -478,9 +475,9 @@ export function fileBranch(options:{parentId:string;fileExtension:string;mime:st
 }>;
 /** Reads a managed file by path. logicalOnly resolves its exact registered path without using presented aliases. */
 export function lookupFile(path:string,options?:{logicalOnly?:boolean}):Promise<(FileMetadata&{path:string})|null>;
-/** Current own file IDs under files.own.search. Unavailable files are omitted. */
+/** Current own file IDs. Unavailable files are omitted. */
 export function fileSummaries(fileIds:readonly string[]):Promise<(FileMetadata&{path:string;display?:FileDisplay})[]>;
-/** Up to five own files referenced by <pathPrefix>/<fileId>.json under files.own.search. */
+/** Up to five own files referenced by <pathPrefix>/<fileId>.json. */
 export function fileReferenceSummaries(options:{
   pathPrefix:string;referenceMime:string;fileExtension:string;fileMime:string;
   sortBy:'reference'|'created'|'updated';sortOrder:'asc'|'desc';cursor?:string;
@@ -499,7 +496,6 @@ export function fileWriteOutcome(requestId: string): Promise<FileWriteOutcome>;
 /** Reconcile an own-file CAS without resending. Obsolete unadmitted requests get a durable device fence; admitted input remains Unknown and preserved. Requires write authorization. */
 export function reconcileFileWrite(request:Pick<FileWriteIdentity,'fileId'|'requestId'|'expectedRevision'>):Promise<FileWriteOutcome|{readonly status:'superseded';readonly requestId:string;readonly fileId:string;readonly expectedRevision:number;readonly currentRevision:number}>;
 
-/** Declared files.own.search plus own read grant; a bounded UTF-8 projection, never content authority. */
 export function rebuildFileTextIndex(options?: { cursor?: string }): Promise<{
   readonly indexed: number; readonly excludedBinary: readonly string[];
   readonly complete: boolean; readonly nextCursor: string | null;
@@ -526,7 +522,6 @@ export type ResourceBinding = {readonly bound: boolean; readonly displayName: st
 /** Explicit scopes are checked against the current installation’s own live panels. */
 export function getResourceBinding(slot: string, options?: {panel?: ResourcePanel}): Promise<ResourceBinding>;
 export function setResourceOptions(slot: string, options: {state: string; hideWindowsShortcutFiles: boolean; launchableOnly: boolean; panel?: ResourcePanel}): Promise<ResourceBinding>;
-/** Native directory selection grants only this installation, package and View slot. */
 export function selectResourceDirectory(slot: string): Promise<{readonly cancelled: boolean}>;
 export function clearResourceBinding(slot: string, options?: {panel: ResourcePanel; state: string}): Promise<null>;
 export type ResourceDirectoryEntry = {readonly entryKey: string; readonly displayName: string; readonly kind: 'file' | 'directory'; readonly size?: number};
@@ -538,29 +533,29 @@ export function listResourceDirectory(slot: string, options?: {
 export type ResourceIconSize = 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192 | 256;
 export type ResourceIcon = {readonly pngBase64: string};
 export function resourceEntryIcon(slot: string, entryKey: string, pixelSize?: ResourceIconSize, options?: {panel?: ResourcePanel}): Promise<ResourceIcon | null>;
-/** Requires system.resources.open; launches the system handler for a granted file.
+/** Launches the system handler for a granted file.
  * These external actions are never automatically retried. An unknown result must not be replayed. */
 export function openResourceEntry(slot: string, entryKey: string): Promise<null>;
 export function openResourceEntry(slot: string, entryKey: string, options: {panel: ResourcePanel; state: string; requestId: string}): Promise<{requestId: string; outcome: 'confirmed'}>;
 export function resourceOpenOutcome(requestId: string): Promise<{requestId: string; outcome: 'confirmed'|'rejected'|'unknown'; error?: string}>;
 export const fileOpenOutcome: typeof resourceOpenOutcome;
 export const launchOutcome: typeof resourceOpenOutcome;
-/** Requires system.resources.context-menu; OS extensions may change or delete the selected entry. */
+/** OS extensions may change or delete the selected entry. */
 export function showResourceContextMenu(slot: string, entryKey: string): Promise<null>;
 
-/** The system application catalog, not a business plugin API. Requires system.applications.read. */
+/** The system application catalog, not a business plugin API. */
 export type SystemApplication = {readonly applicationKey: string; readonly displayName: string};
 export function listApplications(options?: {query?: string; offset?: number; limit?: number}): Promise<{
   readonly items: readonly SystemApplication[]; readonly nextOffset: number | null;
 }>;
 export function applicationIcon(applicationKey: string, pixelSize?: ResourceIconSize): Promise<ResourceIcon | null>;
 /** Opens an existing system catalog entry; no command, executable path, arguments or environment.
- * Requires system.applications.open and a current native View. Never automatically retried. */
+ * Requires a current native View. Never automatically retried. */
 export function openApplication(applicationKey: string): Promise<null>;
 /** Opens an absolute http/https URI with the OS handler, with no embedded credentials.
- * Requires system.links.open and a current native View. Never automatically retried. */
+ * Requires a current native View. Never automatically retried. */
 export function openLink(uri: string): Promise<null>;
-/** Opens an owned file revision as a read-only snapshot in the default desktop app. Requires system.files.open and a writable native View. Never automatically retry an unknown outcome. */
+/** Opens an owned file revision as a read-only snapshot in the default desktop app. Requires a writable native View. Never automatically retry an unknown outcome. */
 export function openFile(fileId: string, options: {revision: number; name: string}): Promise<null>;
 
 /** Publication includes actual own identity/status, an optional title projection and a declared native open action. */
@@ -580,13 +575,11 @@ export type EntitySourceResolution = {
   readonly sourceName: LocalizedText; readonly title?: string; readonly canOpen: boolean;
 };
 export function registerEntitySource(key: string): void;
-/** Requires entities.read, an explicitly consumed intent, and the original caller's D1 read grant. */
 export function listEntitySources(intent: string, options?: {readonly limit?: number; readonly cursor?: string | null}):
   Promise<{readonly items: readonly PublishedEntitySource[]; readonly nextCursor: string | null}>;
 export function resolveEntitySource(provider: string, sourceKey: string, entityId: string): Promise<EntitySourceResolution>;
 
-/** Opens the declared provider View in the current workspace. Requires a live interactive View,
- * entities.open, and original read/write authorization; never returns private source bytes. */
+/** Opens the declared provider View in the current workspace. Requires a live interactive View and write access; never returns private source bytes. */
 export function openEntitySource(provider: string, sourceKey: string, entityId: string): Promise<{readonly panelId:string}|{readonly surfaceId:string;readonly generation:number}>;
 
 /** Requests an explicitly published title through the provider's read-only handler.
@@ -617,7 +610,7 @@ export type PluginEvent =
   | {readonly kind: 'event'; readonly sequence: number; readonly value: JsonValue}
   | {readonly kind: 'closed'; readonly sequence: number; readonly code: string};
 /** Ephemeral events use an existing declared public read operation's output schema.
- * Requires api.changes.publish and write authorization; no history, replay or commit receipt. */
+ * Requires a public read operation and write access; no history, replay or commit receipt. */
 export function publishEvent(apiContractKey: string, operationKey: string, value: JsonValue): Promise<void>;
 /** Requires the same public read dependency and authorization as invokeApi.
  * Ordered, bounded delivery; overflow closes the subscription instead of silently dropping events.
@@ -632,7 +625,7 @@ export type PluginJob = {
   readonly state: 'queued'|'running'|'completed'|'failed'|'unknown'|'cancelled';
   readonly result: JsonValue; readonly error: string|null;
 };
-/** Requires jobs.own and the space owner's actual read/write authority; delegated calls cannot enqueue. The declared operation receives {jobId,input}.
+/** Delegated calls cannot enqueue. The declared operation receives {jobId,input}.
  * UTC runAt, <=4 KiB input/result, <=64 retained intents per installation.
  * Runs while the app and original package are enabled; no OS service or cross-device replay.
  * Same request is idempotent. Interrupted running jobs become unknown and never auto-retry. */

@@ -6,9 +6,6 @@
   "runtime": "ecmascript",
   "entry": "main.js",
   "maxInstances": null,
-  "requiredCapabilities": [
-    "ui.dialog"
-  ],
   "providedApis": [
     {
       "apiContractKey": "text-tools",

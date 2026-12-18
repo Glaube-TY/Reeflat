@@ -72,13 +72,7 @@ func (p *PluginDeclaration) decodeCollections(value any, exported map[string]boo
 		for _, action := range actions {
 			switch action {
 			case "list", "get":
-				if !slices.Contains(p.RequiredCapabilities, "data.own.read") {
-					return ErrPluginDeclaration
-				}
 			case "create", "update", "delete", "restore":
-				if !slices.Contains(p.RequiredCapabilities, "data.own.write") {
-					return ErrPluginDeclaration
-				}
 				writes = true
 			default:
 				return ErrPluginDeclaration

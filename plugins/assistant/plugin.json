@@ -9,6 +9,5 @@
   "name": {"zh":"AI 助理","en":"AI Assistant"},
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [],
   "dependencies": []
 }

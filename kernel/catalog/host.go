@@ -83,7 +83,8 @@ type binding struct {
 	record           *storage.PluginInstallation
 	declaration      *contract.PluginDeclaration
 	session          *storage.Session
-	providers        []*storage.Session
+	providers        []func() error
+	readsCalendar    atomic.Bool
 	registration     *broker.Registration
 	mu               sync.Mutex
 	service          *runner.Service
@@ -226,7 +227,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "identity.allocate" || d.OperationID == "system.status" || d.OperationID == "system.environment" {
 			return manage
 		}
-		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" || strings.HasPrefix(d.OperationID, "platform.search.") {
+		if d.OperationID == "platform.storage.choose" || d.OperationID == "platform.storage.revoke" || d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" || strings.HasPrefix(d.OperationID, "platform.search.") {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.extensions.") || strings.HasPrefix(d.OperationID, "platform.safety.") || strings.HasPrefix(d.OperationID, "platform.plugins.configuration.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
@@ -422,17 +423,12 @@ func supported(declaration *contract.PluginDeclaration) error {
 	if issue := declaration.CompatibilityIssue(); issue != "" {
 		return errors.New(issue)
 	}
-	for _, capability := range declaration.RequiredCapabilities {
-		if capability != "system.desktop.read" && capability != "system.desktop.open" && capability != "system.desktop.context-menu" && capability != "system.programs.select" && capability != "system.programs.read" && capability != "system.programs.open" && capability != "system.programs.context-menu" && capability != "system.links.icon" && capability != "system.resources.context-menu" && capability != "system.resources.open" && capability != "system.resources.select" && capability != "system.resources.read" && capability != "system.applications.read" && capability != "system.applications.open" && capability != "system.links.open" && capability != "system.files.open" && capability != "notifications.publish" && capability != "entities.publish" && capability != "entities.read" && capability != "entities.open" && capability != "data.own.read" && capability != "data.own.write" && capability != "files.own.read" && capability != "files.own.write" && capability != "files.own.search" && capability != "api.changes.publish" && capability != "calendar.sources.read" && capability != "jobs.own" && capability != "ui.dialog" {
-			return runner.ErrUnavailable
-		}
-	}
 	return nil
 }
 func operationID(provider, key string) string {
 	return provider + "/" + key
 }
-func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) error {
+func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation, queued bool) error {
 	if !h.available(record) {
 		return storage.ErrForbidden
 	}
@@ -443,9 +439,8 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	if err := supported(declaration); err != nil {
 		return err
 	}
-	// The selected installation binds capabilities to its own approved namespaces.
 	var b *binding
-	session, err := h.root.BindPlugin(ctx, record, slices.Contains(declaration.RequiredCapabilities, "files.own.read"), slices.Contains(declaration.RequiredCapabilities, "files.own.write"), func(ctx context.Context, intent string) (storage.ReferenceSourceSet, error) {
+	session, err := h.root.BindPlugin(ctx, record, func(ctx context.Context, intent string) (storage.ReferenceSourceSet, error) {
 		return h.referenceSources(ctx, b, intent)
 	})
 	if err != nil {
@@ -455,9 +450,9 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	if err != nil {
 		return err
 	}
-	guards := make([]*storage.Session, 0, len(providers))
+	guards := make([]func() error, 0, len(providers))
 	for _, provider := range providers {
-		guard, err := h.root.BindPlugin(ctx, provider, false, false)
+		guard, err := h.root.PluginDependency(ctx, provider)
 		if err != nil {
 			return err
 		}
@@ -481,7 +476,7 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 		}
 		definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{Available: func(ctx context.Context) bool {
 			return h.supports(ctx, declaration.Environments, op.Environments) && h.externalPluginAllowed(ctx, record, op.Key)
-		}, Environments: op.Environments, OperationID: operationID(declaration.Key, op.Key), DomainOperationKey: op.DomainOperationKey, Provider: declaration.Key, OperationKey: op.Key, APIContractKey: apiKey, Watchable: apiKey != "" && op.DomainOperationKey == "read" && slices.Contains(declaration.RequiredCapabilities, "api.changes.publish"), Transports: transports, Description: op.Description, InputSchema: input, OutputSchema: output, Agent: op.Agent}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+		}, Environments: op.Environments, OperationID: operationID(declaration.Key, op.Key), DomainOperationKey: op.DomainOperationKey, Provider: declaration.Key, OperationKey: op.Key, APIContractKey: apiKey, Watchable: apiKey != "" && op.DomainOperationKey == "read", Transports: transports, Description: op.Description, InputSchema: input, OutputSchema: output, Agent: op.Agent}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			if broker.Transport(ctx) != "" {
 				ctx = broker.WithCurrent(ctx, func(context.Context) error {
 					if !h.pluginAPIAllowed(record.ID(), op.Key) {
@@ -508,7 +503,10 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	}
 	h.bindings[record.Key()] = b
 	h.mu.Unlock()
-	if err := errors.Join(h.background.addIntervals(b), h.background.addJobs(b), h.background.addNotifications(b)); err != nil {
+	if queued {
+		err = h.background.wakeJobs(b)
+	}
+	if err := errors.Join(err, h.background.addIntervals(b), h.background.addNotifications(b)); err != nil {
 		h.detach(record.Key())
 		return err
 	}
@@ -522,7 +520,7 @@ func (b *binding) current(ctx context.Context) error {
 		return err
 	}
 	for _, provider := range b.providers {
-		if provider.Current() != nil {
+		if provider() != nil {
 			return runner.ErrUnavailable
 		}
 	}

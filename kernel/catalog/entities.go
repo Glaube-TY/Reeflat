@@ -215,9 +215,6 @@ func (h *Host) resolveEntitySource(ctx context.Context, input json.RawMessage, d
 		return nil, err
 	}
 	if open {
-		if !slices.Contains(caller.declaration.RequiredCapabilities, "entities.open") {
-			return nil, storage.ErrForbidden
-		}
 		if snapshot.Status != "available" {
 			return nil, storage.ErrConflict
 		}

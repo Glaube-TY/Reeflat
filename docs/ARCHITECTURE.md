@@ -74,9 +74,9 @@ Docker 工作台与 Windows 共用 Web 构建、组件、编辑器、主题和�
 
 ### 当前源码能确认什么
 
-- [watchApi 与 subscribeEvent](../sdk/plugin/index.d.ts)已经分别提供授权读结果订阅和有序、有界的事件订阅；[watch_api.go](../kernel/catalog/watch_api.go)注册 api.watch、api.event.watch、api.event.publish 等操作。提供者需声明 api.changes.publish，消费者需声明对应 apiDependencies；不是任意插件互相发送对象。
+- [watchApi 与 subscribeEvent](../sdk/plugin/index.d.ts)已经分别提供授权读结果订阅和有序、有界的事件订阅；[watch_api.go](../kernel/catalog/watch_api.go)注册 api.watch、api.event.watch、api.event.publish 等操作。提供者通过 providedApis 公开只读操作。消费者声明对应的 apiDependencies。
 - [backgroundHub](../kernel/catalog/watch.go)属于当前 Root 的 Host，集中持有订阅、队列、区间任务与作业。watchApi 可在已提交 State（含 Shared Apply）改变后重读授权投影，不需要反复加载可视组件。事件回调保留只读上限，运行时/授权撤销会关闭订阅。当前事件只存在内存中，没有历史回放或提交回执，不能当作持久消息日志。
-- [任务声明](../plugins/tasks/plugin.json)通过 api.changes.publish 与公开 schedule 读方法提供精简日期、完成、回收及修订投影。watchApi 在既有提交钩子上重读；任务不另发一份可能与事务失配的成功事件。ordinary/recurring notificationSources 由同一 backgroundHub 调度，与 View 无关。受影响来源有界重算，设备暂停投递时继续登记。
+- [任务声明](../plugins/tasks/plugin.json)通过公开的 schedule 读方法提供精简日期、完成、回收及修订投影。watchApi 在既有提交钩子上重读；任务不另发一份可能与事务失配的成功事件。ordinary/recurring notificationSources 由同一 backgroundHub 调度，与 View 无关。受影响来源有界重算，设备暂停投递时继续登记。
 - 同一 Broker 注册 platform.events.subscribe/next/close，初始快照后有界等待已提交变化，HTTP 与 MCP 均可调用；目录和 OpenAPI 标明 watchable。POST /api/events 只是这三个方法的受认证 SSE 适配，Windows 与 Docker 共用语义。当前不实现 MCP 协议原生 subscriptions/listen，不承诺持久事件回放。
 
 ### 研究依据与选择

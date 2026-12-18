@@ -14,6 +14,8 @@ import {BrowserPluginView} from './BrowserPluginView';
 import {useViewPresentation} from './view-presentation';
 import {PluginConfiguration} from './PluginConfiguration';
 import {stopExtension} from './extension-trust';
+import ExternalFileAccess from './ExternalFileAccess';
+import {tauriHost} from './tauri-host';
 import {PackageInstaller,type PackagePicker} from './PackageInstaller';
 import {ExtensionCard} from './ExtensionCard';
 import {PluginAppIcon} from './PluginAppIcon';
@@ -99,7 +101,9 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
     {(row.configurable||kept)&&<PluginConfiguration row={row} locale={locale} disabled={busy||safeMode&&!row.bundled||row.available===false||!!row.syncError||!row.enabled&&!kept||retained.length>=8&&!kept} available={available&&(!safeMode||row.bundled)&&!row.issue&&row.enabled} onProtectionChange={protection}/>}
     {available&&!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.update2"))+row.name[locale]} title={translate(zh, "workbench.updatePackage")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept} aria-label={(translate(zh, "workbench.uninstall"))+row.name[locale]} title={translate(zh, "workbench.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
     {available&&<input type="checkbox" role="switch" disabled={busy||kept||blocked(row)} aria-label={(translate(zh, "workbench.enable"))+row.name[locale]} checked={row.enabled} onChange={()=>void enable(row)}/>}
-   </>}/>;
+   </>}>
+    {tauriHost&&available&&row.enabled&&row.registered&&(!safeMode||row.bundled)&&<ExternalFileAccess row={row} locale={locale}/>}
+   </ExtensionCard>;
   })}</ul>
   {!listed.some(matches)&&<p data-rf-ui="empty">{translate(zh, "workbench.noMatchingPlugins")}</p>}
  </section>;

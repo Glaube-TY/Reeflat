@@ -24,7 +24,7 @@ import (
 
 func (h *Host) systemAccess(ctx context.Context, capability string, write bool) (func(context.Context) error, error) {
 	caller, _ := ctx.Value(pluginBindingKey{}).(*binding)
-	if caller == nil || caller.host != h || !slices.Contains(caller.declaration.RequiredCapabilities, capability) {
+	if caller == nil || caller.host != h {
 		return nil, storage.ErrForbidden
 	}
 	current := caller.current

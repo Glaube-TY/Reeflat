@@ -167,7 +167,7 @@ func (s *Session) listFlexibleRecords(ctx context.Context, request RecordListReq
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return RecordPage{}, ErrForbidden
 	}
 	if err := r.guardState(ctx, r.db["state"]); err != nil {

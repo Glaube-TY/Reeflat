@@ -114,7 +114,6 @@ type PluginDeclaration struct {
 	ProvidedAPIs                 []PluginAPI
 	Dependencies                 []PluginDependency
 	APIDependencies              []PluginAPIDependency
-	RequiredCapabilities         []string
 	DefaultViewKey               string
 	AppIcon                      string
 	Views                        []PluginView
@@ -142,6 +141,14 @@ func (p *PluginDeclaration) Operation(key string) (PluginOperation, bool) {
 }
 
 func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
+	return decodePluginDeclaration(source, false)
+}
+
+func DecodeBundledSelection(source []byte) (*PluginDeclaration, error) {
+	return decodePluginDeclaration(source, true)
+}
+
+func decodePluginDeclaration(source []byte, bundledSelection bool) (*PluginDeclaration, error) {
 	var raw map[string]any
 	if len(source) > 128*1024 || Decode(source, &raw) != nil {
 		return nil, ErrPluginDeclaration
@@ -149,8 +156,16 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 	if _, legacy := raw["sdk"]; legacy || !pluginIntegerEqual(raw["format"], 1) {
 		return nil, ErrUnsupportedDeclaration
 	}
-	required := []string{"format", "key", "version", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "requiredCapabilities", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	if !objectFields(raw, required, []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources", "requiredFeatures", "retiredFields"}) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
+	required := []string{"format", "key", "version", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
+	optional := []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources", "requiredFeatures", "retiredFields"}
+	if bundledSelection {
+		for field := range raw {
+			if !slices.Contains(required, field) && !slices.Contains(optional, field) {
+				delete(raw, field)
+			}
+		}
+	}
+	if !objectFields(raw, required, optional) || raw["runtime"] != "ecmascript" && raw["runtime"] != "static" && raw["runtime"] != "none" {
 		return nil, ErrPluginDeclaration
 	}
 	p := &PluginDeclaration{Format: 1, Runtime: raw["runtime"].(string)}
@@ -253,20 +268,6 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 			return nil, ErrPluginDeclaration
 		}
 	} else if raw["entry"] != nil {
-		return nil, ErrPluginDeclaration
-	}
-	supported := []string{"entities.publish", "entities.read", "entities.open", "data.own.read", "data.own.write", "files.own.read", "files.own.write", "files.own.search", "api.changes.publish", "calendar.sources.read", "ui.dialog", "system.resources.read", "system.resources.select", "system.resources.open", "system.resources.context-menu", "system.applications.read", "system.applications.open", "system.desktop.read", "system.desktop.open", "system.desktop.context-menu", "system.programs.select", "system.programs.read", "system.programs.open", "system.programs.context-menu", "system.links.icon", "system.links.open", "system.files.open", "notifications.publish", "jobs.own"}
-	p.RequiredCapabilities, ok = pluginStrings(raw["requiredCapabilities"], len(supported))
-	if !ok {
-		return nil, ErrPluginDeclaration
-	}
-	for _, capability := range p.RequiredCapabilities {
-		if !slices.Contains(supported, capability) {
-			return nil, ErrPluginDeclaration
-		}
-	}
-	has := func(c string) bool { return slices.Contains(p.RequiredCapabilities, c) }
-	if has("files.own.search") && !has("files.own.read") || has("entities.open") && !has("entities.read") {
 		return nil, ErrPluginDeclaration
 	}
 	if raw["storage"] != nil {
@@ -412,18 +413,6 @@ func DecodePluginDeclaration(source []byte) (*PluginDeclaration, error) {
 			return nil, ErrPluginDeclaration
 		}
 		p.CalendarSource = key
-	}
-	if has("api.changes.publish") {
-		readSource := false
-		for _, api := range p.ProvidedAPIs {
-			for _, key := range api.Operations {
-				op, _ := p.Operation(key)
-				readSource = readSource || op.DomainOperationKey == "read"
-			}
-		}
-		if !readSource {
-			return nil, ErrPluginDeclaration
-		}
 	}
 	dependencies, ok := pluginList(raw["dependencies"], 64)
 	if !ok {

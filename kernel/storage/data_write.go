@@ -169,7 +169,7 @@ func (s *Session) resolveDataIntent(ctx context.Context, intent *dataIntent, rev
 }
 
 func (s *Session) writeRecords(ctx context.Context, request string, commands []RecordMutation, batch bool) (any, bool, error) {
-	if contract.IsReadOnly(ctx) || !s.DataWriteAllowed() {
+	if contract.IsReadOnly(ctx) || !s.CanWrite() {
 		return nil, false, ErrForbidden
 	}
 	if !contract.IsID(request) {

@@ -1,4 +1,4 @@
-import {translate, type MessageKey} from '../../../packages/i18n/messages.mts';
+import {translate} from '../../../packages/i18n/messages.mts';
 import {useContext,useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
 import {extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
 import {OperationError} from '@reeflat/contracts';
@@ -15,7 +15,7 @@ const messages={
  unavailable:"workbench.cannotConfirmTheCurrentStateThePackageIs",
 } as const;
 export interface PackagePicker {choose(key?:string):void}
-interface Inspection extends ExtensionManifest {kind:ExtensionKind;key:string;name:{en:string;zh:string};version:string;digest:string;requiredCapabilities:string[];activationAvailable:boolean;expectedRevision:number|null;selected:boolean;installed:boolean;context:string}
+interface Inspection extends ExtensionManifest {kind:ExtensionKind;key:string;name:{en:string;zh:string};version:string;digest:string;activationAvailable:boolean;expectedRevision:number|null;selected:boolean;installed:boolean;context:string}
 interface Selection {packageBase64:string;inspection:Inspection;blocked:boolean;requestId?:string}
 function readPackage(file:File):Promise<string>{return new Promise((resolve,reject)=>{
  const reader=new FileReader();reader.onerror=()=>reject(Error('unreadable'));
@@ -65,17 +65,11 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
   }catch{setMessage('unavailable');}
   finally{setBusy(false);}
  };
- const capabilities:Record<string,MessageKey>={
-  'files.own.read':"workbench.readPluginFiles",'files.own.write':"workbench.changePluginFiles",
-  'files.own.search':"workbench.searchPluginFiles",'ui.dialog':"workbench.interactiveDialogs",
-  'api.changes.publish':"workbench.publishDataChanges",'jobs.own':"workbench.backgroundJobs",
- };
  return <div data-rf-part="package-installer">
   <input type="file" hidden ref={picker} accept={suffix} aria-label={label} onChange={event=>{const file=event.target.files?.[0];event.target.value='';void select(file);}}/>
   {(message||busy)&&<p role="status">{message?translate(zh,messages[message]):(translate(zh, "workbench.processing"))}</p>}
   {selection&&<section aria-labelledby={reviewId} data-rf-part="package-review"><h3 id={reviewId} tabIndex={-1} ref={title}>{selection.inspection.name[locale]} <span>{selection.inspection.version}</span></h3>
    {issue?<p role="alert">{issue}</p>:<p>{translate(locale,'extension.compatible',[selection.inspection.minAppVersion])}</p>}
-   {!!selection.inspection.requiredCapabilities?.length&&<ul aria-label={translate(zh, "workbench.requestedCapabilities")}>{selection.inspection.requiredCapabilities.map(key=><li key={key}>{translate(zh,capabilities[key]??"workbench.capabilityNotCurrentlySupported")}</li>)}</ul>}
    {!issue&&!selection.inspection.activationAvailable&&<p>{translate(zh, "workbench.thisBuildCannotEnableThisExtension")}</p>}
    <div>
     {!selection.inspection.installed&&<button type="button" disabled={busy||selection.blocked||!!issue||!selection.inspection.activationAvailable} onClick={()=>void install(true)}>{translate(locale,'extension.installEnable')}</button>}

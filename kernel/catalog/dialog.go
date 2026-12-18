@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -444,9 +443,6 @@ func (surface *DialogSurface) open(ctx context.Context, request json.RawMessage)
 	source := surface.source
 	if err := surface.current(ctx); err != nil {
 		return nil, err
-	}
-	if !slices.Contains(source.declaration.RequiredCapabilities, "ui.dialog") {
-		return nil, storage.ErrForbidden
 	}
 	var raw struct {
 		Prompt              json.RawMessage `json:"prompt"`

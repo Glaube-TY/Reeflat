@@ -15,7 +15,6 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
-// The trusted user adapter selects a plugin; its calls still use that plugin's current grants.
 func (h *Host) storageAPIDefinitions() []broker.Definition {
 	definitions := []broker.Definition{{Descriptor: broker.Descriptor{OperationID: "platform.storage.describe", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 		if string(input) != "{}" {
@@ -96,25 +95,36 @@ func (h *Host) storageAPIDefinitions() []broker.Definition {
 		return h.configureServiceNetwork(ctx, args.State, args.Enabled, args.Port, args.Rotate, args.RemoteEnabled)
 	}})
 
-	definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.storage.grant", DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+	definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.storage.choose", DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 		var args struct {
-			PluginKey string                  `json:"pluginKey"`
-			Directory platform.DirectoryGrant `json:"directory"`
-			Write     bool                    `json:"write"`
+			PluginKey      string `json:"pluginKey"`
+			InstallationID string `json:"installationId"`
+			Revision       int64  `json:"revision"`
+			Purpose        string `json:"purpose"`
+			Replace        string `json:"replace,omitempty"`
 		}
-		if len(input) > 16384 || contract.Decode(input, &args) != nil {
+		if contract.Decode(input, &args) != nil || args.Purpose != "import" && args.Purpose != "export" || args.Replace != "" && !contract.IsID(args.Replace) {
 			return nil, errors.New("invalid_argument")
 		}
 		h.mu.Lock()
 		binding := h.bindings[args.PluginKey]
 		h.mu.Unlock()
-		if binding == nil || binding.current(ctx) != nil {
+		if contract.IsReadOnly(ctx) || broker.Transport(ctx) != "" || binding == nil || binding.record.ID() != args.InstallationID || binding.record.Revision() != args.Revision || binding.current(ctx) != nil {
 			return nil, storage.ErrForbidden
 		}
-		if !slices.Contains(h.environment(ctx).Capabilities, "system.resources.select") {
+		selector, ok := h.system.(platform.ResourceSelector)
+		if !ok || !slices.Contains(h.environment(ctx).Capabilities, "system.resources.select") {
 			return nil, platform.ErrUnavailable
 		}
-		return binding.session.SetExternalFileGrant(ctx, args.Directory, args.Write)
+		names := binding.declaration.Name
+		directory, err := selector.SelectResourceDirectory(broker.WithCurrent(ctx, binding.current), platform.ResourceSelection{PluginKey: args.PluginKey, NameEN: names["en"], NameZH: names["zh"], Purpose: args.Purpose})
+		if err != nil || directory == nil {
+			return nil, err
+		}
+		if err := binding.current(ctx); err != nil {
+			return nil, err
+		}
+		return binding.session.SetExternalFileGrant(ctx, *directory, args.Purpose == "export", args.Replace)
 	}})
 	definitions = append(definitions, broker.Definition{Descriptor: broker.Descriptor{OperationID: "platform.storage.revoke", DomainOperationKey: "write"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 		var args struct {
@@ -127,7 +137,7 @@ func (h *Host) storageAPIDefinitions() []broker.Definition {
 		h.mu.Lock()
 		binding := h.bindings[args.PluginKey]
 		h.mu.Unlock()
-		if binding == nil || binding.current(ctx) != nil {
+		if broker.Transport(ctx) != "" || binding == nil || binding.current(ctx) != nil {
 			return nil, storage.ErrForbidden
 		}
 		return nil, binding.session.RevokeExternalFileGrant(ctx, args.ID)

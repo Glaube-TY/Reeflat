@@ -223,19 +223,6 @@ func (s *Session) beginSystemAction(ctx context.Context, invocation, method stri
 		if err := s.currentSelection(ctx, tx); err != nil {
 			return err
 		}
-		declaration, err := contract.DecodePluginDeclaration(s.selection.descriptor)
-		capability := method
-		switch method {
-		case "system.resources.menu":
-			capability = "system.resources.context-menu"
-		case "system.desktop.menu":
-			capability = "system.desktop.context-menu"
-		case "system.programs.menu":
-			capability = "system.programs.context-menu"
-		}
-		if err != nil || !slices.Contains(declaration.RequiredCapabilities, capability) {
-			return ErrForbidden
-		}
 		if method == "system.resources.open" || method == "system.resources.menu" {
 			var args ResourceActionInput
 			if contract.Decode(normalized, &args) != nil {

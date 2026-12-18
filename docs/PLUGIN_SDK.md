@@ -1,18 +1,18 @@
 # 插件、主题与公共 SDK
 
-公共入口、权限语义和主题钩子的兼容承诺见[SDK 稳定边界](sdk/STABILITY.md)。
+公共入口、访问边界和主题钩子的兼容承诺见[SDK 稳定边界](sdk/STABILITY.md)。
 
 ## 开放边界
 
 宿主前端为 React；第三方作者可以使用 React、Vue、Svelte、TypeScript 或普通 JS。交付物是清单和 HTML/CSS/JS/静态资源；普通用户不安装开发工具。纯逻辑插件可以没有 HTML 或 View。
 
-内置源码在 plugins/<key>/，随软件直接构建加载。第三方从 Data Root 动态安装。两者使用同一注册、身份、SDK、权限、实例及数据生命周期，加载适配可以不同。内置更新保留 Panel/Workspace UUID、布局、配置、启停偏好和未保存输入，扩展目录无独立版本。一个插件可以贡献多个工作台 View。已有主组件保持 `main` 与默认入口，轻量摘要可独立添加。搜索、回收或应用目录仍在所属组件内打开。
+内置源码在 plugins/<key>/，随软件直接构建加载。第三方从 Data Root 动态安装。两者使用同一注册、身份、SDK、实例及数据生命周期，加载适配可以不同。内置更新保留 Panel/Workspace UUID、布局、配置、启停偏好和未保存输入，扩展目录无独立版本。一个插件可以贡献多个工作台 View。已有主组件保持 `main` 与默认入口，轻量摘要可独立添加。搜索、回收或应用目录仍在所属组件内打开。
 
 新版内置模块遇到同名的已有用户安装时保留原安装、更新入口和存储方式。宿主先还原已同步的安装选择，仅为软件声明的可信前身接续内置身份。
 
 ## 声明与身份
 
-包声明稳定机器 key、发行版本、最低软件版本、资源清单、执行入口、贡献、激活条件、能力和数据形状。插件、主题和图标可提供可选的 description:{zh:string,en:string}，两种语言都必需、非空且每项最多 4096 UTF-8 字节；内容是纯文本，换行可保留。已安装目录从原声明返回 description，UI 卡片显示两行，详情显示全文；未提供时省略简介。此字段不授予能力或执行 HTML，沿用同一 platform.plugins.list 及其 HTTP/MCP 注册。唯一安装身份由 Host 绑定，运行 generation 可撤销。自报 builtin、同名 key、包 hash、Panel ID 或同步包不授予权限。
+包声明稳定机器 key、发行版本、最低软件版本、资源清单、执行入口、贡献、激活条件和数据形状。插件、主题和图标可提供可选的 description:{zh:string,en:string}，两种语言都必需、非空且每项最多 4096 UTF-8 字节；内容是纯文本，换行可保留。已安装目录从原声明返回 description，UI 卡片显示两行，详情显示全文；未提供时省略简介。此字段不授予能力或执行 HTML，沿用同一 platform.plugins.list 及其 HTTP/MCP 注册。唯一安装身份由 Host 绑定，运行 generation 可撤销。自报 builtin、同名 key、包 hash、Panel ID 或同步包不授予权限。
 
 一个 key 只能有一个有效代码绑定。来源改变需要可信更新关系和用户确认；安装成功不等于激活成功。包、模块、View/Service/Operation 不创建平行注册库。
 
@@ -40,7 +40,7 @@
 
 `storage.format` 固定为 `1`。它只标识存储表声明的文法。它与清单文法相互独立。
 
-主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments`、`requiredCapabilities` 和 `dependencies`。主题及图标包另含 `appearance`。
+主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments` 和 `dependencies`。主题及图标包另含 `appearance`。
 
 插件可用 `appIcon` 指向包内图片。请使用正斜杠分隔的相对路径。仅支持 `.webp`、`.png` 和 `.svg`，大小为 1 字节至 256 KiB。请将图片放入打包目录。推荐使用留有透明圆角的 256 × 256 图片。宿主按安装修订号读取图片，通过 `<img>` 显示。未声明或加载失败时使用视图的 `iconKey`。导航和操作按钮继续使用线性图标。
 
@@ -51,9 +51,9 @@
 - `manifest/services.json` 持有 `intervals`。只有周期调度时填写，运行入口仍在 `plugin.json`。
 - `manifest/integrations.json` 持有 `entitySources`、`entitySourceIntents`、`calendarSource`、`notificationSources`，按已有 key 引用操作和组件。
 
-没有对应功能时省略文件。现有完整单文件作者输入可直接打包，启用分文件时每个字段只声明一次。所有内置组件入口都使用 `src/views/<viewKey>.tsx`，包括 `src/views/main.tsx`。入口默认导出组件，由构建从声明核对并纳入包，运行入口沿用 `registerView`。打包在作者侧组装有效清单，并从交付资源生成 `files`。视图入口和资源路径仍相对打包输入根目录。安装使用发布包里的一份有效声明，按已有授权及大小限制校验。纯后台服务可只声明运行入口及所用操作或调度。
+没有对应功能时省略文件。现有完整单文件作者输入可直接打包，启用分文件时每个字段只声明一次。所有内置组件入口都使用 `src/views/<viewKey>.tsx`，包括 `src/views/main.tsx`。入口默认导出组件，由构建从声明核对并纳入包，运行入口沿用 `registerView`。打包在作者侧组装有效清单，并从交付资源生成 `files`。视图入口和资源路径仍相对打包输入根目录。安装使用发布包里的一份有效声明，校验结构、资源与大小限制。纯后台服务可只声明运行入口及所用操作或调度。
 
-实体来源的 `records` 绑定可指向本插件的声明式记录类型或通用记录集合。同一内置插件可同时发布两种来源。通用集合按自身命名空间读取，沿用 `data.own.read` 及实体发布授权。
+实体来源的 `records` 绑定可指向本插件的声明式记录类型或通用记录集合。同一内置插件可同时发布两种来源。通用集合按自身命名空间读取。宿主检查来源绑定和消费意图。
 
 受信任内置组件可在实体来源的 `open` 中声明 `focus: true`。宿主沿用 `viewKey` 和已声明的读取 `operationKey`，核对当前实体与目标实例后，请目标组件定位实体。按已有组件实例导航，缺少目标时反馈不可用。
 
@@ -67,7 +67,7 @@
 
 ## 环境声明与检测
 
-插件、views 中的每个 View、operations 中的每个方法都可声明 environments。各层限制取交集，不创建另一套注册，也不替代 requiredCapabilities、权限、安装身份或 View 授权。省略表示不额外限制；已提供的数组不能为空，取值唯一且必须有效。
+插件、views 中的每个 View、operations 中的每个方法都可声明 environments。各层限制取交集。宿主仍核验安装身份和 View 租约。省略表示不额外限制；已提供的数组不能为空，取值唯一且必须有效。
 
 ```json
 "environments": {
@@ -88,25 +88,25 @@ SDK 根入口与 connectView() 均提供 getEnvironment()，调用已注册的 s
 
 公开实现位于 sdk/plugin/，类型由 index.d.ts、browser.d.ts 和 ui.d.ts 定义，执行入口为 index.js、browser.js 和 ui.js，封包入口为 pack.mjs。声明与实际处理器必须一致，示例只使用已实现能力。
 
-SDK 通过统一 Broker 提供身份、受控自有文件/配置/typed 数据、公开操作、事件/watch、调度、通知、对话框和受限系统交互。能力以实际声明、授权、平台支持和当前运行代次为前提。
+SDK 通过统一 Broker 提供身份、受控自有文件/配置/typed 数据、公开操作、事件/watch、调度、通知、对话框和受限系统交互。空间信任第三方扩展后，已启用的插件可直接调用公开 SDK。插件无需逐项申请权限。宿主核验安装身份、运行代次和环境支持。只读调用不能写入。AI 委托审批和外部接口访问控制独立生效。
 
 插件不持有 Root、SQL、Repository、密钥或授权签发器；跨插件只使用对方公开 API。数据读取先授权再 count/sort/page；写入执行 CAS 和原事务。Unknown 通过原请求只读查询，不盲重试。
 
 ### 统一文件与结构化存储
 
-`saveData(data)` 默认 JSON 保存到 files/<pluginKey>/data.json；`saveData(path, data, options)`、`loadData(path, options)`、`lookupData` 和 `removeData` 支持命名文件。format 可选 json/text/base64；相对路径属于当前插件，当前插件目录内的绝对路径解析为同一文件身份。内置与第三方共用现有 files.* 事务、版本、CAS、权限和文件读取处理器。
+`saveData(data)` 默认 JSON 保存到 files/<pluginKey>/data.json；`saveData(path, data, options)`、`loadData(path, options)`、`lookupData` 和 `removeData` 支持命名文件。format 可选 json/text/base64；相对路径属于当前插件，当前插件目录内的绝对路径解析为同一文件身份。内置与第三方共用现有 files.* 事务、版本、CAS 和文件读取处理器。
 
-拥有 `files.own.search` 时，可用 `recentFiles({… , includeDisplay:true})` 随路径和时间读取当前版本身份，以及已有的标题与图标。插件从其原始文件得到展示数据后，用 `cacheFileDisplays` 每批补齐最多五条。内核核对当前自有文件的版本和内容摘要。本机 SQL 索引用于摘要展示，可按需重建，文件正文和同步以原事务为准。已有目标 ID 的摘要列表可调用 `fileSummaries` 批量查询最多五个当前自有文件。按受管逻辑路径读取可用 `lookupFile(path,{logicalOnly:true})`。文件分页可通过 `newestUpdated:true` 按当前版本时间倒序。 `fileReferenceSummaries` 以同一插件的 `<pathPrefix>/<fileId>.json` 受管文件作为引用，每页最多返回五个仍可读的目标，支持按引用版本、目标创建或目标更新时间切换排序。续页归属原顺序与快照。
+可用 `recentFiles({… , includeDisplay:true})` 随路径和时间读取当前版本身份，以及已有的标题与图标。插件从其原始文件得到展示数据后，用 `cacheFileDisplays` 每批补齐最多五条。内核核对当前自有文件的版本和内容摘要。本机 SQL 索引用于摘要展示，可按需重建，文件正文和同步以原事务为准。已有目标 ID 的摘要列表可调用 `fileSummaries` 批量查询最多五个当前自有文件。按受管逻辑路径读取可用 `lookupFile(path,{logicalOnly:true})`。文件分页可通过 `newestUpdated:true` 按当前版本时间倒序。 `fileReferenceSummaries` 以同一插件的 `<pathPrefix>/<fileId>.json` 受管文件作为引用，每页最多返回五个仍可读的目标，支持按引用版本、目标创建或目标更新时间切换排序。续页归属原顺序与快照。
 
-scope 默认为 shared。`scope:'device'` 写入 files/<pluginKey>/.local，不生成同步业务事务。外部绝对路径需用户在「设置 → 文件权限」为该插件选择文件夹并授予只读或读写权限；可显式指定 `scope:'external'`。外部授权属于当前安装与设备，验证 Windows 目录身份、链接和当前权限，不能访问任意空间的私有数据库或越过授权目录。撤销不删除外部文件；删除采用保留备份的发布过程。
+scope 默认为 shared。`scope:'device'` 写入 files/<pluginKey>/.local，不生成同步业务事务。外部绝对路径可指定 `scope:'external'`。在桌面端的插件详情中选择导入来源或导出目标。导入来源只读。导出目标支持读取、写入和删除。更换目录保留原用途。宿主核验安装身份、目录身份和路径范围。链接和空间私有目录受保护。断开位置不会删除文件。
 
 SDK 保存记住读到的 revision/hash，外部变化返回 conflict/external_change。错误保留 requestId/fileId/scope；`dataWriteOutcome` 核对原结果，不自动生成新请求重试。设备/外部写入可通过 `pendingScopedData` 找回请求，`reconcileScopedData` 显式验证并完成同一受保护原请求，`cancelScopedData` 只取消尚未发布的上传；`forgetScopedData` 仅移除已知终态回执，Unknown 或未完成输入仍由平台拒绝清理。已准备但未确认的输入不能当缓存清掉。当前单文件有界上限为 1 MiB，大于单帧的数据走现有分块上传。自有文件上传状态返回插件内的相对 path，便于核对受保护原输入属于哪个实体，不返回私有 Root。
 
-通用记录通过 `data.own.read`、`data.own.write` 授权使用 `createRecord/updateRecord/deleteRecord/restoreRecord/getRecord/listRecords`。`typeKey` 是插件自己的集合名，由小写字母、数字及分隔符 `.`、`_`、`-` 组成，以字母开头且最多 126 字符。平台按安装身份确定插件归属。`values` 接受 JSON 字段，记录的 `entityId`、`revision`、`createdAt`、`updatedAt` 与 `deletedAt` 由平台提供。更新默认合并顶层字段，`replace: true` 整份替换业务字段，可移除旧字段。合并后的通用记录最多 12 KiB。单次写入含命令头和读取依据最多 7168 字节。更新、删除和恢复使用原实体与 CAS，`recordWriteOutcome` 核对原请求。
+通用记录使用 `createRecord/updateRecord/deleteRecord/restoreRecord/getRecord/listRecords`。`typeKey` 是插件自己的集合名，由小写字母、数字及分隔符 `.`、`_`、`-` 组成，以字母开头且最多 126 字符。平台按安装身份确定插件归属。`values` 接受 JSON 字段，记录的 `entityId`、`revision`、`createdAt`、`updatedAt` 与 `deletedAt` 由平台提供。更新默认合并顶层字段，`replace: true` 整份替换业务字段，可移除旧字段。合并后的通用记录最多 12 KiB。单次写入含命令头和读取依据最多 7168 字节。更新、删除和恢复使用原实体与 CAS，`recordWriteOutcome` 核对原请求。
 
 ### 同步依赖键
 
-`manifest/data.json` 可声明 `syncDependencies`。插件须有 `data.own.write` 权限。每个插件最多声明 64 项。`type` 只能引用本插件的 `storage.types`。`operation` 取 `upsert`、`delete` 或 `restore`。`fields` 最多含 8 个不同的标量字段。空数组表示集合版本。可用 `idKey` 匹配子实体对本实体的引用。同名依赖的字段类型和顺序必须一致。`write` 为 `true` 时更新依赖版本。为 `false` 时只读取版本。
+`manifest/data.json` 可声明 `syncDependencies`。每个插件最多声明 64 项。`type` 只能引用本插件的 `storage.types`。`operation` 取 `upsert`、`delete` 或 `restore`。`fields` 最多含 8 个不同的标量字段。空数组表示集合版本。可用 `idKey` 匹配子实体对本实体的引用。同名依赖的字段类型和顺序必须一致。`write` 为 `true` 时更新依赖版本。为 `false` 时只读取版本。
 
 ```json
 {
@@ -141,7 +141,7 @@ SDK 保存记住读到的 revision/hash，外部变化返回 conflict/external_c
 }
 ```
 
-宿主为每个动作注册 `<prefix>-<action>`。写动作共享 `<prefix>-outcome`。声明读取动作须有 `data.own.read`。声明写入动作须有 `data.own.write`。删除默认为高影响。其他写入默认为常规。`safety` 可按已声明的写动作指定档位。传输声明可省略。选择传输仍须通过插件接口授权。View 的操作和菜单可引用合成名称。
+宿主为每个动作注册 `<prefix>-<action>`。写动作共享 `<prefix>-outcome`。删除默认为高影响。其他写入默认为常规。`safety` 可按已声明的写动作指定档位。传输声明可省略。选择传输仍须通过插件接口授权。View 的操作和菜单可引用合成名称。
 
 纯托管插件使用 `runtime: "none"` 和 `entry: null`。Go 内核直接执行。插件可提供静态 Web View。需要自定义操作时使用 `runtime: "ecmascript"`。两类操作共用同一 Broker。合成操作可从 View、OpenAPI、HTTP、CLI、MCP 与 AI 助理发现和调用。发现范围由安装、授权、传输和环境共同决定。
 
@@ -186,9 +186,9 @@ if (basis) {
 
 ### 受管附件
 
-`writeAttachmentChunk` 使用 `data.own.write`。每帧重复相同的请求标识、名称、媒体类型和清单。清单包含附件、版本、对象三个独立 UUID、字节数、小写 SHA-256 和 `layout: 'whole'`。整件上限为 64 MiB。每帧 `contentBase64` 解码后最多 8192 字节。首次写入使用 `expectedRevision: 0`。替换时还要指定前一版本的 `predecessor` 和当前修订。
+`writeAttachmentChunk` 写入自有附件。每帧重复相同的请求标识、名称、媒体类型和清单。清单包含附件、版本、对象三个独立 UUID、字节数、小写 SHA-256 和 `layout: 'whole'`。整件上限为 64 MiB。每帧 `contentBase64` 解码后最多 8192 字节。首次写入使用 `expectedRevision: 0`。替换时还要指定前一版本的 `predecessor` 和当前修订。
 
-不传内容时可取得已接收字节数。按返回的 `received` 设置下一帧的 `offset`。空对象使用空字符串提交。只有 `complete: true` 才返回写入回执。最终回执丢失时先用 `recordWriteOutcome` 核对。宿主保留集合名 `reeflat-attachments`。插件使用 `readAttachmentChunk({attachmentId, versionId, offset})` 读取自有附件。此操作需要 `data.own.read`。按解码后的长度推进偏移。读到 `totalBytes` 时停止。
+不传内容时可取得已接收字节数。按返回的 `received` 设置下一帧的 `offset`。空对象使用空字符串提交。只有 `complete: true` 才返回写入回执。最终回执丢失时先用 `recordWriteOutcome` 核对。宿主保留集合名 `reeflat-attachments`。插件使用 `readAttachmentChunk({attachmentId, versionId, offset})` 读取自有附件。按解码后的长度推进偏移。读到 `totalBytes` 时停止。
 
 `commitRecords` 支持同一插件跨集合批量写入，最多 32 个不同 UUID。通用记录可创建、更新、删除、恢复，或通过 `check` 校验版本。普通更新合并字段，`replace: true` 替换整份字段。同一批可混合声明式集合和通用集合。字段补丁单独提交。所有版本校验、记录更新和总回执一起落盘，任意一条失败时整批回滚。中断后可查询 `recordWriteOutcome`，也可用同一 `requestId` 和原参数重试。已有回执时返回原结果，改变原参数会报告冲突。中枢按已提交的实体与原子单元接收增量。
 
@@ -196,13 +196,13 @@ if (basis) {
 
 `systemStatus()` 返回当前平台、架构、工作空间就绪状态、存储引擎与 UTC 时间；不把私有 Root 或系统执行器交给插件。
 
-`openFile(fileId,{revision,name})` 经 `system.files.open` 打开插件自有文件的已授权版本，要求 files.own.read 和 system.files.open。平台核验版本、摘要和文件身份。系统默认应用打开只读副本。此缓存不同步。常见文档、媒体和归档支持直接打开。其他类型使用另存为。笔记和任务的 `asset-open` 支持无界面调用。调用方提供所属组件、文件修订和原请求 ID。用 `asset-open-outcome` 核对原请求。
+`openFile(fileId,{revision,name})` 经 `system.files.open` 打开插件自有文件的指定版本。宿主须支持 system.files.open。平台核验版本、摘要和文件身份。系统默认应用打开只读副本。此缓存不同步。常见文档、媒体和归档支持直接打开。其他类型使用另存为。笔记和任务的 `asset-open` 支持无界面调用。调用方提供所属组件、文件修订和原请求 ID。用 `asset-open-outcome` 核对原请求。
 
 ### 目录、桌面与启动目标
 
 目录统一使用 getResourceBinding/selectResourceDirectory/listResourceDirectory/resourceEntryIcon/openResourceEntry/showResourceContextMenu。平台保留绝对路径与目录身份，插件只使用相对 entryKey；setResourceOptions 通过 binding.state 做 CAS，可隐藏 .lnk/.url 或只列可启动文件，不改动外部文件。目录按层分页，图标独立读取；系统图标支持16/24/32/48/64/96/128/192/256物理像素，PNG不超过8KiB，复杂图标按更小系统尺寸返回，保留原16KiB调用帧门禁；当前每层最多 4096 项、单页最多 20 项，目录链接/重解析点拒绝。
 
-listDesktopItems/desktopIcon/openDesktopItem/showDesktopContextMenu 使用 Windows Shell 桌面命名空间。selectPrograms 使用原生多选窗口授权程序。平台向插件返回稳定 targetId 与名称。目录选择、程序选择和交互菜单使用当前可写 View。读取与打开分别声明 system.resources、system.desktop、system.programs 能力。
+listDesktopItems/desktopIcon/openDesktopItem/showDesktopContextMenu 使用 Windows Shell 桌面命名空间。selectPrograms 使用原生多选窗口授权程序。平台向插件返回稳定 targetId 与名称。目录选择、程序选择和交互菜单使用当前可写 View。宿主按设备、安装、面板和槽位绑定目录。软件更新保留绑定。卸载或断开后须重新选择。
 
 websiteIcon 需要 system.links.icon，由平台读取网站原点首页和图标，无 cookies/凭据，不访问内网或任意用户 URL 路径；有界重定向、体积、帧数和像素验证后返回小 PNG；可选网络读取最多 750ms，慢站点回退默认图标，不占满插件执行预算。normalizeIcon 是同一位图归一化器的纯输入接口；不赋予文件或系统访问权。网站打开继续使用 openLink 和系统默认浏览器。
 
@@ -210,7 +210,7 @@ websiteIcon 需要 system.links.icon，由平台读取网站原点首页和图�
 
 getViewState/setViewState 保存组件的设备级偏好。平台核验当前安装、组件身份与 CAS state。目录读取、图标、选项和偏好接口可传 `panel:{workspaceId,panelId,viewKey}`。`files/open` 提供同一 `panel`、`browse` 返回的 `state`、相对 `id` 和 `requestId`。用 `files/open-outcome` 核对回执。`files/disconnect` 按组件和状态解除授权。Windows 上的 `launcher/launch` 使用所属组件和原目标。快捷方式校验修订，目录目标校验授权状态。用 `launcher/launch-outcome` 核对回执。
 
-Windows 原生 Shell 菜单使用对应 system.resources/system.desktop/system.programs.context-menu 声明能力，实际命令执行前继续核验当前授权和执行认领；保留系统扩展，有本地命令时在“更多”合入平台工作台操作，没有时直接显示工作台操作；主进程验证所属窗口并在原调用交付后路由。组件不自行实现菜单窗口或系统执行器。打开/取消菜单不产生系统执行记录；仅在原生命令认领时持久化回执，实际执行后的 Unknown 仍需核对，不自动重放。历史未观察回执阻止新的命令时返回可恢复的 system_action_pending，不将当前未执行请求视为 Unknown 或停用插件。
+Windows 原生 Shell 菜单要求当前宿主支持对应菜单操作，实际命令执行前继续核验当前授权和执行认领；保留系统扩展，有本地命令时在“更多”合入平台工作台操作，没有时直接显示工作台操作；主进程验证所属窗口并在原调用交付后路由。组件不自行实现菜单窗口或系统执行器。打开/取消菜单不产生系统执行记录；仅在原生命令认领时持久化回执，实际执行后的 Unknown 仍需核对，不自动重放。历史未观察回执阻止新的命令时返回可恢复的 system_action_pending，不将当前未执行请求视为 Unknown 或停用插件。
 
 ### 本机外部应用与 Agent
 
@@ -236,7 +236,7 @@ Windows 原生 Shell 菜单使用对应 system.resources/system.desktop/system.p
 
 MCP 客户端使用上述 URL 和 Authorization 请求头，不需要 stdio 命令或打开工作台。当前为无状态请求/响应，不提供持续流订阅。HTTP 200 或 MCP 传输成功不代表业务成功，必须检查 ok/code；Unknown 保留原请求并查询原回执，不自动重发写入。
 
-platform.storage.describe 返回空间身份、存储和同步范围；platform.storage.discover 输入 {pluginKey} 发现当前安装的 files/data/config 方法；platform.storage.invoke 的 {pluginKey,operationId,input} 使用该安装的原权限。业务请求 ID 使用插件声明的 allocate 方法分配；SDK 的 newId 内部复用 identity.allocate 生成标准 UUIDv7，system.status 读取本机状态。外部调用权不把平台 SQL、私有目录或授权签发器交给插件。
+platform.storage.describe 返回空间身份、存储和同步范围；platform.storage.discover 输入 {pluginKey} 发现当前安装的 files/data/config 方法；platform.storage.invoke 的 {pluginKey,operationId,input} 限定在该安装的自有范围内。业务请求 ID 使用插件声明的 allocate 方法分配；SDK 的 newId 内部复用 identity.allocate 生成标准 UUIDv7，system.status 读取本机状态。外部调用权不把平台 SQL、私有目录或授权签发器交给插件。
 
 匿名业务请求、错误/跨空间令牌、错误 Host、其他网页 Origin、令牌管理和目录授权签发操作均拒绝。仅接口自身的同源文档页可使用 Origin。更换令牌使旧令牌失效；发现与调用都重新核对当前注册和声明，停用/卸载即失效。本机验证不替代远程账号/同步 HTTP 的门禁。
 
@@ -264,7 +264,7 @@ platform.storage.describe 返回空间身份、存储和同步范围；platform.
 
 ### 声明公开方法
 
-operations 定义处理器 key、domainOperationKey、inputSchema 和 outputSchema，可附 description（字符串，最多 4096 字节）。单插件声明、API 方法列表、View 允许方法和 Broker 单批注册统一最多 128 项，超限拒绝。providedApis 指定 apiContractKey、operations 和 transports；只有明确包含 http 或 mcp 的方法才进入相应外部目录。API 依赖通过 apiDependencies 声明 provider、apiContractKey 和 read/write 效果，SDK 使用 discoverApi/invokeApi 调用公开接口。不能用接口 ID 获取未声明权限，不能绕过对方 API 读写原始数据。
+operations 定义处理器 key、domainOperationKey、inputSchema 和 outputSchema，可附 description（字符串，最多 4096 字节）。单插件声明、API 方法列表、View 允许方法和 Broker 单批注册统一最多 128 项，超限拒绝。providedApis 指定 apiContractKey、operations 和 transports；只有明确包含 http 或 mcp 的方法才进入相应外部目录。API 依赖通过 apiDependencies 声明 provider、apiContractKey 和 read/write 效果，SDK 使用 discoverApi/invokeApi 调用公开接口。接口 ID 不能绕过依赖声明。调用方不能直接读写提供方的原始数据。
 
 每个插件可同时公开最多八个 API 契约，每个操作只归属一个契约。增添不兼容的新接口时，保留原契约和操作，使用新契约和操作 key 发布新版。插件安装、内置更新和同步接收共用公开契约校验，保留操作效果、传输以及入参和返回值兼容性。允许扩宽可接受的输入、收紧输出和增加操作。已发布的 View key、View 种类、设置 key 与设置类型继续可用。更新须保留插件、既有 View 和公开 API 的有效运行环境，也可以扩大适用范围。新增 View 和操作可声明自己的环境限制。显示名称可改，新增设置使用缺省值。需要改变数据类型时使用新的设置键。
 
@@ -290,13 +290,13 @@ platform.plugins.sync-status 只读返回 pendingRequests 与 issues；保留原
 
 工作台组件外壳由宿主提供可选标题栏与内容区，插件通过声明注册 View 和菜单贡献，不自行添加宿主关闭、拖动或缩放控件。标题显示由现有工作台偏好控制；移除组件只在“编辑工作台界面”中提供，保留插件数据。编辑期间宿主遮罩并阻断内容交互、隐藏原生视图，保留原实例和输入；布局继续使用原公开工作台 API、稳定 Panel UUID 与 layoutState/CAS，不建立第二套布局数据。
 
-`recentFiles` 在 `files.own.read` 下按所属插件、目录和扩展名返回最多五条已发布文件元数据，按提交的更新时间排序。组件可从路径获得已发布标题，读详情走原有文档操作。
+`recentFiles` 按所属插件、目录和扩展名返回最多五条已发布文件元数据，按提交的更新时间排序。组件可从路径获得已发布标题，读详情走原有文档操作。
 
 后台服务与 View 生命周期分离，声明后按需激活。正常业务拒绝、写入结果未知、原生资源暂不可用和调度拥塞不销毁健康脚本实例，不撤销插件准入或连带停止依赖插件。取消、更新、撤权、卸载和真实脚本执行故障按所属范围停止贡献、调用和订阅，业务数据及界面输入保留；软件关闭后释放所属运行时。有界执行、内存、并发和消息预算不能因“官方插件”省略。
 
 ### 变更订阅与提醒
 
-提供者声明 api.changes.publish 与 providedApis 中的只读方法；消费者声明 apiDependencies 后使用 watchApi，回调只读且重新核验安装、授权和结果版本。任务 schedule 提供紧凑时间/状态投影。纯服务可用既有 intervals 激活一次后台订阅，无需打开 View；业务提交、Shared Apply、回收与撤权沿用同一失效路径，不发送未提交的成功事件。
+提供者在 providedApis 中公开只读方法；消费者声明 apiDependencies 后使用 watchApi，回调只读且重新核验安装、授权和结果版本。任务 schedule 提供紧凑时间/状态投影。纯服务可用既有 intervals 激活一次后台订阅，无需打开 View；业务提交、Shared Apply、回收与撤权沿用同一失效路径，不发送未提交的成功事件。
 
 业务保存回执确认本机提交。远端实体事件在投影可读后分发。`subscribeEntityChanges` 由可信宿主传递受影响的域和实体。View 的 `contentRevision` 仍用于读取提示。业务读取继续核对权限和版本。
 
@@ -341,7 +341,7 @@ SDK 根入口原有的 `openDialog(prompt,resultOperation,context,completionOper
 
 冻结宿主后，从仓库外独立构建至少两个此前未知插件，使用至少两种前端构建方式，覆盖一个无 UI 服务。安装、授权、运行、更新、禁用、卸载、重装及冷开闭环中宿主核心字节不变，数据和身份保留。
 
-按声明的宿主环境安装并运行示例。检查权限、更新、卸载和数据保留。参照[独立插件示例](examples/PLUGINS.md)。
+按声明的宿主环境安装并运行示例。检查空间信任、更新、卸载和数据保留。参照[独立插件示例](examples/PLUGINS.md)。
 
 平台图标从本地 [Reeflat 线性包](themes/ICONS.md) 产生，稳定名称使用 `reeflat-` 前缀。框架无关 SDK 的 `createIcon` / `setIcon` / `listIcons` 与 React 的 `Icon` 共用同一注册状态；平台、内置组件、编辑器及连接的独立视图均使用该入口。`platform.plugins.resources.read` 可按受控目标提供 `path` 或 `icon` 二选一；后者仅解析当前有效安装的 appearance.icons 资源，不返回私有路径。图标选择沿用本 Root 的设备设置，IPC只增加小型选择元数据，不传SVG或Root；显示更新保留内容与挂载。
 
@@ -351,4 +351,4 @@ SDK 根入口原有的 `openDialog(prompt,resultOperation,context,completionOper
 
 插件可在清单声明 `calendarSource`，值为同时列在 `operations` 与 `providedApis` 中的读取操作。该操作接收 `CalendarRange`，返回 `CalendarPage`。 `from` 和 `until` 是本地视图边界换算后的 UTC 时间，`fromDay` 和 `untilDay` 是同一范围的自然日边界。开始包含、结束排除。日期项用 `YYYY-MM-DD`，时刻用含时区的 ISO 时间戳；跨期事项与查询相交即返回。每个事项提供在该来源内稳定的 `id`、`title` 和 `start`，可选 `end` 和简短 `label`。 `summary=true` 时可用简短标题并省略明细。分页只返回有界页，`nextCursor=null` 表示读取完成。
 
-消费者声明 `calendar.sources.read` 后，通过 `listCalendarSources` 发现本地已授权来源，用 `readCalendarSource` 走同一 Broker 的已声明读取操作。平台检查来源身份和运行环境。持久提交驱动视图刷新，事项正文和写入由所属插件管理。
+消费者通过 `listCalendarSources` 发现本地已启用的来源，用 `readCalendarSource` 走同一 Broker 的已声明读取操作。平台检查来源身份和运行环境。持久提交驱动视图刷新，事项正文和写入由所属插件管理。

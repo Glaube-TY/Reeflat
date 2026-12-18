@@ -36,7 +36,7 @@ func (s *Session) FileSummaries(ctx context.Context, ids []string) ([]FileSummar
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	if len(ids) < 1 || len(ids) > 5 {
@@ -62,7 +62,7 @@ func (s *Session) FileSummaries(ctx context.Context, ids []string) ([]FileSummar
 			items = append(items, FileSummary{metadata(record.control), s.readFileDisplay(ctx, record.control)})
 		}
 	}
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	if err := r.guardState(ctx, db); err != nil {
@@ -114,7 +114,7 @@ func (s *Session) CacheFileDisplays(ctx context.Context, items []FileDisplayUpda
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return ErrForbidden
 	}
 	if len(items) < 1 || len(items) > 5 {
@@ -195,7 +195,7 @@ func (s *Session) CacheFileDisplays(ctx context.Context, items []FileDisplayUpda
 			}
 		}
 	}
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return ErrForbidden
 	}
 	if err := r.guardState(ctx, r.db["state"]); err != nil {

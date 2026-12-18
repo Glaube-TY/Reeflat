@@ -25,23 +25,17 @@ type Session struct {
 	generation          uint64
 	selection           *PluginInstallation
 	cursorContext       string
-	searchDeclared      bool
 	indexBuild          *fileIndexBuild
 	fileCollectionProof journalValidation
 	fileListTotals      fileListObservation
 	fileBranchCoverage  fileBranchCoverage
 	recordListTotals    recordListObservation
 	configuration       []contract.PluginConfigurationField
-	jobDeclaration      *contract.PluginDeclaration
 	entitySources       []contract.PluginEntitySource
 	entityIntents       []string
 	referenceSources    ReferenceSourceFactory
 	dataPlan            *ModulePlan
 	recordDeclaration   *contract.PluginDeclaration
-	dataRead            bool
-	dataWrite           bool
-	dialogAllowed       bool
-	notificationAllowed bool
 }
 
 func (s *Session) RevokeAdmission() { s.revoked.Store(true) }
@@ -51,9 +45,8 @@ func (s *Session) Revoke() {
 	s.root.mu.Lock()
 	s.root.mu.Unlock()
 }
-func (s *Session) Capabilities() (read, write bool) {
-	return s.allowed(false) == nil, s.allowed(true) == nil
-}
+func (s *Session) CanRead() bool  { return s.allowed(false) == nil }
+func (s *Session) CanWrite() bool { return s.allowed(true) == nil }
 func (s *Session) allowed(write bool) error {
 	if err := s.Current(); err != nil {
 		return err

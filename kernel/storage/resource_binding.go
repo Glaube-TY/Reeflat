@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -28,53 +27,22 @@ func (s *Session) resourceSelection(ctx context.Context, query interface {
 	if err := s.currentSelection(ctx, query); err != nil {
 		return err
 	}
-	declaration, err := contract.DecodePluginDeclaration(s.selection.descriptor)
-	if err != nil {
-		return err
-	}
-	allowed := false
-	for _, capability := range declaration.RequiredCapabilities {
-		if write {
-			allowed = allowed || capability == "system.resources.select"
-		} else {
-			allowed = allowed || strings.HasPrefix(capability, "system.resources.")
-		}
-	}
-	if !allowed || write && contract.IsReadOnly(ctx) {
+	if write && contract.IsReadOnly(ctx) {
 		return ErrForbidden
 	}
 	return s.root.requireWorkspacePanel(ctx, s.owner, identity)
 }
-func (s *Session) resourceBindingKey(slot string) (string, error) {
-	code := s.selection.digest
-	if s.selection.source == PluginBundled {
-		declaration, err := contract.DecodePluginDeclaration(s.selection.descriptor)
-		if err != nil {
-			return "", err
-		}
-		capabilities := []string{}
-		for _, capability := range declaration.RequiredCapabilities {
-			if strings.HasPrefix(capability, "system.resources.") {
-				capabilities = append(capabilities, capability)
-			}
-		}
-		slices.Sort(capabilities)
-		// Software-only updates retain folder consent; changed resource capabilities require it again.
-		code = digest([]byte(strings.Join(capabilities, "\x00")))
-	}
-	return "plugin-resource:" + s.selection.id + ":" + code + ":" + slot, nil
+func (s *Session) resourceBindingKey(slot string) string {
+	return "plugin-resource:" + s.selection.id + ":" + slot
 }
 func (s *Session) readResourceBinding(ctx context.Context, query interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, identity DialogIdentity, slot string) (*platform.DirectoryGrant, *string, error) {
-	key, err := s.resourceBindingKey(slot)
-	if err != nil {
-		return nil, nil, err
-	}
+	key := s.resourceBindingKey(slot)
 	var kind sql.NullString
 	var source sql.NullString
 	var updated any
-	err = query.QueryRowContext(ctx, "SELECT CASE WHEN binding_kind='localDirectory' THEN binding_kind END,CASE WHEN typeof(value_json)='text' AND length(CAST(value_json AS BLOB))<=16384 THEN value_json END,CASE WHEN typeof(updated_at)='integer' THEN updated_at END FROM device_panel_bindings WHERE device_id=? AND panel_id=? AND binding_key=?", s.selection.device, identity.PanelID, key).Scan(&kind, &source, &updated)
+	err := query.QueryRowContext(ctx, "SELECT CASE WHEN binding_kind='localDirectory' THEN binding_kind END,CASE WHEN typeof(value_json)='text' AND length(CAST(value_json AS BLOB))<=16384 THEN value_json END,CASE WHEN typeof(updated_at)='integer' THEN updated_at END FROM device_panel_bindings WHERE device_id=? AND panel_id=? AND binding_key=?", s.selection.device, identity.PanelID, key).Scan(&kind, &source, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -164,10 +132,7 @@ func (s *Session) SetResourceBinding(ctx context.Context, identity DialogIdentit
 	if err := ensureLayoutDevice(ctx, tx, s.selection.device, now); err != nil {
 		return err
 	}
-	key, err := s.resourceBindingKey(slot)
-	if err != nil {
-		return err
-	}
+	key := s.resourceBindingKey(slot)
 	attempted := false
 	defer func() {
 		if attempted && resultErr != nil {

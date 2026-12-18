@@ -430,7 +430,7 @@ func (s *Session) NextNotification(ctx context.Context) (NotificationJob, bool, 
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.notificationAllowed || s.Current() != nil {
+	if s.recordDeclaration == nil || len(s.recordDeclaration.NotificationSources) == 0 || s.Current() != nil {
 		return NotificationJob{}, false, ErrForbidden
 	}
 	job, err := scanNotificationJob(r.db["runtime"].QueryRowContext(ctx, "SELECT "+notificationColumns+
@@ -469,7 +469,7 @@ func (s *Session) CheckNotificationTarget(ctx context.Context, target contract.N
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.notificationAllowed || s.Current() != nil {
+	if s.recordDeclaration == nil || len(s.recordDeclaration.NotificationSources) == 0 || s.Current() != nil {
 		return ErrForbidden
 	}
 	return s.validateNotificationTargets(ctx, []NotificationIntent{{Item: contract.NotificationPlanItem{Target: &target}}})
@@ -522,7 +522,7 @@ func (s *Session) ReconcileNotifications(ctx context.Context, generation uint64,
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if contract.IsReadOnly(ctx) || !s.notificationAllowed || s.selection == nil || s.Current() != nil {
+	if contract.IsReadOnly(ctx) || s.recordDeclaration == nil || len(s.recordDeclaration.NotificationSources) == 0 || s.selection == nil || s.Current() != nil {
 		return nil, ErrForbidden
 	}
 	if generation != r.stateGeneration {
@@ -647,7 +647,7 @@ func (s *Session) ClaimNotification(ctx context.Context, id, state string, gener
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if contract.IsReadOnly(ctx) || !s.notificationAllowed || s.Current() != nil {
+	if contract.IsReadOnly(ctx) || s.recordDeclaration == nil || len(s.recordDeclaration.NotificationSources) == 0 || s.Current() != nil {
 		return false, ErrForbidden
 	}
 	if generation != r.stateGeneration {

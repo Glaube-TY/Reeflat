@@ -199,12 +199,7 @@ func (lease *ViewLease) Describe(ctx context.Context) (ViewDescription, error) {
 		copy := n.description
 		navigation = &copy
 	}
-	capabilities := []string{}
-	for _, capability := range lease.surface.source.declaration.RequiredCapabilities {
-		if slices.Contains(lease.surface.source.host.environment(lease.context(ctx)).Capabilities, capability) {
-			capabilities = append(capabilities, capability)
-		}
-	}
+	capabilities := lease.surface.source.host.environment(lease.context(ctx)).Capabilities
 	return ViewDescription{ClientCapabilities: capabilities, Resources: slices.Clone(lease.declaration.Resources), Navigation: navigation, ContentRevision: revision, SurfaceID: lease.id, SessionID: lease.session, Generation: lease.generation, ModuleKey: lease.surface.source.record.Key(), ViewKey: identity.ViewKey, Mount: identity.Mount(), CardID: identity.CardID(), WorkspaceID: identity.WorkspaceID, PanelID: identity.PanelID, Entry: lease.declaration.Entry, ReadOnly: lease.surface.readOnly, DialogRequestID: dialog, Kind: lease.declaration.Kind, HasContextMenu: len(lease.declaration.Menus) > 0, TrustedBuiltin: lease.surface.source.record.Source() == storage.PluginBundled && lease.surface.source.host.available(lease.surface.source.record)}, nil
 }
 func (lease *ViewLease) Resource(ctx context.Context, name string) (string, []byte, error) {

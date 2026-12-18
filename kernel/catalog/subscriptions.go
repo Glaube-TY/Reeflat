@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -102,7 +101,7 @@ func (h *Host) subscriptionTarget(ctx context.Context, operation string) (*bindi
 		h.mu.Lock()
 		source := h.bindings[op.Provider]
 		h.mu.Unlock()
-		if source != nil && slices.Contains(source.declaration.RequiredCapabilities, "api.changes.publish") {
+		if source != nil {
 			return source, nil
 		}
 	}

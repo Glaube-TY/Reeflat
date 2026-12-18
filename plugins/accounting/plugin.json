@@ -15,10 +15,6 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "files.own.read",
-    "files.own.write"
-  ],
   "dependencies": [],
   "files": {}
 }

@@ -14,7 +14,7 @@ const sections = {
 };
 const defaults = {
   views: [], defaultViewKey: null, maxInstances: null,
-  operations: [], providedApis: [], apiDependencies: [], dependencies: [], requiredCapabilities: [],
+  operations: [], providedApis: [], apiDependencies: [], dependencies: [],
   configuration: [], intervals: [], storage: null, collections: [],
 };
 
@@ -62,8 +62,7 @@ function checkSyncDependencies(manifest) {
   if (manifest.runtime === 'static' || !Array.isArray(rules) || rules.length > 64) invalid();
   if (!rules.length) return;
   const types = manifest.storage?.types;
-  if (manifest.storage?.format !== 1 || !Array.isArray(types) || types.length > 16 ||
-      !Array.isArray(manifest.requiredCapabilities) || !manifest.requiredCapabilities.includes('data.own.write')) invalid();
+  if (manifest.storage?.format !== 1 || !Array.isArray(types) || types.length > 16) invalid();
   const entities = new Map();
   for (const entity of types) {
     if (!validKey(entity?.key) || entities.has(entity.key)) invalid();
@@ -234,6 +233,11 @@ export async function readPluginManifest(root) {
   }
   if (Object.hasOwn(manifest, 'dataSchemaVersion') && (!Number.isSafeInteger(manifest.dataSchemaVersion) || manifest.dataSchemaVersion < 1)) {
     throw new Error('plugin.json: expected a positive integer dataSchemaVersion');
+  }
+  const fields = new Set(['format', 'minAppVersion', 'dataSchemaVersion', 'requiredFeatures', 'key', 'version', 'name',
+    'description', 'runtime', 'entry', 'appIcon', 'environments', 'files', ...Object.keys(defaults), ...Object.values(sections).flat()]);
+  for (const field of Object.keys(manifest)) {
+    if (!fields.has(field)) throw new Error(`plugin.json: unexpected field "${field}"`);
   }
   const directory = join(root, manifestDirectory);
   const stat = await lstat(directory).catch(error => {

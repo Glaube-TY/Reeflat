@@ -30,7 +30,7 @@ func (b *binding) invokeCollection(ctx context.Context, operation *contract.Host
 		includeDeleted, _ := fields["includeDeleted"].(bool)
 		effect.Value, err = b.session.GetRecord(prepared, storage.RecordGetRequest{TypeKey: typeKey, EntityID: fields["entityId"].(string), IncludeDeleted: includeDeleted})
 	case "outcome":
-		if !b.session.DataWriteAllowed() {
+		if !b.session.CanWrite() {
 			return nil, storage.ErrForbidden
 		}
 		var outcome map[string]any
@@ -39,7 +39,7 @@ func (b *binding) invokeCollection(ctx context.Context, operation *contract.Host
 			effect.Value = outcome
 		}
 	default:
-		if contract.IsReadOnly(ctx) || !b.session.DataWriteAllowed() {
+		if contract.IsReadOnly(ctx) || !b.session.CanWrite() {
 			return nil, storage.ErrForbidden
 		}
 		request := storage.RecordWriteRequest{TypeKey: typeKey, EntityID: fields["entityId"].(string), RequestID: fields["requestId"].(string)}

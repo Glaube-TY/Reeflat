@@ -36,7 +36,7 @@ func (a webAPI) call(ctx context.Context, operation string, input any) broker.Re
 }
 func publicOperation(op broker.Descriptor, transport string) bool {
 	return !strings.HasPrefix(op.OperationID, "platform.extensions.") && !strings.HasPrefix(op.OperationID, "platform.agent.") && !strings.HasPrefix(op.OperationID, "platform.local-api.") &&
-		!strings.HasPrefix(op.OperationID, "platform.sync.relay.") && op.OperationID != "platform.storage.grant" &&
+		!strings.HasPrefix(op.OperationID, "platform.sync.relay.") && op.OperationID != "platform.storage.choose" && op.OperationID != "platform.storage.revoke" &&
 		op.OperationID != "platform.backup.snapshots" && op.OperationID != "platform.backup.recover" &&
 		(op.Provider == "" || op.APIContractKey != "" && slices.Contains(op.Transports, transport))
 }

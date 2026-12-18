@@ -13,15 +13,12 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/storage"
 )
 
-func calendarReader(b *binding) bool {
-	return b != nil && slices.Contains(b.declaration.RequiredCapabilities, "calendar.sources.read")
-}
-
 func (h *Host) calendarCaller(ctx context.Context) (*binding, error) {
 	caller, _ := ctx.Value(pluginBindingKey{}).(*binding)
-	if !calendarReader(caller) || caller.host != h {
+	if caller == nil || caller.host != h {
 		return nil, storage.ErrForbidden
 	}
+	caller.readsCalendar.Store(true)
 	return caller, caller.current(ctx)
 }
 

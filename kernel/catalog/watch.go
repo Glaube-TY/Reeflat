@@ -266,10 +266,10 @@ func (hub *backgroundHub) invalidateChanges(provider *binding, domains map[strin
 			continue
 		}
 		affected := domains == nil || domains[source.record.Key()]
-		if !affected && calendarReader(source) {
+		if !affected && source.readsCalendar.Load() {
 			affected = domains["tasks"] || domains["journal"]
 		}
-		if affected && (provider == nil || source == provider || provider.declaration.CalendarSource != "" && calendarReader(source)) && lease.contentRevision < 9007199254740991 {
+		if affected && (provider == nil || source == provider || provider.declaration.CalendarSource != "" && source.readsCalendar.Load()) && lease.contentRevision < 9007199254740991 {
 			lease.contentRevision++
 		}
 	}

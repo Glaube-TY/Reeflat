@@ -38,7 +38,7 @@ func (w AttachmentWrite) valid() bool {
 }
 
 func (s *Session) WriteAttachment(ctx context.Context, w AttachmentWrite) (any, bool, error) {
-	if !s.DataWriteAllowed() || contract.IsReadOnly(ctx) {
+	if !s.CanWrite() || contract.IsReadOnly(ctx) {
 		return nil, false, ErrForbidden
 	}
 	m := w.Manifest
@@ -85,7 +85,7 @@ func (s *Session) WriteAttachment(ctx context.Context, w AttachmentWrite) (any, 
 }
 
 func (s *Session) ReadAttachment(ctx context.Context, request AttachmentRead) (any, error) {
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	if !contract.IsID(request.AttachmentID) || !contract.IsID(request.VersionID) || request.Offset < 0 {
@@ -113,7 +113,7 @@ func (s *Session) ReadAttachment(ctx context.Context, request AttachmentRead) (a
 	if err = r.readSparseRange(ctx, hash, size, request.Offset, length, &body); err != nil {
 		return nil, err
 	}
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	return map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(body.Bytes()), "offset": request.Offset, "totalBytes": size, "sha256": hash}, nil

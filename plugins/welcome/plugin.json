@@ -16,6 +16,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [],
   "dependencies": []
 }

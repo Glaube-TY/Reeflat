@@ -5,7 +5,7 @@ import (
 )
 
 func (s *Session) NotificationStatus(ctx context.Context, policy NotificationPolicy, native bool) (map[string]any, error) {
-	if !s.notificationAllowed || s.selection == nil || s.Current() != nil {
+	if s.recordDeclaration == nil || len(s.recordDeclaration.NotificationSources) == 0 || s.selection == nil || s.Current() != nil {
 		return nil, ErrForbidden
 	}
 	r := s.root

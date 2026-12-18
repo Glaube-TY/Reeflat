@@ -163,30 +163,24 @@ func (b *Broker) allowed(ctx context.Context, descriptor Descriptor) bool {
 	if descriptor.Provider == "" && strings.HasPrefix(descriptor.OperationID, "jobs.") {
 		return b.session != nil && b.session.JobsAllowed()
 	}
-	if descriptor.Provider == "" && strings.HasPrefix(descriptor.OperationID, "data.") {
-		return b.session != nil && (descriptor.DomainOperationKey == "read" && b.session.DataReadAllowed() || descriptor.DomainOperationKey == "write" && b.session.DataWriteAllowed())
-	}
 	if descriptor.Provider == "" && strings.HasPrefix(descriptor.OperationID, "config.") {
 		return b.session != nil && b.session.ConfigurationAllowed()
 	}
-	if descriptor.Provider == "" && strings.HasPrefix(descriptor.OperationID, "files.") {
+	if descriptor.Provider == "" && (strings.HasPrefix(descriptor.OperationID, "files.") || strings.HasPrefix(descriptor.OperationID, "data.")) {
 		if b.session == nil {
 			return false
 		}
-		if descriptor.OperationID == "files.search" || strings.HasPrefix(descriptor.OperationID, "files.index.") {
-			return b.session.FileSearchAllowed()
+		if descriptor.DomainOperationKey == "read" {
+			return b.session.CanRead()
 		}
-		read, write := b.session.Capabilities()
-		if strings.HasPrefix(descriptor.OperationID, "files.conflicts.") {
-			if descriptor.DomainOperationKey == "read" {
-				return read || b.session.DataReadAllowed()
-			}
-			return read && write || b.session.DataReadAllowed() && b.session.DataWriteAllowed()
+		if descriptor.DomainOperationKey != "write" || !b.session.CanWrite() {
+			return false
 		}
-		if descriptor.OperationID == "files.upload.read" || descriptor.OperationID == "files.edit.prepare" || descriptor.OperationID == "files.candidate.capture" {
-			return read && write
+		switch descriptor.OperationID {
+		case "files.upload.read", "files.edit.prepare", "files.candidate.capture":
+			return b.session.CanRead()
 		}
-		return descriptor.DomainOperationKey == "read" && read || descriptor.DomainOperationKey == "write" && write
+		return !strings.HasPrefix(descriptor.OperationID, "files.conflicts.") || b.session.CanRead()
 	}
 	return true
 }

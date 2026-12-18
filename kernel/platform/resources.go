@@ -76,14 +76,12 @@ type DirectoryDialogRequest struct {
 }
 
 type ResourceSelection struct {
-	PluginKey   string `json:"pluginKey"`
-	NameEN      string `json:"nameEN"`
-	NameZH      string `json:"nameZH"`
-	Open        bool   `json:"open"`
-	ContextMenu bool   `json:"contextMenu"`
+	PluginKey string `json:"pluginKey"`
+	NameEN    string `json:"nameEN"`
+	NameZH    string `json:"nameZH"`
+	Purpose   string `json:"purpose,omitempty"`
 }
 
-// ResourceSelector presents trusted consent; nil means cancellation, not an empty grant.
 type ResourceSelector interface {
 	SelectResourceDirectory(context.Context, ResourceSelection) (*DirectoryGrant, error)
 }

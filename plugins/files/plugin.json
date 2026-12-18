@@ -16,11 +16,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "system.resources.read",
-    "system.resources.select",
-    "system.resources.open",
-    "system.resources.context-menu"
-  ],
   "dependencies": []
 }

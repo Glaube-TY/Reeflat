@@ -9,7 +9,6 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/syncv1"
 	"math"
 	"regexp"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -73,7 +72,11 @@ func decodeInstallation(device, key string, source []byte) (*PluginInstallation,
 			return nil, ErrIncompatible
 		}
 	}
-	declaration, err := contract.DecodePluginDeclaration(raw.Descriptor)
+	decode := contract.DecodePluginDeclaration
+	if raw.Source == PluginBundled {
+		decode = contract.DecodeBundledSelection
+	}
+	declaration, err := decode(raw.Descriptor)
 	if err != nil || declaration.Key != key || raw.Format != 1 || !contract.IsID(raw.InstallationID) || raw.Revision < 0 || !bareHashPattern.MatchString(raw.Digest) || raw.Source != PluginBundled && raw.Source != PluginUser || !raw.Installed && raw.Enabled {
 		return nil, ErrIncompatible
 	}
@@ -343,6 +346,14 @@ func (r *Root) storeInstallation(ctx context.Context, device, key, id string, re
 	if err != nil || affected != 1 {
 		return nil, ErrConflict
 	}
+	if previous != nil && (!installed || !previous.installed || previous.source != source) {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM device_panel_bindings WHERE device_id=? AND binding_key GLOB ?", device, "plugin-resource:"+previous.id+":*"); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM app_settings WHERE scope=? AND json_extract(value_json,'$.installationId')=?", "external-files:"+key, previous.id); err != nil {
+			return nil, err
+		}
+	}
 	var readback string
 	if err := tx.QueryRowContext(ctx, "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?", "device:"+device, installationPrefix+key).Scan(&readback); err != nil || readback != string(encoded) {
 		return nil, ErrIncompatible
@@ -359,24 +370,31 @@ func (r *Root) invalidatePlugin(device, key string) {
 		epoch.Add(1)
 	}
 }
-func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, read, write bool, references ...ReferenceSourceFactory) (*Session, error) {
-	if expected == nil || len(references) > 1 {
-		return nil, ErrForbidden
-	}
+func (r *Root) PluginDependency(ctx context.Context, expected *PluginInstallation) (func() error, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.pluginRegistryCurrent(); err != nil {
+	session, err := r.pluginSession(ctx, expected)
+	if err != nil {
 		return nil, err
 	}
-	current := expected
-	if !current.installed || !current.enabled {
+	if _, err := r.CheckPluginVersion(ctx, session.recordDeclaration); err != nil {
+		return nil, err
+	}
+	return session.Current, nil
+}
+
+func (r *Root) pluginSession(ctx context.Context, current *PluginInstallation) (*Session, error) {
+	if current == nil || !current.installed || !current.enabled {
 		return nil, ErrForbidden
+	}
+	if err := r.pluginRegistryCurrent(); err != nil {
+		return nil, err
 	}
 	if err := requireInstallationSelection(ctx, r.db["core"], current); err != nil {
 		return nil, err
 	}
 	declaration, err := contract.DecodePluginDeclaration(current.descriptor)
-	if err != nil || read && !slices.Contains(declaration.RequiredCapabilities, "files.own.read") || write && !slices.Contains(declaration.RequiredCapabilities, "files.own.write") {
+	if err != nil {
 		return nil, ErrForbidden
 	}
 	if issue := declaration.CompatibilityIssue(); issue != "" {
@@ -385,10 +403,6 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 	if err := r.checkPluginPlan(declaration, current.plan); err != nil {
 		return nil, err
 	}
-	if err := r.bindPluginVersion(ctx, declaration); err != nil {
-		return nil, err
-	}
-	approvedPlan := current.plan
 	identity := current.device + ":" + current.key
 	if r.pluginEpochs == nil {
 		r.pluginEpochs = make(map[string]*atomic.Uint64)
@@ -398,17 +412,35 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, rea
 		epoch = &atomic.Uint64{}
 		r.pluginEpochs[identity] = epoch
 	}
-	cursorContext, err := contract.NewID()
+	return &Session{root: r, selection: current, owner: current.key, installation: current.id, epoch: epoch, generation: epoch.Load(), recordDeclaration: declaration}, nil
+}
+
+func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, references ...ReferenceSourceFactory) (*Session, error) {
+	if len(references) > 1 {
+		return nil, ErrForbidden
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	session, err := r.pluginSession(ctx, expected)
 	if err != nil {
 		return nil, err
 	}
-	var jobs *contract.PluginDeclaration
-	if slices.Contains(declaration.RequiredCapabilities, "jobs.own") {
-		jobs = declaration
+	declaration := session.recordDeclaration
+	if err := r.bindPluginVersion(ctx, declaration); err != nil {
+		return nil, err
 	}
-	var factory ReferenceSourceFactory
+	session.cursorContext, err = contract.NewID()
+	if err != nil {
+		return nil, err
+	}
 	if len(references) == 1 {
-		factory = references[0]
+		session.referenceSources = references[0]
 	}
-	return &Session{notificationAllowed: len(declaration.NotificationSources) > 0, referenceSources: factory, entitySources: declaration.EntitySources, entityIntents: declaration.EntitySourceIntents, dataPlan: approvedPlan, recordDeclaration: declaration, dataRead: slices.Contains(declaration.RequiredCapabilities, "data.own.read"), dataWrite: slices.Contains(declaration.RequiredCapabilities, "data.own.write"), dialogAllowed: slices.Contains(declaration.RequiredCapabilities, "ui.dialog"), jobDeclaration: jobs, root: r, owner: current.key, installation: current.id, read: read, write: write, epoch: epoch, generation: epoch.Load(), selection: current, cursorContext: cursorContext, searchDeclared: slices.Contains(declaration.RequiredCapabilities, "files.own.search"), configuration: declaration.Configuration}, nil
+	session.entitySources = declaration.EntitySources
+	session.entityIntents = declaration.EntitySourceIntents
+	session.dataPlan = expected.plan
+	session.read = declaration.Runtime != "static"
+	session.write = session.read && !contract.IsReadOnly(ctx)
+	session.configuration = declaration.Configuration
+	return session, nil
 }

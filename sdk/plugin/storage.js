@@ -1,4 +1,3 @@
-// Services, Views and external adapters share the same permission-checked file operations.
 export function createStorage(call,allocate) {
  const known=new Map(),pending=new Map(),alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
  const isAbsolute=path=>/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path);

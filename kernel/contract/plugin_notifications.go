@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -26,9 +25,6 @@ func (p *PluginDeclaration) decodeNotifications(raw map[string]any) error {
 		if !ok {
 			return ErrPluginDeclaration
 		}
-	}
-	if (len(values) != 0) != slices.Contains(p.RequiredCapabilities, "notifications.publish") {
-		return ErrPluginDeclaration
 	}
 	seen := map[string]bool{}
 	for _, value := range values {

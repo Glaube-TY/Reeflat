@@ -20,13 +20,13 @@ import (
 
 type managedSearchSource struct {
 	contract.PluginSearchSource
-	*storage.SearchSourceAccess
+	*storage.SearchSourcePreference
 }
 
 type searchSourceRef struct {
 	PluginKey string `json:"pluginKey"`
 	SourceKey string `json:"sourceKey"`
-	Grant     string `json:"grant"`
+	State     string `json:"state"`
 }
 
 type searchQuery struct {
@@ -65,7 +65,7 @@ func (h *Host) searchBinding(ctx context.Context, ref searchSourceRef) (*binding
 	if !mobileFrontend(ctx) || !contract.IsID(viewClient(ctx)) || ctx.Value(pluginBindingKey{}) != nil || ctx.Value(dialogSurfaceKey{}) != nil {
 		return nil, storage.ErrForbidden
 	}
-	if !contract.PluginKey(ref.PluginKey) || !contract.PluginKey(ref.SourceKey) || len(ref.Grant) != 64 {
+	if !contract.PluginKey(ref.PluginKey) || !contract.PluginKey(ref.SourceKey) || len(ref.State) != 64 {
 		return nil, errors.New("invalid_argument")
 	}
 	h.mu.Lock()
@@ -77,7 +77,7 @@ func (h *Host) searchBinding(ctx context.Context, ref searchSourceRef) (*binding
 	return b, nil
 }
 
-func (b *binding) searchSource(ctx context.Context, key, grant string, enabled *bool) (managedSearchSource, contract.PluginEntitySource, error) {
+func (b *binding) searchSource(ctx context.Context, key, state string, enabled *bool) (managedSearchSource, contract.PluginEntitySource, error) {
 	declaration := b.declaration
 	for _, source := range declaration.SearchSources {
 		if source.Key != key {
@@ -100,15 +100,8 @@ func (b *binding) searchSource(ctx context.Context, key, grant string, enabled *
 		}) {
 			break
 		}
-		if entity.Binding.Kind == "files" {
-			if allowed, _ := b.session.Capabilities(); !allowed {
-				break
-			}
-		} else if !b.session.DataReadAllowed() {
-			break
-		}
-		access, err := b.session.SearchAccess(ctx, key, grant, enabled)
-		return managedSearchSource{source, &access}, entity, err
+		preference, err := b.session.SearchPreference(ctx, key, state, enabled)
+		return managedSearchSource{source, &preference}, entity, err
 	}
 	return managedSearchSource{}, contract.PluginEntitySource{}, storage.ErrForbidden
 }
@@ -120,7 +113,7 @@ func (h *Host) enableSearch(ctx context.Context, input json.RawMessage) (any, er
 	}
 	var fields map[string]json.RawMessage
 	if contract.Decode(input, &request) != nil || request.Enabled == nil || json.Unmarshal(input, &fields) != nil || len(fields) != 4 ||
-		fields["pluginKey"] == nil || fields["sourceKey"] == nil || fields["grant"] == nil || fields["enabled"] == nil {
+		fields["pluginKey"] == nil || fields["sourceKey"] == nil || fields["state"] == nil || fields["enabled"] == nil {
 		return nil, errors.New("invalid_argument")
 	}
 	if err := h.write(ctx); err != nil {
@@ -130,7 +123,7 @@ func (h *Host) enableSearch(ctx context.Context, input json.RawMessage) (any, er
 	if err != nil {
 		return nil, err
 	}
-	source, _, err := b.searchSource(ctx, request.SourceKey, request.Grant, request.Enabled)
+	source, _, err := b.searchSource(ctx, request.SourceKey, request.State, request.Enabled)
 	return source, err
 }
 
@@ -145,7 +138,7 @@ func decodeSearchQuery(input json.RawMessage, resolve bool) (searchQuery, error)
 		return query, errors.New("invalid_argument")
 	}
 	for key, value := range fields {
-		if string(value) == "null" || !slices.Contains([]string{"pluginKey", "sourceKey", "grant", "query", "locale", "limit", "cursor", "entityId", "version"}, key) {
+		if string(value) == "null" || !slices.Contains([]string{"pluginKey", "sourceKey", "state", "query", "locale", "limit", "cursor", "entityId", "version"}, key) {
 			return query, errors.New("invalid_argument")
 		}
 	}
@@ -170,7 +163,7 @@ func decodeSearchQuery(input json.RawMessage, resolve bool) (searchQuery, error)
 
 func (h *Host) searchCursor(ctx context.Context, query searchQuery, cursor string) string {
 	mac := hmac.New(sha256.New, []byte(h.searchKey))
-	mac.Write([]byte(strings.Join([]string{viewClient(ctx), query.Grant, query.Query, query.Locale, strconv.Itoa(query.Limit), cursor}, "\x00")))
+	mac.Write([]byte(strings.Join([]string{viewClient(ctx), query.State, query.Query, query.Locale, strconv.Itoa(query.Limit), cursor}, "\x00")))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)) + "." + cursor
 }
 
@@ -187,7 +180,7 @@ func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		source, entity, err := b.searchSource(ctx, query.SourceKey, query.Grant, nil)
+		source, entity, err := b.searchSource(ctx, query.SourceKey, query.State, nil)
 		if err != nil || !source.Enabled {
 			return nil, storage.ErrForbidden
 		}
@@ -198,7 +191,7 @@ func (h *Host) searchContent(resolve bool) func(context.Context, json.RawMessage
 			if err := b.current(now); err != nil {
 				return err
 			}
-			_, err := b.session.SearchAccess(now, source.Key, source.Grant, nil)
+			_, err := b.session.SearchPreference(now, source.Key, source.State, nil)
 			return err
 		}
 		args := map[string]any{"query": query.Query, "limit": query.Limit, "locale": query.Locale}

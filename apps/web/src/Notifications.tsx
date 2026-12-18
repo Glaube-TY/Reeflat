@@ -330,7 +330,7 @@ export function NotificationCenterControl({locale,ready,compact=false,navigate,r
 export function NotificationSettings({locale,active}:{locale:Locale;active:boolean}){
  const [value,setValue]=useState<Settings>(),[draft,setDraft]=useState<Partial<NotificationPolicy>>(),[busy,setBusy]=useState(false),[blocked,setBlocked]=useState(false),[error,setError]=useState(false);
  const live=useRef(true),working=useRef(false),refreshPending=useRef(false),changed=useRef(false);
- const trusted=mobileHost||!!window.reeflat?.notificationPolicy;
+ const canConfigure=mobileHost||!!window.reeflat?.notificationPolicy;
  useEffect(()=>{live.current=true;return()=>{live.current=false;};},[]);
  const read=async()=>{
   if(working.current){refreshPending.current=true;return;}
@@ -342,7 +342,7 @@ export function NotificationSettings({locale,active}:{locale:Locale;active:boole
    if(live.current){
     const policy=installed?.ok?installed.result:undefined;
     setValue(policy?{...result,...policy,configurationState:'ready'}:result);
-    setError(!policy&&trusted||result.configurationState!=='ready'&&!policy);
+    setError(!policy&&canConfigure||result.configurationState!=='ready'&&!policy);
     if(changed.current&&policy)setBlocked(false);
    }
   }catch{if(live.current)setError(true);}
@@ -361,7 +361,10 @@ export function NotificationSettings({locale,active}:{locale:Locale;active:boole
    const reply=mobileHost?await writeMobileNotificationPolicy(next):await window.reeflat?.notificationPolicy?.configure(next);
    if(!reply?.ok||!reply.result)throw Error('notification_policy_unavailable');
    if(live.current){setValue({...value,...reply.result});setDraft(undefined);setError(false);}
-   if(mobileHost&&field==='enabled'&&selected&&!value.enabled&&reply.result.permissionState==='denied')await requestMobileNotificationPermission();
+   if(live.current&&mobileHost&&field==='enabled'&&selected&&!value.enabled&&reply.result.permissionState==='denied'){
+    const {permissionState}=await requestMobileNotificationPermission();
+    if(live.current)setValue(current=>current&&{...current,permissionState});
+   }
   }catch{if(live.current){setBlocked(true);setError(true);}}
   finally{
    working.current=false;
@@ -371,9 +374,9 @@ export function NotificationSettings({locale,active}:{locale:Locale;active:boole
  return <>
   {(['enabled','showPreview'] as const).map(field=><label key={field} data-rf-part="setting-toggle" data-rf-settings-pending={!!draft&&busy||undefined}>
    <span data-rf-part="setting-copy">{translate(locale,field==='enabled'?'workbench.reminders':'workbench.notificationPreview')}</span>
-   <input type="checkbox" role="switch" checked={draft?.[field]??value?.[field]??false} disabled={!value||busy||blocked||!trusted} onChange={event=>void change(field,event.target.checked)}/>
+   <input type="checkbox" role="switch" checked={draft?.[field]??value?.[field]??false} disabled={!value||busy||blocked||!canConfigure} onChange={event=>void change(field,event.target.checked)}/>
   </label>)}
-  {!trusted&&<p data-rf-ui="help">{translate(locale,'workbench.notificationInstallationOnly')}</p>}
+  {!canConfigure&&<p data-rf-ui="help">{translate(locale,'workbench.notificationInstallationOnly')}</p>}
   {mobileHost&&value&&<div data-rf-part="settings-feedback">
    <p>{translate(locale,value.permissionState==='granted'?'workbench.notificationGranted':value.permissionState==='channel-disabled'?'workbench.notificationChannelDisabled':'workbench.systemNotificationPermissionDenied')}</p>
    {value.permissionState!=='granted'&&<button type="button" data-rf-variant="text" onClick={()=>void openMobileNotificationSettings().catch(()=>setError(true))}>{translate(locale,'workbench.notificationSystemSettings')}</button>}

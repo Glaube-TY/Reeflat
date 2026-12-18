@@ -63,7 +63,7 @@ func jobJSON(value json.RawMessage) (json.RawMessage, error) {
 	}
 	return normalized, nil
 }
-func (s *Session) JobsAllowed() bool { return s.jobDeclaration != nil && s.Current() == nil }
+func (s *Session) JobsAllowed() bool { return s.recordDeclaration != nil && s.Current() == nil }
 func (r *Root) readPluginJobs(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, record *PluginInstallation) ([]*PluginJob, *string, error) {
@@ -270,7 +270,7 @@ type jobListChange struct {
 }
 
 func (s *Session) jobGuard(ctx context.Context, tx *sql.Tx) error {
-	if s.jobDeclaration == nil {
+	if s.recordDeclaration == nil {
 		return ErrForbidden
 	}
 	if tx == nil {
@@ -287,7 +287,7 @@ func jobByID(jobs []*PluginJob, id string) *PluginJob {
 	return nil
 }
 func (s *Session) EnqueueJob(ctx context.Context, request JobEnqueueRequest) (*PluginJob, error) {
-	if contract.IsReadOnly(ctx) || s.jobDeclaration == nil {
+	if contract.IsReadOnly(ctx) || s.recordDeclaration == nil {
 		return nil, ErrForbidden
 	}
 	if !contract.IsID(request.RequestID) {
@@ -306,7 +306,7 @@ func (s *Session) EnqueueJob(ctx context.Context, request JobEnqueueRequest) (*P
 	if contract.Decode(append(append([]byte("{\"value\":"), input...), '}'), &wrapper) != nil {
 		return nil, errors.New("invalid_argument")
 	}
-	operation, ok := s.jobDeclaration.Operation(request.OperationKey)
+	operation, ok := s.recordDeclaration.Operation(request.OperationKey)
 	if !ok || !operation.InputSchema.Accepts(map[string]any{"jobId": request.RequestID, "input": wrapper.Value}) {
 		return nil, errors.New("invalid_argument")
 	}
@@ -329,7 +329,7 @@ func (s *Session) EnqueueJob(ctx context.Context, request JobEnqueueRequest) (*P
 	return result.(*PluginJob), nil
 }
 func (s *Session) ChangeJob(ctx context.Context, id string, revision int64, forget bool) (*PluginJob, error) {
-	if contract.IsReadOnly(ctx) || s.jobDeclaration == nil {
+	if contract.IsReadOnly(ctx) || s.recordDeclaration == nil {
 		return nil, ErrForbidden
 	}
 	if !contract.IsID(id) || revision < 1 || revision > maxJobRevision || !forget && revision == maxJobRevision {
@@ -378,7 +378,7 @@ type JobClaim struct {
 }
 
 func (s *Session) ClaimJob(ctx context.Context, id string, revision int64) (*JobClaim, error) {
-	if s.jobDeclaration == nil || contract.IsReadOnly(ctx) {
+	if s.recordDeclaration == nil || contract.IsReadOnly(ctx) {
 		return nil, ErrForbidden
 	}
 	result, err := s.root.changePluginJobs(ctx, s.selection, func(tx *sql.Tx) error { return s.jobGuard(ctx, tx) }, func(jobs []*PluginJob) (any, bool, error) {
@@ -434,16 +434,20 @@ func (r *Root) RecoverPluginJobs(ctx context.Context, device string) error {
 		return err
 	}
 	for _, record := range records {
-		if err := r.RecoverInstallationJobs(ctx, record); err != nil {
+		if _, err := r.RecoverInstallationJobs(ctx, record); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func (r *Root) RecoverInstallationJobs(ctx context.Context, record *PluginInstallation) error {
+func (r *Root) RecoverInstallationJobs(ctx context.Context, record *PluginInstallation) (bool, error) {
+	queued := false
 	_, err := r.changePluginJobs(ctx, record, nil, func(jobs []*PluginJob) (any, bool, error) {
 		changed := false
 		for _, job := range jobs {
+			if job.State == "queued" && job.Digest == record.Digest() {
+				queued = true
+			}
 			if job.State == "running" {
 				if job.Revision >= maxJobRevision {
 					return nil, false, ErrIncompatible
@@ -457,5 +461,5 @@ func (r *Root) RecoverInstallationJobs(ctx context.Context, record *PluginInstal
 		}
 		return nil, changed, nil
 	})
-	return err
+	return queued, err
 }

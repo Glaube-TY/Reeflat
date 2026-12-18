@@ -15,13 +15,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "files.own.read",
-    "files.own.write",
-    "files.own.search",
-    "entities.read",
-    "entities.open",
-    "system.links.open"
-  ],
   "dependencies": []
 }

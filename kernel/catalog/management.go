@@ -58,7 +58,6 @@ type managedPlugin struct {
 	Context                 string                       `json:"context"`
 	Configurable            bool                         `json:"configurable"`
 	Appearance              *contract.PluginAppearance   `json:"appearance"`
-	RequiredCapabilities    []string                     `json:"requiredCapabilities"`
 	Description             map[string]string            `json:"description,omitempty"`
 	Bundled                 bool                         `json:"bundled"`
 
@@ -123,7 +122,7 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 	for _, key := range slices.Sorted(maps.Keys(selected)) {
 		record := selected[key]
 		declaration := unavailable[key]
-		row := managedPlugin{Key: key, Context: h.catalogContext, Views: []managedView{}, RequiredCapabilities: []string{}, Kind: "plugin", Name: map[string]string{"en": key, "zh": key}}
+		row := managedPlugin{Key: key, Context: h.catalogContext, Views: []managedView{}, Kind: "plugin", Name: map[string]string{"en": key, "zh": key}}
 		h.mu.Lock()
 		b := h.bindings[key]
 		row.SyncError = h.extensionIssues[key]
@@ -163,7 +162,6 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 			}
 			row.Description = declaration.Description
 			row.MaxInstances = declaration.MaxInstances
-			row.RequiredCapabilities = append(row.RequiredCapabilities, declaration.RequiredCapabilities...)
 			stored, err := h.root.CheckPluginVersion(ctx, declaration)
 			row.StoredDataSchemaVersion = stored
 			if row.Issue == nil {

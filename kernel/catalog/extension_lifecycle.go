@@ -207,11 +207,12 @@ func (h *Host) activateOne(parent context.Context, record *storage.PluginInstall
 		reject(err, "migration_required")
 		return
 	}
-	if err = h.root.RecoverInstallationJobs(ctx, record); err != nil {
+	queued, err := h.root.RecoverInstallationJobs(ctx, record)
+	if err != nil {
 		reject(err, "migration_required")
 		return
 	}
-	if err = h.attach(ctx, record); err != nil {
+	if err = h.attach(ctx, record, queued); err != nil {
 		if errors.Is(err, runner.ErrUnavailable) {
 			reject(err, "dependency_unavailable")
 		} else {

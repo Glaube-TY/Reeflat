@@ -213,8 +213,7 @@ impl Workspace {
         if operation.starts_with("native.")
             || matches!(
                 operation,
-                "platform.storage.grant"
-                    | "platform.system.actions.observe"
+                "platform.system.actions.observe"
                     | "platform.local-api.read"
                     | "platform.local-api.configure"
             )

@@ -36,7 +36,7 @@ func (p *PluginDeclaration) decodeAppearance(raw, files map[string]any) error {
 		}
 		return nil
 	}
-	if !exists || len(p.Key) > 64 || p.Key == "reeflat-default" || len(p.Operations)+len(p.ProvidedAPIs)+len(p.Dependencies)+len(p.APIDependencies)+len(p.RequiredCapabilities)+len(p.Views)+len(p.Configuration)+len(p.Intervals) != 0 || p.MaxInstances != nil || p.DefaultViewKey != "" || raw["storage"] != nil {
+	if !exists || len(p.Key) > 64 || p.Key == "reeflat-default" || len(p.Operations)+len(p.ProvidedAPIs)+len(p.Dependencies)+len(p.APIDependencies)+len(p.Views)+len(p.Configuration)+len(p.Intervals) != 0 || p.MaxInstances != nil || p.DefaultViewKey != "" || raw["storage"] != nil {
 		return ErrPluginDeclaration
 	}
 	item, ok := pluginObject(value, []string{"entry", "resources", "icons"})

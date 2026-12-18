@@ -56,15 +56,12 @@ func (r *Root) checkPluginPlan(declaration *contract.PluginDeclaration, plan *Mo
 	return nil
 }
 
-func (s *Session) DataReadAllowed() bool {
-	return s.dataRead && s.Current() == nil
-}
 func (s *Session) hasTypedRecord(key string) bool {
 	return s.dataPlan != nil && s.dataPlan.rows[key] != nil
 }
 
 func (s *Session) dataRowPlan(key string) (*RowPlan, error) {
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	plan := s.recordView(key)
@@ -172,7 +169,7 @@ func (s *Session) GetRecord(ctx context.Context, request RecordGetRequest) (map[
 			return nil, err
 		}
 	}
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	if err := verifyRead(); err != nil {
@@ -531,7 +528,7 @@ func (s *Session) ListRecords(ctx context.Context, request RecordListRequest) (R
 	if !more {
 		page.NextCursor = nil
 	}
-	if !s.DataReadAllowed() {
+	if !s.CanRead() {
 		return RecordPage{}, ErrForbidden
 	}
 	if err := verifyRead(); err != nil {

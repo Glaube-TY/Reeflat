@@ -210,7 +210,7 @@ func (s *Session) ReadFileChunk(ctx context.Context, request FileChunkRequest) (
 	read, _ := ctx.Value(verifiedFileKey{s}).(*verifiedFileRead)
 	verified := read != nil && read.session == s && read.versionID == control.VersionID
 	if request.Seek != "" && verified && s.owner == "notes" && control.Extension == "md" && request.Encoding == "utf8" && request.Offset < int64(len(content)) && utf8.RuneStart(content[request.Offset]) {
-		if !s.FileSearchAllowed() {
+		if !s.CanRead() {
 			return FileChunkResult{}, ErrForbidden
 		}
 		if len(request.Seek) > 1024 {
@@ -345,7 +345,7 @@ type FilteredFilePage struct {
 }
 
 func (s *Session) FilteredFileDisplays(ctx context.Context, request FilteredFileRequest) (FilteredFilePage, error) {
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FilteredFilePage{}, ErrForbidden
 	}
 	filter := request.Filter
@@ -390,7 +390,7 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 	if err := s.allowed(false); err != nil {
 		return FilteredFilePage{}, err
 	}
-	if request.IncludeDisplay && !s.FileSearchAllowed() {
+	if request.IncludeDisplay && !s.CanRead() {
 		return FilteredFilePage{}, ErrForbidden
 	}
 	allNotes := filter != nil && filter.ScanAfter != nil && s.owner == "notes" && request.Extension == "md" && filter.MIME == "text/markdown" && request.PathPrefix == ""
@@ -586,7 +586,7 @@ func (s *Session) recentFiles(ctx context.Context, request RecentFileRequest, fi
 		page.NextAfter = &FileDisplayCursor{At: last.UpdatedAt, FileID: last.FileID}
 	}
 	if filter != nil {
-		if !s.FileSearchAllowed() {
+		if !s.CanRead() {
 			return FilteredFilePage{}, ErrForbidden
 		}
 		if matchDisplay {
@@ -620,7 +620,7 @@ func (s *Session) listFileBatch(ctx context.Context, request FileListRequest, bu
 	r := s.root
 	scanning := request.BodyQuery != ""
 	if scanning {
-		if s.owner != "notes" || !s.FileSearchAllowed() {
+		if s.owner != "notes" || !s.CanRead() {
 			return FilePage{}, ErrForbidden
 		}
 		if !request.NewestUpdated || request.Extension != "md" || len(request.BodyQuery) > 1024 || !utf8.ValidString(request.BodyQuery) {

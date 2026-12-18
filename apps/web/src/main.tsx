@@ -80,7 +80,6 @@ const recoveryMessages={
 } as const;
 const NetworkProxySettings=lazy(()=>import('./NetworkProxySettings'));
 const AboutDiagnostics=lazy(()=>import('./AboutDiagnostics'));
-const ExternalFileAccess=lazy(()=>import('./ExternalFileAccess'));
 const NetworkServiceSettings=lazy(()=>import('./NetworkServiceSettings'));
 const PluginAPISettings=lazy(()=>import('./PluginAPISettings').then(module=>({default:module.PluginAPISettings})));
 const AccountPage=lazy(()=>import('./AccountPage'));
@@ -1001,9 +1000,6 @@ function App({space}:{space?:DataSpaceState}) {
      </div></section>}
      {renderSection('sync')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby={!mobileShell||settingsTab==='sync'?'settings-tab-sync':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
       {(mobileShell||visitedSettings.has('sync'))&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings onOpenAccount={()=>setSettingsTab('account')} records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
-     </div></section>}
-     {renderSection('files')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby={!mobileShell||settingsTab==='files'?'settings-tab-files':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
-      <Suspense fallback={<p role="status">{translate(zh, "workbench.readingFileAccess")}</p>}><ExternalFileAccess records={records} locale={locale} active={settings&&settingsTab==='files'}/></Suspense>
      </div></section>}
      {renderSection('network')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-network" aria-labelledby={!mobileShell||settingsTab==='network'?'settings-tab-network':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='network'}><div data-rf-part="settings-content">
       {(mobileShell||visitedSettings.has('network'))&&<Suspense fallback={<p role="status">{translate(zh,"settings.loading2")}</p>}><NetworkServiceSettings context={workbench?.context} locale={locale} active={settings&&settingsTab==='network'}/></Suspense>}

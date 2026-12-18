@@ -42,7 +42,7 @@ type recordContext struct {
 
 // PrepareRecordContext binds native source leases, never a guest-supplied JSON scope.
 func (s *Session) PrepareRecordContext(ctx context.Context, types ...string) (context.Context, error) {
-	if s.Current() != nil || !s.dataRead && !s.dataWrite {
+	if s.Current() != nil || !s.read && !s.write {
 		return nil, ErrForbidden
 	}
 	if s.dataPlan == nil {

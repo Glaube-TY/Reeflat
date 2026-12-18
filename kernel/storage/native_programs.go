@@ -20,19 +20,7 @@ func (s *Session) programCurrent(ctx context.Context, db stateReader) error {
 	if s.selection == nil {
 		return ErrForbidden
 	}
-	if err := s.currentSelection(ctx, db); err != nil {
-		return err
-	}
-	declaration, err := contract.DecodePluginDeclaration(s.selection.descriptor)
-	if err != nil {
-		return err
-	}
-	for _, cap := range declaration.RequiredCapabilities {
-		if strings.HasPrefix(cap, "system.programs.") {
-			return nil
-		}
-	}
-	return ErrForbidden
+	return s.currentSelection(ctx, db)
 }
 func (s *Session) RegisterPrograms(ctx context.Context, programs []platform.LocalProgram) ([]platform.ProgramTarget, error) {
 	if contract.IsReadOnly(ctx) || len(programs) < 1 || len(programs) > 20 {

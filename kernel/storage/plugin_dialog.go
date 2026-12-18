@@ -518,7 +518,7 @@ func (s *Session) BeginDialog(ctx context.Context, identity DialogIdentity, requ
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s.selection == nil || !s.dialogAllowed || s.Current() != nil {
+	if s.selection == nil || s.Current() != nil {
 		return nil, ErrForbidden
 	}
 	if !contract.IsID(request.RequestID) || !identity.Valid() || !contract.PluginKey(request.ResultOperation) || request.CompletionOperation != "" && (!contract.PluginKey(request.CompletionOperation) || request.CompletionOperation == request.ResultOperation) || request.Prompt == nil {

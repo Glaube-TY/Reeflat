@@ -8,7 +8,7 @@ import './mobile-search.css';
 
 type Locale='zh'|'en';
 type Entry={route:string;title:{zh:string;en:string};iconKey:string;moduleKey:string;viewKey:string;row:PluginRow};
-type Source=SearchSource&{name:string;enabled:boolean;defaultEnabled:boolean;body:boolean};
+type Source=SearchSource&{installationId:string;name:string;enabled:boolean;defaultEnabled:boolean;body:boolean};
 type Props={
  locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;covered:boolean;
  onBack:()=>void;onEntry:(route:string)=>Promise<void>;onResult:(route:SearchRoute)=>Promise<void>;
@@ -18,16 +18,16 @@ type Props={
 function catalog(records:PluginRow[],locale:Locale){
  return records.flatMap(row=>{
   if(!row.installed||!row.enabled||!row.registered||row.available===false||row.issue)return [];
-  return (row.searchSources??[]).filter(source=>source.grant).map(source=>({
+  return (row.searchSources??[]).filter(source=>source.state).map(source=>({
    context:row.context,installationId:row.installationId,revision:row.revision,
-   pluginKey:row.key,sourceKey:source.key,grant:source.grant,enabled:source.enabled,defaultEnabled:source.defaultEnabled,
+   pluginKey:row.key,sourceKey:source.key,state:source.state,enabled:source.enabled,defaultEnabled:source.defaultEnabled,
    name:row.searchSources!.length>1?row.name[locale]+' · '+source.key:row.name[locale],body:source.fields.includes('body'),
   }));
  }).sort((a,b)=>Number(b.defaultEnabled)-Number(a.defaultEnabled)||Number(b.body)-Number(a.body));
 }
 
-function identify({pluginKey,sourceKey,grant}:SearchSource){
- return {pluginKey,sourceKey,grant};
+function identify({pluginKey,sourceKey,state}:SearchSource){
+ return {pluginKey,sourceKey,state};
 }
 
 function highlight(label:string,term:string){
@@ -144,7 +144,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,o
     {query&&!composing&&enabled.map(source=>{
      const group=groups.get(source);
      if(!group||exhausted(group))return null;
-     return <section key={source.grant} data-search-group={source.sourceKey} aria-busy={group.loading}>
+     return <section key={source.installationId+'/'+source.sourceKey} data-search-group={source.sourceKey} aria-busy={group.loading}>
       <h2>{source.name}</h2>
       <ul data-rf-ui="mobile-settings-group">
        {group.items.slice(0,group.visible).map(item=><li key={item.id}>
@@ -168,7 +168,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,o
     {!entries.length&&<button type="button" data-rf-variant="text" onClick={onExtensions}>{translate(locale,'workbench.mobileExtensions')}</button>}
     {!query&&optional.length>0&&<section>
      <h2>{translate(locale,'search.sources')}</h2>
-     <ul data-rf-ui="mobile-settings-group">{optional.map(source=><li key={source.grant}>
+     <ul data-rf-ui="mobile-settings-group">{optional.map(source=><li key={source.installationId+'/'+source.sourceKey}>
       <label>{source.name}<input type="checkbox" role="switch" checked={source.enabled} disabled={pending} onChange={()=>void toggle(source)}/></label>
      </li>)}</ul>
     </section>}

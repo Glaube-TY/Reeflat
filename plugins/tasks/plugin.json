@@ -33,19 +33,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "data.own.read",
-    "data.own.write",
-    "ui.dialog",
-    "entities.publish",
-    "entities.read",
-    "entities.open",
-    "notifications.publish",
-    "files.own.read",
-    "files.own.write",
-    "system.files.open",
-    "system.links.open",
-    "api.changes.publish"
-  ],
   "dependencies": []
 }

@@ -33,10 +33,6 @@ func (p *PluginDeclaration) decodeEntities(raw map[string]any) error {
 			return ErrPluginDeclaration
 		}
 	}
-	has := func(key string) bool { return slices.Contains(p.RequiredCapabilities, key) }
-	if (len(values) != 0) != has("entities.publish") {
-		return ErrPluginDeclaration
-	}
 	seen := map[string]bool{}
 	var storage map[string]any
 	if p.storage != nil && Decode(p.storage, &storage) != nil {
@@ -73,7 +69,7 @@ func (p *PluginDeclaration) decodeEntities(raw map[string]any) error {
 		}
 		switch binding["kind"] {
 		case "files":
-			if !objectFields(binding, []string{"kind", "extensions"}, nil) || !has("files.own.read") {
+			if !objectFields(binding, []string{"kind", "extensions"}, nil) {
 				return ErrPluginDeclaration
 			}
 			source.Binding.Kind = "files"
@@ -88,7 +84,7 @@ func (p *PluginDeclaration) decodeEntities(raw map[string]any) error {
 			}
 			sort.Strings(source.Binding.Extensions)
 		case "records":
-			if !objectFields(binding, []string{"kind", "typeKey"}, nil) || !has("data.own.read") {
+			if !objectFields(binding, []string{"kind", "typeKey"}, nil) {
 				return ErrPluginDeclaration
 			}
 			source.Binding.Kind = "records"
@@ -148,9 +144,6 @@ func (p *PluginDeclaration) decodeEntities(raw map[string]any) error {
 		}
 		sort.Strings(p.EntitySourceIntents)
 	}
-	if (len(p.EntitySourceIntents) != 0) != has("entities.read") {
-		return ErrPluginDeclaration
-	}
 	if storage != nil {
 		types, _ := storage["types"].([]any)
 		for _, entry := range types {
@@ -161,7 +154,7 @@ func (p *PluginDeclaration) decodeEntities(raw map[string]any) error {
 					return ErrPluginDeclaration
 				}
 				intent, _ := fields["sourceIntent"].(string)
-				if !slices.Contains(p.EntitySourceIntents, intent) || !has("data.own.read") || !has("data.own.write") {
+				if !slices.Contains(p.EntitySourceIntents, intent) {
 					return ErrPluginDeclaration
 				}
 			}

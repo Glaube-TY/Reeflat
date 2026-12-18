@@ -56,7 +56,7 @@ func (s *Session) FileBranch(ctx context.Context, request FileBranchRequest) (Fi
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FileBranchPage{}, ErrForbidden
 	}
 	if request.ParentID != "" && !contract.IsID(request.ParentID) || !fileExtensionPattern.MatchString(request.Extension) ||
@@ -153,7 +153,7 @@ func (s *Session) FileBranch(ctx context.Context, request FileBranchRequest) (Fi
 		row.VersionID, row.Icon, row.Tags, row.Updated = display.VersionID, display.Icon, *display.Tags, display.Updated
 		page.Items = append(page.Items, row)
 	}
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FileBranchPage{}, ErrForbidden
 	}
 	return page, errors.Join(rows.Err(), rows.Close(), r.guardState(ctx, tx))

@@ -381,7 +381,6 @@ async fn select_resource(
     scope: &Workspace,
     window: &WebviewWindow,
     selection: &Value,
-    write: Option<bool>,
     programs: bool,
 ) -> Value {
     let Some(_interaction) = Interaction::begin(scope) else {
@@ -402,17 +401,17 @@ async fn select_resource(
     let name = selection[if zh { "nameZH" } else { "nameEN" }]
         .as_str()
         .unwrap_or(plugin);
-    let title = if zh {
-        format!(
-            "Reeflat · {name} · 选择{}",
-            if programs { "程序" } else { "目录" }
-        )
-    } else {
-        format!(
-            "Reeflat · {name} · Select {}",
-            if programs { "programs" } else { "folder" }
-        )
+    let action = match (zh, programs, selection["purpose"].as_str()) {
+        (true, true, _) => "选择程序",
+        (false, true, _) => "Select programs",
+        (true, _, Some("import")) => "选择导入来源",
+        (false, _, Some("import")) => "Choose import source",
+        (true, _, Some("export")) => "选择导出目标",
+        (false, _, Some("export")) => "Choose export destination",
+        (true, _, _) => "选择目录",
+        _ => "Select folder",
     };
+    let title = format!("Reeflat · {name} · {action}");
     let Some(owner) = owner(window, &title) else {
         return rejected("capability_unavailable");
     };
@@ -472,41 +471,6 @@ async fn select_resource(
         if checked["ok"] != true {
             return checked;
         }
-        let access = match (zh, write) {
-            (true, Some(true)) => "读取和写入",
-            (true, _) => "读取",
-            (false, Some(true)) => "Read and write",
-            _ => "Read",
-        };
-        let mut access = vec![access];
-        if selection["open"] == true {
-            access.push(if zh {
-                "用系统应用打开"
-            } else {
-                "Open in system apps"
-            });
-        }
-        if selection["contextMenu"] == true {
-            access.push(if zh {
-                "使用系统资源菜单"
-            } else {
-                "Use the system context menu"
-            });
-        }
-        let message = format!(
-            "{name} ({plugin})\n{}\n{}",
-            path.display(),
-            access.join("\n")
-        );
-        if !confirm(
-            scope,
-            json!({"title":if zh{"目录访问授权"}else{"Folder access"},"message":message,
-            "confirmLabel":if zh{"允许"}else{"Allow"},"cancelLabel":if zh{"取消"}else{"Cancel"}}),
-        )
-        .await
-        {
-            return accepted(Value::Null);
-        }
         let verified = worker.invoke("native.resources.inspect", input).await;
         if verified["ok"] != true {
             return verified;
@@ -519,58 +483,6 @@ async fn select_resource(
     .await;
     desktop::wait_for_kernel(worker).await;
     result
-}
-
-pub async fn grant(host: &Host, scope: &Workspace, window: &WebviewWindow, input: &Value) -> Value {
-    let (Some(plugin), Some(write)) = (input["plugin"].as_str(), input["write"].as_bool()) else {
-        return rejected("invalid_argument");
-    };
-    let mut cursor = Value::Null;
-    for _ in 0..32 {
-        let input = if cursor.is_null() {
-            json!({"limit":16})
-        } else {
-            json!({"limit":16,"cursor":cursor})
-        };
-        let reply = scope.kernel.invoke("platform.plugins.list", input).await;
-        if reply["ok"] != true {
-            return reply;
-        }
-        if let Some(row) = reply["result"]["items"].as_array().and_then(|items| {
-            items.iter().find(|item| {
-                item["key"] == plugin
-                    && item["installed"] == true
-                    && item["enabled"] == true
-                    && item["registered"] == true
-            })
-        }) {
-            let choice = select_resource(
-                host,
-                scope,
-                window,
-                &json!({"pluginKey":plugin,"nameZH":row["name"]["zh"],"nameEN":row["name"]["en"],
-                "open":false,"contextMenu":false}),
-                Some(write),
-                false,
-            )
-            .await;
-            if choice["ok"] != true || choice["result"].is_null() {
-                return choice;
-            }
-            return scope
-                .kernel
-                .invoke(
-                    "platform.storage.grant",
-                    json!({"pluginKey":plugin,"directory":choice["result"],"write":write}),
-                )
-                .await;
-        }
-        cursor = reply["result"]["nextCursor"].clone();
-        if cursor.as_str().is_none_or(str::is_empty) {
-            break;
-        }
-    }
-    rejected("not_found")
 }
 
 pub fn receive(host: Arc<Host>, scope: Arc<Workspace>, app: tauri::AppHandle) {
@@ -664,7 +576,6 @@ async fn dispatch(
             scope,
             &window,
             &input,
-            None,
             method == "native.programs.select",
         )
         .await;

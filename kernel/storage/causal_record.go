@@ -199,7 +199,7 @@ func (s *Session) recordDataRejection(ctx context.Context, intent *dataIntent, c
 	if err = r.insertCommandReceipt(ctx, tx, intent.journalCommand(), commandReceipt{Outcome: "rejected", Error: &code}, nil); err != nil {
 		return err
 	}
-	if !s.DataWriteAllowed() || s.RecordContextCurrent(ctx) != nil {
+	if !s.CanWrite() || s.RecordContextCurrent(ctx) != nil {
 		return ErrForbidden
 	}
 	if err = r.guardState(ctx, tx); err != nil {

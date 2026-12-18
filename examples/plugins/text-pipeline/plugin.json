@@ -5,7 +5,6 @@
   "version": "1.0.0",
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [],
   "dependencies": [],
   "key": "example-text-pipeline",
   "name": {

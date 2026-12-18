@@ -30,7 +30,10 @@ func (h *Host) environment(ctx context.Context) Environment {
 	}
 	caps := []string{"data.own.read", "data.own.write", "files.own.read", "files.own.write", "files.own.search", "system.links.icon"}
 	if frontend != "service" {
-		caps = append(caps, "ui.dialog", "ui.web-view", "system.links.open")
+		caps = append(caps, "ui.dialog", "ui.web-view")
+		if frontend != "desktop" || h.system != nil {
+			caps = append(caps, "system.links.open")
+		}
 	}
 	if (frontend == "desktop" || frontend == "mobile") && h.system != nil {
 		caps = append(caps, "system.applications.read", "system.applications.open")

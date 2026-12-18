@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 
 	"github.com/Glaube-TY/Reeflat/kernel/agent"
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
@@ -88,15 +87,13 @@ func (h *Host) apiDefinitions() []broker.Definition {
 				return nil, err
 			}
 			document := pluginAPIDocument(args.Provider, args.Contract, operations)
-			if slices.Contains(provider.declaration.RequiredCapabilities, "api.changes.publish") {
-				watchable := []string{}
-				for _, op := range operations {
-					if op.DomainOperationKey == "read" {
-						watchable = append(watchable, op.OperationID)
-					}
+			watchable := []string{}
+			for _, op := range operations {
+				if op.DomainOperationKey == "read" {
+					watchable = append(watchable, op.OperationID)
 				}
-				document["watchableOperations"] = watchable
 			}
+			document["watchableOperations"] = watchable
 			return apiReceipt(source, provider, document, false), nil
 		}},
 		// The delegate enforces the actual target's effect; CallEffect protects late write receipts.

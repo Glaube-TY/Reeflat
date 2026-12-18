@@ -25,7 +25,7 @@ func (p *PluginDeclaration) decodeSyncDependencies(value, storage any) error {
 	}
 	plan, _ := storage.(map[string]any)
 	types, ok := pluginList(plan["types"], 16)
-	if !ok || !slices.Contains(p.RequiredCapabilities, "data.own.write") {
+	if !ok {
 		return ErrPluginDeclaration
 	}
 	entities := map[string]map[string]any{}

@@ -173,7 +173,6 @@ export const tauriBridge:Omit<DesktopBridge,'invoke'|'dialogs'|'views'>={
   onMessage:listener=>listen<NativeNotification>('notifications.message',listener),
   result:input=>tauriCall('notifications.result',{...input,generation:generations.get(input.surfaceId)})
  },
- fileAccess:{grant:(plugin,write)=>tauriCall('file.grant',{plugin,write})},
  clipboard:{
   writeText:text=>tauriCall('clipboard.text',{text}),
   copyLocalToken:()=>tauriCall('clipboard.local-token')

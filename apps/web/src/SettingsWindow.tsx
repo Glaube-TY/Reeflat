@@ -13,7 +13,6 @@ export const settingsTabs=[
  {key:'extensions',label:'settings.section.extensions',icon:'reeflat-component',group:'settings.app'},
  {key:'account',label:'account.title',icon:'reeflat-account',group:'settings.dataAndSync'},
  {key:'sync',label:'settings.section.sync',icon:'reeflat-sync',group:'settings.dataAndSync'},
- {key:'files',label:'settings.section.files',icon:'reeflat-file-access',group:'settings.accessAndApi'},
  {key:'network',label:'settings.section.network',icon:'reeflat-network',group:'settings.accessAndApi'},
  {key:'api',label:'settings.section.api',icon:'reeflat-api',group:'settings.accessAndApi'},
  {key:'about',label:'settings.section.about',icon:'reeflat-info',group:'settings.product'},

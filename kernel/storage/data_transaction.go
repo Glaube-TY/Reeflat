@@ -12,10 +12,6 @@ import (
 	sqlite3 "github.com/ncruces/go-sqlite3"
 )
 
-func (s *Session) DataWriteAllowed() bool {
-	return s.dataWrite && s.Current() == nil
-}
-
 func (s *Session) dataWriteGuard(ctx context.Context, runtime interface{ QueryRow(string, ...any) *sql.Row }) error {
 	if contract.IsReadOnly(ctx) {
 		return ErrForbidden
@@ -23,7 +19,7 @@ func (s *Session) dataWriteGuard(ctx context.Context, runtime interface{ QueryRo
 	return s.dataIntentGuard(ctx, runtime)
 }
 func (s *Session) dataIntentGuard(ctx context.Context, runtime interface{ QueryRow(string, ...any) *sql.Row }) error {
-	if !s.DataWriteAllowed() {
+	if !s.CanWrite() {
 		return ErrForbidden
 	}
 	if err := s.root.guardState(ctx, s.root.db["state"]); err != nil {
@@ -35,7 +31,7 @@ func (s *Session) dataIntentGuard(ctx context.Context, runtime interface{ QueryR
 	return requireOpenStore(runtime)
 }
 func (s *Session) writeRecordPlan(key string) (*RowPlan, error) {
-	if !s.DataWriteAllowed() {
+	if !s.CanWrite() {
 		return nil, ErrForbidden
 	}
 	plan := s.recordView(key)
@@ -205,7 +201,7 @@ func (s *Session) mutateRecord(ctx context.Context, tx *sql.Tx, command RecordMu
 	}
 	revision, _ := sqlInteger(row["revision"])
 	if command.Operation == "patch" {
-		if !s.DataReadAllowed() {
+		if !s.CanRead() {
 			return nil, false, ErrForbidden
 		}
 		if err = view.checkHeads(ctx, tx, command); err != nil {
@@ -360,7 +356,7 @@ func (s *Session) commitRecordPlan(ctx context.Context, intent *dataIntent) (_ [
 	if r.fail != nil && r.fail("before-data-state-commit") != nil {
 		return nil, false, ErrUnknown
 	}
-	if ctx.Err() != nil || !s.DataWriteAllowed() || s.RecordContextCurrent(ctx) != nil {
+	if ctx.Err() != nil || !s.CanWrite() || s.RecordContextCurrent(ctx) != nil {
 		return nil, false, ErrUnknown
 	}
 	if err := r.commitSharedState(tx); err != nil {

@@ -32,11 +32,7 @@ func (h *Host) resourceBinding(ctx context.Context, slot, capability string, wri
 		}
 		identity = surface.identity
 	}
-	allowed := false
-	for _, required := range caller.declaration.RequiredCapabilities {
-		allowed = allowed || capability == required
-	}
-	if !allowed || write && (contract.IsReadOnly(ctx) || surface != nil && surface.readOnly) {
+	if write && (contract.IsReadOnly(ctx) || surface != nil && surface.readOnly) {
 		return nil, nil, storage.ErrForbidden
 	}
 	if err := caller.current(ctx); err != nil {
@@ -46,6 +42,9 @@ func (h *Host) resourceBinding(ctx context.Context, slot, capability string, wri
 		if err := surface.current(ctx); err != nil {
 			return nil, nil, err
 		}
+	}
+	if !slices.Contains(h.environment(ctx).Capabilities, capability) {
+		return nil, nil, runner.ErrUnavailable
 	}
 	grant, err := caller.session.ResourceBinding(ctx, identity, slot)
 	if err != nil {
@@ -257,10 +256,6 @@ func (h *Host) resourceDefinitions() []broker.Definition {
 			caller := ctx.Value(pluginBindingKey{}).(*binding)
 			surface := ctx.Value(dialogSurfaceKey{}).(*DialogSurface)
 			request := platform.ResourceSelection{PluginKey: caller.record.Key(), NameEN: caller.declaration.Name["en"], NameZH: caller.declaration.Name["zh"]}
-			for _, cap := range caller.declaration.RequiredCapabilities {
-				request.Open = request.Open || cap == "system.resources.open"
-				request.ContextMenu = request.ContextMenu || cap == "system.resources.context-menu"
-			}
 			waitContext, cancel := context.WithCancel(broker.WithCurrent(ctx, current))
 			stop := context.AfterFunc(surface.life, cancel)
 			defer cancel()

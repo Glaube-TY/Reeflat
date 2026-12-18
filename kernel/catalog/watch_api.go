@@ -54,9 +54,6 @@ func (h *Host) startWatch(ctx context.Context, input json.RawMessage, eventOnly 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains(provider.declaration.RequiredCapabilities, "api.changes.publish") {
-		return nil, storage.ErrForbidden
-	}
 	found := false
 	for _, operation := range api.Discover(contract.WithReadOnly(ctx)) {
 		if operation.OperationID == args.Operation && operation.DomainOperationKey == "read" {
@@ -157,9 +154,6 @@ func (h *Host) watchDefinitions() []broker.Definition {
 			source, err := h.sourceBinding(ctx)
 			if err != nil {
 				return nil, err
-			}
-			if !slices.Contains(source.declaration.RequiredCapabilities, "api.changes.publish") {
-				return nil, storage.ErrForbidden
 			}
 			var args struct {
 				API       string          `json:"apiContractKey"`

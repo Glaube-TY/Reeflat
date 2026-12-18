@@ -15,13 +15,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "files.own.read",
-    "files.own.write",
-    "ui.dialog",
-    "calendar.sources.read",
-    "entities.publish",
-    "notifications.publish"
-  ],
   "dependencies": []
 }

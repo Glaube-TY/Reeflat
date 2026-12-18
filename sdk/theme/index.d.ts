@@ -11,7 +11,6 @@ export interface StaticExtensionManifest {
  readonly operations:readonly [];
  readonly providedApis:readonly [];
  readonly apiDependencies:readonly [];
- readonly requiredCapabilities?:readonly [];
  readonly dependencies:readonly [];
  readonly defaultViewKey:null;
  readonly views:readonly [];

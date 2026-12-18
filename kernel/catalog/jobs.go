@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
@@ -84,7 +83,9 @@ func (h *Host) jobDefinitions() []broker.Definition {
 				}
 				result, err := source.session.EnqueueJob(ctx, args)
 				if err == nil || errors.Is(err, storage.ErrUnknown) {
-					h.background.wakeJobs(source)
+					if wakeErr := h.background.wakeJobs(source); wakeErr != nil {
+						return nil, errors.Join(storage.ErrUnknown, err, wakeErr)
+					}
 				}
 				return result, err
 			}
@@ -115,7 +116,9 @@ func (h *Host) jobDefinitions() []broker.Definition {
 			}
 			result, err := source.session.ChangeJob(ctx, args.RequestID, *args.Revision, method == "jobs.forget")
 			if err == nil || errors.Is(err, storage.ErrUnknown) {
-				h.background.wakeJobs(source)
+				if wakeErr := h.background.wakeJobs(source); wakeErr != nil {
+					return nil, errors.Join(storage.ErrUnknown, err, wakeErr)
+				}
 			}
 			return result, err
 		}})
@@ -131,10 +134,7 @@ type jobWork struct {
 	dirty  bool
 }
 
-func (hub *backgroundHub) addJobs(source *binding) error {
-	if !slices.Contains(source.declaration.RequiredCapabilities, "jobs.own") {
-		return nil
-	}
+func (hub *backgroundHub) wakeJobs(source *binding) error {
 	if err := hub.start(); err != nil {
 		return err
 	}
@@ -143,19 +143,16 @@ func (hub *backgroundHub) addJobs(source *binding) error {
 		hub.mu.Unlock()
 		return runner.ErrUnavailable
 	}
-	hub.jobs[source] = &jobWork{hub: hub, source: source, next: time.Now()}
+	work := hub.jobs[source]
+	if work == nil {
+		work = &jobWork{hub: hub, source: source}
+		hub.jobs[source] = work
+	}
+	work.next = time.Now()
+	work.dirty = true
 	hub.mu.Unlock()
 	hub.wake()
 	return nil
-}
-func (hub *backgroundHub) wakeJobs(source *binding) {
-	hub.mu.Lock()
-	if work := hub.jobs[source]; work != nil {
-		work.next = time.Now()
-		work.dirty = true
-	}
-	hub.mu.Unlock()
-	hub.wake()
 }
 func (hub *backgroundHub) nextScheduled() (scheduledWork, time.Duration) {
 	interval, delay := hub.nextInterval()

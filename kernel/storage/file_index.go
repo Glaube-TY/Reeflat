@@ -69,7 +69,6 @@ type fileSearchCursor struct {
 	Offset int64           `json:"offset"`
 }
 
-func (s *Session) FileSearchAllowed() bool { return s.searchDeclared && s.allowed(false) == nil }
 func readIndexCookie(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) (indexCookie, error) {
@@ -93,7 +92,7 @@ func (s *Session) fileIndexProof(ctx context.Context) (string, error) {
 	return string(proof), err
 }
 func (s *Session) admitFileIndex(ctx context.Context) (*fileIndexState, error) {
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return nil, ErrForbidden
 	}
 	r := s.root
@@ -296,7 +295,7 @@ func (s *Session) RebuildFileTextIndex(ctx context.Context, request FileIndexReq
 	if current, err := s.fileIndexProof(ctx); err != nil || current != source {
 		return FileIndexProgress{}, ErrIndexNotReady
 	}
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FileIndexProgress{}, ErrForbidden
 	}
 	state.admitted[s.owner] = true
@@ -425,7 +424,7 @@ func (s *Session) SearchFiles(ctx context.Context, request FileSearchRequest) (F
 		clear(state.admitted)
 		return FileSearchPage{}, ErrIndexNotReady
 	}
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FileSearchPage{}, ErrForbidden
 	}
 	if len(rows) > limit {

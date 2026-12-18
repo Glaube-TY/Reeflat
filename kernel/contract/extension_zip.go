@@ -122,9 +122,6 @@ func DecodeExtensionPackage(source []byte) (*PackageEnvelope, error) {
 	if err != nil || Decode(body, &raw) != nil {
 		return nil, ErrPackageEnvelope
 	}
-	if _, exists := raw["requiredCapabilities"]; !exists {
-		raw["requiredCapabilities"] = []any{}
-	}
 	declaration, err := CanonicalJSON(raw)
 	if err != nil || len(declaration) > manifestLimit {
 		return nil, ErrPackageEnvelope

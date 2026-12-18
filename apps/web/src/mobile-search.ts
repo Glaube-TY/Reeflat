@@ -1,6 +1,6 @@
 export type SearchItem={id:string;title:string;field:'title'|'body';version:string;snippet?:string};
 export type SearchPage={items:SearchItem[];nextCursor?:string;preparing?:boolean};
-export type SearchSource={pluginKey:string;sourceKey:string;grant:string};
+export type SearchSource={pluginKey:string;sourceKey:string;state:string};
 export type SearchRoute={moduleKey:string;viewKey:string;detail:{operationKey:string;entityId:string};focus?:boolean};
 export type SearchGroup={items:SearchItem[];visible:number;cursor?:string;loading:boolean;failed:boolean;incomplete:boolean;blocked?:boolean};
 export type SearchRequest=SearchSource&{query:string;locale:'zh'|'en';cursor?:string;limit:number};
@@ -92,7 +92,7 @@ export function searchBatch(sources:SearchSource[],query:string,locale:'zh'|'en'
   const timer=setTimeout(()=>interrupt(source,round,true),timeout);
   try{
    round.cursors.add(prior.cursor??'');
-   const page=await read({pluginKey:source.pluginKey,sourceKey:source.sourceKey,grant:source.grant,query,locale,limit:5,cursor:prior.cursor},round.controller.signal);
+   const page=await read({pluginKey:source.pluginKey,sourceKey:source.sourceKey,state:source.state,query,locale,limit:5,cursor:prior.cursor},round.controller.signal);
    if(rounds.get(source)!==round)return;
    if(page.preparing&&!page.nextCursor||page.nextCursor&&round.cursors.has(page.nextCursor))throw Error('invalid_cursor');
    const items=new Map(prior.items.map(item=>[item.id,item]));

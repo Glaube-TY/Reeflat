@@ -33,7 +33,7 @@ func (s *Session) externalFileGrants(ctx context.Context) ([]ExternalFileGrant, 
 	if err := s.allowed(false); err != nil {
 		return nil, err
 	}
-	rows, err := queryRows(ctx, s.root.db["core"], "SELECT value_json FROM app_settings WHERE scope=? ORDER BY setting_key LIMIT 17", "external-files:"+s.owner)
+	rows, err := queryRows(ctx, s.root.db["core"], "SELECT setting_key,value_json FROM app_settings WHERE scope=? ORDER BY setting_key LIMIT 17", "external-files:"+s.owner)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func (s *Session) externalFileGrants(ctx context.Context) ([]ExternalFileGrant, 
 	for _, row := range rows {
 		body, ok := row.(map[string]any)["value_json"].(string)
 		var grant ExternalFileGrant
-		if !ok || len(body) > 16384 || contract.Decode([]byte(body), &grant) != nil || !contract.IsID(grant.ID) || !platform.ValidDirectoryGrant(grant.Directory) {
+		if !ok || len(body) > 16384 || contract.Decode([]byte(body), &grant) != nil || !contract.IsID(grant.ID) || grant.ID != row.(map[string]any)["setting_key"] || grant.ID != grant.Directory.AuthorizationID || !platform.ValidDirectoryGrant(grant.Directory) {
 			return nil, ErrIncompatible
 		}
 		if grant.InstallationID == s.installation {
@@ -53,11 +53,11 @@ func (s *Session) externalFileGrants(ctx context.Context) ([]ExternalFileGrant, 
 	}
 	return grants, nil
 }
-func (s *Session) SetExternalFileGrant(ctx context.Context, directory platform.DirectoryGrant, write bool) (ExternalFileGrant, error) {
+func (s *Session) SetExternalFileGrant(ctx context.Context, directory platform.DirectoryGrant, write bool, replace string) (ExternalFileGrant, error) {
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if contract.IsReadOnly(ctx) || s.allowed(false) != nil || write && s.allowed(true) != nil {
+	if contract.IsReadOnly(ctx) || s.allowed(true) != nil || s.allowed(false) != nil {
 		return ExternalFileGrant{}, ErrForbidden
 	}
 	inspected, err := InspectResourceDirectory(ctx, directory.Path, []string{r.path})
@@ -70,13 +70,6 @@ func (s *Session) SetExternalFileGrant(ctx context.Context, directory platform.D
 	if _, err := s.externalFileGrants(ctx); err != nil {
 		return ExternalFileGrant{}, err
 	}
-	var grantCount int
-	if err := r.db["core"].QueryRowContext(ctx, "SELECT count(*) FROM app_settings WHERE scope=?", "external-files:"+s.owner).Scan(&grantCount); err != nil {
-		return ExternalFileGrant{}, err
-	}
-	if grantCount >= 16 {
-		return ExternalFileGrant{}, errors.New("grant_limit")
-	}
 	id, err := contract.NewID()
 	if err != nil {
 		return ExternalFileGrant{}, err
@@ -87,17 +80,37 @@ func (s *Session) SetExternalFileGrant(ctx context.Context, directory platform.D
 	if err != nil {
 		return ExternalFileGrant{}, err
 	}
-	_, err = r.db["core"].ExecContext(ctx, "INSERT INTO app_settings(scope,setting_key,value_json,updated_at) VALUES(?,?,?,?)", "external-files:"+s.owner, id, string(body), time.Now().Unix())
-	return grant, err
+	scope := "external-files:" + s.owner
+	if replace != "" {
+		if !contract.IsID(replace) {
+			return ExternalFileGrant{}, ErrForbidden
+		}
+		result, err := r.db["core"].ExecContext(ctx, "UPDATE app_settings SET setting_key=?,value_json=?,updated_at=? WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.installationId')=? AND json_extract(value_json,'$.write')=?", id, string(body), time.Now().Unix(), scope, replace, s.installation, write)
+		if err != nil {
+			return ExternalFileGrant{}, err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return ExternalFileGrant{}, ErrConflict
+		}
+		return grant, nil
+	}
+	result, err := r.db["core"].ExecContext(ctx, "INSERT INTO app_settings(scope,setting_key,value_json,updated_at) SELECT ?,?,?,? WHERE (SELECT count(*) FROM app_settings WHERE scope=?)<16", scope, id, string(body), time.Now().Unix(), scope)
+	if err != nil {
+		return ExternalFileGrant{}, err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return ExternalFileGrant{}, errors.New("grant_limit")
+	}
+	return grant, nil
 }
 func (s *Session) RevokeExternalFileGrant(ctx context.Context, id string) error {
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if contract.IsReadOnly(ctx) || s.allowed(false) != nil || !contract.IsID(id) {
+	if contract.IsReadOnly(ctx) || s.allowed(true) != nil || !contract.IsID(id) {
 		return ErrForbidden
 	}
-	_, err := r.db["core"].ExecContext(ctx, "DELETE FROM app_settings WHERE scope=? AND setting_key=?", "external-files:"+s.owner, id)
+	_, err := r.db["core"].ExecContext(ctx, "DELETE FROM app_settings WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.installationId')=?", "external-files:"+s.owner, id, s.installation)
 	return err
 }
 

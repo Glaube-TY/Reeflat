@@ -453,7 +453,6 @@ pub async fn dispatch(
         }
         "notifications.result" => native::notification_result(&scope, &input),
         "notifications.view" => native::view_notice(&scope, input).await,
-        "file.grant" => native::grant(&host, &scope, &window, &input).await,
         "clipboard.text" => match input["text"]
             .as_str()
             .filter(|text| text.len() <= 1024 * 1024 && !text.contains('\0'))

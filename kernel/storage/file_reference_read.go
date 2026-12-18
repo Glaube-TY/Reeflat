@@ -37,7 +37,7 @@ func (s *Session) FileReferenceSummaries(ctx context.Context, request FileRefere
 	r := s.root
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !s.FileSearchAllowed() {
+	if !s.CanRead() {
 		return FileReferencePage{}, ErrForbidden
 	}
 	invalid := errors.New("invalid_argument")

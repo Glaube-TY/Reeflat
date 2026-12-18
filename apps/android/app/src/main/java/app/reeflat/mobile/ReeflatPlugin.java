@@ -385,9 +385,6 @@ public class ReeflatPlugin extends Plugin {
                     policy.put("exactAlarmState", alarms.optString("exactAlarmState", "not-applicable"));
                     policy.put("backgroundPlanExpired", alarms.optBoolean("backgroundPlanExpired"));
                     call.resolve(policy);
-                    if (changing && enabled && reminders.permission().equals("denied") && Build.VERSION.SDK_INT >= 33) {
-                        notifyListeners("notificationsChanged", new JSObject());
-                    }
                 } catch (Exception error) {
                     if (changing) {
                         try {
@@ -404,11 +401,11 @@ public class ReeflatPlugin extends Plugin {
 
     @PluginMethod public void requestNotificationPermission(PluginCall call) {
         if (reminders == null || closed) { call.reject("capability_unavailable"); return; }
-        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != com.getcapacitor.PermissionState.GRANTED) {
+        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") == com.getcapacitor.PermissionState.PROMPT) {
             requestPermissionForAlias("notifications", call, "notificationPermissionResult");
-        } else {
-            notificationPermissionResult(call);
+            return;
         }
+        call.resolve(new JSObject().put("permissionState", reminders.permission()));
     }
 
     @PermissionCallback private void notificationPermissionResult(PluginCall call) {

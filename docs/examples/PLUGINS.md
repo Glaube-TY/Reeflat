@@ -8,7 +8,7 @@ text-tools和text-pipeline展示通过公开SDK构建独立插件。作者可以
 
 ## 两个示例
 
-- [Text Tools](../../examples/plugins/text-tools/) 展示可以独立构建的静态前端与逻辑能力。使用宿主分配的安装身份、目录授权和公开 SDK。
+- [Text Tools](../../examples/plugins/text-tools/) 展示可以独立构建的静态前端与逻辑能力。使用宿主分配的安装身份、已选目录和公开 SDK。
 - [Text Pipeline](../../examples/plugins/text-pipeline/) 展示通过公开 API 组合逻辑服务。跨插件调用沿用原请求身份、取消与结果核对。
 
-从仓库外构建示例包，然后通过 Reeflat 的插件安装入口导入。检查声明权限、更新、卸载、数据保留和重开。
+从仓库外构建示例包，然后通过 Reeflat 的插件安装入口导入。检查空间信任、更新、卸载、数据保留和重开。

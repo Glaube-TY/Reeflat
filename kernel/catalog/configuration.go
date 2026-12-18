@@ -47,7 +47,7 @@ func (h *Host) configurationBinding(ctx context.Context, request configurationTa
 	if err != nil {
 		return nil, nil, err
 	}
-	session, err := h.root.BindPlugin(ctx, record, false, false)
+	session, err := h.root.BindPlugin(ctx, record)
 	if err != nil {
 		return nil, nil, err
 	}

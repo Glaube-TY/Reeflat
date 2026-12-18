@@ -16,27 +16,5 @@
   },
   "runtime": "ecmascript",
   "entry": "main.js",
-  "requiredCapabilities": [
-    "data.own.read",
-    "data.own.write",
-    "ui.dialog",
-    "system.applications.read",
-    "system.applications.open",
-    "system.links.open",
-    "files.own.read",
-    "files.own.write",
-    "system.resources.read",
-    "system.resources.select",
-    "system.resources.open",
-    "system.resources.context-menu",
-    "system.desktop.read",
-    "system.desktop.open",
-    "system.desktop.context-menu",
-    "system.programs.select",
-    "system.programs.read",
-    "system.programs.open",
-    "system.programs.context-menu",
-    "system.links.icon"
-  ],
   "dependencies": []
 }
