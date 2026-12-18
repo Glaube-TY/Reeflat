@@ -594,3 +594,7 @@ input[data-rf-part=service-port]{flex:0 0 13ch;inline-size:13ch;min-inline-size:
  [data-rf-part=account-profile]{display:grid;grid-template-columns:auto minmax(0,1fr)}
  [data-rf-part=account-profile] > button{grid-column:2;justify-self:start}
 }
+[data-rf-account-page]{display:grid;gap:var(--rf-space-3,12px);min-width:0}
+[data-rf-account-page] [data-rf-part=account-controls]{gap:var(--rf-space-3,12px)}
+[data-rf-account-page] [data-rf-part=setting-row]>span{overflow-wrap:anywhere}
+@media (pointer:coarse){[data-rf-account-page] :is(button,input){min-height:44px}}

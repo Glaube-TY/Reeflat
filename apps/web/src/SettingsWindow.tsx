@@ -11,6 +11,7 @@ export const settingsTabs=[
  {key:'agent',label:'settings.section.agent',icon:'reeflat-assistant',group:'settings.app'},
  {key:'data',label:'settings.section.data',icon:'reeflat-database',group:'settings.dataAndSync'},
  {key:'extensions',label:'settings.section.extensions',icon:'reeflat-component',group:'settings.app'},
+ {key:'account',label:'account.title',icon:'reeflat-account',group:'settings.dataAndSync'},
  {key:'sync',label:'settings.section.sync',icon:'reeflat-sync',group:'settings.dataAndSync'},
  {key:'files',label:'settings.section.files',icon:'reeflat-file-access',group:'settings.accessAndApi'},
  {key:'network',label:'settings.section.network',icon:'reeflat-network',group:'settings.accessAndApi'},

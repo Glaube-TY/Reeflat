@@ -81,6 +81,7 @@ const AboutDiagnostics=lazy(()=>import('./AboutDiagnostics'));
 const ExternalFileAccess=lazy(()=>import('./ExternalFileAccess'));
 const NetworkServiceSettings=lazy(()=>import('./NetworkServiceSettings'));
 const PluginAPISettings=lazy(()=>import('./PluginAPISettings').then(module=>({default:module.PluginAPISettings})));
+const AccountPage=lazy(()=>import('./AccountPage'));
 const SyncSettings=lazy(()=>import('./SyncSettings'));
 const readWorkbench=()=>nativeInvoke<Workbench>('platform.workspaces.read',{});
 function workspaceScopes(operation:string,input:Record<string,unknown>):string[] {
@@ -984,8 +985,11 @@ function App({space}:{space?:DataSpaceState}) {
      {renderSection('extensions')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby={!mobileShell||settingsTab==='extensions'?'settings-tab-extensions':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
       {extensions.ready?<SettingsExtensions active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} icons={iconDraft??workbench?.icons.key??defaultTheme} blocked={busy||!workbench||preferencesBlocked||iconsBlocked} themeLoading={appearance.loading} iconsLoading={appearance.iconsLoading} themeFailed={appearance.failed} iconsFailed={appearance.iconsFailed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})} onIcons={saveIcons}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
      </div></section>}
+     {renderSection('account')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-account" aria-labelledby={!mobileShell||settingsTab==='account'?'settings-tab-account':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='account'}><div data-rf-part="settings-content">
+      {settings&&settingsTab==='account'&&workbench&&<Suspense fallback={<p role="status">{translate(zh,'settings.loading2')}</p>}><AccountPage key={workbench.context} context={workbench.context} locale={locale} onLocal={()=>setSettings(false)}/></Suspense>}
+     </div></section>}
      {renderSection('sync')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-sync" aria-labelledby={!mobileShell||settingsTab==='sync'?'settings-tab-sync':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='sync'}><div data-rf-part="settings-content">
-      {(mobileShell||visitedSettings.has('sync'))&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
+      {(mobileShell||visitedSettings.has('sync'))&&workbench&&<Suspense fallback={<p role="status">{translate(zh, "workbench.loadingAccountAndDevices")}</p>}><SyncSettings onOpenAccount={()=>setSettingsTab('account')} records={records} key={workbench.context} context={workbench.context} locale={locale} active={settings&&settingsTab==='sync'}/></Suspense>}
      </div></section>}
      {renderSection('files')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-files" aria-labelledby={!mobileShell||settingsTab==='files'?'settings-tab-files':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='files'}><div data-rf-part="settings-content">
       <Suspense fallback={<p role="status">{translate(zh, "workbench.readingFileAccess")}</p>}><ExternalFileAccess records={records} locale={locale} active={settings&&settingsTab==='files'}/></Suspense>

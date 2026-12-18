@@ -2,7 +2,6 @@ import {translate} from '../../../packages/i18n/messages.mts';
 import {useCallback,useEffect,useState} from 'react';
 import {nativeInvoke,type PluginRow} from './native';
 import {SyncOverview} from './SyncStatus';
-import {SyncAccount} from './SyncAccount';
 import {SyncConflicts} from './SyncConflicts';
 import {HubConnection} from './HubConnection';
 import {failureCode,relayFailure,S3RelaySettings,type RelayStatus,type SyncMode} from './S3RelaySettings';
@@ -12,7 +11,7 @@ import {SettingsGroup} from './SettingsGroup';
 
 const syncModes=['none','hub','s3'] as const;
 
-export default function SyncSettings({context,locale,active,records}:{records:readonly PluginRow[];context:string;locale:'zh'|'en';active:boolean}){
+export default function SyncSettings({context,locale,active,records,onOpenAccount}:{onOpenAccount:()=>void;records:readonly PluginRow[];context:string;locale:'zh'|'en';active:boolean}){
  const [account,setAccount]=useState<SyncAccountState>(),[failed,setFailed]=useState(false),[attempt,setAttempt]=useState(0);
  const [relay,setRelay]=useState<RelayStatus>(),[relayError,setRelayError]=useState(''),[changing,setChanging]=useState(false);
  const [selection,setSelection]=useState<SyncMode>();
@@ -63,7 +62,9 @@ export default function SyncSettings({context,locale,active,records}:{records:re
  return <div data-rf-part="sync-settings" data-rf-sync-controls>
   <SyncOverview context={context} locale={locale} active={active}/>
   <SettingsGroup title={translate(zh,'sync.reeflatAccount')}>
-   {account?<SyncAccount value={account} context={context} locale={locale} busy={false} blocked={false} active={active} onAccountChange={setAccount}/>:failed?<button type="button" data-rf-variant="text" onClick={()=>setAttempt(value=>value+1)}>{translate(zh,'sync.checkAccountStatus')}</button>:<p role="status">{translate(zh,'settings.loading2')}</p>}
+   <div data-rf-part="setting-row"><span role="status">{translate(zh,account?(account.signedIn?'account.signedIn':'account.signedOut'):failed?'account.unknown':'settings.loading2')}</span>
+    {failed&&<button type="button" data-rf-variant="text" onClick={()=>setAttempt(n=>n+1)}>{translate(zh,'sync.retry')}</button>}
+    <button type="button" data-rf-variant="text" onClick={onOpenAccount}>{translate(zh,'account.accountLink')}</button></div>
   </SettingsGroup>
   {supported&&relay&&<SettingsGroup title={translate(zh,'sync.settingsTitle')}>
    <div data-rf-part="setting-row" data-rf-layout="sync-method">

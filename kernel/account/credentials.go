@@ -2,12 +2,9 @@ package account
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"regexp"
 	"strings"
-
-	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
 type LinkedMethods struct {
@@ -17,10 +14,12 @@ type LinkedMethods struct {
 }
 
 type Methods struct {
-	Email  bool           `json:"email"`
-	Phone  bool           `json:"phone"`
-	WeChat bool           `json:"wechat"`
-	Linked *LinkedMethods `json:"linked"`
+	Actions map[string]bool        `json:"actions"`
+	Summary *DisplayAccountSummary `json:"summary,omitempty"`
+	Email   bool                   `json:"email"`
+	Phone   bool                   `json:"phone"`
+	WeChat  bool                   `json:"wechat"`
+	Linked  *LinkedMethods         `json:"linked"`
 }
 
 type DisplayProfile struct {
@@ -51,7 +50,11 @@ func (c *Client) Profile(ctx context.Context, session *Session, edit *DisplayNam
 	var reply struct {
 		DisplayName *string `json:"displayName"`
 	}
-	if exactObject(source, []string{"displayName"}, &reply) != nil || reply.DisplayName == nil ||
+	decode := exactObject
+	if edit == nil {
+		decode = displayObject
+	}
+	if decode(source, []string{"displayName"}, &reply) != nil || reply.DisplayName == nil ||
 		len([]rune(*reply.DisplayName)) > 24 || strings.TrimSpace(*reply.DisplayName) != *reply.DisplayName {
 		return DisplayProfile{}, responseFailure(method, ErrProtocol)
 	}
@@ -73,16 +76,7 @@ func (c *Client) Methods(ctx context.Context, session *Session) (Methods, error)
 	if err != nil {
 		return methods, err
 	}
-	if exactObject(source, []string{"email", "phone", "wechat", "linked"}, &methods) != nil || (methods.Linked == nil) != (session == nil) {
-		return methods, ErrProtocol
-	}
-	if methods.Linked != nil {
-		var fields map[string]json.RawMessage
-		if contract.Decode(source, &fields) != nil || exactObject(fields["linked"], []string{"email", "phone", "wechat"}, methods.Linked) != nil {
-			return methods, ErrProtocol
-		}
-	}
-	return methods, nil
+	return decodeDisplayMethods(source, session)
 }
 
 func (c *Client) codeAccess(session *Session, action, recipient string) (string, error) {

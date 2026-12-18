@@ -3,6 +3,7 @@ import {useEffect,useEffectEvent,useId,useReducer,useRef,useState,type FormEvent
 import {OperationError} from '@reeflat/contracts';
 import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
 import {Icon} from '../../../sdk/plugin/icons-react';
+import {SettingsGroup} from './SettingsGroup';
 import {AccountDisplayName} from './AccountDisplayName';
 import {mobileHost} from './mobile';
 import {nativeInvoke} from './native';
@@ -12,7 +13,8 @@ const minimumNewPasswordLength=8;
 const accountStatusInterval=30_000;
 
 type Mode='email'|'email-login'|'register'|'recover'|'phone'|'wechat'|'link-email'|'link-phone'|'link-wechat';
-type Methods={email:boolean;phone:boolean;wechat:boolean;linked:{email:string;phone:string;wechat:boolean}|null};
+const actionKey={email:'passwordSignIn','email-login':'emailCodeSignIn',register:'register',recover:'recover',phone:'phoneSignIn',wechat:'wechatSignIn','link-email':'bindEmail','link-phone':'bindPhone','link-wechat':'bindWechat'} as const;
+type Methods={actions:Partial<Record<typeof actionKey[Mode],boolean>>;summary?:{installation:string;session:string};email:boolean;phone:boolean;wechat:boolean;linked:{email:string;phone:string;wechat:boolean}|null};
 type Scan={uri:string;code:string;expiresAt:string};
 type DeviceLimit={limit:number;devices:{id:string;displayName:string;platform:string;lastSeenAt:string}[];pendingDeviceId?:string};
 type RedemptionReply={status?:SyncAccountState;redemption:{replayed:boolean};authorizationPending:boolean};
@@ -61,6 +63,7 @@ function redemptionMessage(code:string,zh:boolean){
 }
 function masked(value:string,kind:'email'|'phone'){
  if(!value)return '';
+ if(value.startsWith('•••'))return value;
  if(kind==='phone')return value.slice(0,Math.max(0,value.length-8))+'••••'+value.slice(-4);
  const at=value.lastIndexOf('@');
  return at>0?value[0]+'•••'+value.slice(at):'•••';
@@ -120,15 +123,26 @@ function AccountDeviceReplacement({challenge,locale,inactive,active,pending,erro
 
 export function SyncAccount({value,context,locale,busy,blocked,active=true,joining=false,onAccountChange}:Props){
  const zh=locale==='zh',id=useId(),managed=Boolean(value.portal),signedIn=value.signedIn;
- const defaultMode=managed?'email-login':'email';
  const scope=(context??'')+'|'+(value.account?.id??'');
  const [selectedMode,setMode]=useState<Mode|null>(null);
- const mode=selectedMode??(signedIn?null:defaultMode);
  const [email,setEmail]=useState(''),[phone,setPhone]=useState('');
  const [password,setPassword]=useState(''),[code,setCode]=useState(''),[error,setError]=useState('');
  const [pending,setPending]=useState(''),[sent,setSent]=useState<{mode:Mode;recipient:string;retryAt:number}>(),[now,setNow]=useState(Date.now);
  const [methods,setMethods]=useState<{scope:string;value:Methods}>(),[methodsFailed,setMethodsFailed]=useState(false),[methodsRevision,refreshMethods]=useState(0);
+ const status=methods?.scope===scope&&!methodsFailed?methods.value:undefined;
+ const offered=(method:Mode)=>value.supported&&Boolean(context)&&(managed?status?.actions?.[actionKey[method]]===true:method==='email');
+ const defaultMode:Mode=offered('email')?'email':offered('email-login')?'email-login':offered('phone')?'phone':offered('wechat')?'wechat':'email';
+ const mode=selectedMode??(signedIn?null:defaultMode);
+ const [copied,setCopied]=useState<'copied'|'copyFailed'>();
+ const [spaceBinding,setSpaceBinding]=useState<'associated'|'noBinding'|'unknown'>('unknown');
+ useEffect(()=>{let current=true;setSpaceBinding('unknown');
+  if(signedIn&&active&&context)void nativeInvoke<{role?:string;location?:unknown}>('platform.sync.connection.read',{context}).then(v=>{
+   if(current)setSpaceBinding(v.role==='local'?'noBinding':v.role==='hub'||v.role==='client'&&v.location?'associated':'unknown');
+  }).catch(()=>{});
+  return()=>{current=false;};
+ },[scope,signedIn,active,context]);
  const [scan,setScan]=useState<Scan>();
+ const scanReturn=useRef<{mode:Mode|null;focus:HTMLElement|null}>({mode:null,focus:null});
  const [deviceLimit,setDeviceLimit]=useState<DeviceLimit|null>();
  const [redemptionFeedback,setRedemptionFeedback]=useState<{code:string;confirmed:boolean}>();
  const [redemptionRetryAt,setRedemptionRetryAt]=useState(0);
@@ -167,7 +181,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   setMode(null);
   setPassword('');setCode('');setSent(undefined);setScan(undefined);setError('');setDeviceLimit(undefined);
   setRedemptionFeedback(undefined);setRedemptionRetryAt(0);
- },[scope,signedIn,defaultMode]);
+ },[scope,signedIn]);
 
  useEffect(()=>{
   if(!redemptionRetryAt)return;
@@ -283,7 +297,6 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   }
   finally{working.current=false;setPending('');}
  };
- const status=methods?.scope===scope?methods.value:undefined;
  const linked=status?.linked;
  const inactive=busy||blocked||pending!=='';
  const phoneMode=mode==='phone'||mode==='link-phone',linking=mode?.startsWith('link-');
@@ -294,7 +307,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  const waiting=alreadySent?Math.max(0,Math.ceil((sent.retryAt-now)/1000)):0;
  const needsCode=mode!==null&&mode!=='email'&&!qr;
  const channel=phoneMode?'phone':qr?'wechat':'email';
- const serviceDisabled=!value.supported||!context||(mode!=='email'&&(!managed||status?.[channel]===false));
+ const serviceDisabled=!mode||!offered(mode);
  const disabled=serviceDisabled||inactive;
 
  const startScan=()=>void run('scan',async context=>{
@@ -303,8 +316,13 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  });
  const choose=(next:Mode|null)=>{
   if(inactive)return;
-  setMode(next);setCode('');setPassword('');setError('');setScan(undefined);
-  if((next==='wechat'||next==='link-wechat')&&managed&&value.supported&&status?.wechat!==false)startScan();
+  const opensScan=next==='wechat'||next==='link-wechat';
+  const returnsFromScan=qr&&next===scanReturn.current.mode;
+  if(opensScan&&!qr)scanReturn.current={mode,focus:document.activeElement instanceof HTMLElement?document.activeElement:null};
+  setMode(next);setError('');setScan(undefined);
+  if(returnsFromScan){requestAnimationFrame(()=>scanReturn.current.focus?.focus());}
+  else if(!opensScan){setCode('');setPassword('');}
+
  };
  const complete=(next:SyncAccountState)=>{
   setPassword('');setCode('');setSent(undefined);setError('');setScan(undefined);setMode(null);setDeviceLimit(undefined);
@@ -331,7 +349,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   });
  };
  const sendCode=()=>void run('send',async context=>{
-  if(!mode)return;
+  if(!mode||disabled)return;
   const result=await nativeInvoke<{retryAfter:number}>('platform.account.code.send',{context,action:mode,recipient});
   if(lastScope.current===scope){const time=Date.now();setNow(time);setCode('');setSent({mode,recipient,retryAt:time+result.retryAfter*1000});}
  });
@@ -401,6 +419,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
     <button type="button" data-rf-variant="primary" disabled={disabled||error==='unknown'} onClick={startScan}>
      {pending==='scan'?(translate(zh, "sync.openingWechatAuthorization")):(translate(zh, "sync.generateAgain"))}
     </button>}
+    <button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>choose(scanReturn.current.mode)}>{translate(zh,'sync.backToSignIn')}</button>
   </div>:<form data-rf-part="account-form" onSubmit={submit}>
    <div data-rf-ui="field">
     <label htmlFor={id+'-recipient'}>{phoneMode?phoneLabel:emailLabel}</label>
@@ -419,7 +438,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    {!passwordless&&(!needsCode||alreadySent)&&<div data-rf-ui="field">
     <div data-rf-part="account-label-row">
      <label htmlFor={id+'-password'}>{mode==='email'?(translate(zh, "sync.password")):(translate(zh, "sync.newPassword"))}</label>
-     {mode==='email'&&managed&&<button type="button" data-rf-variant="text" disabled={inactive||status?.email===false}
+     {mode==='email'&&managed&&offered('recover')&&<button type="button" data-rf-variant="text" disabled={inactive||status?.email===false}
       onClick={()=>choose('recover')}>{translate(zh, "sync.forgotPassword")}</button>}
     </div>
     <input id={id+'-password'} type="password" autoComplete={mode==='email'?'current-password':'new-password'}
@@ -437,7 +456,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   {feedback}
  </div>;
  const rows=[
-  {channel:'email',title:emailLabel,icon:'reeflat-mail',signIn:'email-login',detail:masked(linked?.email??'','email'),edit:'link-email',bind:translate(zh, "sync.linkEmail")},
+  {channel:'email',title:emailLabel,icon:'reeflat-mail',signIn:offered('email')?'email' as const:'email-login' as const,detail:masked(linked?.email??'','email'),edit:'link-email',bind:translate(zh, "sync.linkEmail")},
   {channel:'phone',title:phoneLabel,icon:'reeflat-phone',signIn:'phone',detail:masked(linked?.phone??'','phone'),edit:'link-phone',bind:translate(zh, "sync.linkPhone")},
   {channel:'wechat',title:translate(zh, "sync.wechat"),icon:'reeflat-messages',signIn:'wechat',detail:linked?.wechat?(translate(zh, "sync.linked")):'',edit:'link-wechat',bind:translate(zh, "sync.linkWechat")},
  ] as const;
@@ -457,6 +476,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  const redemptionWait=Math.max(0,Math.ceil((redemptionRetryAt-now)/1000));
  const feedbackMessage=redemptionFeedback&&(redemptionWait?
   translate(zh,'sync.redemptionWaitSeconds',[redemptionWait]):redemptionMessage(redemptionFeedback.code,zh));
+ const signedOut=<p data-rf-part="setting-row">{translate(zh,'account.requires')}</p>;
  const access=<span data-rf-part="account-access" data-rf-ui="settings-pill" data-rf-tone={licensed?'success':undefined} role="status">
   {membershipLabel}
  </span>;
@@ -464,13 +484,16 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   {deviceLimit!==undefined?<AccountDeviceReplacement challenge={deviceLimit} locale={locale} inactive={inactive}
    active={active} pending={pending} error={error} replace={replaceDevice} cancel={cancelDeviceSignIn}
    retry={()=>void run('device-list',readDeviceLimit)}/>:signedIn?<>
-   <div data-rf-part="setting-row" data-rf-layout="sync-account">
+   <SettingsGroup title={translate(zh,'account.basics')}><div data-rf-part="setting-row" data-rf-layout="sync-account">
    <div data-rf-part="account-profile">
     <span data-rf-ui="avatar" aria-hidden="true"><Icon name="reeflat-account"/></span>
-    {managed&&context?<AccountDisplayName key={scope} context={context} active={active} disabled={inactive} zh={zh} access={access} onSessionExpired={checkStatus}/>:
-     <div data-rf-part="account-identity"><strong data-rf-part="account-name">{masked(value.account?.email??'','email')||(translate(zh, "sync.reeflatAccount"))}</strong>{access}</div>}
+    {managed&&context?<AccountDisplayName key={scope} context={context} active={active} disabled={inactive} zh={zh} access={null} onSessionExpired={checkStatus}/>:
+     <div data-rf-part="account-identity"><strong data-rf-part="account-name">{masked(value.account?.email??'','email')||(translate(zh, "sync.reeflatAccount"))}</strong></div>}
    </div>
-   <div data-rf-part="settings-actions">
+   </div>
+   <div data-rf-part="setting-row"><span>{value.account?.id}</span><button type="button" disabled={!value.account?.id} onClick={()=>{if(value.account)void navigator.clipboard.writeText(value.account.id).then(()=>setCopied('copied'),()=>setCopied('copyFailed'));}}>{translate(zh,'account.copy')}</button></div>
+   {copied&&<p role="status">{translate(zh,copied==='copied'?'account.copied':'account.copyFailed')}</p>}</SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.security')}><div data-rf-part="setting-row">
    {managed&&<DialogTrigger label={translate(zh,"sync.signInMethods")} variant="text" disabled={inactive} options={{width:520,beforeClose:()=>!pending}}
     content={<section data-rf-part="settings-editor" data-rf-settings-editor data-rf-sync-controls aria-labelledby={id+'-methods'}>
     <h3 id={id+'-methods'}>{translate(zh, "sync.signInMethods")}</h3>
@@ -485,9 +508,9 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
        <div data-rf-part="account-method-actions">
         <span data-rf-part="account-method-status">
          {row.detail&&<Icon name="reeflat-check"/>}
-         <span>{row.detail||(linked?(translate(zh, "sync.notLinked")):(translate(zh, "sync.loading")))}</span>
+         <span>{row.detail&&!offered(row.signIn)?row.detail+' · '+translate(zh,'account.linkedUnavailable'):row.detail||(linked?(translate(zh, "sync.notLinked")):(translate(zh, "sync.loading")))}</span>
         </span>
-        {linked&&!row.detail&&status?.[row.channel]&&<button type="button" disabled={inactive}
+        {linked&&!row.detail&&offered(row.edit)&&<button type="button" disabled={inactive}
          aria-label={mode===row.edit?(translate(zh, "sync.collapse", [row.title])):row.bind}
          aria-expanded={mode===row.edit} aria-controls={mode===row.edit?id+'-binding':undefined}
          onClick={()=>choose(mode===row.edit?null:row.edit)}>
@@ -500,7 +523,18 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    </section>}>
     {translate(zh,"sync.signInMethods")}
    </DialogTrigger>}
-    {active&&<span hidden={!canRedeem}>
+    <button type="button" data-rf-variant="ghost" data-rf-tone="danger" disabled={inactive} onClick={()=>accountAction('logout')}>{translate(zh, "sync.signOut")}</button>
+   </div></SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.membership')}><div data-rf-part="setting-row">{access}
+    <button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>accountAction('refresh')}>{translate(zh, "sync.refreshAccess")}</button></div>
+    {licensed&&<p data-rf-part="setting-row">{translate(zh,'sync.multiDeviceAccessGranted')} · {translate(zh,'account.benefit')}</p>}
+   </SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.devices')}>
+    <div data-rf-part="setting-row">{translate(zh,'account.installation')}<span>{translate(zh,status?.summary?.installation==='associated'?'account.associated':'account.unknown')}</span></div>
+    <div data-rf-part="setting-row">{translate(zh,'account.session')}<span>{translate(zh,status?.summary?.session==='active'?'account.active':'account.unknown')}</span></div>
+    <div data-rf-part="setting-row">{translate(zh,'account.workspace')}<span>{translate(zh,spaceBinding==='associated'?'account.associated':spaceBinding==='noBinding'?'account.noBinding':'account.unknown')}</span></div>
+   </SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.redemption')}><div data-rf-part="setting-row">    {active&&<span hidden={!canRedeem}>
      <DialogTrigger label={redemptionLabel} variant="text" disabled={inactive}
       options={{width:420,beforeClose:()=>!working.current}}
       onActivate={()=>{if(!redemptionRetryAt)setRedemptionFeedback(undefined);}}
@@ -518,20 +552,22 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
       {redemptionLabel}
      </DialogTrigger>
     </span>}
-    <button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>accountAction('refresh')}>{translate(zh, "sync.refreshAccess")}</button>
-    <button type="button" data-rf-variant="ghost" data-rf-tone="danger" disabled={inactive} onClick={()=>accountAction('logout')}>{translate(zh, "sync.signOut")}</button>
-   </div></div>
+   </div>
    {redemptionFeedback?.confirmed&&feedbackMessage?<p data-rf-ui="help" role="status">{feedbackMessage}</p>:
     (permanent||!value.redemptionAvailable)&&<p data-rf-ui="help">{translate(zh,permanent?'sync.membershipPermanentNoCode':'sync.redemptionUnavailable')}</p>}
+   <p data-rf-part="setting-row">{translate(zh,'account.historyInfo')}</p></SettingsGroup>
    {!mode&&feedback}
-  </>:<div data-rf-part="account-signin">
+  </>:<>
+   <SettingsGroup title={translate(zh,'account.basics')}><p data-rf-part="setting-row">{translate(zh,'account.signedOut')}</p></SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.security')}><div data-rf-part="account-signin">
    {!joining&&<div data-rf-part="account-brand">
     <Icon name="reeflat-logo" defaultOnly/>
     <h3>{title}</h3>
     <p data-rf-part="sync-signin-required" role="status">{translate(zh, "sync.signInToUseSync")}</p>
    </div>}
+   {managed&&!status&&<p role="status">{translate(zh,methodsFailed?'account.unknown':'account.checking')} {methodsFailed&&<button type="button" onClick={()=>refreshMethods(v=>v+1)}>{translate(zh,'sync.retry')}</button>}</p>}
    {tabMode&&managed&&<div data-rf-part="account-tabs" role="group" aria-label={translate(zh, "sync.signInMethod")}>
-    {rows.map(row=><button key={row.channel} type="button" data-rf-variant="text" aria-pressed={channel===row.channel}
+    {rows.filter(row=>offered(row.signIn)).map(row=><button key={row.channel} type="button" data-rf-variant="text" aria-pressed={channel===row.channel}
      disabled={inactive} onClick={()=>{if(channel!==row.channel)choose(row.signIn);}}>
       <Icon name={row.icon}/>
       <span>{row.title}</span>
@@ -544,13 +580,17 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
      {translate(zh, "sync.backToSignIn")}
     </button>
    </div>}
-   {verification}
-   {tabMode&&managed&&channel==='email'&&<div data-rf-part="account-alternatives">
-    <button type="button" data-rf-variant="text" disabled={inactive||status?.email===false}
-     onClick={()=>choose(mode==='email'?'email-login':'email')}>{mode==='email'?(translate(zh, "sync.useAVerificationCode")):(translate(zh, "sync.useAPassword"))}</button>
-    <button type="button" data-rf-variant="text" disabled={inactive||status?.email===false} onClick={()=>choose('register')}>{register}</button>
+   {(!managed||status)&&verification}
+   {tabMode&&managed&&status&&channel==='email'&&<div data-rf-part="account-alternatives">
+    {offered(mode==='email'?'email-login':'email')&&<button type="button" data-rf-variant="text" disabled={inactive}
+     onClick={()=>choose(mode==='email'?'email-login':'email')}>{mode==='email'?(translate(zh, "sync.useAVerificationCode")):(translate(zh, "sync.useAPassword"))}</button>}
+    {offered('register')&&<button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>choose('register')}>{register}</button>}
    </div>}
    {(mode==='phone'||mode==='wechat')&&<p data-rf-ui="help">{translate(zh, "sync.firstVerificationCreatesAnAccountSignInFirst")}</p>}
-  </div>}
+  </div></SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.membership')}>{signedOut}</SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.devices')}>{signedOut}</SettingsGroup>
+   <SettingsGroup title={translate(zh,'account.redemption')}>{signedOut}</SettingsGroup>
+  </>}
  </div>;
 }

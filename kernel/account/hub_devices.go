@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -25,14 +26,31 @@ func (c *Client) HubDevices(ctx context.Context, session *Session) ([]HubDevice,
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Devices []HubDevice `json:"devices"`
+	var envelope struct {
+		Devices []json.RawMessage `json:"devices"`
 	}
-	if exactObject(source, []string{"devices"}, &response) != nil || response.Devices == nil || len(response.Devices) > 50 {
+	if displayObject(source, []string{"devices"}, &envelope) != nil || envelope.Devices == nil || len(envelope.Devices) > 50 {
 		return nil, ErrProtocol
 	}
-	seen := make(map[string]bool, len(response.Devices))
-	for _, device := range response.Devices {
+	devices := make([]HubDevice, 0, len(envelope.Devices))
+	for _, raw := range envelope.Devices {
+		var all map[string]json.RawMessage
+		if contract.Decode(raw, &all) != nil {
+			return nil, ErrProtocol
+		}
+		keys := []string{"id", "displayName", "platform", "lastSeenAt", "location"}
+		if _, ok := all["remoteAddress"]; ok {
+			keys = append(keys, "remoteAddress")
+		}
+		var device HubDevice
+		if displayObject(raw, keys, &device) != nil {
+			return nil, ErrProtocol
+		}
+		devices = append(devices, device)
+	}
+
+	seen := make(map[string]bool, len(devices))
+	for _, device := range devices {
 		if !validInstallationID(device.ID) || seen[device.ID] || !validInstallationName(device.DisplayName) ||
 			!installationPlatformPattern.MatchString(device.Platform) || device.Location != nil &&
 			device.Location.ValidateAdvertisement() != nil || device.RemoteAddress != "" && (device.Location == nil || !contract.ValidServiceOrigin(device.RemoteAddress)) {
@@ -43,7 +61,7 @@ func (c *Client) HubDevices(ctx context.Context, session *Session) ([]HubDevice,
 		}
 		seen[device.ID] = true
 	}
-	return response.Devices, nil
+	return devices, nil
 }
 
 func (c *Client) PublishHubPresence(ctx context.Context, session *Session, location contract.HubLocation, remoteAddress string) error {
