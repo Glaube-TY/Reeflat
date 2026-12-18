@@ -2,6 +2,7 @@
   "name": "@reeflat/plugin",
   "version": "0.4.0",
   "type": "module",
+  "license": "MIT",
   "exports": {
     ".": {
       "types": "./index.d.ts",
@@ -65,6 +66,7 @@
     "reefpack": "./pack.mjs"
   },
   "files": [
+    "LICENSE",
     "index.js",
     "storage.js",
     "collection.js",

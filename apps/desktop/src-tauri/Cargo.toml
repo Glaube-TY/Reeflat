@@ -3,6 +3,7 @@ name = "reeflat-tauri"
 version = "0.0.4"
 edition = "2021"
 publish = false
+license = "AGPL-3.0-only"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -113,7 +113,7 @@ function LicenseIndex({locale}:{locale:Language}){
    <label htmlFor="reeflat-license-file">{translate(locale,'settings.licenses')}</label>
    <select id="reeflat-license-file" value={selected} onChange={event=>setSelected(event.currentTarget.value)}>
     <option value="" disabled>{translate(locale,'settings.chooseLicense')}</option>
-    {files.map(file=><option key={file}>{file}</option>)}
+    {files.map(file=><option key={file} value={file}>{file==='LICENSE'?'Reeflat · AGPL-3.0-only':file==='sdk-plugin-LICENSE'?'Reeflat Plugin SDK · MIT':file==='sdk-theme-LICENSE'?'Reeflat Theme SDK · MIT':file}</option>)}
    </select>
   </div>}
   {text&&<textarea data-rf-part="diagnostic-preview" aria-label={translate(locale,'settings.licenses')} rows={14} value={text} readOnly/>}

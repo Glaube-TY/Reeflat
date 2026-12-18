@@ -3,10 +3,10 @@
   <h1>Reeflat</h1>
   <p>
     <a href="https://github.com/Glaube-TY/Reeflat/releases/latest"><img src="https://img.shields.io/github/v/release/Glaube-TY/Reeflat" alt="最新正式版"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Glaube-TY/Reeflat" alt="MIT 许可"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue" alt="AGPL-3.0-only 许可"></a>
     <img src="https://img.shields.io/badge/平台-Windows%20%7C%20Android%20%7C%20Docker-295ea8" alt="支持 Windows、Android 和 Docker">
   </p>
-  <p>用本地优先的工作台组织笔记、任务与日常资料。</p>
+  <p>Reeflat 是把个人数据管理、可视化组件和 AI 结合起来的本地优先个人工作平台。</p>
   <p>
     <a href="https://github.com/Glaube-TY/Reeflat/releases/latest">下载最新版本</a> ·
     <a href="https://github.com/Glaube-TY/Reeflat/issues">问题反馈</a> ·
@@ -16,9 +16,9 @@
 
 ## 核心功能
 
-- **工作台** · 自由组合笔记、任务、文件、日历、记账、日记和灵感。
-- **本地数据** · 日常读写支持离线。通过自托管中枢同步多个设备。
-- **扩展** · 安装插件和 CSS 主题。按需接入 AI 助理。
+- **空间**：数据进入你控制的本地空间。日常读写可以离线；多设备可配置自托管同步。
+- **插件与组件**：插件按声明的权限采集、整理数据，组件把结果呈现在工作台。笔记与任务是内置模块示例，并不是平台的边界。
+- **AI 协作**：按需接入助理。它通过与其他客户端相同的受控接口访问数据和请求操作，没有额外的空间权限。
 
 ## 下载与部署
 
@@ -38,6 +38,12 @@ Windows 首次运行时选择数据目录。Android 管理本机数据空间。D
 
 ## 许可与反馈
 
-源码采用 [MIT 许可](LICENSE)。随包分发的组件见[第三方许可](apps/web/public/licenses/)。
+主程序及未标明其他许可的项目自有代码采用 [AGPL-3.0-only](LICENSE)，即仅 GNU Affero GPL 第 3 版。此前按 MIT 提供的版本仍可按其原条款使用；保留[原许可声明](apps/web/public/licenses/Reeflat-prior-MIT.txt)。
+
+[Plugin SDK](sdk/plugin/LICENSE) 与 [Theme SDK](sdk/theme/LICENSE) 的自有代码各自采用 MIT。第三方库、字体、图标与表情保留原许可和署名，包括 Noto Sans SC（OFL）、Lucide/Feather（ISC/MIT）及随包数据的 Unicode 条款。安装后可在「设置 → 关于 → 开源许可」查看，亦可查阅[随包许可](apps/web/public/licenses/)。
+
+独立插件通过公开协议或 SDK 与宿主通信时，作者可为其自有部分选择合适的许可；复制宿主实现或再分发第三方素材时，仍须遵守相应条款。这是工程交互边界说明，不替第三方授予权利。
+
+普通贡献见[贡献指南](CONTRIBUTING.md)，疑似漏洞见[安全报告说明](SECURITY.md)。
 
 反馈时请附平台、复现步骤和「设置 → 关于」中的脱敏诊断。[GitHub Issues](https://github.com/Glaube-TY/Reeflat/issues)

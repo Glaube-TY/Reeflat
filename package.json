@@ -1,6 +1,7 @@
 {
   "name": "reeflat",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": "26.13.0",
