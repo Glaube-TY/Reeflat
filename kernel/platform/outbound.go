@@ -72,8 +72,10 @@ func NewNetworkRouter(system NetworkProxy) *NetworkRouter {
 
 func ProxyDestination(target *url.URL) bool {
 	host := strings.TrimSuffix(strings.ToLower(target.Hostname()), ".")
+	// The retired Reeflat service remains ineligible for proxy routing.
+	label, zone, _ := strings.Cut(host, ".")
 	if target.Scheme != "https" || target.User != nil || host == "" ||
-		host == "reeflat.glaube-ty.top" || host == "api.reeflat.cn" || strings.HasSuffix(host, ".local") ||
+		(label == "reeflat" && zone == "glaube-ty.top") || host == "api.reeflat.cn" || strings.HasSuffix(host, ".local") ||
 		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".home.arpa") {
 		return false
 	}

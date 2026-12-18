@@ -28,7 +28,7 @@ Dockerfile 从源码生成 Web 资源和内置注册表。最终镜像包含静�
 - REEFLAT_SERVER_KEY：客户端设备的独立 32 字节秘密，可用 64 位十六进制表示；不与其他设备共用。
 - REEFLAT_HTTP_TOKEN_FILE：宿主 API 管理密钥文件，32–256 字节，不含空白；保留原密钥即可维持现有 HTTP／MCP 连接。
 - REEFLAT_ACCESS_PASSWORD_FILE：宿主 Web 密码校验文件；与 API 密钥分开，以只读 secret 挂载。文件须可由容器用户读取，不能进入源码、镜像或同步数据。
-- 账号服务固定为 `https://reeflat.glaube-ty.top/api/reeflat`。工作台与中枢均使用系统证书信任。
+- 账号服务固定为 `https://api.reeflat.cn/api/reeflat`。工作台与中枢均使用系统证书信任。
 
 中枢启动必须取得上述可信服务的授权验证公钥；不接受请求方自带公钥作为签发者。签发私钥和渠道凭据仅由阿里云后台管理。
 

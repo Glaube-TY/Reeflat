@@ -59,7 +59,7 @@ const reeflatAPIPath = "/api/reeflat"
 const redemptionPath = "/api/redemption/redeem"
 
 func NewServiceClient() (*Client, error) {
-	return NewClient("https://reeflat.glaube-ty.top"+reeflatAPIPath, nil)
+	return NewClient("https://api.reeflat.cn"+reeflatAPIPath, nil)
 }
 
 func NewClient(service string, provided *http.Client) (*Client, error) {

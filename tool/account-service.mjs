@@ -1,1 +1,1 @@
-export const accountService='https://reeflat.glaube-ty.top/api/reeflat';
+export const accountService='https://api.reeflat.cn/api/reeflat';

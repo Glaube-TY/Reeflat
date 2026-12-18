@@ -180,7 +180,7 @@ pub fn open_account(operation: &str, reply: &mut Value) {
     if result["state"] != "client-required"
         || !uri.as_ref().is_some_and(|uri| {
             uri.scheme() == "https"
-                && uri.host_str() == Some("reeflat.glaube-ty.top")
+                && uri.host_str() == Some("api.reeflat.cn")
                 && uri.port().is_none()
                 && uri.username().is_empty()
                 && uri.password().is_none()
