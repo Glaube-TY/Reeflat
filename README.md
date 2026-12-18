@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="themes/reeflat-icons/reeflat-logo.svg" alt="Reeflat 标志" width="64" height="64">
+  <img src="themes/kestrel-web/icons/reeflat-logo.svg" alt="Reeflat 标志" width="64" height="64">
   <h1>Reeflat</h1>
   <p>
     <a href="https://github.com/Glaube-TY/Reeflat/releases/latest"><img src="https://img.shields.io/github/v/release/Glaube-TY/Reeflat" alt="最新正式版"></a>

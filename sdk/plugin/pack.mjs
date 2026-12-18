@@ -4,10 +4,11 @@ import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { packageZip } from './zip.mjs';
-import { checkAppIconResource, manifestDirectory, readPluginManifest } from './manifest.mjs';
+import {checkDisplay} from './display.mjs';
+import { manifestDirectory, readPluginManifest } from './manifest.mjs';
 
 // Author-side tool only. The host independently validates every field and byte.
-export async function pack(directory, output) {
+export async function pack(directory, output, {market=false}={}) {
   const root = path.resolve(directory), target = path.resolve(output);
   const relative = path.relative(root, target);
   if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
@@ -43,8 +44,8 @@ export async function pack(directory, output) {
   if (!Object.keys(files).length || (manifest.runtime === 'ecmascript' ? !Object.hasOwn(files, manifest.entry) : manifest.entry !== null)) {
     throw new Error('Missing resources or invalid plugin entry');
   }
-  checkAppIconResource(manifest, metadata);
-  const encoded = packageZip({ version: "0.0.0", ...manifest, files: metadata }, files);
+  checkDisplay(manifest, files, market);
+  const encoded = packageZip({ ...manifest, files: metadata }, files);
   await writeFile(target, encoded, { flag: 'wx' });
 }
 

@@ -8,7 +8,7 @@ export function listIcons(doc=globalThis.document){
  const names=doc?.[registryKey]?.pack?.names;
  if(!names?.length)return defaultIconPack.icons;
  const extra=[...new Set(names)].filter(name=>isIconName(name)&&!Object.hasOwn(defaultIcons,name)).sort();
- return [...defaultIconPack.icons,...extra.map(name=>({name,label:{zh:name,en:name},source:'icon-pack'}))];
+ return [...defaultIconPack.icons,...extra.map(name=>({name,label:{zh:name,en:name},source:'theme'}))];
 }
 function registry(doc){let value=doc[registryKey];if(!value){value={pack:null,refs:new Set(),sources:new Map(),images:new Map(),bindings:new WeakMap(),loading:Promise.resolve()};Object.defineProperty(doc,registryKey,{value});}return value;}
 function source(doc,name){

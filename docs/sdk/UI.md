@@ -73,7 +73,7 @@ view.onState(state=>applyTheme(state.theme));
 
 ## 扩展卡片
 
-宿主的插件、主题和图标复用 data-rf-ui="card" 与 extension-grid/card/copy/summary/icon/status/controls/detail/detail-body/facts/description 部件。卡片主体是平台 DialogTrigger，快捷按钮和开关是独立的同级控件；详情继续使用同一个全局浮层栈。外观复用 card、row-hover、text、type、space、resource-icon-size 等既有主题变量，不新增色板或窗口体系。窄容器自动单列，简介只截断展示，不修改完整描述。
+宿主的插件和主题复用 data-rf-ui="card" 与 extension-grid/card/copy/summary/icon/status/controls/detail/detail-body/facts/description 部件。卡片主体是平台 DialogTrigger，快捷按钮和开关是独立的同级控件；详情继续使用同一个全局浮层栈。外观复用 card、row-hover、text、type、space、resource-icon-size 等既有主题变量，不新增色板或窗口体系。窄容器自动单列，简介只截断展示，不修改完整描述。
 
 ## 共享 Markdown 编辑器
 
@@ -167,7 +167,7 @@ checkbox/radio/range/select 与 details 复用浏览器交互；通用浮层 API
 
 ## 统一图标
 
-平台、内置组件、编辑器和第三方视图共用本地 SVG 目录。图标与主题分别选择，不使用 Emoji 或字符代替应用控件图标。内置包为 [Reeflat 线性](../themes/ICONS.md)，名称与用途可从 `listIcons()` 或 [catalog.json](../../themes/reeflat-icons/catalog.json) 获取，便于开发工具和 Agent 发现。文档树使用 `reeflat-note-tree`，标题大纲使用 `reeflat-outline`；默认文档使用带正文线条的 `reeflat-notes`，均可由图标包覆盖。
+平台、内置组件、编辑器和第三方视图共用本地 SVG 目录。图标随主题切换。不使用 Emoji 或字符代替应用控件图标。默认图标为 [Reeflat 线性](../themes/ICONS.md)，名称与用途可从 `listIcons()` 或 [catalog.json](../../themes/kestrel-web/icons/catalog.json) 获取，便于开发工具和 Agent 发现。文档树使用 `reeflat-note-tree`，标题大纲使用 `reeflat-outline`；默认文档使用带正文线条的 `reeflat-notes`，均可由主题覆盖。
 
 ```js
 import {createIcon,setIcon,listIcons} from '@reeflat/plugin/ui';
@@ -184,9 +184,9 @@ import {Icon} from '@reeflat/plugin/icons-react';
 
 框架无关入口也可从 `@reeflat/plugin/icons` 导入；React 入口按需依赖作者现有的 React。`createIcon` 返回 SVGSVGElement，`setIcon` 只替换指定图标容器的内容，不应把含其他内容的按钮或表单当作容器。装饰图标默认 aria-hidden，图标按钮仍由调用者提供可访问名称；有独立含义时使用 `label`。
 
-平台名称保留 `reeflat-` 前缀。扩展自有图标使用自己的扩展 key 加功能名作为命名空间；包覆盖平台图标时使用完全相同的平台名称。不把 Lucide 的原始名称作为平台 API，不因显示文案、颜色或图标包切换修改名称。未知名称不崩溃，回退为 `reeflat-help`。
+平台名称保留 `reeflat-` 前缀。扩展自有图标使用自己的扩展 key 加功能名作为命名空间；主题覆盖平台图标时使用完全相同的平台名称。不把 Lucide 的原始名称作为平台 API，不因显示文案、颜色或主题切换修改名称。未知名称不崩溃，回退为 `reeflat-help`。
 
-同一 Document 的多个 SDK 副本共用一个图标注册状态。只在图标实际使用时读取资源，每个 Document 的资源读取串行执行，避免图标包规模挤占编辑、保存和退出通道。`connectView()` 自动接受当前窗口绑定的图标包元数据，通过同源受控资源通道加载；不传 Root、不把 SVG 塞进主题变量，也不扩大16KiB状态帧。选择变化更新已挂载 SVG，保留业务实例和输入，缺少/损坏的单项回退；各工作空间窗口独立。
+同一 Document 的多个 SDK 副本共用一个图标注册状态。只在图标实际使用时读取资源，每个 Document 的资源读取串行执行，避免图标数量挤占编辑、保存和退出通道。`connectView()` 自动接受当前窗口绑定的主题图标映射，通过同源受控资源通道加载；不传 Root、不把 SVG 塞进主题变量，也不扩大16KiB状态帧。选择变化更新已挂载 SVG，保留业务实例和输入，缺少/损坏的单项回退；各工作空间窗口独立。
 
 `--rf-icon-size` 默认18px，`--rf-icon-color` 默认继承文字颜色，`--rf-icon-stroke-width` 默认1.25。商标保持填充路径；第三方图标资源的描边由作者在 SVG 中设定。外部 SVG 作为图片解码，不执行其中脚本、事件或页面内容。
 
@@ -196,7 +196,7 @@ import {Icon} from '@reeflat/plugin/icons-react';
 
 `@reeflat/plugin/emoji` 提供 `setDocumentIcon` 和 `bindIconPicker`；React 使用 `@reeflat/plugin/emoji-react` 的 `DocumentIcon`、`DocumentIconPicker`。业务只传 value、中文/英文 label、locale、disabled 和异步 onSelect，false 表示未确认。选择器锚定触发图标，复用 openDialog 唯一层栈。平台负责外部点击、Esc、焦点和选中后的关闭。
 
-图标值可为 null（默认文档图标 `reeflat-notes`）、稳定的语义图标名称或内置表情 Unicode。应用的文档图标选择器提供内置名称和当前图标包新增名称。找不到资源时使用内置图形，正文解析保留已保存的标识。Fluent Emoji 和 Emojibase 数据按锁定版本生成 2,867 个本地 WebP（96px），按 hash 前两位分目录，按需读取；中文/英文名称和关键词搜索、分类及恢复默认均在同一选择器中。资源由 Host 在同源 `/_reeflat-emoji/` 提供，插件不取得文件系统权限。首次 Web dev/build 自动运行生成器；授权见 EMOJI_LICENSES.txt。
+图标值可为 null（默认文档图标 `reeflat-notes`）、稳定的语义图标名称或内置表情 Unicode。应用的文档图标选择器提供内置名称和当前主题新增名称。找不到资源时使用内置图形，正文解析保留已保存的标识。Fluent Emoji 和 Emojibase 数据按锁定版本生成 2,867 个本地 WebP（96px），按 hash 前两位分目录，按需读取；中文/英文名称和关键词搜索、分类及恢复默认均在同一选择器中。资源由 Host 在同源 `/_reeflat-emoji/` 提供，插件不取得文件系统权限。首次 Web dev/build 自动运行生成器；授权见 EMOJI_LICENSES.txt。
 
 图标列表的显示值复用 `@reeflat/plugin/resource-display` 的 `resourceDisplay` 与 `defaultResourceDisplay`，字段为 `sort`（default/name/type）、`descending`、`iconSize`（small/medium/large）、`flow`（row/column）。内置 Launcher/Files 经各自 preferences/set-preferences 保存到设备级组件偏好，空白右键菜单注入“查看／排序方式”；不改变业务记录或目录。横排按行换行，竖排按当前可用高度换列，超出时只在组件内滚动。快捷启动在共享网格启用 `fitWidth`，竖排顺序保留，内容超高时纵向滚动。图标浏览容器不超过 320px 时暂用向下浏览，恢复宽度后继续原 flow，偏好不被覆盖；键盘按实际计算后的视觉方向导航。文件夹的 rf-resource-path/rf-resource-filter 工具行在窄容器中分别折叠路径与换行搜索，保留上一级及全部操作。外部Agent通过声明的同一方法和CAS state调整，不使用另一套设置接口。
 

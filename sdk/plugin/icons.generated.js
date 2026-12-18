@@ -1,4 +1,4 @@
-// Generated from themes/reeflat-icons by tool/build-icons.mjs; DO NOT EDIT.
+// Generated from themes/kestrel-web by tool/build-icons.mjs; DO NOT EDIT.
 /*! ISC License
 
 Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2026.

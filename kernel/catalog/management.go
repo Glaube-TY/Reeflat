@@ -247,5 +247,5 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 }
 
 func validExtensionKind(kind string) bool {
-	return kind == "" || kind == "plugin" || kind == "theme" || kind == "icons"
+	return kind == "" || kind == "plugin" || kind == "theme"
 }

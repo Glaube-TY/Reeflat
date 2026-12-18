@@ -61,7 +61,7 @@ func extensionKey(key string) bool {
 		return false
 	}
 	switch key {
-	case "platform", "welcome", "notes", "tasks", "launcher", "files", "calendar", "accounting", "journal", "capsules", "assistant":
+	case "platform", "reeflat-default", "kestrel-web", "reeflat-linear", "welcome", "notes", "tasks", "launcher", "files", "calendar", "accounting", "journal", "capsules", "assistant":
 		return false
 	default:
 		return true

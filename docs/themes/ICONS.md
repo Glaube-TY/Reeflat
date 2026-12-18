@@ -1,13 +1,13 @@
-# Reeflat 线性图标包
+# Reeflat 线性图标
 
-本地内置图标包，语义名称以 `reeflat-` 开头。名称、用途和 Lucide 原始名称见 [catalog.json](../../themes/reeflat-icons/catalog.json)，安装声明见 [plugin.json](../../themes/reeflat-icons/plugin.json)。SVG 是可编辑的产品源码；运行、构建和切换均不访问图标网站或 CDN。
+默认主题内置 128 个语义图标。语义名称以 `reeflat-` 开头。名称、用途和 Lucide 原始名称见 [catalog.json](../../themes/kestrel-web/icons/catalog.json)，安装声明见 [plugin.json](../../themes/kestrel-web/plugin.json)。SVG 是可编辑的产品源码；运行、构建和切换均不访问图标网站或 CDN。
 
 普通图标使用 24×24 画布、1.25 描边、圆形端点和连接，以及 `currentColor`。商标使用填充轮廓；矢量主文件为 [reeflat-mark.svg](../../icon/reeflat-mark.svg)。修改商标时同步本包的 `reeflat-logo.svg`，不改变名称。
 
-来源为 Lucide 0.577.0，固定提交 0ea8780434e2b4527dc860b18ff94883d080b59c。完整 ISC/MIT 通知保存在 [LICENSE](../../themes/reeflat-icons/LICENSE)，并通过 `license.svg` 的 metadata 随图标包分发。Reeflat 商标权利属于其所有者，不受 Lucide 授权覆盖。
+来源为 Lucide 0.577.0，固定提交 0ea8780434e2b4527dc860b18ff94883d080b59c。完整 ISC/MIT 通知保存在 [LICENSE](../../themes/kestrel-web/icons/LICENSE)，并通过 `license.svg` 的 metadata 随默认主题分发。Reeflat 商标权利属于其所有者，不受 Lucide 授权覆盖。
 
 修改 SVG 或 catalog 后执行 `node tool/build-icons.mjs --write`，更新 SDK 的派生内置目录和名称类型。`--check` 检查一致性。SDK 派生数据不单独修改。
 
-运行 `node sdk/theme/pack.mjs build themes/reeflat-icons reeflat-linear.zip` 生成独立图标包。默认内置图标无需安装或复制到用户数据空间。
+默认图标随内置主题提供。第三方主题可通过 `appearance.icons` 覆盖指定名称。缺失或加载失败的单项使用同名默认图标。
 
-调用方式见 [插件 UI SDK](../sdk/UI.md)。已有工作空间的默认选择 `reeflat-default` 保持不变；其内置内容由此包提供。
+调用方式见 [插件 UI SDK](../sdk/UI.md)。已有工作空间的默认选择 `reeflat-default` 保持不变；其内置内容由默认主题提供。

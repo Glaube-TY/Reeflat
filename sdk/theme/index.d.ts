@@ -5,6 +5,12 @@ export interface StaticExtensionManifest {
  readonly key:string;
  readonly version:string;
  readonly name:LocalizedText;
+ readonly description?:LocalizedText;
+ readonly url?:string;
+ readonly author?:string;
+ readonly readme?:Readonly<{default:'README.md';zh?:string;en?:string}>;
+ readonly appIcon?:string;
+ readonly preview?:string;
  readonly runtime:'static';
  readonly entry:null;
  readonly maxInstances:null;
@@ -21,6 +27,5 @@ export interface StaticExtensionManifest {
 }
 /** Current semantic/component CSS values; palette inputs stay in the host stylesheet. */
 export type ThemeVariables=Readonly<Partial<Record<`--rf-${string}`,string>>>;
-export function pack(directory:string, output:string):Promise<void>;
-/** Creates a standalone CSS theme or icon pack source directory. */
-export function init(directory:string,kind?:'theme'|'icons'):Promise<void>;
+export function pack(directory:string, output:string, options?:{market?:boolean}):Promise<void>;
+export function init(directory:string):Promise<void>;

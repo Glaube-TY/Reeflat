@@ -23,7 +23,7 @@ func platformApproval(operation string) *contract.AgentOperationPolicy {
 		"platform.plugins.list", "platform.plugins.inspect", "platform.plugins.configuration.read",
 		"platform.notifications.settings", "platform.notifications.list", "platform.notifications.conflicts", "platform.backup.list", "platform.sync.connection.read", "platform.sync.devices.list":
 		return &contract.AgentOperationPolicy{Safety: "read"}
-	case "platform.workspaces.select", "platform.workspaces.icons", "platform.workspaces.layout.write", "platform.workspaces.layout.batch",
+	case "platform.workspaces.select", "platform.workspaces.layout.write", "platform.workspaces.layout.batch",
 		"platform.ui.mobile.write", "platform.ui.sidebars.write", "platform.notifications.dismiss":
 		return &contract.AgentOperationPolicy{Safety: contract.AgentRoutine, UseResult: true}
 	case "platform.settings.shared.change", "platform.plugins.configuration.write", "platform.plugins.install", "platform.plugins.enable",

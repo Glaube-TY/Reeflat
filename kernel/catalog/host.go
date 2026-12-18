@@ -801,7 +801,7 @@ func (h *Host) registerControl() error {
 	definitions = append(definitions, []broker.Definition{
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.list", DomainOperationKey: "read",
 			Description: "List installed extensions with catalog context and revisions. Use nextCursor for later pages.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"limit":{"type":"integer","minimum":1,"maximum":16},"cursor":{"type":"string"}},"additionalProperties":false}`)}, Call: h.managementList},
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme"]},"limit":{"type":"integer","minimum":1,"maximum":16},"cursor":{"type":"string"}},"additionalProperties":false}`)}, Call: h.managementList},
 		{Descriptor: broker.Descriptor{OperationID: "identity.allocate", DomainOperationKey: "read",
 			Description: "Allocate a UUIDv7 for use in operation parameters.", InputSchema: json.RawMessage(agentEmpty)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			if string(input) != "null" && string(input) != "{}" {
@@ -811,10 +811,10 @@ func (h *Host) registerControl() error {
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.inspect", DomainOperationKey: "read",
 			Description: "Validate an extension package and read its installation plan.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"packageBase64":{"type":"string"}},"required":["packageBase64"],"additionalProperties":false}`)}, Call: h.inspectPackage},
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme"]},"packageBase64":{"type":"string"}},"required":["packageBase64"],"additionalProperties":false}`)}, Call: h.inspectPackage},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.install", DomainOperationKey: "write",
 			Description: "Install or update the inspected package using its extension key, context and expected revision.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"packageBase64":{"type":"string"},"key":{"type":"string"},"context":{"type":"string"},"expectedRevision":{"type":"integer"},"enable":{"type":"boolean"}},"required":["packageBase64","key","context"],"additionalProperties":false}`)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme"]},"packageBase64":{"type":"string"},"key":{"type":"string"},"context":{"type":"string"},"expectedRevision":{"type":"integer"},"enable":{"type":"boolean"}},"required":["packageBase64","key","context"],"additionalProperties":false}`)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			request, source, err := h.decodePackageRequest(input)
 			if err != nil {
 				return nil, err

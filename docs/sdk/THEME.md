@@ -1,14 +1,14 @@
 # Reeflat 主题与图标 SDK
 
-主题的交付核心是CSS和本地资源。作者可使用CSS或SCSS，用户只安装最终CSS产物，不需要编译工具。
+主题可以提供样式、语义图标或两者。请先将 SCSS 编译成 CSS。用户只需安装一个静态包。
 
 ## 契约
 
-内置和第三方外观都使用 `plugin.json`。清单文法固定为 `format: 1`。请显式声明 `minAppVersion`，例如 `"0.0.4"`。请省略 `sdk` 和 `dataSchemaVersion`。填 `null` 也会导致拒绝。主题和图标须分别打包。版本规则见[插件 SDK](../PLUGIN_SDK.md#作者声明文件)。
+内置和第三方外观都使用 `plugin.json`。清单文法固定为 `format: 1`。请显式声明 `minAppVersion`，例如 `"0.0.4"`。请省略 `sdk` 和 `dataSchemaVersion`。填 `null` 也会导致拒绝。版本规则见[插件 SDK](../PLUGIN_SDK.md#作者声明文件)。
 
-宿主会拦截缺失或非法的最低版本。软件版本过低时也会拦截。管理页保留安装记录。宿主回退到默认主题或默认图标。默认资源的清单分别位于 [kestrel-web](../../themes/kestrel-web/plugin.json) 和 [reeflat-icons](../../themes/reeflat-icons/plugin.json)。
+[kestrel-web](../../themes/kestrel-web/plugin.json) 是唯一内置主题。`reeflat-default` 代表默认选择。第三方主题在此基础上覆盖样式或图标。
 
-默认主题位于 themes/kestrel-web/；主题、图标包的实际清单及资源字段以当前声明、sdk/theme/index.d.ts、pack.mjs和宿主消费者为准。受控包使用统一安装身份和资源校验，不创建另一套注册库。
+宿主用 `preferences.globalThemeKey` 保存共享选择。一次切换只使用同一安装修订的样式与图标。选中项损坏或不可用时，两者都回退到默认值。此时宿主保留用户选择。
 
 主题可以控制宿主颜色、字体、间距、圆角、线条、阴影、布局与动效；公共变量和稳定部件是默认适配入口，不限制普通Web CSS的表达能力。插件仍负责自身布局，按需消费主题变量。
 
@@ -16,11 +16,19 @@
 
 ## 编写与封包
 
-使用 `node sdk/theme/pack.mjs init <目录>` 创建 CSS 主题，末尾加 `icons` 创建图标包。编辑生成的 plugin.json 和静态资源，再执行 `node sdk/theme/pack.mjs build <目录> package.zip`。输出必须位于源码目录外。文件名可自定，后缀须为 `.zip`。
+使用 `node sdk/theme/pack.mjs init <目录>` 创建 CSS 主题。请显式填写发布版本。编辑生成的 plugin.json 和静态资源，再执行 `node sdk/theme/pack.mjs build <目录> package.zip`。输出必须位于源码目录外。文件名可自定，后缀须为 `.zip`。
 
-使用当前统一 envelope（manifest + files）；静态声明 runtime 为 static，顶层 entry/defaultViewKey 为 null，无业务操作、权限、View、后台及 storage。appearance.resources 列出全部资源；CSS 主题指定 appearance.entry 且 icons 为空，图标包 entry 为 null 且 icons 映射语义名到图片。每个资源有大小和 SHA-256，Host 再次验证；封包器不输出旧的 theme.json/tokens 归档格式。
+清单使用 `runtime: "static"`。顶层 `entry`、`defaultViewKey` 为 `null`。主题不能包含脚本、视图或数据版本。宿主根据 `appearance` 推导形态。
 
-平台语义名以 `reeflat-` 开头，如 `reeflat-settings`、`reeflat-add`、`reeflat-sidebar-collapse`、`reeflat-logo`；完整名称和来源见 [内置目录](../../themes/reeflat-icons/catalog.json)。图标包可以覆盖内置名称，也可以用自己的命名空间添加名称。缺少或加载失败的单项使用同名内置图标，未知名称显示帮助图形。SVG 继承当前颜色，普通图标源描边为1.25；主题变量 `--rf-icon-size`、`--rf-icon-color`、`--rf-icon-stroke-width` 控制内置渲染。第三方 SVG 由隔离的图片通道呈现并通过 alpha 遮罩着色，几何和描边由包本身决定；PNG/JPEG/WebP 保留原图颜色。静态外观包最多 256 个名称及资源，单资源 1 MiB、总包 4 MiB。主题与图标分别选择，主题包内的图片作为 CSS 资源。主题和图标资源均保存在 themes/<key>/<version>/。
+| 形态 | `entry` | `icons` | 应用结果 |
+| --- | --- | --- | --- |
+| 纯样式 | CSS 路径 | `{}` | 自定义样式和默认图标 |
+| 纯图标 | `null` | 语义名到图片路径的映射 | 默认样式和自定义图标 |
+| 含图标 | CSS 路径 | 语义名到图片路径的映射 | 同时应用两种覆盖 |
+
+两项都空时拒绝打包。纯图标主题禁止 CSS 和字体。`appearance.resources` 列出全部运行资源。`files` 只收录运行资源和[展示文件](../PLUGIN_SDK.md#包展示字段)。两组路径不能重叠。封面或截图不能代替主题内容。
+
+平台语义名以 `reeflat-` 开头，如 `reeflat-settings`、`reeflat-add`、`reeflat-sidebar-collapse`、`reeflat-logo`；完整名称和来源见 [内置目录](../../themes/kestrel-web/icons/catalog.json)。主题可以覆盖内置名称，也可以用自己的命名空间添加名称。缺少或加载失败的单项使用同名内置图标，未知名称显示帮助图形。SVG 继承当前颜色，普通图标源描边为1.25；主题变量 `--rf-icon-size`、`--rf-icon-color`、`--rf-icon-stroke-width` 控制内置渲染。第三方 SVG 由隔离的图片通道呈现并通过 alpha 遮罩着色，几何和描边由包本身决定；PNG/JPEG/WebP 保留原图颜色。静态外观包最多 256 个名称及资源，单资源 1 MiB、总包 4 MiB。主题资源保存在 `themes/<key>/<version>/`。
 
 ## 变量使用
 
@@ -30,7 +38,7 @@
 
 ## 内置资源
 
-默认主题、品牌和图标选择各有独立入口。[品牌资源](../themes/BRAND.md) 记录平台导出方式，[内置图标包](../themes/ICONS.md) 记录稳定名称、维护工具和许可。
+[品牌资源](../themes/BRAND.md) 记录平台导出方式。[内置图标](../themes/ICONS.md) 记录稳定名称、维护工具和许可。
 
 ## 开发与验证
 

@@ -2,30 +2,22 @@ import {useEffect,useLayoutEffect,useMemo,useState} from 'react';
 import {mobileHost,setMobileSurfaceAppearance} from './mobile';
 import {isolateExtension,type PluginRow} from './native';
 import {trackExtensionLoad} from './extension-loading';
-import {browserTheme,browserIcons} from './browser-appearance';
+import {browserTheme} from './browser-appearance';
 import {applyIconPack} from '../../../sdk/plugin/icons.js';
 import {createViewPresentation} from './view-presentation';
 export {Icon} from '../../../sdk/plugin/icons-react.js';
 
 export const defaultTheme='reeflat-default';
 
-export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:string,context:string|undefined,locale:'zh'|'en'){
- const [failed,setFailed]=useState(false),[loading,setLoading]=useState(false),[presentationFailed,setPresentationFailed]=useState(false);
+export function useAppearance(rows:PluginRow[],key:string,mode:string,context:string|undefined,locale:'zh'|'en'){
+ const [presentationFailed,setPresentationFailed]=useState(false);
  const viewPresentation=useMemo(()=>context?createViewPresentation(context,setPresentationFailed):undefined,[context]);
- const row=rows.find(row=>row.key===key&&row.installed&&row.enabled&&row.registered&&row.available!==false&&row.kind==='theme');
- const iconRow=rows.find(row=>row.key===iconKey&&row.installed&&row.enabled&&row.registered&&row.available!==false&&row.kind==='icons');
- const [icons,setWebIcons]=useState<Record<string,string>>({}),[webIconsFailed,setWebIconsFailed]=useState(false),[webIconsLoading,setWebIconsLoading]=useState(false);
- const iconsFailed=webIconsFailed||iconKey!==defaultTheme&&!iconRow?.appearance;
- useEffect(()=>{
-  setWebIcons({});setWebIconsFailed(false);setWebIconsLoading(!!iconRow);
-  if(!iconRow)return;
-  let current=true;
-  const complete=trackExtensionLoad(()=>{current=false;setWebIconsFailed(true);setWebIconsLoading(false);isolateExtension(iconRow,'extension_timeout');});
-  void browserIcons(iconRow).then(value=>{if(current)setWebIcons(value);}).catch(()=>{
-   if(current){setWebIconsFailed(true);isolateExtension(iconRow,'load_failed');}
-  }).finally(()=>{complete();if(current)setWebIconsLoading(false);});
-  return()=>{current=false;complete();};
- },[iconRow?.context,iconRow?.installationId,iconRow?.revision,iconRow?.registered]);
+ const row=rows.find(row=>row.key===key&&row.installed&&row.enabled&&row.registered&&row.available!==false&&!row.issue&&row.kind==='theme'&&row.appearance);
+ const identity=useMemo(()=>({key}),[context,key,row?.context,row?.installationId,row?.revision]);
+ const [settled,setSettled]=useState<{identity:typeof identity;failed:boolean}>();
+ const loading=!!row&&settled?.identity!==identity;
+ const failed=key!==defaultTheme&&(!row||!loading&&!!settled?.failed);
+ const withIcons=row&&!loading&&!failed&&Object.keys(row.appearance!.icons).length>0;
  useLayoutEffect(()=>{
   if(!mobileHost)return;
   const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;
@@ -48,25 +40,41 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
   window.addEventListener('reeflat-appearance',update);
   return()=>window.removeEventListener('reeflat-appearance',update);
  },[mode]);
- useEffect(()=>{
-  setFailed(false);setLoading(false);
-  if(key===defaultTheme)return;
-  if(!row?.appearance?.entry){setFailed(true);return;}
-  let settled=false;
-  const style=document.createElement('style');style.dataset.rfTheme=key;
-  const finish=(failure?:'extension_timeout'|'load_failed')=>{
-   if(settled)return;
-   settled=true;complete();setLoading(false);setFailed(!!failure);
-   if(failure){style.remove();isolateExtension(row,failure);}
+ useLayoutEffect(()=>{
+  if(!row)return;
+  let current=true;
+  const style=document.createElement('style');
+  style.dataset.rfTheme=key;
+  style.media='not all';
+  const finish=(failure?:'extension_timeout'|'load_failed',images?:Record<string,string>)=>{
+   if(!current)return;
+   current=false;
+   complete();
+   if(failure){
+    style.remove();
+    isolateExtension(row,failure);
+   }else{
+    style.media='all';
+    if(images&&Object.keys(images).length)applyIconPack({id:JSON.stringify([row.context,row.installationId,row.revision]),names:Object.keys(images),resolve:name=>Object.hasOwn(images,name)?images[name]:undefined});
+   }
+   setSettled({identity,failed:!!failure});
    window.dispatchEvent(new Event('reeflat-appearance'));
   };
   const complete=trackExtensionLoad(()=>finish('extension_timeout'),10000);
-  style.onload=()=>finish();style.onerror=()=>finish('load_failed');setLoading(true);
-  void browserTheme(row).then(css=>{if(settled)return;style.textContent=css;document.head.append(style);}).catch(()=>finish('load_failed'));
-  return()=>{settled=true;complete();style.onload=null;style.onerror=null;style.remove();window.dispatchEvent(new Event('reeflat-appearance'));};
- },[key,row?.context,row?.installationId,row?.revision,row?.registered]);
- useEffect(()=>{applyIconPack({id:JSON.stringify(icons),names:Object.keys(icons),resolve:name=>Object.hasOwn(icons,name)?icons[name]:undefined});},[icons]);
- useEffect(()=>()=>applyIconPack(null),[]);
+  void browserTheme(row).then(({css,images})=>{
+   if(!current)return;
+   if(!css){finish(undefined,images);return;}
+   style.onload=()=>finish(undefined,images);
+   style.onerror=()=>finish('load_failed');
+   style.textContent=css;
+   document.head.append(style);
+  }).catch(()=>finish('load_failed'));
+  return()=>{
+   current=false;complete();style.onload=null;style.onerror=null;
+   style.remove();applyIconPack(null);
+   window.dispatchEvent(new Event('reeflat-appearance'));
+  };
+ },[identity]);
  useLayoutEffect(()=>{
   if(!viewPresentation)return;
   const stop=viewPresentation.start(),invalidate=viewPresentation.invalidate;
@@ -80,13 +88,13 @@ export function useAppearance(rows:PluginRow[],key:string,iconKey:string,mode:st
   };
  },[viewPresentation]);
  useLayoutEffect(()=>{
-  viewPresentation?.configure({language:locale,icons:iconRow&&!webIconsFailed&&!webIconsLoading?{key:iconRow.key,installationId:iconRow.installationId,revision:iconRow.revision}:null});
- },[viewPresentation,locale,webIconsLoading,webIconsFailed,iconRow?.key,iconRow?.installationId,iconRow?.revision,key,mode,row?.installationId,row?.revision]);
+  viewPresentation?.configure({language:locale,icons:withIcons?{key:row.key,installationId:row.installationId,revision:row.revision}:null});
+ },[viewPresentation,locale,withIcons,identity,mode]);
  useEffect(()=>{
   if(!viewPresentation||!row)return;
   // A custom theme can change public variables through viewport media queries.
   window.addEventListener('resize',viewPresentation.invalidate);
   return()=>window.removeEventListener('resize',viewPresentation.invalidate);
  },[viewPresentation,!!row]);
- return {icons,failed,loading,iconsFailed,iconsLoading:webIconsLoading,presentationFailed,viewPresentation};
+ return {failed,loading,presentationFailed,viewPresentation};
 }

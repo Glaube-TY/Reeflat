@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"hash/crc32"
 	"io"
-	"path"
 	"strings"
 )
 
@@ -94,6 +93,14 @@ func readExtensionEntry(source []byte, file *zip.File, remaining int) ([]byte, e
 }
 
 func DecodeExtensionPackage(source []byte) (*PackageEnvelope, error) {
+	return decodeExtensionPackage(source, false)
+}
+
+func DecodeMarketplacePackage(source []byte) (*PackageEnvelope, error) {
+	return decodeExtensionPackage(source, true)
+}
+
+func decodeExtensionPackage(source []byte, market bool) (*PackageEnvelope, error) {
 	count, ok := extensionDirectory(source)
 	if !ok {
 		return nil, ErrPackageEnvelope
@@ -134,13 +141,13 @@ func DecodeExtensionPackage(source []byte) (*PackageEnvelope, error) {
 	if len(files) != len(entries) {
 		return nil, ErrPackageEnvelope
 	}
-	if _, declared := raw["appIcon"]; declared && plugin.AppIcon == "" {
+	if market && !plugin.marketplaceReady() {
 		return nil, ErrPackageEnvelope
 	}
 	if appearance := plugin.Appearance; appearance != nil {
 		_, search := raw["searchSources"]
 		_, schema := raw["dataSchemaVersion"]
-		if search || schema || appearance.Entry != "" && len(appearance.Icons) != 0 {
+		if search || schema {
 			return nil, ErrPackageEnvelope
 		}
 	}
@@ -154,9 +161,6 @@ func DecodeExtensionPackage(source []byte) (*PackageEnvelope, error) {
 		limit := MaxPluginPackageBytes - total
 		if plugin.Appearance != nil {
 			limit = min(limit, 1024*1024)
-			if plugin.Appearance.Entry == "" && (path.Ext(name) == ".css" || path.Ext(name) == ".woff2") {
-				return nil, ErrPackageEnvelope
-			}
 		}
 		if name == plugin.AppIcon {
 			limit = min(limit, 256*1024)
@@ -172,7 +176,7 @@ func DecodeExtensionPackage(source []byte) (*PackageEnvelope, error) {
 		total += len(content)
 		resources[name] = content
 	}
-	if total > len(source)*maxExpansion {
+	if total > len(source)*maxExpansion || !plugin.validDisplayAssets(resources) {
 		return nil, ErrPackageEnvelope
 	}
 	hash := sha256.Sum256(source)

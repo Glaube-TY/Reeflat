@@ -48,13 +48,13 @@ func (p *PluginDeclaration) decodeAppearance(raw, files map[string]any) error {
 	if !ok || len(a.Resources) == 0 {
 		return ErrPluginDeclaration
 	}
-	// Every resource in a static package must be inert and declared; no hidden script payloads.
-	if len(a.Resources) != len(files) {
+	display := p.displayFiles()
+	if len(a.Resources)+len(display) != len(files) {
 		return ErrPluginDeclaration
 	}
 	for _, name := range a.Resources {
 		metadata, ok := files[name].(map[string]any)
-		if !ok || AppearanceResourceMIME(name) == "" {
+		if !ok || display[name] != 0 || AppearanceResourceMIME(name) == "" || item["entry"] == nil && (path.Ext(name) == ".css" || path.Ext(name) == ".woff2") {
 			return ErrPluginDeclaration
 		}
 		size, ok := pluginInteger(metadata["size"])
@@ -90,8 +90,5 @@ func (d *PluginDeclaration) ExtensionKind() string {
 	if d.Appearance == nil {
 		return "plugin"
 	}
-	if d.Appearance.Entry != "" {
-		return "theme"
-	}
-	return "icons"
+	return "theme"
 }

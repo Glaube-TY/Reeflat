@@ -236,7 +236,6 @@ dialog[data-rf-part=workspace-manager]:not([open]) { display:none; }
 [data-rf-part=welcome] > [data-rf-part=settings-actions] { justify-content:flex-start; }
 :is(button[data-primary],button[type=submit],.tasks-create button:first-child,.launcher-toolbar button):disabled:not(:where([data-rf-variant=ghost],[data-rf-variant=text])) { background:var(--rf-button-disabled-bg); color:var(--rf-button-disabled-text); border-color:var(--rf-border); }
 
-[data-rf-part=icon-pack-preview] { display:flex; align-items:center; flex-wrap:wrap; gap:calc(var(--rf-space) * 3); }
 
 [data-rf-part=context-menu] .rf-menu-label { display:inline-flex; align-items:center; gap:calc(var(--rf-space) * 2); }
 

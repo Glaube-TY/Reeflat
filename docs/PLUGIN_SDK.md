@@ -32,17 +32,33 @@
 }
 ```
 
-`version` 标识插件发布版本。`minAppVersion` 指定最低软件版本。三类扩展都必须显式声明此字段。格式为 `x.y.z` 或 `x.y.z-rc.N`。各段最多九位数字。非零数字不能带前导零。`N` 从 1 开始。正式版高于同版本预览版。
+`version` 必须显式填写三段数字。`minAppVersion` 指定最低软件版本。两类扩展都必须显式声明此字段。格式为 `x.y.z` 或 `x.y.z-rc.N`。各段最多九位数字。非零数字不能带前导零。`N` 从 1 开始。正式版高于同版本预览版。
 
 低于最低版本时，宿主保留安装记录和数据。宿主禁止加载与激活该扩展。旧清单、缺少最低版本或版本非法时也禁止加载。打包前请更新清单，勿直接修改已安装的包。
 
-`ecmascript` 和 `none` 插件可声明 `dataSchemaVersion`。省略时默认为 `1`。显式值必须是 `1` 到 `9007199254740991` 的整数。宿主禁止降级写入。升级已有数据前须完成迁移。静态主题与图标包必须省略该字段。所有扩展都禁止填 `null`。
+`ecmascript` 和 `none` 插件可声明 `dataSchemaVersion`。省略时默认为 `1`。显式值必须是 `1` 到 `9007199254740991` 的整数。宿主禁止降级写入。升级已有数据前须完成迁移。静态主题必须省略该字段。所有扩展都禁止填 `null`。
 
 `storage.format` 固定为 `1`。它只标识存储表声明的文法。它与清单文法相互独立。
 
-主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments` 和 `dependencies`。主题及图标包另含 `appearance`。
+主声明还包括 `key`、`name`、`description`、`runtime`、`entry`、`environments` 和 `dependencies`。主题另含 `appearance`。
 
-插件可用 `appIcon` 指向包内图片。请使用正斜杠分隔的相对路径。仅支持 `.webp`、`.png` 和 `.svg`，大小为 1 字节至 256 KiB。请将图片放入打包目录。推荐使用留有透明圆角的 256 × 256 图片。宿主按安装修订号读取图片，通过 `<img>` 显示。未声明或加载失败时使用视图的 `iconKey`。导航和操作按钮继续使用线性图标。
+### 包展示字段
+
+插件与主题共用 `plugin.json`。`DecodeExtensionPackage` 接受自用包。下列五个字段可省略。声明后必须通过结构和文件校验。`DecodeMarketplacePackage` 在同一解码流程中检查市场必填项。两套 SDK 均可调用 `pack(source, output, {market: true})`。
+
+| 字段 | 市场 | 约束 |
+| --- | --- | --- |
+| `url` | 必填 | 仅接受 `https://github.com/<owner>/<repo>`。禁止凭据、端口、参数、片段和额外路径。此值只作声明。 |
+| `author` | 必填 | 单个显示名或团队名。去首尾空白后为 1–80 个 Unicode 码点。禁止控制字符和双向控制符。 |
+| `readme` | 必填 | 对象必须含 `"default": "README.md"`。可用 `zh` 和 `en` 指向其他 Markdown 文件。UTF-8，每份最多 64 KiB，合计最多 192 KiB。 |
+| `appIcon` | 必填 | 静态 PNG 或 WebP 封面。边长 128–512 像素的正方形，最多 256 KiB。自用包也允许 SVG。 |
+| `preview` | 可选 | 一张静态 PNG、WebP 或 JPEG。最多 768 KiB，长边不超过 2048 像素，总像素不超过 300 万。 |
+
+市场要求 `name` 和 `description` 均含非空的 `zh` 和 `en` 纯文本。简介每种语言最多 512 个 UTF-8 字节。自用包上限为 4096 字节。正式 `version` 禁止前导零和 `0.0.0`。市场只检查 `minAppVersion` 的格式，允许高于当前宿主。
+
+使用正斜杠分隔的包内相对路径。展示文件须非空且互不重名。禁止复用运行入口或主题运行资源。禁止动图和含 EXIF GPS 信息的 JPEG 或 WebP。打包器把原始字节数与小写 SHA-256 写入 `files`。展示文件合计最多 1 MiB，计入总量。ZIP 和展开内容各限 4 MiB。清单最多 128 KiB。除清单外，插件最多 128 个文件，主题最多 256 个。
+
+宿主按上下文、安装身份与修订号读取封面。非活动项只允许读取声明的封面。安全模式拒绝非活动预览。封面独立于导航和操作按钮的语义图标。
 
 - `manifest/views.json` 持有 `views`、`defaultViewKey`、`maxInstances`。组件 key 在插件内唯一，更新中保持稳定。
 - `manifest/api.json` 持有 `operations`、`providedApis`、`apiDependencies`。各传输使用同一操作定义和处理器。
@@ -278,7 +294,7 @@ operations 定义处理器 key、domainOperationKey、inputSchema 和 outputSche
 
 ## 包的跨设备同步
 
-用户插件、主题、图标的完整包、历史保留版本和安装/启停选择进入现有 Shared 受管文件协议。接收端校验并自动物化、注册，另一设备无需再次安装；代码一份，功能通过环境 API 适配。共享安装选择与设备执行绑定分离，已有安装 ID 保留，新设备获得自己的绑定；原生目录/程序授权和密钥不会复制。
+用户插件和主题的完整包、历史保留版本和安装/启停选择进入现有 Shared 受管文件协议。接收端校验并自动物化、注册，另一设备无需再次安装；代码一份，功能通过环境 API 适配。共享安装选择与设备执行绑定分离，已有安装 ID 保留，新设备获得自己的绑定；原生目录/程序授权和密钥不会复制。
 
 platform.plugins.sync-status 只读返回 pendingRequests 与 issues；保留原文件请求，绝不代替调用方重发。收到已启用扩展的不兼容更新时，已有可运行版本继续服务，状态记录该更新。停用、卸载、损坏和权限校验仍按原有准入处理。内置模块随软件交付，用户包不能覆盖。插件普通文件默认 Shared，显式 device 文件、原输入/草稿、设备参数和私有授权继续按原边界保留。完整范围见 [数据](DATA.md) 和 [同步](SYNCHRONIZATION.md)。
 
@@ -286,7 +302,7 @@ platform.plugins.sync-status 只读返回 pendingRequests 与 issues；保留原
 
 可信内置 View 可直接挂载。第三方静态 View 使用受控租约、资源映射、来源和隔离执行；不取得 Node/fs/child_process 或宿主内部对象。Docker 浏览器复用同一 View SDK、平台菜单、通知、参数弹窗与主题快照；声明的 HTML/ESM/CSS/图片在 opaque sandbox 内加载，本地模块使用 es-module-lexer 解析。网络、父页面存储、窗口导航和任意资源读取被阻断；只允许声明包内的资源和受控桥调用。动态 import 必须是包内字面路径，不支持任意外链或运行时拼接模块。
 
-浏览器消息仍为 16 KiB，主题仍为 12 KiB；包分发资源清单不塞进 SDK 状态。选中的共享图标经原资源 API 和有界桥帧读取，宿主令牌不进入 iframe。主题/图标更换沿用原组件和未提交输入；旧客户端租约超时只释放会话，不删除组件或业务。浏览器和移动端须明确拒绝没有的平台能力。
+浏览器消息仍为 16 KiB，主题仍为 12 KiB；包分发资源清单不塞进 SDK 状态。选中的共享图标经原资源 API 和有界桥帧读取，宿主令牌不进入 iframe。主题切换沿用原组件和未提交输入；旧客户端租约超时只释放会话，不删除组件或业务。浏览器和移动端须明确拒绝没有的平台能力。
 
 工作台组件外壳由宿主提供可选标题栏与内容区，插件通过声明注册 View 和菜单贡献，不自行添加宿主关闭、拖动或缩放控件。标题显示由现有工作台偏好控制；移除组件只在“编辑工作台界面”中提供，保留插件数据。编辑期间宿主遮罩并阻断内容交互、隐藏原生视图，保留原实例和输入；布局继续使用原公开工作台 API、稳定 Panel UUID 与 layoutState/CAS，不建立第二套布局数据。
 
@@ -318,22 +334,22 @@ Windows 关空间窗口停止该 Root 的订阅、调度、接口及原生通知
 
 SDK 根入口原有的 `openDialog(prompt,resultOperation,context,completionOperation?)` 继续负责受保护的工作台级表单/编辑器/确认，与 DOM UI 模块的同名函数用途不同。Windows 由所属工作台的容器承载，保持请求身份、CAS、草稿、提交、ack 与 Unknown。关闭上层表单不会同时关闭设置，也不把取消输入当作已提交数据。精确参数和示例见 [通用界面与浮层 SDK](sdk/UI.md)。
 
-## 三类扩展
+## 两类扩展
 
-设置中的插件、主题、图标为三个并列管理页。插件页仅管理启停、配置、安装/更新和卸载，不提供打开业务页面的按钮。工作台统一添加组件。
+设置中只有插件和主题两个分类。插件页仅管理启停、配置、安装/更新和卸载，不提供打开业务页面的按钮。工作台统一添加组件。
 
-三类扩展共用现有包校验、安装身份、版本、撤销和资源读取机制，不另建注册库。`platform.plugins.list` 可按 `kind:plugin|theme|icons` 在分页前筛选，返回每项 kind；bundled 表示受信 Host 记录的随软件内置来源，用于管理展示，独立于当前设备的 available 和运行视图的 trustedBuiltin，不授予执行能力或卸载权限；游标绑定分类、Host 和目录版本。inspect/install 接受同一 kind，内容与分类不符时拒绝；同一安装 key 更新不能改变分类。缺省 kind 可读取完整扩展目录。
+两类扩展共用现有包校验、安装身份、版本、撤销和资源读取机制，不另建注册库。`platform.plugins.list` 可按 `kind:plugin|theme` 在分页前筛选，返回每项 kind；bundled 表示受信 Host 记录的随软件内置来源，用于管理展示，独立于当前设备的 available 和运行视图的 trustedBuiltin，不授予执行能力或卸载权限；游标绑定分类、Host 和目录版本。inspect/install 接受同一 kind，内容与分类不符时拒绝；同一安装 key 更新不能改变分类。缺省 kind 可读取完整扩展目录。
 
 
-主题核心是最终 CSS 与本地资源，支持安装、卸载、热切换。作者可用 SCSS，但宿主只消费构建后的 CSS。公开稳定 data-part/语义变量/扩展槽；主题不执行业务脚本。
+主题提供 CSS 或语义图标，也可同时提供两者，支持安装、卸载、热切换。作者可用 SCSS，但宿主只消费构建后的 CSS。公开稳定 data-part/语义变量/扩展槽；主题不执行业务脚本。
 
 默认 CSS 变量包含基础色板、明暗输入和语义/组件三层。可信内置组件共用宿主变量；独立 Web View 按需通过 browser SDK 的 `applyTheme` 应用当前语义/组件快照与 `color-scheme`，不强制采用宿主布局。业务弹窗也跟随当前快照实时更新。快照最多 512 项、12 KiB，单名 64 字符、单值 512 UTF-8 字节；原 16 KiB View 帧上限保持。模式输入与基础色板不跨 View 分发，超限拒绝而不截断。变量目录见 [主题变量](sdk/TOKENS.md)。
 
-主题可改变宿主布局、字体、圆角、动效和色彩；插件自管样式，按需消费变量。图标包通过受控资源映射加载，不另建插件身份。主题选择继续走既有工作台偏好事务；图标选择独立保存在本 Root 的 core 设备设置中，不修改数据库格式、不与主题联动，也不随同步传输。`platform.workspaces.read` 返回 icons 的 key/state，`platform.workspaces.icons` 接受 context/key/state，执行当前安装、分类、权限与 CAS 校验。不可用选择保留并显示默认；卸载当前使用的包时，界面先明确切回该类默认。具体见 [主题 SDK](sdk/THEME.md)。
+主题通过受控资源映射提供图标。共享偏好 `preferences.globalThemeKey` 保存唯一选择。先确认主题可以启用，再保存选择。停用或卸载当前主题前先切回默认。损坏时保留选择，并允许直接停用或卸载。具体见 [主题 SDK](sdk/THEME.md)。
 
 可选 CSS 导出 `@reeflat/plugin/ui.css` 与宿主共用标准控件和组合样式，第三方仍自选框架与布局；配合 `applyTheme` 使用当前变量，不注入样式或赋予系统能力。原生 HTML 保留浏览器交互，复杂 ARIA 组件行为由调用方实现。精确标记和用例见 [通用界面样式](sdk/UI.md)。
 
-分类与管理方式参考 [SiYuan 集市](https://github.com/siyuan-note/bazaar/blob/main/README.md) 对插件/主题/图标的独立分发，以及 [Obsidian 设置](https://obsidian.md/help/settings) 对插件管理与外观选择的区分。当前仅提供本地包安装，不展示尚未接入的在线市场。
+当前仅提供本地包安装。市场校验不联网。
 
 受管文件 SDK 的 listFileConflicts、listFileConflictVersions、readFileConflict、resolveFileConflict 和 fileConflictOutcome 仅作用于调用插件所属文件和通用记录。列表与版本分页，正文按原有分块预算读取；共同基线与保留分支不是当前可写正文。选择版本使用精确冲突指纹、原 requestId 和回执，HTTP/MCP 由插件自己的 operations/providedApis 声明复用同一处理器。FileWriteOutcome 的 committed 可带 conflicted:true，调用方须进入合并，不能将已提交分支误报为未知或自动重发。
 
@@ -343,7 +359,7 @@ SDK 根入口原有的 `openDialog(prompt,resultOperation,context,completionOper
 
 按声明的宿主环境安装并运行示例。检查空间信任、更新、卸载和数据保留。参照[独立插件示例](examples/PLUGINS.md)。
 
-平台图标从本地 [Reeflat 线性包](themes/ICONS.md) 产生，稳定名称使用 `reeflat-` 前缀。框架无关 SDK 的 `createIcon` / `setIcon` / `listIcons` 与 React 的 `Icon` 共用同一注册状态；平台、内置组件、编辑器及连接的独立视图均使用该入口。`platform.plugins.resources.read` 可按受控目标提供 `path` 或 `icon` 二选一；后者仅解析当前有效安装的 appearance.icons 资源，不返回私有路径。图标选择沿用本 Root 的设备设置，IPC只增加小型选择元数据，不传SVG或Root；显示更新保留内容与挂载。
+平台图标从本地 [Reeflat 线性图标](themes/ICONS.md) 产生，稳定名称使用 `reeflat-` 前缀。框架无关 SDK 的 `createIcon` / `setIcon` / `listIcons` 与 React 的 `Icon` 共用同一注册状态；平台、内置组件、编辑器及连接的独立视图均使用该入口。`platform.plugins.resources.read` 可按受控目标提供 `path` 或 `icon` 二选一；后者仅解析当前有效安装的 appearance.icons 资源，不返回私有路径。图标随主题选择。IPC 只传映射元数据。更新时保留内容与挂载。
 
 受管文件的 `listFiles({pathPrefix})` 可按自有相对目录的路径索引分页。指定目录时按逻辑路径排序，返回的游标绑定目录和列表版本。日记用该查询读取日期索引，无需改变现有数据空间格式。
 

@@ -7,13 +7,19 @@ export interface ExtensionIssue {
  stage:'parse'|'load'|'migrate'|'run';
  code:string;
 }
-export interface ExtensionManifest extends Omit<PluginManifestMetadata,'format'> {
+export interface ExtensionManifest extends Omit<PluginManifestMetadata,'format'|'version'|'name'> {
  format:number;
- kind?:'plugin'|'theme'|'icons';
+ kind?:'plugin'|'theme';
+ appearance?:{entry:string|null;icons:Record<string,string>}|null;
  runtime?:string;
  key?:string;
  storedDataSchemaVersion?:number;
  issue?:ExtensionIssue;
+}
+
+export function themeShape(locale:'zh'|'en',appearance:ExtensionManifest['appearance']){
+ if(!appearance)return '';
+ return translate(locale,!appearance.entry?'settings.iconsOnlyTheme':Object.keys(appearance.icons).length?'settings.themeWithIcons':'settings.styleOnlyTheme');
 }
 
 export function extensionCompatibility(manifest:ExtensionManifest,currentVersion=appVersion.version):ExtensionIssue|undefined {
@@ -23,7 +29,7 @@ export function extensionCompatibility(manifest:ExtensionManifest,currentVersion
  if(manifest.issue?.code==='min_app_version_missing'||minAppVersion===undefined)return {stage:'parse',code:'min_app_version_missing'};
  if(!parseReleaseVersion(minAppVersion))return {stage:'parse',code:'invalid_min_app_version'};
  if(!parseReleaseVersion(currentVersion)||compareReleaseVersions(currentVersion,minAppVersion)<0)return {stage:'parse',code:'app_version_too_low'};
- const appearance=manifest.runtime==='static'||manifest.kind==='theme'||manifest.kind==='icons';
+ const appearance=manifest.runtime==='static'||manifest.kind==='theme';
  if(Object.hasOwn(manifest,'dataSchemaVersion')&&(appearance||typeof dataSchemaVersion!=='number'||!Number.isSafeInteger(dataSchemaVersion)||dataSchemaVersion<1))return {stage:'parse',code:'invalid_manifest'};
  if(!appearance&&storedDataSchemaVersion!==undefined&&storedDataSchemaVersion>(dataSchemaVersion??1))return {stage:'migrate',code:'data_version_too_high'};
  return manifest.issue;

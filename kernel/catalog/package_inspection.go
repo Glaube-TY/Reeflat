@@ -25,7 +25,8 @@ func decodeUserPackage(source []byte) (*contract.PackageEnvelope, *contract.Plug
 			return nil, nil, err
 		}
 	}
-	if declaration.Key == "platform" {
+	switch declaration.Key {
+	case "platform", "reeflat-default", "kestrel-web", "reeflat-linear":
 		return nil, nil, storage.ErrConflict
 	}
 	return pkg, declaration, nil
@@ -131,6 +132,8 @@ func (h *Host) inspectPackage(ctx context.Context, input json.RawMessage) (any, 
 	inspection := map[string]any{"format": declaration.Format, "minAppVersion": declaration.MinAppVersion, "storedDataSchemaVersion": stored, "issue": issue, "kind": declaration.ExtensionKind(), "key": declaration.Key, "name": declaration.Name, "version": declaration.Version, "digest": pkg.Digest(), "environments": declaration.Environments, "activationAvailable": h.activated.Load() && issue == nil && supported(declaration) == nil && h.supports(ctx, declaration.Environments), "expectedRevision": revision, "selected": selected, "installed": previous != nil && previous.Installed(), "context": h.catalogContext}
 	if declaration.Runtime != "static" {
 		inspection["dataSchemaVersion"] = declaration.DataSchemaVersion
+	} else {
+		inspection["appearance"] = declaration.Appearance
 	}
 	return inspection, nil
 }

@@ -404,7 +404,7 @@ func (r *Root) finishSpaceJoin() error {
 }
 
 func (r *Root) copySpaceJoinPreferences(ctx context.Context, candidate *Root) error {
-	rows, err := r.db["core"].QueryContext(ctx, "SELECT setting_key,value_json,updated_at FROM app_settings WHERE scope=? AND setting_key IN ('icon-pack','mobile-navigation','sidebar-widths')", "device:"+r.localDeviceID)
+	rows, err := r.db["core"].QueryContext(ctx, "SELECT setting_key,value_json,updated_at FROM app_settings WHERE scope=? AND setting_key IN ('mobile-navigation','sidebar-widths')", "device:"+r.localDeviceID)
 	if err != nil {
 		return err
 	}

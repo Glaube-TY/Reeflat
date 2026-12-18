@@ -16,11 +16,13 @@ export async function browserAppearance(row:PluginRow):Promise<Map<string,Browse
  }
  return resources;
 }
-export async function browserTheme(row:PluginRow):Promise<string> {
- const resources=await browserAppearance(row),entry=row.appearance!.entry;
- return browserResources(resources).css(new TextDecoder('utf-8',{fatal:true}).decode(resources.get(entry)!.bytes),entry);
-}
-export async function browserIcons(row:PluginRow):Promise<Record<string,string>> {
- const resources=await browserAppearance(row);
- return Object.fromEntries(Object.entries(row.appearance!.icons).map(([name,path])=>{const resource=resources.get(path);if(!resource||!resource.mime.startsWith('image/'))throw Error('invalid_icon');return [name,resourceData(resource)];}));
+export async function browserTheme(row:PluginRow){
+ const resources=await browserAppearance(row),{entry,icons}=row.appearance!;
+ const css=entry?browserResources(resources).css(new TextDecoder('utf-8',{fatal:true}).decode(resources.get(entry)!.bytes),entry):'';
+ const images=Object.fromEntries(Object.entries(icons).map(([name,path])=>{
+  const resource=resources.get(path);
+  if(!resource||!resource.mime.startsWith('image/'))throw Error('invalid_icon');
+  return [name,resourceData(resource)];
+ }));
+ return {css,images};
 }

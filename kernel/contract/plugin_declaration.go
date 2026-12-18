@@ -97,36 +97,37 @@ type PluginInterval struct {
 
 // PluginDeclaration is metadata, never a principal. Hosts decode their own copy from protected package bytes.
 type PluginDeclaration struct {
-	RetiredFields                map[string]map[string]bool
-	Format                       int
-	SearchSources                []PluginSearchSource
-	MinAppVersion                string
-	DataSchemaVersion            int64
-	SyncDependencies             []SyncDependency
-	invalidMinimum               bool
-	invalidDataSchema            bool
-	Key, Version, Entry, Runtime string
-	Name                         map[string]string
-	Description                  map[string]string
-	Environments                 *EnvironmentSupport
-	MaxInstances                 *int64
-	Operations                   []PluginOperation
-	ProvidedAPIs                 []PluginAPI
-	Dependencies                 []PluginDependency
-	APIDependencies              []PluginAPIDependency
-	DefaultViewKey               string
-	AppIcon                      string
-	Views                        []PluginView
-	Configuration                []PluginConfigurationField
-	Appearance                   *PluginAppearance
-	Intervals                    []PluginInterval
-	EntitySources                []PluginEntitySource
-	EntitySourceIntents          []string
-	CalendarSource               string
-	NotificationSources          []PluginNotificationSource
-	collections                  map[string]*OperationSchema
-	storage                      []byte
-	source                       []byte
+	RetiredFields                 map[string]map[string]bool
+	Format                        int
+	SearchSources                 []PluginSearchSource
+	MinAppVersion                 string
+	DataSchemaVersion             int64
+	SyncDependencies              []SyncDependency
+	invalidMinimum                bool
+	invalidDataSchema             bool
+	Key, Version, Entry, Runtime  string
+	Name                          map[string]string
+	Description                   map[string]string
+	Environments                  *EnvironmentSupport
+	MaxInstances                  *int64
+	Operations                    []PluginOperation
+	ProvidedAPIs                  []PluginAPI
+	Dependencies                  []PluginDependency
+	APIDependencies               []PluginAPIDependency
+	DefaultViewKey                string
+	AppIcon, URL, Author, Preview string
+	Readme                        map[string]string
+	Views                         []PluginView
+	Configuration                 []PluginConfigurationField
+	Appearance                    *PluginAppearance
+	Intervals                     []PluginInterval
+	EntitySources                 []PluginEntitySource
+	EntitySourceIntents           []string
+	CalendarSource                string
+	NotificationSources           []PluginNotificationSource
+	collections                   map[string]*OperationSchema
+	storage                       []byte
+	source                        []byte
 }
 
 func (p *PluginDeclaration) Bytes() []byte       { return bytes.Clone(p.source) }
@@ -157,7 +158,7 @@ func decodePluginDeclaration(source []byte, bundledSelection bool) (*PluginDecla
 		return nil, ErrUnsupportedDeclaration
 	}
 	required := []string{"format", "key", "version", "name", "runtime", "entry", "maxInstances", "operations", "providedApis", "apiDependencies", "defaultViewKey", "views", "configuration", "intervals", "storage", "dependencies", "files"}
-	optional := []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources", "requiredFeatures", "retiredFields"}
+	optional := []string{"entitySources", "entitySourceIntents", "calendarSource", "notificationSources", "appearance", "appIcon", "url", "author", "readme", "preview", "environments", "description", "collections", "minAppVersion", "dataSchemaVersion", "syncDependencies", "searchSources", "requiredFeatures", "retiredFields"}
 	if bundledSelection {
 		for field := range raw {
 			if !slices.Contains(required, field) && !slices.Contains(optional, field) {
@@ -248,19 +249,6 @@ func decodePluginDeclaration(source []byte, bundledSelection bool) (*PluginDecla
 			return nil, ErrPluginDeclaration
 		}
 		seenFiles[strings.ToLower(name)] = true
-	}
-	if value, exists := raw["appIcon"]; exists {
-		name, valid := value.(string)
-		if !valid || p.Runtime == "static" || !ResourcePath(name) || !slices.Contains([]string{".webp", ".png", ".svg"}, path.Ext(name)) {
-			return nil, ErrPluginDeclaration
-		}
-		if metadata, present := files[name].(map[string]any); present {
-			size, _ := pluginInteger(metadata["size"])
-			if size < 1 || size > 256*1024 {
-				return nil, ErrPluginDeclaration
-			}
-			p.AppIcon = name
-		}
 	}
 	if p.Runtime == "ecmascript" {
 		p.Entry, ok = raw["entry"].(string)
@@ -621,6 +609,9 @@ func decodePluginDeclaration(source []byte, bundledSelection bool) (*PluginDecla
 	}
 	if err := p.validateViewLinks(raw); err != nil {
 		return nil, err
+	}
+	if !p.decodeDisplay(raw, files) {
+		return nil, ErrPluginDeclaration
 	}
 	if err := p.decodeAppearance(raw, files); err != nil {
 		return nil, err

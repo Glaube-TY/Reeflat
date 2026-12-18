@@ -53,7 +53,7 @@ import '../../../themes/kestrel-web/theme.css';
 interface Preferences {id:string|null;revision:number;globalThemeKey:string;workspaceSidebarVisible:boolean;panelHeadersVisible:boolean}
 interface WorkspaceSelection {activeWorkspaceId:string|null;selectionState:string}
 interface WorkspaceSelectionReceipt extends WorkspaceSelection {workbenchState:string}
-interface Workbench extends WorkspaceSelection {icons:{key:string;state:string};state:string;context:string;preferences:Preferences;workspaces:{id:string;name:string}[];panels:PanelEntry[]}
+interface Workbench extends WorkspaceSelection {state:string;context:string;preferences:Preferences;workspaces:{id:string;name:string}[];panels:PanelEntry[]}
 interface WorkspacePending {requestId:string;operation:'workspace'|'preferences';createdAt:number;outcome:'unknown'|'confirmed'|'rejected'}
 interface WorkspaceAttempt {operationId:string;input:Record<string,unknown>;requestId?:string;rejected?:boolean}
 interface WorkspaceOutcome extends WorkspacePending {input:Record<string,unknown>;result:unknown;error:string|null}
@@ -87,13 +87,12 @@ const SyncSettings=lazy(()=>import('./SyncSettings'));
 const readWorkbench=()=>nativeInvoke<Workbench>('platform.workspaces.read',{});
 function workspaceScopes(operation:string,input:Record<string,unknown>):string[] {
  if(operation==='preferences'||operation==='platform.workspaces.preferences')return ['preferences'];
- if(operation==='platform.workspaces.icons')return ['icons'];
  if(operation==='platform.workspaces.select')return [];
  if(input.action==='reorder'&&Array.isArray(input.order)&&input.order.every(id=>typeof id==='string'))return input.order;
  return [typeof input.workspaceId==='string'&&input.workspaceId?input.workspaceId:'*'];
 }
 function scopesOverlap(left:string[],right:string[]) {
- return left.some(first=>right.some(second=>first===second||((first==='*'||second==='*')&&!['preferences','icons'].includes(first)&&!['preferences','icons'].includes(second))));
+ return left.some(first=>right.some(second=>first===second||((first==='*'||second==='*')&&first!=='preferences'&&second!=='preferences')));
 }
 function updateRowsById<T>(old:T[],next:T[],id:(row:T)=>string):T[] {
  const entries=new Map(old.map(row=>[id(row),row]));
@@ -166,7 +165,7 @@ function App({space}:{space?:DataSpaceState}) {
  };
  const leaveSidebar=()=>{clearTimeout(sidebarHideTimer.current);sidebarHideTimer.current=setTimeout(()=>{if(!sidebar.current?.querySelector('[data-rf-ui=sidebar-resize][data-dragging]')&&!sidebar.current?.matches(':hover')&&!sidebarEntry.current?.matches(':hover')&&!sidebar.current?.contains(document.activeElement))hideSidebar();},220);};
  useEffect(()=>{if(!sidebarHidden)setWorkspacePane(false);window.addEventListener('blur',hideSidebar);return()=>{clearTimeout(sidebarHideTimer.current);window.removeEventListener('blur',hideSidebar);};},[sidebarHidden]);
- const [preferenceDraft,setPreferenceDraft]=useState<Partial<Preferences>>({}),[iconDraft,setIconDraft]=useState<string>();
+ const [preferenceDraft,setPreferenceDraft]=useState<Partial<Preferences>>({});
  const [recovering,setRecovering]=useState(true);
  const [startupAttempt,setStartupAttempt]=useState(0),[shutdownPending,setShutdownPending]=useState(false),[startupSlow,setStartupSlow]=useState(false);
  const [retrying,setRetrying]=useState(false);
@@ -198,7 +197,7 @@ function App({space}:{space?:DataSpaceState}) {
  const pendingLayout=useRef<LayoutBatch|undefined>(undefined),[layoutUnconfirmed,setLayoutUnconfirmed]=useState(false);
  const blockedScope=(scopes:string[])=>scopes.length>0&&(recovering||recoveryUnavailable||retainedRequests.some(report=>scopesOverlap(workspaceScopes(report.operation,report.input),scopes))||!!devicePending.current&&scopesOverlap(workspaceScopes(devicePending.current.operationId,devicePending.current.input),scopes));
  const workspaceWriteBlocked=(id:string)=>blockedScope([id||'*'])||layoutUnconfirmed&&pendingLayout.current?.items[0]?.before.workspaceId===id;
- const mutationsBlocked=workspaceWriteBlocked(workspaceId),preferencesBlocked=blockedScope(['preferences']),iconsBlocked=blockedScope(['icons']);
+ const mutationsBlocked=workspaceWriteBlocked(workspaceId),preferencesBlocked=blockedScope(['preferences']);
  const editBlocked=workspaceWriteBlocked(editTarget);
  const inlineEditing=editing==='create'||editing==='rename',navigationBlocked=(busy||recovering)&&!workspaceFlight.current;
  const zh=locale==='zh';
@@ -251,14 +250,14 @@ function App({space}:{space?:DataSpaceState}) {
  },[workbench?.context,locale]);
  const themeKey=safeMode?defaultTheme:workbench?.preferences.globalThemeKey??defaultTheme;
  const {mode:appearanceMode,effectiveMode}=useAppearanceMode();
- const appearance=useAppearance(records,themeKey,safeMode?defaultTheme:workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
+ const appearance=useAppearance(records,themeKey,effectiveMode,workbench?.context,locale);
  const announced=useRef('');
  useEffect(()=>{
   if(!recovering&&!workbench&&error)startupFailed();
  },[recovering,!!workbench,error]);
  useEffect(()=>{
   const state=extensions.safety;
-  if(recovering||!workbench||!extensions.ready||!state||state.stage!=='ready'||announced.current===state.instance||appearance.loading||appearance.iconsLoading)return;
+  if(recovering||!workbench||!extensions.ready||!state||state.stage!=='ready'||announced.current===state.instance||appearance.loading)return;
   const reveal=()=>{
    if(!extensionsSettled()){timer=setTimeout(reveal,50);return;}
    if(tauriHost&&board.current&&!restoredTauriPresentation.current){
@@ -272,7 +271,7 @@ function App({space}:{space?:DataSpaceState}) {
   };
   let timer=setTimeout(reveal,0);
   return()=>clearTimeout(timer);
- },[recovering,workbench?.context,extensions.ready,extensions.safety,appearance.loading,appearance.iconsLoading]);
+ },[recovering,workbench?.context,extensions.ready,extensions.safety,appearance.loading]);
  const accept=useCallback((value:Workbench)=>{
   const previous=workbenchRef.current;
   if(previous&&previous.context!==value.context)clearPluginAppIconCache();
@@ -347,7 +346,7 @@ function App({space}:{space?:DataSpaceState}) {
     if(original)await nativeInvoke('platform.workspaces.forget',{context:latest.context,requestId:report.requestId});
     acceptRecovery(retained.current.filter(item=>item.requestId!==report.requestId));
    }else{
-    devicePending.current=undefined;setWorkspaceChecked(false);setIconDraft(undefined);
+    devicePending.current=undefined;setWorkspaceChecked(false);
    }
    if(!retained.current.some(item=>scopesOverlap(workspaceScopes(item.operation,item.input),[editTarget]))){
     editScope.current=undefined;setEditing(undefined);setName('');
@@ -449,10 +448,6 @@ function App({space}:{space?:DataSpaceState}) {
   if(opening.current)return false;opening.current=true;setBusy(true);
   setPreferenceDraft(patch);
   try{await write('platform.workspaces.preferences',latest=>({context:latest.context,preferences:{...latest.preferences,...patch,id:latest.preferences.id??newReeflatId()}}));setPreferenceDraft({});return true;}catch{return false;}finally{opening.current=false;setBusy(false);}
- };
- const saveIcons=async(key:string)=>{
-  if(iconsBlocked||!await finishWorkspaceName()||opening.current)return false;opening.current=true;setBusy(true);setIconDraft(key);
-  try{await write('platform.workspaces.icons',latest=>({context:latest.context,state:latest.icons.state,key}));setIconDraft(undefined);return true;}catch{return false;}finally{opening.current=false;setBusy(false);}
  };
  const addPanel=async(row:PluginRow,viewKey:string,position?:{x:number;y:number},copy?:PanelLayout)=>{
   if(mobileShell)throw Error('navigation_unavailable');
@@ -856,13 +851,13 @@ function App({space}:{space?:DataSpaceState}) {
  useEffect(()=>{closeMenu();},[settings,layoutEditing,workspaceId,managing]);
  useEffect(()=>{if(retirementBlocked)notify(translate(zh, "workbench.resolveUnsavedPanelInputFirst"),{tone:'warning',duration:4500,key:'protected-panel-input'});},[retirementBlocked,zh]);
  useEffect(()=>{
-  if(appearance.failed||appearance.iconsFailed)notify(translate(zh, "workbench.themeOrIconsUnavailableShowingDefaultAppearance"),{tone:'error',duration:4500,key:'appearance-load'});
- },[appearance.failed,appearance.iconsFailed,zh]);
+  if(appearance.failed)notify(translate(zh, "workbench.themeUnavailable"),{tone:'error',duration:4500,key:'appearance-load'});
+ },[appearance.failed,zh]);
  useEffect(()=>{
   if(appearance.presentationFailed)notify(translate(zh, "workbench.panelAppearanceDidNotUpdate"),{tone:'error',duration:4500,key:'appearance-view'});
  },[appearance.presentationFailed,zh]);
  const workspaceError=Object.hasOwn(recoveryMessages,error)?translate(locale,recoveryMessages[error as keyof typeof recoveryMessages]):error;
- const workspaceFeedback=error&&<div role="alert" data-rf-part="workspace-error">{workspaceError}{!managing&&(editing||['platform.workspaces.preferences','platform.workspaces.icons'].includes(pending.current?.operationId??''))&&<button type="button" disabled={busy} onClick={()=>{if(editing)void openManager();else{if(mobileShell)setSettingsTab(pending.current?.operationId==='platform.workspaces.icons'||preferenceDraft.globalThemeKey?'extensions':'general');setSettings(true);}}}>{translate(zh, "workbench.viewRetainedInput")}</button>}<button type="button" disabled={busy} onClick={()=>void check()}>{translate(zh, "workbench.checkState2")}</button>{workspaceChecked&&<button type="button" disabled={busy} onClick={()=>void adoptWorkspaceState()}>{translate(zh, "workbench.useSavedWorkspaceState")}</button>}</div>;
+ const workspaceFeedback=error&&<div role="alert" data-rf-part="workspace-error">{workspaceError}{!managing&&(editing||pending.current?.operationId==='platform.workspaces.preferences')&&<button type="button" disabled={busy} onClick={()=>{if(editing)void openManager();else{if(mobileShell)setSettingsTab(preferenceDraft.globalThemeKey?'extensions':'general');setSettings(true);}}}>{translate(zh, "workbench.viewRetainedInput")}</button>}<button type="button" disabled={busy} onClick={()=>void check()}>{translate(zh, "workbench.checkState2")}</button>{workspaceChecked&&<button type="button" disabled={busy} onClick={()=>void adoptWorkspaceState()}>{translate(zh, "workbench.useSavedWorkspaceState")}</button>}</div>;
  const recoveryFeedback=(preferences:boolean)=>retainedRequests.filter(report=>(report.operation==='preferences')===preferences).map(report=>{
   const id=typeof report.input.workspaceId==='string'?report.input.workspaceId:'';
   const label=workbench?.workspaces.find(row=>row.id===id)?.name??(typeof report.input.name==='string'?report.input.name:translate(zh,preferences?'workbench.settings':'workbench.workspaces'));
@@ -993,7 +988,7 @@ function App({space}:{space?:DataSpaceState}) {
       </div>
      </section>}
      {renderSection('extensions')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-extensions" aria-labelledby={!mobileShell||settingsTab==='extensions'?'settings-tab-extensions':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='extensions'}><div data-rf-part="settings-content">
-      {extensions.ready?<SettingsExtensions active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} icons={iconDraft??workbench?.icons.key??defaultTheme} blocked={busy||!workbench||preferencesBlocked||iconsBlocked} themeLoading={appearance.loading} iconsLoading={appearance.iconsLoading} themeFailed={appearance.failed} iconsFailed={appearance.iconsFailed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})} onIcons={saveIcons}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
+      {extensions.ready?<SettingsExtensions active={settings&&settingsTab==='extensions'} locale={locale} theme={preferenceDraft.globalThemeKey??themeKey} blocked={busy||!workbench||preferencesBlocked} themeLoading={appearance.loading} themeFailed={appearance.failed} rows={records} safeMode={safeMode} refresh={extensions.refresh} safetyAction={safetyAction} onTheme={key=>savePreferences({globalThemeKey:key})}/>:extensionError||<p role="status">{translate(locale,'settings.loadingExtensions')}</p>}
      </div></section>}
      {renderSection('account')&&<section role={mobileShell?'region':'tabpanel'} id="settings-page-account" aria-labelledby={!mobileShell||settingsTab==='account'?'settings-tab-account':undefined} tabIndex={0} data-rf-part="settings-page" hidden={settingsTab!=='account'}><div data-rf-part="settings-content">
       {settings&&settingsTab==='account'&&workbench&&<Suspense fallback={<p role="status">{translate(zh,'settings.loading2')}</p>}><AccountPage key={workbench.context} context={workbench.context} locale={locale} onLocal={()=>setSettings(false)}/></Suspense>}

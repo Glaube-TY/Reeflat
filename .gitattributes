@@ -18,6 +18,6 @@
 *.ttf binary
 /apps/web/public/licenses/OFL-NotoSansSC.txt whitespace=-blank-at-eol
 
-/themes/reeflat-icons/** text eol=lf
+/themes/kestrel-web/icons/** text eol=lf
 /icon/*.svg text eol=lf
 /tool/build-icons.mjs text eol=lf

@@ -25,7 +25,7 @@ export default defineConfig({
     {name:'reeflat-api-docs',async generateBundle(){for(const [name,source]of await readAPIDocs())this.emitFile({type:'asset',fileName:'api/docs/'+name,source});}},
     {name:'reeflat-build-info',generateBundle(){this.emitFile({type:'asset',fileName:'build-info.json',source:applicationBuildInfo()});}},
     {name:'reeflat-licenses',generateBundle(){
-      const licenses=['LICENSE','sdk/plugin/LICENSE','sdk/theme/LICENSE','sdk/plugin/THIRD_PARTY_NOTICES.txt','themes/reeflat-icons/LICENSE','plugins/notes/THIRD_PARTY_NOTICES.txt','plugins/tasks/THIRD_PARTY_NOTICES.txt',
+      const licenses=['LICENSE','sdk/plugin/LICENSE','sdk/theme/LICENSE','sdk/plugin/THIRD_PARTY_NOTICES.txt','themes/kestrel-web/icons/LICENSE','plugins/notes/THIRD_PARTY_NOTICES.txt','plugins/tasks/THIRD_PARTY_NOTICES.txt',
         'sdk/plugin/EMOJI_LICENSES.txt','sdk/plugin/RESOURCE_LICENSES.txt','kernel/runner/assets/LICENSE.fastSchema',
         'kernel/runner/assets/LICENSE.quickjs','kernel/THIRD_PARTY_NOTICES.txt'];
       const files=readdirSync(new URL('./public/licenses/',import.meta.url));

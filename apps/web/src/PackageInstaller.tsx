@@ -1,6 +1,6 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useContext,useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
-import {extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
+import {extensionIssueMessage,themeShape,type ExtensionManifest} from './extension-compatibility';
 import {OperationError} from '@reeflat/contracts';
 import {ExtensionTrust} from './extension-trust';
 import {nativeInvoke,type ExtensionKind} from './native';
@@ -26,7 +26,7 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
  const trust=useContext(ExtensionTrust);
  const picker=useRef<HTMLInputElement>(null),target=useRef(''),sequence=useRef(0),title=useRef<HTMLHeadingElement>(null);
  const [selection,setSelection]=useState<Selection>(),[message,setMessage]=useState<keyof typeof messages|''>('');
- const zh=locale==='zh',reviewId=useId(),suffix='.zip',label=kind==='plugin'?(translate(zh, "workbench.pluginPackage")):kind==='theme'?(translate(zh, "workbench.themePackage")):(translate(zh, "workbench.iconPackage"));
+ const zh=locale==='zh',reviewId=useId(),suffix='.zip',label=kind==='plugin'?(translate(zh, "workbench.pluginPackage")):translate(zh, "workbench.themePackage");
  useImperativeHandle(ref,()=>({choose(key=''){if(busy)return;target.current=key;picker.current?.click();}}),[busy]);
  useEffect(()=>{if(selection)title.current?.focus();},[selection?.inspection.digest]);
  const select=async(file:File|undefined)=>{
@@ -69,6 +69,7 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
   <input type="file" hidden ref={picker} accept={suffix} aria-label={label} onChange={event=>{const file=event.target.files?.[0];event.target.value='';void select(file);}}/>
   {(message||busy)&&<p role="status">{message?translate(zh,messages[message]):(translate(zh, "workbench.processing"))}</p>}
   {selection&&<section aria-labelledby={reviewId} data-rf-part="package-review"><h3 id={reviewId} tabIndex={-1} ref={title}>{selection.inspection.name[locale]} <span>{selection.inspection.version}</span></h3>
+   {selection.inspection.appearance&&<p>{themeShape(locale,selection.inspection.appearance)}</p>}
    {issue?<p role="alert">{issue}</p>:<p>{translate(locale,'extension.compatible',[selection.inspection.minAppVersion])}</p>}
    {!issue&&!selection.inspection.activationAvailable&&<p>{translate(zh, "workbench.thisBuildCannotEnableThisExtension")}</p>}
    <div>

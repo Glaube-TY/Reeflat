@@ -12,10 +12,6 @@ import (
 
 func Included() bool { return len(compiledModules) > 0 }
 
-type compiledAppearance struct {
-	key, kind, source string
-}
-
 type Diagnostic struct {
 	Key           string            `json:"key"`
 	Kind          string            `json:"kind"`
@@ -46,7 +42,7 @@ func inspect(key, kind, source string) (*contract.PackageEnvelope, Diagnostic) {
 
 var registry = sync.OnceValues(func() ([]*contract.PackageEnvelope, []Diagnostic) {
 	modules := make([]*contract.PackageEnvelope, 0, len(compiledModules))
-	diagnostics := make([]Diagnostic, 0, len(compiledAppearances))
+	diagnostics := make([]Diagnostic, 0, len(compiledModules)+1)
 	for index, key := range compiledModuleKeys {
 		var source string
 		if index < len(compiledModules) {
@@ -59,10 +55,8 @@ var registry = sync.OnceValues(func() ([]*contract.PackageEnvelope, []Diagnostic
 			modules = append(modules, pkg)
 		}
 	}
-	for _, appearance := range compiledAppearances {
-		_, result := inspect(appearance.key, appearance.kind, appearance.source)
-		diagnostics = append(diagnostics, result)
-	}
+	_, result := inspect(compiledThemeKey, "theme", compiledTheme)
+	diagnostics = append(diagnostics, result)
 	return modules, diagnostics
 })
 
@@ -85,7 +79,7 @@ func decodeModule(source string) (*contract.PackageEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-		return contract.DecodeBuiltinPackageEnvelope(normalized)
+	return contract.DecodeBuiltinPackageEnvelope(normalized)
 }
 
 func Modules() ([]*contract.PackageEnvelope, error) {

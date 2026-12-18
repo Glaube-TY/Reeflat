@@ -3,7 +3,7 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import appVersion from './app-version.json' with {type:'json'};
-import {bundledPlugins,bundledAppearances} from './builtin-extensions.mjs';
+import {bundledPlugins,bundledTheme} from './builtin-extensions.mjs';
 import {parseReleaseVersion} from './release-version.mjs';
 
 const {version,androidVersionCode,channel}=appVersion;
@@ -21,8 +21,8 @@ export const examplePlugins=['text-pipeline','text-tools'];
 const projections=[
  ...examplePlugins.map(key=>['examples/plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
  ...Object.keys(bundledPlugins).map(key=>['plugins/'+key+'/plugin.json',[[minimumVersion,'version']]]),
- ...bundledAppearances.map(({directory})=>['themes/'+directory+'/plugin.json',[[minimumVersion,'version']]]),
- ['kernel/builtin/registry_gen.go',[[compiledMinimum,'version',Object.keys(bundledPlugins).length+bundledAppearances.length]]],
+ ['themes/'+bundledTheme+'/plugin.json',[[minimumVersion,'version']]],
+ ['kernel/builtin/registry_gen.go',[[compiledMinimum,'version',Object.keys(bundledPlugins).length+1]]],
  ['kernel/contract/extension_version.go',[[/^(const developmentAppVersion = ")[^"]+(")/m,'version']]],
  ['sdk/theme/pack.mjs',[[/^(const defaultMinimum = ")[^"]+(")/m,'version']]],
  ['apps/desktop/src-tauri/tauri.conf.json',[[packageVersion,'version']]],

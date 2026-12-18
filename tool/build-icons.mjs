@@ -2,22 +2,22 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const folder=join(root,'themes/reeflat-icons');
+const folder=join(root,'themes/kestrel-web');
 const manifest=JSON.parse(await readFile(join(folder,'plugin.json'),'utf8'));
-const catalog=JSON.parse(await readFile(join(folder,'catalog.json'),'utf8'));
+const catalog=JSON.parse(await readFile(join(folder,'icons/catalog.json'),'utf8'));
 const names=catalog.icons.map(icon=>icon.name);
-if(names.length>128||new Set(names).size!==names.length||names.some(name=>!/^reeflat-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name))||names.some(name=>!Object.hasOwn(manifest.appearance.icons,name))||Object.keys(manifest.appearance.icons).length!==names.length)throw Error('Icon catalogue does not match its extension');
+if(names.length!==128||new Set(names).size!==names.length||names.some(name=>!/^reeflat-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name))||names.some(name=>!Object.hasOwn(manifest.appearance.icons,name))||Object.keys(manifest.appearance.icons).length!==names.length)throw Error('Icon catalogue does not match its extension');
 const drawings={};
 for(const name of names){
  const file=manifest.appearance.icons[name];
- if(file!==name+'.svg'||!manifest.appearance.resources.includes(file))throw Error('Invalid icon resource');
+ if(file!=='icons/'+name+'.svg'||!manifest.appearance.resources.includes(file))throw Error('Invalid icon resource');
  const svg=await readFile(join(folder,file),'utf8');
  if(!/^<svg\s/.test(svg)||!svg.includes('viewBox=')||/<(?:script|image|use|foreignObject)\b|\son[a-z]+\s*=|(?:href|src)\s*=/i.test(svg)||!svg.includes('currentColor')||name!=='reeflat-logo'&&!svg.includes('stroke-width="1.25"'))throw Error('Invalid built-in SVG: '+name);
  drawings[name]=svg;
 }
-if(await readFile(join(root,'icon/reeflat-mark.svg'),'utf8')!==drawings['reeflat-logo'])throw Error('Regenerate the icon-pack logo from icon/reeflat-mark.svg');
-const license=await readFile(join(folder,'LICENSE'),'utf8');
-const generated='// Generated from themes/reeflat-icons by tool/build-icons.mjs; DO NOT EDIT.\n/*! '+license.replaceAll('*/','* /')+' */\nexport const defaultIconPack = Object.freeze('+JSON.stringify(catalog)+');\nexport const defaultIcons = Object.freeze('+JSON.stringify(drawings)+');\n';
+if(await readFile(join(root,'icon/reeflat-mark.svg'),'utf8')!==drawings['reeflat-logo'])throw Error('Regenerate the theme logo from icon/reeflat-mark.svg');
+const license=await readFile(join(folder,'icons/LICENSE'),'utf8');
+const generated='// Generated from themes/kestrel-web by tool/build-icons.mjs; DO NOT EDIT.\n/*! '+license.replaceAll('*/','* /')+' */\nexport const defaultIconPack = Object.freeze('+JSON.stringify(catalog)+');\nexport const defaultIcons = Object.freeze('+JSON.stringify(drawings)+');\n';
 const target=join(root,'sdk/plugin/icons.generated.js');
 if(process.argv[2]==='--check'){if(await readFile(target,'utf8')!==generated)throw Error('Built-in icon catalogue is stale');}
 else if(process.argv[2]==='--write')await writeFile(target,generated);

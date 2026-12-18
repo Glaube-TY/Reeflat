@@ -6,10 +6,10 @@ import {PluginManager} from './PluginManager';
 import {AppearanceManager} from './AppearanceManager';
 import type {ExtensionKind,PluginRow} from './native';
 
-export function ExtensionSettings({active,locale,theme,icons,blocked,themeLoading,iconsLoading,themeFailed,iconsFailed,rows,safeMode,refresh,safetyAction,onTheme,onIcons}:{active:boolean;locale:'zh'|'en';theme:string;icons:string;blocked:boolean;themeLoading:boolean;iconsLoading:boolean;themeFailed:boolean;iconsFailed:boolean;rows:PluginRow[];safeMode:boolean;refresh:()=>Promise<void>;safetyAction:ReactNode;onTheme:(key:string)=>Promise<boolean>;onIcons:(key:string)=>Promise<boolean>}){
+export function ExtensionSettings({active,locale,theme,blocked,themeLoading,themeFailed,rows,safeMode,refresh,safetyAction,onTheme}:{active:boolean;locale:'zh'|'en';theme:string;blocked:boolean;themeLoading:boolean;themeFailed:boolean;rows:PluginRow[];safeMode:boolean;refresh:()=>Promise<void>;safetyAction:ReactNode;onTheme:(key:string)=>Promise<boolean>}){
  const [page,setPage]=useState<'installed'|'market'>('installed'),[kind,setKind]=useState<ExtensionKind>('plugin'),id=useId(),zh=locale==='zh';
  const pages=[{key:'installed',label:translate(zh, "settings.installed")},{key:'market',label:translate(zh, "settings.marketplace")}] as const;
- const kinds=[{key:'plugin',label:translate(zh, "settings.plugins"),icon:'reeflat-component'},{key:'theme',label:translate(zh, "settings.themes"),icon:'reeflat-theme'},{key:'icons',label:translate(zh, "settings.icons"),icon:'reeflat-icons'}] as const;
+ const kinds=[{key:'plugin',label:translate(zh, "settings.plugins"),icon:'reeflat-component'},{key:'theme',label:translate(zh, "settings.themes"),icon:'reeflat-theme'}] as const;
  const trust=useExtensionTrust(locale,active,safeMode,()=>setPage('market'),refresh);
  const navigate=(target:typeof page)=>{if(target==='market')trust.market();else setPage(target);};
  const move=(event:KeyboardEvent<HTMLElement>)=>{
@@ -27,7 +27,7 @@ export function ExtensionSettings({active,locale,theme,icons,blocked,themeLoadin
   </div>
   <section role="tabpanel" id={id+'-installed-page'} aria-labelledby={id+'-installed'} hidden={page!=='installed'}>
    <div hidden={kind!=='plugin'}><PluginManager active={active&&page==='installed'&&kind==='plugin'} locale={locale} rows={rows} safeMode={safeMode} refreshCatalog={refresh}/></div>
-   {(['theme','icons'] as const).map(item=><div key={item} hidden={kind!==item}><AppearanceManager kind={item} active={active&&page==='installed'&&kind===item} locale={locale} selected={item==='theme'?theme:icons} blocked={blocked} safeMode={safeMode} loading={item==='theme'?themeLoading:iconsLoading} failed={item==='theme'?themeFailed:iconsFailed} rows={rows} refresh={refresh} onSelect={item==='theme'?onTheme:onIcons}/></div>)}
+   <div hidden={kind!=='theme'}><AppearanceManager active={active&&page==='installed'&&kind==='theme'} locale={locale} selected={theme} blocked={blocked} safeMode={safeMode} loading={themeLoading} failed={themeFailed} rows={rows} refresh={refresh} onSelect={onTheme}/></div>
   </section>
   <section role="tabpanel" id={id+'-market-page'} aria-labelledby={id+'-market'} hidden={page!=='market'}>
    <div data-rf-part="extension-market">

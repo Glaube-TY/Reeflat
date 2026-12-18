@@ -96,7 +96,7 @@ Windows 宿主标题栏使用内置 Reeflat 标志及 SDK 图标；以下变量�
 
 新增变量或改名时检查实际消费者、SDK 类型及明暗模式。资源沿用统一安装机制。保留焦点、错误状态、对比度、缩放和 reduced-motion。验证主题安装、热切换、卸载与冷开。
 
-图标使用 `--rf-icon-size`（默认18px）、`--rf-icon-color`（默认inherit）与 `--rf-icon-stroke-width`（默认1.25）；颜色随按钮/文字状态继承。粗细按24×24画布定义，未启用 non-scaling stroke。商标为填充路径，外置图标包的描边由其SVG源码控制。稳定名称及调用见 [图标 SDK](UI.md#统一图标)。
+图标使用 `--rf-icon-size`（默认18px）、`--rf-icon-color`（默认inherit）与 `--rf-icon-stroke-width`（默认1.25）；颜色随按钮/文字状态继承。粗细按24×24画布定义，未启用 non-scaling stroke。商标为填充路径，主题自带图标的描边由其SVG源码控制。稳定名称及调用见 [图标 SDK](UI.md#统一图标)。
 
 图标列表使用 `--rf-resource-icon-size`（默认48px）作为中等图标基准；小/大图标按2/3和4/3缩放，网格宽高与间距从它和既有字体/间距变量派生。系统位图按实际 CSS 尺寸与设备像素比请求。扩展卡片使用 `--rf-extension-icon-box-size`（40px）与 `--rf-extension-icon-size`（22px），位图在图标框内按比例缩放。
 

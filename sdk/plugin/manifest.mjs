@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import {displayPaths} from './display.mjs';
 export const manifestDirectory = 'manifest';
 const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-rc\.([1-9][0-9]{0,8}))?$/;
 
@@ -41,13 +42,6 @@ function declarationKeys(items = [], field) {
 }
 
 const validKey = key => typeof key === 'string' && key.length <= 128 && /^[a-z][a-z0-9]*([._-][a-z0-9]+)*$/.test(key);
-
-function checkAppIconPath(name) {
-  if (typeof name !== 'string' || name.length > 240 || !/^[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_-]+)*\.(webp|png|svg)$/.test(name) ||
-      name.split('/').some(part => !part || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))) {
-    throw new Error('plugin.json: invalid appIcon path');
-  }
-}
 
 export function checkAppIconResource(manifest, files) {
   if (manifest.appIcon === undefined) return;
@@ -222,10 +216,7 @@ function checkReferences(manifest) {
 
 export async function readPluginManifest(root) {
   const manifest = await readObject(join(root, 'plugin.json'));
-  if (Object.hasOwn(manifest, 'appIcon')) {
-    if (manifest.runtime === 'static') throw new Error('plugin.json: appIcon is for plugins only');
-    checkAppIconPath(manifest.appIcon);
-  }
+  displayPaths(manifest);
   if (manifest.format !== 1 || Object.hasOwn(manifest, 'sdk')) throw new Error('plugin.json: expected format 1 without sdk');
   if (!['ecmascript', 'none'].includes(manifest.runtime)) throw new Error('plugin.json: expected a plugin runtime');
   if (typeof manifest.minAppVersion !== 'string' || versionPattern.exec(manifest.minAppVersion)?.[0] !== manifest.minAppVersion) {
@@ -235,7 +226,7 @@ export async function readPluginManifest(root) {
     throw new Error('plugin.json: expected a positive integer dataSchemaVersion');
   }
   const fields = new Set(['format', 'minAppVersion', 'dataSchemaVersion', 'requiredFeatures', 'key', 'version', 'name',
-    'description', 'runtime', 'entry', 'appIcon', 'environments', 'files', ...Object.keys(defaults), ...Object.values(sections).flat()]);
+    'description', 'runtime', 'entry', 'appIcon', 'url', 'author', 'readme', 'preview', 'environments', 'files', ...Object.keys(defaults), ...Object.values(sections).flat()]);
   for (const field of Object.keys(manifest)) {
     if (!fields.has(field)) throw new Error(`plugin.json: unexpected field "${field}"`);
   }

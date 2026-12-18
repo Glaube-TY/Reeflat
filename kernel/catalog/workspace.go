@@ -36,65 +36,17 @@ func (h *Host) workspaceDefinitions() []broker.Definition {
 					selection.ActiveWorkspaceID = nil
 				}
 			}
-			icons, err := h.root.ReadIconSettings(ctx, h.device)
-			if err != nil {
-				return nil, err
-			}
 			return struct {
-				Icons storage.IconSettings `json:"icons"`
 				storage.Workbench
 				storage.WorkspaceSelection
 				Context string `json:"context"`
-			}{icons, workbench, selection, h.catalogContext}, nil
+			}{workbench, selection, h.catalogContext}, nil
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.workspaces.panels", DomainOperationKey: "read",
 			Agent:        &contract.AgentOperationPolicy{Safety: "read"},
 			Description:  "List panel references for an authorized plugin operation that takes a panel. Pass an item as panel. Use nextOffset to continue. A panel reference does not grant folder access.",
 			InputSchema:  json.RawMessage(`{"type":"object","properties":{"pluginKey":{"type":"string"},"operation":{"type":"string","description":"Operation key from the plugin catalog, for example browse."},"offset":{"type":"integer","minimum":0}},"required":["pluginKey","operation"],"additionalProperties":false}`),
 			OutputSchema: json.RawMessage(`{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false}},"nextOffset":{"type":["integer","null"]}},"required":["items","nextOffset"]}`)}, Call: h.workspacePanelReferences},
-		{Descriptor: broker.Descriptor{OperationID: "platform.workspaces.icons", DomainOperationKey: "write",
-			Description: "Select an installed icon pack using workspace context and icon settings state.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"context":{"type":"string"},"key":{"type":"string"},"state":{"type":"string"}},"required":["context","key","state"],"additionalProperties":false}`)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-			var request struct {
-				Context string `json:"context"`
-				Key     string `json:"key"`
-				State   string `json:"state"`
-			}
-			if contract.Decode(input, &request) != nil {
-				return nil, errors.New("invalid_argument")
-			}
-			h.mutation.Lock()
-			defer h.mutation.Unlock()
-			if err := h.write(ctx); err != nil {
-				return nil, err
-			}
-			if request.Context != h.catalogContext {
-				return nil, storage.ErrConflict
-			}
-			if request.Key != "reeflat-default" {
-				record, err := h.selected(ctx, request.Key)
-				if err != nil {
-					return nil, err
-				}
-				if record == nil || !record.Installed() || !record.Enabled() {
-					return nil, storage.ErrConflict
-				}
-				declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
-				if err != nil {
-					return nil, err
-				}
-				if declaration.ExtensionKind() != "icons" {
-					return nil, errors.New("invalid_argument")
-				}
-				h.mu.Lock()
-				binding := h.bindings[request.Key]
-				h.mu.Unlock()
-				if binding == nil || binding.current(ctx) != nil {
-					return nil, storage.ErrConflict
-				}
-			}
-			return h.root.SetIconSettings(ctx, h.device, request.Key, request.State)
-		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.workspaces.change", DomainOperationKey: "write",
 			Agent:       &contract.AgentOperationPolicy{Safety: contract.AgentHighImpact, Outcome: workspaceReceiptOperation},
 			Description: "Create, rename, reorder or remove workspaces and add, remove or clear their panels. Use the context and state from platform.workspaces.read.",

@@ -51,7 +51,14 @@ export interface PluginManifestMetadata {
   readonly dataSchemaVersion?:number;
   readonly requiredFeatures?:readonly ['sparse-records@1'];
   readonly retiredFields?:Readonly<Record<string, readonly string[]>>;
+  readonly version:string;
+  readonly name:Readonly<{zh:string;en:string}>;
+  readonly description?:Readonly<{zh:string;en:string}>;
+  readonly url?:string;
+  readonly author?:string;
+  readonly readme?:Readonly<{default:'README.md';zh?:string;en?:string}>;
   readonly appIcon?:string;
+  readonly preview?:string;
 }
 export type BentoSize = 'S' | 'W';
 export interface ViewDeclaration {
