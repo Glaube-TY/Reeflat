@@ -23,9 +23,11 @@ Web 构建生成界面、表情和本机 API 文档。Go 内核嵌入平台声�
 
 先完全退出应用。Windows 也需退出托盘。以下参数在冷启动时生效。
 
-- Windows 开发包用 `build/windows-dev/ReeflatDev.exe --safe-mode`。可同时指定 `--workspace <绝对目录>`。
+- Windows 开发包用 `build/windows-dev/ReeflatDev.exe --safe-mode`。可同时指定 `--workspace <绝对目录>`。冷启动时按住 `Shift` 可选择普通重启、安全模式重启或关闭。托盘唤醒和 `--silent` 静默启动不显示启动窗。
 - Android 向主活动传入布尔值 `safe-mode`。例如 `adb shell am start -n app.reeflat.mobile/.MainActivity --ez safe-mode true`。
 - Docker 参见[容器救援](DOCKER.md#扩展信任与安全模式)。
+
+安全模式在重启后生效。同一宿主的所有空间共用本机模式。内置模块正常加载，外观使用官方默认值。第三方面板暂时显示占位，布局保持不变。
 
 进入安全模式后，打开扩展设置。停用或卸载故障包，再退出安全模式。进入和退出都保留本机信任及共享启用选择。手动停用和卸载会同步。事故抑制只针对本机的可疑扩展及其包摘要。
 

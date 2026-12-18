@@ -10,7 +10,7 @@ type Locale='zh'|'en';
 type Entry={route:string;title:{zh:string;en:string};iconKey:string;moduleKey:string;viewKey:string;row:PluginRow};
 type Source=SearchSource&{name:string;enabled:boolean;defaultEnabled:boolean;body:boolean};
 type Props={
- locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;covered:boolean;paused:boolean;
+ locale:Locale;entries:Entry[];favorites:string[];records:PluginRow[];visible:boolean;covered:boolean;
  onBack:()=>void;onEntry:(route:string)=>Promise<void>;onResult:(route:SearchRoute)=>Promise<void>;
  onExtensions:()=>void;refresh:()=>Promise<void>;
 };
@@ -36,13 +36,13 @@ function highlight(label:string,term:string){
  return <>{label.slice(0,index)}<mark>{label.slice(index,index+term.length)}</mark>{label.slice(index+term.length)}</>;
 }
 
-export function MobileSearch({locale,entries,favorites,records,visible,covered,paused,onBack,onEntry,onResult,onExtensions,refresh}:Props){
+export function MobileSearch({locale,entries,favorites,records,visible,covered,onBack,onEntry,onResult,onExtensions,refresh}:Props){
  const input=useRef<HTMLInputElement>(null),scroll=useRef<HTMLDivElement>(null);
  const [text,setText]=useState(''),[composing,setComposing]=useState(false);
  const [groups,setGroups]=useState(new Map<SearchSource,SearchGroup>());
  const [pending,setPending]=useState(false),[error,setError]=useState(false);
  const batch=useRef<ReturnType<typeof searchBatch>>(undefined);
- const signature=JSON.stringify(paused?[]:catalog(records,locale));
+ const signature=JSON.stringify(catalog(records,locale));
  const sources=useMemo(()=>JSON.parse(signature) as Source[],[signature]);
  const query=text.trim();
  const rows=entries.map(entry=>{
@@ -164,7 +164,7 @@ export function MobileSearch({locale,entries,favorites,records,visible,covered,p
      </section>;
     })}
     {noMatches&&entries.length>0&&<p role="status">{translate(locale,'search.noMatches')}</p>}
-    {!entries.length&&<p role="status">{translate(locale,paused?'search.safe':'search.empty')}</p>}
+    {!entries.length&&<p role="status">{translate(locale,'search.empty')}</p>}
     {!entries.length&&<button type="button" data-rf-variant="text" onClick={onExtensions}>{translate(locale,'workbench.mobileExtensions')}</button>}
     {!query&&optional.length>0&&<section>
      <h2>{translate(locale,'search.sources')}</h2>

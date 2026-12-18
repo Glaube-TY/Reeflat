@@ -310,6 +310,9 @@ impl Sidecar {
             stdout,
             mut stderr,
         } = windows_child::spawn(executable, arguments)?;
+        if !arguments.contains(&OsStr::new("--system-worker")) {
+            crate::supervisor::report(&format!("child {}", child.id()));
+        }
         let (write, frames) = sync_channel::<Vec<u8>>(2 * CALL_LIMIT + 1);
         let (native, calls) = mpsc::channel(32);
         let state = Arc::new(PipeState {
@@ -523,14 +526,26 @@ impl Sidecar {
             "platform.storage.describe" | "platform.backup.recover" => 900,
             "platform.workspaces.read"
             | "platform.backup.snapshots"
-            | "platform.safety.heartbeat"
-            | "platform.safety.change" => 60,
+            | "platform.safety.heartbeat" => 60,
             _ => 15,
         };
         match timeout(Duration::from_secs(duration), response).await {
             Ok(Ok(reply)) => reply,
             _ => failure(&waiting.id, "unknown"),
         }
+    }
+
+    pub async fn background(&self) {
+        let id = Uuid::new_v4().to_string();
+        let frame = json!({"format":1,"id":id,"nativeUpdate":"background","target":""});
+        let _ = self
+            .exchange(id, frame, FRAME_LIMIT, "background", None)
+            .await;
+        let _ = self.invoke("native.desktop.background", json!({})).await;
+    }
+
+    pub fn exited(&self) -> bool {
+        self.child.wait(Duration::ZERO).unwrap_or(true)
     }
 
     pub fn stop_accepting(&self) {

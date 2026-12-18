@@ -30,6 +30,7 @@ type Host struct {
 	agent             *agent.Service
 	backend           string
 	safety            *launchSafety
+	startup           startupTask
 	settings          extensionSettings
 	trusted           atomic.Bool
 	loadBuiltins      func() []*contract.PackageEnvelope
@@ -109,6 +110,7 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 	h.directory.UpdateGate = &root.UpdateGate
 	h.searchKey = rand.Text()
 	h.safety = launchSafetyFrom(ctx)
+	h.startupStage("kernel", 0, "")
 	h.settings, _ = ctx.Value(extensionSettingsKey{}).(extensionSettings)
 	if status, err := h.trustPreference(ctx, "", ""); err == nil {
 		h.trusted.Store(status.Value == "trusted")

@@ -23,6 +23,7 @@ import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     boolean safeMode;
+    StartupView startup;
     private static final int SAFE_INSETS = WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout();
     private String safeArea = "";
     private PackageInfo webViewPackage;
@@ -63,18 +64,30 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void setContentView(int layoutResource) {
-        if (webViewSupported) super.setContentView(layoutResource);
+        if (webViewSupported) {
+            try {
+                super.setContentView(layoutResource);
+            } catch (RuntimeException | LinkageError failure) {
+                webViewSupported = false;
+            }
+        }
     }
 
     @Override
     protected void load() {
-        if (webViewSupported) super.load();
+        if (webViewSupported) {
+            try {
+                super.load();
+            } catch (RuntimeException | LinkageError failure) {
+                webViewSupported = false;
+            }
+        }
     }
 
     @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (!webViewSupported) showWebViewUpdate();
+        if (!webViewSupported && !startup.visible()) showWebViewUpdate();
     }
 
     private void showWebViewUpdate() {
@@ -148,18 +161,49 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    @Override public void onStart() {
+        super.onStart();
+        startup.foreground(true);
+    }
+
+    @Override public void onStop() {
+        startup.foreground(false);
+        super.onStop();
+    }
+
+    @Override public void onDestroy() {
+        startup.finish();
+        super.onDestroy();
+    }
+
+    @Override protected void onRestoreInstanceState(Bundle state) {
+        if (bridge != null && !safeMode && !startup.restarting()) super.onRestoreInstanceState(state);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        startup = new StartupView(this);
+        boolean recovery = startup.begin();
         safeMode = getIntent().getBooleanExtra("safe-mode", false);
-        webViewPackage = WebViewCompat.getCurrentWebViewPackage(this);
-        webViewSupported = webViewPackage != null && WebViewGate.isSupported(webViewPackage.versionName);
+        try {
+            if (!recovery) webViewPackage = WebViewCompat.getCurrentWebViewPackage(this);
+        } catch (RuntimeException | LinkageError unavailable) {
+            webViewPackage = null;
+        }
+        boolean supported = webViewPackage != null && WebViewGate.isSupported(webViewPackage.versionName);
+        webViewSupported = supported;
         if (webViewSupported) registerPlugin(ReeflatPlugin.class);
-        super.onCreate(safeMode ? null : savedInstanceState);
-        if (!webViewSupported) {
+        super.onCreate(null);
+        if (!recovery && !supported) {
             showWebViewUpdate();
+            startup.finish();
             return;
         }
-        if (bridge == null) return;
+        startup.show();
+        if (recovery || !webViewSupported || bridge == null) {
+            startup.failure();
+            return;
+        }
         useEdgeToEdge();
         bridge.getWebView().setWebViewClient(new com.getcapacitor.BridgeWebViewClient(bridge) {
             @Override public void onPageCommitVisible(android.webkit.WebView view, String url) {
@@ -182,7 +226,8 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().getSettings().setAllowContentAccess(false);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                bridge.triggerJSEvent("reeflat-back", "window");
+                if (startup.visible()) startup.close();
+                else bridge.triggerJSEvent("reeflat-back", "window");
             }
         });
     }

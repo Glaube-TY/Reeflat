@@ -111,6 +111,47 @@ public class ReeflatPlugin extends Plugin {
         });
     }
 
+    @PluginMethod public void startupEvent(PluginCall call) {
+        MainActivity activity = (MainActivity) getActivity();
+        String action = call.getString("action", "");
+        String instance = call.getString("instance", "");
+        String attempt = call.getString("attempt", "");
+        activity.runOnUiThread(() -> {
+            if (closed || activity.isFinishing() || activity.isDestroyed()) {
+                call.reject("closed");
+                return;
+            }
+            if ("failed".equals(action)) {
+                activity.startup.failure();
+                call.resolve();
+                return;
+            }
+            Host host = lease.ready.isCompletedExceptionally() ? null : lease.ready.getNow(null);
+            String stage = host == null ? "" : host.startupStage(instance, attempt);
+            if (stage.isEmpty() || (!"stage".equals(action) && !"ready".equals(stage))) {
+                call.reject("stale_launch");
+                return;
+            }
+            switch (action) {
+                case "stage" -> activity.startup.loading(() -> host.startupStage(instance, attempt));
+                case "ready" -> activity.startup.ready();
+                case "restart", "safe" -> activity.startup.restart("safe".equals(action));
+                default -> { call.reject("invalid_argument"); return; }
+            }
+            call.resolve();
+        });
+    }
+
+    java.util.concurrent.CompletableFuture<Boolean> retireForRestart() {
+        var current = lease;
+        if (current == null || coordinator.paused()) return java.util.concurrent.CompletableFuture.completedFuture(false);
+        cancelSearches();
+        return current.ready.handle((host, failure) -> {
+            if (failure != null) return java.util.concurrent.CompletableFuture.completedFuture("FAILED".equals(current.state()));
+            return current.retireAndWait().thenApply(done -> done && coordinator.resumeAfterUpdate(true));
+        }).thenCompose(result -> result);
+    }
+
     @PluginMethod public void startupState(PluginCall call) {
         JSObject result = new JSObject();
         result.put("phase", lease.state());

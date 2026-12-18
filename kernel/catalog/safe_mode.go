@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type launchRecord struct {
 	Manual     bool            `json:"manual,omitempty"`
 	Automatic  bool            `json:"automatic,omitempty"`
 	Background bool            `json:"background,omitempty"`
+	Network    bool            `json:"network,omitempty"`
 	TimedOut   bool            `json:"timedOut,omitempty"`
 }
 
@@ -68,13 +70,26 @@ func WithLaunchSafety(ctx context.Context, directory string, root *storage.Root,
 	key := platform.Backend(ctx) + "\x00" + root.SpaceID() + "\x00" + root.DeviceID() + "\x00" + root.Path()
 	path := filepath.Join(directory, fmt.Sprintf(".reeflat-startup-%x.json", sha256.Sum256([]byte(key))))
 	safety := beginLaunch(path)
-	if forceSafeMode {
-		safety.mu.Lock()
-		safety.forced = platform.Backend(ctx) == "docker"
-		safety.record.Manual = true
-		safety.save()
-		safety.mu.Unlock()
+	marker := filepath.Join(directory, ".reeflat-safe-mode")
+	_, markerErr := os.Lstat(marker)
+	safety.mu.Lock()
+	safety.forced = forceSafeMode && platform.Backend(ctx) == "docker"
+	safety.record.Manual = forceSafeMode || !errors.Is(markerErr, os.ErrNotExist)
+	if safety.record.Manual || safety.record.Automatic {
+		if errors.Is(markerErr, os.ErrNotExist) {
+			file, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err == nil {
+				err = errors.Join(file.Sync(), file.Close())
+			}
+			if err != nil && !errors.Is(err, os.ErrExist) {
+				safety.writeError = err
+			}
+		}
+		if safety.writeError == nil {
+			safety.save()
+		}
 	}
+	safety.mu.Unlock()
 	return context.WithValue(ctx, launchContextKey{}, safety)
 }
 
@@ -85,11 +100,13 @@ func beginLaunch(path string) *launchSafety {
 		*record = launchRecord{Automatic: true}
 		s.writeError = err
 	}
-	if record.Background {
+	record.Automatic = s.writeError != nil
+	record.Manual = false
+	if record.Background || record.Network {
 		record.Failures = 0
 	} else if record.Startup || record.Activation != nil {
 		record.Failures = min(2, record.Failures+1)
-		if mark := record.Activation; mark != nil && mark.Key != "" {
+		if mark := record.Activation; mark != nil && mark.Key != "" && !slices.Contains(builtinKeys, mark.Key) {
 			record.Suspect = mark
 		}
 	}
@@ -100,6 +117,7 @@ func beginLaunch(path string) *launchSafety {
 		record.Automatic = true
 		return s
 	}
+	record.Network = false
 	record.Instance = instance
 	record.Background = false
 	record.Startup = true
@@ -107,6 +125,9 @@ func beginLaunch(path string) *launchSafety {
 	record.TimedOut = false
 	if s.writeError == nil {
 		s.save()
+		if s.writeError != nil {
+			record.Automatic = true
+		}
 	}
 	s.watch()
 	return s
@@ -142,9 +163,15 @@ func (s *launchSafety) save() {
 		return
 	}
 	s.writeError = s.persist()
-	if s.writeError != nil {
-		s.record.Automatic = true
+}
+
+func (h *Host) activationWritable() bool {
+	if h.safety == nil {
+		return true
 	}
+	h.safety.mu.Lock()
+	defer h.safety.mu.Unlock()
+	return h.safety.writeError == nil && !h.safety.closed
 }
 
 func (s *launchSafety) persist() error {
@@ -254,7 +281,6 @@ func (h *Host) TrackActivation(key, digest, stage string) func() {
 	attempt, err := contract.NewID()
 	if err != nil {
 		s.writeError = err
-		s.record.Automatic = true
 		return func() {}
 	}
 	s.inFlight++

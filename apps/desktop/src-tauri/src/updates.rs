@@ -70,7 +70,7 @@ struct Pending {
 pub struct Updates {
     pending: Mutex<Option<Pending>>,
     control: transfer::Control,
-    draining: AtomicBool,
+    pub(crate) draining: AtomicBool,
     pub(crate) restart_required: AtomicBool,
     diagnostic: std::sync::Mutex<Value>,
     state: std::sync::Mutex<Value>,
@@ -222,7 +222,7 @@ pub async fn dispatch(
     if action == "update.snapshot" && !updates.snapshot().is_null() {
         return accepted(updates.snapshot());
     }
-    if updates.restart_required.load(Ordering::Acquire) {
+    if updates.draining() {
         return rejected("update_shutdown_failed");
     }
     let Ok(mut pending) = updates.pending.try_lock() else {
@@ -521,7 +521,9 @@ async fn perform(
         Ok(args) => args,
         Err(code) => return rejected(code),
     };
-    host.updates.draining.store(true, Ordering::Release);
+    if host.updates.draining.swap(true, Ordering::AcqRel) {
+        return rejected("busy");
+    }
     let outcome = async {
         let mut windows = UpdateWindows::prepare(app, host, &update.update.version).await?;
         windows.shutdown(host).await?;

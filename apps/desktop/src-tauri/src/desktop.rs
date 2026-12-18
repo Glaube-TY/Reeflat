@@ -389,18 +389,15 @@ pub async fn dispatch(
                 rejected("capability_unavailable")
             }
         }
-        "lifecycle.ready" => {
-            if window.is_visible().ok() == Some(false) {
-                let _ = window.show();
-                let _ = window.set_focus();
-                tray::trace(&host.installation, "workbench.visible", None);
-            }
+        "lifecycle.picker"
+            if scope.root.as_os_str().is_empty()
+                || scope.startup_error.is_some()
+                || scope.kernel.workspace_error().is_some() =>
+        {
+            crate::startup::reveal(&host, &window);
             accepted(Value::Null)
         }
-        "lifecycle.interactive" => {
-            tray::interactive(&host, &scope);
-            accepted(Value::Null)
-        }
+        "lifecycle.startup" => crate::startup::event(&host, &scope, &window, &input).await,
         "lifecycle.closed" => tray::finish(&host, &scope, &window, &input).await,
         "dialogs.confirm" => {
             let (Some(id), Some(confirmed)) = (input["id"].as_str(), input["confirmed"].as_bool())

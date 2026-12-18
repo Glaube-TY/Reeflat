@@ -191,6 +191,13 @@ func (h *Host) SetBackground(background bool) {
 	}
 }
 
+func (h *Host) StartupStage(instance, attempt string) string {
+	if active := h.active.Load(); active != nil && active.CheckStartup(instance, attempt) == nil {
+		return active.StartupSnapshot().Stage
+	}
+	return ""
+}
+
 func (h *Host) ServiceReady() {
 	if active := h.active.Load(); active != nil && h.backend == "docker" {
 		go active.MonitorService(h.life)

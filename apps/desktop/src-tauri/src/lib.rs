@@ -2,6 +2,8 @@ mod desktop;
 mod loopback;
 mod native;
 mod sidecar;
+mod startup;
+mod supervisor;
 mod tray;
 mod updates;
 mod views;
@@ -75,6 +77,7 @@ impl Installation {
 struct Launch {
     workspace: Option<PathBuf>,
     choose: bool,
+    silent: bool,
     trace: bool,
     safe_mode: bool,
 }
@@ -95,6 +98,7 @@ impl Launch {
                 Some("--choose-workspace") => launch.choose = true,
                 Some("--trace-lifecycle") => launch.trace = true,
                 Some("--safe-mode") => launch.safe_mode = true,
+                Some("--silent") => launch.silent = true,
                 Some("-Embedding") => (),
                 _ => return Err("invalid Reeflat launch option".into()),
             }
@@ -680,8 +684,8 @@ async fn host_call(
                 | "window.state"
                 | "window.action"
                 | "window.drag"
-                | "lifecycle.ready"
-                | "lifecycle.interactive"
+                | "lifecycle.picker"
+                | "lifecycle.startup"
         )
     {
         return Ok(rejected("forbidden"));
@@ -787,7 +791,11 @@ fn run_desktop() -> Result<(), Failure> {
     IDENTITY
         .set(identifier.clone())
         .map_err(|_| "desktop identity already set")?;
-    let installation = Installation::read(launch.trace, launch.safe_mode)?;
+    let mut installation = Installation::read(launch.trace, launch.safe_mode)?;
+    if supervisor::dispatch(&launch, &installation.profile)? {
+        return Ok(());
+    }
+    installation.safe_mode |= installation.profile.join(".reeflat-safe-mode").exists();
     tray::trace(&installation, "host.started", None);
     let executable = env::current_exe()?.with_file_name("reeflat-kernel.exe");
     native::set_identity();
@@ -799,6 +807,10 @@ fn run_desktop() -> Result<(), Failure> {
         .register_asynchronous_uri_scheme_protocol("reeflat-view", view_resource)
         .invoke_handler(tauri::generate_handler![host_call, host_events])
         .setup(move |app| {
+            if !supervisor::guarded() {
+                return Err("startup already in progress".into());
+            }
+            supervisor::report("index");
             let index = Sidecar::spawn(
                 &executable,
                 &[
@@ -823,6 +835,7 @@ fn run_desktop() -> Result<(), Failure> {
             );
             updates::cleanup(&host.installation.profile);
             app.manage(host.clone());
+            startup::monitor(app.handle(), &host);
             let (startup, policy, target) = tauri::async_runtime::block_on(async {
                 let startup = desktop::Startup::read(&host.index);
                 let policy = host
@@ -855,6 +868,7 @@ fn run_desktop() -> Result<(), Failure> {
                 }
             }
             tray::trace(&host.installation, "host.index_ready", None);
+            supervisor::report("space");
             let opened = target.map(|root| host.open(app.handle(), root, None, &startup));
             match opened {
                 Some(Ok(_)) => (),

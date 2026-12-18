@@ -13,6 +13,7 @@ import (
 )
 
 type safetyStatus struct {
+	StartupSnapshot
 	Trusted    bool   `json:"trusted"`
 	Context    string `json:"context"`
 	SafeMode   bool   `json:"safeMode"`
@@ -27,26 +28,35 @@ type safetyStatus struct {
 func (h *Host) safetyStatus() safetyStatus {
 	s := h.safety
 	if s == nil {
-		return safetyStatus{Context: h.catalogContext, Trusted: h.trusted.Load()}
+		return safetyStatus{StartupSnapshot: h.StartupSnapshot(), Context: h.catalogContext, Trusted: h.trusted.Load()}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record := s.record
 	return safetyStatus{
-		Context: record.Instance, Trusted: h.trusted.Load(), Forced: s.forced, SafeMode: record.Manual || record.Automatic, Automatic: record.Automatic,
+		StartupSnapshot: h.StartupSnapshot(), Context: record.Instance, Trusted: h.trusted.Load(), Forced: s.forced, SafeMode: record.Manual || record.Automatic, Automatic: record.Automatic,
 		Failures: record.Failures, Starting: record.Startup, Activating: record.Activation != nil, TimedOut: record.TimedOut,
 	}
 }
 
-func (h *Host) shellReady(ctx context.Context, instance string) error {
+func (h *Host) shellReady(ctx context.Context, instance string) (result error) {
 	s := h.safety
 	s.transition.Lock()
 	defer s.transition.Unlock()
 	s.mu.Lock()
-	if s.closed || s.mounted || s.record.Instance != instance {
+	if s.closed || s.record.Instance != instance || h.StartupSnapshot().Stage == "failed" {
+		s.mu.Unlock()
+		return storage.ErrConflict
+	}
+	if s.mounted {
 		s.mu.Unlock()
 		return nil
 	}
+	defer func() {
+		if result != nil {
+			h.startupStage("failed", 0, "startup")
+		}
+	}()
 	s.record.Startup = false
 	s.record.Activation = &activationMark{Attempt: instance, Stage: "mount"}
 	s.save()
@@ -57,6 +67,11 @@ func (h *Host) shellReady(ctx context.Context, instance string) error {
 	}
 	if h.coldPending.Load() {
 		if !h.SafeMode() {
+			h.startupStage("sync", 3, "")
+			s.mu.Lock()
+			s.record.Network = true
+			s.save()
+			s.mu.Unlock()
 			log.Print("cold stage=import status=start")
 			if err := h.initializeCold(ctx); err != nil {
 				log.Print("cold stage=import status=failed")
@@ -76,63 +91,13 @@ func (h *Host) shellReady(ctx context.Context, instance string) error {
 		s.mu.Unlock()
 		return storage.ErrConflict
 	}
+	s.record.Network = false
 	s.mounted = true
 	s.record.Activation = &activationMark{Attempt: instance, Stage: "restore"}
 	s.save()
 	s.watch()
 	s.mu.Unlock()
-	if h.SafeMode() && h.activated.Load() {
-		return h.restartExtensions(ctx, true)
-	}
-	return nil
-}
-
-func (h *Host) changeSafety(ctx context.Context, instance string, safe bool) error {
-	s := h.safety
-	if s == nil {
-		return storage.ErrForbidden
-	}
-	s.transition.Lock()
-	defer s.transition.Unlock()
-	if err := h.write(ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.closed || s.record.Instance != instance {
-		s.mu.Unlock()
-		return storage.ErrConflict
-	}
-	if s.forced && !safe {
-		s.mu.Unlock()
-		return storage.ErrForbidden
-	}
-	if (s.record.Manual || s.record.Automatic) == safe {
-		s.mu.Unlock()
-		return nil
-	}
-	next, err := contract.NewID()
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	previous := s.record
-	s.record = launchRecord{Instance: next, Manual: safe, Startup: true, Background: previous.Background, Suspect: previous.Suspect}
-	if err := s.persist(); err != nil {
-		s.record = previous
-		s.mu.Unlock()
-		return err
-	}
-	s.writeError = nil
-	s.mounted = false
-	s.watch()
-	s.mu.Unlock()
-	if err := h.restartExtensions(ctx, safe); err != nil {
-		s.mu.Lock()
-		s.record.Automatic = true
-		s.save()
-		s.mu.Unlock()
-		return err
-	}
+	h.startupStage("ready", 4, "")
 	return nil
 }
 
@@ -154,39 +119,28 @@ func (h *Host) safetyDefinitions() []broker.Definition {
 			Descriptor: broker.Descriptor{OperationID: "platform.safety.heartbeat", DomainOperationKey: "write", Available: h.snapshotAccess},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 				var request struct {
-					Context string `json:"context"`
-					Stage   string `json:"stage"`
+					Instance string `json:"instance"`
+					Attempt  string `json:"attempt"`
+					Stage    string `json:"stage"`
 				}
-				if contract.Decode(input, &request) != nil || request.Context == "" || request.Stage != "shell" && request.Stage != "active" {
+				if contract.Decode(input, &request) != nil || request.Instance == "" || request.Attempt == "" || request.Stage != "shell" && request.Stage != "active" {
 					return nil, errors.New("invalid_argument")
 				}
 				if err := h.current(ctx); err != nil {
 					return nil, err
 				}
-				if h.safety != nil && request.Context == h.safetyStatus().Context {
+				if err := h.CheckStartup(request.Instance, request.Attempt); err != nil {
+					return nil, err
+				}
+				if h.safety != nil && h.backend != "docker" {
 					if request.Stage == "shell" {
-						if err := h.shellReady(ctx, request.Context); err != nil {
+						h.SetLaunchBackground(false)
+						if err := h.shellReady(ctx, request.Instance); err != nil {
 							return nil, err
 						}
-					} else if h.backend != "docker" {
+					} else {
 						h.safety.pulse(time.Now())
 					}
-				}
-				return h.safetyStatus(), nil
-			},
-		},
-		{
-			Descriptor: broker.Descriptor{OperationID: "platform.safety.change", DomainOperationKey: "write", Available: h.snapshotAccess},
-			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
-				var request struct {
-					Context  string `json:"context"`
-					SafeMode *bool  `json:"safeMode"`
-				}
-				if contract.Decode(input, &request) != nil || request.Context == "" || request.SafeMode == nil {
-					return nil, errors.New("invalid_argument")
-				}
-				if err := h.changeSafety(ctx, request.Context, *request.SafeMode); err != nil {
-					return nil, err
 				}
 				return h.safetyStatus(), nil
 			},
@@ -207,7 +161,7 @@ func (h *Host) StartHeadless(ctx context.Context) error {
 
 func (h *Host) serviceHeartbeat(ctx context.Context) {
 	status := h.safetyStatus()
-	if !status.Starting && !status.Activating {
+	if status.Stage == "failed" || !status.Starting && !status.Activating {
 		return
 	}
 	if err := h.shellReady(ctx, status.Context); err != nil {

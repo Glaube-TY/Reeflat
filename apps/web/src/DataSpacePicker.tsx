@@ -5,9 +5,11 @@ import {workspaceErrorMessage,type DataSpaceState} from './native';
 import {DialogHost} from './DialogHost';
 import {languageOptions, setLanguage, useLanguage, useLanguagePreference} from './language';
 import './data-spaces.css';
+import {tauriCall,tauriHost} from './tauri-host';
 
 function Folder(){return <Icon name="reeflat-files" size={24}/>;}
 export default function DataSpacePicker({state,onOpened,onReload}:{state:DataSpaceState;onOpened:()=>Promise<void>;onReload:()=>Promise<void>}){
+ useEffect(()=>{if(tauriHost)void tauriCall('lifecycle.picker');},[]);
  const locale=useLanguage(),preference=useLanguagePreference(),[busy,setBusy]=useState(false),[error,setError]=useState(state.error??'');
  const heading=useRef<HTMLHeadingElement>(null),inFlight=useRef(false),zh=locale==='zh';
  useEffect(()=>{heading.current?.focus();},[]);

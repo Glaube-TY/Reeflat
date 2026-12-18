@@ -58,7 +58,7 @@ func (h *Host) inactiveAppIcon(ctx context.Context, target configurationTarget, 
 		if err := h.current(ctx); err != nil {
 			return nil, err
 		}
-		if !h.activated.Load() || h.SafeMode() || h.extensionBlocked(target.Key) {
+		if !h.activated.Load() || h.extensionBlocked(target.Key) {
 			return nil, storage.ErrForbidden
 		}
 		record, err := h.selected(ctx, target.Key)

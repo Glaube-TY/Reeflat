@@ -44,6 +44,8 @@ import {ExtensionSettings} from './ExtensionSettings';
 import {GettingStartedNavigation,PanelDetailNavigation,PanelErrorBoundary,PluginPanel,readPanelCreation,readPanelDetail,type GettingStartedAction,viewIdentity,viewSelector,type ViewEntry,type PanelEntry} from './PluginManager';
 import {defaultTheme,Icon,useAppearance} from './appearance';
 import {ViewPresentationContext} from './view-presentation';
+import {startupEvent,startupFailed} from './startup-host';
+import {extensionsSettled} from './extension-loading';
 import {restoreTauriPresentation,tauriHost,tauriWorkbenchReady} from './tauri-host';
 import './fonts.css';
 import '../../../themes/kestrel-web/theme.css';
@@ -186,18 +188,6 @@ function App({space}:{space?:DataSpaceState}) {
   return()=>{active=false;clearTimeout(timer);clearTimeout(slow);};
  },[startupAttempt,recovering,workbench]);
  useLayoutEffect(()=>{const node=shell.current;if(!node)return;const observer=new ResizeObserver(([entry])=>setCompact(entry.contentRect.width<=600));observer.observe(node);return()=>observer.disconnect();},[!!workbench,recovering]);
- useEffect(()=>{
-  if(recovering||!workbench)return;
-  const frame=requestAnimationFrame(()=>{
-   if(tauriHost&&board.current&&!restoredTauriPresentation.current){
-    restoredTauriPresentation.current=true;
-    restoreTauriPresentation(board.current,setSelectedPanel);
-   }
-   performance.mark('reeflat:workbench-rendered');
-   if(tauriHost)tauriWorkbenchReady(()=>board.current?{panel:tauriPanel.current||null,x:board.current.scrollLeft,y:board.current.scrollTop}:undefined);
-  });
-  return()=>cancelAnimationFrame(frame);
- },[recovering,workbench?.context]);
  useEffect(()=>{if(workbench&&!recovering)return observeUpdates();},[!!workbench,recovering]);
  const [error,setError]=useState(''),[busy,setBusy]=useState(false),[name,setName]=useState(''),[editing,setEditing]=useState<'create'|'rename'|'remove'>();
  // shortcut: device-local selection/layout intents still need M6 recovery; Shared requests are retained by Go.
@@ -263,6 +253,27 @@ function App({space}:{space?:DataSpaceState}) {
  const themeKey=safeMode?defaultTheme:workbench?.preferences.globalThemeKey??defaultTheme;
  const {mode:appearanceMode,effectiveMode}=useAppearanceMode();
  const appearance=useAppearance(records,themeKey,safeMode?defaultTheme:workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
+ const announced=useRef('');
+ useEffect(()=>{
+  if(!recovering&&!workbench&&error)startupFailed();
+ },[recovering,!!workbench,error]);
+ useEffect(()=>{
+  const state=extensions.safety;
+  if(recovering||!workbench||!extensions.ready||!state||state.stage!=='ready'||announced.current===state.instance||appearance.loading||appearance.iconsLoading)return;
+  const reveal=()=>{
+   if(!extensionsSettled()){timer=setTimeout(reveal,50);return;}
+   if(tauriHost&&board.current&&!restoredTauriPresentation.current){
+    restoredTauriPresentation.current=true;
+    restoreTauriPresentation(board.current,setSelectedPanel);
+   }
+   performance.mark('reeflat:workbench-rendered');
+   if(tauriHost)tauriWorkbenchReady(()=>board.current?{panel:tauriPanel.current||null,x:board.current.scrollLeft,y:board.current.scrollTop}:undefined);
+   announced.current=state.instance;
+   void startupEvent('ready',state).catch(startupFailed);
+  };
+  let timer=setTimeout(reveal,0);
+  return()=>clearTimeout(timer);
+ },[recovering,workbench?.context,extensions.ready,extensions.safety,appearance.loading,appearance.iconsLoading]);
  const accept=useCallback((value:Workbench)=>{
   const previous=workbenchRef.current;
   if(previous&&previous.context!==value.context)clearPluginAppIconCache();
@@ -876,7 +887,7 @@ function App({space}:{space?:DataSpaceState}) {
  const assistantRequest=useCallback(<Result,>(operation:string,input:Record<string,unknown>={})=>nativeInvoke<Result>('platform.agent.'+operation,input),[]);
  const updateAssistantBadge=useCallback(()=>{void assistantRequest<{transport?:string}[]>('confirmations.list').then(plans=>setAssistantPending(plans.filter(plan=>!plan.transport).length)).catch(()=>{});},[assistantRequest]);
  const assistant=records.find(row=>row.key==='assistant'&&row.enabled&&row.registered&&row.available!==false);
- const assistantReady=!!assistant&&!safeMode;
+ const assistantReady=!!assistant;
  useEffect(()=>{if(assistantReady)updateAssistantBadge();},[assistantReady,updateAssistantBadge]);
  useEffect(()=>{
   if(!assistantHandoff||modalOpen||busy||!assistantReady)return;
@@ -929,7 +940,7 @@ function App({space}:{space?:DataSpaceState}) {
  const assistantBoundary={row:assistant,label:translate(zh,'workbench.unableToLoadThePanel'),retry:translate(zh,'workbench.retry')};
  const assistantDrawer=assistantReady&&<PanelErrorBoundary {...assistantBoundary} id="assistant-drawer"><AgentDrawer locale={locale} control={agentDrawer} attachment={agentAttachment} count={assistantPending} hidden={mobileShell} disabled={modalOpen||settings}/></PanelErrorBoundary>;
  const openExtensions=()=>{setSettingsTab('extensions');setSettings(true);};
- const safetyAction=<button type="button" data-rf-action={safeMode?'exit-safe-mode':'enter-safe-mode'} data-rf-variant="text" disabled={busy||extensions.changing||!extensions.safety||extensions.safety.forced} onClick={()=>void extensions.change()}>{translate(locale,safeMode?'extension.exit':'extension.enter')}</button>;
+ const safetyAction=<button type="button" data-rf-action={safeMode?'exit-safe-mode':'enter-safe-mode'} data-rf-variant="text" disabled={busy||extensions.changing||!extensions.safety} onClick={()=>void extensions.change()}>{translate(locale,safeMode?'extension.exit':'extension.enter')}</button>;
  const safetyBanner=safeMode?<section data-rf-part="safe-mode" role="status">
   <strong>{translate(locale,'extension.safeMode')}</strong>
   <span>{translate(locale,extensions.safety?.forced?'extension.forced':extensions.safety?.automatic?'extension.automatic':'extension.manual')}</span>
@@ -1033,7 +1044,7 @@ function App({space}:{space?:DataSpaceState}) {
    await showPanelDetail(mobilePrimary(route.moduleKey,route.viewKey),route.detail.operationKey,{id:route.detail.entityId},!!route.focus);
   }
   finally{navigationBusy.current=false;}
- }} paused={safeMode} notifications={<NotificationCenterControl key={workbench.context} locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={setSettings} settingsPath={settingsPath} settingsPending={!!pending.current||!!devicePending.current} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
+ }} notifications={<NotificationCenterControl key={workbench.context} locale={locale} ready={!!workbench} navigate={navigateNotification} reveal={async()=>mobileController.current?.showHome()} compact/>} records={records} locale={locale} blocked={busy||recovering} modalOpen={modalOpen} settingsOpen={settings} onSettingsChange={setSettings} settingsPath={settingsPath} settingsPending={!!pending.current||!!devicePending.current} onSettingsTab={setSettingsTab} settingsContent={settingsContent} settingsFeedback={<>{workspaceFeedback}{recoveryFeedback(true)}</>} controller={mobileController} registerGuard={registerGuard} beforeChange={prepareRetire} onSettings={()=>void toggleSettings()} onExtensions={openExtensions} onSync={()=>{setSettingsTab('sync');setSettings(true);}} onOpen={async(moduleKey,viewKey)=>{await reachView(mobilePrimary(moduleKey,viewKey),false);}} feedback={<>{safetyBanner}{extensionError}{workspaceFeedback}{recoveryFeedback(false)}</>}/>{menu&&<ContextMenu menu={menu} onClose={closeMenu}/>}{assistantDrawer}<DialogHost/><NotificationHost/></ContextMenuProvider></ViewPresentationContext></GettingStartedNavigation></PanelDetailNavigation></AssistantNavigation>;
  return <AssistantNavigation value={assistantBridge}><PanelDetailNavigation value={openPanelDetail}><GettingStartedNavigation value={gettingStarted}><ViewPresentationContext value={appearance.viewPresentation}><ContextMenuProvider value={contextMenus}>{assistantReady&&titlebarActions&&createPortal(assistantDrawer,titlebarActions)}<div ref={shell} data-compact={compact} data-layout-editing={layoutEditing||undefined} onContextMenu={event=>{if(event.defaultPrevented||modalOpen||settings||managing)return;event.preventDefault();contextual(event.clientX,event.clientY,'canvas',workspaceId,event.target as HTMLElement);}} data-rf-part="workbench" data-sidebar={sidebarHidden?'hidden':'shown'} data-panel-headers={workbench?.preferences.panelHeadersVisible===false?'hidden':'shown'}>
   {sidebarHidden&&<button ref={sidebarEntry} type="button" data-rf-part="workspaces-entry" aria-label={translate(zh, "workbench.openSidebar")} aria-expanded={workspacePane} aria-controls="workspace-sidebar" onPointerEnter={event=>{if(event.pointerType==='mouse'&&event.buttons===0)revealSidebar();}} onPointerLeave={leaveSidebar} onClick={()=>revealSidebar(true)}><Icon name="reeflat-sidebar-expand"/></button>}
   <aside ref={sidebar} id="workspace-sidebar" popover={sidebarHidden?'manual':undefined} onToggle={event=>setWorkspacePane(event.currentTarget.matches(':popover-open'))} onPointerEnter={()=>revealSidebar()} onPointerLeave={leaveSidebar} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget))leaveSidebar();}} tabIndex={-1} aria-label={translate(zh, "workbench.workspaceSidebar")} data-rf-part="workspace-sidebar" onContextMenu={event=>{event.preventDefault();const id=(event.target as HTMLElement).closest<HTMLElement>('[data-workspace-id]')?.dataset.workspaceId;const floating=event.currentTarget.matches(':popover-open');if(floating)event.currentTarget.hidePopover();contextual(event.clientX,event.clientY,'sidebar',id??'',floating?document.querySelector<HTMLElement>('[data-rf-part=workspaces-entry]'):(event.target as HTMLElement).closest<HTMLElement>('button')??event.currentTarget);}}>
@@ -1055,10 +1066,10 @@ function App({space}:{space?:DataSpaceState}) {
     </div>}
     {managing&&editing==='remove'&&workbench&&<WorkspaceManager title={(translate(zh, "workbench.removeWorkspace2"))+(workbench.workspaces.find(row=>row.id===editTarget)?.name??'')} locale={locale} busy={busy} blocked={editBlocked} returnFocus={managerReturnFocus.current} onClose={closeManager}>{workspaceFeedback}{workspaceForm}</WorkspaceManager>}
 
-    <div data-rf-part="canvas" data-has-panels={!safeMode&&workbench?.panels.some(panel=>panel.workspaceId===workspaceId)?'true':'false'}>
+    <div data-rf-part="canvas" data-has-panels={workbench?.panels.some(panel=>panel.workspaceId===workspaceId)?'true':'false'}>
      <div ref={board} data-rf-part="plugin-canvas" data-rf-ui={emptyShell?'empty':undefined} tabIndex={0} aria-label={translate(zh, "workbench.panelCanvas")} onContextMenu={event=>{if(event.defaultPrevented)return;event.preventDefault();setSelectedPanel('');contextual(event.clientX,event.clientY,'canvas',workspaceId,event.currentTarget);}} onDragOver={event=>{if(layoutEditing&&event.dataTransfer.types.includes(panelTransfer)){event.preventDefault();event.dataTransfer.dropEffect='copy';}}} onDrop={event=>{if(!layoutEditing||busy)return;event.preventDefault();try{const item=JSON.parse(event.dataTransfer.getData(panelTransfer));const row=records.find(row=>row.key===item.key&&row.enabled&&row.registered);if(!row||!row.views.some(view=>view.key===item.viewKey))return;const rect=event.currentTarget.getBoundingClientRect();void addPanel(row,item.viewKey,{x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height}).catch(()=>{});}catch{}}}>
-      {emptyShell&&!safeMode&&<><Icon name="reeflat-component" size={32}/><p>{translate(zh, "workbench.noPanelsAvailable")}</p><button type="button" data-rf-variant="primary" disabled={navigationBlocked} onClick={openExtensions}>{translate(zh, "workbench.extensionsAndManagement")}</button></>}
-      {!safeMode&&workbench?.panels.filter(panel=>panel.workspaceId===workspaceId||visited.current.has(panel.workspaceId)).map((panel,index)=><CanvasPanel label={records.find(row=>row.key===panel.moduleKey)?.views.find(view=>view.key===panel.viewKey)?.title[locale]??(translate(zh, "workbench.panel"))} registerGuard={registerGuard} registerLayout={registerLayout} onGeometryCommit={onGeometryCommit} onLayoutWrite={onLayoutWrite} key={panel.panelId} hidden={panel.workspaceId!==workspaceId} entry={panel} context={workbench.context} index={index} editing={layoutEditing&&panel.workspaceId===workspaceId} locale={locale} ready={initializingPanel!==panel.panelId} blocked={busy||workspaceWriteBlocked(panel.workspaceId)} canDuplicate={canAddPanel(records.find(row=>row.key===panel.moduleKey),workbench.panels.filter(row=>row.workspaceId===panel.workspaceId),panel.viewKey)} selected={selectedPanel===panel.panelId} snap={snap} onSelect={()=>setSelectedPanel(panel.panelId)} onInteracting={active=>setLayoutInteracting(current=>active?panel.panelId:current===panel.panelId?'':current)} onMenu={contributeMenu} onRemove={()=>removePanel(panel)} onDuplicate={layout=>{const row=records.find(row=>row.key===panel.moduleKey);return row?addPanel(row,panel.viewKey,undefined,layout).then(()=>{}):Promise.reject(Error('Missing module'));}}>{()=><PluginPanel editing={layoutEditing} active={panel.workspaceId===workspaceId} registerGuard={registerGuard} entry={panel} row={records.find(row=>row.key===panel.moduleKey)} locale={locale} visible={panel.workspaceId===workspaceId&&!modalOpen&&!settings&&!managing&&!layoutEditing&&!menu}/>}</CanvasPanel>)}</div>
+      {emptyShell&&<><Icon name="reeflat-component" size={32}/><p>{translate(zh, "workbench.noPanelsAvailable")}</p><button type="button" data-rf-variant="primary" disabled={navigationBlocked} onClick={openExtensions}>{translate(zh, "workbench.extensionsAndManagement")}</button></>}
+      {workbench?.panels.filter(panel=>panel.workspaceId===workspaceId||visited.current.has(panel.workspaceId)).map((panel,index)=><CanvasPanel label={records.find(row=>row.key===panel.moduleKey)?.views.find(view=>view.key===panel.viewKey)?.title[locale]??(translate(zh, "workbench.panel"))} registerGuard={registerGuard} registerLayout={registerLayout} onGeometryCommit={onGeometryCommit} onLayoutWrite={onLayoutWrite} key={panel.panelId} hidden={panel.workspaceId!==workspaceId} entry={panel} context={workbench.context} index={index} editing={layoutEditing&&panel.workspaceId===workspaceId} locale={locale} ready={initializingPanel!==panel.panelId} blocked={busy||workspaceWriteBlocked(panel.workspaceId)} canDuplicate={canAddPanel(records.find(row=>row.key===panel.moduleKey),workbench.panels.filter(row=>row.workspaceId===panel.workspaceId),panel.viewKey)} selected={selectedPanel===panel.panelId} snap={snap} onSelect={()=>setSelectedPanel(panel.panelId)} onInteracting={active=>setLayoutInteracting(current=>active?panel.panelId:current===panel.panelId?'':current)} onMenu={contributeMenu} onRemove={()=>removePanel(panel)} onDuplicate={layout=>{const row=records.find(row=>row.key===panel.moduleKey);return row?addPanel(row,panel.viewKey,undefined,layout).then(()=>{}):Promise.reject(Error('Missing module'));}}>{()=>safeMode&&!records.some(row=>row.key===panel.moduleKey&&row.bundled)?<p role="status">{translate(zh,'extension.paused')}</p>:<PluginPanel editing={layoutEditing} active={panel.workspaceId===workspaceId} registerGuard={registerGuard} entry={panel} row={records.find(row=>row.key===panel.moduleKey)} locale={locale} visible={panel.workspaceId===workspaceId&&!modalOpen&&!settings&&!managing&&!layoutEditing&&!menu}/>}</CanvasPanel>)}</div>
     </div>
     {settingsWindow}
    </div>

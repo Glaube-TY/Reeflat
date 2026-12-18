@@ -106,7 +106,7 @@ func run() error {
 	desktopLocalAPI := flag.Bool("desktop-http", false, "private desktop loopback transport")
 	initialNotificationPolicy := flag.String("notification-policy", "", "private initial native notification policy")
 	notificationInstallation := flag.String("notification-installation", "", "private installation notification management over stdin")
-	safeMode := flag.Bool("safe-mode", false, "start without extensions")
+	safeMode := flag.Bool("safe-mode", false, "start without third-party extensions")
 	showVersion := flag.Bool("version", false, "show the release version and channel")
 	flag.Parse()
 	if *backend == "docker" && os.Getenv("REEFLAT_SAFE_MODE") == "1" {
@@ -412,6 +412,8 @@ func run() error {
 				if contract.Decode(packet, &command) == nil && command.Format == 1 && command.Action != "" && command.ID != "" {
 					response := broker.Response{ID: command.ID, SpaceID: root.SpaceID()}
 					switch command.Action {
+					case "background":
+						catalogHost.SetLaunchBackground(true)
 					case "inspect":
 						response.Result = catalogHost.UpdateActivity()
 					case "confirm":

@@ -2,12 +2,14 @@ import {translate} from '../../../packages/i18n/messages.mts';
 import {useEffect,useState,type ReactNode} from 'react';
 import {httpInvoke} from './native';
 import {clearPluginAppIconCache} from './PluginAppIcon';
+import {startupEvent,startupFailed,type LaunchState} from './startup-host';
 import {StartupScreen} from './StartupScreen';
 import {Icon} from './appearance';
 import {useLanguage} from './language';
 
 export function BrowserAccess({children}:{children:ReactNode}){
  const [checked,setChecked]=useState(false),[ready,setReady]=useState(false),[token,setToken]=useState(''),[busy,setBusy]=useState(true),[error,setError]=useState('');
+ const [stage,setStage]=useState('');
  const zh=useLanguage()==='zh';
  const check=async(value?:string)=>{
   setBusy(true);setError('');
@@ -19,17 +21,29 @@ export function BrowserAccess({children}:{children:ReactNode}){
     clearPluginAppIconCache();
     sessionStorage.setItem('reeflat_session_token',result.token);
    }
-   const reply=await httpInvoke('platform.workspaces.read',{});
+   const reply=await httpInvoke<LaunchState>('platform.safety.read',{},false,true,AbortSignal.timeout(12000));
    if(!reply.ok)throw Error(reply.code);
-   setReady(true);setToken('');
-  }catch(cause){if(value!==undefined)setError(cause instanceof Error&&cause.message==='unauthorized'?(translate(zh, "workbench.passwordIsIncorrect")):cause instanceof Error&&cause.message==='rate_limited'?(translate(zh, "workbench.tooManyAttemptsTryAgainLater")):(translate(zh, "workbench.connectionUnavailableTryAgain")));}
+   if(!reply.result)throw Error('unavailable');
+   await startupEvent('stage',reply.result);
+   if(reply.result.stage==='failed')throw Error('unavailable');
+   setStage(reply.result.stage);
+   setReady(reply.result.stage==='ready');setToken('');
+  }catch(cause){
+   setStage('');
+   if(value===undefined&&cause instanceof Error&&cause.message!=='unauthorized')startupFailed();
+   if(value!==undefined)setError(cause instanceof Error&&cause.message==='unauthorized'?(translate(zh, "workbench.passwordIsIncorrect")):cause instanceof Error&&cause.message==='rate_limited'?(translate(zh, "workbench.tooManyAttemptsTryAgainLater")):(translate(zh, "workbench.connectionUnavailableTryAgain")));}
   finally{setBusy(false);setChecked(true);}
  };
+ useEffect(()=>{
+  if(!stage||ready||busy)return;
+  const timer=setTimeout(()=>void check(),500);
+  return()=>clearTimeout(timer);
+ },[stage,ready,busy]);
  useEffect(()=>{
   const expire=()=>{
    sessionStorage.removeItem('reeflat_session_token');
    clearPluginAppIconCache();
-   setReady(false);
+   setStage('');setReady(false);
   };
   const changed=(event:StorageEvent)=>{
    if(event.storageArea!==sessionStorage||event.key!==null&&event.key!=='reeflat_session_token')return;
@@ -46,6 +60,7 @@ export function BrowserAccess({children}:{children:ReactNode}){
   };
  },[]);
  if(ready)return children;
+ if(stage&&!ready)return <StartupScreen><p role="status">{translate(zh,stage==='builtins'?'startup.builtins':stage==='extensions'?'startup.extensions':stage==='sync'?'startup.import':'workbench.openingDataSpace')}</p></StartupScreen>;
  if(!checked)return <StartupScreen><p role="status">{translate(zh, "workbench.connectingToWorkspace")}</p></StartupScreen>;
  return <main data-rf-part="browser-access">
   <form data-rf-ui="card" aria-labelledby="browser-access-title" aria-busy={busy} onSubmit={event=>{event.preventDefault();void check(token);}}>

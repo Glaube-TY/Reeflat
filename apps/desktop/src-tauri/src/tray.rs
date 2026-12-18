@@ -114,6 +114,13 @@ pub fn open_instance(app: &AppHandle, arguments: &[String]) {
     let Ok(launch) = Launch::read(arguments.iter().skip(1).map(std::ffi::OsString::from)) else {
         return;
     };
+    if launch.safe_mode && !host.installation.safe_mode {
+        crate::startup::request(app.clone(), host.inner().clone(), "safe");
+        return;
+    }
+    if launch.silent {
+        return;
+    }
     if !launch.choose && launch.workspace.is_none() {
         wake_focused(app, None);
         return;
@@ -185,6 +192,12 @@ pub fn resume(app: &AppHandle, label: &str) {
         .get_webview_window(label)
         .filter(|_| scope.key.lock().unwrap().is_some())
     {
+        if !scope.ready.load(Ordering::Acquire)
+            && !scope.root.as_os_str().is_empty()
+            && scope.kernel.workspace_error().is_none()
+        {
+            return;
+        }
         if let Some(departure) = scope.close_check.lock().unwrap().take() {
             scope.emit("lifecycle.resume", json!(departure.id));
         }
@@ -368,7 +381,7 @@ pub async fn finish(
     } else {
         let kernel = scope.kernel.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = kernel.invoke("native.desktop.background", json!({})).await;
+            kernel.background().await;
         });
     }
     accepted(Value::Null)
@@ -473,6 +486,7 @@ pub struct UpdateWindows {
     windows: Vec<UpdateWindow>,
     prepared: usize,
     irreversible: bool,
+    recovery: bool,
 }
 
 impl Drop for UpdateWindows {
@@ -506,16 +520,7 @@ impl UpdateWindows {
         host: &Arc<Host>,
         target: &str,
     ) -> Result<Self, &'static str> {
-        let (prepared, ready) = oneshot::channel();
-        let handle = app.clone();
-        let host = host.clone();
-        app.run_on_main_thread(move || {
-            let outcome = Self::request(&handle, &host);
-            let _ = prepared.send(outcome);
-        })
-        .map_err(|_| "busy")?;
-        let (mut windows, confirms) = ready.await.map_err(|_| "busy")??;
-        wait_for_update_departures(confirms, Duration::from_secs(35)).await?;
+        let mut windows = Self::confirm(app, host, false).await?;
         for window in &windows.windows {
             windows.prepared += 1;
             if !window.scope.root.as_os_str().is_empty() {
@@ -525,15 +530,51 @@ impl UpdateWindows {
         Ok(windows)
     }
 
-    fn request(
+    pub async fn confirm(
         app: &AppHandle,
+        host: &Arc<Host>,
+        recovery: bool,
+    ) -> Result<Self, &'static str> {
+        if recovery
+            && host
+                .windows
+                .lock()
+                .unwrap()
+                .values()
+                .all(|scope| !scope.ready.load(Ordering::Acquire))
+        {
+            return Self::request(None, host, true).map(|(windows, _)| windows);
+        }
+        let (prepared, ready) = oneshot::channel();
+        let dispatcher = app.clone();
+        let host = host.clone();
+        app.run_on_main_thread(move || {
+            let _ = prepared.send(Self::request(Some(&dispatcher), &host, recovery));
+        })
+        .map_err(|_| "busy")?;
+        let (windows, confirms) = tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .map_err(|_| "busy")?
+            .map_err(|_| "busy")??;
+        wait_for_update_departures(confirms, Duration::from_secs(35)).await?;
+        Ok(windows)
+    }
+
+    fn request(
+        app: Option<&AppHandle>,
         host: &Host,
+        recovery: bool,
     ) -> Result<(Self, Vec<oneshot::Receiver<()>>), &'static str> {
         let mut windows = Self::default();
+        windows.recovery = recovery;
         let mut confirms = Vec::new();
         let scopes: Vec<_> = host.windows.lock().unwrap().values().cloned().collect();
         for scope in scopes {
-            let mounted = app.get_webview_window(&scope.label).is_some();
+            let mounted = match app {
+                Some(app) => app.get_webview_window(&scope.label).is_some(),
+                None if !scope.ready.load(Ordering::Acquire) => false,
+                None => return Err("busy"),
+            };
             if !scope.open.load(Ordering::Acquire)
                 || scope.detaching.lock().unwrap().is_some()
                 || scope.wake_time.lock().unwrap().is_some()
@@ -546,7 +587,10 @@ impl UpdateWindows {
             if pending.is_some() {
                 return Err("busy");
             }
-            let departure = if !mounted || scope.root.as_os_str().is_empty() {
+            let departure = if !mounted
+                || scope.root.as_os_str().is_empty()
+                || recovery && !scope.ready.load(Ordering::Acquire)
+            {
                 scope.update_frozen.store(true, Ordering::Release);
                 None
             } else {
@@ -577,7 +621,9 @@ impl UpdateWindows {
             window.scope.api.lock().await.stop();
         }
         for window in &self.windows {
-            if window.scope.root.as_os_str().is_empty() {
+            if window.scope.root.as_os_str().is_empty()
+                || self.recovery && window.scope.kernel.exited()
+            {
                 continue;
             }
             let kernel = window.scope.kernel.clone();
@@ -587,6 +633,9 @@ impl UpdateWindows {
                 .map_err(|_| "update_shutdown_failed")?;
         }
         let index = host.index.clone();
+        if self.recovery && index.exited() {
+            return Ok(());
+        }
         tauri::async_runtime::spawn_blocking(move || index.shutdown_clean(false))
             .await
             .map_err(|_| "update_shutdown_failed")?

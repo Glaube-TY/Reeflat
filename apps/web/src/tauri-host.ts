@@ -22,8 +22,6 @@ let pendingDeparture:{id:string;abort:AbortController}|undefined;
 let frozenDeparture:{id:string;resume:()=>void}|undefined;
 let presentation:()=>Presentation|undefined=()=>undefined;
 let composing=false;
-let interactive=false;
-let announced=false;
 
 if(tauriHost){
  document.addEventListener('compositionstart',()=>{composing=true;},true);
@@ -38,10 +36,6 @@ export function restoreTauriPresentation(canvas:HTMLElement,select:(panel:string
 
 export function tauriWorkbenchReady(capture:()=>Presentation|undefined){
  presentation=capture;
- if(tauriHost&&!interactive){
-  interactive=true;
-  void events().then(()=>tauriCall('lifecycle.interactive')).catch(()=>{interactive=false;});
- }
 }
 
 function whenDepartureIsSafe(signal:AbortSignal){
@@ -202,10 +196,6 @@ export const tauriBridge:Omit<DesktopBridge,'invoke'|'dialogs'|'views'>={
     if(pendingDeparture?.id===id)pendingDeparture.abort.abort();
     if(frozenDeparture?.id===id){frozenDeparture.resume();frozenDeparture=undefined;}
    });
-   if(!announced){
-    announced=true;
-    void events().then(()=>tauriCall('lifecycle.ready')).then(reply=>{if(!reply.ok)announced=false;},()=>{announced=false;});
-   }
    return ()=>{stopPrepare();stopResume();};
   })();
   return ()=>{if(closeHandler===handler){closeHandler=undefined;stopClosing?.();stopClosing=undefined;}};

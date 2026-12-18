@@ -140,7 +140,7 @@ func (h *Host) projectionAvailable(key string) bool {
 	h.mu.Lock()
 	selected := h.bindings[key]
 	h.mu.Unlock()
-	return h.activated.Load() && !h.SafeMode() && selected != nil && !selected.closed.Load() && !selected.backgroundFailed.Load() && !h.extensionBlocked(key)
+	return h.activated.Load() && selected != nil && !selected.closed.Load() && !selected.backgroundFailed.Load() && !h.extensionBlocked(key)
 }
 
 func (h *Host) validateLocalProjection(ctx context.Context, op *storage.ProjectionOperation) error {

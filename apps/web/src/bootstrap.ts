@@ -4,7 +4,7 @@ import './startup.css';
 import './browser-host';
 import {mountWindowChrome} from './window-chrome';
 import {initializeLanguage} from './language';
-import {tauriCall,tauriHost} from './tauri-host';
+import {startupFailed} from './startup-host';
 const languageReady=initializeLanguage();
 const initialSpace=window.reeflat?.dataSpaces?.state().catch(()=>undefined);
 const openingMessage=document.querySelector('[data-rf-part=startup] [role=status]');
@@ -12,7 +12,6 @@ const localizeOpening=()=>{if(openingMessage)openingMessage.textContent=translat
 localizeOpening();
 void languageReady.then(localizeOpening);
 mountWindowChrome();
-if(tauriHost)void tauriCall('lifecycle.ready');
 
 performance.mark('reeflat:boot');
 const start=()=>{
@@ -23,15 +22,7 @@ const start=()=>{
   await mountWorkbench(initialSpace);
  }).catch(()=>{
   performance.mark('reeflat:app-import-failed');
-  const screen=document.querySelector<HTMLElement>('[data-rf-part=startup]');
-  if(!screen)return;
-  screen.setAttribute('aria-busy','false');
-  screen.querySelector('[data-rf-ui=spinner]')?.remove();
-  const message=screen.querySelector('p');
-  if(message){message.setAttribute('role','alert');message.textContent=translate(undefined, "workbench.unableToLoadTheInterfacePleaseRetry");}
-  const retry=document.createElement('button');
-  retry.type='button';retry.dataset.rfVariant='text';retry.textContent=translate(undefined, "workbench.retry");retry.addEventListener('click',()=>location.reload());screen.append(retry);
+  startupFailed();
  });
 };
-// Let the lightweight opening screen paint before evaluating the workbench.
-requestAnimationFrame(()=>setTimeout(start,0));
+start();

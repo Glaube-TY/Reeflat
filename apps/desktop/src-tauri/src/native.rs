@@ -185,15 +185,15 @@ pub fn login(change: Option<bool>) -> Value {
     let Ok(exe) = std::env::current_exe() else {
         return rejected("capability_unavailable");
     };
-    let expected = format!("\"{}\"", exe.display());
+    let expected = format!("\"{}\" --silent", exe.display());
     let Ok(saved) = registry_text(HKEY_CURRENT_USER, RUN, LOGIN_ENTRY) else {
         return rejected("capability_unavailable");
     };
     if let Some(enabled) = change {
-        if saved
-            .as_ref()
-            .is_some_and(|value| !value.eq_ignore_ascii_case(&expected))
-        {
+        if saved.as_ref().is_some_and(|value| {
+            !value.eq_ignore_ascii_case(&expected)
+                && !value.eq_ignore_ascii_case(&format!("\"{}\"", exe.display()))
+        }) {
             return rejected("conflict");
         }
         let changed = if enabled {
@@ -224,8 +224,12 @@ pub fn clipboard(window: &WebviewWindow, text: &str) -> Value {
     let Ok(owner) = window.hwnd() else {
         return rejected("clipboard_unavailable");
     };
+    copy_text(owner.0 as _, text)
+}
+
+pub fn copy_text(owner: windows_sys::Win32::Foundation::HWND, text: &str) -> Value {
     let text = wide(text);
-    if unsafe { OpenClipboard(owner.0 as _) } == 0 {
+    if unsafe { OpenClipboard(owner) } == 0 {
         return rejected("clipboard_unavailable");
     }
     let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) };

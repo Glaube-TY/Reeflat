@@ -2,3 +2,8 @@
 [data-rf-part=startup] h1{margin:0;font-size:var(--rf-type-size-title);font-weight:var(--rf-type-weight-strong);color:var(--rf-text)}
 [data-rf-part=startup] p{margin:0;max-inline-size:40ch;color:var(--rf-text-secondary)}
 [data-rf-part=startup] [role=alert]{color:var(--rf-danger)}
+dialog[data-rf-part=service-recovery]{box-sizing:border-box;width:min(92vw,28rem);border:1px solid GrayText;border-radius:12px;padding:1.25rem;color:CanvasText;background:Canvas;color-scheme:light dark;line-height:1.5}
+dialog[data-rf-part=service-recovery]::backdrop{background:#0006}
+dialog[data-rf-part=service-recovery] button{display:block;width:100%;margin-top:.5rem;padding:.6rem;border:1px solid GrayText;border-radius:.5rem;background:ButtonFace;color:ButtonText}
+dialog[data-rf-part=service-recovery] button:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+dialog[data-rf-part=service-recovery] button:last-child{border:none;background:transparent;font-size:.85em}

@@ -38,6 +38,10 @@ pub struct Child {
 }
 
 impl Child {
+    pub fn id(&self) -> u32 {
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.process.as_raw_handle()) }
+    }
+
     pub fn exit_code(&self) -> io::Result<u32> {
         let mut code = 0;
         checked(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;

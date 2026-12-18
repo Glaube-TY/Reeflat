@@ -53,6 +53,9 @@ func extensionIssueCodes(issues map[string]error) map[string]string {
 
 // The caller holds mutation; runtime selections are projections of the Shared package selection.
 func (h *Host) reconcileExtensions(ctx context.Context) error {
+	if h.SafeMode() {
+		return nil
+	}
 	stamp, err := h.root.ExtensionStamp(ctx, h.device)
 	if err != nil {
 		return err

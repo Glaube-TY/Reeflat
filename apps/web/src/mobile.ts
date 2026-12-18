@@ -29,6 +29,7 @@ const bridge=registerPlugin<AndroidAppearance&{
  finish():Promise<void>;
  backgroundTask():Promise<void>;
  startupState():Promise<{phase:string}>;
+ startupEvent(input:{action:string;instance:string;attempt:string;stage:string}):Promise<void>;
  retryStartup():Promise<{phase:string}>;
  notificationReceived(input:{token:string}):Promise<void>;
  notificationSourcesReady():Promise<void>;
@@ -39,6 +40,7 @@ const bridge=registerPlugin<AndroidAppearance&{
  releaseDocument(input:{id:string}):Promise<void>;
 }>('Reeflat');
 export const appearanceModeReady=Promise.resolve().then(()=>initializeAppearanceMode(mobileHost?bridge:undefined));
+export const mobileStartupEvent=(action:string,instance:string,attempt:string,stage:string)=>bridge.startupEvent({action,instance,attempt,stage});
 export const mobileStartupState=()=>bridge.startupState();
 export const retryMobileStartup=()=>bridge.retryStartup();
 export const exitMobileStartup=()=>bridge.finish();

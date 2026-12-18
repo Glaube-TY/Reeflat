@@ -62,7 +62,7 @@ export interface MobileController {
  showComponents:()=>Promise<void>;
 }
 interface Props {
- context:string;records:PluginRow[];locale:Locale;paused:boolean;blocked:boolean;modalOpen:boolean;
+ context:string;records:PluginRow[];locale:Locale;blocked:boolean;modalOpen:boolean;
  notifications:ReactNode;feedback:ReactNode;controller:RefObject<MobileController|null>;registerGuard:RegisterGuard;
  beforeChange:(ids:string[])=>Promise<boolean>;onSettings:()=>void;onExtensions:()=>void;onSync:()=>void;
  onOpen:(moduleKey:string,viewKey:string)=>Promise<void>;
@@ -248,14 +248,14 @@ function HomeRefreshControl({session,locale,enabled,canStart,inputs}:{
  </>;
 }
 
-export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,catalogFailed,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
+export function MobileWorkbench({context,records,locale,blocked,modalOpen,notifications,feedback,controller,registerGuard,beforeChange,onSettings,onExtensions,onSync,onOpen,onSearchResult,refresh,catalogFailed,settingsOpen,onSettingsChange,settingsPath,settingsPending,onSettingsTab,settingsContent,settingsFeedback}:Props){
  const updateAvailable=hasUpdate(useUpdate());
  const [trail,setTrail]=useState<Visit[]>([]),[held,setHeld]=useState<string>(),[settingsPresent,setSettingsPresent]=useState(false);
  const [search,setSearch]=useState(false),[dialogTarget,setDialogTarget]=useState(false);
  const openingResult=useRef(false),composing=useRef(false);
  const root=useRef<HTMLElement>(null),visited=useRef(new Map<string,PrimaryEntry>()),flight=useRef(false);
  const trigger=useRef<HTMLElement|null>(null),settingsTrigger=useRef<HTMLElement|null>(null);
- const entries=paused?[]:primaryEntries(records);
+ const entries=primaryEntries(records);
  const ordered=(keys:readonly string[])=>keys.flatMap(key=>entries.find(entry=>entry.route===key)??[]);
  const home=useMobileHome(locale,registerGuard,beforeChange);
  const [session]=useState(()=>new HomeRefresh());
@@ -272,7 +272,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
   latest.current={trail,entries,covered};
   const valid=trail.filter(visit=>visit.id===directory||entries.some(entry=>entry.route===visit.id));
   if(valid.length!==trail.length)setTrail(valid);
- },[trail,records,paused,covered]);
+ },[trail,records,covered]);
  const restore=(node?:HTMLElement|null)=>requestAnimationFrame(()=>{
   if(node?.isConnected&&!node.closest('[inert],[hidden]')&&!layerState().count)node.focus({preventScroll:true});
  });
@@ -367,7 +367,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
     {feedback}
     <section {...homeReturn} data-rf-part="mobile-home" hidden={!!selected} aria-label={homeLabel}>
      <MobileRefresh value={session}>
-     <HomeRefreshControl session={session} locale={locale} enabled={homeVisible&&!blocked&&!modalOpen&&!settingsPending&&!held&&!paused}
+     <HomeRefreshControl session={session} locale={locale} enabled={homeVisible&&!blocked&&!modalOpen&&!settingsPending&&!held}
       canStart={()=>!flight.current&&!composing.current&&!openingResult.current}
       inputs={{layout:home.layout,records,catalogFailed,refreshSnapshot:home.refreshSnapshot,refresh}}/>
      <div data-rf-part="mobile-home-content">
@@ -386,13 +386,13 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
       </button>)}
       <button type="button" data-rf-variant="ghost" onClick={()=>go(directory)}><span data-rf-part="mobile-home-tile"><Icon name="reeflat-more"/></span><span>{moreLabel}</span></button>
      </nav>
-     {!paused&&entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={home.protect} onOpen={onOpen}/>}
+     {entries.length>0&&home.layout&&<MobileBento cards={home.layout.cards} records={records} locale={locale} active={homeVisible} registerGuard={home.protect} onOpen={onOpen}/>}
      {!home.attention&&editHome}
      </div>
      </MobileRefresh>
     </section>
-    {trail.some(item=>item.id===directory)&&<MobileLibrary hidden={selected!==directory} entries={entries} records={paused?[]:records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
-    {!paused&&[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" inert={entry.route!==selected||undefined} hidden={entry.route!==selected}>
+    {trail.some(item=>item.id===directory)&&<MobileLibrary hidden={selected!==directory} entries={entries} records={records} locale={locale} onSelect={go} onExtensions={onExtensions}/>}
+    {[...visited.current.values()].map(entry=><div key={entry.route} data-rf-part="mobile-component" inert={entry.route!==selected||undefined} hidden={entry.route!==selected}>
      <PluginPanel entry={entry} returnFromDetail={current?.entity&&entry.route===selected?back:undefined} row={records.find(row=>row.key===entry.moduleKey)} locale={locale} active={entry.route===selected||entry.route===held}
       visible={entry.route===selected&&!covered&&!modalOpen&&!blocked} editing={false} registerGuard={registerGuard}/>
     </div>)}
@@ -406,7 +406,7 @@ export function MobileWorkbench({context,records,locale,paused,blocked,modalOpen
    </nav>}
    <div data-rf-part="mobile-page-shade" aria-hidden="true"/>
   </div>
-  {search&&<MobileSearch entries={entries} favorites={tabs.map(entry=>entry.route)} records={records} locale={locale} visible={searchVisible} covered={covered||modalOpen} paused={paused}
+  {search&&<MobileSearch entries={entries} favorites={tabs.map(entry=>entry.route)} records={records} locale={locale} visible={searchVisible} covered={covered||modalOpen}
    refresh={refresh} onEntry={async id=>{await select(id);}} onResult={showResult} onBack={closeSearch} onExtensions={onExtensions}/>}
   {home.editor&&<MobileHomeEditor covered={covered||modalOpen} locale={locale} records={records} {...home.editor} onCancel={()=>window.dispatchEvent(new Event('reeflat-navigate-back',{cancelable:true}))}/>}
   {covered&&<MobileSettings open={settingsOpen} onOpenChange={onSettingsChange} onPresenceChange={present=>{

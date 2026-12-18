@@ -161,13 +161,18 @@ func (h *Host) refresh(ctx context.Context, records []*storage.PluginInstallatio
 			h.detach(key)
 		}
 	}
-	if !h.activated.Load() || h.SafeMode() {
+	if !h.activated.Load() {
 		return nil
 	}
+	h.activateRecords(ctx, records)
+	return h.root.ReplayTransactions(ctx)
+}
+
+func (h *Host) activateRecords(ctx context.Context, records []*storage.PluginInstallation) {
 	pending := make(map[string]*storage.PluginInstallation)
 	h.mu.Lock()
 	for _, record := range records {
-		if record.Installed() && record.Enabled() {
+		if record.Installed() && record.Enabled() && h.permitsExtension(record) {
 			pending[record.Key()] = record
 			if issue := h.faults[record.Key()]; issue.digest == record.Digest() && issue.dependencyUnavailable() {
 				delete(h.faults, record.Key())
@@ -201,7 +206,6 @@ func (h *Host) refresh(ctx context.Context, records []*storage.PluginInstallatio
 	for _, record := range records {
 		activate(record.Key())
 	}
-	return h.root.ReplayTransactions(ctx)
 }
 func (h *Host) refreshAfterMutation(ctx context.Context, changed string) error {
 	defer h.background.invalidate(nil)
