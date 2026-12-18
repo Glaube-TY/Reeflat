@@ -1,11 +1,12 @@
 import {translate} from '../../../packages/i18n/messages.mts';
 import {useEffect,useEffectEvent,useId,useReducer,useRef,useState,type FormEvent} from 'react';
 import {OperationError} from '@reeflat/contracts';
-import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
+import {DialogTrigger,type DialogControl} from '../../../sdk/plugin/dialog-react';
 import {Icon} from '../../../sdk/plugin/icons-react';
 import {SettingsGroup} from './SettingsGroup';
 import {AccountDisplayName} from './AccountDisplayName';
 import {mobileHost} from './mobile';
+import {tauriHost} from './tauri-host';
 import {nativeInvoke} from './native';
 import {syncDevicePlatform,type SyncAccountState} from './sync-client';
 
@@ -14,7 +15,14 @@ const accountStatusInterval=30_000;
 
 type Mode='email'|'email-login'|'register'|'recover'|'phone'|'wechat'|'link-email'|'link-phone'|'link-wechat';
 const actionKey={email:'passwordSignIn','email-login':'emailCodeSignIn',register:'register',recover:'recover',phone:'phoneSignIn',wechat:'wechatSignIn','link-email':'bindEmail','link-phone':'bindPhone','link-wechat':'bindWechat'} as const;
-type Methods={actions:Partial<Record<typeof actionKey[Mode],boolean>>;summary?:{installation:string;session:string};email:boolean;phone:boolean;wechat:boolean;linked:{email:string;phone:string;wechat:boolean}|null};
+type Identity={identityId:string;provider:'email'|'phone'|'wechat';label:string;verified:boolean;verifiedAt:string|null;canUnbind:boolean};
+type AccountDevice={platform:string;label:string;lastActiveAt:string;current:boolean};
+type Devices={
+ installations:(AccountDevice&{installationId:string})[];
+ sessions:{installationId:string|null;lastActiveAt:string;current:boolean}[];
+ workspaceDevices:(AccountDevice&{deviceId:string})[];
+};
+type Methods={identities:Identity[];actions:Partial<Record<typeof actionKey[Mode],boolean>>;summary?:{installation:string;session:string};email:boolean;phone:boolean;wechat:boolean;linked:{email:string;phone:string;wechat:boolean}|null};
 type Scan={uri:string;code:string;expiresAt:string};
 type DeviceLimit={limit:number;devices:{id:string;displayName:string;platform:string;lastSeenAt:string}[];pendingDeviceId?:string};
 type RedemptionReply={status?:SyncAccountState;redemption:{replayed:boolean};authorizationPending:boolean};
@@ -30,6 +38,7 @@ function failure(code:string,zh:boolean){
   case 'account_unavailable':return translate(zh, "sync.accountUnavailable");
   case 'account_code_invalid':return translate(zh, "sync.theCodeIsInvalidExpiredOrHasReached");
   case 'account_busy':return translate(zh, "sync.tooManyRequestsTryAgainShortly");
+  case 'account_last_login_method':return translate(zh,'account.lastMethod');
   case 'account_identity_conflict':return translate(zh, "sync.thisMethodIsLinkedAlreadyUseItTo");
   case 'account_login_expired':return translate(zh, "sync.theScanExpiredGenerateANewCode");
   case 'account_email_unavailable':return translate(zh, "sync.emailDeliveryIsCurrentlyUnavailable");
@@ -61,12 +70,21 @@ function redemptionMessage(code:string,zh:boolean){
   default:return failure(code,zh);
  }
 }
-function masked(value:string,kind:'email'|'phone'){
- if(!value)return '';
- if(value.startsWith('•••'))return value;
- if(kind==='phone')return value.slice(0,Math.max(0,value.length-8))+'••••'+value.slice(-4);
- const at=value.lastIndexOf('@');
- return at>0?value[0]+'•••'+value.slice(at):'•••';
+function accountSelfServiceWritable(){return mobileHost||tauriHost;}
+function AccountConfirm({zh,label,detail,disabled,onConfirm}:{zh:boolean;label:string;detail:string;disabled:boolean;onConfirm:()=>Promise<void>}){
+ const control=useRef<DialogControl>(null);
+ const [working,setWorking]=useState(false),[error,setError]=useState('');
+ return <DialogTrigger label={label} variant="text" control={control} disabled={disabled}
+  onActivate={()=>setError('')} options={{width:420,initialFocus:'[data-rf-command="account-cancel"]',beforeClose:()=>!working}}
+  content={()=> <div data-rf-part="account-form">
+    <p>{detail}</p>
+    {error&&<p role="alert">{failure(error,zh)}</p>}
+    <button type="button" data-rf-variant="ghost" data-rf-command="account-cancel" disabled={working}
+     onClick={()=>control.current?.close()}>{translate(zh,'account.cancelAction')}</button>
+    <button type="button" data-rf-variant="primary" data-rf-tone="danger" disabled={working}
+     onClick={()=>{setWorking(true);void onConfirm().then(()=>{setWorking(false);requestAnimationFrame(()=>control.current?.close());},
+      cause=>{setWorking(false);setError(cause instanceof OperationError?cause.code:'unknown');});}}>{label}</button>
+  </div>}>{label}</DialogTrigger>;
 }
 
 
@@ -123,7 +141,7 @@ function AccountDeviceReplacement({challenge,locale,inactive,active,pending,erro
 
 export function SyncAccount({value,context,locale,busy,blocked,active=true,joining=false,onAccountChange}:Props){
  const zh=locale==='zh',id=useId(),managed=Boolean(value.portal),signedIn=value.signedIn;
- const scope=(context??'')+'|'+(value.account?.id??'');
+ const scope=(context??'')+'|'+(value.account?.accountId??'');
  const [selectedMode,setMode]=useState<Mode|null>(null);
  const [email,setEmail]=useState(''),[phone,setPhone]=useState('');
  const [password,setPassword]=useState(''),[code,setCode]=useState(''),[error,setError]=useState('');
@@ -134,6 +152,17 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  const defaultMode:Mode=offered('email')?'email':offered('email-login')?'email-login':offered('phone')?'phone':offered('wechat')?'wechat':'email';
  const mode=selectedMode??(signedIn?null:defaultMode);
  const [copied,setCopied]=useState<'copied'|'copyFailed'>();
+ const [deviceState,setDeviceState]=useState<{scope:string;value?:Devices}>();
+ const [deviceRevision,refreshDevices]=useReducer((key:number)=>key+1,0);
+ const devices=deviceState?.scope===scope?deviceState.value:undefined;
+ useEffect(()=>{
+  if(!signedIn||!active||!context||!managed)return;
+  let current=true;
+  void nativeInvoke<Devices>('platform.account.devices.read',{context}).then(value=>{
+    if(current)setDeviceState({scope,value});
+  },()=>{if(current)setDeviceState({scope});});
+  return()=>{current=false;};
+ },[scope,signedIn,active,context,managed,deviceRevision]);
  const [spaceBinding,setSpaceBinding]=useState<'associated'|'noBinding'|'unknown'>('unknown');
  useEffect(()=>{let current=true;setSpaceBinding('unknown');
   if(signedIn&&active&&context)void nativeInvoke<{role?:string;location?:unknown}>('platform.sync.connection.read',{context}).then(v=>{
@@ -375,7 +404,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
  });
  const redeemMembership=(event:FormEvent<HTMLFormElement>)=>{
   event.preventDefault();
-  const form=event.currentTarget,accountId=value.account?.id;
+  const form=event.currentTarget,accountId=value.account?.accountId;
   const redemptionCode=new FormData(form).get('redemptionCode');
   if(!accountId||inactive||redemptionRetryAt||typeof redemptionCode!=='string'||!redemptionCode.trim())return;
   void run('redeem',async context=>{
@@ -455,9 +484,19 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
   </form>}
   {feedback}
  </div>;
+ const manageDevice=(operation:'identity.unlink'|'installation.release'|'workspace-device.revoke',target:string)=>async()=>{
+  if(!context||working.current||inactive)throw new Error('request_failed');
+  const key=operation==='identity.unlink'?'identityId':operation==='installation.release'?'installationId':'deviceId';
+  working.current=true;
+  try{
+   await nativeInvoke('platform.account.'+operation,{context,[key]:target});
+   if(lastScope.current===scope){refreshMethods(v=>v+1);refreshDevices();}
+  }finally{working.current=false;}
+ };
+ const liveDate=(value:string)=>new Date(value).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'});
  const rows=[
-  {channel:'email',title:emailLabel,icon:'reeflat-mail',signIn:offered('email')?'email' as const:'email-login' as const,detail:masked(linked?.email??'','email'),edit:'link-email',bind:translate(zh, "sync.linkEmail")},
-  {channel:'phone',title:phoneLabel,icon:'reeflat-phone',signIn:'phone',detail:masked(linked?.phone??'','phone'),edit:'link-phone',bind:translate(zh, "sync.linkPhone")},
+  {channel:'email',title:emailLabel,icon:'reeflat-mail',signIn:offered('email')?'email' as const:'email-login' as const,detail:linked?.email??'',edit:'link-email',bind:translate(zh, "sync.linkEmail")},
+  {channel:'phone',title:phoneLabel,icon:'reeflat-phone',signIn:'phone',detail:linked?.phone??'',edit:'link-phone',bind:translate(zh, "sync.linkPhone")},
   {channel:'wechat',title:translate(zh, "sync.wechat"),icon:'reeflat-messages',signIn:'wechat',detail:linked?.wechat?(translate(zh, "sync.linked")):'',edit:'link-wechat',bind:translate(zh, "sync.linkWechat")},
  ] as const;
 
@@ -488,10 +527,10 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    <div data-rf-part="account-profile">
     <span data-rf-ui="avatar" aria-hidden="true"><Icon name="reeflat-account"/></span>
     {managed&&context?<AccountDisplayName key={scope} context={context} active={active} disabled={inactive} zh={zh} access={null} onSessionExpired={checkStatus}/>:
-     <div data-rf-part="account-identity"><strong data-rf-part="account-name">{masked(value.account?.email??'','email')||(translate(zh, "sync.reeflatAccount"))}</strong></div>}
+     <div data-rf-part="account-identity"><strong data-rf-part="account-name">{value.account?.emailLabel||(translate(zh, "sync.reeflatAccount"))}</strong></div>}
    </div>
    </div>
-   <div data-rf-part="setting-row"><span>{value.account?.id}</span><button type="button" disabled={!value.account?.id} onClick={()=>{if(value.account)void navigator.clipboard.writeText(value.account.id).then(()=>setCopied('copied'),()=>setCopied('copyFailed'));}}>{translate(zh,'account.copy')}</button></div>
+   <div data-rf-part="setting-row"><div><span>{translate(zh,'account.publicId')}</span> <code style={{overflowWrap:'anywhere'}}>{value.account?.accountId}</code></div><button type="button" disabled={!value.account?.accountId} onClick={()=>{if(value.account)void navigator.clipboard.writeText(value.account.accountId).then(()=>setCopied('copied'),()=>setCopied('copyFailed'));}}>{translate(zh,'account.copy')}</button></div>
    {copied&&<p role="status">{translate(zh,copied==='copied'?'account.copied':'account.copyFailed')}</p>}</SettingsGroup>
    <SettingsGroup title={translate(zh,'account.security')}><div data-rf-part="setting-row">
    {managed&&<DialogTrigger label={translate(zh,"sync.signInMethods")} variant="text" disabled={inactive} options={{width:520,beforeClose:()=>!pending}}
@@ -499,7 +538,7 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
     <h3 id={id+'-methods'}>{translate(zh, "sync.signInMethods")}</h3>
     {methodsFailed&&!linked?<div data-rf-part="account-feedback"><p role="status">{translate(zh, "sync.couldNotLoadLinkedMethods")}</p>
      <button type="button" onClick={()=>refreshMethods(key=>key+1)}>{translate(zh, "sync.retry")}</button></div>:
-     <ul>{rows.map(row=><li key={row.channel}>
+     <ul>{rows.map(row=>{const identity=status?.identities.find(value=>value.provider===row.channel);return <li key={row.channel}>
       <div data-rf-part="setting-row" data-rf-layout="account-method">
        <div data-rf-part="account-method-label">
         <Icon name={row.icon}/>
@@ -519,11 +558,17 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
        </div>
       </div>
       {mode===row.edit&&verification}
-     </li>)}</ul>}
+      {identity&&<div data-rf-part="setting-row">
+       <span>{!identity.verified?translate(zh,'account.unverified'):identity.verifiedAt?translate(zh,'account.verifiedAt',[liveDate(identity.verifiedAt)]):translate(zh,'account.verificationTimeUnknown')}</span>
+       <AccountConfirm zh={zh} label={translate(zh,'account.unlink')} detail={translate(zh,'account.unlinkConfirm')}
+        disabled={!identity.canUnbind||inactive||!accountSelfServiceWritable()}
+        onConfirm={manageDevice('identity.unlink',identity.identityId)}/>
+      </div>}
+     </li>;})}</ul>}
    </section>}>
     {translate(zh,"sync.signInMethods")}
    </DialogTrigger>}
-    <button type="button" data-rf-variant="ghost" data-rf-tone="danger" disabled={inactive} onClick={()=>accountAction('logout')}>{translate(zh, "sync.signOut")}</button>
+
    </div></SettingsGroup>
    <SettingsGroup title={translate(zh,'account.membership')}><div data-rf-part="setting-row">{access}
     <button type="button" data-rf-variant="text" disabled={inactive} onClick={()=>accountAction('refresh')}>{translate(zh, "sync.refreshAccess")}</button></div>
@@ -533,6 +578,28 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
     <div data-rf-part="setting-row">{translate(zh,'account.installation')}<span>{translate(zh,status?.summary?.installation==='associated'?'account.associated':'account.unknown')}</span></div>
     <div data-rf-part="setting-row">{translate(zh,'account.session')}<span>{translate(zh,status?.summary?.session==='active'?'account.active':'account.unknown')}</span></div>
     <div data-rf-part="setting-row">{translate(zh,'account.workspace')}<span>{translate(zh,spaceBinding==='associated'?'account.associated':spaceBinding==='noBinding'?'account.noBinding':'account.unknown')}</span></div>
+    {devices&&<>
+     {devices.installations.map(device=><div key={device.installationId} data-rf-part="setting-row">
+      <span>{device.platform} {device.label} · {device.current?translate(zh,'account.currentDevice'):liveDate(device.lastActiveAt)}</span>
+      {!device.current&&<AccountConfirm zh={zh} disabled={inactive||!accountSelfServiceWritable()} label={translate(zh,'account.releaseSeat')}
+       detail={translate(zh,'account.releaseSeatConfirm')} onConfirm={manageDevice('installation.release',device.installationId)}/>}
+     </div>)}
+     <p data-rf-part="setting-row">{translate(zh,'account.activeSessions',[devices.sessions.length])}</p>
+     {devices.sessions.map((session,index)=><div key={index} data-rf-part="setting-row">
+      <span>{session.current?translate(zh,'account.currentSession'):translate(zh,'account.session')}</span>
+      <time dateTime={session.lastActiveAt}>{liveDate(session.lastActiveAt)}</time>
+     </div>)}
+     {devices.workspaceDevices.map(device=><div key={device.deviceId} data-rf-part="setting-row">
+      <span>{device.platform} {device.label} · {translate(zh,'account.workspace')}</span>
+      <AccountConfirm zh={zh} disabled={inactive||!accountSelfServiceWritable()} label={translate(zh,'account.revokeBinding')}
+       detail={translate(zh,'account.revokeBindingConfirm')} onConfirm={manageDevice('workspace-device.revoke',device.deviceId)}/>
+     </div>)}
+    </>}
+    {deviceState?.scope===scope&&!devices&&<p data-rf-part="setting-row" role="status">{translate(zh,'account.devicesUnavailable')}</p>}
+    <div data-rf-part="setting-row"><AccountConfirm zh={zh} disabled={inactive} label={translate(zh,'sync.signOut')}
+     detail={translate(zh,'account.signOutConfirm')} onConfirm={async()=>{if(!context)return;
+      const result=await nativeInvoke<SyncAccountState>('platform.account.logout',{context});if(lastScope.current===scope)complete(result);
+     }}/></div>
    </SettingsGroup>
    <SettingsGroup title={translate(zh,'account.redemption')}><div data-rf-part="setting-row">    {active&&<span hidden={!canRedeem}>
      <DialogTrigger label={redemptionLabel} variant="text" disabled={inactive}
@@ -558,7 +625,6 @@ export function SyncAccount({value,context,locale,busy,blocked,active=true,joini
    <p data-rf-part="setting-row">{translate(zh,'account.historyInfo')}</p></SettingsGroup>
    {!mode&&feedback}
   </>:<>
-   <SettingsGroup title={translate(zh,'account.basics')}><p data-rf-part="setting-row">{translate(zh,'account.signedOut')}</p></SettingsGroup>
    <SettingsGroup title={translate(zh,'account.security')}><div data-rf-part="account-signin">
    {!joining&&<div data-rf-part="account-brand">
     <Icon name="reeflat-logo" defaultOnly/>

@@ -77,7 +77,7 @@ export default function SyncSettings({context,locale,active,records,onOpenAccoun
     </div>
    </div>
    {recovering?<div data-rf-part="setting-row" role="status">{relayFailure(zh,relay.code||'sync_switch_pending')}</div>:
-    !selecting&&(selectedMode==='hub'?<HubConnection key={account.account?.id} context={context} locale={locale} active={active} eligible={eligible}>{acceleration}</HubConnection>
+    !selecting&&(selectedMode==='hub'?<HubConnection key={account.account?.accountId} context={context} locale={locale} active={active} eligible={eligible}>{acceleration}</HubConnection>
     :selectedMode==='s3'?<S3RelaySettings context={context} locale={locale} status={relay} eligible={eligible} onChange={setRelay}>{acceleration}</S3RelaySettings>
     :<div data-rf-part="setting-row" data-rf-layout="sync-status"><strong>{translate(zh,'sync.syncStatus')}</strong><span data-rf-ui="badge" data-rf-size="sm" role="status">{translate(zh,'sync.modeLocalOnly')}</span></div>)}
    <SyncModePanel context={context} locale={locale} mode={activeMode} target={selectedMode} eligible={eligible} active={active} recovering={recovering}

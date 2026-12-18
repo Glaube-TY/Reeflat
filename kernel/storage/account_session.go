@@ -126,7 +126,7 @@ func (r *Root) ReadAccountSession(ctx context.Context, protector platform.Secret
 	}
 	var session *account.Session
 	if !bytes.Equal(plain, []byte("null")) {
-		session, err = account.DecodeSession(plain)
+		session, err = account.DecodeStoredSession(plain)
 		if err != nil {
 			return StoredAccountSession{}, errors.Join(ErrIncompatible, err)
 		}

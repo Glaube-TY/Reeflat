@@ -14,12 +14,13 @@ type LinkedMethods struct {
 }
 
 type Methods struct {
-	Actions map[string]bool        `json:"actions"`
-	Summary *DisplayAccountSummary `json:"summary,omitempty"`
-	Email   bool                   `json:"email"`
-	Phone   bool                   `json:"phone"`
-	WeChat  bool                   `json:"wechat"`
-	Linked  *LinkedMethods         `json:"linked"`
+	Identities []Identity             `json:"identities"`
+	Actions    map[string]bool        `json:"actions"`
+	Summary    *DisplayAccountSummary `json:"summary,omitempty"`
+	Email      bool                   `json:"email"`
+	Phone      bool                   `json:"phone"`
+	WeChat     bool                   `json:"wechat"`
+	Linked     *LinkedMethods         `json:"linked"`
 }
 
 type DisplayProfile struct {
@@ -125,6 +126,15 @@ func (c *Client) VerifyCode(ctx context.Context, session *Session, action, recip
 	})
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(action, "link-") {
+		var bound struct {
+			Bound bool `json:"bound"`
+		}
+		if exactObject(source, []string{"bound"}, &bound) != nil || !bound.Bound {
+			return nil, responseFailure(http.MethodPost, ErrProtocol)
+		}
+		return session, nil
 	}
 	result, err := DecodeSession(source)
 	if err != nil {

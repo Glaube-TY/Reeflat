@@ -142,16 +142,9 @@ func (c *Client) send(ctx context.Context, method, path, access string, input an
 	}
 	request.Header.Set("Accept", "application/json")
 	switch path {
-	case reeflatAPIPath + "/login/methods":
-		request.Header.Set("X-Reeflat-Account-Contract", "capabilities-v2")
-	case reeflatAPIPath + "/account", reeflatAPIPath + "/login", reeflatAPIPath + "/register",
-		reeflatAPIPath + "/login/verify", reeflatAPIPath + "/login/claim", reeflatAPIPath + "/login/replace",
-		reeflatAPIPath + "/token/refresh", reeflatAPIPath + "/browser/poll", reeflatAPIPath + "/redemption/redeem":
-		request.Header.Set("X-Reeflat-Account-Contract", "membership-v1")
-	}
-	switch path {
 	case reeflatAPIPath + "/login/methods", reeflatAPIPath + "/login", reeflatAPIPath + "/register", reeflatAPIPath + "/login/verify", reeflatAPIPath + "/browser/poll",
-		reeflatAPIPath + "/login/replace", reeflatAPIPath + "/login/claim", reeflatAPIPath + "/hub/devices", reeflatAPIPath + "/hub/presence",
+		reeflatAPIPath + "/login/replace", reeflatAPIPath + "/login/claim",
+		reeflatAPIPath + "/account/identities/unlink", reeflatAPIPath + "/account/installations/release", reeflatAPIPath + "/account/workspace-devices/revoke", reeflatAPIPath + "/hub/devices", reeflatAPIPath + "/hub/presence",
 		reeflatAPIPath + "/sync/offers", reeflatAPIPath + "/sync/offers/ack", reeflatAPIPath + "/sync/offers/session",
 		reeflatAPIPath + "/hub/selection", reeflatAPIPath + "/hub/selection/source", reeflatAPIPath + "/hub/selection/stage",
 		reeflatAPIPath + "/hub/selection/activate", reeflatAPIPath + "/hub/selection/publish",

@@ -22,8 +22,8 @@ var ErrConflict = errors.New("conflict")
 var bearerPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 
 type Profile struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
+	ID    string `json:"accountId"`
+	Email string `json:"emailLabel"`
 	*Membership
 }
 type Membership struct {
@@ -47,7 +47,7 @@ type Session struct {
 type accountWire struct {
 	Account             Profile  `json:"account"`
 	Entitlements        []string `json:"entitlements"`
-	RedemptionAvailable *bool    `json:"redemptionAvailable,omitempty"`
+	RedemptionAvailable *bool    `json:"redemptionAvailable"`
 }
 type sessionWire struct {
 	accountWire
@@ -82,13 +82,29 @@ func (s *Session) AccountID() string {
 	return s.profile.ID
 }
 
-// EncodeSecret is only for trusted encrypted storage; Session's ordinary JSON contains public status.
+type storedAccountProfile struct {
+	ID    string `json:"id"`
+	Email string `json:"email"`
+	*Membership
+}
+type storedSessionWire struct {
+	Account             storedAccountProfile `json:"account"`
+	Entitlements        []string             `json:"entitlements"`
+	RedemptionAvailable *bool                `json:"redemptionAvailable,omitempty"`
+	AccessToken         string               `json:"accessToken"`
+	AccessExpiresAt     string               `json:"accessExpiresAt"`
+	RefreshToken        string               `json:"refreshToken"`
+	RefreshExpiresAt    string               `json:"refreshExpiresAt"`
+}
+
+// EncodeSecret belongs to the encrypted local envelope, not the account HTTP contract.
 func (s *Session) EncodeSecret() ([]byte, error) {
 	if s == nil {
 		return []byte("null"), nil
 	}
-	wire := sessionWire{
-		accountWire: accountWire{s.profile, slices.Clone(s.entitlements), s.redemptionAvailable},
+	wire := storedSessionWire{
+		Account:      storedAccountProfile{s.profile.ID, s.profile.Email, s.profile.Membership},
+		Entitlements: slices.Clone(s.entitlements), RedemptionAvailable: s.redemptionAvailable,
 		AccessToken: s.access, AccessExpiresAt: s.accessExpires.UTC().Format(time.RFC3339Nano),
 		RefreshToken: s.refresh, RefreshExpiresAt: s.refreshExpires.UTC().Format(time.RFC3339Nano),
 	}
@@ -96,11 +112,53 @@ func (s *Session) EncodeSecret() ([]byte, error) {
 	if err != nil || len(source) > 32768 {
 		return nil, ErrProtocol
 	}
-	if _, err := DecodeSession(source); err != nil {
+	if _, err := DecodeStoredSession(source); err != nil {
 		return nil, err
 	}
 	return source, nil
 }
+
+// DecodeStoredSession accepts only authenticated, locally protected session bytes.
+func DecodeStoredSession(source []byte) (*Session, error) {
+	var fields map[string]json.RawMessage
+	var wire storedSessionWire
+	if len(source) > 32768 || contract.Decode(source, &fields) != nil {
+		return nil, ErrProtocol
+	}
+	required := []string{"account", "entitlements", "accessToken", "accessExpiresAt", "refreshToken", "refreshExpiresAt"}
+	profileKeys := []string{"id", "email"}
+	if flag, ok := fields["redemptionAvailable"]; ok {
+		if !displayBool(flag) {
+			return nil, ErrProtocol
+		}
+		required = append(required, "redemptionAvailable")
+		profileKeys = append(profileKeys, "membership", "expiresAt", "membershipState")
+	}
+	if exactObject(source, required, &wire) != nil ||
+		exactObject(fields["account"], profileKeys, &wire.Account) != nil ||
+		!validAccountText(wire.Account.ID, 128) ||
+		wire.Account.Email != "" && !validAccountText(wire.Account.Email, 320) ||
+		wire.RedemptionAvailable != nil && !validMembership(wire.Account.Membership) ||
+		!validBearer(wire.AccessToken) || !validBearer(wire.RefreshToken) {
+		return nil, ErrProtocol
+	}
+	entitlements, err := validEntitlements(wire.Entitlements)
+	access, accessErr := parseAccountTime(wire.AccessExpiresAt)
+	refresh, refreshErr := parseAccountTime(wire.RefreshExpiresAt)
+	if err != nil || accessErr != nil || refreshErr != nil {
+		return nil, ErrProtocol
+	}
+	label := ""
+	if at := strings.LastIndexByte(wire.Account.Email, '@'); at >= 0 {
+		label = "•••" + wire.Account.Email[at:]
+	}
+	return &Session{
+		profile: Profile{ID: wire.Account.ID, Email: label, Membership: wire.Account.Membership},
+		access:  wire.AccessToken, refresh: wire.RefreshToken, accessExpires: access, refreshExpires: refresh,
+		entitlements: entitlements, redemptionAvailable: wire.RedemptionAvailable,
+	}, nil
+}
+
 func (s *Session) MarshalJSON() ([]byte, error) { return json.Marshal(s.Status()) }
 func DecodeSession(source []byte) (*Session, error) {
 	if len(source) > 32768 {
@@ -124,19 +182,15 @@ func decodeAccountPayload(source []byte, result any, wire *accountWire, addition
 	if contract.Decode(source, &fields) != nil {
 		return ErrProtocol
 	}
-	required := append([]string{"account", "entitlements"}, additionalFields...)
-	profileFields := []string{"id", "email"}
-	flag, membershipContract := fields["redemptionAvailable"]
-	if membershipContract {
-		if string(flag) != "true" && string(flag) != "false" {
-			return ErrProtocol
-		}
-		required = append(required, "redemptionAvailable")
-		profileFields = append(profileFields, "membership", "expiresAt", "membershipState")
+	required := append([]string{"account", "entitlements", "redemptionAvailable"}, additionalFields...)
+	profileFields := []string{"accountId", "emailLabel", "membership", "expiresAt", "membershipState"}
+	flag := fields["redemptionAvailable"]
+	if string(flag) != "true" && string(flag) != "false" {
+		return ErrProtocol
 	}
 	if exactObject(source, required, result) != nil ||
 		exactObject(fields["account"], profileFields, &wire.Account) != nil ||
-		!validProfile(wire.Account) || membershipContract && !validMembership(wire.Account.Membership) {
+		string(fields["account"]) == "null" || !validProfile(wire.Account) || !validMembership(wire.Account.Membership) {
 		return ErrProtocol
 	}
 	entitlements, err := validEntitlements(wire.Entitlements)
@@ -172,7 +226,7 @@ func validAccountText(value string, maximum int) bool {
 	return value != "" && utf8.ValidString(value) && len(utf16.Encode([]rune(value))) <= maximum && !strings.ContainsRune(value, 0)
 }
 func validProfile(profile Profile) bool {
-	return validAccountText(profile.ID, 128) && (profile.Email == "" || validAccountText(profile.Email, 320))
+	return validAccountText(profile.ID, 128) && (profile.Email == "" || validAccountText(profile.Email, 320) && strings.HasPrefix(profile.Email, "•••@"))
 }
 func validBearer(value string) bool {
 	return len(value) > 0 && len(value) <= 4096 && bearerPattern.MatchString(value)

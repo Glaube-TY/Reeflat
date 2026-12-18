@@ -29,7 +29,7 @@ type accountBrowserFlow struct {
 
 func (h *Host) accountDefinitions() []broker.Definition {
 	definitions := []broker.Definition{}
-	for _, operation := range []string{"status", "portal", "login", "register", "methods", "profile.read", "profile.update", "code.send", "code.verify", "login.limit.status", "login.replace", "login.cancel", "browser.start", "wechat.start", "browser.poll", "refresh", "logout", "revoke", "proof", "proof.status", "proofs", "entitlement.redeem"} {
+	for _, operation := range []string{"status", "portal", "login", "register", "methods", "profile.read", "profile.update", "devices.read", "identity.unlink", "installation.release", "workspace-device.revoke", "code.send", "code.verify", "login.limit.status", "login.replace", "login.cancel", "browser.start", "wechat.start", "browser.poll", "refresh", "logout", "revoke", "proof", "proof.status", "proofs", "entitlement.redeem"} {
 		mode := "write"
 		if accountReadOperation(operation) {
 			mode = "read"
@@ -74,7 +74,7 @@ func (h *Host) accountDefinitions() []broker.Definition {
 	return definitions
 }
 func accountReadOperation(operation string) bool {
-	return operation == "status" || operation == "portal" || operation == "login.limit.status" || operation == "proof.status" || operation == "proofs"
+	return operation == "status" || operation == "portal" || operation == "login.limit.status" || operation == "proof.status" || operation == "proofs" || operation == "devices.read" || operation == "methods" || operation == "profile.read"
 }
 
 func (h *Host) accountCall(ctx context.Context, operation string, input json.RawMessage) (any, error) {
@@ -90,6 +90,8 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 		Recipient           string `json:"recipient,omitempty"`
 		DisplayName         string `json:"displayName,omitempty"`
 		ExpectedDisplayName string `json:"expectedDisplayName,omitempty"`
+		IdentityID          string `json:"identityId,omitempty"`
+		InstallationID      string `json:"installationId,omitempty"`
 		DeviceID            string `json:"deviceId,omitempty"`
 	}
 	var fields map[string]json.RawMessage
@@ -111,8 +113,12 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 		keys = append(keys, "code")
 	case "proof", "proof.status":
 		keys = append(keys, "requestId")
-	case "login.replace":
+	case "login.replace", "workspace-device.revoke":
 		keys = append(keys, "deviceId")
+	case "identity.unlink":
+		keys = append(keys, "identityId")
+	case "installation.release":
+		keys = append(keys, "installationId")
 	case "profile.update":
 		keys = append(keys, "displayName", "expectedDisplayName")
 	case "code.send":
@@ -135,6 +141,9 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 	}
 	if err := h.current(ctx); err != nil {
 		return nil, err
+	}
+	if h.backend == "docker" && (operation == "identity.unlink" || operation == "installation.release" || operation == "workspace-device.revoke") {
+		return nil, storage.ErrForbidden
 	}
 	if !accountReadOperation(operation) {
 		if err := h.write(ctx); err != nil {
@@ -278,9 +287,25 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 		if operation == "profile.update" {
 			edit = &account.DisplayNameEdit{DisplayName: request.DisplayName, ExpectedDisplayName: request.ExpectedDisplayName}
 		}
+		if edit == nil {
+			return h.account.Profile(ctx, stored.Session, nil)
+		}
 		return withRefresh(func(session *account.Session) (any, error) { return h.account.Profile(ctx, session, edit) })
+	case "devices.read":
+		return h.account.Devices(ctx, stored.Session, h.root.SpaceID())
+	case "identity.unlink", "installation.release", "workspace-device.revoke":
+		return withRefresh(func(session *account.Session) (any, error) {
+			switch operation {
+			case "identity.unlink":
+				return nil, h.account.UnlinkIdentity(ctx, session, request.IdentityID)
+			case "installation.release":
+				return nil, h.account.ReleaseInstallation(ctx, session, request.InstallationID)
+			default:
+				return nil, h.account.RevokeWorkspaceDevice(ctx, session, h.root.SpaceID(), request.DeviceID)
+			}
+		})
 	case "methods":
-		return withRefresh(func(session *account.Session) (any, error) { return h.account.Methods(ctx, session) })
+		return h.account.Methods(ctx, stored.Session)
 	case "code.send":
 		return withRefresh(func(session *account.Session) (any, error) {
 			seconds, err := h.account.SendCode(ctx, session, request.Action, request.Recipient)
@@ -316,7 +341,7 @@ func (h *Host) accountCall(ctx context.Context, operation string, input json.Raw
 		if flow == nil || request.Code != flow.Code || stored.Revision != flow.revision {
 			return nil, storage.ErrConflict
 		}
-		session, err := h.account.BrowserPoll(ctx, flow.BrowserLogin)
+		session, err := h.account.BrowserPoll(ctx, flow.BrowserLogin, stored.Session)
 		if err != nil {
 			h.retainAccountLimit(err, stored.Revision, false)
 			if h.accountLimit != nil {

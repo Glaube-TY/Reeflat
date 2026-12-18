@@ -2,7 +2,7 @@ import {translate} from '../../../packages/i18n/messages.mts';
 
 export interface SyncAccountState {
  supported:boolean;portal?:string;signedIn:boolean;entitlements:string[];
- account:{id:string;email:string;membership?:'none'|'term'|'permanent';expiresAt?:string|null;membershipState?:'none'|'term_active'|'term_expired'|'permanent'}|null;
+ account:{accountId:string;emailLabel:string;membership?:'none'|'term'|'permanent';expiresAt?:string|null;membershipState?:'none'|'term_active'|'term_expired'|'permanent'}|null;
  redemptionAvailable?:boolean;authorizationPending?:boolean;
 }
 const syncDevicePlatforms:Record<string,string>={windows:'Windows',android:'Android',docker:'Docker',web:'Web',linux:'Linux',macos:'macOS',ios:'iOS'};
