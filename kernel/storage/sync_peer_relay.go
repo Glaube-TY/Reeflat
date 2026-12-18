@@ -124,7 +124,7 @@ func (r *Root) SignPeerMember(ctx context.Context, trust syncpeer.Trust, member 
 			return syncpeer.SignedMember{}, ErrForbidden
 		}
 	}
-	return trust.SignMember(member, proof, now, func(source []byte) ([]byte, error) {
+	return r.withEntitlementAuthority(trust).SignMember(member, proof, now, func(source []byte) ([]byte, error) {
 		return r.signSyncBytes(ctx, source)
 	})
 }

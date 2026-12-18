@@ -221,7 +221,7 @@ func (r *Root) SealSyncSwitch(ctx context.Context, plan SyncSwitchPlan) error {
 			return ErrConflict
 		}
 	}
-	if plan.Member != nil && (plan.Member.DeviceID != r.localDeviceID || plan.Trust.SpaceID != r.spaceID || plan.Trust.Offline(r.localDeviceID, plan.Proof, time.Now()) != nil) {
+	if plan.Member != nil && (plan.Member.DeviceID != r.localDeviceID || plan.Trust.SpaceID != r.spaceID || r.withEntitlementAuthority(*plan.Trust).Offline(r.localDeviceID, plan.Proof, time.Now()) != nil) {
 		return ErrForbidden
 	}
 	plan.Stage = "sealed"
@@ -368,7 +368,7 @@ func (r *Root) ActivateSyncSwitch(ctx context.Context) error {
 		return ErrConflict
 	}
 	if plan.Trust != nil {
-		if err := plan.Trust.Offline(r.localDeviceID, plan.Proof, time.Now()); err != nil {
+		if err := r.withEntitlementAuthority(*plan.Trust).Offline(r.localDeviceID, plan.Proof, time.Now()); err != nil {
 			return err
 		}
 	}
@@ -393,7 +393,7 @@ func (r *Root) ActivateSyncSwitch(ctx context.Context) error {
 		}
 	}
 	if plan.Member != nil {
-		peer := &PeerSync{root: r, binding: peerBinding{Trust: *plan.Trust, Local: *plan.Member}}
+		peer := &PeerSync{root: r, binding: peerBinding{Trust: r.withEntitlementAuthority(*plan.Trust), Local: *plan.Member}}
 		if err := r.seedPeerMode(ctx, state, peer, plan.Proof); err != nil {
 			return err
 		}

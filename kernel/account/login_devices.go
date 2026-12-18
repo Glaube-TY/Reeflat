@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 )
 
 const DeviceLimitReached = "device_limit_reached"
@@ -23,6 +24,7 @@ var installationPlatformPattern = regexp.MustCompile(`^[a-z0-9-]{1,30}$`)
 
 type Installation struct {
 	directory   string
+	protector   platform.SecretProtector
 	Key         string `json:"key"`
 	DisplayName string `json:"displayName"`
 	Platform    string `json:"platform"`
@@ -43,6 +45,9 @@ func (c *Client) SetInstallation(installation Installation) error {
 	if c.installation.CompareAndSwap(nil, &header) || *c.installation.Load() == header {
 		if installation.directory != "" {
 			c.workspaceDirectory.CompareAndSwap(nil, &installation.directory)
+			if installation.protector != nil {
+				c.keyDisk.CompareAndSwap(nil, newEntitlementCacheFile(installation.directory, c.Origin(), installation.Key, installation.protector))
+			}
 		}
 		return nil
 	}

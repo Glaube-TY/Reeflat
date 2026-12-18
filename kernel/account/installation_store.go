@@ -50,6 +50,7 @@ func LoadInstallation(ctx context.Context, directory, displayName, platformName 
 	}
 	return Installation{
 		directory:   directory,
+		protector:   protector,
 		Key:         base64.RawURLEncoding.EncodeToString(key),
 		DisplayName: displayName,
 		Platform:    platformName,

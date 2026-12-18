@@ -18,11 +18,18 @@ const OfflineWindow = 7 * 24 * time.Hour
 const leaseLifetime = 2 * time.Minute
 
 type Trust struct {
+	authority *account.Client
 	Scope
 	AccountID      string                 `json:"accountId"`
 	Issuer         string                 `json:"issuer"`
 	EntitlementKey account.EntitlementKey `json:"entitlementKey"`
 	Administrator  ed25519.PublicKey      `json:"administrator"`
+}
+
+// WithEntitlementAuthority attaches the issuer verifier without changing the binding.
+func (trust Trust) WithEntitlementAuthority(authority *account.Client) Trust {
+	trust.authority = authority
+	return trust
 }
 
 type Member struct {
@@ -48,12 +55,20 @@ type OfflineProof struct {
 }
 
 func (trust Trust) verifyProof(deviceID string, credential []byte, now time.Time) (account.EntitlementClaims, error) {
-	proof, err := account.RestoreProof(credential, trust.AccountID, deviceID, trust.SpaceID, now)
+	var proof *account.Proof
+	var err error
+	if trust.authority != nil {
+		proof, err = trust.authority.RestoreTrustedPeerProof(credential, trust.Issuer, trust.AccountID, deviceID, trust.SpaceID, now, trust.EntitlementKey)
+	} else if trust.Issuer != "api.reeflat.cn" {
+		proof, err = account.RestoreProof(credential, trust.AccountID, deviceID, trust.SpaceID, now)
+	} else {
+		err = account.ErrUnavailable
+	}
 	if err != nil {
 		return account.EntitlementClaims{}, errors.Join(ErrEntitlement, err)
 	}
 	claims := proof.Claims()
-	if proof.TrustedKey() != trust.EntitlementKey || claims.Issuer != trust.Issuer || claims.IssuedAt < 1 {
+	if (trust.authority == nil && proof.TrustedKey() != trust.EntitlementKey) || claims.Issuer != trust.Issuer || claims.IssuedAt < 1 {
 		return account.EntitlementClaims{}, ErrEntitlement
 	}
 	return claims, nil
@@ -91,7 +106,10 @@ func (trust Trust) Offline(deviceID string, proof OfflineProof, now time.Time) e
 		return ErrEntitlement
 	}
 	claims, err := trust.verifyProof(deviceID, proof.Credential, now)
-	if err != nil || claims.IssuedAt != proof.VerifiedAt {
+	if err != nil {
+		return err
+	}
+	if claims.IssuedAt != proof.VerifiedAt {
 		return ErrEntitlement
 	}
 	return nil

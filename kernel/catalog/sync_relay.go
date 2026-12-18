@@ -224,7 +224,7 @@ func (h *Host) relayTransfer(ctx context.Context, work func(context.Context) err
 }
 
 func relayCode(err error) string {
-	for _, candidate := range []error{syncpeer.ErrProtocol, s3relay.ErrConfig, s3relay.ErrRemote, s3relay.ErrUnlock, s3relay.ErrIntegrity, s3relay.ErrOccupied,
+	for _, candidate := range []error{account.ErrEntitlementKeyRetired, account.ErrEntitlementKeyUnknown, syncpeer.ErrProtocol, s3relay.ErrConfig, s3relay.ErrRemote, s3relay.ErrUnlock, s3relay.ErrIntegrity, s3relay.ErrOccupied,
 		storage.ErrPeerRootNotEmpty, storage.ErrSyncSwitchPending, storage.ErrSyncSwitchUnsettled, syncpeer.ErrEntitlement, syncpeer.ErrDenied, syncpeer.ErrFork, syncpeer.ErrWaiting, lanpeer.ErrUnreachable, errServicePortUnavailable} {
 		if errors.Is(err, candidate) {
 			return candidate.Error()
@@ -403,6 +403,11 @@ func (h *Host) relayCheck(ctx context.Context, renew bool) error {
 	manager := h.relay
 	settings := manager.settings
 	now := time.Now().UTC()
+	if h.account != nil {
+		call, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = h.account.RefreshEntitlementKeys(call)
+		cancel()
+	}
 	invite := settings.Admission
 	if !invite.Trust.Current() {
 		return syncpeer.ErrProtocol

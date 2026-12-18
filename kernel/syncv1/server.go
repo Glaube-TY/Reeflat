@@ -91,7 +91,29 @@ type Welcome struct {
 type Trust struct {
 	AccountID, SpaceID, Epoch, ServerKey, Issuer string
 	EntitlementKey                               account.EntitlementKey
+	EntitlementAuthority                         *account.Client
 }
+
+func (trust Trust) verifyEntitlement(ctx context.Context, token, device, space string, now time.Time) (account.EntitlementClaims, error) {
+	if trust.EntitlementAuthority != nil {
+		return trust.EntitlementAuthority.VerifyIssuerEntitlement(ctx, token, trust.Issuer, trust.AccountID, device, space, now)
+	}
+	if trust.Issuer == "api.reeflat.cn" {
+		return account.EntitlementClaims{}, account.ErrUnavailable
+	}
+	return account.VerifyEntitlement(token, trust.EntitlementKey, trust.AccountID, device, space, now)
+}
+func entitlementKeyDenial(err error) error {
+	switch {
+	case errors.Is(err, account.ErrEntitlementKeyRetired):
+		return &ProtocolError{Status: 403, Code: "entitlement_key_retired"}
+	case errors.Is(err, account.ErrEntitlementKeyUnknown):
+		return &ProtocolError{Status: 403, Code: "entitlement_key_unknown"}
+	default:
+		return nil
+	}
+}
+
 type Member struct {
 	PublicKey  ed25519.PublicKey
 	Generation string
@@ -437,7 +459,10 @@ func (s *Server) spaceJoin(w http.ResponseWriter, r *http.Request, now time.Time
 	if err != nil {
 		return &ProtocolError{Status: 403, Code: "scope_denied"}
 	}
-	claims, err := account.VerifyEntitlement(probe.Entitlement, trust.EntitlementKey, trust.AccountID, probe.DeviceID, probe.SpaceID, now)
+	claims, err := trust.verifyEntitlement(ctx, probe.Entitlement, probe.DeviceID, probe.SpaceID, now)
+	if denial := entitlementKeyDenial(err); denial != nil {
+		return denial
+	}
 	if err != nil || claims.Issuer != trust.Issuer || claims.IssuedAt > now.Unix()+5 || claims.IssuedAt+120 <= now.Unix() {
 		return &ProtocolError{Status: 403, Code: "membership_required"}
 	}
@@ -527,7 +552,10 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request, now time.Time
 	if request.Epoch != nil && *request.Epoch != trust.Epoch {
 		return &ProtocolError{Status: 409, Code: "epoch_mismatch"}
 	}
-	claims, err := account.VerifyEntitlement(request.Entitlement, trust.EntitlementKey, trust.AccountID, request.DeviceID, trust.SpaceID, now)
+	claims, err := trust.verifyEntitlement(ctx, request.Entitlement, request.DeviceID, trust.SpaceID, now)
+	if denial := entitlementKeyDenial(err); denial != nil {
+		return denial
+	}
 	if err != nil || claims.Issuer != trust.Issuer || claims.IssuedAt > now.Unix()+5 || claims.IssuedAt+120 <= now.Unix() {
 		return &ProtocolError{Status: 403, Code: "membership_required"}
 	}

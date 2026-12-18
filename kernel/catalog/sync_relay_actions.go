@@ -389,7 +389,7 @@ func (h *Host) activateRelay(ctx context.Context, request relayInput, phase stri
 	defer client.Close()
 	var master []byte
 	if phase == "join" {
-		if _, err := invite.Trust.Refresh(device.DeviceID, syncpeer.OfflineProof{}, proof, nil, now); err != nil {
+		if _, err := invite.Trust.WithEntitlementAuthority(h.account).Refresh(device.DeviceID, syncpeer.OfflineProof{}, proof, nil, now); err != nil {
 			return err
 		}
 		if request.Recovery != "" && request.Password == "" {

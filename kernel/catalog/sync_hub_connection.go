@@ -399,8 +399,6 @@ func (h *Host) configureSyncAuthority(ctx context.Context, session *account.Sess
 		if err = h.root.ConfigureSyncBinding(ctx, current); err != nil {
 			return nil, err
 		}
-		key := proof.TrustedKey()
-		h.syncSigningKey.Store(&key)
 	}
 	nonce, err := contract.NewID()
 	if err != nil {
@@ -607,11 +605,7 @@ func (h *Host) syncAuthorityTrust(ctx context.Context) (syncv1.Trust, error) {
 		active.id != binding.AccountID || binding.ServerKey != authority.key {
 		return syncv1.Trust{}, storage.ErrForbidden
 	}
-	key := h.syncSigningKey.Load()
-	if key == nil {
-		return syncv1.Trust{}, account.ErrUnavailable
-	}
-	return syncv1.Trust{SpaceID: h.root.SpaceID(), AccountID: binding.AccountID, Epoch: binding.Epoch, ServerKey: binding.ServerKey, Issuer: binding.Issuer, EntitlementKey: *key}, nil
+	return syncv1.Trust{SpaceID: h.root.SpaceID(), AccountID: binding.AccountID, Epoch: binding.Epoch, ServerKey: binding.ServerKey, Issuer: binding.Issuer, EntitlementAuthority: h.account}, nil
 }
 
 func (h *Host) syncAuthorityMaintenance(ctx context.Context, authority *syncAuthority) {
@@ -674,9 +668,7 @@ func (h *Host) refreshSyncAuthority(ctx context.Context, authority *syncAuthorit
 	if err != nil || session.AccountID() != binding.AccountID {
 		return
 	}
-	if key, err := h.account.EntitlementKey(call); err == nil {
-		h.syncSigningKey.Store(&key)
-	}
+	_ = h.account.RefreshEntitlementKeys(call)
 	remote, _ := h.root.ServiceRemoteAddress(call, h.device, nil, "")
 	location := contract.HubLocation{Address: authority.address, Identity: binding.Epoch, ServerKey: binding.ServerKey}
 	if ctx.Err() == nil && h.lanLife.Err() == nil && h.syncService.Load() == authority && location.ValidateAdvertisement() == nil {

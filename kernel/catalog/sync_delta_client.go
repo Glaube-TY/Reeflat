@@ -350,7 +350,7 @@ func (h *Host) probeSyncSpace(ctx context.Context, session *account.Session, bin
 	}
 	if status != http.StatusOK {
 		switch reply.Code {
-		case "membership_required", "scope_denied", "protocol_version", "device_revoked", "epoch_mismatch", "unauthenticated", "clock_skew":
+		case "entitlement_key_retired", "entitlement_key_unknown", "membership_required", "scope_denied", "protocol_version", "device_revoked", "epoch_mismatch", "unauthenticated", "clock_skew":
 			return syncv1.SpaceJoinTarget{}, false, &syncv1.ProtocolError{Status: status, Code: reply.Code}
 		default:
 			return syncv1.SpaceJoinTarget{}, false, errors.New("hub_unreachable")

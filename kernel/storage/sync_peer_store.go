@@ -36,6 +36,12 @@ type peerRow struct {
 
 const peerBindingDomain = "peer:binding"
 
+// SetEntitlementAuthority is trusted host wiring, not a property of an invite.
+func (r *Root) SetEntitlementAuthority(client *account.Client) { r.entitlementAuthority.Store(client) }
+func (r *Root) withEntitlementAuthority(trust syncpeer.Trust) syncpeer.Trust {
+	return trust.WithEntitlementAuthority(r.entitlementAuthority.Load())
+}
+
 func peerGet(ctx context.Context, db stateReader, scope, kind, key string, result any) (bool, error) {
 	var body []byte
 	err := db.QueryRowContext(ctx, "SELECT body FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type=? AND entity_id=?", scope, kind, key).Scan(&body)
@@ -114,6 +120,7 @@ func (r *Root) OpenPeerSync(ctx context.Context, trust syncpeer.Trust, local syn
 	if err != nil || identity == nil || !bytes.Equal(identity.public, local.PublicKey) {
 		return nil, errors.Join(ErrForbidden, err)
 	}
+	trust = r.withEntitlementAuthority(trust)
 	binding := peerBinding{Trust: trust, Local: local}
 	peer := &PeerSync{root: r, binding: binding}
 	var offline syncpeer.OfflineProof

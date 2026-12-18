@@ -129,7 +129,7 @@ func (hub *backgroundHub) publishNotificationAlarms(ctx context.Context) {
 		plan.Slots = []alarmSlot{}
 	case binding != nil:
 		if binding.AccountID != account || route != nil && route.epoch == binding.Epoch && (slices.Contains(
-			[]string{"unauthenticated", "forbidden", "not_entitled", "device_revoked", "membership_required", "scope_denied", "epoch_mismatch"}, route.issue)) {
+			[]string{"unauthenticated", "forbidden", "not_entitled", "device_revoked", "entitlement_key_retired", "entitlement_key_unknown", "membership_required", "scope_denied", "epoch_mismatch"}, route.issue)) {
 			plan.Slots = []alarmSlot{}
 		} else if !binding.Paused && route != nil && route.epoch == binding.Epoch && (route.route == "lan" || route.route == "remote") {
 			plan.FreshUntil = now.Add(alarmPlanFreshness).UnixMilli()

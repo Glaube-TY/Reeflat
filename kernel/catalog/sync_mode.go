@@ -20,7 +20,6 @@ type modeSwitchDraft struct {
 	generation  uint64
 	plan        storage.SyncSwitchPlan
 	expires     time.Time
-	hubKey      account.EntitlementKey
 	previousHub *storage.SyncBinding
 }
 
@@ -129,7 +128,6 @@ func (h *Host) previewModeSwitch(ctx context.Context, request relayInput) (modeS
 			return view, errors.New(relayCode(err))
 		}
 		if request.Mode == "hub" {
-			draft.hubKey = proof.TrustedKey()
 			err = h.prepareModeHub(ctx, &draft.plan, identity.PublicKey, proof)
 		} else {
 			err = h.prepareModePeer(ctx, &draft.plan, &settings, request, identity.PublicKey, proof, now)
@@ -207,7 +205,7 @@ func (h *Host) prepareModePeer(ctx context.Context, plan *storage.SyncSwitchPlan
 	if err != nil {
 		return err
 	}
-	plan.Proof, err = trust.Refresh(member.DeviceID, syncpeer.OfflineProof{}, proof, nil, now)
+	plan.Proof, err = trust.WithEntitlementAuthority(h.account).Refresh(member.DeviceID, syncpeer.OfflineProof{}, proof, nil, now)
 	if err != nil {
 		return err
 	}
@@ -306,9 +304,6 @@ func (h *Host) confirmModeSwitch(ctx context.Context, draft *modeSwitchDraft, re
 		return relayStatus{}, errors.New(relayCode(err))
 	}
 	h.relay.switchDraft.CompareAndSwap(draft, nil)
-	if draft.plan.Hub != nil {
-		h.syncSigningKey.Store(&draft.hubKey)
-	}
 	h.wakePeerSync()
 	err := h.finishModeSwitch(ctx)
 	return h.relayStatus(err), nil

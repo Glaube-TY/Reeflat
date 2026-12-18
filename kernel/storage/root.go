@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/Glaube-TY/Reeflat/kernel/platform"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/Glaube-TY/Reeflat/kernel/account"
+	"github.com/Glaube-TY/Reeflat/kernel/platform"
 )
 
 var (
@@ -35,15 +37,16 @@ const fixtureMarker = "Reeflat isolated Go migration fixture; format 1\n"
 
 // Root is private storage authority, never a plugin SDK object.
 type Root struct {
-	rotation        snapshotRotation
-	UpdateGate      UpdateGate
-	indexWorkers    sync.WaitGroup
-	cancelIndex     context.CancelFunc
-	recoveryOffline bool
-	mu              sync.Mutex
-	attachments     sparseStorage
-	sharedWrites    sync.Mutex
-	peerWork        sync.Mutex
+	entitlementAuthority atomic.Pointer[account.Client]
+	rotation             snapshotRotation
+	UpdateGate           UpdateGate
+	indexWorkers         sync.WaitGroup
+	cancelIndex          context.CancelFunc
+	recoveryOffline      bool
+	mu                   sync.Mutex
+	attachments          sparseStorage
+	sharedWrites         sync.Mutex
+	peerWork             sync.Mutex
 
 	path        string
 	dir         *os.Root
