@@ -5,6 +5,6 @@
   "description": "Reeflat CSS theme and icon pack authoring SDK",
   "exports": {".": {"types": "./index.d.ts", "import": "./pack.mjs"}},
   "bin": {"reeftheme": "./pack.mjs"},
-  "files": ["pack.mjs", "index.d.ts", "README.md", "TOKENS.md"],
+  "files": ["pack.mjs", "index.d.ts", "README.md", "view-tokens.json"],
   "engines": {"node": ">=22.22.2"}
 }

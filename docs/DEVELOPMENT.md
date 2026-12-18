@@ -2,6 +2,8 @@
 
 在仓库根目录执行命令。使用 [工具链清单](../tool/platform-toolchain.json)锁定的 Node、npm、Go 和 Rust，以及仓库的依赖锁文件。
 
+发布身份、数据延续和只读导航的固定边界见[发布身份登记表](RELEASE_IDENTITIES.md)。
+
 ## Web 与 Go
 
 ```sh

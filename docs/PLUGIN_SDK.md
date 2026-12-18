@@ -1,5 +1,7 @@
 # 插件、主题与公共 SDK
 
+公共入口、权限语义和主题钩子的兼容承诺见[SDK 稳定边界](sdk/STABILITY.md)。
+
 ## 开放边界
 
 宿主前端为 React；第三方作者可以使用 React、Vue、Svelte、TypeScript 或普通 JS。交付物是清单和 HTML/CSS/JS/静态资源；普通用户不安装开发工具。纯逻辑插件可以没有 HTML 或 View。
