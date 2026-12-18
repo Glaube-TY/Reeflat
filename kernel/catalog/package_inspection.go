@@ -53,6 +53,7 @@ func checkUserPackageSelection(declaration *contract.PluginDeclaration, previous
 }
 
 type packageRequest struct {
+	Enable           bool   `json:"enable,omitempty"`
 	Kind             string `json:"kind,omitempty"`
 	PackageBase64    string `json:"packageBase64"`
 	ExpectedRevision *int64 `json:"expectedRevision,omitempty"`
@@ -91,7 +92,7 @@ func (h *Host) inspectPackage(ctx context.Context, input json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	if request.ExpectedRevision != nil {
+	if request.ExpectedRevision != nil || request.Enable {
 		return nil, errors.New("invalid_argument")
 	}
 	pkg, declaration, err := decodeUserPackage(source)
@@ -121,7 +122,7 @@ func (h *Host) inspectPackage(ctx context.Context, input json.RawMessage) (any, 
 		value := previous.Revision()
 		revision = &value
 		selected = previous.Installed() && previous.Digest() == pkg.Digest()
-		if selected && issue == nil {
+		if selected && issue == nil && h.permitsExtension(previous) {
 			if _, err := h.root.LoadPluginPackage(ctx, previous); err != nil {
 				return nil, err
 			}

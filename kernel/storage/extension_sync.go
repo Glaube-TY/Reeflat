@@ -200,16 +200,77 @@ func (r *Root) admitExtensionForSyncProjection(ctx context.Context, key string) 
 	return "", ErrForbidden
 }
 
-func (r *Root) readExtension(ctx context.Context, key string, lookup func(context.Context, string) (*FileMetadata, []byte, error)) (*extensionSelection, *contract.PackageEnvelope, *FileMetadata, error) {
+func readExtensionSelection(ctx context.Context, key string, lookup func(context.Context, string) (*FileMetadata, []byte, error)) (*extensionSelection, *FileMetadata, error) {
 	file, contents, err := lookup(ctx, extensionPath(key))
 	if err != nil || file == nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	var value extensionSelection
 	var fields map[string]any
 	if contract.Decode(contents, &fields) != nil || len(fields) != 6 || contract.Decode(contents, &value) != nil || value.Format != 1 || value.Key != key || !extensionKey(key) || !bareHashPattern.MatchString(value.Digest) || !value.Installed && value.Enabled || len(value.Chunks) < 1 || len(value.Chunks) > 4 {
-		return nil, nil, nil, ErrIncompatible
+		return nil, nil, ErrIncompatible
 	}
+	return &value, file, nil
+}
+
+type ExtensionIntent struct {
+	Version   string
+	Installed bool
+	Enabled   bool
+}
+
+func (r *Root) ExtensionIntents(ctx context.Context) (map[string]ExtensionIntent, error) {
+	keys, err := r.extensionKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	intents := make(map[string]ExtensionIntent)
+	for _, key := range keys {
+		value, file, err := readExtensionSelection(ctx, key, r.publishedExtensionFile)
+		if err == nil && value != nil {
+			intents[key] = ExtensionIntent{file.VersionID, value.Installed, value.Enabled}
+		}
+	}
+	return intents, nil
+}
+
+func (r *Root) RescueExtension(ctx context.Context, key, version string, record *PluginInstallation, installed bool) (*PluginInstallation, error) {
+	if !extensionKey(key) || record != nil && (record.key != key || record.source != PluginUser) {
+		return nil, ErrForbidden
+	}
+	value, file, err := readExtensionSelection(ctx, key, r.publishedExtensionFile)
+	if err != nil {
+		return nil, err
+	}
+	if value == nil {
+		if version != "" || record == nil {
+			return nil, ErrConflict
+		}
+	} else {
+		if !value.Installed || version != "" && version != file.VersionID || version == "" && (record == nil || record.digest != value.Digest || record.enabled != value.Enabled) {
+			return nil, ErrConflict
+		}
+		value.Installed, value.Enabled = installed, false
+		body, err := contract.MarshalJSON(value)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := r.writeExtensionFile(ctx, extensionPath(key), body, file); err != nil {
+			return nil, err
+		}
+	}
+	if record == nil {
+		return nil, nil
+	}
+	return r.SetPluginState(ctx, record, installed, false)
+}
+
+func (r *Root) readExtension(ctx context.Context, key string, lookup func(context.Context, string) (*FileMetadata, []byte, error)) (*extensionSelection, *contract.PackageEnvelope, *FileMetadata, error) {
+	selection, file, err := readExtensionSelection(ctx, key, lookup)
+	if err != nil || selection == nil {
+		return nil, nil, nil, err
+	}
+	value := *selection
 	body := []byte{}
 	seen := map[string]bool{}
 	for index, chunk := range value.Chunks {

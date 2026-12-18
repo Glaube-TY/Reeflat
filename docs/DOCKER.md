@@ -70,9 +70,15 @@ Web 密码只用于同源 POST /api/auth/login 校验，成功后浏览器在当
 
 已有 NAS 更新沿用实际容器、卷、受信证书和账号来源。数据处理前先核对授权与可恢复性。GlaubePlatform 仅处理账号、权益和发现。
 
+## 扩展信任与安全模式
+
+管理者用 Web 密码或管理密钥登录后，可在集市确认信任。同一实例的所有浏览器共享该空间的决定。默认空间位于 `/data/root`。信任设置位于同一持久卷的 `/data/.reeflat-settings/application-settings.sqlite`。自定义空间路径时，保留其同级私有目录。确保容器用户可读写。设置不可用时暂停第三方扩展。
+
+以 `--safe-mode` 或 `REEFLAT_SAFE_MODE=1` 启动容器。服务会在加载扩展前进入安全模式。可用管理网页停用或卸载故障包。移除强制参数或环境变量并重启容器。随后在工作台明确退出安全模式。
+
 ## 浏览器工作台与接口
 
-启动后打开完整版 HTTPS 地址，使用配置的访问密码进入。Windows 与 Docker 使用同一 Web 工作台、设置、Notes/Tasks、共享编辑器、插件管理、主题和图标，浏览器刷新不创建新 Root。第三方包同步到达后自动注册；独立 Web View 使用平台租约、隔离文档和 MessageChannel，宿主令牌不进入插件。组件菜单、通知、主题与图标仍复用 SDK；普通原生桌面操作按实际能力隐藏或拒绝。
+启动后打开完整版 HTTPS 地址，使用配置的访问密码进入。Windows 与 Docker 使用同一 Web 工作台、设置、Notes/Tasks、共享编辑器、插件管理、主题和图标，浏览器刷新不创建新 Root。同步到达的第三方包须在本机信任后才能运行。独立 Web View 使用平台租约、隔离文档和 MessageChannel，宿主令牌不进入插件。组件菜单、通知、主题与图标仍复用 SDK；普通原生桌面操作按实际能力隐藏或拒绝。
 
 认证后的 GET /api/catalog、/api/openapi.json 和 POST /api/operations/<operationId> 来自当前 Broker；/api/broker 供共享 Web 使用。/api/docs/ 提供同源 Swagger UI，页面和资源不含空间秘密，业务规范仍需 Bearer。POST /mcp 与 /mcp/plugins/<key> 使用官方 Go MCP SDK 的无状态 Streamable HTTP，支持分层目录与实际方法，遵守 providedApis/transports。Docker 不伪造 Windows 原生交付回执，也不提供无意义的 reeflat_observe。
 

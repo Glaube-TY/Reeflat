@@ -13,6 +13,7 @@ import {mobileHost,saveMobileAttachment} from './mobile';
 import {BrowserPluginView} from './BrowserPluginView';
 import {useViewPresentation} from './view-presentation';
 import {PluginConfiguration} from './PluginConfiguration';
+import {stopExtension} from './extension-trust';
 import {PackageInstaller,type PackagePicker} from './PackageInstaller';
 import {ExtensionCard} from './ExtensionCard';
 import {PluginAppIcon} from './PluginAppIcon';
@@ -54,14 +55,14 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
  const installer=useRef<PackagePicker>(null),working=useRef(false),zh=locale==='zh';
  const refresh=async()=>{const [,sync]=await Promise.all([refreshCatalog(),nativeInvoke<{pendingRequests:string[];issues:Record<string,string>}>('platform.plugins.sync-status',{})]);if(sync.pendingRequests.length||Object.keys(sync.issues).length)setError(translate(zh, "workbench.extensionSyncOrAnOriginalInstallRequestNeeds"));};
  useEffect(()=>{if(active)void refresh().catch(()=>setError(translate(zh, "workbench.cannotReadPluginsReopenSettings")));},[active]);
- const blocked=(row:PluginRow)=>safeMode
-  ?!row.enabled||row.issue?.stage==='parse'||row.issue?.stage==='migrate'
-  :!!row.issue||!!row.syncError||row.available===false;
+ const blocked=(row:PluginRow)=>!row.enabled&&(safeMode||!!row.issue||!!row.syncError||row.available===false);
  const enable=async(row:PluginRow)=>{
   if(working.current||blocked(row))return;working.current=true;setBusy(true);setError('');
   try{
-   if(row.enabled&&beforeStop&&!await beforeStop(row.key))return;
-   await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:!row.enabled});await refresh();
+   if(!safeMode&&row.enabled&&beforeStop&&!await beforeStop(row.key))return;
+   if(row.enabled)await stopExtension(row,false);
+   else await nativeInvoke('platform.plugins.enable',{key:row.key,revision:row.revision,enabled:true});
+   await refresh();
   }
   catch{setError(translate(zh, "workbench.theChangeIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
@@ -70,8 +71,8 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
   if(working.current||!await confirm({label:(translate(zh, "workbench.uninstall"))+row.name[locale],message:translate(zh, "workbench.viewsAndBackgroundWorkWillStopFilesSettings"),confirmLabel:translate(zh, "workbench.uninstallAndKeepData"),cancelLabel:translate(zh, "workbench.cancel"),tone:'danger'}))return;
   if(working.current)return;working.current=true;setBusy(true);setError('');
   try{
-   if(beforeStop&&!await beforeStop(row.key))return;
-   await nativeInvoke('platform.plugins.uninstall',{key:row.key,revision:row.revision});await refresh();
+   if(!safeMode&&beforeStop&&!await beforeStop(row.key))return;
+   await stopExtension(row,true);await refresh();
   }
   catch{setError(translate(zh, "workbench.uninstallIsUnconfirmedCheckPluginStateFirst"));}
   finally{working.current=false;setBusy(false);}
@@ -91,12 +92,12 @@ export function PluginManager({active,locale,rows,safeMode,refreshCatalog}:{acti
   {retained.length>=8&&<p role="status">{translate(zh, "workbench.resolveARetainedSettingsDraftBeforeEditingAnother")}</p>}
   <ul data-rf-part="extension-grid" aria-label={translate(zh, "workbench.installedPlugins")}>{listed.map(row=>{
    const id=configurationID(row),kept=retained.some(item=>configurationID(item)===id),available=installed.some(item=>configurationID(item)===id);
-   const issue=row.syncError?(translate(zh, "workbench.extensionSyncNeedsAttention")):!safeMode&&row.available===false?(translate(zh, "workbench.unavailableOnThisDevice3")):undefined;
-   const status=!available?(translate(zh, "workbench.inputKeptForTheOriginalVersion")):(row.bundled?(translate(zh, "workbench.builtIn2")):row.version)+(safeMode&&row.enabled?' · '+translate(zh,'extension.paused'):row.enabled?(row.registered||row.available===false?'':(translate(zh, "workbench.inactive"))):(translate(zh, "workbench.disabled")));
+   const issue=row.pendingTrust?undefined:row.syncError?(translate(zh, "workbench.extensionSyncNeedsAttention")):!safeMode&&row.available===false?(translate(zh, "workbench.unavailableOnThisDevice3")):undefined;
+   const status=!available?(translate(zh, "workbench.inputKeptForTheOriginalVersion")):(row.bundled?(translate(zh, "workbench.builtIn2")):row.version??'')+(safeMode&&row.enabled?' · '+translate(zh,'extension.paused'):row.enabled?(row.registered||row.available===false?'':(translate(zh, "workbench.inactive"))):(translate(zh, "workbench.disabled")));
    const symbol=row.views.find(view=>view.key===row.defaultViewKey)?.iconKey??moduleIcon(row.key);
    return <ExtensionCard key={id} hidden={!matches(row)} row={row} name={row.name[locale]} description={row.description?.[locale]} icon={<PluginAppIcon row={row} iconKey={symbol}/>} locale={locale} status={status} issue={issue} controls={<>
     {(row.configurable||kept)&&<PluginConfiguration row={row} locale={locale} disabled={busy||safeMode||row.available===false||!!row.syncError||!row.enabled&&!kept||retained.length>=8&&!kept} available={available&&!safeMode&&!row.issue&&row.enabled} onProtectionChange={protection}/>}
-    {available&&!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.update2"))+row.name[locale]} title={translate(zh, "workbench.updatePackage")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.uninstall"))+row.name[locale]} title={translate(zh, "workbench.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
+    {available&&!row.bundled&&<><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept||safeMode} aria-label={(translate(zh, "workbench.update2"))+row.name[locale]} title={translate(zh, "workbench.updatePackage")} onClick={()=>installer.current?.choose(row.key)}><Icon name="reeflat-refresh"/></button><button type="button" data-rf-variant="ghost" data-rf-size="icon" disabled={busy||kept} aria-label={(translate(zh, "workbench.uninstall"))+row.name[locale]} title={translate(zh, "workbench.uninstall2")} onClick={()=>void uninstall(row)}><Icon name="reeflat-delete"/></button></>}
     {available&&<input type="checkbox" role="switch" disabled={busy||kept||blocked(row)} aria-label={(translate(zh, "workbench.enable"))+row.name[locale]} checked={row.enabled} onChange={()=>void enable(row)}/>}
    </>}/>;
   })}</ul>

@@ -1,7 +1,8 @@
 import {translate, type MessageKey} from '../../../packages/i18n/messages.mts';
-import {useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
+import {useContext,useEffect,useId,useImperativeHandle,useRef,useState,type Ref} from 'react';
 import {extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
 import {OperationError} from '@reeflat/contracts';
+import {ExtensionTrust} from './extension-trust';
 import {nativeInvoke,type ExtensionKind} from './native';
 const messages={
  unsupported:"extension.unsupportedFormat",
@@ -21,10 +22,11 @@ function readPackage(file:File):Promise<string>{return new Promise((resolve,reje
  reader.onload=()=>{const value=reader.result;if(typeof value!=='string'||!value.includes(';base64,'))reject(Error('unreadable'));else resolve(value.slice(value.indexOf(';base64,')+8));};
  reader.readAsDataURL(file);
 });}
-export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setBusy,kind='plugin'}:{ref:Ref<PackagePicker>;locale:'zh'|'en';onInstalled:()=>Promise<void>;beforeReplace?:((key:string)=>Promise<boolean>)|null;busy:boolean;setBusy:(busy:boolean)=>void;kind?:ExtensionKind}){
+export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setBusy,kind='plugin'}:{ref:Ref<PackagePicker>;locale:'zh'|'en';onInstalled:(enabledKey?:string)=>Promise<void>;beforeReplace?:((key:string)=>Promise<boolean>)|null;busy:boolean;setBusy:(busy:boolean)=>void;kind?:ExtensionKind}){
+ const trust=useContext(ExtensionTrust);
  const picker=useRef<HTMLInputElement>(null),target=useRef(''),sequence=useRef(0),title=useRef<HTMLHeadingElement>(null);
  const [selection,setSelection]=useState<Selection>(),[message,setMessage]=useState<keyof typeof messages|''>('');
- const zh=locale==='zh',reviewId=useId(),suffix=kind==='plugin'?'.reefplugin':kind==='theme'?'.reeftheme':'.reeficon',label=kind==='plugin'?(translate(zh, "workbench.pluginPackage")):kind==='theme'?(translate(zh, "workbench.themePackage")):(translate(zh, "workbench.iconPackage"));
+ const zh=locale==='zh',reviewId=useId(),suffix='.zip',label=kind==='plugin'?(translate(zh, "workbench.pluginPackage")):kind==='theme'?(translate(zh, "workbench.themePackage")):(translate(zh, "workbench.iconPackage"));
  useImperativeHandle(ref,()=>({choose(key=''){if(busy)return;target.current=key;picker.current?.click();}}),[busy]);
  useEffect(()=>{if(selection)title.current?.focus();},[selection?.inspection.digest]);
  const select=async(file:File|undefined)=>{
@@ -41,14 +43,15 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
   finally{if(current===sequence.current)setBusy(false);}
  };
  const issue=selection&&extensionIssueMessage(locale,selection.inspection);
- const install=async()=>{
+ const install=async(enable=false)=>{
   if(!selection||busy||selection.blocked||issue)return;setBusy(true);setMessage('');
   const {inspection,packageBase64}=selection;
   try{
+   if(!await trust.install(inspection.context))return;
    if(inspection.installed&&beforeReplace&&!await beforeReplace(inspection.key))return;
-   const reply=await window.reeflat!.invoke('platform.plugins.install',{kind,packageBase64,key:inspection.key,context:inspection.context,...(inspection.expectedRevision===null?{}:{expectedRevision:inspection.expectedRevision})});
+   const reply=await window.reeflat!.invoke('platform.plugins.install',{kind,enable,packageBase64,key:inspection.key,context:inspection.context,...(inspection.expectedRevision===null?{}:{expectedRevision:inspection.expectedRevision})});
    if(!reply.ok){setSelection({...selection,blocked:true,requestId:reply.id});setMessage(reply.code==='conflict'?'changed':'unconfirmed');return;}
-   setSelection(undefined);await onInstalled();setMessage('installed');
+   setSelection(undefined);await onInstalled(enable?inspection.key:undefined);setMessage('installed');
   }catch{setSelection({...selection,blocked:true});setMessage('unconfirmed');}
   finally{setBusy(false);}
  };
@@ -72,10 +75,11 @@ export function PackageInstaller({ref,locale,onInstalled,beforeReplace,busy,setB
   {(message||busy)&&<p role="status">{message?translate(zh,messages[message]):(translate(zh, "workbench.processing"))}</p>}
   {selection&&<section aria-labelledby={reviewId} data-rf-part="package-review"><h3 id={reviewId} tabIndex={-1} ref={title}>{selection.inspection.name[locale]} <span>{selection.inspection.version}</span></h3>
    {issue?<p role="alert">{issue}</p>:<p>{translate(locale,'extension.compatible',[selection.inspection.minAppVersion])}</p>}
-   {!issue&&kind==='plugin'&&<p>{translate(zh, "workbench.thePluginStaysDisabledAfterInstallationUpdatingCloses")}</p>}
    {!!selection.inspection.requiredCapabilities?.length&&<ul aria-label={translate(zh, "workbench.requestedCapabilities")}>{selection.inspection.requiredCapabilities.map(key=><li key={key}>{translate(zh,capabilities[key]??"workbench.capabilityNotCurrentlySupported")}</li>)}</ul>}
    {!issue&&!selection.inspection.activationAvailable&&<p>{translate(zh, "workbench.thisBuildCannotEnableThisExtension")}</p>}
-   <div><button type="button" disabled={busy||selection.blocked||!!issue} onClick={()=>void install()}>{selection.inspection.expectedRevision===null?(translate(zh, "workbench.install")):selection.inspection.installed?(kind==='plugin'?(translate(zh, "workbench.updateAndDisable")):(translate(zh, "workbench.update"))):(translate(zh, "workbench.reinstall"))}</button>
+   <div>
+    {!selection.inspection.installed&&<button type="button" disabled={busy||selection.blocked||!!issue||!selection.inspection.activationAvailable} onClick={()=>void install(true)}>{translate(locale,'extension.installEnable')}</button>}
+    <button type="button" data-rf-variant={selection.inspection.installed?undefined:'ghost'} disabled={busy||selection.blocked||!!issue} onClick={()=>void install()}>{selection.inspection.installed?translate(zh,kind==='plugin'?'workbench.updateAndDisable':'workbench.update'):translate(locale,'extension.installOnly')}</button>
     {selection.blocked&&<button type="button" disabled={busy} onClick={()=>void observe()}>{translate(zh, "workbench.checkInstallationState")}</button>}
     <button type="button" disabled={busy} onClick={()=>{sequence.current++;setSelection(undefined);setMessage('');}}>{translate(zh, "workbench.cancel")}</button></div>
   </section>}

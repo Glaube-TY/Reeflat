@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,6 +244,37 @@ func setApplicationPreference[T comparable](ctx context.Context, settings *Appli
 		return ApplicationPreference[T]{}, err
 	}
 	return result, nil
+}
+
+func validThirdPartyTrust(value string) bool {
+	return value == "trusted" || value == "declined"
+}
+
+func thirdPartyTrustKey(installation, space string) (string, error) {
+	identity, err := base64.RawURLEncoding.Strict().DecodeString(installation)
+	if err != nil || len(identity) != 32 || len(installation) != 43 || !contract.IsID(space) {
+		return "", ErrForbidden
+	}
+	return "third-party-trust/" + installation + "/" + space, nil
+}
+
+func (settings *ApplicationSettings) ReadThirdPartyTrust(ctx context.Context, installation, space string) (ApplicationPreference[string], error) {
+	key, err := thirdPartyTrustKey(installation, space)
+	if err != nil {
+		return ApplicationPreference[string]{}, err
+	}
+	return readApplicationPreference(ctx, settings, key, "unset", validThirdPartyTrust)
+}
+
+func (settings *ApplicationSettings) SetThirdPartyTrust(ctx context.Context, installation, space, state, value string) (ApplicationPreference[string], error) {
+	key, err := thirdPartyTrustKey(installation, space)
+	if err != nil {
+		return ApplicationPreference[string]{}, err
+	}
+	if value == "declined" && state != digest(nil) {
+		return ApplicationPreference[string]{}, ErrConflict
+	}
+	return setApplicationPreference(ctx, settings, key, "unset", value, validThirdPartyTrust, &state)
 }
 
 func validAppearanceMode(value string) bool {

@@ -52,6 +52,7 @@ type launchSafety struct {
 	watchdog    *time.Timer
 	inFlight    int
 	mounted     bool
+	forced      bool
 	closed      bool
 	writeError  error
 }
@@ -63,10 +64,18 @@ func launchSafetyFrom(ctx context.Context) *launchSafety {
 	return safety
 }
 
-func WithLaunchSafety(ctx context.Context, directory string, root *storage.Root) context.Context {
+func WithLaunchSafety(ctx context.Context, directory string, root *storage.Root, forceSafeMode bool) context.Context {
 	key := platform.Backend(ctx) + "\x00" + root.SpaceID() + "\x00" + root.DeviceID() + "\x00" + root.Path()
 	path := filepath.Join(directory, fmt.Sprintf(".reeflat-startup-%x.json", sha256.Sum256([]byte(key))))
-	return context.WithValue(ctx, launchContextKey{}, beginLaunch(path))
+	safety := beginLaunch(path)
+	if forceSafeMode {
+		safety.mu.Lock()
+		safety.forced = platform.Backend(ctx) == "docker"
+		safety.record.Manual = true
+		safety.save()
+		safety.mu.Unlock()
+	}
+	return context.WithValue(ctx, launchContextKey{}, safety)
 }
 
 func beginLaunch(path string) *launchSafety {
@@ -78,7 +87,6 @@ func beginLaunch(path string) *launchSafety {
 	}
 	if record.Background {
 		record.Failures = 0
-		record.Suspect = nil
 	} else if record.Startup || record.Activation != nil {
 		record.Failures = min(2, record.Failures+1)
 		if mark := record.Activation; mark != nil && mark.Key != "" {
@@ -284,7 +292,6 @@ func (s *launchSafety) pulse(now time.Time) {
 func (s *launchSafety) clearRun() {
 	s.record.Startup = false
 	s.record.Activation = nil
-	s.record.Suspect = nil
 	s.record.Background = false
 	s.record.TimedOut = false
 	s.record.Failures = 0

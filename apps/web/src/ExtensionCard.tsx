@@ -1,13 +1,15 @@
 import {translate, type MessageKey} from '../../../packages/i18n/messages.mts';
-import type {ReactNode} from 'react';
+import {useContext,type ReactNode} from 'react';
 import {DialogTrigger} from '../../../sdk/plugin/dialog-react';
 import {extensionCompatibility,extensionIssueMessage,type ExtensionManifest} from './extension-compatibility';
+import {ExtensionTrust} from './extension-trust';
 import type {PluginRow} from './native';
 
 const platforms:Record<string,string>={windows:'Windows',linux:'Linux',darwin:'macOS',android:'Android',ios:'iOS',harmony:'HarmonyOS',docker:'Docker'};
 const clients:Record<string,MessageKey>={desktop:"workbench.desktop",mobile:"workbench.mobile",'browser-desktop':"workbench.desktopBrowser",'browser-mobile':"workbench.mobileBrowser",service:"workbench.backgroundService"};
 
 export function ExtensionCard({row,manifest=row,name,description='',icon,swatches,locale,status,issue:otherIssue,current,hidden,controls,children}:{row?:PluginRow;manifest?:ExtensionManifest;name:string;description?:string;icon:ReactNode;swatches?:readonly string[];locale:'zh'|'en';status:string;issue?:string;current?:boolean;hidden?:boolean;controls:ReactNode;children?:ReactNode}){
+ const trust=useContext(ExtensionTrust);
  const zh=locale==='zh',title=(translate(zh, "workbench.details"))+name;
  const problem=manifest&&extensionCompatibility(manifest),issue=manifest&&extensionIssueMessage(locale,manifest)||otherIssue;
  const compatibility=manifest&&!problem?translate(locale,'extension.compatible',[manifest.minAppVersion]):undefined;
@@ -37,6 +39,6 @@ export function ExtensionCard({row,manifest=row,name,description='',icon,swatche
    <span data-rf-part="extension-copy"><strong>{name}</strong>{compatibility&&<span data-rf-part="extension-compatibility">{compatibility}</span>}{description&&<span data-rf-part="extension-summary">{description}</span>}</span>
   </DialogTrigger>
   {issue&&<div data-rf-part="settings-feedback"><p role="alert">{issue}</p></div>}
-  <footer><span data-rf-part="extension-status">{status}</span><div data-rf-part="extension-controls">{controls}</div></footer>
+  <footer>{row?.pendingTrust?<button type="button" data-rf-variant="text" onClick={trust.market}>{translate(locale,'extension.pendingTrust')}</button>:<span data-rf-part="extension-status">{status}</span>}<div data-rf-part="extension-controls">{controls}</div></footer>
  </li>;
 }

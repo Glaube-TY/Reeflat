@@ -13,8 +13,10 @@ import (
 )
 
 type safetyStatus struct {
+	Trusted    bool   `json:"trusted"`
 	Context    string `json:"context"`
 	SafeMode   bool   `json:"safeMode"`
+	Forced     bool   `json:"forced"`
 	Automatic  bool   `json:"automatic"`
 	Failures   int    `json:"failures"`
 	Starting   bool   `json:"starting"`
@@ -25,13 +27,13 @@ type safetyStatus struct {
 func (h *Host) safetyStatus() safetyStatus {
 	s := h.safety
 	if s == nil {
-		return safetyStatus{Context: h.catalogContext}
+		return safetyStatus{Context: h.catalogContext, Trusted: h.trusted.Load()}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record := s.record
 	return safetyStatus{
-		Context: record.Instance, SafeMode: record.Manual || record.Automatic, Automatic: record.Automatic,
+		Context: record.Instance, Trusted: h.trusted.Load(), Forced: s.forced, SafeMode: record.Manual || record.Automatic, Automatic: record.Automatic,
 		Failures: record.Failures, Starting: record.Startup, Activating: record.Activation != nil, TimedOut: record.TimedOut,
 	}
 }
@@ -100,6 +102,10 @@ func (h *Host) changeSafety(ctx context.Context, instance string, safe bool) err
 		s.mu.Unlock()
 		return storage.ErrConflict
 	}
+	if s.forced && !safe {
+		s.mu.Unlock()
+		return storage.ErrForbidden
+	}
 	if (s.record.Manual || s.record.Automatic) == safe {
 		s.mu.Unlock()
 		return nil
@@ -110,7 +116,7 @@ func (h *Host) changeSafety(ctx context.Context, instance string, safe bool) err
 		return err
 	}
 	previous := s.record
-	s.record = launchRecord{Instance: next, Manual: safe, Startup: true, Background: previous.Background}
+	s.record = launchRecord{Instance: next, Manual: safe, Startup: true, Background: previous.Background, Suspect: previous.Suspect}
 	if err := s.persist(); err != nil {
 		s.record = previous
 		s.mu.Unlock()

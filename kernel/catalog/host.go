@@ -30,6 +30,8 @@ type Host struct {
 	agent             *agent.Service
 	backend           string
 	safety            *launchSafety
+	settings          extensionSettings
+	trusted           atomic.Bool
 	loadBuiltins      func() []*contract.PackageEnvelope
 	activated         atomic.Bool
 	faults            map[string]extensionFailure
@@ -107,6 +109,10 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 	h.directory.UpdateGate = &root.UpdateGate
 	h.searchKey = rand.Text()
 	h.safety = launchSafetyFrom(ctx)
+	h.settings, _ = ctx.Value(extensionSettingsKey{}).(extensionSettings)
+	if status, err := h.trustPreference(ctx, "", ""); err == nil {
+		h.trusted.Store(status.Value == "trusted")
+	}
 	h.faults = make(map[string]extensionFailure)
 	h.unavailable = make(map[string]*contract.PluginDeclaration)
 	h.agent = agent.New(root.AgentStorage(device), secrets, agentDomain{h}, current)
@@ -221,7 +227,7 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 		if d.OperationID == "platform.views.interact" || d.OperationID == "platform.views.menu.invoke" || strings.HasPrefix(d.OperationID, "platform.search.") {
 			return manage && session == nil
 		}
-		if strings.HasPrefix(d.OperationID, "platform.safety.") || strings.HasPrefix(d.OperationID, "platform.plugins.configuration.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
+		if strings.HasPrefix(d.OperationID, "platform.extensions.") || strings.HasPrefix(d.OperationID, "platform.safety.") || strings.HasPrefix(d.OperationID, "platform.plugins.configuration.") || d.OperationID == "platform.plugins.report-failure" || agentOperationID(d.OperationID) || d.OperationID == "platform.backup.snapshots" || d.OperationID == "platform.backup.recover" {
 			return manage && session == nil
 		}
 		if strings.HasPrefix(d.OperationID, "platform.settings.shared.") || strings.HasPrefix(d.OperationID, "platform.ui.") || strings.HasPrefix(d.OperationID, "platform.storage.") || strings.HasPrefix(d.OperationID, "platform.local-api.") || strings.HasPrefix(d.OperationID, "platform.account.") || strings.HasPrefix(d.OperationID, "platform.sync.") || strings.HasPrefix(d.OperationID, "platform.system.actions.") || strings.HasPrefix(d.OperationID, "platform.events.") || strings.HasPrefix(d.OperationID, "platform.notifications.") || strings.HasPrefix(d.OperationID, "platform.plugins.") || strings.HasPrefix(d.OperationID, "platform.views.") || strings.HasPrefix(d.OperationID, "platform.dialogs.") || strings.HasPrefix(d.OperationID, "platform.workspaces.") || strings.HasPrefix(d.OperationID, "platform.backup.") {
@@ -234,9 +240,9 @@ func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 	})
 }
 func (h *Host) Install(ctx context.Context, source []byte, expectedRevision *int64) (*storage.PluginInstallation, error) {
-	return h.install(ctx, source, expectedRevision, "")
+	return h.install(ctx, source, expectedRevision, "", false)
 }
-func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int64, expectedKey string) (*storage.PluginInstallation, error) {
+func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int64, expectedKey string, enable bool) (*storage.PluginInstallation, error) {
 	h.mutation.Lock()
 	defer h.mutation.Unlock()
 	if err := h.write(ctx); err != nil {
@@ -246,7 +252,7 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	if err != nil {
 		return nil, err
 	}
-	if !h.activated.Load() || h.SafeMode() {
+	if !h.activated.Load() || h.SafeMode() || !h.trusted.Load() {
 		return nil, storage.ErrForbidden
 	}
 	if _, err := h.root.CheckPluginVersion(ctx, declaration); err != nil {
@@ -271,7 +277,18 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	if err := h.root.CheckPluginPackage(ctx, pkg, declaration); err != nil {
 		return nil, err
 	}
-	if err := h.root.PublishExtension(ctx, pkg, true, false); err != nil {
+	if enable {
+		if previous != nil && previous.Installed() || h.AutoActivationSuppressed(declaration.Key, pkg.Digest()) {
+			return nil, storage.ErrConflict
+		}
+		if err := supported(declaration); err != nil {
+			return nil, err
+		}
+		if _, err := h.requiredProviders(ctx, declaration); err != nil {
+			return nil, err
+		}
+	}
+	if err := h.root.PublishExtension(ctx, pkg, true, enable); err != nil {
 		return nil, err
 	}
 	if err := h.reconcileExtensions(ctx); err != nil {
@@ -281,8 +298,11 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	if err != nil {
 		return nil, err
 	}
-	if selected == nil {
+	if selected == nil || !selected.Installed() || selected.Digest() != pkg.Digest() || selected.Enabled() != enable {
 		return nil, storage.ErrConflict
+	}
+	if enable {
+		return selected, nil
 	}
 	h.detach(selected.Key())
 	return selected, h.refreshAfterMutation(ctx, selected.Key())
@@ -318,11 +338,14 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 	if record == nil || record.Revision() != revision || !record.Installed() || enabled && (!h.available(record) || h.AutoActivationSuppressed(key, record.Digest())) {
 		return nil, storage.ErrConflict
 	}
-	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
-	if err != nil {
-		return nil, err
+	if h.SafeMode() && record.Source() == storage.PluginUser {
+		return h.root.RescueExtension(ctx, key, "", record, true)
 	}
 	if enabled {
+		declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
+		if err != nil {
+			return nil, err
+		}
 		if _, err := h.root.CheckPluginVersion(ctx, declaration); err != nil {
 			return nil, err
 		}
@@ -376,6 +399,9 @@ func (h *Host) Uninstall(ctx context.Context, key string, revision int64) (*stor
 	}
 	if record == nil || record.Revision() != revision || !record.Installed() || record.Source() != storage.PluginUser {
 		return nil, storage.ErrConflict
+	}
+	if h.SafeMode() {
+		return h.root.RescueExtension(ctx, key, "", record, false)
 	}
 	if err := h.root.PublishExtensionState(ctx, record, false, false); err != nil {
 		return nil, err
@@ -487,7 +513,7 @@ func (h *Host) attach(ctx context.Context, record *storage.PluginInstallation) e
 	return nil
 }
 func (b *binding) current(ctx context.Context) error {
-	if !b.host.activated.Load() || b.host.SafeMode() || b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
+	if !b.host.activated.Load() || !b.host.permitsExtension(b.record) || b.closed.Load() || b.host.closed.Load() || b.backgroundFailed.Load() || b.host.extensionBlocked(b.record.Key()) {
 		return storage.ErrForbidden
 	}
 	if err := b.session.Current(); err != nil {
@@ -736,6 +762,7 @@ func (h *Host) registerControl() error {
 	}
 	definitions := h.apiDefinitions()
 	definitions = append(definitions, h.safetyDefinitions()...)
+	definitions = append(definitions, h.extensionTrustDefinitions()...)
 	definitions = append(definitions, h.extensionHealthDefinitions()...)
 	definitions = append(definitions, h.agentDefinitions()...)
 	definitions = append(definitions, h.calendarDefinitions()...)
@@ -787,12 +814,12 @@ func (h *Host) registerControl() error {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"packageBase64":{"type":"string"}},"required":["packageBase64"],"additionalProperties":false}`)}, Call: h.inspectPackage},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.install", DomainOperationKey: "write",
 			Description: "Install or update the inspected package using its extension key, context and expected revision.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"packageBase64":{"type":"string"},"key":{"type":"string"},"context":{"type":"string"},"expectedRevision":{"type":"integer"}},"required":["packageBase64","key","context"],"additionalProperties":false}`)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["plugin","theme","icons"]},"packageBase64":{"type":"string"},"key":{"type":"string"},"context":{"type":"string"},"expectedRevision":{"type":"integer"},"enable":{"type":"boolean"}},"required":["packageBase64","key","context"],"additionalProperties":false}`)}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			request, source, err := h.decodePackageRequest(input)
 			if err != nil {
 				return nil, err
 			}
-			return h.install(ctx, source, request.ExpectedRevision, request.Key)
+			return h.install(ctx, source, request.ExpectedRevision, request.Key, request.Enable)
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.enable", DomainOperationKey: "write",
 			Description: "Enable or disable an installed extension using its current installation revision.",

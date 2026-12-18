@@ -17,6 +17,18 @@ go build ./cmd/reeflat-kernel
 
 Web 构建生成界面、表情和本机 API 文档。Go 内核嵌入平台声明。修改存储声明后，从仓库根运行 `node tool/build-kernel-platform.mjs --write`，再用 `--check` 核对。生成器使用锁定的 Go。
 
+## 扩展信任与启动救援
+
+每台设备按安装身份和空间保存一次信任。首次打开集市或主动安装有效 ZIP 时可确认。同步到达的第三方扩展先标记为待信任。信任后仅加载已启用且兼容的扩展。
+
+先完全退出应用。Windows 也需退出托盘。以下参数在冷启动时生效。
+
+- Windows 开发包用 `build/windows-dev/ReeflatDev.exe --safe-mode`。可同时指定 `--workspace <绝对目录>`。
+- Android 向主活动传入布尔值 `safe-mode`。例如 `adb shell am start -n app.reeflat.mobile/.MainActivity --ez safe-mode true`。
+- Docker 参见[容器救援](DOCKER.md#扩展信任与安全模式)。
+
+进入安全模式后，打开扩展设置。停用或卸载故障包，再退出安全模式。进入和退出都保留本机信任及共享启用选择。手动停用和卸载会同步。事故抑制只针对本机的可疑扩展及其包摘要。
+
 ## Windows 开发包
 
 使用 PowerShell 7、Visual Studio x64 C++ Build Tools、Rustup 和 WebView2。将锁定的 Node、npm 和 Go 放入当前终端的 PATH。也可运行 `./tool/bootstrap-platform.ps1` 安装仓库内的锁定工具。

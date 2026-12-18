@@ -68,6 +68,9 @@ func (h *Host) inactiveAppIcon(ctx context.Context, target configurationTarget, 
 		if record == nil || !record.Installed() || record.ID() != target.InstallationID || record.Revision() != target.InstallationRevision {
 			return nil, storage.ErrConflict
 		}
+		if !h.permitsExtension(record) || h.AutoActivationSuppressed(record.Key(), record.Digest()) {
+			return nil, storage.ErrForbidden
+		}
 		return record, nil
 	}
 	record, err := current(ctx)

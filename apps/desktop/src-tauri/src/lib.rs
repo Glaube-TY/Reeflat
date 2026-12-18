@@ -51,10 +51,11 @@ fn application_name() -> &'static str {
 struct Installation {
     profile: PathBuf,
     trace: bool,
+    safe_mode: bool,
 }
 
 impl Installation {
-    fn read(trace: bool) -> Result<Self, Failure> {
+    fn read(trace: bool, safe_mode: bool) -> Result<Self, Failure> {
         let roaming = PathBuf::from(env::var_os("APPDATA").ok_or("APPDATA is unavailable")?);
         let profile = roaming.join(if app_id() == APP_ID {
             "Reeflat"
@@ -65,6 +66,7 @@ impl Installation {
         Ok(Self {
             profile: checked_directory(&profile)?,
             trace,
+            safe_mode,
         })
     }
 }
@@ -74,6 +76,7 @@ struct Launch {
     workspace: Option<PathBuf>,
     choose: bool,
     trace: bool,
+    safe_mode: bool,
 }
 
 impl Launch {
@@ -91,6 +94,7 @@ impl Launch {
                 }
                 Some("--choose-workspace") => launch.choose = true,
                 Some("--trace-lifecycle") => launch.trace = true,
+                Some("--safe-mode") => launch.safe_mode = true,
                 Some("-Embedding") => (),
                 _ => return Err("invalid Reeflat launch option".into()),
             }
@@ -421,6 +425,9 @@ impl Host {
             OsStr::new("--account-installation-dir"),
             self.installation.profile.as_os_str(),
         ];
+        if self.installation.safe_mode {
+            arguments.push(OsStr::new("--safe-mode"));
+        }
         if policy != "null" {
             arguments.extend([OsStr::new("--notification-policy"), OsStr::new(&policy)]);
         }
@@ -780,7 +787,7 @@ fn run_desktop() -> Result<(), Failure> {
     IDENTITY
         .set(identifier.clone())
         .map_err(|_| "desktop identity already set")?;
-    let installation = Installation::read(launch.trace)?;
+    let installation = Installation::read(launch.trace, launch.safe_mode)?;
     tray::trace(&installation, "host.started", None);
     let executable = env::current_exe()?.with_file_name("reeflat-kernel.exe");
     native::set_identity();

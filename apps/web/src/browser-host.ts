@@ -112,7 +112,7 @@ if(inlineHost){
   if(id&&views.has(id)){pendingViews.set(id,(pendingViews.get(id)??0)+1);schedule(250);}
   try{
    const result=await hostInvoke<T>(operationId,input);
-   if(result.ok&&['platform.plugins.install','platform.plugins.enable','platform.plugins.uninstall','platform.plugins.report-failure'].includes(operationId))refreshCatalog();
+   if(result.ok&&['platform.plugins.install','platform.plugins.enable','platform.plugins.uninstall','platform.extensions.trust.set','platform.extensions.rescue','platform.plugins.report-failure'].includes(operationId))refreshCatalog();
    return result;
   }finally{
    if(id&&pendingViews.has(id)){

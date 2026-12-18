@@ -421,7 +421,20 @@ input[data-rf-part=service-port]{flex:0 0 13ch;inline-size:13ch;min-inline-size:
 }
 [data-rf-part=extension-detail] [data-rf-part=extension-description]{display:grid;align-content:start;gap:calc(var(--rf-space) * 2)}
 [data-rf-part=extension-detail] [data-rf-part=extension-description] > :is(h3,p,ul){margin-block:0}
-[data-rf-part=extension-empty]{padding:calc(var(--rf-space) * 8) var(--settings-inset)}
+[data-rf-part=extension-market]{display:grid;gap:calc(var(--rf-space) * 3);padding-block:var(--settings-inset)}
+[data-rf-part=extension-market] header{display:flex;align-items:center;justify-content:space-between;gap:var(--settings-inset)}
+[data-rf-part=extension-market] :is(h3,p){margin:0}
+[data-rf-part=extension-market] p{max-inline-size:60ch;color:var(--rf-text-secondary)}
+[data-rf-part=market-listings]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:calc(var(--rf-space) * 3)}
+[data-rf-part=market-listings] > div{
+ display:flex;align-items:center;gap:var(--settings-inset);padding:var(--settings-inset);
+ border:var(--rf-border-width) solid var(--rf-border-soft);border-radius:var(--rf-card-radius);color:var(--rf-text-muted);
+}
+[data-rf-part=market-listings] span{display:grid;flex:1;gap:calc(var(--rf-space) * 2)}
+[data-rf-part=market-listings] span::before,[data-rf-part=market-listings] span::after{
+ content:"";block-size:calc(var(--rf-space) * 2);background:var(--rf-border-soft);border-radius:var(--rf-space);
+}
+[data-rf-part=market-listings] span::before{inline-size:60%}
 @media (hover:hover){
  [data-rf-part=extension-grid] > [data-rf-part=extension-card]:hover{border-color:var(--rf-border-strong)}
 }

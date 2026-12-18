@@ -32,7 +32,7 @@ func webAccessOptions(address, webDirectory string) (httpServerOptions, error) {
 	return httpServerOptions{Addr: address, WebDir: webDirectory, Password: password, SessionToken: string(token)}, nil
 }
 
-func serveHostedDocker(directory, installationDirectory, address, webDirectory, certificate, alias string, secrets platform.SecretProtector, listen func(*http.Server) error) error {
+func serveHostedDocker(directory, installationDirectory, address, webDirectory, certificate, alias string, secrets platform.SecretProtector, listen func(*http.Server) error, safeMode bool) error {
 	options, err := webAccessOptions(address, webDirectory)
 	if err != nil {
 		return err
@@ -58,7 +58,7 @@ func serveHostedDocker(directory, installationDirectory, address, webDirectory, 
 		host.SetHostedPeerAddress(location, pin)
 		host.EnableSyncAuthority(location, pin)
 	}
-	runtime, err := mobile.OpenHosted(directory, installationDirectory, "Reeflat Docker", secrets, advertise)
+	runtime, err := mobile.OpenHosted(directory, installationDirectory, "Reeflat Docker", secrets, advertise, safeMode)
 	if err != nil {
 		return err
 	}

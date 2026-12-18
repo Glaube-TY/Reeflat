@@ -22,6 +22,7 @@ import androidx.webkit.WebViewCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    boolean safeMode;
     private static final int SAFE_INSETS = WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout();
     private String safeArea = "";
     private PackageInfo webViewPackage;
@@ -149,10 +150,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        safeMode = getIntent().getBooleanExtra("safe-mode", false);
         webViewPackage = WebViewCompat.getCurrentWebViewPackage(this);
         webViewSupported = webViewPackage != null && WebViewGate.isSupported(webViewPackage.versionName);
         if (webViewSupported) registerPlugin(ReeflatPlugin.class);
-        super.onCreate(savedInstanceState);
+        super.onCreate(safeMode ? null : savedInstanceState);
         if (!webViewSupported) {
             showWebViewUpdate();
             return;

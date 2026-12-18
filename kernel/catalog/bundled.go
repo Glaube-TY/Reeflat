@@ -99,7 +99,7 @@ func (h *Host) available(record *storage.PluginInstallation) bool {
 }
 
 func (h *Host) admissible(record *storage.PluginInstallation, inspectConfiguration bool) bool {
-	if !h.activated.Load() || h.SafeMode() || h.extensionBlocked(record.Key()) {
+	if !h.activated.Load() || !h.permitsExtension(record) || h.extensionBlocked(record.Key()) {
 		return false
 	}
 	if issue := h.activationIssue(record); issue != nil && !(inspectConfiguration && issue.recoverable()) {
@@ -107,6 +107,9 @@ func (h *Host) admissible(record *storage.PluginInstallation, inspectConfigurati
 	}
 	declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
 	if err != nil || declaration.CompatibilityIssue() != "" || declaration.Environments != nil && len(declaration.Environments.Backends) > 0 && !slices.Contains(declaration.Environments.Backends, h.backend) {
+		return false
+	}
+	if h.AutoActivationSuppressed(record.Key(), record.Digest()) {
 		return false
 	}
 	if record.Source() == storage.PluginUser {

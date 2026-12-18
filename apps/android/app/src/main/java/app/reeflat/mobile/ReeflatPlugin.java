@@ -104,7 +104,7 @@ public class ReeflatPlugin extends Plugin {
             File root = new File(installation, "reeflat-root");
             AndroidSecrets secrets = new AndroidSecrets(root.getPath());
             reminders.apply(new JSONObject(Mobile.applicationNotifications(installation.getPath(), "")));
-            return Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system, secrets.initialize);
+            return Mobile.openWithNetwork(root.getPath(), getContext().getCacheDir().getCanonicalPath(), Build.MODEL, secrets, reminders, system, secrets.initialize, ((MainActivity) getActivity()).safeMode);
         }, host -> {
             host.close();
             if (closed && !preferencesExecutor.awaitTermination(30, TimeUnit.SECONDS)) throw new IllegalStateException();

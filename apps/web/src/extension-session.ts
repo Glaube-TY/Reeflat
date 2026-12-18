@@ -6,7 +6,7 @@ import {extensionsSettled} from './extension-loading';
 
 import {reportUpdateBoot} from './updates';
 
-interface SafetyState {safeMode:boolean;automatic:boolean;context:string;starting:boolean;activating:boolean}
+interface SafetyState {safeMode:boolean;forced:boolean;trusted:boolean;automatic:boolean;context:string;starting:boolean;activating:boolean}
 const heartbeat=(context:string,stage:'shell'|'active')=>nativeInvoke<SafetyState>('platform.safety.heartbeat',{context,stage});
 
 export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',prepareClose:()=>Promise<boolean>) {
@@ -49,7 +49,10 @@ export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',
    sending=true;
    try{
     const state=await heartbeat(safety.context,'active');
-    if(current&&state.context===safety.context)reportUpdateBoot(state);
+    if(current&&state.context===safety.context){
+     reportUpdateBoot(state);
+     if(state.trusted!==safety.trusted){await refresh();if(current)setSafety(state);}
+    }
     if(current&&(state.context!==safety.context||state.safeMode!==safety.safeMode)&&!closing.current&&await canRestart.current())location.reload();
    }catch{}finally{sending=false;}
   };

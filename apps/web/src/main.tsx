@@ -260,9 +260,9 @@ function App({space}:{space?:DataSpaceState}) {
   const save=(event:Event)=>{const {key,width}=(event as CustomEvent<{key:string;width:number}>).detail;touched=true;sidebarFlight.current=sidebarFlight.current.then(async()=>{const previous=await nativeInvoke<{state:string}>('platform.ui.sidebars.read',{});await nativeInvoke('platform.ui.sidebars.write',{key,width,state:previous.state});}).catch(()=>{if(active)notify(translate(zh, "workbench.sidebarWidthIsUnconfirmedReopenToCheck"),{tone:'error'});});};
   document.documentElement.addEventListener('reeflat-sidebar-width',save);return()=>{active=false;document.documentElement.removeEventListener('reeflat-sidebar-width',save);};
  },[workbench?.context,locale]);
- const themeKey=workbench?.preferences.globalThemeKey??defaultTheme;
+ const themeKey=safeMode?defaultTheme:workbench?.preferences.globalThemeKey??defaultTheme;
  const {mode:appearanceMode,effectiveMode}=useAppearanceMode();
- const appearance=useAppearance(records,themeKey,workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
+ const appearance=useAppearance(records,themeKey,safeMode?defaultTheme:workbench?.icons.key??defaultTheme,effectiveMode,workbench?.context,locale);
  const accept=useCallback((value:Workbench)=>{
   const previous=workbenchRef.current;
   if(previous&&previous.context!==value.context)clearPluginAppIconCache();
@@ -929,10 +929,10 @@ function App({space}:{space?:DataSpaceState}) {
  const assistantBoundary={row:assistant,label:translate(zh,'workbench.unableToLoadThePanel'),retry:translate(zh,'workbench.retry')};
  const assistantDrawer=assistantReady&&<PanelErrorBoundary {...assistantBoundary} id="assistant-drawer"><AgentDrawer locale={locale} control={agentDrawer} attachment={agentAttachment} count={assistantPending} hidden={mobileShell} disabled={modalOpen||settings}/></PanelErrorBoundary>;
  const openExtensions=()=>{setSettingsTab('extensions');setSettings(true);};
- const safetyAction=<button type="button" data-rf-action={safeMode?'exit-safe-mode':'enter-safe-mode'} data-rf-variant="text" disabled={busy||extensions.changing||!extensions.safety} onClick={()=>void extensions.change()}>{translate(locale,safeMode?'extension.exit':'extension.enter')}</button>;
+ const safetyAction=<button type="button" data-rf-action={safeMode?'exit-safe-mode':'enter-safe-mode'} data-rf-variant="text" disabled={busy||extensions.changing||!extensions.safety||extensions.safety.forced} onClick={()=>void extensions.change()}>{translate(locale,safeMode?'extension.exit':'extension.enter')}</button>;
  const safetyBanner=safeMode?<section data-rf-part="safe-mode" role="status">
   <strong>{translate(locale,'extension.safeMode')}</strong>
-  <span>{translate(locale,extensions.safety?.automatic?'extension.automatic':'extension.manual')}</span>
+  <span>{translate(locale,extensions.safety?.forced?'extension.forced':extensions.safety?.automatic?'extension.automatic':'extension.manual')}</span>
   <button type="button" data-rf-action="inspect-extensions" onClick={openExtensions}>{translate(locale,'extension.manage')}</button>{safetyAction}
  </section>:null;
  const extensionError=extensions.failed&&<div role="alert" data-rf-part="workspace-error">{translate(locale,'extension.sessionFailed')} <button type="button" onClick={extensions.retry}>{translate(locale,'workbench.retry')}</button>{!safeMode&&extensions.safety&&safetyAction}</div>;

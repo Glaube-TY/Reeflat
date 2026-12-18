@@ -31,6 +31,8 @@ type managedView struct {
 	PreferredHeight float64                      `json:"preferredHeight"`
 }
 type managedPlugin struct {
+	RescueVersion           string                       `json:"rescueVersion,omitempty"`
+	PendingTrust            bool                         `json:"pendingTrust,omitempty"`
 	Format                  int                          `json:"format"`
 	DefaultViewKey          string                       `json:"defaultViewKey,omitempty"`
 	AppIcon                 string                       `json:"appIcon,omitempty"`
@@ -101,6 +103,18 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		}
 		selected[record.Key()] = record
 	}
+	var intents map[string]storage.ExtensionIntent
+	if h.SafeMode() {
+		intents, err = h.root.ExtensionIntents(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for key, intent := range intents {
+			if intent.Installed && selected[key] == nil && !slices.Contains(builtinKeys, key) {
+				selected[key] = nil
+			}
+		}
+	}
 	for key := range unavailable {
 		if selected[key] == nil {
 			selected[key] = nil
@@ -125,6 +139,9 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 				declaration, _ = contract.DecodePluginDeclaration(record.Descriptor())
 			}
 			row.Issue = h.activationIssue(record)
+			if row.Issue == nil && h.AutoActivationSuppressed(key, record.Digest()) {
+				row.Issue = &extensionFailure{Stage: "load", Code: "runtime_failed"}
+			}
 		} else {
 			row.Bundled = slices.Contains(builtinKeys, key)
 			row.Installed = true
@@ -153,7 +170,9 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 				row.Issue = versionFailure(declaration, err)
 			}
 			if row.Issue == nil && record != nil {
-				row.AppIcon = declaration.AppIcon
+				if h.permitsExtension(record) {
+					row.AppIcon = declaration.AppIcon
+				}
 				row.Available = h.available(record) && h.supports(ctx, declaration.Environments)
 				row.TrustedBuiltin = row.Bundled && row.Available
 				row.Registered = row.Available && b != nil && b.current(ctx) == nil
@@ -187,6 +206,12 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 			row.Issue = &extensionFailure{Stage: "parse", Code: "invalid_manifest"}
 			row.Installed = true
 		}
+		if intent, ok := intents[key]; ok && !row.Bundled {
+			row.RescueVersion = intent.Version
+			row.Installed = intent.Installed
+			row.Enabled = intent.Enabled
+		}
+		row.PendingTrust = row.Installed && !row.Bundled && !h.trusted.Load()
 		if request.Kind != "" && request.Kind != row.Kind {
 			continue
 		}

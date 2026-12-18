@@ -137,6 +137,9 @@ func (h *Host) activationIssue(record *storage.PluginInstallation) *extensionFai
 }
 
 func (h *Host) activateOne(parent context.Context, record *storage.PluginInstallation) {
+	if !h.permitsExtension(record) || !record.Installed() || !record.Enabled() {
+		return
+	}
 	stage := "parse"
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
@@ -218,6 +221,7 @@ func (h *Host) activateOne(parent context.Context, record *storage.PluginInstall
 
 func (h *Host) extensionHealthDefinitions() []broker.Definition {
 	return []broker.Definition{
+		{Descriptor: broker.Descriptor{OperationID: "platform.extensions.rescue", DomainOperationKey: "write", Available: h.snapshotAccess}, Call: h.rescueExtension},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.compatibility", DomainOperationKey: "read"}, Call: func(ctx context.Context, input json.RawMessage) (any, error) {
 			var request struct {
 				Minimum *string `json:"minAppVersion"`
@@ -235,6 +239,32 @@ func (h *Host) extensionHealthDefinitions() []broker.Definition {
 		}},
 		{Descriptor: broker.Descriptor{OperationID: "platform.plugins.report-failure", DomainOperationKey: "write", Available: h.snapshotAccess}, Call: h.reportFailure},
 	}
+}
+
+func (h *Host) rescueExtension(ctx context.Context, input json.RawMessage) (any, error) {
+	var request struct {
+		Context   string `json:"context"`
+		Key       string `json:"key"`
+		Version   string `json:"version"`
+		Uninstall bool   `json:"uninstall"`
+	}
+	if contract.Decode(input, &request) != nil || !contract.PluginKey(request.Key) || !contract.IsID(request.Version) {
+		return nil, errors.New("invalid_argument")
+	}
+	h.mutation.Lock()
+	defer h.mutation.Unlock()
+	if err := h.write(ctx); err != nil {
+		return nil, err
+	}
+	if !h.SafeMode() || request.Context != h.catalogContext {
+		return nil, storage.ErrConflict
+	}
+	record, err := h.selected(ctx, request.Key)
+	if err != nil {
+		return nil, err
+	}
+	_, err = h.root.RescueExtension(ctx, request.Key, request.Version, record, !request.Uninstall)
+	return map[string]bool{"ok": err == nil}, err
 }
 
 func (h *Host) reportFailure(ctx context.Context, input json.RawMessage) (any, error) {

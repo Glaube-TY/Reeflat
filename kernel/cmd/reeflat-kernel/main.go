@@ -106,8 +106,12 @@ func run() error {
 	desktopLocalAPI := flag.Bool("desktop-http", false, "private desktop loopback transport")
 	initialNotificationPolicy := flag.String("notification-policy", "", "private initial native notification policy")
 	notificationInstallation := flag.String("notification-installation", "", "private installation notification management over stdin")
+	safeMode := flag.Bool("safe-mode", false, "start without extensions")
 	showVersion := flag.Bool("version", false, "show the release version and channel")
 	flag.Parse()
+	if *backend == "docker" && os.Getenv("REEFLAT_SAFE_MODE") == "1" {
+		*safeMode = true
+	}
 	if *selection != "" && (runtime.GOOS != "windows" || !*useBridge || !*desktopLocalAPI || *productRoot == "" ||
 		*create || *autoCreate || *readOnly || *owner != "" || *selection != "selected") {
 		return errors.New("invalid desktop folder selection")
@@ -231,7 +235,7 @@ func run() error {
 		if privateDirectory == "" {
 			privateDirectory = filepath.Join(*directory, "files", ".platform")
 		}
-		return serveHostedDocker(*directory, privateDirectory, *httpAddr, *webDir, *tlsCert, *httpAlias, secrets, listenHTTP)
+		return serveHostedDocker(*directory, privateDirectory, *httpAddr, *webDir, *tlsCert, *httpAlias, secrets, listenHTTP, *safeMode)
 	}
 	var root *storage.Root
 	if ordinary {
@@ -314,7 +318,14 @@ func run() error {
 		if markerDirectory == "" {
 			markerDirectory = filepath.Join(*directory, "database")
 		}
-		launch = catalog.WithLaunchSafety(launch, markerDirectory, root)
+		launch = catalog.WithLaunchSafety(launch, markerDirectory, root, *safeMode)
+		if accountClient != nil {
+			settingsDirectory := *installationDirectory
+			if *backend == "docker" {
+				settingsDirectory = filepath.Join(filepath.Dir(*directory), ".reeflat-settings")
+			}
+			launch = catalog.WithExtensionSettings(launch, settingsDirectory, accountClient.InstallationID())
+		}
 	} else {
 		immediate = builtin.Available()
 	}

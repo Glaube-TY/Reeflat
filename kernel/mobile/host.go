@@ -28,6 +28,7 @@ type Host struct {
 	deviceName            string
 	backend               string
 	installationDirectory string
+	safeMode              bool
 	workbenchReady        func(*catalog.Host)
 	notifications         Notifications
 	network               NetworkProxy
@@ -57,10 +58,10 @@ func OpenWithNotifications(directory, temporary, deviceName string, secrets Secr
 	if err != nil {
 		return nil, err
 	}
-	return OpenWithNetwork(directory, temporary, deviceName, secrets, notifications, nil, initialize)
+	return OpenWithNetwork(directory, temporary, deviceName, secrets, notifications, nil, initialize, false)
 }
 
-func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, notifications Notifications, network NetworkProxy, initialize bool) (*Host, error) {
+func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, notifications Notifications, network NetworkProxy, initialize, safeMode bool) (*Host, error) {
 	if !filepath.IsAbs(directory) || !filepath.IsAbs(temporary) || temporary == directory || strings.HasPrefix(temporary, directory+string(filepath.Separator)) || secrets == nil || secrets.Kind() != "android-keystore" {
 		return nil, platform.ErrInvalid
 	}
@@ -75,7 +76,7 @@ func OpenWithNetwork(directory, temporary, deviceName string, secrets Secrets, n
 	if err := os.Setenv("SQLITE_TMPDIR", temporary); err != nil {
 		return nil, err
 	}
-	host, err := openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network, initialize)
+	host, err := openOwnedHost(directory, filepath.Dir(directory), deviceName, "android", "mobile", nativeSecrets{secrets}, nil, notifications, network, initialize, safeMode)
 	if err != nil {
 		return nil, errors.New(storage.WorkspaceErrorCode(err))
 	}
@@ -99,12 +100,12 @@ func AndroidFirstUse(directory string, hasKey bool) (bool, error) {
 	return true, nil
 }
 
-func OpenHosted(directory, installationDirectory, deviceName string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host)) (*Host, error) {
+func OpenHosted(directory, installationDirectory, deviceName string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), safeMode bool) (*Host, error) {
 	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !filepath.IsAbs(installationDirectory) ||
 		secrets == nil || secrets.Kind() != "aes256-gcm" {
 		return nil, platform.ErrInvalid
 	}
-	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil, nil, false)
+	host, err := openOwnedHost(directory, installationDirectory, deviceName, "docker", "web", secrets, workbenchReady, nil, nil, false, safeMode)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +116,7 @@ func OpenHosted(directory, installationDirectory, deviceName string, secrets pla
 	return host, nil
 }
 
-func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy, initialize bool) (*Host, error) {
+func openOwnedHost(directory, installationDirectory, deviceName, backend, frontend string, secrets platform.SecretProtector, workbenchReady func(*catalog.Host), notifications Notifications, network NetworkProxy, initialize, safeMode bool) (*Host, error) {
 	ctx := platform.WithFrontend(platform.WithBackend(context.Background(), backend), frontend)
 	if frontend == "mobile" {
 		client, err := contract.NewID()
@@ -125,7 +126,7 @@ func openOwnedHost(directory, installationDirectory, deviceName, backend, fronte
 		ctx = catalog.WithViewClient(ctx, client)
 	}
 	life, cancel := context.WithCancel(ctx)
-	h := &Host{dir: directory, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
+	h := &Host{dir: directory, safeMode: safeMode, secrets: secrets, deviceName: deviceName, backend: backend, installationDirectory: installationDirectory, workbenchReady: workbenchReady, notifications: notifications, network: network, life: life, cancel: cancel, mode: "create", calls: make(chan struct{}, 32)}
 	if err := h.open(initialize); err != nil {
 		h.Close()
 		return nil, err
@@ -281,7 +282,14 @@ func (h *Host) attach(root *storage.Root) error {
 	if h.backend == "docker" {
 		markerDirectory = filepath.Dir(h.dir)
 	}
-	launch := catalog.WithLaunchSafety(h.life, markerDirectory, root)
+	launch := catalog.WithLaunchSafety(h.life, markerDirectory, root, h.safeMode)
+	if client != nil {
+		settingsDirectory := h.installationDirectory
+		if h.backend == "docker" {
+			settingsDirectory = filepath.Join(markerDirectory, ".reeflat-settings")
+		}
+		launch = catalog.WithExtensionSettings(launch, settingsDirectory, client.InstallationID())
+	}
 	plugins, err := catalog.NewWithAccount(launch, root, root.DeviceID(), system, h.secrets, client)
 	h.mode = "workbench"
 	if err != nil {
