@@ -11,7 +11,7 @@ export interface StaticExtensionManifest {
  readonly operations:readonly [];
  readonly providedApis:readonly [];
  readonly apiDependencies:readonly [];
- readonly requiredCapabilities:readonly [];
+ readonly requiredCapabilities?:readonly [];
  readonly dependencies:readonly [];
  readonly defaultViewKey:null;
  readonly views:readonly [];
@@ -22,7 +22,6 @@ export interface StaticExtensionManifest {
 }
 /** Current semantic/component CSS values; palette inputs stay in the host stylesheet. */
 export type ThemeVariables=Readonly<Partial<Record<`--rf-${string}`,string>>>;
-/** Writes the current inert .reeftheme or .reeficon envelope. */
 export function pack(directory:string, output:string):Promise<void>;
 /** Creates a standalone CSS theme or icon pack source directory. */
 export function init(directory:string,kind?:'theme'|'icons'):Promise<void>;

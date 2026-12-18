@@ -57,7 +57,7 @@ func (r *Root) prunePluginPackages(ctx context.Context, key string, selection *F
 			if err != nil {
 				return err
 			}
-			pkg, err := contract.DecodePackageEnvelope(source)
+			pkg, err := contract.DecodeExtensionPackage(source)
 			if err != nil {
 				return err
 			}

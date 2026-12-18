@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {lstat,mkdir,readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {packageZip} from './zip.mjs';
 
 const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-rc\.([1-9][0-9]{0,8}))?$/;
 const defaultMinimum = "0.0.4";
@@ -17,8 +18,7 @@ export async function init(directory,kind='theme') {
  await writeFile(path.join(root,icons?'reeflat-settings.svg':'theme.css'),icons?'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>':':root { --rf-accent: #39745a; }\n',{flag:'wx'});
 }
 
-// Author tooling and bundled themes use the same inert resources and envelope.
-export async function appearanceEnvelope(directory) {
+async function appearanceSource(directory) {
  const root=path.resolve(directory);
  let total=0;
  async function read(name) {
@@ -38,6 +38,7 @@ export async function appearanceEnvelope(directory) {
  const manifest=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read('plugin.json'))),appearance=manifest.appearance;
  if(manifest.format!==1||Object.hasOwn(manifest,'sdk')||Object.hasOwn(manifest,'dataSchemaVersion'))throw Error('Expected a format 1 static extension without sdk or dataSchemaVersion');
  if(!Array.isArray(manifest.views)||manifest.views.length||manifest.defaultViewKey!==null||Object.hasOwn(manifest,'searchSources'))throw Error('Static extensions cannot declare views or search sources');
+ if(Object.hasOwn(manifest,'appIcon')||['operations','providedApis','apiDependencies','dependencies','requiredCapabilities','configuration','intervals'].some(key=>Object.hasOwn(manifest,key)&&(!Array.isArray(manifest[key])||manifest[key].length)))throw Error('Static extensions cannot declare executable operations');
  if(typeof manifest.minAppVersion!=='string'||versionPattern.exec(manifest.minAppVersion)?.[0]!==manifest.minAppVersion)throw Error('Expected minAppVersion in x.y.z or x.y.z-rc.N format');
  const limit=256;
  if(manifest.runtime!=='static'||manifest.entry!==null||!appearance||!Array.isArray(appearance.resources)||!appearance.resources.length||appearance.resources.length>limit||!appearance.icons||typeof appearance.icons!=='object'||Array.isArray(appearance.icons))throw Error('Expected an inert extension manifest');
@@ -47,18 +48,22 @@ export async function appearanceEnvelope(directory) {
  const files={},metadata={};
  for(const name of appearance.resources) {
   if(Object.hasOwn(files,name)||!/[.](css|svg|png|jpe?g|webp|woff2)$/.test(name)||kind==='icons'&&!/[.](svg|png|jpe?g|webp)$/.test(name))throw Error('Invalid inert resource');
-  const bytes=await read(name);files[name]=bytes.toString('base64');metadata[name]={size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
+  const bytes=await read(name);files[name]=bytes;metadata[name]={size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
  }
  return {manifest:{...manifest,files:metadata},files};
+}
+
+export async function appearanceEnvelope(directory) {
+ const {manifest,files}=await appearanceSource(directory);
+ return {manifest,files:Object.fromEntries(Object.entries(files).map(([name,bytes])=>[name,bytes.toString('base64')]))};
 }
 
 export async function pack(directory,output) {
  const root=path.resolve(directory),target=path.resolve(output),relative=path.relative(root,target);
  if(!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative))throw Error('Package output must be outside the source directory');
- const envelope=await appearanceEnvelope(root);
- if(!target.endsWith(envelope.manifest.appearance.entry===null?'.reeficon':'.reeftheme'))throw Error('Themes and icon packs must be separate packages');
- const bytes=Buffer.from(JSON.stringify(envelope));
- if(bytes.length>4*1024*1024)throw Error('Package size limit');
+ if(!target.toLowerCase().endsWith('.zip'))throw Error('Expected a .zip output');
+ const {manifest,files}=await appearanceSource(root);
+ const bytes=packageZip(manifest,files);
  await writeFile(target,bytes,{flag:'wx'});
 }
 
@@ -66,5 +71,5 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
  const [command,source,output]=process.argv.slice(2);
  if(command==='init'&&source&&(!output||output==='icons')&&process.argv.length<=5)await init(source,output??'theme');
  else if(command==='build'&&source&&output&&process.argv.length===5)await pack(source,output);
- else throw Error('Usage: reeftheme init <directory> [icons] | reeftheme build <directory> <output.reeftheme|output.reeficon>');
+ else throw Error('Usage: reeftheme init <directory> [icons] | reeftheme build <directory> <package.zip>');
 }

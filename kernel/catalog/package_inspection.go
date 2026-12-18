@@ -12,7 +12,7 @@ import (
 )
 
 func decodeUserPackage(source []byte) (*contract.PackageEnvelope, *contract.PluginDeclaration, error) {
-	pkg, err := contract.DecodePackageEnvelope(source)
+	pkg, err := contract.DecodeExtensionPackage(source)
 	if err != nil {
 		return nil, nil, err
 	}

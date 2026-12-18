@@ -7,7 +7,7 @@ import {createInterface} from 'node:readline/promises';
 import {stdin,stdout} from 'node:process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
-import {appVersion,appVersionFiles,projectAppVersion} from './app-version.mjs';
+import {appVersion,appVersionFiles,confirmVersion,projectAppVersion,showProjections} from './app-version.mjs';
 import {releaseJournal,retryRead} from './release-transaction.mjs';
 import {gh,githubReleases,publishArtifacts,repository} from './release-publication.mjs';
 import {activeReleaseKey} from './release-format.mjs';
@@ -167,10 +167,19 @@ function versionCommitSubject(plan){
  return 'release: '+plan.tag+(plan.summary?' - '+plan.summary:'');
 }
 
-async function releaseCommit(plan,write){
+export function confirmRelease(plan,request){
+ confirmVersion(plan,request);
+ if(!commitPattern.test(plan.base)||request['confirm-base']!==plan.base)throw Error('Supply --confirm-base with the approved full commit SHA');
+}
+
+async function releaseCommit(plan,write,request){
+ if(write)confirmRelease(plan,request);
  const head=readHead();
  const originals=new Map(appVersionFiles.map(name=>[name,git('show',plan.base+':'+name)]));
- const expected=new Map(appVersionFiles.map(name=>[name,projectAppVersion(name,originals.get(name),plan)]));
+ const projections=[];
+ const expected=new Map(appVersionFiles.map(name=>[name,projectAppVersion(name,originals.get(name),plan,projections)]));
+ if(plan.androidVersionCode<=JSON.parse(originals.get('tool/app-version.json')).androidVersionCode)throw Error('Android versionCode must advance from the approved base');
+ if(!write)showProjections(projections);
  const matches=(name,text)=>normalize(text)===normalize(expected.get(name));
  if(head!==plan.base){
   if(!cleanWorktree()||(plan.revision&&plan.revision!==head)||git('rev-parse','HEAD^').trim()!==plan.base||
@@ -193,6 +202,7 @@ async function releaseCommit(plan,write){
   }
  }
  if(!write)return null;
+ if(readHead()!==plan.base)throw Error('Release baseline changed');
  for(const name of appVersionFiles){
   const file=join(root,name);
   const current=await readFile(file,'utf8');
@@ -203,6 +213,7 @@ async function releaseCommit(plan,write){
  git('add','--',...appVersionFiles);
  if(git('diff','--cached','--name-only','-z').split('\0').some(name=>name&&!expected.has(name))||
     appVersionFiles.some(name=>!matches(name,git('show',':'+name))))throw Error('Unexpected staged release projection');
+ if(readHead()!==plan.base)throw Error('Release baseline changed');
  git('commit','-m',versionCommitSubject(plan));
  const committed=readHead();
  if(!cleanWorktree())throw Error('Release commit left a dirty worktree');
@@ -260,8 +271,8 @@ function validateSavedPlan(plan,tag){
  }
 }
 
-async function execute(plan,directory,signing,configuration){
- plan.revision=await releaseCommit(plan,true);
+async function execute(plan,directory,signing,configuration,request){
+ plan.revision=await releaseCommit(plan,true,request);
  await savePlan(directory,plan);
  const notesFile=join(directory,'release-notes.md');
  try{await writeFile(notesFile,plan.notes+'\n',{flag:'wx'});}
@@ -319,6 +330,7 @@ async function cleanup(request,keep){
 export async function main(args=process.argv.slice(2)){
  const {values:request}=parseArgs({args,options:{
   channel:{type:'string'},version:{type:'string'},summary:{type:'string'},'notes-file':{type:'string'},
+  'confirm-version':{type:'string'},'confirm-android-code':{type:'string'},'confirm-base':{type:'string'},
   'dry-run':{type:'boolean'},publish:{type:'boolean'},resume:{type:'string'},
   keep:{type:'string'},'prune-r2':{type:'boolean'},apply:{type:'string'},
  }});
@@ -333,6 +345,15 @@ export async function main(args=process.argv.slice(2)){
  try{
   if(!prompt&&!request.publish&&!request['dry-run'])throw Error('Non-interactive release requires --publish');
   if(!prompt&&request.publish&&!request.resume&&(!request.version||!request['notes-file']))throw Error('Supply --version and --notes-file for non-interactive publishing');
+  const approvedCode=Number(request['confirm-android-code']);
+  if(!request['dry-run']){
+   if(!parseReleaseVersion(request['confirm-version'])||!Number.isSafeInteger(approvedCode)||approvedCode<1||approvedCode>2100000000){
+    throw Error('Supply --confirm-version and --confirm-android-code');
+   }
+   if(!commitPattern.test(request['confirm-base']))throw Error('Supply --confirm-base with the approved full commit SHA');
+   if(request.resume)confirmVersion({version:request.resume.slice(1),androidVersionCode:approvedCode},request);
+   else confirmRelease({version:request.version??request['confirm-version'],androidVersionCode:approvedCode,base:readHead()},request);
+  }
   await retryRead('GitHub access',()=>{gitEnvironment();return true;});
   const remote=await remoteRefs(), local=snapshotRefs(), base=readHead();
   let plan, directory;
@@ -341,6 +362,7 @@ export async function main(args=process.argv.slice(2)){
    directory=join(staging,request.resume);
    plan=await readJSON(join(directory,'plan.json'));
    validateSavedPlan(plan,request.resume);
+   if(!request['dry-run'])confirmRelease(plan,request);
    await releaseCommit(plan,false);
    if(plan.assets)await checkedArtifacts(directory,plan);
    const remoteTag=tagCommit(remote,plan.tag);
@@ -352,7 +374,9 @@ export async function main(args=process.argv.slice(2)){
    if(!selection)return;
    const {version,channel,previous}=selection;
    const tag='v'+version;
-   const androidVersionCode=Math.max(appVersion.androidVersionCode,...versions.map(item=>item.code))+1;
+   const androidVersionCode=request['dry-run']&&request['confirm-android-code']===undefined
+    ?Math.max(appVersion.androidVersionCode,...versions.map(item=>item.code))+1:approvedCode;
+   if(!request['dry-run'])confirmRelease({version,androidVersionCode,base},request);
    checkCandidate(version,channel,androidVersionCode,versions);
    if(tagCommit(remote,tag)||tagCommit(local,tag)||await retryRead('GitHub release',()=>existingGitHubRelease(tag)))throw Error('Release tag already exists');
    const summary=(request.summary??(prompt&&!request['dry-run']?await prompt.question('Release summary: '):'')).trim();
@@ -362,6 +386,7 @@ export async function main(args=process.argv.slice(2)){
    const title='Reeflat '+version+(summary?' · '+summary:'');
    plan={format:1,tag,version,channel,keep,androidVersionCode,base,revision:null,title,summary,notes,notesHash:digest(notes),phase:'planned'};
    directory=join(staging,tag);
+   await releaseCommit(plan,false);
   }
   const signing=await releaseSigning();
   const configuration=await r2Credentials(signing.r2File);
@@ -381,12 +406,15 @@ export async function main(args=process.argv.slice(2)){
   if(prompt&&(await prompt.question('Build, sign and publish this plan? [y/N] ')).trim().toLowerCase()!=='y')return;
   if(!plan.notes)throw Error('Release notes are required');
   await withReleaseLock(plan.tag,async()=>{
+   const latest=await remoteRefs();
+   if(latest.get('refs/heads/main')!==remote.get('refs/heads/main')||readHead()!==base)throw Error('Release baseline changed after confirmation');
+   checkCandidate(plan.version,plan.channel,plan.androidVersionCode,publishedVersions(latest,request.resume));
    if(!request.resume){
-    if(!cleanWorktree()||readHead()!==plan.base||(await remoteRefs()).get('refs/heads/main')!==plan.base)throw Error('Release baseline changed after confirmation');
+    if(!cleanWorktree()||base!==plan.base)throw Error('Release baseline changed after confirmation');
     await mkdir(directory);
     await savePlan(directory,plan);
    }
-   await execute(plan,directory,signing,configuration);
+   await execute(plan,directory,signing,configuration,request);
   });
  }finally{
   prompt?.close();

@@ -53,13 +53,18 @@ npm run build:android
 
 ## 发版
 
-`tool/app-version.json` 定义产品版本、Android 版本号与发布频道。修改后运行 `node tool/app-version.mjs --write` 同步各宿主与锁文件。正式构建从干净的同一提交执行。
+`tool/app-version.json` 定义产品版本、Android 版本号与发布频道。手动同步前，核对已批准的版本和 Android 编号。两个参数必须与该文件一致。写入前，脚本列出各文件的原值和目标值。
 
 ```powershell
-npm run release
+node tool/app-version.mjs --write --confirm-version <version> --confirm-android-code <code>
+```
+
+正式发布前，先预览投影清单。核对版本、编号和基线提交。发布与恢复均需传入这三个批准值。恢复时沿用原计划的基线完整 SHA。基线变化后须重新核对。
+
+```powershell
 npm run release -- --dry-run --channel stable --version 0.1.0
-npm run release -- --channel stable --version 0.1.0 --summary "更新摘要" --notes-file public-notes.md --publish
-npm run release -- --resume v0.1.0
+npm run release -- --channel stable --version 0.1.0 --confirm-version 0.1.0 --confirm-android-code <code> --confirm-base <sha> --summary "更新摘要" --notes-file public-notes.md --publish
+npm run release -- --resume v0.1.0 --confirm-version 0.1.0 --confirm-android-code <code> --confirm-base <sha>
 npm run release -- --prune-r2 --channel stable --keep 2 --dry-run
 npm run release -- --prune-r2 --channel stable --keep 2 --apply "<fingerprint>"
 ```

@@ -85,7 +85,7 @@ func decodeModule(source string) (*contract.PackageEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	return contract.DecodePackageEnvelope(normalized)
+		return contract.DecodeBuiltinPackageEnvelope(normalized)
 }
 
 func Modules() ([]*contract.PackageEnvelope, error) {

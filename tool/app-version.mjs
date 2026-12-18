@@ -1,6 +1,7 @@
 import {readFile,writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {parseArgs} from 'node:util';
 import appVersion from './app-version.json' with {type:'json'};
 import {bundledPlugins,bundledAppearances} from './builtin-extensions.mjs';
 import {parseReleaseVersion} from './release-version.mjs';
@@ -41,10 +42,12 @@ const projections=[
 
 export const appVersionFiles=['tool/app-version.json',...projections.map(([name])=>name)];
 
-export function projectAppVersion(name,original,release){
+export function projectAppVersion(name,original,release,changes){
  if(name==='tool/app-version.json'){
   const newline=original.includes('\r\n')?'\r\n':'\n';
   const {version,androidVersionCode,channel}=release;
+  const current=JSON.parse(original);
+  for(const field of ['version','androidVersionCode','channel'])changes?.push({name,field,from:current[field],to:release[field]});
   return JSON.stringify({version,androidVersionCode,channel},null,2).replaceAll('\n',newline)+newline;
  }
  const fields=projections.find(([path])=>path===name)?.[1];
@@ -52,8 +55,9 @@ export function projectAppVersion(name,original,release){
  let projected=original;
  for(const [pattern,field,count=1] of fields){
   let matched=0;
-  projected=projected.replace(pattern,(_,prefix,suffix)=>{
+  projected=projected.replace(pattern,(match,prefix,suffix)=>{
    matched++;
+   changes?.push({name,field,from:match.slice(prefix.length,match.length-suffix.length),to:release[field]});
    return prefix+release[field]+suffix;
   });
   if(matched!==count)throw Error('Unexpected application version field count in '+name);
@@ -61,22 +65,42 @@ export function projectAppVersion(name,original,release){
  return projected;
 }
 
-export async function syncAppVersion(write=false){
- const mismatches=[];
+export function confirmVersion(release,approval){
+ if(approval?.['confirm-version']!==release.version||approval?.['confirm-android-code']!==String(release.androidVersionCode)){
+  throw Error('Supply exact --confirm-version and --confirm-android-code values before writing');
+ }
+}
+
+export function showProjections(changes){
+ for(const {name,field,from,to} of changes)console.log(name+' '+field+': '+from+' -> '+to);
+}
+
+export async function syncAppVersion(write=false,approval){
+ if(write)confirmVersion(appVersion,approval);
+ const changes=[],mismatches=[];
  for(const [name] of projections){
   const file=new URL('../'+name,import.meta.url);
   const original=await readFile(file,'utf8');
-  const projected=projectAppVersion(name,original,appVersion);
+  const projected=projectAppVersion(name,original,appVersion,changes);
   if(original===projected)continue;
-  if(write)await writeFile(file,projected,'utf8');
-  else mismatches.push(name);
+  mismatches.push({file,name,original,projected});
  }
- if(mismatches.length)throw Error('Run node tool/app-version.mjs --write for: '+mismatches.join(', '));
+ if(!write){
+  if(mismatches.length)throw Error('Version projection mismatch: '+mismatches.map(item=>item.name).join(', '));
+  return;
+ }
+ showProjections(changes);
+ confirmVersion(JSON.parse(await readFile(new URL('./app-version.json',import.meta.url),'utf8')),approval);
+ for(const {file,name,original} of mismatches){
+  if(await readFile(file,'utf8')!==original)throw Error('Version projection changed: '+name);
+ }
+ for(const {file,projected} of mismatches)await writeFile(file,projected,'utf8');
 }
 
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
  const mode=process.argv[2];
- if(process.argv.length!==3||!['--check','--write','--go-ldflags'].includes(mode))throw Error('Use --check, --write or --go-ldflags');
- await syncAppVersion(mode==='--write');
+ if(mode!=='--write'&&(process.argv.length!==3||!['--check','--go-ldflags'].includes(mode)))throw Error('Use --check, --write or --go-ldflags');
+ const {values}=parseArgs({args:process.argv.slice(3),options:{'confirm-version':{type:'string'},'confirm-android-code':{type:'string'}}});
+ await syncAppVersion(mode==='--write',values);
  if(mode==='--go-ldflags')process.stdout.write(goVersionFlags);
 }

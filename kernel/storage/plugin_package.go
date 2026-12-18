@@ -214,7 +214,7 @@ func (r *Root) LoadPluginPackage(ctx context.Context, expected *PluginInstallati
 	if err != nil {
 		return nil, err
 	}
-	pkg, err = contract.DecodePackageEnvelope(content)
+	pkg, err = contract.DecodeExtensionPackage(content)
 	if err != nil {
 		return nil, err
 	}

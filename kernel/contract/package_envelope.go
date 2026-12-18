@@ -45,7 +45,7 @@ func (p *PackageEnvelope) Resource(name string) ([]byte, bool) {
 	content, exists := p.resources[name]
 	return bytes.Clone(content), exists
 }
-func DecodePackageEnvelope(source []byte) (*PackageEnvelope, error) {
+func DecodeBuiltinPackageEnvelope(source []byte) (*PackageEnvelope, error) {
 	var envelope map[string]any
 	if err := decodeBoundedObject(source, &envelope, MaxPluginPackageBytes); err != nil {
 		return nil, errors.Join(ErrPackageEnvelope, err)

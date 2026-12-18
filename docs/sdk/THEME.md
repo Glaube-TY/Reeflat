@@ -16,7 +16,7 @@
 
 ## 编写与封包
 
-使用 `node sdk/theme/pack.mjs init <目录>` 创建 CSS 主题，末尾加 `icons` 创建图标包。编辑生成的 plugin.json 和静态资源，再执行 `node sdk/theme/pack.mjs build <目录> <输出.reeftheme>` 或 `<输出.reeficon>`。输出必须位于源码目录外；安装分别进入「设置 → 主题」或「设置 → 图标」。
+使用 `node sdk/theme/pack.mjs init <目录>` 创建 CSS 主题，末尾加 `icons` 创建图标包。编辑生成的 plugin.json 和静态资源，再执行 `node sdk/theme/pack.mjs build <目录> package.zip`。输出必须位于源码目录外。文件名可自定，后缀须为 `.zip`。
 
 使用当前统一 envelope（manifest + files）；静态声明 runtime 为 static，顶层 entry/defaultViewKey 为 null，无业务操作、权限、View、后台及 storage。appearance.resources 列出全部资源；CSS 主题指定 appearance.entry 且 icons 为空，图标包 entry 为 null 且 icons 映射语义名到图片。每个资源有大小和 SHA-256，Host 再次验证；封包器不输出旧的 theme.json/tokens 归档格式。
 

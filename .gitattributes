@@ -5,6 +5,7 @@
 /packages/markdown/** text eol=lf
 /runtime/quickjs/** text eol=lf
 /sdk/plugin/** text eol=lf
+/sdk/theme/zip.mjs text eol=lf
 /plugins/welcome/src/** text=auto eol=lf
 /plugins/notes/src/** text=auto eol=lf
 /plugins/tasks/src/** text=auto eol=lf

@@ -230,7 +230,7 @@ func (r *Root) readExtension(ctx context.Context, key string, lookup func(contex
 	if digest(body) != value.Digest {
 		return nil, nil, nil, ErrIncompatible
 	}
-	pkg, err := contract.DecodePackageEnvelope(body)
+	pkg, err := contract.DecodeExtensionPackage(body)
 	if err != nil {
 		return &value, nil, file, errors.Join(ErrExtensionUpgrade, err)
 	}

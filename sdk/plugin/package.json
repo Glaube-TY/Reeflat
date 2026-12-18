@@ -73,6 +73,7 @@
     "conflict.js",
     "index.d.ts",
     "pack.mjs",
+    "zip.mjs",
     "manifest.mjs",
     "README.md",
     "browser.js",
