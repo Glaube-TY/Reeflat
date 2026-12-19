@@ -386,6 +386,31 @@ impl Host {
         self.ready = Arc::new(AtomicBool::new(false));
         let ready = self.ready.clone();
         channel.handle("ready", move |call| {
+            #[cfg(feature = "adapter-proof")]
+            if let Some(event) = call.data().as_str() {
+                if event == "peer" {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(950));
+                        call.resolve(
+                            format!("\n## 预览 {}", launched.elapsed().as_millis()).into(),
+                        );
+                    });
+                    return;
+                }
+                if event == "isolate" {
+                    std::thread::spawn(move || {
+                        call.resolve(reeflat_runner::verify_isolation().into())
+                    });
+                    return;
+                }
+                if let Some(metric) = event
+                    .strip_prefix("proof:")
+                    .filter(|value| value.len() <= 128)
+                {
+                    println!("proof {} {metric}", launched.elapsed().as_millis());
+                    return;
+                }
+            }
             if !ready.swap(true, Ordering::AcqRel) {
                 println!(
                     "ready {} {} {}",
@@ -428,6 +453,14 @@ impl Host {
             return Ok(());
         }
         self.guest = None;
+        #[cfg(feature = "adapter-proof")]
+        if call.data().as_str() == Some("text-tools") && !self.safe {
+            return self.attach(
+                call,
+                include_str!("../../ui/dist/guest/bundle.js").to_owned(),
+                true,
+            );
+        }
         let Some(folder) = std::env::var_os("REEFLAT_PLUGIN") else {
             call.reject("Unavailable");
             return Ok(());
@@ -464,8 +497,21 @@ impl Host {
                 }
             }
         };
-        let caps = parse_capabilities(r#"{"host":["reading","result"]}"#)?;
-        let bundle = Bundle::source(plugin.native).with_policy(Policy {
+        self.attach(call, plugin.native, false)
+    }
+
+    fn attach(
+        &mut self,
+        call: HostCall,
+        source: String,
+        specimen: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let caps = parse_capabilities(if specimen {
+            r#"{"host":["result"]}"#
+        } else {
+            r#"{"host":["reading","result"]}"#
+        })?;
+        let bundle = Bundle::source(source).with_policy(Policy {
             harden: true,
             declared: Some(caps.clone()),
             granted: Some(caps),
@@ -490,7 +536,10 @@ impl Host {
         let summary = self.space.lock().unwrap().plugin_summary();
         let used = AtomicBool::new(false);
         view.host().handle("reading", move |request| {
-            if request.data().as_str() != Some("summary") || used.swap(true, Ordering::AcqRel) {
+            if specimen
+                || request.data().as_str() != Some("summary")
+                || used.swap(true, Ordering::AcqRel)
+            {
                 println!("guest denied");
                 request.reject("Denied");
             } else if let Ok(total) = summary {

@@ -16,6 +16,33 @@ use std::{
 static SPACE: OnceLock<Arc<Engine>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_specimen(
+    _env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    #[cfg(feature = "adapter-proof")]
+    return _env
+        .new_string(include_str!("../../ui/dist/guest/bundle.js"))
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut());
+    #[cfg(not(feature = "adapter-proof"))]
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_isolate(
+    _: JNIEnv,
+    _: JClass,
+) -> jni::sys::jboolean {
+    #[cfg(feature = "adapter-proof")]
+    return std::panic::catch_unwind(reeflat_runner::verify_isolation)
+        .unwrap_or(false)
+        .into();
+    #[cfg(not(feature = "adapter-proof"))]
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_reeflat_mobile_MainActivity_importDocument(
     env: JNIEnv,
     _: JClass,

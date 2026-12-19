@@ -25,6 +25,8 @@ public final class MainActivity extends Activity {
     private static native String exchange(String directory, String request);
     private static native String pluginCode(String directory);
     private static native long summary();
+    private static native String specimen();
+    private static native boolean isolate();
     private static native String importDocument(int descriptor);
     private static final int PICK_DOCUMENT = 41;
     private java.util.function.Consumer<String> completeImport;
@@ -74,21 +76,35 @@ public final class MainActivity extends Activity {
         stack.setOrientation(LinearLayout.VERTICAL);
         stack.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(stack);
+        String example = specimen();
+        if (example != null) {
+            view.handle("ready", (request, reply) -> {
+                if ("peer".equals(request)) {
+                    view.postDelayed(() -> reply.resolve("\n## 预览 " + android.os.SystemClock.elapsedRealtime()), 950);
+                } else if ("isolate".equals(request)) {
+                    worker.execute(() -> reply.resolve(isolate()));
+                } else if (request instanceof String && ((String) request).startsWith("proof:") && ((String) request).length() <= 134) {
+                    Log.i("ReeflatProof", (String) request);
+                }
+            });
+        }
         view.handle("extension", (request, reply) -> {
             retire();
             if ("close".equals(request)) return;
             int lease = generation;
             worker.execute(() -> {
-                String source = pluginCode(getFilesDir().getAbsolutePath());
+                boolean fixture = example != null && "text-tools".equals(request);
+                String source = fixture ? example : pluginCode(getFilesDir().getAbsolutePath());
                 if (source == null) {
                     reply.reject("Invalid signature");
                     return;
                 }
+                String policy = fixture ? "{\"host\":[\"result\"]}" : GUEST_POLICY;
                 File folder = new File(getCacheDir(), "guest");
                 File bundle = new File(folder, "bundle.js");
                 try {
                     Files.createDirectories(folder.toPath());
-                    Files.write(new File(folder, "capabilities.json").toPath(), GUEST_POLICY.getBytes(StandardCharsets.UTF_8));
+                    Files.write(new File(folder, "capabilities.json").toPath(), policy.getBytes(StandardCharsets.UTF_8));
                     Files.write(bundle.toPath(), source.getBytes(StandardCharsets.UTF_8));
                 } catch (IOException failure) {
                     reply.reject("Cannot load plugin");
@@ -99,7 +115,7 @@ public final class MainActivity extends Activity {
                     guest = new NshView(this);
                     guest.setLimits(24, 512, 450, 120, 1500);
                     guest.setStorageDirectory(new File(getFilesDir(), "guest"));
-                    if (!guest.setGrantedCapabilities(GUEST_POLICY)) {
+                    if (!guest.setGrantedCapabilities(policy)) {
                         reply.reject("Policy");
                         retire();
                         return;
@@ -107,7 +123,7 @@ public final class MainActivity extends Activity {
                     final boolean[] answered = {false};
                     final boolean[] used = {false};
                     guest.handle("reading", (operation, answer) -> {
-                        if (generation != lease || used[0] || !"summary".equals(operation)) {
+                        if (fixture || generation != lease || used[0] || !"summary".equals(operation)) {
                             Log.i("ReeflatGuest", "Denied");
                             answer.reject("Denied");
                             return;
