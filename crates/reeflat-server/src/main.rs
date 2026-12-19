@@ -1,0 +1,202 @@
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{
+        Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use reeflat_contract::{APP_VERSION, Fault, Receipt, Request as Command};
+use reeflat_core::Space;
+use std::{
+    convert::Infallible,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::broadcast;
+use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tower_http::services::ServeDir;
+
+#[derive(Clone)]
+struct Hub {
+    space: Arc<Mutex<Space>>,
+    changes: broadcast::Sender<()>,
+}
+
+async fn authorize(
+    State(token): State<String>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let supplied = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if supplied != Some(token.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn execute(
+    State(hub): State<Hub>,
+    Json(command): Json<Command>,
+) -> Json<Result<Receipt, Fault>> {
+    let writes = matches!(command, Command::Record { .. });
+    let result = tokio::task::spawn_blocking(move || {
+        let receipt = hub
+            .space
+            .lock()
+            .map_err(|_| Fault::Storage)?
+            .execute(command)?;
+        if writes {
+            let _ = hub.changes.send(());
+        }
+        Ok(receipt)
+    })
+    .await
+    .unwrap_or(Err(Fault::Storage));
+    Json(result)
+}
+
+async fn events(State(hub): State<Hub>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = BroadcastStream::new(hub.changes.subscribe())
+        .map(|_| Ok(Event::default().event("refresh").data("reading")));
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn routes(space: Space, web: PathBuf, token: String) -> Router {
+    let hub = Hub {
+        space: Arc::new(Mutex::new(space)),
+        changes: broadcast::channel(16).0,
+    };
+    let protected = Router::new()
+        .route("/reading", post(execute))
+        .route("/events", get(events))
+        .layer(DefaultBodyLimit::max(4096))
+        .route_layer(middleware::from_fn_with_state(token, authorize))
+        .with_state(hub);
+    Router::new()
+        .route("/health", get(|| async { APP_VERSION }))
+        .route(
+            "/favicon.ico",
+            get(|| async {
+                (
+                    [("content-type", "image/svg+xml")],
+                    include_str!("../../../apps/ui/icons/reeflat-bookmark.svg"),
+                )
+            }),
+        )
+        .nest("/api", protected)
+        .fallback_service(ServeDir::new(web))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let token = std::env::var("REEFLAT_TOKEN")?;
+    if token.len() < 24 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("Invalid demo token".into());
+    }
+    let web = PathBuf::from(std::env::var("REEFLAT_WEB")?).canonicalize()?;
+    if !web.join("index.html").is_file() {
+        return Err("Missing web entry".into());
+    }
+    let directory = PathBuf::from(std::env::var("REEFLAT_SPACE")?);
+    std::fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    if directory.starts_with(&web) || web.starts_with(&directory) {
+        return Err("Separate web assets and space".into());
+    }
+    let space = Space::open(&directory).map_err(|fault| format!("Open space: {fault:?}"))?;
+    let address = std::env::var("REEFLAT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("Listening on {}", listener.local_addr()?);
+    axum::serve(listener, routes(space, web, token)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn authenticated_roundtrip_and_web() {
+        let root = tempfile::tempdir().unwrap();
+        let web = root.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        std::fs::write(web.join("index.html"), "entry").unwrap();
+        let api = routes(
+            Space::open(&root.path().join("db")).unwrap(),
+            web,
+            "demo".into(),
+        );
+        for (path, expected) in [("/", "entry"), ("/health", APP_VERSION)] {
+            let response = api
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                expected
+            );
+        }
+        let mut stream = api
+            .clone()
+            .oneshot(
+                Request::get("/api/events")
+                    .header("authorization", "Bearer demo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        for (auth, body, status) in [
+            ("wrong", "{}", 401),
+            (
+                "demo",
+                r#"{"op":"record","reading":{"id":"entry","day":"2026-12-19","title":"书","minutes":30}}"#,
+                200,
+            ),
+            ("demo", r#"{"op":"week","end":"2026-12-19"}"#, 200),
+        ] {
+            let request = Request::post("/api/reading")
+                .header("authorization", format!("Bearer {auth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = api.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == 200 {
+                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+                assert!(
+                    std::str::from_utf8(&bytes)
+                        .unwrap()
+                        .contains(r#""title":"书""#)
+                );
+            }
+        }
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&event)
+                .unwrap()
+                .contains("event: refresh")
+        );
+    }
+}

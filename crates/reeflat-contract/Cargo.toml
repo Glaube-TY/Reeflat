@@ -1,0 +1,13 @@
+[package]
+name = "reeflat-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
+
+[dev-dependencies]
+serde_json.workspace = true

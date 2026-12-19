@@ -1,0 +1,55 @@
+plugins {
+    id "com.android.application"
+}
+
+def nshArchive = providers.environmentVariable("NSH_AAR").get()
+def rustLibrary = file("../../../target/aarch64-linux-android/debug/libreeflat_android.so")
+def nativeBundle = file("../../ui/dist/native")
+def generated = layout.buildDirectory.dir("generated/workbench")
+
+android {
+    namespace = "app.reeflat.mobile"
+    compileSdk = 36
+    ndkVersion = "28.2.13676358"
+    defaultConfig {
+        applicationId = "app.reeflat.mobile"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.0.1"
+        ndk { abiFilters "arm64-v8a" }
+    }
+    sourceSets {
+        main {
+            assets.srcDir generated.map { it.dir("assets") }
+            jniLibs.srcDir generated.map { it.dir("jniLibs") }
+        }
+        test.java.setSrcDirs(["src/unit/java"])
+    }
+}
+
+tasks.register("stageWorkbench", Sync) {
+    inputs.file(nshArchive)
+    inputs.file(rustLibrary)
+    inputs.file(new File(nativeBundle, "bundle.nshc"))
+    inputs.file(new File(nativeBundle, "capabilities.json"))
+    into generated
+    from(rustLibrary) { into "jniLibs/arm64-v8a" }
+    from(nativeBundle) {
+        include "bundle.nshc", "capabilities.json", "app.json", "assets/**"
+        into "assets/nsh"
+    }
+    doFirst {
+        def digest = java.security.MessageDigest.getInstance("SHA-256")
+        file(nshArchive).eachByte(65536) { bytes, count -> digest.update(bytes, 0, count) }
+        if (digest.digest().encodeHex().toString() != "f1a69c0d214d829f7fd82abb95005749d04d8aa16dd5064d316915dba4555e95") {
+            throw new GradleException("Expected NSH 0.10.1 release AAR")
+        }
+    }
+}
+
+tasks.named("preBuild").configure { dependsOn "stageWorkbench" }
+
+dependencies {
+    implementation files(nshArchive)
+}

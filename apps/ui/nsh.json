@@ -1,0 +1,31 @@
+{
+  "name": "Reeflat",
+  "id": "app.reeflat.workbench",
+  "version": "0.0.1",
+  "build": 1,
+  "capabilities": { "host": ["reading"] },
+  "theme": {
+    "cssVars": {
+      "light": {
+        "background": "#f3f6f6",
+        "foreground": "#142e35",
+        "card": "#ffffff",
+        "muted": "#ebf1f1",
+        "muted-foreground": "#50666f",
+        "primary": "#006d67",
+        "primary-foreground": "#ffffff",
+        "border": "#dce6e7"
+      },
+      "dark": {
+        "background": "#0e1b20",
+        "foreground": "#eef8f6",
+        "card": "#18292f",
+        "muted": "#24383f",
+        "muted-foreground": "#adc3c8",
+        "primary": "#74e2c8",
+        "primary-foreground": "#082624",
+        "border": "#35474e"
+      }
+    }
+  }
+}

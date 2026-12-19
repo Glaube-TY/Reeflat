@@ -1,0 +1,13 @@
+#[cfg(windows)]
+mod windows_host;
+
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    windows_host::run()
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("The desktop host requires Windows.");
+    std::process::exit(1);
+}
