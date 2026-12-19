@@ -16,6 +16,12 @@ semver = "1"
 reeflat-contract.workspace = true
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json.workspace = true
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,6 +9,7 @@ pub mod replication;
 mod sparse;
 pub mod update;
 mod workbench;
+pub mod workspace;
 
 use generation::Stores;
 use reeflat_contract::{Daily, Fault, Hlc, Reading, Receipt, Request, SpaceManifest, week_ending};

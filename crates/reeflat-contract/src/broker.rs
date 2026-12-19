@@ -306,6 +306,12 @@ pub struct Context {
     session: Option<Arc<dyn Session>>,
 }
 impl Context {
+    pub fn child(&self) -> Self {
+        let mut context = self.clone();
+        context.parents.push(self.cancelled.clone());
+        context.cancelled = Arc::default();
+        context
+    }
     pub fn with_current(mut self, guard: Current) -> Self {
         self.current.push(guard);
         self
@@ -891,9 +897,7 @@ impl SearchCalls {
             if !is_id(&id) || active.len() >= 32 || active.contains_key(&id) {
                 return Err(id);
             }
-            let mut context = ctx.clone();
-            context.parents.push(ctx.cancelled.clone());
-            context.cancelled = Arc::default();
+            let context = ctx.child();
             active.insert(id.clone(), context.cancelled.clone());
             return Ok(SearchCall {
                 calls: self,

@@ -338,6 +338,24 @@ impl Space {
     }
 
     fn open_inner(root: &Path, rebuild: bool) -> Result<Self, Fault> {
+        let separate_stores = ["reeflat.json", "database", ".kernel.lock"]
+            .iter()
+            .any(|entry| root.join(entry).symlink_metadata().is_ok());
+        if root
+            .ancestors()
+            .skip(1)
+            .any(|parent| parent.join("reeflat.json").symlink_metadata().is_ok())
+            || root.join(".reeflat-creating").symlink_metadata().is_ok()
+            || separate_stores
+                && (rebuild
+                    || !["manifest.json", "space.lock"].iter().all(|entry| {
+                        root.join(entry)
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file())
+                    }))
+        {
+            return Err(Fault::RecoveryRequired);
+        }
         fs::create_dir_all(root).map_err(storage)?;
         let root = root.canonicalize().map_err(storage)?;
         let lease = File::options()
@@ -356,6 +374,7 @@ impl Space {
         let initial = !path.try_exists().map_err(storage)?;
         let (manifest, stores, changed) = if initial {
             if rebuild
+                || separate_stores
                 || generations.try_exists().map_err(storage)?
                 || root.join("quarantine").try_exists().map_err(storage)?
             {
@@ -390,6 +409,7 @@ impl Space {
                         healthy = Some(stores);
                         break;
                     }
+                    Err(Fault::Corrupt) if separate_stores => return Err(Fault::RecoveryRequired),
                     Err(Fault::Corrupt) => {
                         quarantine(&root, pointer)?;
                         rejected.push(pointer.id.clone());

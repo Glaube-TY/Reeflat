@@ -1,0 +1,627 @@
+use super::*;
+use database::{rows, verify};
+const MAX: u64 = 512 << 20;
+const HEADER: &[u8] = b"reeflat-workspace\0";
+pub(super) fn state_admission(
+    path: &Path,
+    g: &Generation,
+    secrets: &dyn SecretProtector,
+) -> Result<()> {
+    let dir = g.directory(path);
+    let scope = format!(
+        "reeflat-workspace-state-admission:1:{}:{}:{}:{}",
+        database::STATE,
+        g.core_id,
+        g.state_id,
+        g.device_id
+    );
+    let mut images = String::new();
+    for role in ["core", "state"] {
+        let wal = dir.join(format!("{role}.sqlite-wal"));
+        if present(&wal)? && wal.metadata()?.len() > 0 {
+            return Ok(());
+        }
+        images.push_str(&hash_file(&dir.join(format!("{role}.sqlite")))?.1)
+    }
+    let seal = secrets.protect(&scope, images.as_bytes())?;
+    require(!seal.is_empty() && seal.len() <= 4096, GROUP)?;
+    replace(
+        &path.join("files/.platform/state-admission.seal"),
+        &[HEADER, &seal].concat(),
+    )
+}
+pub(super) const CLEAN: &str = "files/.platform/clean-admission.seal";
+pub(super) fn layout(path: &Path, g: &Generation) -> Result<()> {
+    let marker = read(&path.join(FLOOR), 256).map_err(|_| GROUP)?;
+    require(marker.is_empty() || marker == FORMAT.as_bytes(), GROUP)?;
+    for name in [
+        "database/format-3",
+        ".reeflat-creating",
+        "files/.platform/transfers/space-join-previous",
+    ] {
+        require(!present(&path.join(name))?, GROUP)?
+    }
+    for role in ROLES {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            require(
+                !present(&path.join(format!("database/{role}.sqlite{suffix}")))?,
+                GROUP,
+            )?
+        }
+    }
+    for dir in REQUIRED_DIRS {
+        let folder = path.join(dir);
+        if matches!(dir, "plugins" | "themes") && !present(&folder)? {
+            continue;
+        }
+        Pin::new(&folder)?;
+    }
+    Pin::new(&g.directory(path))?;
+    for name in [CLEAN, "files/.platform/state-admission.seal"] {
+        if present(&path.join(name))? {
+            let encoded = read(&path.join(name), 4096 + HEADER.len() as u64)?;
+            require(
+                encoded.starts_with(HEADER) && encoded.len() > HEADER.len(),
+                GROUP,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn checksum(bytes: &[u8], big: bool, mut sum: [u32; 2]) -> [u32; 2] {
+    for pair in bytes.as_chunks::<8>().0 {
+        for i in 0..2 {
+            let word = pair[i * 4..i * 4 + 4].try_into().unwrap();
+            let n = if big {
+                u32::from_be_bytes(word)
+            } else {
+                u32::from_le_bytes(word)
+            };
+            sum[i] = sum[i].wrapping_add(n).wrapping_add(sum[1 - i])
+        }
+    }
+    sum
+}
+fn be(bytes: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap())
+}
+fn native(bytes: &[u8], i: usize) -> u32 {
+    u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap())
+}
+fn wal_index(index: &[u8], header: &[u8], page: u32) -> bool {
+    if index.len() != 96 || index[..48] != index[48..] {
+        return false;
+    }
+    let size = u16::from_ne_bytes(index[14..16].try_into().unwrap());
+    native(index, 0) == 3007000
+        && index[12] == 1
+        && index[13] == header[3] & 1
+        && page == if size == 1 { 65536 } else { u32::from(size) }
+        && index[32..40] == header[16..24]
+        && checksum(&index[..40], cfg!(target_endian = "big"), [0, 0])
+            == [native(index, 40), native(index, 44)]
+}
+pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    require((32..=MAX).contains(&size), BAD)?;
+    let mut header = [0; 32];
+    input.read_exact(&mut header)?;
+    let magic = be(&header, 0);
+    let page = be(&header, 8);
+    let stride = page as u64 + 24;
+    require(
+        matches!(magic, 0x377f0682 | 0x377f0683)
+            && be(&header, 4) == 3007000
+            && (512..=65536).contains(&page)
+            && page.is_power_of_two()
+            && (size - 32).is_multiple_of(stride),
+        BAD,
+    )?;
+    let big = magic & 1 != 0;
+    let mut sum = checksum(&header[..24], big, [0, 0]);
+    require(sum == [be(&header, 24), be(&header, 28)], BAD)?;
+    let valid = wal_index(index, &header, page);
+    let empty = valid && native(index, 16) == 0 && native(index, 20) > 0;
+    let (mut committed, mut checked, mut damaged, mut unsealed) = (false, false, false, false);
+    let mut stale: Option<[u8; 8]> = None;
+    let mut frame = vec![0; stride as usize];
+    for pos in 1..=(size - 32) / stride {
+        input.read_exact(&mut frame)?;
+        let number = be(&frame, 0);
+        let pages = be(&frame, 4);
+        require(number != 0, BAD)?;
+        if frame[8..16] != header[16..24] {
+            require(committed || checked || empty, BAD)?;
+            if empty && stale.is_none() && number > 1 && frame[4..24] == [0; 20] {
+                unsealed = true;
+                continue;
+            }
+            let recent = stale.as_ref().map_or(&header[16..24], |v| v.as_slice());
+            if recent != &frame[8..16] {
+                let age = be(recent, 0).wrapping_sub(be(&frame, 8));
+                require(
+                    age > 0 && age < 1 << 31 && recent[4..] != frame[12..16],
+                    BAD,
+                )?;
+                stale = Some(frame[8..16].try_into().unwrap())
+            }
+            continue;
+        }
+        require(
+            stale.is_none() && !unsealed && (!empty || pages == 0 && number != 1),
+            BAD,
+        )?;
+        if !damaged {
+            sum = checksum(&frame[24..], big, checksum(&frame[..8], big, sum));
+            damaged = sum != [be(&frame, 16), be(&frame, 20)]
+        }
+        if damaged {
+            require((checked || empty) && pages == 0, BAD)?;
+            continue;
+        }
+        committed = pages != 0;
+        if committed {
+            checked = valid
+                && pos == native(index, 16) as u64
+                && pages == native(index, 20)
+                && sum == [native(index, 24), native(index, 28)]
+        }
+    }
+    Ok(())
+}
+pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
+    let mut file = open_file(path)?;
+    let before = file.metadata()?;
+    let sum = reeflat_contract::sha256(&mut file).map_err(|_| BAD)?;
+    let size = std::io::Seek::stream_position(&mut file)?;
+    require(
+        size == before.len() && before.modified()? == file.metadata()?.modified()?,
+        CHANGED,
+    )?;
+    Ok((size, sum))
+}
+fn valid_relative(name: &str) -> bool {
+    name.split('/').all(leaf)
+}
+pub(super) fn references(path: &Path, state: &Connection) -> Result<()> {
+    for item in rows(
+        state,
+        "SELECT relative_path,content_hash,size FROM file_objects UNION ALL SELECT '.platform/attachments/'||sha256,sha256,bytes FROM sparse_objects",
+    )? {
+        let relative = item["relative_path"].as_str().ok_or(BAD)?;
+        require(valid_relative(relative), UNSAFE)?;
+        let (bytes, hash) = hash_file(&path.join("files").join(relative))?;
+        require(item["size"] == bytes && item["content_hash"] == hash, BAD)?;
+    }
+    Ok(())
+}
+pub(super) fn receipt(source: &str) -> Result<Value> {
+    require(source.len() <= 8192, BAD)?;
+    let v = wire::decode_value(source.as_bytes()).map_err(|_| BAD)?;
+    let keys = ["outcome", "revisions", "workspace", "preferences", "error"];
+    require(
+        keys.iter().all(|k| v.get(k).is_some())
+            && v.as_object()
+                .is_some_and(|m| m.len() == 5 + usize::from(!v["fileVersion"].is_null()))
+            && canonical(&v)? == source,
+        BAD,
+    )?;
+    let count = ["workspace", "revisions", "preferences", "fileVersion"]
+        .iter()
+        .filter(|k| !v[**k].is_null())
+        .count();
+    if v["outcome"] == "confirmed" {
+        require(count == 1 && v["error"].is_null(), BAD)?;
+        if !v["revisions"].is_null() {
+            require(
+                v["revisions"].as_array().is_some_and(|a| {
+                    (1..=32).contains(&a.len())
+                        && a.iter()
+                            .all(|n| n.as_i64().is_some_and(|x| (1..=wire::SAFE).contains(&x)))
+                }),
+                BAD,
+            )?
+        }
+        if !v["workspace"].is_null() {
+            let w = &v["workspace"];
+            let ws = w["workspaceId"].as_str().ok_or(BAD)?;
+            let panel = w["panelId"].as_str().ok_or(BAD)?;
+            require(
+                w.as_object().is_some_and(|m| m.len() == 3)
+                    && w["state"].as_str().is_some_and(valid_digest)
+                    && (ws.is_empty() || is_id(ws))
+                    && (panel.is_empty() || is_id(panel) && !ws.is_empty()),
+                BAD,
+            )?
+        }
+        if !v["preferences"].is_null() {
+            require(
+                service::valid_preferences(&v["preferences"]) && v["preferences"]["revision"] != 0,
+                BAD,
+            )?
+        }
+        if !v["fileVersion"].is_null() {
+            let file = &v["fileVersion"];
+            let control = &file["control"];
+            require(
+                file["created"]
+                    .as_i64()
+                    .is_some_and(|n| (0..=253402300799).contains(&n))
+                    && (file["previous"].is_null() || file["previous"].as_str().is_some_and(is_id))
+                    && ["RequestID", "VersionID", "FileID"]
+                        .iter()
+                        .all(|k| control[*k].as_str().is_some_and(is_id)),
+                BAD,
+            )?
+        }
+    } else {
+        require(
+            count == 0
+                && v["outcome"] == "rejected"
+                && matches!(
+                    v["error"].as_str(),
+                    Some(
+                        "invalid_argument"
+                            | "not_found"
+                            | "conflict"
+                            | "forbidden"
+                            | "capability_unavailable"
+                            | "body_too_large"
+                    )
+                ),
+            BAD,
+        )?
+    }
+    Ok(v)
+}
+fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
+    let domains = rows(db, "SELECT * FROM domain_query_states")?;
+    require(
+        domains.len() == 1
+            && domains[0]["domain_key"] == "platform"
+            && domains[0]["context_epoch"].as_str().is_some_and(is_id)
+            && domains[0]["revision"]
+                .as_i64()
+                .is_some_and(|n| (0..=wire::SAFE).contains(&n)),
+        BAD,
+    )?;
+    for query in [
+        "SELECT 1 FROM managed_files f WHERE revision!=(SELECT count(*) FROM managed_file_versions v WHERE v.file_id=f.file_id) OR revision<1",
+        "SELECT 1 FROM managed_file_versions v LEFT JOIN managed_file_versions p ON v.previous_version_id=p.version_id WHERE (v.revision=1 AND v.previous_version_id IS NOT NULL) OR (v.revision>1 AND (p.file_id IS NOT v.file_id OR p.revision!=v.revision-1))",
+        "SELECT 1 FROM workspace_panels p LEFT JOIN workspaces w USING(workspace_id) WHERE w.workspace_id IS NULL OR (w.deleted_at IS NOT NULL AND p.deleted_at IS NULL)",
+        "SELECT 1 FROM managed_file_versions v LEFT JOIN file_objects o USING(object_id) WHERE v.content_deleted=0 AND (o.object_id IS NULL OR length(v.request_digest)!=64)",
+        "SELECT 1 FROM sparse_receipts r LEFT JOIN sparse_records s ON s.entity_id=r.entity WHERE s.entity_id IS NULL OR r.revision>s.revision OR r.revision<1 OR length(r.digest)!=64",
+        "SELECT 1 FROM sparse_history h JOIN sparse_records s ON s.entity_id=h.entity WHERE h.revision>s.revision OR h.revision<1",
+        "SELECT 1 FROM sparse_journal WHERE NOT json_valid(envelope) OR request NOT IN (SELECT request FROM sparse_receipts)",
+    ] {
+        require(!db.prepare(query)?.exists([])?, BAD)?
+    }
+    for (table, column, kind) in [
+        ("managed_files", "file_id", "managed-file"),
+        (
+            "managed_file_versions",
+            "version_id",
+            "managed-file-version",
+        ),
+        ("file_objects", "object_id", "file-object"),
+        ("workspace_panels", "panel_id", "workspace-panel"),
+        ("workspaces", "workspace_id", "workspace"),
+    ] {
+        for row in rows(
+            db,
+            &format!(
+                "SELECT a.{column} AS id,b.entity_type_key AS kind FROM {table} a LEFT JOIN entity_ownerships b ON a.{column}=b.entity_id"
+            ),
+        )? {
+            require(
+                row["id"].as_str().is_some_and(is_id) && row["kind"] == kind,
+                BAD,
+            )?
+        }
+    }
+    for row in rows(db, "SELECT * FROM local_command_receipts")? {
+        let result = receipt(row["result_json"].as_str().ok_or(BAD)?)?;
+        require(
+            row["device_id"] == g.device_id
+                && row["request_id"].as_str().is_some_and(is_id)
+                && row["owner_domain_key"]
+                    .as_str()
+                    .is_some_and(reeflat_contract::schema::plugin_key)
+                && row["request_fingerprint"]
+                    .as_str()
+                    .is_some_and(valid_digest)
+                && row["created_at"]
+                    .as_i64()
+                    .is_some_and(|t| (0..=253402300799).contains(&t))
+                && matches!(result["outcome"].as_str(), Some("confirmed" | "rejected")),
+            BAD,
+        )?;
+        if let Some(control) = result["fileVersion"]["control"].as_object() {
+            require(control.get("RequestID")==Some(&row["request_id"])&&db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=? AND file_id=? AND version_id=? AND object_id=?")?.exists(params![row["request_id"].as_str(),control.get("FileID").and_then(Value::as_str),control.get("VersionID").and_then(Value::as_str),control.get("ObjectID").and_then(Value::as_str)])?,BAD)?
+        }
+    }
+    references(path, db)
+}
+fn runtime(db: &Connection) -> Result<()> {
+    require(!db.prepare("SELECT 1 FROM editor_recovery_drafts WHERE NOT json_valid(payload_json) OR length(CAST(payload_json AS BLOB))!=payload_bytes")?.exists([])?,BAD)?;
+    require(
+        !db.prepare("SELECT 1 FROM scheduled_jobs")?.exists([])?,
+        BAD,
+    )?;
+    for row in rows(
+        db,
+        "SELECT descriptor,descriptor_hash,byte_count FROM plugin_file_projections",
+    )? {
+        let body = row["descriptor"].as_str().ok_or(BAD)?;
+        require(
+            row["descriptor_hash"] == digest(body)
+                && row["byte_count"] == body.len()
+                && wire::decode_value(body.as_bytes()).is_ok(),
+            BAD,
+        )?
+    }
+    let mut stmt=db.prepare("SELECT installation_id,module_key,content_hash,body FROM plugin_file_write_intents LIMIT 4097")?;
+    let mut inputs = stmt.query([])?;
+    let mut count = 0;
+    let mut size = 0;
+    let mut owners = BTreeMap::new();
+    while let Some(row) = inputs.next()? {
+        let owner: String = row.get(0)?;
+        let module: String = row.get(1)?;
+        let body: Vec<u8> = row.get(3)?;
+        require(
+            is_id(&owner)
+                && reeflat_contract::schema::plugin_key(&module)
+                && row.get::<_, String>(2)? == digest(&body),
+            BAD,
+        )?;
+        let items = owners.entry((owner, module)).or_insert(0);
+        *items += 1;
+        count += 1;
+        size += body.len();
+        require(count <= 4096 && *items <= 128 && size <= 40 << 20, BAD)?
+    }
+    service::validate_intents(db)
+}
+pub(super) fn inspect(path: &Path, g: &Generation, rebuild: bool) -> Result<()> {
+    let dir = g.directory(path);
+    let pin = Pin::new(&dir)?;
+    let mut copy = Staging::new(&path.join("files/.platform/recovery"))?;
+    let outcome = inspect_copy(path, g, &dir, &copy.path, rebuild);
+    if outcome.is_err() {
+        copy.keep = true
+    }
+    pin.verify()?;
+    outcome
+}
+fn inspect_copy(path: &Path, g: &Generation, dir: &Path, copy: &Path, rebuild: bool) -> Result<()> {
+    let missing = !present(&dir.join("index.sqlite"))?;
+    require(!missing || rebuild, BAD)?;
+    let mut left = MAX;
+    let mut proofs = vec![];
+    let mut absent = vec![];
+    for role in ROLES {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let name = format!("{role}.sqlite{suffix}");
+            let source = dir.join(&name);
+            if !present(&source)? {
+                require(!suffix.is_empty() || role == "index", BAD)?;
+                absent.push(source);
+                continue;
+            }
+            require(
+                suffix != "-journal"
+                    && (!missing || suffix.is_empty())
+                    && (rebuild || suffix.is_empty()),
+                BAD,
+            )?;
+            let key = file_id(&source)?;
+            let mut input = open_file(&source)?;
+            let m = input.metadata()?;
+            left = left.checked_sub(m.len()).ok_or(BAD)?;
+            let target = copy.join(if suffix == "-shm" {
+                format!("{role}.index")
+            } else {
+                name
+            });
+            let mut dest = File::create_new(&target)?;
+            require(
+                std::io::copy(&mut (&mut input).take(m.len() + 1), &mut dest)? == m.len(),
+                CHANGED,
+            )?;
+            dest.sync_all()?;
+            proofs.push((source, key, m.modified()?, hash_file(&target)?));
+        }
+    }
+    let recheck = || -> Result<()> {
+        for (source, key, modified, hash) in &proofs {
+            require(
+                file_id(source)? == *key
+                    && source.metadata()?.modified()? == *modified
+                    && hash_file(source)? == *hash,
+                CHANGED,
+            )?
+        }
+        for source in &absent {
+            require(!present(source)?, CHANGED)?
+        }
+        Ok(())
+    };
+    recheck()?;
+    for (i, role) in ROLES.iter().enumerate() {
+        let wal = copy.join(format!("{role}.sqlite-wal"));
+        if present(&wal)? {
+            let mut header = vec![];
+            let shm = copy.join(format!("{role}.index"));
+            if present(&shm)? {
+                File::open(shm)?.take(96).read_to_end(&mut header)?;
+            }
+            validate_wal(File::open(&wal)?, wal.metadata()?.len(), &header)?
+        }
+        let build = missing && i == 2;
+        let db = database::connect(copy, i, build)?;
+        if build {
+            database::index(&db, g, now())?
+        }
+        verify(&db, i, g)?;
+        if i == 1 {
+            closure(path, &db, g)?
+        }
+        if i == 3 {
+            runtime(&db)?
+        }
+    }
+    recheck()?;
+    if missing {
+        let target = dir.join("index.sqlite");
+        let mut out = File::create_new(&target)?;
+        std::io::copy(&mut File::open(copy.join("index.sqlite"))?, &mut out)?;
+        out.sync_all()?;
+        Pin::new(dir)?.sync()?
+    }
+    Ok(())
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Clean {
+    #[serde(rename = "CoreID")]
+    core_id: String,
+    #[serde(rename = "StateID")]
+    state_id: String,
+    #[serde(rename = "SpaceID")]
+    space_id: String,
+    #[serde(rename = "DeviceID")]
+    device_id: String,
+    digests: Vec<String>,
+    modified: Vec<i64>,
+    manifest: String,
+    original: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_pending: bool,
+}
+fn scope(path: &Path) -> String {
+    format!(
+        "reeflat-workspace-clean-admission:1:{}:{}",
+        digest(path.to_string_lossy().as_bytes()),
+        digest(concat!(
+            env!("CARGO_PKG_VERSION"),
+            include_str!("core.sql"),
+            include_str!("state.sql"),
+            include_str!("index.sql"),
+            include_str!("runtime.sql")
+        ))
+    )
+}
+fn clean(path: &Path, g: &Generation, raw: &[u8]) -> Result<Clean> {
+    let mut proof = Clean {
+        core_id: g.core_id.clone(),
+        state_id: g.state_id.clone(),
+        space_id: g.space_id.clone(),
+        device_id: g.device_id.clone(),
+        digests: vec![],
+        modified: vec![],
+        manifest: digest(raw),
+        original: STANDARD.encode(raw),
+        snapshot_pending: false,
+    };
+    for role in ROLES {
+        let file = g.directory(path).join(format!("{role}.sqlite"));
+        proof.digests.push(hash_file(&file)?.1);
+        proof.modified.push(
+            file.metadata()?
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| BAD)?
+                .as_nanos() as i64,
+        )
+    }
+    Ok(proof)
+}
+impl Stores {
+    pub(super) fn save_clean(&mut self) -> Result<()> {
+        self.check()?;
+        for db in &self.db {
+            let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            require(busy == 0, CONFLICT)?
+        }
+        let mut proof = clean(
+            &self.path,
+            &self.g,
+            &read(&self.path.join("reeflat.json"), 4096)?,
+        )?;
+        proof.snapshot_pending = self.rotation.saved != self.rotation.writes;
+        let seal = self.secrets.protect(&scope(&self.path), &encode(&proof)?)?;
+        require(!seal.is_empty() && seal.len() <= 4096, GROUP)?;
+        replace(&self.path.join(CLEAN), &[HEADER, &seal].concat())
+    }
+}
+pub(super) fn snapshot_pending(path: &Path, g: &Generation, secrets: &dyn SecretProtector) -> bool {
+    let check = || -> Result<bool> {
+        let encoded = read(&path.join(CLEAN), 4096 + HEADER.len() as u64)?;
+        let sealed = encoded.strip_prefix(HEADER).ok_or(GROUP)?;
+        let proof: Clean =
+            wire::decode(&secrets.unprotect(&scope(path), sealed)?).map_err(|_| GROUP)?;
+        let actual = clean(path, g, &read(&path.join("reeflat.json"), 4096)?)?;
+        Ok(proof.snapshot_pending
+            || proof.space_id != g.space_id
+            || proof.device_id != g.device_id
+            || proof.manifest != actual.manifest
+            || proof.digests != actual.digests
+            || proof.modified != actual.modified
+            || ROLES.iter().any(|role| {
+                g.directory(path)
+                    .join(format!("{role}.sqlite-wal"))
+                    .exists()
+            }))
+    };
+    check().unwrap_or(true)
+}
+pub(super) fn recover_manifest(
+    path: &Path,
+    intent: &Intent<'_>,
+    secrets: &dyn SecretProtector,
+) -> Result<Vec<u8>> {
+    let Intent::Select { confirm, expected } = intent else {
+        return Err(GROUP);
+    };
+    let _lease = lock(&path.join(".kernel.lock"), false)?;
+    for name in [
+        "space-join.pending",
+        "space-join-stage",
+        "space-join-previous",
+    ] {
+        require(
+            !present(&path.join("files/.platform/transfers").join(name))?,
+            GROUP,
+        )?
+    }
+    let encoded = read(&path.join(CLEAN), 4096 + HEADER.len() as u64).map_err(|_| GROUP)?;
+    let sealed = encoded.strip_prefix(HEADER).ok_or(GROUP)?;
+    let proof: Clean = wire::decode(&secrets.unprotect(&scope(path), sealed).map_err(|_| GROUP)?)
+        .map_err(|_| GROUP)?;
+    let raw = STANDARD.decode(&proof.original).map_err(|_| GROUP)?;
+    let g = Generation::decode(&raw, secrets)?;
+    layout(path, &g)?;
+    let verified = || -> Result<()> {
+        let actual = clean(path, &g, &raw)?;
+        require(
+            proof.digests == actual.digests
+                && proof.modified == actual.modified
+                && proof.manifest == actual.manifest
+                && proof.space_id == g.space_id
+                && proof.core_id == g.core_id
+                && proof.device_id == g.device_id
+                && proof.state_id == g.state_id
+                && (expected.is_empty() || *expected == g.space_id),
+            GROUP,
+        )
+    };
+    verified()?;
+    inspect(path, &g, false)?;
+    require(confirm("restore_manifest"), CONFIRM)?;
+    verified()?;
+    write_new(&path.join("reeflat.json"), &raw)?;
+    Ok(raw)
+}

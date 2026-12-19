@@ -1,0 +1,501 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reeflat_contract::{APP_VERSION, SPARSE_FORMAT, identity::is_id, ordered_id, wire};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+mod paths;
+use paths::*;
+mod application;
+mod backup;
+mod database;
+mod preferences;
+mod recovery;
+mod service;
+mod snapshots;
+pub use preferences::*;
+mod gate;
+pub use application::*;
+pub use backup::*;
+pub use gate::*;
+pub use service::*;
+pub use snapshots::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Error(pub &'static str);
+pub type Result<T> = std::result::Result<T, Error>;
+const BAD: Error = Error("incompatible_root");
+const GROUP: Error = Error("workspace_group_unproven");
+const LOST: Error = Error("workspace_identity_lost");
+const UNSAFE: Error = Error("unsafe_path");
+const IN_USE: Error = Error("root_in_use");
+const CHANGED: Error = Error("external_change");
+const CONFLICT: Error = Error("conflict");
+const DENIED: Error = Error("forbidden");
+const INVALID: Error = Error("invalid_argument");
+const UNSUPPORTED: Error = Error("unsupported_format");
+const CONFIRM: Error = Error("directory_confirmation_required");
+const UNKNOWN: Error = Error("unknown");
+const FORMAT: &str = "reeflat-workspace";
+const PURPOSE: &str = "reeflat-workspace-generation:1";
+const FLOOR: &str = "database/format-workspace-1";
+const GENERATIONS: &str = "database/generations";
+const ROLES: [&str; 4] = ["core", "state", "index", "runtime"];
+const RECOVERY: &str = "files/.platform/recovery/offline-snapshot";
+const REQUIRED_DIRS: [&str; 7] = [
+    "database",
+    "plugins",
+    "themes",
+    "files",
+    "files/.platform",
+    "files/.platform/recovery",
+    "files/.platform/transfers",
+];
+impl Error {
+    pub fn workspace_code(self) -> &'static str {
+        match self {
+            BAD => "workspace_incomplete",
+            CHANGED => "workspace_changed",
+            GROUP
+            | LOST
+            | UNSAFE
+            | IN_USE
+            | UNSUPPORTED
+            | CONFIRM
+            | Error(
+                "workspace_name_conflict" | "insufficient_storage" | "workspace_upgrade_failed",
+            ) => self.0,
+            _ => "workspace_unavailable",
+        }
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::StorageFull => Error("insufficient_storage"),
+            std::io::ErrorKind::NotFound => BAD,
+            _ => UNKNOWN,
+        }
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DiskFull) => Error("insufficient_storage"),
+            Some(rusqlite::ErrorCode::DatabaseBusy) => IN_USE,
+            _ => BAD,
+        }
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(_: serde_json::Error) -> Self {
+        BAD
+    }
+}
+fn require(ok: bool, err: Error) -> Result<()> {
+    if ok { Ok(()) } else { Err(err) }
+}
+fn id() -> Result<String> {
+    ordered_id().map_err(|_| UNKNOWN)
+}
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    reeflat_contract::sha256(bytes.as_ref()).unwrap()
+}
+fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+}
+#[cfg(test)]
+mod tests;
+fn elapsed() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+fn now() -> i64 {
+    elapsed().as_secs() as i64
+}
+fn utc() -> Result<String> {
+    time::OffsetDateTime::now_utc()
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+        ))
+        .map_err(|_| BAD)
+}
+fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    wire::go_json(v).map_err(|_| BAD)
+}
+fn canonical(v: &Value) -> Result<String> {
+    String::from_utf8(wire::canonical(v).map_err(|_| BAD)?).map_err(|_| BAD)
+}
+pub trait SecretProtector: Send + Sync {
+    fn kind(&self) -> &str;
+    fn protect(&self, scope: &str, plain: &[u8]) -> Result<Vec<u8>>;
+    fn unprotect(&self, scope: &str, sealed: &[u8]) -> Result<Vec<u8>>;
+}
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Generation {
+    pub required_features: Vec<String>,
+    pub format: String,
+    pub format_version: i64,
+    pub created_at: String,
+    pub generation: String,
+    pub store_group_id: String,
+    pub space_id: String,
+    pub device_id: String,
+    pub core_id: String,
+    pub state_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub join_receipt: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    #[serde(flatten)]
+    generation: Generation,
+    #[serde(default)]
+    seal: String,
+}
+pub fn validate_manifest(source: &[u8]) -> Result<()> {
+    let fields = wire::decode_value(source).map_err(|_| BAD)?;
+    require(!fields["format"].is_null(), BAD)?;
+    require(fields["format"] == FORMAT, UNSUPPORTED)?;
+    require(fields.get("formatVersion").is_some(), BAD)?;
+    require(fields["formatVersion"].as_i64() == Some(1), UNSUPPORTED)?;
+    if let Some(features) = fields.get("requiredFeatures") {
+        require(
+            features == &json!([]) || features == &json!([SPARSE_FORMAT]),
+            UNSUPPORTED,
+        )?
+    }
+    time::OffsetDateTime::parse(
+        fields["createdAt"].as_str().ok_or(BAD)?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| BAD)?;
+    require(
+        fields["requiredFeatures"] == json!([SPARSE_FORMAT]),
+        UNSUPPORTED,
+    )
+}
+impl Generation {
+    fn directory(&self, path: &Path) -> PathBuf {
+        path.join(GENERATIONS).join(&self.generation)
+    }
+    fn validate(&self) -> Result<()> {
+        let ids = [
+            &self.generation,
+            &self.store_group_id,
+            &self.space_id,
+            &self.device_id,
+            &self.core_id,
+            &self.state_id,
+        ];
+        require(
+            ids.iter().all(|s| is_id(s)) && BTreeSet::from(ids).len() == 6,
+            GROUP,
+        )
+    }
+    pub fn sealed(&self, secrets: &dyn SecretProtector) -> Result<Vec<u8>> {
+        self.validate()?;
+        let seal = secrets
+            .protect(PURPOSE, &encode(self)?)
+            .map_err(|_| GROUP)?;
+        require(!seal.is_empty(), GROUP)?;
+        encode(&Sealed {
+            generation: self.clone(),
+            seal: STANDARD.encode(seal),
+        })
+    }
+    pub fn decode(raw: &[u8], secrets: &dyn SecretProtector) -> Result<Self> {
+        require(raw.len() <= 4096, BAD)?;
+        validate_manifest(raw)?;
+        let sealed: Sealed = serde_json::from_slice(raw)?;
+        let g = sealed.generation;
+        g.validate()?;
+        require(!sealed.seal.is_empty(), GROUP)?;
+        let plain = secrets
+            .unprotect(PURPOSE, &STANDARD.decode(sealed.seal).map_err(|_| BAD)?)
+            .map_err(|_| GROUP)?;
+        require(plain == encode(&g)?, GROUP)?;
+        Ok(g)
+    }
+}
+pub enum Intent<'a> {
+    Select {
+        expected: &'a str,
+        confirm: &'a dyn Fn(&str) -> bool,
+    },
+    Resume {
+        expected: &'a str,
+    },
+    Create,
+    Join {
+        space: &'a str,
+        device: &'a str,
+    },
+}
+fn directory_snapshot(
+    path: &Path,
+    selected: bool,
+    locked: bool,
+) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
+    let mut result = vec![];
+    for item in entries(path)? {
+        let name = item
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(UNSAFE)?
+            .to_lowercase();
+        if locked && name == ".kernel.lock" {
+            continue;
+        }
+        require(selected, BAD)?;
+        require(
+            !matches!(
+                name.as_str(),
+                "database"
+                    | "files"
+                    | "plugins"
+                    | "themes"
+                    | "icons"
+                    | ".kernel.lock"
+                    | "core.sqlite"
+                    | "state.sqlite"
+                    | "runtime.sqlite"
+                    | "index.sqlite"
+                    | "manifest.json"
+                    | "space.lock"
+                    | "generations"
+            ) && !name.starts_with(".reeflat")
+                && !name.starts_with("reeflat.json")
+                && !name.contains(".sqlite-"),
+            Error("workspace_name_conflict"),
+        )?;
+        present(&item)?;
+        let meta = item.symlink_metadata()?;
+        result.push((item, meta.len(), meta.modified()?))
+    }
+    Ok(result)
+}
+pub struct Root {
+    inner: Arc<Mutex<Stores>>,
+    pub gate: UpdateGate,
+    stop: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+struct Stores {
+    db: [Connection; 4],
+    path: PathBuf,
+    g: Generation,
+    secrets: Arc<dyn SecretProtector>,
+    offline: bool,
+    pin: Pin,
+    folder: Pin,
+    _lease: File,
+    _device: Box<dyn Send>,
+    identities: Vec<Identity>,
+    rotation: Rotation,
+}
+impl Stores {
+    fn check(&self) -> Result<()> {
+        self.pin.verify()?;
+        self.folder.verify()?;
+        require(
+            Generation::decode(
+                &read(&self.path.join("reeflat.json"), 4096)?,
+                self.secrets.as_ref(),
+            )? == self.g,
+            GROUP,
+        )?;
+        let dir = self.g.directory(&self.path);
+        for (role, identity) in ROLES.iter().zip(&self.identities) {
+            require(
+                file_id(&dir.join(format!("{role}.sqlite")))? == *identity,
+                CHANGED,
+            )?
+        }
+        Ok(())
+    }
+}
+impl Root {
+    pub fn open(
+        path: &Path,
+        intent: Intent<'_>,
+        secrets: Arc<dyn SecretProtector>,
+    ) -> Result<Self> {
+        destination(path)?;
+        let exists = present(path)?;
+        let selected = matches!(intent, Intent::Select { .. });
+        let expected = match intent {
+            Intent::Select { expected, .. } | Intent::Resume { expected } => expected,
+            _ => "",
+        };
+        let manifest = path.join("reeflat.json");
+        let has_manifest = present(&manifest)?;
+        let database = present(&path.join("database"))?;
+        let creating = matches!(intent, Intent::Create | Intent::Join { .. })
+            || selected && !has_manifest && !database;
+        require(expected.is_empty() || is_id(expected) && database, LOST)?;
+        if creating {
+            require(expected.is_empty() && !database && !has_manifest, LOST)?;
+            if !exists {
+                fs::create_dir(path)?;
+                Pin::new(path.parent().ok_or(UNSAFE)?)?.sync()?
+            }
+        } else {
+            require(exists && !entries(path)?.is_empty(), LOST)?
+        }
+        let pin = Pin::new(path)?;
+        let lock_path = path.join(".kernel.lock");
+        let (g, lease) = if creating {
+            let g = Generation {
+                required_features: vec![SPARSE_FORMAT.into()],
+                format: FORMAT.into(),
+                format_version: 1,
+                created_at: utc()?,
+                generation: id()?,
+                store_group_id: id()?,
+                core_id: id()?,
+                state_id: id()?,
+                space_id: if let Intent::Join { space, .. } = intent {
+                    space.into()
+                } else {
+                    id()?
+                },
+                device_id: if let Intent::Join { device, .. } = intent {
+                    device.into()
+                } else {
+                    id()?
+                },
+                join_receipt: String::new(),
+            };
+            g.validate()?;
+            let before = directory_snapshot(path, selected, false)?;
+            if !before.is_empty() {
+                let Intent::Select { confirm, .. } = intent else {
+                    return Err(BAD);
+                };
+                let started = std::time::Instant::now();
+                require(
+                    confirm("initialize") && started.elapsed() <= Duration::from_secs(120),
+                    CONFIRM,
+                )?;
+                pin.verify()?;
+                require(before == directory_snapshot(path, true, false)?, CHANGED)?
+            }
+            let lease = lock(&lock_path, true)?;
+            require(before == directory_snapshot(path, selected, true)?, CHANGED)?;
+            write_new(&path.join(".reeflat-creating"), FORMAT.as_bytes())?;
+            for dir in REQUIRED_DIRS {
+                fs::create_dir(path.join(dir))?
+            }
+            fs::create_dir(path.join(GENERATIONS))?;
+            fs::create_dir(g.directory(path))?;
+            database::initialize(path, &g, !matches!(intent, Intent::Join { .. }))?;
+            write_new(&manifest, &g.sealed(secrets.as_ref())?)?;
+            write_new(&path.join(FLOOR), b"")?;
+            fs::remove_file(path.join(".reeflat-creating"))?;
+            pin.sync()?;
+            (g, lease)
+        } else {
+            require(!present(&path.join(".reeflat-migration-fixture"))?, BAD)?;
+            let original = if has_manifest {
+                read(&manifest, 4096)?
+            } else {
+                require(selected, GROUP)?;
+                recovery::recover_manifest(path, &intent, secrets.as_ref())?
+            };
+            let g = Generation::decode(&original, secrets.as_ref())?;
+            recovery::layout(path, &g)?;
+            require(expected.is_empty() || expected == g.space_id, LOST)?;
+            if !present(&lock_path)? {
+                recovery::inspect(path, &g, false)?;
+            }
+            (g, lock(&lock_path, false)?)
+        };
+        let folder = Pin::new(&g.directory(path))?;
+        let device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
+        recovery::inspect(path, &g, true)?;
+        pin.verify()?;
+        folder.verify()?;
+        for dir in ["plugins", "themes"] {
+            if !present(&path.join(dir))? {
+                fs::create_dir(path.join(dir))?
+            }
+        }
+        for dir in ["database", "files/.platform"] {
+            let marker = path.join(dir).join(".nosync");
+            let bytes = b"Reeflat device-local storage; excluded from synchronization.\n";
+            if present(&marker)? {
+                require(read(&marker, 256)? == bytes, BAD)?
+            } else {
+                write_new(&marker, bytes)?
+            }
+        }
+        recovery::state_admission(path, &g, secrets.as_ref())?;
+        let pending = recovery::snapshot_pending(path, &g, secrets.as_ref());
+        let clean = path.join(recovery::CLEAN);
+        if present(&clean)? {
+            open_file(&clean)?;
+            fs::remove_file(clean)?
+        }
+        let dir = g.directory(path);
+        let identities = ROLES
+            .map(|role| file_id(&dir.join(format!("{role}.sqlite"))))
+            .into_iter()
+            .collect::<Result<_>>()?;
+        let db = database::connections(&dir, false)?;
+        let mut stores = Stores {
+            db,
+            path: path.into(),
+            offline: present(&path.join(RECOVERY))?,
+            g,
+            secrets,
+            pin,
+            folder,
+            _lease: lease,
+            _device: device,
+            identities,
+            rotation: Rotation::default(),
+        };
+        stores.check()?;
+        if pending {
+            stores.changed()
+        }
+        Self::start(stores)
+    }
+    pub fn generation(&self) -> Generation {
+        self.inner.lock().unwrap().g.clone()
+    }
+    pub fn offline(&self) -> bool {
+        self.inner.lock().unwrap().offline
+    }
+    #[cfg(test)]
+    fn initial_workspace(&self) -> Result<(String, String, String)> {
+        let stores = self.inner.lock().unwrap();
+        stores.check()?;
+        Ok(stores.db[1].query_row("SELECT name,module_key,view_key FROM workspaces JOIN workspace_panels USING(workspace_id) ORDER BY sort_order LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.worker.take() {
+            let _ = thread.join();
+        }
+        if let Ok(mut stores) = self.inner.lock() {
+            let _ = stores.save_clean();
+        }
+    }
+}
