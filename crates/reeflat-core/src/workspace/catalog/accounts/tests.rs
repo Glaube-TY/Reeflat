@@ -427,6 +427,250 @@ fn broker_account_lifecycle() -> Result<()> {
     h.close();
     Ok(())
 }
+#[test]
+fn sync_empty_join_reopen() -> Result<()> {
+    let (parent, proof, root) = create()?;
+    drop(root);
+    let path = parent.path().join("blank");
+    let old = id()?;
+    let blank = Root::open(
+        &path,
+        Intent::Join {
+            space: &old,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let service = Arc::new(Service::default());
+    let settings = parent.path().join("settings");
+    let h = start(blank, &settings, service.clone())?;
+    service.ok("login", login());
+    call(&h, "login", credentials());
+    h.save("sidebar-widths", None, &json!({"left":210}))?;
+    let next = id()?;
+    let binding = json!({"role":"client","address":"https://example.org","serverKey":digest(b"pin"),"epoch":id()?,"accountId":SPACE});
+    service.ok("devices", json!({"bound":true}));
+    h.adopt_empty(&Context::default(), &next, binding.clone())?;
+    let old_device = h.device.clone();
+    h.close();
+    drop(h);
+    let reopened = Root::open(&path, Intent::Resume { expected: &old }, proof.clone())?;
+    let h = start(reopened, &settings, service.clone())?;
+    assert_ne!(old_device, h.device);
+    assert_eq!(h.space, next);
+    assert_eq!(h.setting("sidebar-widths")?.unwrap()["left"], 210);
+    assert_eq!(h.sync_access().unwrap().account_id, SPACE);
+    assert_eq!(h.setting("sync-v1-binding")?, Some(binding.clone()));
+    service.ok("devices", json!({"bound":true}));
+    h.adopt_empty(&Context::default(), &old, binding)?;
+    h.root.inner.lock().unwrap().db[3].execute(
+        "INSERT INTO editor_recovery_drafts VALUES(?,?,?,'{}',2,0,0)",
+        params![id()?, id()?, id()?],
+    )?;
+    h.close();
+    drop(h);
+    let reopened = Root::open(&path, Intent::Resume { expected: &next }, proof)?;
+    let h = start(reopened, &settings, service)?;
+    assert_eq!(h.space, next);
+    assert!(!present(&path.join(JOURNAL))?);
+    println!("JOIN empty=adopted session=retained preferences=retained second-check=blocked");
+    Ok(())
+}
+#[test]
+fn sync_directory_and_modes() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let s = Arc::new(Service::default());
+    let h = start(root, &parent.path().join("settings"), s.clone())?;
+    let api = h.api();
+    let descriptors = api
+        .discover(&Context::default())
+        .into_iter()
+        .filter(|d| {
+            d.operation_id.starts_with("platform.sync.")
+                || d.operation_id.starts_with("platform.settings.shared.")
+                || d.operation_id
+                    .starts_with("platform.local-api.remote-address.")
+                || d.operation_id == "platform.plugins.sync-status"
+        })
+        .map(|d| (d.operation_id.clone(), d))
+        .collect::<BTreeMap<_, _>>();
+    println!("DESCRIPTORS {}", json!(descriptors));
+    assert_eq!(descriptors.len(), 46);
+    let controlled = descriptors
+        .keys()
+        .filter(|n| sync_account_required(n))
+        .count();
+    assert_eq!(controlled, 12);
+    let run = |op: &str, mut v: Value| -> AccountResult<Value> {
+        if !op.starts_with("settings.") {
+            v["context"] = json!(h.context)
+        }
+        let reply = api.invoke(
+            &Context::default(),
+            &format!("platform.{op}"),
+            Some(&raw(&v).unwrap()),
+        );
+        if let Some(e) = reply.error {
+            return Err(e);
+        }
+        Ok(unpack(reply).unwrap())
+    };
+    let read = |op: &str| run(op, json!({})).unwrap_or_else(|e| panic!("{op} {e:?}"));
+    let ready = h.startup_sync(&Context::default(), |_, _| Err(BAD))?;
+    assert_eq!(ready.stage, "ready");
+    assert!(
+        h.startup_action(&ready.instance, &ready.space_context, "stale", "skip")
+            .is_err()
+    );
+    assert_eq!(read("sync.status.read")["protocol"], 1);
+    assert_eq!(read("sync.connection.read")["state"], "saved_local");
+    assert_eq!(read("sync.relay.mode-review")["mode"], "none");
+    assert_eq!(read("sync.conflicts.list")["unresolved"], 0);
+    assert_eq!(read("sync.maintenance.read")["stage"], "active");
+    assert!(run("sync.identity.prepare", json!({})).is_err());
+    let initial = run(
+        "settings.shared.read",
+        json!({"key":"accent","defaultValue":"blue"}),
+    )
+    .unwrap();
+    let update = json!({"key":"accent","state":initial["state"],"value":"red","requestId":id()?});
+    let changed = run("settings.shared.change", update.clone()).unwrap();
+    assert_ne!(initial["state"], changed["state"]);
+    assert_eq!(
+        run("settings.shared.change", update.clone()).unwrap(),
+        changed
+    );
+    let mut stale = update;
+    stale["requestId"] = json!(id()?);
+    assert!(run("settings.shared.change", stale).is_err());
+    let remote = "https://example.org";
+    assert_eq!(
+        run(
+            "local-api.remote-address.write",
+            json!({"address":remote,"expected":""})
+        )
+        .unwrap(),
+        remote
+    );
+    assert_eq!(read("local-api.remote-address.read"), remote);
+    assert!(
+        run(
+            "local-api.remote-address.write",
+            json!({"address":"","expected":""})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        run(
+            "local-api.remote-address.write",
+            json!({"address":"","expected":remote})
+        )
+        .unwrap(),
+        ""
+    );
+    assert!(
+        run(
+            "local-api.remote-address.write",
+            json!({"address":"http://example.org","expected":remote})
+        )
+        .is_err()
+    );
+    s.ok("login", login());
+    call(&h, "login", credentials());
+    let identity = read("sync.identity.prepare");
+    assert_eq!(identity, read("sync.identity.read"));
+    let plan = run("sync.relay.mode-preflight", json!({"mode":"hub"})).unwrap();
+    let apply = || {
+        run(
+            "sync.relay.mode-apply",
+            json!({"mode":"hub","planId":plan["planId"]}),
+        )
+    };
+    let draft = id()?;
+    let unknown = id()?;
+    {
+        let stores = h.root.inner.lock().unwrap();
+        stores.db[3].execute(
+            "INSERT INTO editor_recovery_drafts VALUES(?,?,?,'{}',2,0,0)",
+            params![draft, id()?, id()?],
+        )?;
+    }
+    assert!(apply().is_err());
+    assert_eq!(read("sync.relay.mode-review")["drafts"], 1);
+    {
+        let stores = h.root.inner.lock().unwrap();
+        stores.db[3].execute(
+            "DELETE FROM editor_recovery_drafts WHERE draft_id=?",
+            [draft],
+        )?;
+        stores.db[3].execute(
+            "INSERT INTO platform_command_intents VALUES(?,?,'workspace','{}',?,0)",
+            params![unknown, h.device, digest([])],
+        )?;
+    }
+    assert!(apply().is_err());
+    assert_eq!(read("sync.relay.mode-review")["unknown"], 1);
+    h.root.inner.lock().unwrap().db[3].execute(
+        "DELETE FROM platform_command_intents WHERE request_id=?",
+        [unknown],
+    )?;
+    apply().unwrap();
+    assert_eq!(read("sync.relay.mode-review")["mode"], "hub");
+    assert_eq!(read("sync.devices.members").as_array().unwrap().len(), 1);
+    let plan = run("sync.relay.mode-preflight", json!({"mode":"none"})).unwrap();
+    run("sync.relay.mode-apply", json!({"planId":plan["planId"]})).unwrap();
+    assert_eq!(read("sync.relay.mode-review")["mode"], "none");
+    let bucket = crate::workspace::sync::tests::Loopback::start(None)?;
+    let location =
+        json!({"endpoint":bucket.endpoint,"bucket":"bucket","prefix":"notes","region":"us-east-1"});
+    let cfg =
+        json!({"location":location,"credentials":{"accessKeyId":"demo","secretAccessKey":"test"}});
+    run("sync.relay.test", cfg.clone()).unwrap();
+    run("sync.relay.configure", cfg).unwrap();
+    bind(&s);
+    s.ok("entitlement-key", ring(KEY));
+    s.ok("entitlements", proof_reply(&h, KEY));
+    let relay = read("sync.relay.initialize");
+    assert_eq!(relay["mode"], "s3");
+    assert_eq!(read("sync.relay.mode-review")["mode"], "s3");
+    assert_eq!(
+        run("sync.relay.pause", json!({"paused":true})).unwrap()["state"],
+        "saved_local"
+    );
+    assert_eq!(
+        run("sync.relay.pause", json!({"paused":false})).unwrap()["state"],
+        "relayed"
+    );
+    let send_setting = |name: &str| {
+        let previous = run(
+            "settings.shared.read",
+            json!({"key":name,"defaultValue":false}),
+        )
+        .unwrap();
+        run(
+            "settings.shared.change",
+            json!({"key":name,"state":previous["state"],"value":true,"requestId":id().unwrap()}),
+        )
+        .unwrap();
+        assert_eq!(read("sync.relay.mode-review")["pending"], 1);
+        read("sync.relay.check");
+        assert_eq!(read("sync.relay.mode-review")["pending"], 0);
+        assert_eq!(read("sync.relay.mode-review")["unknown"], 0);
+    };
+    send_setting("first-relay");
+    for target in ["hub", "s3", "none"] {
+        let plan = run("sync.relay.mode-preflight", json!({"mode":target})).unwrap();
+        run("sync.relay.mode-apply", json!({"planId":plan["planId"]})).unwrap();
+        assert_eq!(read("sync.relay.mode-review")["mode"], target);
+        if target == "s3" {
+            send_setting("renewed-relay")
+        }
+    }
+    println!(
+        "ADMISSION controlled={controlled} exempt=29 draft=blocked unknown=blocked hub=ok none=ok s3=ok"
+    );
+    Ok(())
+}
 struct Local;
 impl Authority for Local {
     fn current(&self) -> bool {

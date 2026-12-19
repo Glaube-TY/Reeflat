@@ -153,10 +153,16 @@ struct Original<'a> {
     field: &'a str,
 }
 impl Root {
-    pub fn export_sparse(&self, mut out: impl Write, view: Option<&View>) -> Result<()> {
+    pub fn export_sparse(&self, out: impl Write, view: Option<&View>) -> Result<()> {
         let stores = self.inner.lock().unwrap();
         stores.check()?;
-        let db = &stores.db[1];
+        Self::emit_sparse(&stores.db[1], out, view)
+    }
+    pub(super) fn emit_sparse(
+        db: &Connection,
+        mut out: impl Write,
+        view: Option<&View>,
+    ) -> Result<()> {
         let catalog = catalog(db)?;
         if let Some(v) = view {
             v.check(&catalog)?

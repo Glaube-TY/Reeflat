@@ -61,7 +61,7 @@ impl Flow<'_> {
         self.state.success = Some(Instant::now());
         Ok(history)
     }
-    fn issue(&mut self) -> AccountResult<Value> {
+    pub(super) fn issue(&mut self) -> AccountResult<Value> {
         self.current(false)?;
         if !entitled(&self.stored.value) {
             return Err(ENTITLEMENT);

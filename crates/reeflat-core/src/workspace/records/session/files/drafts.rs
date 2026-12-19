@@ -495,3 +495,66 @@ impl Session<'_> {
         Ok(Some((file, c.revision(), bytes.to_vec())))
     }
 }
+impl Session<'_> {
+    pub(in crate::workspace) fn shared_setting(
+        &self,
+        key: &str,
+        value: &Value,
+        change: Option<(&str, &str)>,
+    ) -> Result<Value> {
+        require(
+            self.module == "platform"
+                && key.len() <= 64
+                && reeflat_contract::schema::plugin_key(key)
+                && !key.starts_with("agent-memory-")
+                && canonical(value)?.len() <= 4096,
+            ARG,
+        )?;
+        let mut s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let name = format!("settings/k-{key}.json");
+        let state = |version: &str| digest(format!("{}\0{name}\0{version}", s.g.space_id));
+        let snapshot = |c: &Control| -> Result<Value> {
+            require(
+                !c.content_deleted && c.extension == "json" && c.size <= 8192,
+                BAD,
+            )?;
+            let v = wire::decode_value(&c.bytes(&s)?).map_err(|_| BAD)?;
+            require(
+                v.get("value").is_some() && valid_digest(string(&v, "priorState")),
+                BAD,
+            )?;
+            Ok(json!({"value":v["value"],"state":state(&c.version)}))
+        };
+        let file:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path=? AND deleted_at IS NULL",[&name],|r|r.get(0)).optional()?;
+        let prior = file
+            .as_ref()
+            .map(|key| self.file_version(&s, key, None))
+            .transpose()?;
+        let current = prior.as_ref().map(snapshot).transpose()?;
+        let Some((request, expected)) = change else {
+            return Ok(current.unwrap_or_else(|| json!({"value":value,"state":state("")})));
+        };
+        require(is_id(request) && valid_digest(expected), ARG)?;
+        let bytes = encode(&json!({"value":value,"priorState":expected}))?;
+        if let Some(c) = self.committed(&s, request)? {
+            require(c.relative_path == name && c.bytes(&s)? == bytes, CONFLICT)?;
+            return snapshot(&c);
+        }
+        require(
+            expected == state(prior.as_ref().map_or("", |c| &c.version)),
+            CONFLICT,
+        )?;
+        if let Some(previous) = current
+            && previous["value"] == *value
+        {
+            return Ok(previous);
+        }
+        let mut c=self.new_control(&s,&json!({"requestId":request,"fileId":file.unwrap_or(id()?),"expectedRevision":prior.as_ref().map_or(0,Control::revision),"fileExtension":"json","path":name,"totalBytes":bytes.len()}))?;
+        c.content_hash = digest(&bytes);
+        self.publish(&s, &c, &bytes)?;
+        let result = json!({"value":value,"state":state(&c.version)});
+        s.changed();
+        Ok(result)
+    }
+}

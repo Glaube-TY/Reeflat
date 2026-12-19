@@ -4,6 +4,8 @@ use reeflat_contract::foundation::{
     self as f, Cell, Definition, Grants, IdentityKind as Class, Kind, Manifest, Value as Fact,
 };
 use std::io::Write;
+mod checkpoint;
+pub use checkpoint::{SparseCheckpoint, SparsePack, SparseSeal};
 mod export;
 mod graph;
 mod projection;
@@ -299,6 +301,7 @@ pub struct Hello {
     pub authorization: String,
     pub features: Vec<String>,
 }
+#[derive(Clone)]
 pub struct Member {
     pub key: VerifyingKey,
     pub source: String,
@@ -319,6 +322,7 @@ pub struct Outcome {
 }
 pub struct Replica<'a> {
     root: &'a Root,
+    history: Map<checkpoint::Generation>,
     hello: Hello,
     members: Map<Member>,
     binding: String,
@@ -326,6 +330,14 @@ pub struct Replica<'a> {
 }
 impl Root {
     pub fn bind_sparse<'a>(
+        &'a self,
+        hello: Hello,
+        members: Map<Member>,
+        authorize: impl Fn(&Hello) -> bool + Send + Sync + 'a,
+    ) -> Result<Replica<'a>> {
+        self.bind_sparse_history(hello, members, authorize, &[])
+    }
+    fn sparse_policy<'a>(
         &'a self,
         hello: Hello,
         members: Map<Member>,
@@ -360,6 +372,25 @@ impl Root {
             }
         }
         let binding = digest(format!("[{}]", fields.join(",")));
+        Ok(Replica {
+            root: self,
+            hello,
+            members,
+            binding,
+            history: Map::new(),
+            authorize: Box::new(authorize),
+        })
+    }
+    pub fn bind_sparse_history<'a>(
+        &'a self,
+        hello: Hello,
+        members: Map<Member>,
+        authorize: impl Fn(&Hello) -> bool + Send + Sync + 'a,
+        seals: &[SparseSeal],
+    ) -> Result<Replica<'a>> {
+        let mut replica = self.sparse_policy(hello, members, authorize)?;
+        let previous = replica.attach_history(seals)?;
+        let binding = &replica.binding;
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
         let db = &stores.db[1];
@@ -367,18 +398,16 @@ impl Root {
             .query_row("SELECT binding FROM sparse_replica", [], |r| r.get(0))
             .optional()?;
         if let Some(b) = existing {
-            require(b == binding, ACCESS)?
+            if b != *binding {
+                require(previous.as_deref() == Some(&b), ACCESS)?;
+                replica.advance(&stores, seals.last().ok_or(ACCESS)?)?;
+                stores.changed()
+            }
         } else {
             require(db.execute("INSERT INTO sparse_replica SELECT 1,?,0,'' FROM sparse_clock WHERE NOT EXISTS(SELECT 1 FROM sparse_ids WHERE source NOT IN (SELECT source FROM record_collections))",[&binding])?==1,REV)?;
             stores.changed()
         }
-        Ok(Replica {
-            root: self,
-            hello,
-            members,
-            binding,
-            authorize: Box::new(authorize),
-        })
+        Ok(replica)
     }
 }
 impl Replica<'_> {
@@ -414,6 +443,17 @@ impl Replica<'_> {
         Ok((outcome, entries))
     }
     fn verify(&self, e: &Envelope) -> Result<String> {
+        if e.transaction.authorization != self.hello.authorization {
+            let earlier = self
+                .history
+                .get(&e.transaction.authorization)
+                .ok_or(ACCESS)?;
+            let member = earlier.members.get(&e.transaction.author).ok_or(ACCESS)?;
+            let id = e.verify(&earlier.hello, &member.key)?;
+            require(earlier.ids.contains(&id), ACCESS)?;
+            member.check(&e.transaction)?;
+            return Ok(id);
+        }
         let member = self.members.get(&e.transaction.author).ok_or(ACCESS)?;
         let id = e.verify(&self.hello, &member.key)?;
         member.check(&e.transaction)?;
@@ -460,6 +500,14 @@ impl Replica<'_> {
         Ok(t)
     }
     pub fn receive(&self, entries: &[Envelope], basis: Option<&str>) -> Result<Outcome> {
+        self.accept_checkpoint(entries, basis, None)
+    }
+    fn accept_checkpoint(
+        &self,
+        entries: &[Envelope],
+        basis: Option<&str>,
+        expected: Option<&SparseCheckpoint>,
+    ) -> Result<Outcome> {
         let mut stores = self.root.inner.lock().unwrap();
         stores.check()?;
         for e in entries {
@@ -537,6 +585,15 @@ impl Replica<'_> {
             }
         }
         require((self.authorize)(&self.hello), ACCESS)?;
+        if let Some(cp) = expected {
+            require(
+                outcome.status != "pending"
+                    && outcome.watermark == cp.watermark
+                    && outcome.proof == cp.proof
+                    && checkpoint::export_hash(&db)? == cp.export_sha256,
+                REV,
+            )?;
+        }
         db.commit()?;
         if outcome.status != "duplicate" {
             stores.changed()

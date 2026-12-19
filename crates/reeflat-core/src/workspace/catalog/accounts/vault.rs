@@ -265,3 +265,40 @@ impl Root {
         Ok(B64.encode(derived))
     }
 }
+impl Vault {
+    pub(super) fn reseal(
+        &self,
+        db: &Connection,
+        g: &Generation,
+        session: &Value,
+        secrets: &dyn SecretProtector,
+    ) -> Result<()> {
+        let installation = self.scope.rsplit(':').next().ok_or(BAD)?;
+        let scope = format!(
+            "account-session:{}:{}:{}:{}:{installation}",
+            g.core_id, g.space_id, g.device_id, self.origin_key
+        );
+        let mut plain = canonical(session)?.into_bytes();
+        let sealed = secrets.protect(&scope, &plain)?;
+        require(
+            (29..=65536).contains(&sealed.len())
+                && !sealed.windows(plain.len()).any(|v| v == plain)
+                && secrets.unprotect(&scope, &sealed)? == plain,
+            UNAVAILABLE,
+        )?;
+        plain.fill(0);
+        let row = canonical(
+            &json!({"format":1,"revision":1,"origin":ORIGIN,"protector":secrets.kind(),"sealed":B64.encode(sealed)}),
+        )?;
+        db.execute(
+            "INSERT INTO app_settings VALUES(?,?,?,?)",
+            params![
+                format!("{SESSION}:{}", g.device_id),
+                self.origin_key,
+                row,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+}

@@ -518,7 +518,7 @@ impl Replica<'_> {
                 isolate(&mut prior)?;
                 let mut access = Access::default();
                 require(
-                    derive(&prior, t, &self.members[&t.author], &mut access)? == t.dependencies,
+                    derive(&prior, t, self.member_for(t)?, &mut access)? == t.dependencies,
                     DEP,
                 )?;
                 known.insert(id.clone());

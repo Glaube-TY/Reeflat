@@ -1,0 +1,515 @@
+use super::super::sync::{
+    B64, HubClient, PeerMember, PeerScope, RelayKeys, S3, Sequence, SignedMember, service_origin,
+};
+use super::*;
+use ed25519_dalek::Signer;
+mod conflicts;
+pub(super) mod mode;
+mod relay;
+use mode::*;
+const BINDING: &str = "sync-v1-binding";
+const RELAY: &str = "s3-relay";
+fn device_bytes(v: &Value) -> Result<Vec<u8>> {
+    Ok(format!(
+        "Reeflat synchronization device identity 1\n{}",
+        canonical(v)?
+    )
+    .into_bytes())
+}
+impl Host {
+    fn device_proof(&self, create: bool) -> Result<Value> {
+        if create {
+            self.root.prepare_sync_identity()?;
+        } else {
+            let s = self.root.inner.lock().unwrap();
+            s.check()?;
+            if !s.db[0]
+                .prepare(
+                    "SELECT 1 FROM local_device_identity WHERE signing_public_key IS NOT NULL",
+                )?
+                .exists([])?
+            {
+                return Ok(Value::Null);
+            }
+        }
+        let key = self.root.signing_identity()?;
+        let mut v = json!({"format":1,"kind":"device-identity","algorithm":"Ed25519","dataSpaceId":self.space,"deviceId":self.device,"publicKey":B64.encode(key.verifying_key().as_bytes()),"challengeId":self.context});
+        v["signature"] = json!(B64.encode(key.sign(&device_bytes(&v)?).to_bytes()));
+        Ok(v)
+    }
+    pub(super) fn synchronize(&self, ctx: &Context, name: &str, bytes: &[u8]) -> Result<Value> {
+        require(
+            (bytes.len() <= 24000
+                || name == "platform.sync.conflicts.resolve" && bytes.len() <= 6 << 20)
+                && ctx.transport.is_empty(),
+            DENIED,
+        )?;
+        let v = argument(bytes)?;
+        let op = name
+            .trim_start_matches("platform.")
+            .trim_start_matches("sync.");
+        let read = op.ends_with(".read")
+            || op.ends_with(".list")
+            || op.ends_with(".members")
+            || matches!(
+                op,
+                "conflicts.version" | "conflicts.outcome" | "relay.mode-review"
+            );
+        require(read || !ctx.read_only, DENIED)?;
+        let _guard = self.mutation.lock().unwrap();
+        ctx.check_current().map_err(|_| DENIED)?;
+        if let Some(kind) = op.strip_prefix("settings.shared.") {
+            let change = kind == "change";
+            let key = string(&v, "key");
+            require(!key.starts_with("agent-memory-"), DENIED)?;
+            require(
+                if change {
+                    shape(&v, "key value requestId state", "resolution")
+                } else {
+                    shape(&v, "key defaultValue", "")
+                },
+                INVALID,
+            )?;
+            require(v["resolution"].is_null(), CONFLICT)?;
+            let request = string(&v, "requestId");
+            let result = self.platform_files()?.shared_setting(
+                key,
+                &v[if change { "value" } else { "defaultValue" }],
+                change.then_some((request, string(&v, "state"))),
+            )?;
+            if change
+                && result["state"] != v["state"]
+                && let Some(binding) = self
+                    .setting(BINDING)?
+                    .or(self.setting(RELAY)?.filter(|r| r["phase"] == "ready"))
+            {
+                let epoch = string(&binding, "epoch");
+                if let Some(generation) = self.root.member_generation(epoch)?.or_else(|| {
+                    binding["memberGeneration"]
+                        .as_str()
+                        .or_else(|| binding["admission"]["member"]["generation"].as_str())
+                        .map(str::to_owned)
+                }) {
+                    self.root.enqueue_file(epoch, &generation, request)?;
+                }
+            }
+            return Ok(result);
+        }
+        require(v["context"] == self.context, CONFLICT)?;
+        if let Some(kind) = op.strip_prefix("relay.") {
+            return self.relay(ctx, kind, &v);
+        }
+        if let Some(kind) = op.strip_prefix("conflicts.") {
+            return self.conflicts(kind, &v);
+        }
+        if let Some(kind) = op.strip_prefix("maintenance.") {
+            return self.maintenance(kind, &v);
+        }
+        match op {
+            "identity.read" | "identity.prepare" => {
+                require(shape(&v, "context", ""), INVALID)?;
+                self.device_proof(!read)
+            }
+            "local-api.remote-address.read" | "local-api.remote-address.write" => {
+                let s = self.root.inner.lock().unwrap();
+                s.check()?;
+                let scope = format!("device:{}", self.device);
+                let tx = s.db[0].unchecked_transaction()?;
+                let current:Option<String>=tx.query_row("SELECT value_json FROM app_settings WHERE scope=? AND setting_key='service-remote-address'",[&scope],|r|r.get(0)).optional()?;
+                let current: String = serde_json::from_str(current.as_deref().unwrap_or("\"\""))?;
+                if !current.is_empty() {
+                    service_origin(&current)?;
+                }
+                if read {
+                    return Ok(json!(current));
+                }
+                let next = v["address"].as_str().ok_or(INVALID)?;
+                if !next.is_empty() {
+                    service_origin(next)?;
+                }
+                if next != current {
+                    require(v["expected"] == current, CONFLICT)?;
+                    if next.is_empty() {
+                        tx.execute("DELETE FROM app_settings WHERE scope=? AND setting_key='service-remote-address'",[&scope])?;
+                    } else {
+                        tx.execute("INSERT OR REPLACE INTO app_settings VALUES(?,'service-remote-address',?,?)",params![scope,canonical(&json!(next))?,now()])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(json!(next))
+            }
+            "status.read" => {
+                let s = self.root.inner.lock().unwrap();
+                s.check()?;
+                let mut result = progress(&s)?;
+                if v["diagnostics"] == true {
+                    result["diagnostics"] = json!({"progress":result,"metrics":{}})
+                }
+                Ok(result)
+            }
+            _ => self.connection(ctx, op, &v),
+        }
+    }
+    fn connection_status(&self) -> Result<Value> {
+        let binding = self.setting(BINDING)?.unwrap_or(Value::Null);
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let p = progress(&s)?;
+        let pending = number(&p, "pendingSend");
+        let hub = binding["role"] == "hub";
+        let paused = binding["paused"] == true;
+        let state = if p["conflicts"] != 0 {
+            "needs_attention"
+        } else if binding.is_null() || paused {
+            "saved_local"
+        } else if pending != 0 {
+            "pending_sync"
+        } else if hub {
+            "confirmed_hub"
+        } else {
+            "pending_sync"
+        };
+        let mut result = json!({"state":state,"role":binding["role"].as_str().unwrap_or("local"),"location":null,"pendingCount":pending,"activeRoute":"offline","paused":paused,"lastConfirmedAt":null,"address":string(&binding,"address"),"errorCode":"","canEnable":self.options.backend!="android","canToggle":self.options.backend!="android","hostEnabled":hub,"platform":self.options.backend,"spaceJoinPending":present(&s.path.join(accounts::JOURNAL))?});
+        if binding.is_null() {
+            result["canJoinEmptySpace"] = json!(empty(&s)?)
+        } else {
+            result["serverKey"] = binding["serverKey"].clone()
+        }
+        Ok(result)
+    }
+    fn connection(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        require(
+            shape(
+                v,
+                "context",
+                "diagnostics deviceId paused enabled address serverKey displayName generation planId sealPending",
+            ) && v["diagnostics"] != true,
+            INVALID,
+        )?;
+        let old = self.setting(BINDING)?;
+        match op {
+            "connection.read" => return self.connection_status(),
+            "connection.pause" | "connection.check" => {
+                let mut next = old.clone().ok_or(MISSING)?;
+                require(next["role"] == "client", MISSING)?;
+                if op == "connection.pause" {
+                    next["paused"] = json!(v["paused"].as_bool().ok_or(INVALID)?);
+                    self.save(BINDING, old.as_ref(), &next)?
+                } else if next["paused"] != true {
+                    self.probe(ctx, &next, false)?;
+                }
+            }
+            "authority.enable" => {
+                require(self.options.backend != "android", DENIED)?;
+                if let Some(b) = &old {
+                    require(b["role"] == "hub", CONFLICT)?;
+                    self.save(
+                        "embedded-hub",
+                        self.setting("embedded-hub")?.as_ref(),
+                        &json!({"enabled":v["enabled"]!=false}),
+                    )?
+                } else if v["enabled"] != false {
+                    let plan = self.mode("mode-preflight", &json!({"mode":"hub"}))?;
+                    self.mode("mode-apply", &json!({"planId":plan["planId"]}))?;
+                }
+            }
+            "connection.write"
+            | "connection.join"
+            | "devices.list"
+            | "connection.rebind.preflight"
+            | "connection.rebind" => {
+                let rebind = "sync-rebind";
+                let prior = self.setting(rebind)?;
+                let mut next = if op == "connection.rebind" {
+                    let plan = prior.as_ref().ok_or(CONFLICT)?;
+                    require(
+                        plan["planId"] == v["planId"] && number(plan, "expires") > now(),
+                        CONFLICT,
+                    )?;
+                    plan["binding"].clone()
+                } else if op == "devices.list" || !string(v, "deviceId").is_empty() {
+                    let devices = self.sync_credentials(ctx, true)?;
+                    let mut items = vec![];
+                    let mut selected = None;
+                    for item in array(&json!({"items":devices}), "items") {
+                        let loc = &item["location"];
+                        let available = is_id(string(loc, "identity"))
+                            && valid_digest(string(loc, "serverKey"));
+                        let mut row = json!({"id":item["id"],"displayName":item["displayName"],"platform":item["platform"],"lastSeenAt":item["lastSeenAt"],"available":available});
+                        if !loc.is_null() {
+                            row["address"] = loc["address"].clone();
+                            row["serverKey"] = loc["serverKey"].clone();
+                            row["remoteAddress"] = json!(string(item, "remoteAddress"))
+                        }
+                        if available && item["id"] == v["deviceId"] {
+                            selected = Some(
+                                json!({"deviceId":item["id"],"epoch":loc["identity"],"serverKey":loc["serverKey"],"address":loc["address"],"remoteAddress":row["remoteAddress"]}),
+                            )
+                        }
+                        items.push(row)
+                    }
+                    if op == "devices.list" {
+                        return Ok(json!(items));
+                    }
+                    selected.ok_or(MISSING)?
+                } else if !string(v, "address").is_empty() {
+                    json!({"address":string(v,"address").trim_end_matches('/'),"serverKey":string(v,"serverKey").to_ascii_lowercase()})
+                } else {
+                    old.clone().ok_or(MISSING)?
+                };
+                let account = self.sync_access().map_err(|_| DENIED)?;
+                let join = op == "connection.join";
+                if join {
+                    let s = self.root.inner.lock().unwrap();
+                    require(empty(&s)?, Error("space_not_empty"))?
+                }
+                let welcome = self.probe(ctx, &next, join)?;
+                require(
+                    welcome["protocol"] == 1
+                        && welcome["requiredFeatures"] == json!([SPARSE_FORMAT])
+                        && is_id(string(&welcome, "epoch")),
+                    Error("protocol_version"),
+                )?;
+                if join && welcome["spaceId"] != self.space {
+                    return self.join_space(ctx, &welcome, &next);
+                }
+                require(
+                    welcome["spaceId"] == self.space
+                        && (next["epoch"].is_null() || welcome["epoch"] == next["epoch"]),
+                    CONFLICT,
+                )?;
+                next["epoch"] = welcome["epoch"].clone();
+                next["memberGeneration"] = welcome["maintenance"]["memberGeneration"].clone();
+                next["accountId"] = json!(account.account_id);
+                next["role"] = json!("client");
+                if op == "connection.rebind.preflight"
+                    || op != "connection.rebind"
+                        && old.as_ref().is_some_and(|b| {
+                            b["epoch"] != next["epoch"] || b["serverKey"] != next["serverKey"]
+                        })
+                {
+                    let plan = json!({"planId":id()?,"binding":next,"expires":now()+600});
+                    self.save(rebind, prior.as_ref(), &plan)?;
+                    return Ok(
+                        json!({"planId":plan["planId"],"address":next["address"],"serverKey":next["serverKey"]}),
+                    );
+                }
+                ctx.check_current().map_err(|_| DENIED)?;
+                self.save(BINDING, old.as_ref(), &next)?
+            }
+            "devices.members" | "devices.approve" | "devices.revoke" | "devices.rename" => {
+                return self.members(op, v, old.as_ref().ok_or(MISSING)?);
+            }
+            _ => return Err(INVALID),
+        }
+        self.connection_status()
+    }
+    fn probe(&self, ctx: &Context, b: &Value, join: bool) -> Result<Value> {
+        let client = HubClient {
+            server_key: string(b, "serverKey").into(),
+            address: string(b, "address").into(),
+            remote_address: string(b, "remoteAddress").into(),
+        };
+        service_origin(&client.address)?;
+        require(valid_digest(&client.server_key), INVALID)?;
+        let credential = self.sync_credentials(ctx, false)?;
+        let probe = self.root.signed_probe(
+            &client.server_key,
+            b["epoch"].as_str(),
+            string(&credential, "token"),
+            (!join).then(|| json!({"platform":1,"content":1})),
+        )?;
+        client.request(
+            if join {
+                "/api/sync/space-join"
+            } else {
+                "/api/sync/handshake"
+            },
+            "",
+            Some(&encode(&probe)?),
+        )
+    }
+    fn join_space(&self, ctx: &Context, w: &Value, b: &Value) -> Result<Value> {
+        let target = string(w, "spaceId");
+        require(is_id(target), INVALID)?;
+        let mut binding = b.clone();
+        binding["epoch"] = w["epoch"].clone();
+        binding["memberGeneration"] = w["maintenance"]["memberGeneration"].clone();
+        binding["role"] = json!("client");
+        binding["accountId"] = json!(self.sync_access().map_err(|_| DENIED)?.account_id);
+        self.adopt_empty(ctx, target, binding)?;
+        self.connection_status()
+    }
+    fn members(&self, op: &str, v: &Value, b: &Value) -> Result<Value> {
+        require(b["role"] == "hub", DENIED)?;
+        let scope = format!("sync-v1-members:{}", string(b, "epoch"));
+        if op == "devices.revoke" {
+            let device = string(v, "deviceId");
+            require(device != self.device, DENIED)?;
+            self.root.revoke_member(string(b, "epoch"), device)?;
+        }
+        let mut s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let db = s.db[0].transaction()?;
+        let mut members = BTreeMap::new();
+        for pair in db
+            .prepare("SELECT setting_key,value_json FROM app_settings WHERE scope=?")?
+            .query_map([&scope], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+        {
+            let (device, raw) = pair?;
+            let mut m: Value = serde_json::from_str(&raw)?;
+            if matches!(op, "devices.approve" | "devices.rename") && v["deviceId"] == device {
+                require(device != self.device || op == "devices.rename", DENIED)?;
+                match op{
+ "devices.rename"=>{require(v["displayName"].as_str().is_some_and(|n|n.chars().count()<=64&&!n.contains(char::is_control)),INVALID)?;m["displayName"]=v["displayName"].clone()},
+ "devices.approve" if db.query_row("SELECT count(*) FROM app_settings WHERE scope=? AND json_extract(value_json,'$.revoked')=0",[&scope],|r|r.get::<_,i64>(0))?>=128=>return Err(DENIED),
+ _=>{require(m["revoked"]==true&&m["generation"]==v["generation"],CONFLICT)?;m["revoked"]=json!(false);m["generation"]=json!(id()?)}
+ }
+                db.execute(
+                    "UPDATE app_settings SET value_json=? WHERE scope=? AND setting_key=?",
+                    params![canonical(&m)?, scope, device],
+                )?;
+            }
+            let name = string(&m, "displayName");
+            let mut item = json!({"id":device,"displayName":if name.is_empty(){device.as_str()}else{name},"name":name,"current":device==self.device,"status":if m["revoked"]==true{"revoked"}else{"approved"}});
+            if m["revoked"] == true {
+                item["generation"] = m["generation"].clone()
+            }
+            members.insert(device, item);
+        }
+        require(
+            op == "devices.members" || members.contains_key(string(v, "deviceId")),
+            MISSING,
+        )?;
+        db.commit()?;
+        Ok(json!(members.into_values().collect::<Vec<_>>()))
+    }
+}
+fn timestamp_ms() -> i64 {
+    elapsed().as_millis() as i64
+}
+impl Host {
+    pub fn startup_snapshot(&self) -> sync::StartupSnapshot {
+        let mut gate = self.startup.lock().unwrap();
+        gate.tick(timestamp_ms());
+        gate.state.clone()
+    }
+    pub fn startup_action(
+        &self,
+        instance: &str,
+        space: &str,
+        attempt: &str,
+        action: &str,
+    ) -> Result<sync::StartupSnapshot> {
+        require(!self.closed.load(Ordering::Acquire), DENIED)?;
+        let mut gate = self.startup.lock().unwrap();
+        let ms = timestamp_ms();
+        gate.tick(ms);
+        gate.action(instance, space, attempt, action, ms)?;
+        Ok(gate.state.clone())
+    }
+    pub fn startup_sync(
+        &self,
+        ctx: &Context,
+        work: impl FnOnce(&Self, &str) -> Result<()>,
+    ) -> Result<sync::StartupSnapshot> {
+        let binding = self.setting(BINDING)?.unwrap_or_default();
+        let relay = self.setting(RELAY)?.unwrap_or_default();
+        let client = binding["role"] == "client" && binding["paused"] != true;
+        let required = relay["phase"] == "join" && relay["paused"] != true
+            || client && empty(&self.root.inner.lock().unwrap())?;
+        let attempt = {
+            let mut gate = self.startup.lock().unwrap();
+            require(
+                matches!(gate.state.stage.as_str(), "" | "resuming"),
+                CONFLICT,
+            )?;
+            gate.begin(required, timestamp_ms());
+            gate.state.attempt.clone()
+        };
+        let result = std::thread::scope(|scope| {
+            let (stop, rx) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while rx.recv_timeout(Duration::from_millis(250))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    let mut guard = self.startup.lock().unwrap();
+                    guard.tick(timestamp_ms());
+                    if guard.state.stage == "failed" {
+                        break;
+                    }
+                }
+            });
+            let outcome = if self.root.offline()
+                || self.options.force_safe
+                || !client && relay["phase"] != "join"
+            {
+                if required { Err(UNAVAILABLE) } else { Ok(()) }
+            } else if self.sync_access().is_err() {
+                Err(DENIED)
+            } else {
+                work(self, &attempt)
+            };
+            drop(stop);
+            outcome
+        });
+        self.root.gate.drain(ctx)?;
+        let decision = (|| {
+            let mut gate = self.startup.lock().unwrap();
+            require(
+                !self.closed.load(Ordering::Acquire) && gate.state.attempt == attempt,
+                CONFLICT,
+            )?;
+            if gate.state.stage == "failed" {
+                return Err(UNAVAILABLE);
+            }
+            let offline = matches!(result, Err(UNAVAILABLE | DENIED)) && !required;
+            if offline {
+                gate.state.upstream = "deferred".into()
+            }
+            if let Err(e) = result {
+                gate.state.error_category = e.0.into()
+            }
+            let verified = result.is_ok()
+                && !gate.cancelled()
+                && (!required || matches!(gate.state.stage.as_str(), "verify" | "publish"));
+            let ready = gate.finish(timestamp_ms(), true, verified);
+            if self.options.backend == "android" {
+                gate.state.actions.retain(|a| a != "choose")
+            }
+            if offline {
+                gate.state.upstream = if result == Err(DENIED) {
+                    "auth".into()
+                } else {
+                    "offline".into()
+                }
+            }
+            ready?;
+            Ok(gate.state.clone())
+        })();
+        self.root.gate.release();
+        decision
+    }
+    pub fn startup_progress(
+        &self,
+        attempt: &str,
+        stage: &str,
+        received: u64,
+        applied: u64,
+    ) -> Result<()> {
+        let mut gate = self.startup.lock().unwrap();
+        require(
+            gate.state.attempt == attempt
+                && !gate.cancelled()
+                && !self.closed.load(Ordering::Acquire),
+            CONFLICT,
+        )?;
+        if gate.state.stage == "probe" {
+            require(stage == "sync", CONFLICT)?;
+            gate.claim(timestamp_ms())?
+        }
+        gate.advance(stage, received, applied, timestamp_ms())
+    }
+}

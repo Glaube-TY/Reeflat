@@ -23,6 +23,7 @@ pub mod records;
 mod recovery;
 mod service;
 mod snapshots;
+pub mod sync;
 pub use preferences::*;
 mod gate;
 pub use application::*;

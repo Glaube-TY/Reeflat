@@ -16,6 +16,7 @@ mod package;
 pub use package::Package;
 use package::*;
 mod accounts;
+mod synchronization;
 pub use accounts::{
     AccountRequest, AccountResponse, AccountTransport, SyncAccess, sync_account_required,
 };
@@ -130,6 +131,7 @@ pub struct Host {
     device: String,
     space: String,
     context: String,
+    startup: Mutex<sync::Startup>,
     options: Options,
     accounts: accounts::Accounts,
     directory: Directory,
@@ -254,6 +256,7 @@ impl Host {
         builtins: Vec<Package>,
         transport: Option<Arc<dyn AccountTransport>>,
     ) -> Result<Arc<Self>> {
+        accounts::resume_join(&root, &options)?;
         let generation = root.generation();
         let device = generation.device_id;
         let space = generation.space_id;
@@ -270,12 +273,14 @@ impl Host {
         let mut directory = Directory::default();
         directory.update_gate = Some(Arc::new(root.gate.clone()));
         let accounts = accounts::Accounts::new(&root, &options, transport);
+        let context = id()?;
         let host = Arc::new(Self {
             accounts,
             root,
             device,
             space,
-            context: id()?,
+            startup: Mutex::new(sync::Startup::new(&id()?, &context)),
+            context,
             options,
             directory,
             controls: Mutex::default(),
@@ -450,6 +455,14 @@ impl Host {
                 b.as_ref(),
             )?;
             return session.execute(op, bytes).map(|v| CallEffect::result(&v));
+        }
+        if op.starts_with("platform.sync.")
+            || op.starts_with("platform.settings.shared.")
+            || op.starts_with("platform.local-api.remote-address.")
+        {
+            return self
+                .synchronize(ctx, op, bytes)
+                .map(|v| CallEffect::result(&v));
         }
         if op.starts_with("platform.backup.")
             || op.starts_with("platform.workspaces.")

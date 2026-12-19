@@ -1,0 +1,839 @@
+use super::*;
+use std::time::Instant;
+mod hub;
+mod peer;
+pub use peer::*;
+mod generation;
+mod managed;
+pub use generation::Anchor;
+pub use hub::*;
+use reeflat_contract::schema::plugin_key;
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Dependency {
+    pub key: String,
+    pub write: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Transaction {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub member_generation: String,
+    pub id: String,
+    pub space_id: String,
+    pub epoch: String,
+    pub writer_id: String,
+    pub request_id: String,
+    pub dependencies: Vec<Dependency>,
+    pub public_key: String,
+    pub signature: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Blob {
+    pub sha256: String,
+    pub bytes: Sequence,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldChange {
+    pub value: Value,
+    pub base: Option<(Sequence, u16, String)>,
+    pub clock: (Sequence, u16),
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Value>,
+    pub domain: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub entity_id: String,
+    pub op: String,
+    pub base_revision: Option<Sequence>,
+    pub fields: BTreeMap<String, FieldChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<(Sequence, u16)>,
+    pub blobs: Vec<Blob>,
+}
+impl Change {
+    fn key(&self) -> String {
+        format!("{}:{}/{}", self.domain, self.kind, self.entity_id)
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Unit {
+    pub transaction: Transaction,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule: String,
+    pub changes: Vec<Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_clear: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_resolution: Option<Value>,
+}
+impl Unit {
+    pub fn fingerprint(&self) -> Result<String> {
+        let mut u = self.clone();
+        u.transaction.id.clear();
+        u.transaction.signature = None;
+        Ok(digest(
+            [b"reeflat-workspace-tx:1\0".as_slice(), &encode(&u)?].concat(),
+        ))
+    }
+    pub(in crate::workspace) fn verify(
+        &self,
+        space: &str,
+        epoch: &str,
+        public: &[u8],
+    ) -> Result<()> {
+        let t = &self.transaction;
+        require(
+            t.space_id == space
+                && t.epoch == epoch
+                && is_id(&t.request_id)
+                && is_id(&t.writer_id)
+                && decode(&t.public_key)? == public
+                && t.id == self.fingerprint()?,
+            DENY,
+        )?;
+        verify_signature(
+            public,
+            t.id.as_bytes(),
+            &decode(t.signature.as_deref().ok_or(DENY)?)?,
+        )?;
+        require(
+            (1..=128).contains(&self.changes.len())
+                && (self.kind == "entity" && self.changes.len() == 1 && self.rule.is_empty()
+                    || self.kind == "transaction" && plugin_key(&self.rule))
+                && self.workspace_clear.is_none()
+                && self.file_resolution.as_ref().is_none_or(|v| {
+                    is_id(text(v, "transactionId"))
+                        && self.changes.iter().any(|c| {
+                            c.domain == "platform"
+                                && c.kind == "managed-file"
+                                && c.entity_id == v["fileId"]
+                        })
+                }),
+            INVALID,
+        )?;
+        let mut keys = BTreeSet::new();
+        for change in &self.changes {
+            require(
+                plugin_key(&change.domain)
+                    && plugin_key(&change.kind)
+                    && is_id(&change.entity_id)
+                    && keys.insert(change.key())
+                    && matches!(change.op.as_str(), "upsert" | "delete" | "restore")
+                    && (change.op == "delete") == change.clock.is_some()
+                    && (change.op != "delete" || change.fields.is_empty())
+                    && change.blobs.len() <= 128
+                    && change
+                        .blobs
+                        .iter()
+                        .all(|b| hash_valid(&b.sha256) && b.bytes.0 <= MAX_OBJECT as i64),
+                INVALID,
+            )?;
+            for k in change.fields.keys() {
+                require(
+                    k.len() <= 64
+                        && k.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                        && k.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+                    INVALID,
+                )?
+            }
+        }
+        let mut previous = "";
+        for dep in &t.dependencies {
+            require(
+                previous < dep.key.as_str()
+                    && dep.key.len() <= 512
+                    && (dep.head.is_empty() || hash_valid(&dep.head))
+                    && (dep.write || dep.readers.is_empty())
+                    && dep.readers.windows(2).all(|w| w[0] < w[1])
+                    && dep.readers.iter().all(|h| hash_valid(h)),
+                INVALID,
+            )?;
+            previous = &dep.key;
+            if dep.write {
+                keys.remove(&dep.key);
+            }
+        }
+        require(keys.is_empty(), DENY)
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Batch {
+    pub epoch: String,
+    pub request_id: String,
+    pub units: Vec<Unit>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    seq: Sequence,
+    writer_id: String,
+    request_id: String,
+    units: Vec<Committed>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Committed {
+    original: Unit,
+    kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    rule: String,
+    changes: Vec<Value>,
+}
+#[derive(Default, Clone, Serialize)]
+pub struct Measurement {
+    pub group: usize,
+    pub held_us: u128,
+    pub sync_us: u128,
+    pub total_us: u128,
+    pub next: usize,
+}
+fn cursor(db: &Connection, space: &str, epoch: &str) -> Result<(i64, i64, i64)> {
+    Ok(db.query_row("SELECT visible_seq,floor_seq,last_applied_seq FROM sync_cursor WHERE space_id=? AND epoch=?",[space,epoch],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.unwrap_or_default())
+}
+fn graph_value(db: &Connection, key: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key=?",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|v| serde_json::from_str(&v).map_err(Error::from))
+        .transpose()
+}
+fn save_graph(db: &Connection, key: &str, v: &Value) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO plugin_metadata VALUES('platform',?,?)",
+        params![key, serde_json::to_string(v)?],
+    )?;
+    Ok(())
+}
+fn transaction(db: &Connection, key: &str) -> Result<Option<Value>> {
+    graph_value(db, &format!("v2tx:{key}"))
+}
+fn head_name(epoch: &str, key: &str) -> String {
+    format!("v2head:{epoch}:{key}")
+}
+fn validate_dependencies(db: &Connection, unit: &Unit) -> Result<bool> {
+    let mut divergent = false;
+    for dep in &unit.transaction.dependencies {
+        for hash in dep
+            .readers
+            .iter()
+            .chain(std::iter::once(&dep.head))
+            .filter(|h| !h.is_empty())
+        {
+            require(
+                transaction(db, hash)?.is_some_and(|parent| {
+                    parent["Unit"]["transaction"]["epoch"] == unit.transaction.epoch
+                        && parent["State"] != "waiting"
+                }),
+                MISSING,
+            )?
+        }
+        let head =
+            graph_value(db, &head_name(&unit.transaction.epoch, &dep.key))?.unwrap_or_default();
+        if text(&head, "Writer") != dep.head
+            || dep.write
+                && head["Readers"]
+                    .as_array()
+                    .is_some_and(|a| json!(dep.readers) != json!(a))
+        {
+            divergent = true
+        }
+    }
+    Ok(divergent)
+}
+fn graph(db: &Connection, u: &Unit, conflict: bool) -> Result<()> {
+    let t = &u.transaction;
+    let request = format!("v2request:{}:{}:{}", t.epoch, t.writer_id, t.request_id);
+    require(
+        graph_value(db, &request)?.is_none_or(|old| old == t.id),
+        CONFLICT,
+    )?;
+    save_graph(db, &request, &json!(t.id))?;
+    let mut branches = BTreeSet::new();
+    if conflict {
+        for d in &t.dependencies {
+            if let Some(h) = graph_value(db, &head_name(&t.epoch, &d.key))?
+                && let Some(writer) = h["Writer"].as_str()
+                && !writer.is_empty()
+            {
+                branches.insert(writer.to_string());
+            }
+        }
+    }
+    save_graph(
+        db,
+        &format!("v2tx:{}", t.id),
+        &json!({"Unit":u,"State":if conflict{"conflict"}else{"applied"},"Branches":if conflict{json!(branches)}else{Value::Null}}),
+    )?;
+    for dep in &t.dependencies {
+        let mut head = graph_value(db, &head_name(&t.epoch, &dep.key))?
+            .unwrap_or(json!({"Writer":"","Readers":[]}));
+        if dep.write && !conflict {
+            head = json!({"Writer":t.id,"Readers":[]})
+        } else {
+            let mut readers: Vec<String> = serde_json::from_value(head["Readers"].clone())?;
+            readers.push(t.id.clone());
+            readers.sort();
+            readers.dedup();
+            head["Readers"] = json!(readers)
+        }
+        save_graph(db, &head_name(&t.epoch, &dep.key), &head)?
+    }
+    Ok(())
+}
+fn read_entity(db: &Connection, d: &str, k: &str, id: &str) -> Result<Value> {
+    let mut v = json!({"domain":d,"type":k,"entityId":id,"revision":"0","deleted":false,"fields":{},"opaque":{},"blobs":[],"conflicts":[]});
+    let mut stmt=db.prepare("SELECT revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts FROM sync_entity_clock WHERE domain=? AND type=? AND entity_id=?")?;
+    let mut rows = stmt.query([d, k, id])?;
+    if let Some(row) = rows.next()? {
+        v["revision"] = json!(Sequence(row.get(0)?));
+        v["deleted"] = json!(row.get::<_, bool>(1)?);
+        for (i, key) in ["tombstone", "fields", "opaque", "blobs", "conflicts"]
+            .iter()
+            .enumerate()
+        {
+            if let Some(bytes) = row.get::<_, Option<Vec<u8>>>(i + 2)? {
+                v[key] = serde_json::from_slice(&bytes)?
+            }
+        }
+    }
+    Ok(v)
+}
+fn store_entity(db: &Connection, v: &Value) -> Result<()> {
+    let rev: Sequence = serde_json::from_value(v["revision"].clone())?;
+    db.execute(
+        "INSERT OR REPLACE INTO sync_entity_clock VALUES(?,?,?,?,?,?,?,?,?,?)",
+        params![
+            text(v, "domain"),
+            text(v, "type"),
+            text(v, "entityId"),
+            rev.0,
+            v["deleted"].as_bool().ok_or(BAD)?,
+            v.get("tombstone").map(encode).transpose()?,
+            encode(&v["fields"])?,
+            encode(&v["opaque"])?,
+            encode(&v["blobs"])?,
+            encode(&v["conflicts"])?
+        ],
+    )?;
+    Ok(())
+}
+fn project_unit(db: &Connection, unit: &Unit) -> Result<(Committed, Value)> {
+    let mut conflict = validate_dependencies(db, unit)?;
+    if let Some(choice) = &unit.file_resolution {
+        require(!conflict, CONFLICT)?;
+        managed::verify_choice(db, choice, unit)?;
+    }
+    let mut changes = vec![];
+    let mut ids = vec![];
+    let mut versions = vec![];
+    for c in &unit.changes {
+        let mut v = read_entity(db, &c.domain, &c.kind, &c.entity_id)?;
+        let prior: Sequence = serde_json::from_value(v["revision"].clone())?;
+        let divergent = v["deleted"] == true && c.op != "restore"
+            || conflict
+                && c.fields
+                    .iter()
+                    .any(|(name, field)| v["fields"][name]["clock"] != json!(field.base))
+            || c.base_revision.is_some_and(|n| n != prior) && c.op != "upsert";
+        let mut clocks = json!({});
+        if divergent {
+            conflict = true;
+            let branch = &unit.transaction.id;
+            require(
+                v["conflicts"]
+                    .as_array()
+                    .is_some_and(|entries| entries.len() < 32),
+                Error("conflict_limit"),
+            )?;
+            let item = json!({"id":branch,"requestId":unit.transaction.request_id,"kind":if c.op=="delete"||v["deleted"]==true{"delete_edit"}else{"concurrent"},"baseRevision":c.base_revision,"current":v["fields"],"incoming":c.fields,"blobs":c.blobs});
+            v["conflicts"].as_array_mut().ok_or(BAD)?.push(item);
+            ids.push(branch);
+        } else {
+            if !conflict
+                && (unit.file_resolution.is_some() || c.kind != "managed-file")
+                && c.base_revision == Some(prior)
+                && !c.fields.is_empty()
+                && unit.transaction.dependencies.iter().any(|d| {
+                    d.key == c.key()
+                        && d.write
+                        && v["conflicts"].as_array().is_some_and(|entries| {
+                            entries
+                                .iter()
+                                .all(|item| d.readers.iter().any(|r| item["id"] == *r))
+                        })
+                })
+            {
+                v["conflicts"] = json!([])
+            }
+            if let Some((ms, l)) = c.clock {
+                v["tombstone"] = json!([ms, l, unit.transaction.writer_id])
+            }
+            v["deleted"] = json!(c.op == "delete");
+            for (k, f) in &c.fields {
+                let clock = json!([f.clock.0, f.clock.1, unit.transaction.writer_id]);
+                v["fields"][k] = json!({"value":f.value,"clock":clock});
+                clocks[k] = clock
+            }
+            if c.domain == "platform"
+                && c.kind == "managed-file"
+                && c.fields.contains_key("body")
+                && c.base_revision == Some(prior)
+                && v["conflicts"] == json!([])
+                && c.blobs.len() == 1
+            {
+                v["blobs"] = json!([])
+            }
+            for reference in &c.blobs {
+                let blob = json!(reference);
+                let retained = v["blobs"].as_array_mut().ok_or(BAD)?;
+                if !retained.contains(&blob) {
+                    retained.push(blob)
+                }
+            }
+        }
+        v["revision"] = json!(Sequence(prior.0.checked_add(1).ok_or(BAD)?));
+        store_entity(db, &v)?;
+        versions.push(json!({"domain":c.domain,"type":c.kind,"entityId":c.entity_id,"revision":v["revision"],"clocks":clocks}));
+        v["op"] = json!(c.op);
+        changes.push(v)
+    }
+    graph(db, unit, !ids.is_empty())?;
+    Ok((
+        Committed {
+            original: unit.clone(),
+            kind: unit.kind.clone(),
+            rule: unit.rule.clone(),
+            changes,
+        },
+        json!({"state":if ids.is_empty(){"accepted"}else{"conflict"},"entities":versions,"conflictIds":ids}),
+    ))
+}
+impl Root {
+    pub fn entity(&self, domain: &str, kind: &str, key: &str) -> Result<Value> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        read_entity(&s.db[1], domain, kind, key)
+    }
+    pub fn enqueue(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        changes: Vec<Change>,
+    ) -> Result<Batch> {
+        self.queue_unit(epoch, generation, request, changes, None)
+    }
+    fn queue_unit(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        changes: Vec<Change>,
+        file_resolution: Option<Value>,
+    ) -> Result<Batch> {
+        let key = self.signing_identity()?;
+        let mut s = self.inner.lock().unwrap();
+        s.check()?;
+        require(
+            !s.offline && is_id(epoch) && is_id(generation) && is_id(request),
+            DENY,
+        )?;
+        let g = s.g.clone();
+        let db = s.db[1].transaction()?;
+        let mut deps = BTreeMap::new();
+        for change in &changes {
+            let k = change.key();
+            let head = graph_value(&db, &head_name(epoch, &k))?.unwrap_or_default();
+            deps.insert(
+                k.clone(),
+                Dependency {
+                    key: k,
+                    write: true,
+                    head: text(&head, "Writer").into(),
+                    readers: serde_json::from_value(head["Readers"].clone()).unwrap_or_default(),
+                },
+            );
+        }
+        let mut u = Unit {
+            transaction: Transaction {
+                member_generation: generation.into(),
+                id: String::new(),
+                space_id: g.space_id,
+                epoch: epoch.into(),
+                writer_id: g.device_id,
+                request_id: request.into(),
+                dependencies: deps.into_values().collect(),
+                public_key: STANDARD.encode(key.verifying_key().to_bytes()),
+                signature: None,
+            },
+            kind: if changes.len() == 1 {
+                "entity".into()
+            } else {
+                "transaction".into()
+            },
+            rule: if changes.len() == 1 {
+                String::new()
+            } else {
+                "platform".into()
+            },
+            changes,
+            workspace_clear: None,
+            file_resolution,
+        };
+        u.transaction.id = u.fingerprint()?;
+        u.transaction.signature =
+            Some(STANDARD.encode(key.sign(u.transaction.id.as_bytes()).to_bytes()));
+        u.verify(
+            &u.transaction.space_id,
+            epoch,
+            key.verifying_key().as_bytes(),
+        )?;
+        let batch = Batch {
+            epoch: epoch.into(),
+            request_id: request.into(),
+            units: vec![u],
+        };
+        let bytes = encode(&batch)?;
+        require(bytes.len() <= MAX_BATCH, LIMIT)?;
+        let hash = digest(&bytes);
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT body_sha256 FROM sync_outbox WHERE request_id=?",
+                [request],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = existing {
+            require(old == hash, CONFLICT)?
+        } else {
+            db.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,bytes,hash])?;
+        }
+        db.commit()?;
+        s.changed();
+        Ok(batch)
+    }
+    pub fn pending_batches(&self, epoch: &str) -> Result<Vec<Vec<u8>>> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let mut select=s.db[1].prepare("SELECT body FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent') ORDER BY local_order LIMIT 16")?;
+        let mut result = vec![];
+        let mut size = 1;
+        for row in select.query_map([epoch], |r| r.get::<_, Vec<u8>>(0))? {
+            let body = row?;
+            size += body.len() + 4;
+            if size > ENVELOPE {
+                break;
+            }
+            result.push(body)
+        }
+        Ok(result)
+    }
+    pub fn acknowledge(&self, epoch: &str, reply: &Value) -> Result<()> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let seq: Sequence = serde_json::from_value(reply["serverSeq"].clone())?;
+        require(s.db[1].execute("UPDATE sync_outbox SET status='terminal',server_seq=? WHERE request_id=? AND epoch=? AND (server_seq IS NULL OR server_seq=?)",params![seq.0,text(reply,"requestId"),epoch,seq.0])?==1,CONFLICT)
+    }
+    pub fn watermark(&self, epoch: &str) -> Result<(i64, i64, i64)> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        cursor(&s.db[1], &s.g.space_id, epoch)
+    }
+}
+fn object(path: &Path, hash: &str) -> Result<PathBuf> {
+    require(hash_valid(hash), INVALID)?;
+    let dest = path.join("files/.platform/transfers").join(hash);
+    ancestry(&dest)?;
+    Ok(dest)
+}
+fn verify_object(path: &Path, b: &Blob) -> Result<()> {
+    let mut f = open_file(&object(path, &b.sha256)?).map_err(|_| MISSING)?;
+    require(
+        f.metadata()?.len() == b.bytes.0 as u64 && b.bytes.0 <= MAX_OBJECT as i64,
+        MISSING,
+    )?;
+    let mut hash = Sha256::new();
+    let mut block = vec![0; 1 << 20];
+    loop {
+        let n = f.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&block[..n])
+    }
+    require(hex(&hash.finalize()) == b.sha256, INTEGRITY)
+}
+fn import_object(path: &Path, b: &Blob, src: impl Read) -> Result<()> {
+    require((0..=MAX_OBJECT as i64).contains(&b.bytes.0), LIMIT)?;
+    let dest = object(path, &b.sha256)?;
+    let stage = Staging::new(dest.parent().ok_or(BAD)?)?;
+    let file = stage.path.join(&b.sha256);
+    let mut f = File::create_new(&file)?;
+    let mut input = src.take(b.bytes.0 as u64);
+    let mut block = vec![0; 1 << 20];
+    let mut hash = Sha256::new();
+    while input.limit() > 0 {
+        let n = input.read(&mut block)?;
+        require(n > 0, MISSING)?;
+        hash.update(&block[..n]);
+        f.write_all(&block[..n])?
+    }
+    require(hex(&hash.finalize()) == b.sha256, INTEGRITY)?;
+    f.sync_all()?;
+    drop(f);
+    if present(&dest)? {
+        verify_object(path, b)
+    } else {
+        fs::rename(file, dest)?;
+        Ok(())
+    }
+}
+fn replay(
+    db: &Connection,
+    path: &Path,
+    space: &str,
+    epoch: &str,
+    entry: &Entry,
+    key: &[u8],
+) -> Result<Vec<Value>> {
+    require(!entry.units.is_empty() && is_id(&entry.request_id), INVALID)?;
+    let mut events = vec![];
+    for unit in &entry.units {
+        let u = &unit.original;
+        u.verify(space, epoch, key)?;
+        require(
+            u.transaction.writer_id == entry.writer_id
+                && transaction(db, &u.transaction.id)?.is_none(),
+            DENY,
+        )?;
+        for blob in u.changes.iter().flat_map(|c| &c.blobs) {
+            verify_object(path, blob)?
+        }
+        let (expected, _) = project_unit(db, u)?;
+        require(encode(&expected)? == encode(unit)?, INTEGRITY)?;
+        managed::materialize(db, path, u)?;
+        for c in &u.changes {
+            events.push(json!({"type":"entity.changed","domain":c.domain,"entityId":c.entity_id}))
+        }
+    }
+    db.execute(
+        "INSERT INTO hub_sync_log VALUES(?,?,?,?,1,?)",
+        params![
+            entry.seq.0,
+            entry.writer_id,
+            entry.request_id,
+            encode(entry)?,
+            now()
+        ],
+    )?;
+    Ok(events)
+}
+impl Root {
+    pub fn store_sync_object(&self, b: &Blob, src: impl Read) -> Result<()> {
+        let path = {
+            let s = self.inner.lock().unwrap();
+            s.check()?;
+            s.path.clone()
+        };
+        import_object(&path, b, src)
+    }
+    pub fn sync_object(&self, b: &Blob) -> Result<File> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        verify_object(&s.path, b)?;
+        open_file(&object(&s.path, &b.sha256)?)
+    }
+    pub fn apply_page(
+        &self,
+        epoch: &str,
+        page: &Value,
+        authors: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Vec<Value>> {
+        require(
+            page["epoch"] == epoch && encode(page)?.len() <= MAX_PULL,
+            INVALID,
+        )?;
+        let latest: Sequence = serde_json::from_value(page["latestSeq"].clone())?;
+        let floor: Sequence = serde_json::from_value(page["floorSeq"].clone())?;
+        let mut s = self.inner.lock().unwrap();
+        s.check()?;
+        require(!s.offline, DENY)?;
+        let path = s.path.clone();
+        let space = s.g.space_id.clone();
+        let db = s.db[1].transaction()?;
+        let (_, _, mut after) = cursor(&db, &space, epoch)?;
+        require(after >= floor.0 && after <= latest.0, MISSING)?;
+        let mut events = vec![];
+        for v in page["entries"].as_array().ok_or(INVALID)? {
+            let entry: Entry = serde_json::from_value(v.clone())?;
+            require(entry.seq.0 == after + 1 && entry.seq <= latest, MISSING)?;
+            events.extend(replay(
+                &db,
+                &path,
+                &space,
+                epoch,
+                &entry,
+                authors.get(&entry.writer_id).ok_or(DENY)?,
+            )?);
+            after += 1;
+        }
+        db.execute("INSERT OR REPLACE INTO sync_cursor(space_id,epoch,last_applied_seq,latest_seq,visible_seq,floor_seq,last_confirmed_at) VALUES(?,?,?,?,?,?,?)",params![space,epoch,after,latest.0,after,floor.0,now()])?;
+        db.commit()?;
+        s.changed();
+        Ok(events)
+    }
+}
+impl Root {
+    pub fn push_pending(
+        &self,
+        epoch: &str,
+        send: impl FnOnce(&[u8]) -> Result<Value>,
+    ) -> Result<usize> {
+        let pending = self.pending_batches(epoch)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut requests = vec![];
+        let body = window(&pending.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+        {
+            let mut s = self.inner.lock().unwrap();
+            s.check()?;
+            require(!s.offline, DENY)?;
+            let tx = s.db[1].transaction()?;
+            for raw in pending {
+                let batch: Batch = serde_json::from_slice(&raw)?;
+                require(tx.execute("UPDATE sync_outbox SET status='sent' WHERE epoch=? AND request_id=? AND body_sha256=? AND status IN ('queued','sent')",params![epoch,batch.request_id,digest(raw)])?==1,CONFLICT)?;
+                requests.push(batch.request_id)
+            }
+            tx.commit()?
+        }
+        let result = send(&body)?;
+        let replies = result["receipts"].as_array().ok_or(INVALID)?;
+        require(
+            !replies.is_empty()
+                && replies.len() <= requests.len()
+                && encode(&result)?.len() <= 2 << 20,
+            INVALID,
+        )?;
+        for (i, reply) in replies.iter().enumerate() {
+            require(
+                reply["requestId"] == requests[i]
+                    && reply["results"].as_array().is_some_and(|a| !a.is_empty()),
+                INVALID,
+            )?;
+            self.acknowledge(epoch, reply)?
+        }
+        Ok(replies.len())
+    }
+    pub fn receive_page(
+        &self,
+        epoch: &str,
+        page: &Value,
+        authors: &BTreeMap<String, Vec<u8>>,
+        domains: &BTreeSet<String>,
+    ) -> Result<Vec<Value>> {
+        require(
+            page["epoch"] == epoch && encode(page)?.len() <= MAX_PULL,
+            INVALID,
+        )?;
+        let entries = page["entries"].as_array().ok_or(INVALID)?;
+        let mut blocked = false;
+        let mut held = vec![];
+        let space = self.generation().space_id;
+        let after = self.watermark(epoch)?.2;
+        for (index, raw) in entries.iter().enumerate() {
+            let entry: Entry = serde_json::from_value(raw.clone())?;
+            require(
+                entry.seq.0 == after + 1 + index as i64 && !entry.units.is_empty(),
+                MISSING,
+            )?;
+            for committed in &entry.units {
+                let u = &committed.original;
+                u.verify(&space, epoch, authors.get(&entry.writer_id).ok_or(DENY)?)?;
+                require(u.transaction.writer_id == entry.writer_id, DENY)?;
+                blocked |= u.changes.iter().any(|c| !domains.contains(&c.domain))
+            }
+            held.push(json!({"Sequence":entry.seq,"Body":STANDARD.encode(encode(&entry)?)}))
+        }
+        if !blocked {
+            match self.apply_page(epoch, page, authors) {
+                Err(MISSING) => (),
+                answer => return answer,
+            }
+        }
+        let mut s = self.inner.lock().unwrap();
+        s.check()?;
+        require(!s.offline, DENY)?;
+        let tx = s.db[1].transaction()?;
+        require(cursor(&tx, &space, epoch)?.2 == after, CONFLICT)?;
+        let bytes = encode(&held)?;
+        require(bytes.len() <= MAX_HELD, LIMIT)?;
+        let old: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT held_entries FROM sync_cursor WHERE space_id=? AND epoch=?",
+                [space.as_str(), epoch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(prior) = old {
+            let previous: Vec<Value> = serde_json::from_slice(&prior)?;
+            require(held.starts_with(&previous), CONFLICT)?
+        }
+        tx.execute("INSERT INTO sync_cursor(space_id,epoch,held_entries) VALUES(?,?,?) ON CONFLICT(space_id,epoch) DO UPDATE SET held_entries=excluded.held_entries",params![space,epoch,bytes])?;
+        tx.commit()?;
+        Err(MISSING)
+    }
+    pub fn replay_held(
+        &self,
+        epoch: &str,
+        authors: &BTreeMap<String, Vec<u8>>,
+        domains: &BTreeSet<String>,
+    ) -> Result<Vec<Value>> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let held: Option<Vec<u8>> = s.db[1]
+            .query_row(
+                "SELECT held_entries FROM sync_cursor WHERE space_id=? AND epoch=?",
+                [s.g.space_id.as_str(), epoch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(held) = held else { return Ok(vec![]) };
+        let (_, floor, _) = cursor(&s.db[1], &s.g.space_id, epoch)?;
+        drop(s);
+        let mut entries = vec![];
+        let mut latest = Sequence(0);
+        for v in serde_json::from_slice::<Vec<Value>>(&held)? {
+            let entry = parse(&decode(text(&v, "Body"))?)?;
+            require(entry["seq"] == v["Sequence"], INTEGRITY)?;
+            latest = serde_json::from_value(v["Sequence"].clone())?;
+            entries.push(entry)
+        }
+        self.receive_page(
+            epoch,
+            &json!({"epoch":epoch,"latestSeq":latest,"floorSeq":Sequence(floor),"entries":entries}),
+            authors,
+            domains,
+        )
+    }
+}

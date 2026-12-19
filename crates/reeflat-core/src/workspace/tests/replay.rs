@@ -309,3 +309,91 @@ fn edition_unique_permissions_and_keyset() -> Result<()> {
     assert_eq!(root.sparse_catalog("")?.1[&uid(8)].successor, uid(9));
     Ok(())
 }
+#[test]
+fn sync_sparse_seal() -> Result<()> {
+    use super::super::records::SparseSeal;
+    let scenarios: Vec<Scenario> =
+        serde_json::from_slice(include_bytes!("../../../tests/records/cases.json"))?;
+    let steps = &scenarios.iter().find(|c| c.name == "field").unwrap().steps;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut grants = Grants::new();
+    for n in 8..=14 {
+        for role in ["read", "write"] {
+            grants.insert(Scope {
+                subject: uid(4),
+                dataset: uid(5),
+                field: uid(n),
+                channel: "local".into(),
+                purpose: role.into(),
+            });
+        }
+    }
+    let members = BTreeMap::from([(
+        uid(4),
+        Member {
+            key: key.verifying_key(),
+            source: uid(6),
+            dataset: uid(5),
+            schema: true,
+            lifecycle: true,
+            hub: true,
+            declared: grants.clone(),
+            granted: grants,
+        },
+    )]);
+    let hello = Hello {
+        space: uid(1),
+        epoch: uid(2),
+        authorization: uid(3),
+        features: vec![SPARSE_FORMAT.into()],
+    };
+    let (_home, _proof, root) = create()?;
+    let origin = root.bind_sparse(hello.clone(), members.clone(), |_| true)?;
+    origin.receive(&steps[0].entries, None)?;
+    let cut = origin.pack(&uid(4), &key, None)?;
+    origin.receive(&steps[1].entries, None)?;
+    let tail = origin.pack(&uid(4), &key, Some(&cut))?;
+
+    let (_dest, _credentials, target) = create()?;
+    let client = target.bind_sparse(hello.clone(), members.clone(), |_| true)?;
+    let (_stage, _guard, stage) = create()?;
+    let mut broken = tail.clone();
+    broken.checkpoint.proof.clear();
+    assert_eq!(
+        client.import_sparse(&stage, &cut, &broken),
+        Err(Error("invalid_signature"))
+    );
+    let confirmed = client.import_sparse(&stage, &cut, &tail)?;
+    assert_eq!(confirmed.watermark, 2);
+    assert_eq!(confirmed.proof, tail.checkpoint.proof);
+    let old = SparseSeal {
+        members: members.clone(),
+        cut: cut.clone(),
+    };
+    let next = Hello {
+        authorization: uid(45),
+        ..hello
+    };
+    let mut changed = members.clone();
+    changed.get_mut(&uid(4)).unwrap().key = SigningKey::from_bytes(&[48; 32]).verifying_key();
+
+    let rotated = target.bind_sparse_history(
+        next.clone(),
+        changed.clone(),
+        |_| true,
+        std::slice::from_ref(&old),
+    )?;
+    assert_eq!(
+        target.pending_sparse_review()?[0].signature,
+        steps[1].entries[0].signature
+    );
+    assert!(rotated.receive(&steps[1].entries, None).is_err());
+    assert!(client.receive(&steps[1].entries, None).is_err());
+    let again = target.bind_sparse_history(next, changed, |_| true, &[old])?;
+    assert_eq!(again.receive(&steps[0].entries, None)?.watermark, 1);
+    println!(
+        "SPARSE {}",
+        json!({"cut":cut,"tail":tail,"sealed":1,"review":1})
+    );
+    Ok(())
+}

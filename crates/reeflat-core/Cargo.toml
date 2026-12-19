@@ -10,6 +10,11 @@ reeflat-runner = { path = "../reeflat-runner" }
 ed25519-dalek = { version = "3", default-features = false }
 serde.workspace = true
 sha2 = "0.11"
+ring = "0.17.14"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider","rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+roxmltree = "0.21"
 base64 = "0.22"
 time = { version = "0.3", features = ["parsing"] }
 minisign-verify = "0.3"

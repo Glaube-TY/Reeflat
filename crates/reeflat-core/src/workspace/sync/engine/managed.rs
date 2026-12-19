@@ -1,0 +1,448 @@
+use super::*;
+fn relative(owner: &str, object: &str) -> Result<String> {
+    require(plugin_key(owner) && leaf(owner) && is_id(object), UNSAFE)?;
+    Ok(format!("{owner}/.reeflat/versions/{object}"))
+}
+fn row_change(
+    db: &Connection,
+    kind: &str,
+    key: &str,
+    row: Value,
+    clock: (Sequence, u16),
+    blobs: Vec<Blob>,
+) -> Result<Change> {
+    let current = read_entity(db, "platform", kind, key)?;
+    let revision: Sequence = serde_json::from_value(current["revision"].clone())?;
+    let mut fields = BTreeMap::new();
+    for (field, value) in row.as_object().ok_or(BAD)? {
+        let prior = &current["fields"][field];
+        if prior.is_object() && prior["value"] == *value {
+            continue;
+        }
+        let base = prior
+            .get("clock")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?;
+        fields.insert(
+            field.clone(),
+            FieldChange {
+                value: value.clone(),
+                base,
+                clock,
+            },
+        );
+    }
+    Ok(Change {
+        patch: None,
+        domain: "platform".into(),
+        kind: kind.into(),
+        entity_id: key.into(),
+        op: "upsert".into(),
+        base_revision: (revision.0 > 0).then_some(revision),
+        fields,
+        clock: None,
+        blobs,
+    })
+}
+impl Root {
+    pub fn enqueue_file(&self, epoch: &str, generation: &str, request: &str) -> Result<Batch> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let db = &s.db[1];
+        let existing: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT body FROM sync_outbox WHERE epoch=? AND request_id=?",
+                [epoch, request],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing {
+            return Ok(serde_json::from_slice(&raw)?);
+        }
+        let mut stmt=db.prepare("SELECT f.file_id,f.module_key,f.file_extension,f.logical_path,f.created_at,f.updated_at,f.deleted_at,v.revision,v.created_at,v.version_id,v.previous_version_id,v.request_digest,v.expected_state,v.content_deleted,o.object_id,o.content_hash,o.relative_path,o.size,o.mime,o.created_at,o.updated_at,o.deleted_at FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id AND f.revision=v.revision JOIN file_objects o USING(object_id) WHERE v.request_id=?")?;
+        let mut rows = stmt.query([request])?;
+        let row = rows.next()?.ok_or(MISSING)?;
+        let value = |index: usize| -> Result<Value> {
+            use rusqlite::types::ValueRef;
+            Ok(match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Text(s) => json!(std::str::from_utf8(s).map_err(|_| BAD)?),
+                _ => return Err(BAD),
+            })
+        };
+        let file: String = row.get(0)?;
+        let owner: String = row.get(1)?;
+        let version: String = row.get(9)?;
+        let object_id: String = row.get(14)?;
+        let hash: String = row.get(15)?;
+        let path = relative(&owner, &object_id)?;
+        require(path == row.get::<_, String>(16)?, UNSAFE)?;
+        let b = Blob {
+            sha256: hash.clone(),
+            bytes: Sequence(row.get(17)?),
+        };
+        let source = open_file(&s.path.join("files").join(&path))?;
+        require(source.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
+        let file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
+        let version_row = json!({"fileId":file,"objectId":object_id,"versionId":version,"previousVersionId":value(10)?,"requestDigest":value(11)?,"expectedState":value(12)?,"contentDeleted":value(13)?,"createdAt":value(8)?,"updatedAt":value(8)?,"deletedAt":null,"revision":value(7)?,"requestId":request});
+        let object_row = json!({"objectId":object_id,"contentHash":hash,"relativePath":path,"size":value(17)?,"mime":value(18)?,"createdAt":value(19)?,"updatedAt":value(20)?,"deletedAt":value(21)?});
+        let stamp = (Sequence(elapsed().as_millis() as i64), 0);
+        let changes = vec![
+            row_change(
+                db,
+                "file-object",
+                &object_id,
+                object_row,
+                stamp,
+                vec![b.clone()],
+            )?,
+            row_change(db, "managed-file", &file, file_row, stamp, vec![])?,
+            row_change(
+                db,
+                "managed-file-version",
+                &version,
+                version_row,
+                stamp,
+                vec![],
+            )?,
+        ];
+        drop(rows);
+        drop(stmt);
+        drop(s);
+        self.store_sync_object(&b, source)?;
+        self.enqueue(epoch, generation, request, changes)
+    }
+}
+fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
+    let v = read_entity(db, "platform", kind, id)?;
+    require(
+        v["revision"] != "0" && v["conflicts"] == json!([]),
+        CONFLICT,
+    )?;
+    let mut row = json!({});
+    for (key, field) in v["fields"].as_object().ok_or(BAD)? {
+        row[key] = field["value"].clone()
+    }
+    Ok(row)
+}
+pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit) -> Result<()> {
+    for c in unit
+        .changes
+        .iter()
+        .filter(|c| c.domain == "platform" && c.kind == "managed-file-version")
+    {
+        let version = &c.entity_id;
+        let v = fields(db, &c.kind, version)?;
+        let file = text(&v, "fileId");
+        let object_id = text(&v, "objectId");
+        require(
+            v["versionId"] == *version
+                && is_id(file)
+                && is_id(object_id)
+                && is_id(text(&v, "requestId")),
+            INVALID,
+        )?;
+        if read_entity(db, "platform", "managed-file", file)?["conflicts"] != json!([]) {
+            continue;
+        }
+        let f = fields(db, "managed-file", file)?;
+        let o = fields(db, "file-object", object_id)?;
+        let owner = text(&f, "moduleKey");
+        let name = text(&f, "path");
+        let ext = text(&f, "fileExtension");
+        let relative = relative(owner, object_id)?;
+        require(
+            f["fileId"] == file
+                && o["objectId"] == object_id
+                && o["relativePath"] == relative
+                && ext.len() <= 16
+                && ext
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && (name.is_empty()
+                    || name
+                        .split('/')
+                        .all(|part| leaf(part) && !part.starts_with('.'))),
+            UNSAFE,
+        )?;
+        let hash = text(&o, "contentHash");
+        let size = o["size"].as_i64().ok_or(INVALID)?;
+        require(
+            hash_valid(hash)
+                && (0..=MAX_OBJECT as i64).contains(&size)
+                && unit.changes.iter().any(|h| {
+                    h.entity_id == object_id
+                        && h.blobs
+                            .iter()
+                            .any(|b| b.sha256 == hash && b.bytes.0 == size)
+                }),
+            INTEGRITY,
+        )?;
+        let rev = v["revision"].as_i64().ok_or(INVALID)?;
+        require(rev >= 1 && f["revision"] == rev, INVALID)?;
+        let deleted = v["contentDeleted"] == 1 || v["contentDeleted"] == true;
+        let control = json!({"contentDeleted":deleted,"contentHash":hash,"expectedRevision":rev-1,"expectedState":v["expectedState"],"fileExtension":ext,"fileId":file,"mime":o["mime"],"moduleKey":owner,"objectId":object_id,"requestId":v["requestId"],"size":size,"versionId":version});
+        let mut control = control;
+        if !name.is_empty() {
+            control["path"] = json!(name)
+        }
+        let fingerprint = digest(canonical(&control)?);
+        require(v["requestDigest"] == fingerprint, INTEGRITY)?;
+        if db
+            .prepare("SELECT 1 FROM managed_file_versions WHERE version_id=? AND request_digest=?")?
+            .exists([version, &fingerprint])?
+        {
+            continue;
+        }
+        let prior: Option<String> = db
+            .query_row("SELECT v.version_id FROM managed_files f JOIN managed_file_versions v ON f.file_id=v.file_id AND f.revision=v.revision WHERE f.file_id=? AND f.module_key=? AND f.revision=?", params![file, owner, rev - 1], |r| r.get(0))
+            .optional()?;
+        require(
+            v["previousVersionId"] == json!(prior) && prior.is_some() == (rev > 1),
+            CONFLICT,
+        )?;
+        for (id, kind) in [
+            (file, "managed-file"),
+            (version.as_str(), "managed-file-version"),
+            (object_id, "file-object"),
+        ] {
+            if id == file && rev > 1 {
+                continue;
+            }
+            db.execute(
+                "INSERT INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",
+                params![id, kind],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)",
+            params![
+                object_id,
+                hash,
+                relative,
+                size,
+                o["mime"].as_str(),
+                o["createdAt"].as_i64(),
+                o["updatedAt"].as_i64()
+            ],
+        )?;
+        require(
+            db.execute(
+                "INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND revision=excluded.revision-1 AND file_extension=excluded.file_extension",
+                params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name],
+            )? == 1,
+            CONFLICT,
+        )?;
+        db.execute(
+            "INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)",
+            params![
+                rev,
+                v["createdAt"].as_i64(),
+                v["updatedAt"].as_i64(),
+                version,
+                file,
+                object_id,
+                prior,
+                v["requestId"].as_str(),
+                fingerprint,
+                v["expectedState"].as_str(),
+                deleted
+            ],
+        )?;
+        let dest = base.join("files").join(&relative);
+        backup::ensure_dir(dest.parent().ok_or(UNSAFE)?)?;
+        if !present(&dest)? {
+            let mut src = open_file(&object(base, hash)?)?;
+            let mut output = File::create_new(&dest)?;
+            std::io::copy(&mut src, &mut output)?;
+            output.sync_all()?
+        }
+        require(
+            recovery::hash_file(&dest)? == (size as u64, hash.into()),
+            INTEGRITY,
+        )?;
+    }
+    Ok(())
+}
+fn versions(db: &Connection, device: &str, file: &str) -> Result<(Value, Vec<Blob>)> {
+    let entity = read_entity(db, "platform", "managed-file", file)?;
+    let branches = entity["conflicts"].as_array().ok_or(BAD)?;
+    require(!branches.is_empty(), CONFLICT)?;
+    let (owner, path, mut versions, local) = db.query_row(
+        "SELECT f.module_key,f.logical_path,v.request_id,v.version_id,v.revision,o.size,v.content_deleted,o.content_hash FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) WHERE f.file_id=?",
+        [file],
+        |r| {
+            let size = r.get::<_, i64>(5)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                vec![json!({"transactionId":r.get::<_,String>(2)?,"versionId":r.get::<_,String>(3)?,"deviceId":device,"local":true,"revision":r.get::<_,i64>(4)?,"size":size,"deleted":r.get::<_,bool>(6)?})],
+                Blob { sha256: r.get(7)?, bytes: Sequence(size) },
+            ))
+        },
+    )?;
+    let mut blobs = vec![local];
+    let rev: Sequence = serde_json::from_value(entity["revision"].clone())?;
+    for branch in branches {
+        let request = &branch["requestId"];
+        if versions[0]["transactionId"] == *request {
+            continue;
+        }
+        let blob: Blob = serde_json::from_value(branch["incoming"]["body"]["value"].clone())?;
+        versions.push(json!({"transactionId":request,"versionId":request,"deviceId":"","local":false,"revision":rev.0,"size":blob.bytes.0,"deleted":branch["kind"]=="delete_edit"&&branch["incoming"]==json!({})}));
+        blobs.push(blob)
+    }
+    let fingerprint = format!("sha256:{}", digest(encode(branches)?));
+    Ok((
+        json!({"fileId":file,"moduleKey":owner,"name":path.rsplit('/').next().unwrap_or("."),"versions":versions,"fingerprint":fingerprint}),
+        blobs,
+    ))
+}
+fn choice_blob(db: &Connection, choice: &Value) -> Result<Blob> {
+    let (item, blobs) = versions(db, "", text(choice, "fileId"))?;
+    require(
+        item["fingerprint"] == choice["conflictFingerprint"],
+        CONFLICT,
+    )?;
+    let index = item["versions"]
+        .as_array()
+        .ok_or(BAD)?
+        .iter()
+        .position(|v| v["transactionId"] == choice["transactionId"])
+        .ok_or(CONFLICT)?;
+    if let Some(blob) = choice.get("blob") {
+        let selected: Blob = serde_json::from_value(blob.clone())?;
+        require(
+            (1..=4 << 20).contains(&selected.bytes.0) && hash_valid(&selected.sha256),
+            INVALID,
+        )?;
+        return Ok(selected);
+    }
+    Ok(blobs[index].clone())
+}
+pub(super) fn verify_choice(db: &Connection, choice: &Value, u: &Unit) -> Result<()> {
+    let blob = choice_blob(db, choice)?;
+    let projection = u
+        .changes
+        .iter()
+        .find(|c| c.kind == "managed-file" && c.entity_id == choice["fileId"])
+        .ok_or(INVALID)?;
+    let current = read_entity(db, "platform", "managed-file", &projection.entity_id)?;
+    require(
+        json!(projection.base_revision) == current["revision"]
+            && projection
+                .fields
+                .get("body")
+                .is_some_and(|f| f.value == json!(blob))
+            && projection.blobs.len() == 1
+            && json!(projection.blobs[0]) == json!(blob),
+        CONFLICT,
+    )
+}
+impl Root {
+    pub(crate) fn file_conflicts(&self, target: &Value) -> Result<Value> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let db = &s.db[1];
+        let mut items = vec![];
+        let mut stmt = db.prepare("SELECT file_id,logical_path FROM sync_entity_clock JOIN managed_files ON entity_id=file_id WHERE domain='platform' AND type='managed-file' AND json_array_length(CAST(conflicts AS TEXT))>0 ORDER BY file_id")?;
+        for pair in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (file, name) = pair?;
+            if [("fileId", &file), ("path", &name)]
+                .iter()
+                .any(|(key, value)| {
+                    !text(target, key).is_empty() && text(target, key) != value.as_str()
+                })
+            {
+                continue;
+            }
+            items.push(versions(db, &s.g.device_id, &file)?.0)
+        }
+        Ok(json!({"unresolved":items.len(),"items":items}))
+    }
+    pub(crate) fn file_choice(&self, selection: &Value) -> Result<Blob> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        choice_blob(&s.db[1], selection)
+    }
+    pub(crate) fn queue_choice(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        choice: Value,
+    ) -> Result<Batch> {
+        let blob = self.file_choice(&choice)?;
+        self.sync_object(&blob)?;
+        let file = text(&choice, "fileId");
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let db = &s.db[1];
+        let current = read_entity(db, "platform", "managed-file", file)?;
+        let stamp = (Sequence(elapsed().as_millis() as i64), 0);
+        let mut change = row_change(
+            db,
+            "managed-file",
+            file,
+            json!({}),
+            stamp,
+            vec![blob.clone()],
+        )?;
+        change.fields.insert(
+            "body".into(),
+            FieldChange {
+                clock: stamp,
+                base: serde_json::from_value(current["fields"]["body"]["clock"].clone())?,
+                value: json!(blob),
+            },
+        );
+        let mut changes = vec![change];
+        if current["fields"]["body"]["value"] != json!(blob) {
+            let (owner, name, ext, rev, previous, mime) = db.query_row(
+                "SELECT f.module_key,f.logical_path,f.file_extension,f.revision,v.version_id,o.mime FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) WHERE f.file_id=?",
+                [file],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?)),
+            )?;
+            let object = id()?;
+            let version = id()?;
+            let time = now();
+            let mut control = json!({"contentDeleted":false,"contentHash":blob.sha256,"expectedRevision":rev,"expectedState":null,"fileExtension":ext,"fileId":file,"mime":mime,"moduleKey":owner,"objectId":object,"requestId":request,"size":blob.bytes.0,"versionId":version});
+            if !name.is_empty() {
+                control["path"] = json!(name)
+            }
+            let fingerprint = digest(canonical(&control)?);
+            let row = json!({"fileId":file,"objectId":object,"versionId":version,"previousVersionId":previous,"requestDigest":fingerprint,"expectedState":null,"contentDeleted":false,"createdAt":time,"updatedAt":time,"deletedAt":null,"revision":rev+1,"requestId":request});
+            let reference = json!({"objectId":object,"contentHash":blob.sha256,"relativePath":relative(&owner,&object)?,"size":blob.bytes.0,"mime":mime,"createdAt":time,"updatedAt":time,"deletedAt":null});
+            changes[0].fields.extend(
+                row_change(
+                    db,
+                    "managed-file",
+                    file,
+                    json!({"revision":rev+1,"updatedAt":time,"deletedAt":null}),
+                    stamp,
+                    vec![],
+                )?
+                .fields,
+            );
+            changes.push(row_change(
+                db,
+                "file-object",
+                &object,
+                reference,
+                stamp,
+                vec![blob],
+            )?);
+            changes.push(row_change(
+                db,
+                "managed-file-version",
+                &version,
+                row,
+                stamp,
+                vec![],
+            )?)
+        }
+        drop(s);
+        self.queue_unit(epoch, generation, request, changes, Some(choice))
+    }
+}

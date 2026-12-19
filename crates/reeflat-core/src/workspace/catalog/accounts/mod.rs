@@ -455,3 +455,210 @@ impl Flow<'_> {
         response.ok_or(failed)
     }
 }
+impl Host {
+    pub(super) fn sync_credentials(&self, ctx: &Context, discover: bool) -> Result<Value> {
+        let access = self.sync_access().map_err(|_| DENIED)?;
+        let c = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
+        let stored = c.session().map_err(|_| DENIED)?;
+        let mut state = c.state.lock().unwrap();
+        let mut flow = Flow {
+            h: self,
+            c,
+            ctx,
+            detail: &mut None,
+            state: &mut state,
+            stored,
+        };
+        if !discover {
+            return flow.issue().map_err(|_| UNAVAILABLE);
+        }
+        ctx.check_current().map_err(|_| DENIED)?;
+        let answer = c
+            .transport
+            .send(AccountRequest {
+                path: "/api/hub/devices?serverKey=1&routes=1",
+                access: string(&flow.stored.value, "accessToken"),
+                installation: None,
+                body: None,
+                timeout: Duration::from_secs(4),
+            })
+            .map_err(|_| UNAVAILABLE)?;
+        require(
+            access.current() && answer.status == 200 && answer.bytes.len() <= 1 << 20,
+            DENIED,
+        )?;
+        let response = argument(&answer.bytes)?;
+        let devices = response["devices"].as_array().ok_or(BAD)?;
+        require(devices.len() <= 50, BAD)?;
+        let mut seen = BTreeSet::new();
+        for item in devices {
+            require(
+                shape(
+                    item,
+                    "id displayName platform lastSeenAt location",
+                    "remoteAddress",
+                ) && is_id(string(item, "id"))
+                    && seen.insert(string(item, "id")),
+                BAD,
+            )?
+        }
+        Ok(response["devices"].clone())
+    }
+}
+pub(super) const JOURNAL: &str = "files/.platform/transfers/space-join.pending";
+fn join_scope(g: &Generation) -> String {
+    format!("space-join:{}:{}:{}", g.core_id, g.space_id, g.device_id)
+}
+impl Host {
+    pub(super) fn adopt_empty(&self, ctx: &Context, target: &str, binding: Value) -> Result<()> {
+        let device = id()?;
+        require(
+            target != self.space
+                && is_id(target)
+                && binding["role"] == "client"
+                && is_id(string(&binding, "epoch"))
+                && valid_digest(string(&binding, "serverKey")),
+            INVALID,
+        )?;
+        sync::service_origin(string(&binding, "address"))?;
+        {
+            let s = self.root.inner.lock().unwrap();
+            require(
+                super::synchronization::mode::empty(&s)? && !present(&s.path.join(JOURNAL))?,
+                Error("space_not_empty"),
+            )?;
+        }
+        let c = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
+        let stored = c.session().map_err(|_| DENIED)?;
+        require(
+            stored.value["account"]["accountId"] == binding["accountId"] && entitled(&stored.value),
+            DENIED,
+        )?;
+        let mut state = c.state.lock().unwrap();
+        let mut flow = Flow {
+            h: self,
+            c,
+            ctx,
+            detail: &mut None,
+            state: &mut state,
+            stored,
+        };
+        let request = json!({"deviceId":device,"dataSpaceId":target,"platform":c.vault.platform,"displayName":c.vault.name});
+        require(
+            flow.request("devices", Some(request), true)
+                .map_err(|_| UNAVAILABLE)?
+                == json!({"bound":true}),
+            DENIED,
+        )?;
+        let s = self.root.inner.lock().unwrap();
+        require(
+            super::synchronization::mode::empty(&s)?,
+            Error("space_not_empty"),
+        )?;
+        let plan = json!({"SpaceID":target,"DeviceID":device,"Origin":ORIGIN,"Binding":binding});
+        let sealed = s.secrets.protect(&join_scope(&s.g), &encode(&plan)?)?;
+        require(sealed.len() <= 16384, INVALID)?;
+        write_new(&s.path.join(JOURNAL), &sealed)
+    }
+}
+pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
+    let s = root.inner.lock().unwrap();
+    let journal = s.path.join(JOURNAL);
+    if !present(&journal)? {
+        return Ok(());
+    }
+    s.check()?;
+    let sealed = read(&journal, 16384)?;
+    let receipt = digest(&sealed);
+    if s.g.join_receipt == receipt || !super::synchronization::mode::empty(&s)? {
+        fs::remove_file(journal)?;
+        return Ok(());
+    }
+    let old = s.g.clone();
+    let plan = argument(&s.secrets.unprotect(&join_scope(&old), &sealed)?)?;
+    let space = string(&plan, "SpaceID");
+    let device = string(&plan, "DeviceID");
+    let binding = &plan["Binding"];
+    require(
+        plan["Origin"] == ORIGIN
+            && is_id(space)
+            && is_id(device)
+            && space != old.space_id
+            && device != old.device_id
+            && binding["role"] == "client"
+            && valid_digest(string(binding, "serverKey")),
+        DENIED,
+    )?;
+    let secrets = s.secrets.clone();
+    let stage = Staging::new(journal.parent().ok_or(BAD)?)?;
+    drop(s);
+    let vault = Vault::new(root, options)?;
+    let session = vault.load(SESSION, "")?;
+    if session.value.is_null() || session.value["account"]["id"] != binding["accountId"] {
+        fs::remove_file(journal)?;
+        return Ok(());
+    }
+    let base = &stage.path;
+    let g = Generation {
+        device_id: device.into(),
+        space_id: space.into(),
+        generation: id()?,
+        store_group_id: id()?,
+        core_id: id()?,
+        state_id: id()?,
+        created_at: utc()?,
+        join_receipt: receipt,
+        ..old.clone()
+    };
+    fs::create_dir_all(g.directory(base))?;
+    database::initialize(base, &g, false)?;
+    require(
+        vault.load(SESSION, "")?.revision == session.revision,
+        CONFLICT,
+    )?;
+    let mut s = root.inner.lock().unwrap();
+    s.check()?;
+    require(
+        old == s.g && super::synchronization::mode::empty(&s)? && read(&journal, 16384)? == sealed,
+        CONFLICT,
+    )?;
+    {
+        let candidate = database::connections(&g.directory(base), false)?;
+        let scope = format!("device:{device}");
+        vault.reseal(&candidate[0], &g, &session.value, secrets.as_ref())?;
+        candidate[0].execute(
+            "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+            params![scope, canonical(binding)?, now()],
+        )?;
+        for row in s.db[0].prepare("SELECT setting_key,value_json,updated_at FROM app_settings WHERE scope=? AND setting_key IN ('mobile-navigation','sidebar-widths')")?.query_map([format!("device:{}",old.device_id)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))?{
+ let (key,v,time)=row?;candidate[0].execute("INSERT INTO app_settings VALUES(?,?,?,?)",params![scope,key,v,time])?;
+ }
+    }
+
+    let _device = device_lock(&digest(format!("{space}\n{device}")))?;
+    let dir = g.directory(&s.path);
+    require(!present(&dir)?, CONFLICT)?;
+    fs::rename(g.directory(base), &dir)?;
+    let folder = Pin::new(&dir)?;
+    let identities = ROLES
+        .map(|role| file_id(&dir.join(format!("{role}.sqlite"))))
+        .into_iter()
+        .collect::<Result<_>>()?;
+    let db = database::connections(&dir, false)?;
+    for (i, c) in db.iter().enumerate() {
+        database::verify(c, i, &g)?
+    }
+    folder.sync()?;
+    replace(&s.path.join("reeflat.json"), &g.sealed(secrets.as_ref())?)?;
+    s.db = db;
+    s.g = g;
+    s._device = _device;
+    s.folder = folder;
+    s.identities = identities;
+    s.changed();
+    s.check()?;
+    drop(s);
+    root.prepare_sync_identity()?;
+    fs::remove_file(journal)?;
+    Ok(())
+}
