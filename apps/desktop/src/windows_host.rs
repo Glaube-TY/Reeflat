@@ -1,19 +1,13 @@
 use nsh_platform_windows::{AppOptions, AppView, Bundle, set_ui_sets};
-use reeflat_contract::account::AccountSummary;
-use reeflat_core::{
-    Space,
-    maintenance::Event,
-    plugin::{Approval, Package},
+use reeflat_contract::broker::Context;
+use reeflat_core::workspace::{
+    Error, Generation, Intent, Root, WorkspaceIndex,
+    catalog::{Host, Options},
 };
-use reeflat_desktop::issuer::AccountStore;
-use reeflat_sync::{Config, Engine};
+use reeflat_desktop::issuer::{AccountHttp, WindowsCredentials};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
-    },
+    sync::{Arc, atomic::Ordering, mpsc::sync_channel},
 };
 use windows::{
     Win32::{
@@ -33,6 +27,39 @@ const APP_CLASS: windows::core::PCWSTR = w!("ReeflatWorkbench");
 const TRAY_EVENT: u32 = WM_APP + 1;
 
 struct Tray(NOTIFYICONDATAW);
+static CLICK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const OPEN_REMINDER: u32 = WM_APP + 12;
+pub fn reminder(payload: &serde_json::Value) -> reeflat_core::workspace::Result<String> {
+    use windows::Win32::UI::Shell::{NIF_INFO, NIM_MODIFY};
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(PRIMARY.load(Ordering::Acquire) as *mut _),
+        uID: 1,
+        uFlags: NIF_INFO,
+        ..Default::default()
+    };
+    let title = if payload["showPreview"] == true {
+        payload["title"]["zh"].as_str().unwrap_or("Reeflat")
+    } else {
+        "Reeflat"
+    };
+    for (out, ch) in icon
+        .szInfoTitle
+        .iter_mut()
+        .take(63)
+        .zip(title.encode_utf16())
+    {
+        *out = ch
+    }
+    for (out, ch) in icon.szInfo.iter_mut().zip("有 1 条到期提醒".encode_utf16()) {
+        *out = ch
+    }
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) }.as_bool() {
+        return Ok("unavailable".into());
+    }
+    *CLICK.lock().unwrap() = payload["token"].as_str().map(str::to_owned);
+    Ok("accepted".into())
+}
 
 impl Tray {
     fn attach(parent: HWND) -> windows::core::Result<Self> {
@@ -62,15 +89,27 @@ impl Drop for Tray {
 
 const SHOW: u32 = WM_APP + 2;
 const HIDE: u32 = WM_APP + 3;
-const DESKTOP: u32 = WM_APP + 4;
+const EDIT: u32 = WM_APP + 4;
 const RESIZE: u32 = WM_APP + 5;
-const EXTENSION: u32 = WM_APP + 6;
-const RETIRE: u32 = WM_APP + 7;
+const SETTINGS: u32 = WM_APP + 6;
 const TASKBAR: u32 = WM_APP + 8;
 const SAFE: u32 = WM_APP + 9;
 const NORMAL: u32 = WM_APP + 10;
 static EXPLORER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRIMARY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn other_workbench() -> bool {
+    unsafe {
+        let mut after = None;
+        while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
+            if parent.0 as usize != PRIMARY.load(Ordering::Acquire) {
+                return true;
+            }
+            after = Some(parent);
+        }
+    }
+    false
+}
 
 fn notify(message: u32) {
     let parent = HWND(PRIMARY.load(Ordering::Acquire) as *mut _);
@@ -88,7 +127,13 @@ unsafe extern "system" fn window(
     let main = parent.0 as usize == PRIMARY.load(Ordering::Acquire);
     unsafe {
         match message {
+            TRAY_EVENT if lparam.0 as u32 == windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
+                notify(OPEN_REMINDER)
+            }
             TRAY_EVENT if lparam.0 as u32 == WM_LBUTTONUP => notify(SHOW),
+            TRAY_EVENT if lparam.0 as u32 == WM_RBUTTONUP => {
+                let _ = tray_menu(parent);
+            }
             WM_SIZE if main && wparam.0 == SIZE_MINIMIZED as usize => notify(HIDE),
             WM_SIZE if main => notify(RESIZE),
             WM_DPICHANGED if main && lparam.0 != 0 => {
@@ -113,35 +158,31 @@ unsafe extern "system" fn window(
     }
 }
 
-struct Startup(HWND);
-
-impl Startup {
-    fn open() -> windows::core::Result<Self> {
-        unsafe {
-            let splash = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("Reeflat    ·    正在打开空间"),
-                WS_POPUP | WS_VISIBLE,
-                100,
-                100,
-                300,
-                64,
-                None,
-                None,
-                None,
-                None,
+fn choose_directory() -> windows::core::Result<Option<PathBuf>> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    unsafe {
+        OleInitialize(None)?;
+        let selected = (|| {
+            let picker: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            picker.SetOptions(
+                picker.GetOptions()?
+                    | FOS_PICKFOLDERS
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR
+                    | FOS_DONTADDTORECENT,
             )?;
-            Ok(Self(splash))
-        }
-    }
-}
-
-impl Drop for Startup {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.0);
-        }
+            if picker.Show(None).is_err() {
+                return Ok(None);
+            }
+            let choice = picker.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            use std::os::windows::ffi::OsStringExt;
+            let directory = PathBuf::from(std::ffi::OsString::from_wide(choice.as_wide()));
+            CoTaskMemFree(Some(choice.0.cast()));
+            Ok(Some(directory))
+        })();
+        windows::Win32::System::Ole::OleUninitialize();
+        selected
     }
 }
 
@@ -176,93 +217,12 @@ fn create_workbench() -> windows::core::Result<HWND> {
 }
 
 use nsh_engine::HostCall;
-#[cfg(feature = "adapter-proof")]
-use nsh_engine::{Policy, parse_capabilities};
 use nsh_platform_windows::AssetBase;
-#[cfg(feature = "adapter-proof")]
-use nsh_platform_windows::Limits;
-use serde_json::{Map, Value};
 use std::{
     rc::Rc,
-    sync::{
-        Mutex,
-        mpsc::{Receiver, SyncSender, TrySendError},
-    },
-    time::{Duration, Instant},
+    sync::mpsc::{SyncSender, TrySendError},
 };
-use windows::{
-    Win32::{Graphics::Gdi::*, UI::HiDpi::*},
-    core::{HSTRING, PCWSTR},
-};
-
-fn desktop_surface(anchor: HWND) -> windows::core::Result<HWND> {
-    unsafe {
-        let mut top = None;
-        let shell = loop {
-            let next = FindWindowExW(None, top, None, None)?;
-            if let Ok(folder) = FindWindowExW(Some(next), None, w!("SHELLDLL_DefView"), None) {
-                let class = [w!("Progman"), w!("WorkerW")];
-                let mut name = [0u16; 64];
-                GetClassNameW(next, &mut name);
-                if class
-                    .iter()
-                    .any(|item| item.as_wide() == PCWSTR(name.as_ptr()).as_wide())
-                {
-                    break folder;
-                }
-            }
-            top = Some(next);
-        };
-        let panel = CreateWindowExW(
-            WS_EX_NOACTIVATE,
-            APP_CLASS,
-            w!("Reeflat panel"),
-            WS_CHILD | WS_CLIPCHILDREN,
-            0,
-            0,
-            1,
-            1,
-            Some(shell),
-            None,
-            Some(GetModuleHandleW(None)?.into()),
-            None,
-        )?;
-        position_panel(anchor, panel)?;
-        Ok(panel)
-    }
-}
-
-unsafe fn position_panel(anchor: HWND, panel: HWND) -> windows::core::Result<()> {
-    unsafe {
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(
-            MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        )
-        .ok()?;
-        let area = monitor.rcWork;
-        let scale = GetDpiForWindow(anchor) as i32;
-        let width = (480 * scale / 96).min(area.right - area.left);
-        let height = (740 * scale / 96).min(area.bottom - area.top);
-        let mut origin = windows::Win32::Foundation::POINT {
-            x: area.right - width,
-            y: area.top,
-        };
-        ScreenToClient(GetParent(panel)?, &mut origin).ok()?;
-        SetWindowPos(
-            panel,
-            Some(HWND_TOP),
-            origin.x,
-            origin.y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    }
-}
+use windows::{Win32::UI::HiDpi::*, core::HSTRING};
 
 struct Surface(Rc<AppView>);
 impl Drop for Surface {
@@ -276,386 +236,378 @@ impl Drop for Surface {
     }
 }
 
-struct Guest {
-    surface: Surface,
-    reply: Arc<Mutex<Option<HostCall>>>,
-    started: Instant,
+fn registry_text(
+    root: windows::Win32::System::Registry::HKEY,
+    path: &str,
+    name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    let mut value = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&value) as u32;
+    unsafe {
+        RegGetValueW(
+            root,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    let end = value.iter().position(|c| *c == 0)?;
+    String::from_utf16(&value[..end]).ok()
 }
-impl Drop for Guest {
-    fn drop(&mut self) {
-        if let Some(call) = self.reply.lock().unwrap().take() {
-            call.resolve("插件超时或异常".into());
-        }
+fn edition(exe: &std::path::Path, dev: bool) -> &'static str {
+    if dev {
+        return "development";
+    }
+    let directory = registry_text(
+        windows::Win32::System::Registry::HKEY_CURRENT_USER,
+        r"Software\Reeflat\Installer",
+        "Directory",
+    );
+    if directory.map(PathBuf::from).is_some_and(|dir| {
+        dir.is_absolute()
+            && dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+            && dir
+                .join("Reeflat.exe")
+                .as_os_str()
+                .eq_ignore_ascii_case(exe.as_os_str())
+    }) {
+        "installed"
+    } else {
+        "portable"
     }
 }
-
-struct Host {
+struct Window {
+    edition: &'static str,
+    logs: PathBuf,
     parent: HWND,
-    directory: PathBuf,
-    desktop: Option<HWND>,
     view: Option<Surface>,
-    guest: Option<Guest>,
-    session: Arc<Mutex<Map<String, Value>>>,
-    commands: SyncSender<HostCall>,
     requests: SyncSender<HostCall>,
-    space: Arc<Engine>,
-    account: AccountSummary,
-    safe: bool,
-    ready: Arc<AtomicBool>,
-    launched: Instant,
+    updater: Arc<crate::updates::Updates>,
+    update_requests: SyncSender<(&'static str, HostCall)>,
+    directory: PathBuf,
 }
-
-impl Host {
+impl Window {
     fn resize(&self) {
         let Some(view) = &self.view else { return };
         let mut rect = RECT::default();
         unsafe {
-            let root = self.desktop.unwrap_or(self.parent);
-            if GetClientRect(root, &mut rect).is_err() {
-                return;
-            }
-            let split = if let Some(guest) = &self.guest {
-                let _ = MoveWindow(
-                    guest.surface.0.hwnd(),
-                    0,
-                    rect.bottom - 128,
-                    rect.right,
-                    128,
-                    true,
-                );
-                128
-            } else {
-                0
-            };
-            let _ = MoveWindow(
-                view.0.hwnd(),
-                0,
-                0,
-                rect.right,
-                (rect.bottom - split).max(1),
-                true,
-            );
-        }
-    }
-
-    fn release(&mut self) {
-        reeflat_core::workspace::catalog::suspend(&self.directory, "desktop");
-        self.guest = None;
-        self.view = None;
-        self.ready.store(false, Ordering::Release);
-        if let Some(panel) = self.desktop.take() {
-            unsafe {
-                let _ = DestroyWindow(panel);
+            if GetClientRect(self.parent, &mut rect).is_ok() {
+                let _ = MoveWindow(view.0.hwnd(), 0, 0, rect.right, rect.bottom.max(1), true);
             }
         }
     }
-
-    fn mount(&mut self, desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
-        self.launched = Instant::now();
-        self.release();
-        if desktop {
-            match desktop_surface(self.parent) {
-                Ok(panel) => self.desktop = Some(panel),
-                Err(error) => eprintln!("Desktop surface unavailable: {error}"),
+    fn restore(&mut self, action: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if self.view.is_none() {
+            let assets = std::env::current_exe()?
+                .parent()
+                .ok_or("Executable directory")?
+                .join("assets");
+            let view = AppView::new(
+                Some(self.parent),
+                AppOptions {
+                    app_id: "app.reeflat.workbench".into(),
+                    title: "Reeflat".into(),
+                    asset_base: Some(AssetBase::Directory(assets)),
+                    data_dir: Some(self.directory.clone()),
+                    ..Default::default()
+                },
+            )?;
+            let channel = view.host();
+            channel.set_params(serde_json::Map::from_iter([(
+                "action".to_string(),
+                action.into(),
+            )]));
+            let queue = self.requests.clone();
+            channel.handle("command", move |call| enqueue(&queue, call));
+            let edition = self.edition;
+            let logs = self.logs.clone();
+            for &action in &crate::updates::ACTIONS {
+                let sender = self.update_requests.clone();
+                let updater = self.updater.clone();
+                channel.handle(action, move |call| {
+                    if action == "update.cancel"
+                        || action == "update.snapshot" && !updater.snapshot().is_null()
+                    {
+                        answer_update(&updater, action, call);
+                    } else if let Err(
+                        TrySendError::Full((_, call)) | TrySendError::Disconnected((_, call)),
+                    ) = sender.try_send((action, call))
+                    {
+                        call.reject("busy");
+                    }
+                });
             }
-        }
-        let embedded = self.desktop.is_some();
-        let root = self.desktop.unwrap_or(self.parent);
-        let assets = std::env::current_exe()?
-            .parent()
-            .ok_or("Executable directory")?
-            .join("assets");
-        let view = AppView::new(
-            Some(root),
-            AppOptions {
-                app_id: "app.reeflat.workbench".into(),
-                title: "Reeflat".into(),
-                asset_base: Some(AssetBase::Directory(assets)),
-                data_dir: Some(self.directory.join("view")),
-                ..Default::default()
-            },
-        )?;
-        let channel = view.host();
-        let mut params = self.session.lock().unwrap().clone();
-        params.insert("desktop".into(), Value::Bool(embedded));
-        params.insert("safe".into(), Value::Bool(self.safe));
-        params.insert("account".into(), serde_json::json!(self.account));
-        channel.set_params(params);
-        let saved = self.session.clone();
-        channel.handle("session", move |call| {
-            if let Some(value) = call.data().as_object() {
-                *saved.lock().unwrap() = value.clone();
-            }
-        });
-        let launched = self.launched;
-        self.ready = Arc::new(AtomicBool::new(false));
-        let ready = self.ready.clone();
-        channel.handle("ready", move |call| {
-            #[cfg(feature = "adapter-proof")]
-            if let Some(event) = call.data().as_str() {
-                if event == "peer" {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(950));
-                        call.resolve(
-                            format!("\n## 预览 {}", launched.elapsed().as_millis()).into(),
-                        );
-                    });
-                    return;
-                }
-                if event == "isolate" {
-                    std::thread::spawn(move || {
-                        call.resolve(reeflat_runner::verify_isolation().into())
-                    });
-                    return;
-                }
-                if let Some(metric) = event
-                    .strip_prefix("proof:")
-                    .filter(|value| value.len() <= 128)
-                {
-                    println!("proof {} {metric}", launched.elapsed().as_millis());
-                    return;
-                }
-            }
-            if !ready.swap(true, Ordering::AcqRel) {
-                println!(
-                    "ready {} {} {}",
-                    launched.elapsed().as_millis(),
-                    embedded,
-                    call.data()
+            let updater = self.updater.clone();
+            channel.handle("application.diagnostics",move|call|{
+                let system=registry_text(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,r"SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber").filter(|s|s.len()<=6 && s.bytes().all(|c|c.is_ascii_digit())).unwrap_or_default();
+                let response=serde_json::json!({"ok":true,"result":{"version":reeflat_contract::APP_VERSION,"system":system,"edition":edition,"network":updater.snapshot()["diagnostic"]}});
+                call.resolve(response.to_string().into());
+            });
+            channel.handle("update.logs", move |call| {
+                let text = reeflat_core::update::diagnostics::journal(
+                    &logs,
+                    reeflat_contract::now_ms(),
+                    None,
+                )
+                .unwrap_or_default();
+                call.resolve(
+                    serde_json::json!({"ok":true,"result":{"text":text}})
+                        .to_string()
+                        .into(),
                 );
-            }
-        });
-        let requests = self.requests.clone();
-        channel.handle("reading", move |call| enqueue(&requests, call));
-        channel.handle("desktop", move |_| notify(DESKTOP));
-        let commands = self.commands.clone();
-        channel.handle("extension", move |call| {
-            if call.data().as_str() == Some("close") {
-                notify(RETIRE);
-                return;
-            }
-            enqueue(&commands, call);
-            notify(EXTENSION);
-        });
-        let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
-            .with_capabilities_json(Some(include_str!("../../ui/dist/native/capabilities.json")))?;
-        view.load(bundle.into());
-        self.view = Some(Surface(view));
-        self.resize();
+            });
+            channel.handle("ready", move |call| call.resolve(true.into()));
+            let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
+                .with_capabilities_json(Some(include_str!(
+                    "../../ui/dist/native/capabilities.json"
+                )))?;
+            view.load(bundle.into());
+            self.view = Some(Surface(view));
+            self.resize();
+        }
         unsafe {
-            let _ = ShowWindow(self.parent, if embedded { SW_HIDE } else { SW_RESTORE });
-            if !embedded {
-                let _ = SetForegroundWindow(self.parent);
-            }
+            let _ = ShowWindow(self.parent, SW_RESTORE);
+            let _ = SetForegroundWindow(self.parent);
             let _ = ShowWindow(self.view.as_ref().unwrap().0.hwnd(), SW_SHOW);
         }
         Ok(())
     }
-
-    fn extension(&mut self, call: HostCall) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.space.ready() {
-            call.reject("Synchronizing");
-            return Ok(());
-        }
-        self.guest = None;
-        #[cfg(feature = "adapter-proof")]
-        if call.data().as_str() == Some("text-tools") && !self.safe {
-            return self.attach(
-                call,
-                include_str!("../../ui/dist/guest/bundle.js").to_owned(),
-            );
-        }
-        let packet = call.data().as_str().ok_or("Expected a request frame")?;
-        match reeflat_core::workspace::catalog::exchange(
-            &self.directory,
-            "desktop",
-            packet.as_bytes(),
-        ) {
-            Ok(reply) => call.resolve(reply.to_string().into()),
-            Err(error) => call.reject(error.0),
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "adapter-proof")]
-    fn attach(&mut self, call: HostCall, source: String) -> Result<(), Box<dyn std::error::Error>> {
-        let caps = parse_capabilities(r#"{"host":["result"]}"#)?;
-        let bundle = Bundle::source(source).with_policy(Policy {
-            harden: true,
-            declared: Some(caps.clone()),
-            granted: Some(caps),
-        });
-        let view = AppView::new(
-            Some(self.desktop.unwrap_or(self.parent)),
-            AppOptions {
-                app_id: "app.reeflat.guest".into(),
-                data_dir: Some(self.directory.join("guest")),
-                limits: Limits {
-                    memory_bytes: 24 << 20,
-                    stack_bytes: 512 << 10,
-                    load_budget: Duration::from_millis(450),
-                    call_budget: Duration::from_millis(120),
-                    max_nodes: 1500,
-                    max_canvas_ops: 4096,
-                    max_op_values: 65536,
-                },
-                ..Default::default()
-            },
-        )?;
-
-        let reply = Arc::new(Mutex::new(Some(call)));
-        let receipt = reply.clone();
-        view.host().handle("result", move |result| {
-            if let Some(text) = result.data().as_str().filter(|value| value.len() <= 256)
-                && let Some(request) = receipt.lock().unwrap().take()
-            {
-                println!("guest answered");
-                request.resolve(text.into());
-            }
-        });
-        let started = Instant::now();
-        view.load(bundle.into());
-        unsafe {
-            let _ = ShowWindow(view.hwnd(), SW_SHOW);
-        }
-        self.guest = Some(Guest {
-            surface: Surface(view),
-            reply,
-            started,
-        });
-        self.resize();
-        Ok(())
-    }
-
-    fn tick(&mut self) {
-        if let Some(guest) = &self.guest
-            && guest.started.elapsed() >= Duration::from_millis(950)
-            && guest.reply.lock().unwrap().is_some()
-        {
-            println!("guest expired");
-            self.guest = None;
-            self.resize();
-        }
+}
+fn answer_update(updater: &crate::updates::Updates, action: &str, call: HostCall) {
+    let Some(input) = call.data().as_str().and_then(|raw| {
+        (raw.len() <= 4096)
+            .then(|| reeflat_contract::wire::decode_value(raw.as_bytes()).ok())
+            .flatten()
+    }) else {
+        call.reject("invalid_argument");
+        return;
+    };
+    let result = match updater.dispatch(action, &input) {
+        Ok(state) => serde_json::json!({"ok":true,"result":state}),
+        Err(code) => serde_json::json!({"ok":false,"code":code}),
+    };
+    let installing = action == "update.install" && result["result"]["phase"] == "handoff";
+    call.resolve(result.to_string().into());
+    if installing {
+        notify(WM_CLOSE)
     }
 }
-
 fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     if let Err(TrySendError::Full(call) | TrySendError::Disconnected(call)) = queue.try_send(call) {
         call.reject("Busy");
     }
 }
 
-fn maintenance(
-    engine: &Engine,
-    command: &str,
-    directory: &std::path::Path,
-    account: AccountSummary,
-) -> Result<Value, reeflat_contract::Fault> {
-    if !engine.ready() {
-        return Err(reeflat_contract::Fault::Busy);
-    }
-    let space = engine.lock()?;
-    match command {
-        "diagnostics" => {
-            let filename = format!("diagnostics-{}.json", reeflat_contract::ordered_id()?);
-            space.export_diagnostics(&directory.join(&filename), account)?;
-            println!("diagnostics exported");
-            Ok(Value::String(filename))
-        }
-        "restart-safe" | "restart-normal" => {
-            notify(if command == "restart-safe" {
-                SAFE
-            } else {
-                NORMAL
-            });
-            Ok(Value::Bool(true))
-        }
-        theme if theme.starts_with("theme:") => {
-            let Some(folder) = std::env::var_os("REEFLAT_THEME") else {
-                return Ok(Value::Null);
-            };
-            let approval = Approval::Confirm(&theme[6..]);
-            match space.theme(std::path::Path::new(&folder), approval)? {
-                Package::Trusted(theme) => Ok(serde_json::json!({"accent":theme.accent})),
-                Package::Pending(fingerprint) => Ok(serde_json::json!({"fingerprint":fingerprint})),
+fn tray_menu(parent: HWND) -> windows::core::Result<()> {
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            for (id, label) in [
+                (1, w!("恢复 Reeflat")),
+                (2, w!("编辑工作台界面")),
+                (3, w!("工作台设置")),
+                (4, w!("退出 Reeflat")),
+            ] {
+                AppendMenuW(menu, MF_STRING, id, label)?
             }
-        }
-        _ => Err(reeflat_contract::Fault::Invalid),
+            let mut point = windows::Win32::Foundation::POINT::default();
+            GetCursorPos(&mut point)?;
+            let _ = SetForegroundWindow(parent);
+            match TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                None,
+                parent,
+                None,
+            )
+            .0
+            {
+                1 => notify(SHOW),
+                2 => notify(EDIT),
+                3 => notify(SETTINGS),
+                4 => notify(WM_CLOSE),
+                _ => {}
+            }
+            Ok(())
+        })();
+        DestroyMenu(menu)?;
+        result
     }
 }
-
-fn serve(
-    space: Arc<Engine>,
-    requests: Receiver<HostCall>,
-    directory: PathBuf,
-    account: AccountSummary,
-) {
-    for call in requests {
-        let Some(message) = call.data().as_str().filter(|message| message.len() <= 4096) else {
-            call.reject("Invalid request");
-            continue;
-        };
-        let result = if let Some(command) = message.strip_prefix("maintenance:") {
-            match maintenance(&space, command, &directory, account) {
-                Ok(value) => value.to_string(),
-                Err(_) => {
-                    call.reject("Maintenance unavailable");
-                    continue;
-                }
-            }
-        } else {
-            space.dispatch(message)
-        };
-        call.resolve(result.into());
+fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
+    if !path.is_absolute() || path.join("manifest.json").try_exists()? {
+        return Err(Error("incompatible_root"));
     }
+    if !path.join("database/format-workspace-1").is_file() {
+        return Err(Error("unsupported_format"));
+    }
+    let manifest = path.join("reeflat.json");
+    let metadata = manifest.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Err(Error("incompatible_root"));
+    }
+    Generation::decode(&std::fs::read(manifest)?, &WindowsCredentials)?;
+    Ok(())
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = PathBuf::from(std::env::var_os("REEFLAT_SPACE").ok_or("Set REEFLAT_SPACE")?);
-    let probe = std::env::args().any(|arg| arg == "--smoke");
+    let exe = std::env::current_exe()?;
+    let dev = exe
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ReeflatDev"));
+    let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("profile")?).join(if dev {
+        "ReeflatDev"
+    } else {
+        "Reeflat"
+    });
+    let mut arguments = std::env::args_os().skip(1);
+    let mut explicit = None;
+    let mut choose = false;
+    while let Some(arg) = arguments.next() {
+        if arg == "--workspace" {
+            explicit = arguments.next().map(PathBuf::from)
+        }
+        if arg == "--choose-workspace" {
+            choose = true
+        }
+    }
+    let selected = if dev {
+        explicit.or_else(|| std::env::var_os("REEFLAT_SPACE").map(PathBuf::from))
+    } else if choose {
+        choose_directory()?
+    } else {
+        let selected = explicit
+            .or_else(|| std::env::var_os("REEFLAT_SPACE").map(PathBuf::from))
+            .or_else(|| {
+                if !profile.join("workspaces.sqlite").is_file() {
+                    return None;
+                }
+                WorkspaceIndex::open(&profile)
+                    .ok()?
+                    .list()
+                    .ok()?
+                    .into_iter()
+                    .find(|entry| !entry.recovery)
+                    .map(|entry| entry.path)
+            });
+        if selected.is_some() {
+            selected
+        } else {
+            choose_directory()?
+        }
+    };
+    let Some(directory) = selected else {
+        println!("admission directory_confirmation_required");
+        return Ok(());
+    };
+    if let Err(reason) = admission(&directory) {
+        println!("admission {} {}", reason.0, reason.workspace_code());
+        return Ok(());
+    }
+    std::fs::create_dir_all(&profile)?;
+    let safe = std::env::args_os().any(|a| a == "--safe-mode");
+    if crate::supervisor::dispatch(&directory, &profile, safe)? {
+        return Ok(());
+    }
+    crate::supervisor::report("index");
+    let index = WorkspaceIndex::open(&profile).map_err(|e| e.0)?;
+    let expected = index
+        .expected_id(&directory)
+        .map_err(|e| e.0)?
+        .unwrap_or_default();
+    crate::supervisor::report("space");
+    let opened = Root::open(
+        &directory,
+        Intent::Resume {
+            expected: &expected,
+        },
+        Arc::new(WindowsCredentials),
+    );
+    let identity = HSTRING::from(format!(
+        "Reeflat.{}.{}",
+        dev,
+        directory.canonicalize()?.display()
+    ));
+    let root = match opened {
+        Ok(root) => Arc::new(root),
+        Err(reason) => {
+            if reason.0 == "root_in_use" {
+                unsafe {
+                    let mut after = None;
+                    while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
+                        if !GetPropW(parent, &identity).is_invalid() {
+                            PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
+                            println!("activation forwarded");
+                            return Ok(());
+                        }
+                        after = Some(parent);
+                    }
+                }
+            }
+            println!("admission {}", reason.workspace_code());
+            return Ok(());
+        }
+    };
+    let generation = root.generation();
+    index
+        .remember(&directory, &generation.space_id)
+        .map_err(|e| e.0)?;
+    crate::supervisor::report("kernel");
+    let edition = edition(&exe, dev);
+    let updater = Arc::new(crate::updates::Updates::new(
+        profile.clone(),
+        edition,
+        Arc::downgrade(&root),
+    ));
+    let updates = profile.join("logs");
+    let mut boot = reeflat_core::update::handoff::Boot::read(
+        &updates,
+        reeflat_contract::APP_VERSION,
+        reeflat_contract::now_ms(),
+        edition,
+    );
+    let platform = Arc::new(crate::system::Windows::default());
+    let options = Options {
+        settings: profile.clone(),
+        installation: reeflat_core::workspace::ApplicationSettings::open(&profile)
+            .and_then(|settings| settings.installation())
+            .map_err(|error| error.0)?,
+        backend: "windows".into(),
+        frontend: "desktop".into(),
+        capabilities: crate::system::OPERATIONS
+            .iter()
+            .map(|op| (*op).into())
+            .collect(),
+        platform: Some(platform),
+        force_safe: safe,
+    };
+    let host = Host::with_account(
+        root,
+        options,
+        vec![],
+        Some(Arc::new(AccountHttp::default())),
+    )
+    .map_err(|e| e.0)?;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
-    let opened = Space::open(&directory);
-    let identity = HSTRING::from(format!("Reeflat.{}", directory.canonicalize()?.display()));
-    if opened.is_err() {
-        unsafe {
-            let mut after = None;
-            while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
-                if !GetPropW(parent, &identity).is_invalid() {
-                    PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
-                    println!("activation forwarded");
-                    return Ok(());
-                }
-                after = Some(parent);
-            }
-        }
-    }
-    let opened = opened?;
-    let store = AccountStore::for_space(&opened.manifest().space_id);
-    if std::env::args().any(|arg| arg == "--account-login") {
-        use std::io::Read;
-        let login = serde_json::from_reader(std::io::stdin().lock().take(8192))
-            .map_err(|_| "Invalid login input")?;
-        store?.login(login)?;
+    let commands = crate::supervisor::commands();
+    if !crate::supervisor::await_startup(&host, &commands)? {
+        host.close();
         return Ok(());
     }
-    if std::env::args().any(|arg| arg == "--refresh-account-keys") {
-        store?.refresh_keys()?;
-        return Ok(());
-    }
-    let account = store.map(|value| value.summary()).unwrap_or_default();
-    let mode = std::env::args().find_map(|arg| match arg.as_str() {
-        "--safe-mode" => Some(true),
-        "--normal-mode" => Some(false),
-        _ => None,
-    });
-    let safe = opened.begin_boot(mode)?;
-    let _ = opened.record_event(Event::Startup, account);
-    println!("safe-mode={safe}");
-    let space = Engine::start(opened, Config::environment()?)?;
-    let startup = Startup::open()?;
+    crate::supervisor::report("appearance");
     set_ui_sets(vec![nsh_base::registry()]);
     let parent = create_workbench()?;
     PRIMARY.store(parent.0 as usize, Ordering::Release);
@@ -669,121 +621,124 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Release,
         );
-        SetTimer(Some(parent), 2, 200, None);
     }
     let mut tray = Tray::attach(parent).ok();
-    let (sender, requests) = sync_channel(8);
-    let active = space.clone();
-    let root = directory.clone();
-    let worker = std::thread::spawn(move || serve(active, requests, root, account));
-    let (commands, events) = sync_channel(1);
-    let mut host = Host {
-        parent,
-        directory,
-        space,
-        safe,
-        account,
-        view: None,
-        desktop: None,
-        guest: None,
-        requests: sender,
-        commands,
-        session: Default::default(),
-        ready: Default::default(),
-        launched: Instant::now(),
-    };
-    host.mount(false)?;
-    drop(startup);
-    let mut last_job = Instant::now();
-    let mut restart = None;
-    unsafe {
-        if probe {
-            SetTimer(Some(parent), 1, 3500, None);
+    let (sender, requests) = sync_channel::<HostCall>(8);
+    let service = host.clone();
+    let worker = std::thread::spawn(move || {
+        let ctx = Context::default();
+
+        for request in requests {
+            if let Some(packet) = request.data().as_str() {
+                let receipt = service.api().handle_frame(&ctx, packet.as_bytes());
+                request.resolve(serde_json::json!(receipt).to_string().into())
+            } else {
+                request.reject("invalid_argument")
+            }
         }
+    });
+    let http = reeflat_sync::listen_local(host.clone());
+    let (update_requests, pending) = sync_channel::<(&'static str, HostCall)>(1);
+    let controller = updater.clone();
+    let transfer = std::thread::spawn(move || {
+        for (action, call) in pending {
+            answer_update(&controller, action, call);
+        }
+    });
+    let mut window = Window {
+        updater: updater.clone(),
+        update_requests,
+        edition,
+        logs: updates.clone(),
+        parent,
+        view: None,
+        requests: sender,
+        directory: profile.join("view").join(&generation.space_id),
+    };
+    window.restore("restore")?;
+    boot.finish(
+        &updates,
+        reeflat_contract::APP_VERSION,
+        if safe { "safe_mode_manual" } else { "verified" },
+        reeflat_contract::now_ms(),
+        edition,
+    );
+    crate::supervisor::report("ready");
+    if crate::supervisor::guarded() {
+        unsafe { SetTimer(Some(parent), 1, 1000, None) };
+    }
+    let restart = unsafe {
         let mut message = MSG::default();
         loop {
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => return Err(windows::core::Error::from_thread().into()),
-                0 => break,
+                0 => break None,
                 _ => {}
             }
             if message.hwnd == parent {
                 match message.message {
+                    WM_TIMER if message.wParam.0 == 1 && crate::supervisor::guarded() => {
+                        crate::supervisor::report("pulse");
+                        if let Ok(line) = commands.try_recv() {
+                            match line.as_str() {
+                                "safe" => break Some("--safe-mode"),
+                                "restart" => break Some("--normal-mode"),
+                                "close" => break None,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    RESIZE => {
+                        window.resize();
+                        continue;
+                    }
+                    OPEN_REMINDER => {
+                        if let Some(token) = CLICK.lock().unwrap().take() {
+                            let response = reeflat_sync::public::call(
+                                &host.api(),
+                                &Context::default(),
+                                "platform.notifications.open",
+                                &serde_json::json!({"token":token}),
+                            );
+                            if response["ok"] == true {
+                                window.view = None;
+                                window.restore(&response["result"].to_string())?
+                            }
+                        }
+                        continue;
+                    }
+                    SHOW | EDIT | SETTINGS => {
+                        if message.message != SHOW {
+                            window.view = None;
+                        }
+                        window.restore(match message.message {
+                            EDIT => "edit",
+                            SETTINGS => "settings",
+                            _ => "restore",
+                        })?;
+                        continue;
+                    }
+                    HIDE if tray.is_some() => {
+                        let _ = ShowWindow(parent, SW_HIDE);
+                        window.view = None;
+                        host.suspend_views();
+                        continue;
+                    }
+                    TASKBAR => {
+                        drop(tray.take());
+                        tray = Tray::attach(parent).ok();
+                        if tray.is_none() {
+                            window.restore("restore")?
+                        }
+                        continue;
+                    }
                     SAFE | NORMAL => {
-                        restart = Some(if message.message == SAFE {
+                        break Some(if message.message == SAFE {
                             "--safe-mode"
                         } else {
                             "--normal-mode"
                         });
-                        DestroyWindow(parent)?;
-                        continue;
-                    }
-                    SHOW => {
-                        if host.view.is_none() || host.desktop.is_some() {
-                            host.mount(false)?;
-                        }
-                        let _ = ShowWindow(parent, SW_RESTORE);
-                        let _ = SetForegroundWindow(parent);
-                        continue;
-                    }
-                    HIDE if tray.is_some() && host.desktop.is_none() => {
-                        let _ = ShowWindow(parent, SW_HIDE);
-                        host.release();
-                        println!("tray released");
-                        continue;
-                    }
-                    DESKTOP => {
-                        host.mount(host.desktop.is_none())?;
-                        continue;
-                    }
-                    RESIZE => {
-                        if let Some(panel) = host.desktop {
-                            let _ = position_panel(parent, panel);
-                        }
-                        host.resize();
-                        continue;
-                    }
-                    EXTENSION => {
-                        if let Ok(call) = events.try_recv()
-                            && host.view.is_some()
-                            && let Err(error) = host.extension(call)
-                        {
-                            eprintln!("Guest failed: {error}");
-                        }
-                        continue;
-                    }
-                    RETIRE => {
-                        host.guest = None;
-                        host.resize();
-                        continue;
-                    }
-                    TASKBAR => {
-                        tray = None;
-                        drop(tray);
-                        tray = Tray::attach(parent).ok();
-                        if host.desktop.is_some() {
-                            host.mount(true)?;
-                        }
-                        if tray.is_none() && host.view.is_none() {
-                            host.mount(false)?;
-                        }
-                        continue;
-                    }
-                    WM_TIMER if probe && message.wParam.0 == 1 => {
-                        DestroyWindow(parent)?;
-                        continue;
-                    }
-                    WM_TIMER if message.wParam.0 == 2 => {
-                        host.tick();
-                        if host.view.is_none()
-                            && host.space.ready()
-                            && last_job.elapsed() >= Duration::from_secs(5)
-                        {
-                            let result = host.space.lock().unwrap().plugin_summary();
-                            println!("headless aggregate {}", result.is_ok());
-                            last_job = Instant::now();
-                        }
-                        continue;
                     }
                     _ => {}
                 }
@@ -791,24 +746,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-    }
-    if probe && !host.ready.load(Ordering::Acquire) {
-        return Err("View not ready".into());
-    }
-    host.release();
-    host.space.shutdown();
-    let engine = host.space.clone();
+    };
+    crate::supervisor::report("saving");
+    drop(tray);
+    drop(window);
+    http.shutdown();
+    transfer.join().map_err(|_| "transfer failed")?;
+    worker.join().map_err(|_| "worker failed")?;
+    host.close();
     drop(host);
-    worker.join().map_err(|_| "Worker failed")?;
-    {
-        let space = engine.lock()?;
-        let _ = space.record_event(Event::Shutdown, account);
-        space.clean_exit()?;
-    }
-    drop(engine);
-    if let Some(mode) = restart {
-        std::process::Command::new(std::env::current_exe()?)
+    updater.finish()?;
+    if crate::supervisor::guarded() {
+        crate::supervisor::report(match restart {
+            Some("--safe-mode") => "safe",
+            Some(_) => "restart",
+            None => "close",
+        });
+    } else if let Some(mode) = restart {
+        std::process::Command::new(exe)
             .arg(mode)
+            .env("REEFLAT_SPACE", directory)
             .spawn()?;
     }
     Ok(())

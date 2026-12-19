@@ -522,6 +522,48 @@ fn sync_directory_and_modes() -> Result<()> {
         h.startup_action(&ready.instance, &ready.space_context, "stale", "skip")
             .is_err()
     );
+    {
+        let mut gate = h.startup.lock().unwrap();
+        gate.begin(false, reeflat_contract::now_ms() as i64);
+        assert!(
+            gate.finish(reeflat_contract::now_ms() as i64, true, false)
+                .is_err()
+        );
+    }
+    let retry = h.startup_action(
+        &ready.instance,
+        &ready.space_context,
+        &ready.attempt,
+        "retry",
+    )?;
+    assert_ne!(retry.attempt, ready.attempt);
+    {
+        let mut gate = h.startup.lock().unwrap();
+        gate.begin(false, reeflat_contract::now_ms() as i64);
+        assert!(
+            gate.finish(reeflat_contract::now_ms() as i64, true, false)
+                .is_err()
+        );
+    }
+    assert!(
+        h.startup_action(
+            &ready.instance,
+            &ready.space_context,
+            &ready.attempt,
+            "local"
+        )
+        .is_err()
+    );
+    let local = h.startup_action(
+        &retry.instance,
+        &retry.space_context,
+        &retry.attempt,
+        "local",
+    )?;
+    assert_eq!(
+        (local.stage.as_str(), local.upstream.as_str()),
+        ("ready", "deferred")
+    );
     assert_eq!(read("sync.status.read")["protocol"], 1);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
     assert_eq!(read("sync.relay.mode-review")["mode"], "none");

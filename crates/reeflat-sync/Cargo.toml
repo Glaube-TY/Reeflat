@@ -10,7 +10,19 @@ reeflat-contract.workspace = true
 reeflat-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ureq = { version = "3", default-features = false }
+ring = "0.17"
+getrandom = "0.4"
+axum = "0.8"
+tokio = {version="1",features=["rt-multi-thread","macros","time","net","sync"]}
+tokio-stream = {version="0.1",features=["sync"]}
+url = "2"
+percent-encoding = "2"
+
+tokio-rustls = {version="0.26", default-features=false, features=["ring","tls12"]}
+
+[target.'cfg(windows)'.dependencies]
+windows = {version="0.62",features=["Win32_Security_Cryptography"]}
 
 [dev-dependencies]
 tempfile.workspace = true
+tower = { version="0.5",features=["util"] }

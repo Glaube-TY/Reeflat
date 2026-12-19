@@ -1,6 +1,7 @@
 use super::*;
 mod files;
 mod mutations;
+pub(in crate::workspace) use mutations::apply_replica;
 mod scoped;
 
 use files::*;

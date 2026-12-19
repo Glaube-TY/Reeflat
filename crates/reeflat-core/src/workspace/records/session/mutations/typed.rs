@@ -217,6 +217,12 @@ impl Root {
         let mut s = self.inner.lock().unwrap();
         s.check()?;
         let db = s.db[1].unchecked_transaction()?;
+        Self::install_plans(&db, module, plans)?;
+        db.commit()?;
+        s.changed();
+        Ok(())
+    }
+    pub(super) fn install_plans(db: &Connection, module: &str, plans: Map<Value>) -> Result<()> {
         for (key, plan) in plans {
             let stored = if plan.get("reference").is_some() {
                 json!({"key":key,"reference":plan["reference"]})
@@ -235,7 +241,7 @@ impl Root {
                 require(raw == old, INVALID_SCHEMA)?;
                 continue;
             }
-            declare(&db, module, &key, &plan["fields"], true)?;
+            declare(db, module, &key, &plan["fields"], true)?;
             db.execute(
                 "UPDATE record_collections SET declaration=? WHERE plugin_key=? AND type_key=?",
                 params![raw, module, key],
@@ -245,15 +251,13 @@ impl Root {
             "INSERT INTO domain_query_states VALUES(?,?,0) ON CONFLICT(domain_key) DO NOTHING",
             params![module, id()?],
         )?;
-        db.commit()?;
-        s.changed();
         Ok(())
     }
 }
 pub(super) fn field_kind(spec: &Value) -> Result<Kind> {
     kind(spec)
 }
-fn fact(spec: &Value, value: &Value) -> Result<Fact> {
+pub(super) fn fact(spec: &Value, value: &Value) -> Result<Fact> {
     if value.is_null() {
         require(spec["nullable"] == true, ARG)?;
         return Ok(Fact {
@@ -335,7 +339,8 @@ impl Session<'_> {
         Ok(changed)
     }
     pub(super) fn constraints(
-        &self,
+        module: &str,
+        authority: Option<&dyn Authority>,
         db: &Connection,
         plan: &Value,
         row: &Stored,
@@ -350,7 +355,7 @@ impl Session<'_> {
         )?;
         let mut values = json!({});
         for (name, spec) in plan["fields"].as_object().ok_or(BAD)? {
-            let uuid = field(&self.module, key, name);
+            let uuid = field(module, key, name);
             let value = row
                 .cells
                 .get(&uuid)
@@ -366,10 +371,10 @@ impl Session<'_> {
                 && !value.is_null()
             {
                 let id = value.as_str().ok_or(ARG)?;
-                require(db.prepare("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,self.module,target,row.revision==0&&plan.get("reference").is_some()])?,CONFLICT)?;
+                require(db.prepare("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,module,target,row.revision==0&&plan.get("reference").is_some()])?,CONFLICT)?;
                 db.execute(
                     "INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)",
-                    params![self.module, key, entity, name, target, id],
+                    params![module, key, entity, name, target, id],
                 )?;
             }
             values[name] = match kind(spec)? {
@@ -387,12 +392,12 @@ impl Session<'_> {
         }
         if let Some(spec) = plan.get("reference") {
             require(
-                values["targetDomainKey"] == self.module
+                values["targetDomainKey"] == module
                     && values["targetKind"] == spec["targetKind"]
                     && values["targetEntityTypeKey"] == spec["targetType"]
                     && values["relationTypeKey"] == spec["relationType"]
                     && is_id(string(&values, "sourceId"))
-                    && self.authority.reference(
+                    && authority.ok_or(DENY)?.reference(
                         string(spec, "sourceIntent"),
                         &values,
                         row.revision == 0,
@@ -416,7 +421,7 @@ impl Session<'_> {
                     require(
                         db.execute(
                             "INSERT OR IGNORE INTO plugin_unique_keys VALUES(?,?,?,?,?)",
-                            params![self.module, key, entity, index, canonical(&json!(tuple))?],
+                            params![module, key, entity, index, canonical(&json!(tuple))?],
                         )? == 1,
                         CONFLICT,
                     )?

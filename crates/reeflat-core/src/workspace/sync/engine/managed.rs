@@ -11,7 +11,16 @@ fn row_change(
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    let current = read_entity(db, "platform", kind, key)?;
+    capture(db, ("platform", kind, key), row, clock, blobs)
+}
+fn capture(
+    db: &Connection,
+    (domain, kind, key): (&str, &str, &str),
+    row: Value,
+    clock: (Sequence, u16),
+    blobs: Vec<Blob>,
+) -> Result<Change> {
+    let current = read_entity(db, domain, kind, key)?;
     let revision: Sequence = serde_json::from_value(current["revision"].clone())?;
     let mut fields = BTreeMap::new();
     for (field, value) in row.as_object().ok_or(BAD)? {
@@ -34,7 +43,7 @@ fn row_change(
     }
     Ok(Change {
         patch: None,
-        domain: "platform".into(),
+        domain: domain.into(),
         kind: kind.into(),
         entity_id: key.into(),
         op: "upsert".into(),
@@ -59,6 +68,62 @@ impl Root {
         if let Some(raw) = existing {
             return Ok(serde_json::from_slice(&raw)?);
         }
+        let changes = s.file_changes(request)?;
+        drop(s);
+        self.enqueue(epoch, generation, request, changes)
+    }
+}
+impl Stores {
+    pub(in crate::workspace) fn record_changes(
+        &self,
+        owner: &str,
+        command: &Value,
+        row: Value,
+    ) -> Result<Vec<Change>> {
+        let db = &self.db[1];
+        let entity = text(command, "entityId");
+        let kind = text(command, "typeKey");
+        let clock = (Sequence(elapsed().as_millis() as i64), 0);
+        let mut record = capture(db, (owner, kind, entity), row, clock, vec![])?;
+        match text(command, "operation") {
+            "delete" => {
+                record.fields.clear();
+                record.op = "delete".into();
+                record.clock = Some(clock);
+            }
+            "restore" => record.op = "restore".into(),
+            "check" => record.fields.clear(),
+            "patch" => {
+                let fields = command["values"]
+                    .as_object()
+                    .ok_or(INVALID)?
+                    .keys()
+                    .collect::<BTreeSet<_>>();
+                record.patch = Some(json!({"readHeads":command["readHeads"],"fields":fields}));
+            }
+            _ => {}
+        }
+        let mut result = vec![record];
+        if command["operation"] == "create" {
+            result.push(row_change(db,"entity-ownership",entity,json!({"entityId":entity,"dataClass":"module","ownerDomainKey":owner,"entityTypeKey":kind,"deletedAt":null,"purgedAt":null}),clock,vec![])?);
+        }
+        Ok(result)
+    }
+    pub(in crate::workspace) fn queue_file(&self, request: &str) -> Result<()> {
+        if let Some((epoch, generation)) = self.publication()? {
+            self.signed_batch(
+                &epoch,
+                &generation,
+                request,
+                self.file_changes(request)?,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+    fn file_changes(&self, request: &str) -> Result<Vec<Change>> {
+        let s = self;
+        let db = &s.db[1];
         let mut stmt=db.prepare("SELECT f.file_id,f.module_key,f.file_extension,f.logical_path,f.created_at,f.updated_at,f.deleted_at,v.revision,v.created_at,v.version_id,v.previous_version_id,v.request_digest,v.expected_state,v.content_deleted,o.object_id,o.content_hash,o.relative_path,o.size,o.mime,o.created_at,o.updated_at,o.deleted_at FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id AND f.revision=v.revision JOIN file_objects o USING(object_id) WHERE v.request_id=?")?;
         let mut rows = stmt.query([request])?;
         let row = rows.next()?.ok_or(MISSING)?;
@@ -109,9 +174,8 @@ impl Root {
         ];
         drop(rows);
         drop(stmt);
-        drop(s);
-        self.store_sync_object(&b, source)?;
-        self.enqueue(epoch, generation, request, changes)
+        import_object(&s.path, &b, source)?;
+        Ok(changes)
     }
 }
 fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
@@ -127,6 +191,14 @@ fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     Ok(row)
 }
 pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit) -> Result<()> {
+    for change in unit.changes.iter().filter(|c| c.domain != "platform") {
+        let state = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
+        if state["fields"].get("reeflatCollectionSchema").is_some()
+            && state["conflicts"] == json!([])
+        {
+            records::apply_replica(db, &change.domain, &change.kind, &change.entity_id, &state)?;
+        }
+    }
     for c in unit
         .changes
         .iter()

@@ -47,6 +47,12 @@ impl Root {
     pub(super) fn signing_identity(&self) -> Result<SigningKey> {
         let s = self.inner.lock().unwrap();
         s.check()?;
+        s.sync_key()
+    }
+}
+impl Stores {
+    pub(super) fn sync_key(&self) -> Result<SigningKey> {
+        let s = self;
         let (public,kind,sealed):(Vec<u8>,String,Vec<u8>)=s.db[0].query_row("SELECT signing_public_key,signing_protector,signing_secret FROM local_device_identity WHERE singleton_key='local'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         require(kind == s.secrets.kind(), DENY)?;
         let scope = format!(

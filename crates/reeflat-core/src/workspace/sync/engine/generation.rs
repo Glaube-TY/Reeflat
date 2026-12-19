@@ -37,7 +37,16 @@ fn objects(e: &Entry) -> impl Iterator<Item = &Blob> {
         .flat_map(|c| &c.blobs)
 }
 impl SyncHub {
-    pub fn cold_pack(&self, token: &str, ms: i64, dst: impl Write) -> Result<ColdCut> {
+    pub fn cold_pack(&self, token: &str, ms: i64, mut dst: impl Write) -> Result<ColdCut> {
+        let (cut, send) = self.prepare_pack(token, ms)?;
+        send(&mut dst)?;
+        Ok(cut)
+    }
+    pub(super) fn prepare_pack(
+        &self,
+        token: &str,
+        ms: i64,
+    ) -> Result<(ColdCut, super::hub::StreamPack)> {
         let _order = self.writer.lock().unwrap();
         let grant = self.grant(token, ms)?;
         let s = self.root.inner.lock().unwrap();
@@ -107,8 +116,16 @@ impl SyncHub {
             key: STANDARD.encode(self.signing.verifying_key().as_bytes()),
         };
         drop(s);
-        write_segments(&cut, &self.signing, open_file(&file)?, dst)?;
-        Ok(cut)
+        let key = self.signing.clone();
+        let proof = cut.clone();
+        Ok((
+            cut,
+            Box::new(move |dst| {
+                let _pin = stage;
+                write_segments(&proof, &key, open_file(&file)?, dst)?;
+                Ok(())
+            }),
+        ))
     }
 }
 pub struct Anchor<'a> {

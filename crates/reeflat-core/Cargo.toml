@@ -28,6 +28,9 @@ image = { version = "0.25", default-features = false, features = ["png", "ico", 
 url = "2"
 getrandom = "0.4"
 
+[target.'cfg(windows)'.dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

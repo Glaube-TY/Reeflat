@@ -18,12 +18,14 @@ use package::*;
 mod accounts;
 mod synchronization;
 pub use accounts::{
-    AccountRequest, AccountResponse, AccountTransport, SyncAccess, sync_account_required,
+    AccountHttp, AccountRequest, AccountResponse, AccountTransport, SyncAccess,
+    sync_account_required,
 };
 mod api;
 mod background;
 mod bridge;
 mod lifecycle;
+mod notifications;
 mod views;
 pub use bridge::{exchange, suspend};
 mod capabilities;
@@ -132,6 +134,7 @@ pub struct Host {
     space: String,
     context: String,
     startup: Mutex<sync::Startup>,
+    authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
     options: Options,
     accounts: accounts::Accounts,
     directory: Directory,
@@ -146,8 +149,10 @@ pub struct Host {
     hub: Mutex<Hub>,
     wake: Condvar,
     revision: AtomicU64,
+    reminders: Mutex<notifications::Reminders>,
     views: Mutex<Views>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    replication: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 struct Binding {
     owner: Weak<Host>,
@@ -290,13 +295,17 @@ impl Host {
             builtins: bundled,
             trusted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            authority: Mutex::default(),
             safety: Mutex::new(safety),
             hub: Mutex::default(),
             wake: Condvar::new(),
             revision: AtomicU64::new(1),
+            reminders: Mutex::default(),
             views: Mutex::default(),
             worker: Mutex::default(),
+            replication: Mutex::default(),
         });
+        host.recover_notifications()?;
         host.register()?;
         host.load()?;
         host.start_worker()?;
@@ -366,8 +375,16 @@ impl Host {
             let external = name.starts_with("platform.")
                 && !name.starts_with("platform.events.")
                 && !name.starts_with("platform.account.");
+            let browser_center = self.options.backend == "docker"
+                && name.starts_with("platform.notifications.")
+                && !name.ends_with(".configure");
             let d = Descriptor {
-                available: Some(Arc::new(move |ctx| !external || ctx.transport.is_empty())),
+                available: Some(Arc::new(move |ctx| {
+                    !external
+                        || ctx.transport.is_empty()
+                        || browser_center && ctx.browser_session && ctx.session().is_none()
+                })),
+                watchable: v["watchable"] == true,
                 operation_id: name.clone(),
                 domain_operation_key: string(&v, "domainOperationKey").into(),
                 description: string(&v, "description").into(),
@@ -511,6 +528,9 @@ impl Host {
             op if op.starts_with("api.") => self.watch(ctx, op, &v)?,
             op if op.starts_with("platform.events.") => self.events(ctx, op, &v)?,
             op if op.starts_with("jobs.") => self.jobs(ctx, op, &v)?,
+            op if op.starts_with("notifications.") || op.starts_with("platform.notifications.") => {
+                self.notifications(ctx, op, &v)?
+            }
             op if op.starts_with("platform.views.") => return self.view(ctx, op, &v),
             op if op.starts_with("system.")
                 || op.starts_with("platform.system.")
@@ -526,6 +546,12 @@ impl Host {
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(thread) = self.replication.lock().unwrap().take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            thread.thread().unpark();
+            let _ = thread.join();
         }
         for registration in self.controls.lock().unwrap().drain(..) {
             registration.close()

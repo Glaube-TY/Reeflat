@@ -1,332 +1,289 @@
-mod sync;
-
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
-    response::{
-        Response, Sse,
-        sse::{Event, KeepAlive},
-    },
-    routing::{get, post},
+use reeflat_contract::broker::Context;
+use reeflat_core::{
+    account::KeyHistory,
+    workspace::{Intent, Root, sync::SyncHub},
 };
-use reeflat_contract::{APP_VERSION, Fault, Receipt, Request as Command};
-use reeflat_core::Space;
-use serde_json::Value;
+use reeflat_sync::{Gateway, VolumeKey};
 use std::{
-    convert::Infallible,
+    env,
+    io::{Read, Write},
+    net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
-use tokio::sync::broadcast;
-use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tokio::net::TcpListener;
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
 use tower_http::services::ServeDir;
-
-#[derive(Clone)]
-struct Hub {
-    space: Arc<Mutex<Space>>,
-    publisher: reeflat_core::replication::Publisher,
-    objects: reeflat_core::blob::Objects,
-    changes: broadcast::Sender<()>,
-    directory: PathBuf,
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+static STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+extern "C" fn terminate(_: i32) {
+    STOP.store(true, Ordering::Release)
 }
-
-async fn workbench(
-    State(hub): State<Hub>,
-    Json(command): Json<Value>,
-) -> Json<Result<Value, Fault>> {
-    Json(
-        tokio::task::spawn_blocking(move || {
-            hub.space
-                .lock()
-                .map_err(|_| Fault::Storage)?
-                .workbench(&command.to_string())
-        })
-        .await
-        .unwrap_or(Err(Fault::Storage)),
-    )
-}
-
-async fn extension(
-    State(hub): State<Hub>,
-    packet: axum::body::Bytes,
-) -> Result<Json<Value>, StatusCode> {
-    tokio::task::spawn_blocking(move || {
-        reeflat_core::workspace::catalog::exchange(&hub.directory, "web", &packet)
-            .map(Json)
-            .map_err(|_| StatusCode::NOT_FOUND)
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-}
-
-async fn authorize(
-    State(token): State<String>,
-    request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let supplied = request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if supplied != Some(token.as_str()) {
-        return Err(StatusCode::UNAUTHORIZED);
+use reeflat_sync::Secure;
+fn read_secret(name: &str) -> Result<String> {
+    let path = PathBuf::from(env::var(name)?);
+    if !path.is_absolute() || !path.symlink_metadata()?.is_file() || path.metadata()?.len() > 4096 {
+        return Err("invalid_secret".into());
     }
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(response)
+    let value = std::fs::read_to_string(path)?.trim_end().to_owned();
+    if value.len() < 32 {
+        return Err("invalid_secret".into());
+    }
+    Ok(value)
 }
-
-async fn execute(
-    State(hub): State<Hub>,
-    Json(command): Json<Command>,
-) -> Json<Result<Receipt, Fault>> {
-    let writes = matches!(command, Command::Record { .. });
-    let result = tokio::task::spawn_blocking(move || {
-        let receipt = hub
-            .space
-            .lock()
-            .map_err(|_| Fault::Storage)?
-            .execute(command)?;
-        if writes {
-            let _ = hub.changes.send(());
+fn mode(args: &[String]) -> Result<(bool, bool)> {
+    match args {
+        [name] if name == "--workbench" || name == "--hub" => Ok((name == "--workbench", false)),
+        [name, create] if create == "--create" && (name == "--workbench" || name == "--hub") => {
+            Ok((name == "--workbench", true))
         }
-        Ok(receipt)
-    })
-    .await
-    .unwrap_or(Err(Fault::Storage));
-    Json(result)
-}
-
-async fn events(State(hub): State<Hub>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(hub.changes.subscribe())
-        .map(|_| Ok(Event::default().event("refresh").data("reading")));
-    Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-fn routes(space: Space, directory: PathBuf, web: PathBuf, token: String) -> Router {
-    let objects = space.objects().expect("object directory");
-    let space = Arc::new(Mutex::new(space));
-    let hub = Hub {
-        publisher: reeflat_core::replication::Publisher::start(
-            space.clone(),
-            std::time::Duration::from_millis(20),
-        ),
-        objects,
-        space,
-        changes: broadcast::channel(16).0,
-        directory,
-    };
-    let protected = Router::new()
-        .route("/reading", post(execute))
-        .route("/workbench", post(workbench))
-        .route("/events", get(events))
-        .layer(DefaultBodyLimit::max(4096))
-        .route(
-            "/extension",
-            post(extension).layer(DefaultBodyLimit::max(reeflat_contract::wire::FRAME)),
-        )
-        .nest("/sync/0.0.1", sync::routes())
-        .route_layer(middleware::from_fn_with_state(token, authorize))
-        .with_state(hub);
-    Router::new()
-        .route("/health", get(|| async { APP_VERSION }))
-        .route(
-            "/favicon.ico",
-            get(|| async {
-                (
-                    [("content-type", "image/svg+xml")],
-                    include_str!("../../../apps/ui/icons/reeflat-bookmark.svg"),
-                )
-            }),
-        )
-        .nest("/api", protected)
-        .fallback_service(ServeDir::new(web))
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let token = std::env::var("REEFLAT_TOKEN")?;
-    if token.len() < 24 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err("Invalid demo token".into());
+        _ => Err("explicit --workbench or --hub required".into()),
     }
-    let web = PathBuf::from(std::env::var("REEFLAT_WEB")?).canonicalize()?;
-    if !web.join("index.html").is_file() {
-        return Err("Missing web entry".into());
+}
+fn health_address() -> Result<SocketAddr> {
+    #[cfg(test)]
+    if let Ok(address) = env::var("TEST_HEALTH") {
+        return Ok(address.parse()?);
     }
-    let directory = PathBuf::from(std::env::var("REEFLAT_SPACE")?);
-    std::fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
-    if directory.starts_with(&web) || web.starts_with(&directory) {
-        return Err("Separate web assets and space".into());
+    Ok("127.0.0.1:8080".parse()?)
+}
+fn healthcheck() -> Result<()> {
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&health_address()?, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut response = String::new();
+    stream.take(4096).read_to_string(&mut response)?;
+    if !response.contains("200 OK") || !response.contains("\"healthy\"") {
+        return Err("unhealthy".into());
     }
-    let space = Space::open(&directory).map_err(|fault| format!("Open space: {fault:?}"))?;
-    let address = std::env::var("REEFLAT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, routes(space, directory, web, token)).await?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        body::{Body, to_bytes},
-        http::Request,
-    };
-    use serde_json::json;
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn sync_retries_do_not_advance_the_snapshot() {
-        let root = tempfile::tempdir().unwrap();
-        let mut space = Space::open(root.path()).unwrap();
-        let edit = space
-            .edit("note", "title", "text", None, Some("entry".into()))
-            .unwrap();
-        let peer = space.head().unwrap().peer;
-        let api = routes(
-            space,
-            root.path().to_owned(),
-            root.path().join("web"),
-            "demo".into(),
-        );
-        for attempt in 0..2 {
-            let response = api
-                .clone()
-                .oneshot(
-                    Request::post("/api/sync/0.0.1/push")
-                        .header("authorization", "Bearer demo")
-                        .header("content-type", "application/json")
-                        .body(Body::from(json!([edit]).to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200, "attempt {attempt}");
-            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap(),
-                json!({"peer":peer,"watermark":1})
-            );
-        }
-        let page = api
-            .oneshot(
-                Request::get(format!("/api/sync/0.0.1/segment/{peer}/1/0"))
-                    .header("authorization", "Bearer demo")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(page.status(), 200);
-        let bytes = to_bytes(page.into_body(), 4096).await.unwrap();
-        let segment: reeflat_core::replication::Segment = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(segment.verify(&segment.head, 0), Ok(1));
-        assert_eq!(segment.ops, vec![edit]);
+fn directory(name: &str, default: &str) -> Result<PathBuf> {
+    let folder = PathBuf::from(env::var(name).unwrap_or_else(|_| default.to_owned()));
+    if !folder.is_absolute() || folder.parent().is_none() {
+        return Err("invalid_directory".into());
     }
-
-    #[tokio::test]
-    async fn authenticated_roundtrip_and_web() {
-        let root = tempfile::tempdir().unwrap();
-        let web = root.path().join("web");
-        std::fs::create_dir(&web).unwrap();
-        std::fs::write(web.join("index.html"), "entry").unwrap();
-        let api = routes(
-            Space::open(&root.path().join("db")).unwrap(),
-            root.path().join("db"),
-            web,
-            "demo".into(),
-        );
-        for (path, expected) in [("/", "entry"), ("/health", APP_VERSION)] {
-            let response = api
-                .clone()
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            assert_eq!(
-                to_bytes(response.into_body(), 1024).await.unwrap(),
-                expected
-            );
+    Ok(folder)
+}
+async fn shutdown(context: Context) {
+    while !STOP.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(200)).await
+    }
+    context.cancel();
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    serve(env::args().skip(1).collect()).await
+}
+async fn serve(args: Vec<String>) -> Result<()> {
+    if args == ["--healthcheck"] {
+        return healthcheck();
+    }
+    let (workbench, create) = mode(&args)?;
+    if !workbench && env::var_os("REEFLAT_SPACE").is_some() {
+        return Err("hub refuses workspace".into());
+    }
+    let root_dir = if workbench {
+        directory("REEFLAT_SPACE", "/data/root")?
+    } else {
+        directory("REEFLAT_HUB_STORE", "/data/hub")?
+    };
+    let bind: SocketAddr = env::var("REEFLAT_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+        .parse()?;
+    let origin = env::var("REEFLAT_ORIGIN")?;
+    let parsed = url::Url::parse(&origin)?;
+    if parsed.scheme() != "https"
+        || parsed.origin().ascii_serialization() != origin
+        || !parsed.username().is_empty()
+    {
+        return Err("https origin required".into());
+    }
+    let proxy = env::var("REEFLAT_REVERSE_PROXY").as_deref() == Ok("1");
+    let tls = if proxy {
+        if !bind.ip().is_loopback() {
+            return Err("proxy listener must be loopback".into());
         }
-        for request in [
-            Request::post("/api/extension"),
-            Request::get("/api/sync/0.0.1/head"),
-            Request::get("/api/sync/0.0.1/cold"),
-            Request::post("/api/sync/0.0.1/push"),
-            Request::post("/api/workbench"),
-        ] {
-            let response = api
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 401);
-        }
-        for (size, status) in [
-            (reeflat_contract::wire::FRAME, 404),
-            (reeflat_contract::wire::FRAME + 1, 413),
-        ] {
-            let packet = Request::post("/api/extension")
-                .header("authorization", "Bearer demo")
-                .body(Body::from(vec![b' '; size]))
-                .unwrap();
-            assert_eq!(api.clone().oneshot(packet).await.unwrap().status(), status);
-        }
-        let mut stream = api
-            .clone()
-            .oneshot(
-                Request::get("/api/events")
-                    .header("authorization", "Bearer demo")
-                    .body(Body::empty())
-                    .unwrap(),
+        None
+    } else {
+        let certs = CertificateDer::pem_file_iter(env::var("REEFLAT_TLS_CERT")?)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let key = PrivateKeyDer::from_pem_file(env::var("REEFLAT_TLS_KEY")?)?;
+        #[expect(deprecated)]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        Some(TlsAcceptor::from(Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?,
+        )))
+    };
+    let key = VolumeKey::read(&directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?)
+        .map_err(|e| e.0)?;
+    let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
+    let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
+    let (bearer, password) = if api_enabled {
+        (
+            read_secret("REEFLAT_TOKEN_FILE")?,
+            read_secret("REEFLAT_PASSWORD_FILE")?,
+        )
+    } else {
+        Default::default()
+    };
+    let keys = if hub_enabled {
+        let mut keys = KeyHistory::default();
+        let ring =
+            reeflat_contract::wire::decode(&std::fs::read(env::var("REEFLAT_ACCOUNT_KEYS")?)?)?;
+        keys.rotate(ring)?;
+        Some((
+            env::var("REEFLAT_EPOCH")?,
+            env::var("REEFLAT_ACCOUNT")?,
+            keys,
+        ))
+    } else {
+        None
+    };
+    let socket = TcpListener::bind(bind).await?;
+    let health_bind = health_address()?;
+    let health = TcpListener::bind(health_bind).await?;
+    let root = Arc::new(
+        Root::open(
+            &root_dir,
+            if create {
+                Intent::Create
+            } else {
+                Intent::Resume { expected: "" }
+            },
+            Arc::new(key),
+        )
+        .map_err(|e| e.0)?,
+    );
+    let hub = keys
+        .map(|(epoch, account, keys)| {
+            SyncHub::new(
+                root.clone(),
+                epoch,
+                account,
+                reeflat_contract::account::ISSUER.to_string(),
+                keys,
             )
-            .await
-            .unwrap()
-            .into_body()
-            .into_data_stream();
-        for (auth, body, status) in [
-            ("wrong", "{}", 401),
-            (
-                "demo",
-                r#"{"op":"record","reading":{"id":"entry","day":"2026-12-19","title":"书","minutes":30}}"#,
-                200,
-            ),
-            ("demo", r#"{"op":"week","end":"2026-12-19"}"#, 200),
-        ] {
-            let request = Request::post("/api/reading")
-                .header("authorization", format!("Bearer {auth}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap();
-            let response = api.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), status);
-            if status == 200 {
-                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-                assert!(
-                    std::str::from_utf8(&bytes)
-                        .unwrap()
-                        .contains(r#""title":"书""#)
+            .map(Arc::new)
+        })
+        .transpose()
+        .map_err(|e| e.0)?;
+    let host = if workbench {
+        let settings = directory("REEFLAT_SETTINGS", "/data/installation")?;
+        std::fs::create_dir_all(&settings)?;
+        let host = reeflat_sync::open_host(root.clone(), &settings, "docker", "browser-desktop")
+            .map_err(|e| e.0)?;
+        let _ = host.start_replication();
+        Some(host)
+    } else {
+        None
+    };
+    let stop = Context::default();
+    let mut routes = Gateway {
+        host: host.clone(),
+        hub,
+        bearer,
+        password,
+        origin,
+        api_enabled,
+        hub_enabled,
+    }
+    .routes(stop.clone());
+    if api_enabled {
+        let assets = directory("REEFLAT_WEB", "/web")?.canonicalize()?;
+        if !assets.join("index.html").is_file()
+            || root_dir.starts_with(&assets)
+            || assets.starts_with(&root_dir)
+        {
+            return Err("invalid_web_assets".into());
+        }
+        routes = routes
+            .route_service(
+                "/",
+                tower_http::services::ServeFile::new(assets.join("index.html")),
+            )
+            .nest_service("/assets", ServeDir::new(assets.join("assets")));
+        for file in std::fs::read_dir(assets)? {
+            let entry = file?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() && (name.starts_with("browser.") || name == "facades") {
+                routes = routes.nest_service(&format!("/{name}"), ServeDir::new(entry.path()));
+            } else if entry.file_type()?.is_file()
+                && name != "index.html"
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            {
+                routes = routes.route_service(
+                    &format!("/{name}"),
+                    tower_http::services::ServeFile::new(entry.path()),
                 );
             }
         }
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+    }
+    #[cfg(unix)]
+    unsafe {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::signal(signal, terminate as *const () as libc::sighandler_t);
+        }
+    }
+    let probe = tokio::spawn(async move {
+        let _ = axum::serve(
+            health,
+            axum::Router::new().route(
+                "/health",
+                axum::routing::get(|| async { r#"{"status":"healthy"}"# }),
+            ),
+        )
+        .await;
+    });
+    let result = if let Some(config) = tls {
+        axum::serve(Secure(socket, config), routes)
+            .with_graceful_shutdown(shutdown(stop))
             .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            std::str::from_utf8(&event)
-                .unwrap()
-                .contains("event: refresh")
+    } else {
+        axum::serve(socket, routes)
+            .with_graceful_shutdown(shutdown(stop))
+            .await
+    };
+    probe.abort();
+    if let Some(host) = host {
+        host.close()
+    }
+    result?;
+    Ok(())
+}
+#[cfg(test)]
+mod modes;
+#[test]
+fn explicit_volume_modes() {
+    for (name, workbench) in [("--hub", false), ("--workbench", true)] {
+        assert_eq!(mode(&[name.into()]).unwrap(), (workbench, false));
+        assert_eq!(
+            mode(&[name.into(), "--create".into()]).unwrap(),
+            (workbench, true)
         );
+    }
+    for invalid in [
+        vec![],
+        vec!["--api".into()],
+        vec!["--hub".into(), "--workbench".into()],
+    ] {
+        assert!(mode(&invalid).is_err())
     }
 }

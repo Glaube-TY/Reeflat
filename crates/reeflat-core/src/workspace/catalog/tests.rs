@@ -723,7 +723,12 @@ struct Native {
 }
 impl Platform for Native {
     fn supports(&self, op: &str) -> bool {
-        op.starts_with("system.resources.") || op == "system.links.icon"
+        op.starts_with("system.resources.")
+            || op == "system.links.icon"
+            || op.starts_with("system.desktop.")
+            || op.starts_with("system.programs.")
+            || op.starts_with("system.applications.")
+            || matches!(op, "system.launch.outcome" | "system.links.open")
     }
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         Ok(Some(self.directory.clone()))
@@ -854,5 +859,47 @@ fn resource_contract(api: &Broker, view: &Broker, native: &Native, p: &Binding) 
     assert_eq!(native.opened.load(Ordering::Acquire), 2);
     call(view, "system.resources.clear", slot.clone());
     assert_eq!(call(view, "system.resources.binding", slot)["bound"], false);
+    Ok(())
+}
+#[test]
+fn native_directory_matches_controls() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let settings = parent.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let expected: BTreeMap<String, Value> = serde_json::from_str(include_str!("native.json"))?;
+    let native = Native {
+        directory: settings.clone(),
+        opened: AtomicU64::new(0),
+    };
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: expected.keys().cloned().collect(),
+            platform: Some(Arc::new(native)),
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let registered = host
+        .directory
+        .bind(None, Some(Arc::new(|_| true)))
+        .discover(&Context::default())
+        .into_iter()
+        .filter(|d| expected.contains_key(&d.operation_id))
+        .map(|d| (d.operation_id.clone(), json!(d)))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(expected.len(), 24);
+    assert_eq!(registered, expected);
+    let policy = call(&host.api(), "platform.notifications.settings", json!({}));
+    assert_eq!(policy["enabled"], false);
+    assert_eq!(
+        call(&host.api(), "platform.notifications.list", json!({}))["totalCount"],
+        0
+    );
+    host.close();
     Ok(())
 }

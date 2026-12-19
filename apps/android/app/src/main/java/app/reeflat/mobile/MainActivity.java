@@ -6,14 +6,14 @@ import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.os.Bundle;
 import com.longbridge.nsh.NshView;
-import android.widget.LinearLayout;
 import android.util.Log;
-import java.nio.file.Files;
-import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.io.File;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     static {
@@ -21,11 +21,18 @@ public final class MainActivity extends Activity {
     }
 
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private static native String exchange(String directory, String request);
-    private static native String extension(String directory, String request);
-    private static native String specimen();
-    private static native boolean isolate();
+    private static final ReeflatHostCoordinator<String> hosts = new ReeflatHostCoordinator<>((elapsed, phase) -> Log.i("ReeflatHost", phase));
+    private volatile ReeflatHostCoordinator<String>.Lease lease;
+    static native String updateControl(String action, String input);
+    private ReeflatUpdates updates;
+    private volatile boolean preparing;
+    private volatile boolean foreground;
+    private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
+    private static native void close(String path);
+    private static native String exchange(String path, String request);
     private static native String importDocument(int descriptor);
+    private ReeflatNotifications notifications;
+    private NshView view;
     private static final int PICK_DOCUMENT = 41;
     private java.util.function.Consumer<String> completeImport;
 
@@ -47,115 +54,154 @@ public final class MainActivity extends Activity {
             } catch (IOException | SecurityException failure) {
                 Log.w("ReeflatDocument", "Cannot read selection");
             }
-            Log.i("ReeflatDocument", "ContentResolver sha256=" + digest);
+            revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             if (!isDestroyed()) finishImport.accept(digest);
         });
     }
-    private LinearLayout stack;
-    private NshView guest;
-    private int generation;
-    private NshView view;
+    boolean updateForeground() { return foreground && !isFinishing() && !isDestroyed(); }
 
-    private void retire() {
-        generation++;
-        if (guest != null) {
-            stack.removeView(guest);
-            guest.destroy();
-            guest = null;
+    String confirmUpdate() throws Exception {
+        if (!updateForeground() || preparing || hosts.paused()) return "";
+        lease.ready.get(30,TimeUnit.SECONDS);
+        String result=updateControl("confirm","");
+        return result==null ? "" : result;
+    }
+
+    boolean restoreHost() {
+        if (isDestroyed() || !hosts.resumeAfterUpdate(updates.sameVersion())) return false;
+        try {
+            acquire();
+            lease.ready.get(50,TimeUnit.SECONDS);
+            preparing=false;
+            runOnUiThread(()->{
+                if (isDestroyed()) return;
+                notifications.pause(false);
+                if (foreground) ReeflatAlarmScheduler.resume(notifications);
+                view.loadAssetBundle("nsh");
+            });
+            return true;
+        } catch (Exception failure) {
+            return false;
         }
     }
 
+    String startInstaller(String channel, String version, boolean preflight) throws Exception {
+        Activity activity = this;
+        Intent intent = updates.installation(activity, channel, version);
+        boolean permission = android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction());
+        if (preflight && !permission) return "";
+        var current = lease;
+        String result = current.prepareInstallation(permission, () -> {
+            preparing = true;
+
+            worker.submit(() -> {}).get(30, TimeUnit.SECONDS);
+            if (!updateForeground() || lease != current) return "update_drafts_pending";
+            current.ready.get(30, TimeUnit.SECONDS);
+            String resultCode=updateControl("prepare",version);
+            return resultCode == null ? "update_shutdown_failed" : resultCode;
+        }, () -> {
+            preparing = false;
+            updateControl("release","");
+        }, () -> {
+            if (!updateForeground() || lease != current) throw new IllegalStateException();
+            ReeflatAlarmScheduler.pause(notifications);
+            notifications.pause(true);
+        });
+        if (!permission && !result.isEmpty()) return result;
+        FutureTask<Void> start = new FutureTask<>(() -> {
+            if (!updateForeground()) throw new IllegalStateException();
+            activity.startActivity(intent);
+            return null;
+        });
+        try {
+            if (!permission) updates.journal.begin(BuildConfig.VERSION_NAME, version, channel, System.currentTimeMillis());
+            activity.runOnUiThread(start);
+            start.get();
+            return result;
+        } catch (Exception failure) {
+            if (permission) throw failure;
+            if (!restoreHost()) return "update_shutdown_failed";
+            updates.readBoot();
+            return "update_unavailable";
+        }
+    }
+
+    private void acquire(){
+        String path = new File(getFilesDir(), "reeflat-root").getAbsolutePath();
+
+        lease = hosts.acquire(() -> {
+            AndroidSecrets secrets = new AndroidSecrets(path);
+            if (!open(path, secrets, secrets.initialize, notifications, new AndroidNetworkProxy(getApplicationContext()))) throw new IOException("workspace_open_failed");
+            ReeflatAlarmScheduler.rearm(getApplicationContext());
+            return path;
+        }, MainActivity::close);
+    }
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        String path = new File(getFilesDir(), "workbench").getAbsolutePath();
+        updates=ReeflatUpdates.shared(getApplication());
+        notifications = new ReeflatNotifications(getApplicationContext(), () -> ReeflatAlarmScheduler.rearm(getApplicationContext()));
+        acquire();
         view = new NshView(this);
-        stack = new LinearLayout(this);
-        stack.setOrientation(LinearLayout.VERTICAL);
-        stack.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(stack);
-        String example = specimen();
-        if (example != null) {
-            view.handle("ready", (request, reply) -> {
-                if ("peer".equals(request)) {
-                    view.postDelayed(() -> reply.resolve("\n## 预览 " + android.os.SystemClock.elapsedRealtime()), 950);
-                } else if ("isolate".equals(request)) {
-                    worker.execute(() -> reply.resolve(isolate()));
-                } else if (request instanceof String && ((String) request).startsWith("proof:") && ((String) request).length() <= 134) {
-                    Log.i("ReeflatProof", (String) request);
-                }
-            });
-        }
-        view.handle("extension", (request, reply) -> {
-            if (!(request instanceof String)) {
-                reply.reject("invalid_argument");
-                return;
+        setContentView(view);
+        view.handle("update.logs",(request,reply)->updates.worker.execute(()->{
+            try {
+                String text=updates.journal.access(null,System.currentTimeMillis());
+                String response=new JSONObject().put("ok",true).put("result",new JSONObject().put("text",text)).toString();
+                runOnUiThread(()->reply.resolve(response));
+            } catch(Exception failure) {
+                runOnUiThread(()->reply.reject("diagnostics_unavailable"));
             }
-            if (example == null || !"text-tools".equals(request)) {
-                if ("close".equals(request)) retire();
-                int lease = generation;
-                worker.execute(() -> {
-                    String response = extension(path, (String) request);
-                    runOnUiThread(() -> {
-                        if (generation != lease) reply.reject("forbidden");
-                        else if (response == null) reply.reject("capability_unavailable");
-                        else reply.resolve(response);
-                    });
-                });
-                return;
-            }
-            retire();
-            int lease = generation;
-            worker.execute(() -> {
-                String source = example;
-                String policy = "{\"host\":[\"result\"]}";
-                File folder = new File(getCacheDir(), "guest");
-                File bundle = new File(folder, "bundle.js");
-                try {
-                    Files.createDirectories(folder.toPath());
-                    Files.write(new File(folder, "capabilities.json").toPath(), policy.getBytes(StandardCharsets.UTF_8));
-                    Files.write(bundle.toPath(), source.getBytes(StandardCharsets.UTF_8));
-                } catch (IOException failure) {
-                    reply.reject("Cannot load plugin");
+        }));
+        view.handle("application.update",(request,reply)->{
+            try {
+                if (!(request instanceof String raw) || raw.length()>4096) throw new IOException();
+                JSONObject packet=new JSONObject(raw);
+                String action=packet.getString("action");
+                if ("cancel".equals(action)) {
+                    if (!updates.cancel(packet.getString("taskId"))) reply.reject("busy");
+                    else reply.resolve(updates.snapshot().toString());
                     return;
                 }
-                runOnUiThread(() -> {
-                    if (generation != lease) return;
-                    guest = new NshView(this);
-                    guest.setLimits(24, 512, 450, 120, 1500);
-                    guest.setStorageDirectory(new File(getFilesDir(), "guest"));
-                    if (!guest.setGrantedCapabilities(policy)) {
-                        reply.reject("Policy");
-                        retire();
-                        return;
+                if ("snapshot".equals(action)) {
+                    reply.resolve(updates.snapshot().toString());
+                    return;
+                }
+                if (!updates.busy.compareAndSet(false,true)) {reply.reject("busy");return;}
+                updates.worker.execute(()->{
+                    try {
+                        lease.ready.get(30,TimeUnit.SECONDS);
+                        if (isDestroyed() || preparing) throw new IOException();
+                        JSONObject result="configure".equals(action) ? updates.configure(packet.getJSONObject("preferences")) :
+                            updates.run(action,packet.optString("taskId"),packet.optString("version"),this);
+                        runOnUiThread(()->reply.resolve(result.toString()));
+                    } catch(Exception failure) {
+                        runOnUiThread(()->reply.reject("update_unavailable"));
+                    } finally {
+                        updates.busy.set(false);
                     }
-                    final boolean[] answered = {false};
-
-                    guest.handle("result", (value, answer) -> {
-                        if (generation == lease && !answered[0] && value instanceof String && ((String)value).length() <= 256) {
-                            answered[0] = true;
-                            reply.resolve(value);
-                        }
-                    });
-                    guest.setErrorListener(message -> view.post(() -> {
-                        if (lease != generation) return;
-                        if (!answered[0]) reply.resolve("插件异常");
-                        Log.i("ReeflatGuest", "Isolated");
-                        retire();
-                    }));
-                    stack.addView(guest, new LinearLayout.LayoutParams(-1, (int)(104 * getResources().getDisplayMetrics().density)));
-                    view.postDelayed(() -> {
-                        if (generation == lease && !answered[0]) {
-                            reply.resolve("插件超时");
-                            retire();
-                        }
-                    }, 950);
-                    guest.loadBundleFile(bundle);
                 });
-            });
+            } catch(Exception failure) {
+                reply.reject("update_unavailable");
+            }
         });
+        view.handle("application.diagnostics", (request, reply) -> {
+            String system = android.os.Build.VERSION.RELEASE;
+            if (!system.matches("[0-9]{1,6}(?:\\.[0-9]{1,8}){0,3}")) system = "";
+            try {
+                org.json.JSONObject fields = new org.json.JSONObject()
+                    .put("system", system)
+                    .put("network",updates.diagnostic())
+                    .put("kernelVersion", BuildConfig.VERSION_NAME)
+                    .put("version", BuildConfig.VERSION_NAME);
+                reply.resolve(new org.json.JSONObject().put("ok", true).put("result", fields).toString());
+            } catch (org.json.JSONException failure) {
+                reply.reject("diagnostics_unavailable");
+            }
+        });
+        view.handle("ready", (request, reply) -> reply.resolve(true));
         view.handle("attachment", (request, reply) -> {
-            if (completeImport != null || !"pick".equals(request)) {
+            if (preparing || completeImport != null || !"pick".equals(request)) {
                 reply.reject("Busy");
                 return;
             }
@@ -166,28 +212,51 @@ public final class MainActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_DOCUMENT);
         });
-        view.handle("reading", (request, reply) -> {
-            if (!(request instanceof String) || ((String) request).length() > 4096) {
-                reply.reject("Invalid request");
+        view.handle("command", (request, reply) -> {
+            if (preparing || !(request instanceof String packet) || packet.length() > 1048576) {
+                reply.reject("invalid_argument");
                 return;
             }
-            worker.execute(() -> reply.resolve(exchange(path, (String) request)));
+            lease.ready.thenAcceptAsync(root -> {
+                String response = exchange(root, packet);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || response == null) reply.reject("capability_unavailable");
+                    else reply.resolve(response);
+                });
+            }, worker).exceptionally(error -> { runOnUiThread(() -> reply.reject("capability_unavailable")); return null; });
         });
-        if (!view.loadAssetBundle("nsh")) {
-            finish();
+        if (!view.loadAssetBundle("nsh")) finish();
+        activate(getIntent());
+    }
+
+    private void activate(Intent intent) {
+        if (intent != null && ReeflatNotifications.OPEN.equals(intent.getAction())) {
+            String token = intent.getStringExtra(ReeflatNotifications.TOKEN);
+            if (token != null && token.matches("[a-zA-Z0-9_-]{16,128}")) ReeflatAlarmScheduler.activate(token);
         }
     }
 
-    @Override
-    protected void onStop() {
-        retire();
-        extension(new File(getFilesDir(), "workbench").getAbsolutePath(), "close");
-        super.onStop();
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        activate(intent);
     }
 
-    @Override
-    protected void onDestroy() {
-        retire();
+    @Override protected void onResume() {
+        super.onResume();
+        foreground=true;
+        updates.worker.execute(()->{ if(updateForeground()) updates.returned(this); });
+        ReeflatAlarmScheduler.resume(notifications);
+        lease.ready.thenRunAsync(() -> ReeflatAlarmScheduler.finishHandoff(notifications, !isDestroyed()), worker);
+    }
+
+    @Override protected void onPause() {
+        foreground=false;
+        ReeflatAlarmScheduler.pause(notifications);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        lease.retire();
         view.destroy();
         super.onDestroy();
     }

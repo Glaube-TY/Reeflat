@@ -507,6 +507,16 @@ impl Loopback {
                         now() * 1000,
                     );
                     media = r.media;
+                    if let Some(stream) = r.stream {
+                        assert!(r.body.is_empty());
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                        stream(&mut socket).unwrap();
+                        continue;
+                    }
                     (r.status, r.body)
                 } else {
                     assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
@@ -780,7 +790,6 @@ fn managed_roundtrip() -> Result<()> {
     let sender = shared(a.clone(), &parent.path().join("first-settings"))?;
     let account = id()?;
     let epoch = id()?;
-    let ms = now() * 1000;
     let hub = SyncHub::new(
         a.clone(),
         epoch.clone(),
@@ -789,6 +798,7 @@ fn managed_roundtrip() -> Result<()> {
         keys(),
     )?;
     let handshake = |root: &Root| -> Result<Value> {
+        let ms = now() * 1000;
         hub.handshake(
             &root.signed_probe(
                 &hub.server_key(),
@@ -836,6 +846,7 @@ fn managed_roundtrip() -> Result<()> {
     let blob = batch.units[0].changes[0].blobs[0].clone();
     let mut bytes = vec![];
     a.sync_object(&blob)?.read_to_end(&mut bytes)?;
+    let ms = now() * 1000;
     let receipt = hub.push(text(&first, "lease"), &[&encode(&batch)?], ms)?;
     a.acknowledge(&epoch, &receipt[0])?;
     let authors = BTreeMap::from([(
@@ -905,16 +916,14 @@ fn managed_roundtrip() -> Result<()> {
     };
     let left = modify(&sender, &a, &first, "amber")?;
     let right = modify(&peer, &b, &welcome, "green")?;
-    for (root, w, batch, expected) in [
-        (&a, &first, &left, "accepted"),
-        (&b, &welcome, &right, "conflict"),
-    ] {
+    for (root, batch, expected) in [(&a, &left, "accepted"), (&b, &right, "conflict")] {
         let object = &batch.units[0].changes[0].blobs[0];
         c.store_sync_object(object, root.sync_object(object)?)?;
         if expected == "conflict" {
             a.store_sync_object(object, root.sync_object(object)?)?
         }
-        let response = hub.push(text(w, "lease"), &[&encode(batch)?], now() * 1000)?;
+        let renewed = handshake(root)?;
+        let response = hub.push(text(&renewed, "lease"), &[&encode(batch)?], now() * 1000)?;
         assert_eq!(response[0]["results"][0]["state"], expected);
         root.acknowledge(&epoch, &response[0])?;
     }
@@ -929,7 +938,12 @@ fn managed_roundtrip() -> Result<()> {
         &id()?,
         choice,
     )?;
-    let outcome = hub.push(text(&first, "lease"), &[&encode(&decision)?], now() * 1000)?;
+    let renewed = handshake(&a)?;
+    let outcome = hub.push(
+        text(&renewed, "lease"),
+        &[&encode(&decision)?],
+        now() * 1000,
+    )?;
     assert_eq!(outcome[0]["results"][0]["state"], "accepted");
     let mut owners = authors.clone();
     owners.insert(
@@ -938,7 +952,12 @@ fn managed_roundtrip() -> Result<()> {
     );
     c.apply_page(
         &epoch,
-        &hub.pull(text(&third, "lease"), Sequence(1), 32, now() * 1000)?,
+        &hub.pull(
+            text(&handshake(&c)?, "lease"),
+            Sequence(1),
+            32,
+            now() * 1000,
+        )?,
         &owners,
     )?;
     assert_eq!(read(&sender)?["value"], "green");

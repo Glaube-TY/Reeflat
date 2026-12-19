@@ -19,3 +19,5 @@ crate-type = ["cdylib"]
 reeflat-core.workspace = true
 reeflat-sync.workspace = true
 jni = "0.21"
+serde_json.workspace = true
+reeflat-contract.workspace = true

@@ -1,0 +1,128 @@
+{
+  "busy": 429,
+  "events": 8,
+  "last": 409,
+  "mcp": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"id\":\"\",\"ok\":false,\"code\":\"forbidden\"}"
+      }
+    ],
+    "structuredContent": {
+      "id": "",
+      "ok": false,
+      "code": "forbidden"
+    },
+    "isError": true
+  },
+  "normal": 8,
+  "openapi": {
+    "components": {
+      "securitySchemes": {
+        "bearerAuth": {
+          "scheme": "bearer",
+          "type": "http"
+        }
+      }
+    },
+    "info": {
+      "title": "Reeflat API",
+      "version": "1.0.0"
+    },
+    "openapi": "3.1.1",
+    "paths": {
+      "/api/operations/notes.notes.show": {
+        "post": {
+          "description": "",
+          "operationId": "notes.notes.show",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "操作回执。必须检查 ok/code；Unknown 核对原请求，不自动重发。"
+            }
+          },
+          "summary": "notes.notes.show",
+          "tags": [
+            "plugin/notes"
+          ],
+          "x-reeflat-effect": "read",
+          "x-reeflat-watchable": true
+        }
+      },
+      "/api/operations/system.status": {
+        "post": {
+          "description": " 当前处理器尚未声明参数 Schema；空结构不表示无需参数。",
+          "operationId": "system.status",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "操作回执。必须检查 ok/code；Unknown 核对原请求，不自动重发。"
+            }
+          },
+          "summary": "system.status",
+          "tags": [
+            "system"
+          ],
+          "x-reeflat-effect": "read",
+          "x-reeflat-watchable": false
+        }
+      }
+    },
+    "security": [
+      {
+        "bearerAuth": []
+      }
+    ],
+    "servers": [
+      {
+        "url": "http://localhost"
+      }
+    ],
+    "tags": [
+      {
+        "name": "plugin/notes"
+      },
+      {
+        "name": "system"
+      }
+    ]
+  },
+  "ops": [
+    {
+      "operationId": "system.status",
+      "domainOperationKey": "read"
+    },
+    {
+      "watchable": true,
+      "operationId": "notes.notes.show",
+      "domainOperationKey": "read",
+      "provider": "notes",
+      "operationKey": "show",
+      "apiContractKey": "notes",
+      "inputSchema": {
+        "type": "object"
+      },
+      "transports": [
+        "http",
+        "mcp"
+      ]
+    }
+  ]
+}

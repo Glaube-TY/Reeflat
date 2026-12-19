@@ -397,7 +397,7 @@ impl Session<'_> {
             require(db.execute("UPDATE sparse_records SET revision=revision+1,updated_at=?,deleted_at=?,deleted=?,payload=? WHERE entity_id=? AND revision=?",params![updated,deleted,deleted.is_some(),payload,entity,row.revision])?==1,CONFLICT)?
         }
         if let Some(plan) = &plan {
-            self.constraints(db, plan, &row, cmd)?
+            Self::constraints(&self.module, Some(self.authority), db, plan, &row, cmd)?
         }
         if key == ASSETS {
             self.persist_asset(db, &cmd["values"], !create)?
@@ -479,6 +479,45 @@ impl Session<'_> {
         let mut proof = json!({"outcome":"confirmed","workspace":null,"preferences":null,"error":null,"revisions":null});
         match result {
             Ok(revs) => {
+                if let Some((epoch, generation)) = s.publication()? {
+                    let mut changes = vec![];
+                    for command in commands {
+                        let entity = string(command, "entityId");
+                        let key = string(command, "typeKey");
+                        let row = load_row(&writes, &collection(&self.module, key), entity)?
+                            .ok_or(MISS)?;
+                        let plan = typed::schema(&writes, &self.module, key)?;
+                        let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
+                        let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
+                        payload[id_key] = json!(entity);
+                        for (uuid, cell) in &row.cells {
+                            let name:String=writes.query_row("SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",[uuid],|r|r.get(0))?;
+                            payload[name] = if plan.is_some() {
+                                typed::decode(cell)?
+                            } else if cell.value.kind == Kind::Clear {
+                                Value::Null
+                            } else {
+                                serde_json::from_str(&cell.value.scalar)?
+                            };
+                        }
+                        payload["reeflatCollectionSchema"] = json!(match plan {
+                            None => "open".to_string(),
+                            Some(_) => {
+                                let mut stmt=writes.prepare("SELECT declaration FROM record_collections WHERE plugin_key=? ORDER BY type_key")?;
+                                let declarations = stmt
+                                    .query_map([&self.module], |row| row.get::<_, String>(0))?
+                                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                                let types = declarations
+                                    .iter()
+                                    .map(|raw| serde_json::from_str::<Value>(raw))
+                                    .collect::<serde_json::Result<Vec<_>>>()?;
+                                canonical(&json!({"format":1,"types":types}))?
+                            }
+                        });
+                        changes.extend(s.record_changes(&self.module, command, payload)?);
+                    }
+                    s.signed_batch(&epoch, &generation, request, changes, None)?;
+                }
                 writes.commit()?;
                 proof["revisions"] = json!(revs)
             }
@@ -550,4 +589,118 @@ impl Session<'_> {
         cmd["requestId"] = json!(request);
         Ok(cmd)
     }
+}
+pub(in crate::workspace) fn apply_replica(
+    db: &Connection,
+    module: &str,
+    key: &str,
+    entity: &str,
+    projection: &Value,
+) -> Result<()> {
+    validate_key(module)?;
+    validate_key(key)?;
+    require(
+        is_id(entity) && !matches!(module, "platform" | "replication" | "knowledge"),
+        DENY,
+    )?;
+    let cells = projection["fields"].as_object().ok_or(ARG)?;
+    let schema = string(&projection["fields"]["reeflatCollectionSchema"], "value");
+    if schema != "open" {
+        let plans = Root::compile_records(module, schema.as_bytes())?;
+        require(plans.contains_key(key), DENY)?;
+        Root::install_plans(db, module, plans)?;
+    }
+    let plan = typed::schema(db, module, key)?;
+    require(plan.is_none() == (schema == "open"), CONFLICT)?;
+    let identity = plan.as_ref().map_or("entityId", |p| string(p, "idKey"));
+    require(projection["fields"][identity]["value"] == entity, DENY)?;
+    let group = collection(module, key);
+    let existing = load_row(db, &group, entity)?;
+    let mut row = existing.unwrap_or_default();
+    let revision = projection["fields"]["revision"]["value"]
+        .as_i64()
+        .ok_or(ARG)?;
+    let deleted = projection["deleted"] == true;
+    if row.revision > revision || row.revision == revision && row.deleted == deleted {
+        return Ok(());
+    }
+    let created_at = projection["fields"]["createdAt"]["value"]
+        .as_i64()
+        .ok_or(ARG)?;
+    let updated_at = projection["fields"]["updatedAt"]["value"]
+        .as_i64()
+        .ok_or(ARG)?;
+    require(
+        revision > 0 && updated_at >= created_at && created_at > 0,
+        ARG,
+    )?;
+    let mut values = json!({});
+    for (name, cell) in cells {
+        if name == identity
+            || matches!(
+                name.as_str(),
+                "revision" | "createdAt" | "updatedAt" | "deletedAt" | "reeflatCollectionSchema"
+            )
+        {
+            continue;
+        }
+        require(valid_field(name), ARG)?;
+        let value = &cell["value"];
+        let uuid = field(module, key, name);
+        let fact = match &plan {
+            Some(plan) => typed::fact(plan["fields"].get(name).ok_or(ARG)?, value)?,
+            None => Fact {
+                kind: Kind::Text,
+                scalar: canonical(value)?,
+                ..Default::default()
+            },
+        };
+        let prior = row.cells.get(&uuid);
+        if prior.is_none_or(|c| c.value != fact) {
+            let before = prior.map_or("", |c| c.head.as_str());
+            let head = if plan.is_some() {
+                derived(&format!("{entity}/{uuid}/{before}/{}", body(&fact)?))
+            } else {
+                derived(&body(&(entity, &uuid, before, &fact.scalar))?)
+            };
+            row.cells.insert(uuid, Cell { head, value: fact });
+        }
+        values[name] = value.clone();
+    }
+    if plan.is_none() {
+        declare(db, module, key, &values, false)?;
+    }
+    require(
+        row.cells
+            .values()
+            .map(|cell| cell.value.scalar.len())
+            .sum::<usize>()
+            <= 12288,
+        LIMIT,
+    )?;
+    if row.revision == 0 {
+        require(
+            !db.prepare("SELECT 1 FROM entity_ownerships WHERE lower(entity_id)=lower(?)")?
+                .exists([entity])?,
+            CONFLICT,
+        )?;
+        db.execute(
+            "INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)",
+            params![entity, module, key],
+        )?;
+        db.execute(
+            "INSERT INTO sparse_ids VALUES(?,'record',?,?,?)",
+            params![entity, source(module), group, created(entity)],
+        )?;
+    } else {
+        require(db.prepare("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND owner_domain_key=? AND entity_type_key=? AND purged_at IS NULL")?.exists(params![entity,module,key])?,DENY)?;
+    }
+    let revision = revision.max(row.revision + 1);
+    db.execute("INSERT INTO sparse_records VALUES(?,?,?,'',?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET deleted=excluded.deleted,revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,payload=excluded.payload",params![entity,group,deleted,created_at,revision,updated_at,deleted.then_some(updated_at),body(&row.cells)?])?;
+    if let Some(plan) = plan {
+        let cmd = json!({"entityId":entity,"operation":if deleted{"delete"}else{"update"}});
+        Session::constraints(module, None, db, &plan, &row, &cmd)?;
+    }
+    db.execute("UPDATE sparse_clock SET revision=revision+1", [])?;
+    Ok(())
 }

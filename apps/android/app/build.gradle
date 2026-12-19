@@ -9,6 +9,11 @@ def generated = layout.buildDirectory.dir("generated/workbench")
 
 android {
     namespace = "app.reeflat.mobile"
+    buildFeatures { buildConfig = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
     compileSdk = 36
     ndkVersion = "28.2.13676358"
     defaultConfig {
@@ -52,4 +57,8 @@ tasks.named("preBuild").configure { dependsOn "stageWorkbench" }
 
 dependencies {
     implementation files(nshArchive)
+    implementation "androidx.core:core:1.17.0"
+
+    implementation("com.google.code.gson:gson:2.11.0") { transitive = false }
+    testImplementation files(new File(gradle.gradleHomeDir, "lib/junit-4.13.2.jar"), new File(gradle.gradleHomeDir, "lib/hamcrest-core-1.3.jar"))
 }

@@ -80,6 +80,38 @@ pub struct Unit {
     pub file_resolution: Option<Value>,
 }
 impl Unit {
+    fn signed_records(&self) -> bool {
+        if self.workspace_clear.is_some() || self.file_resolution.is_some() {
+            return false;
+        }
+        let Some(owner) = self
+            .changes
+            .iter()
+            .find(|c| c.domain != "platform")
+            .map(|c| c.domain.as_str())
+        else {
+            return false;
+        };
+        self.changes.iter().all(|c| {
+            if !c.blobs.is_empty() && c.kind != "reeflat-attachments" {
+                return false;
+            }
+            if c.domain == owner {
+                return c.base_revision.is_some()
+                    || c.fields
+                        .get("reeflatCollectionSchema")
+                        .is_some_and(|f| f.value.is_string());
+            }
+            c.domain == "platform"
+                && c.kind == "entity-ownership"
+                && c.base_revision.is_none()
+                && c.op == "upsert"
+                && self
+                    .changes
+                    .iter()
+                    .any(|record| record.domain == owner && record.entity_id == c.entity_id)
+        })
+    }
     pub fn fingerprint(&self) -> Result<String> {
         let mut u = self.clone();
         u.transaction.id.clear();
@@ -449,19 +481,59 @@ impl Root {
         changes: Vec<Change>,
         file_resolution: Option<Value>,
     ) -> Result<Batch> {
-        let key = self.signing_identity()?;
         let mut s = self.inner.lock().unwrap();
         s.check()?;
+        require(!s.offline, DENY)?;
+        let db = s.db[1].unchecked_transaction()?;
+        let batch = s.signed_batch(epoch, generation, request, changes, file_resolution)?;
+        db.commit()?;
+        s.changed();
+        Ok(batch)
+    }
+}
+impl Stores {
+    pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {
+        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
+        let binding: Value = serde_json::from_str(&raw)?;
+        let epoch = text(&binding, "epoch");
+        let generation = if binding["role"] == "hub" {
+            self.db[0].query_row("SELECT json_extract(value_json,'$.generation') FROM app_settings WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.revoked')=0",params![format!("sync-v1-members:{epoch}"),self.g.device_id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()
+        } else {
+            binding["memberGeneration"]
+                .as_str()
+                .or_else(|| binding["admission"]["member"]["generation"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if !is_id(epoch) || !is_id(&generation) {
+            return Ok(None);
+        }
+        Ok(Some((epoch.into(), generation)))
+    }
+    pub(in crate::workspace) fn signed_batch(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        changes: Vec<Change>,
+        file_resolution: Option<Value>,
+    ) -> Result<Batch> {
+        let s = self;
+        let key = s.sync_key()?;
+        let db = &s.db[1];
         require(
-            !s.offline && is_id(epoch) && is_id(generation) && is_id(request),
+            !db.is_autocommit()
+                && !s.offline
+                && is_id(epoch)
+                && is_id(generation)
+                && is_id(request),
             DENY,
         )?;
         let g = s.g.clone();
-        let db = s.db[1].transaction()?;
         let mut deps = BTreeMap::new();
         for change in &changes {
             let k = change.key();
-            let head = graph_value(&db, &head_name(epoch, &k))?.unwrap_or_default();
+            let head = graph_value(db, &head_name(epoch, &k))?.unwrap_or_default();
             deps.insert(
                 k.clone(),
                 Dependency {
@@ -492,7 +564,10 @@ impl Root {
             rule: if changes.len() == 1 {
                 String::new()
             } else {
-                "platform".into()
+                changes
+                    .iter()
+                    .find(|c| c.domain != "platform")
+                    .map_or_else(|| "platform".into(), |c| c.domain.clone())
             },
             changes,
             workspace_clear: None,
@@ -526,10 +601,10 @@ impl Root {
         } else {
             db.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,bytes,hash])?;
         }
-        db.commit()?;
-        s.changed();
         Ok(batch)
     }
+}
+impl Root {
     pub fn pending_batches(&self, epoch: &str) -> Result<Vec<Vec<u8>>> {
         let s = self.inner.lock().unwrap();
         s.check()?;

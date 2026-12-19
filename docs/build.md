@@ -58,39 +58,21 @@ Android 打包 `bundle.nshc` 和权限清单。
 
 ## Windows
 
-将 `REEFLAT_SPACE` 设为新空间路径。
+先用[空间命令](storage.md)创建空间。
+将 `REEFLAT_SPACE` 设为空间绝对路径。
 先将 `apps/ui/dist/native/assets` 复制到可执行文件旁。
 保留 `assets` 目录名和内部结构。
 执行 `cargo run --locked -p reeflat-desktop`。
 同一空间只能有一个写入进程。
 托盘图标可恢复窗口。关闭主窗会退出。
-附加 `-- --smoke` 可检查首个读取请求。
-此模式在短暂展示后自动退出。
-宿主不启用 NSH 更新功能或安装器。
+宿主不启用 NSH 更新器。
 
 ## Web 与无界面服务
 
 执行 `cargo build --locked -p reeflat-server`。
-服务无需图形运行时。
-启动前单独设置以下环境变量。
-
-| 变量 | 内容 |
-| --- | --- |
-| `REEFLAT_WEB` | 指向 `apps/ui/dist/web/Reeflat` |
-| `REEFLAT_SPACE` | 独占空间路径。须与静态目录分离 |
-| `REEFLAT_TOKEN` | 至少 24 个可见 ASCII 字符的随机令牌 |
-| `REEFLAT_BIND` | 可选，默认 `127.0.0.1:8080` |
-
-执行 `cargo run --locked -p reeflat-server`。
-浏览器访问监听地址，输入令牌并连接。
-`GET /health` 公开返回版本号。
-`POST /api/reading` 接受 `record` 和 `week`。
-`GET /api/events` 发送 SSE 刷新事件。
-`POST /api/workbench` 处理表格和画布。
-`GET /api/extension` 返回验签脚本和汇总。
-所有 `/api` 接口均要求 Bearer 令牌。
-写入时复用记录 ID 可安全重试。
-同 ID 不同内容返回冲突。
+按[服务部署说明](workbench.md)配置运行模式和密钥。
+本机健康检查使用 `reeflat-server --healthcheck`。
+浏览器访问要求 HTTPS。
 
 ## Android
 

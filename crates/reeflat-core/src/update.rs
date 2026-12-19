@@ -1,22 +1,24 @@
 use crate::{StagingPath, storage};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
 use reeflat_contract::{APP_VERSION, Fault, sha256};
 use semver::Version;
-use serde::Deserialize;
+use serde_json::{Value, json};
+pub mod diagnostics;
+pub mod handoff;
+pub mod manifest;
+mod trust;
+use manifest::release_channel;
 use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
-    channel: String,
     version: String,
     size: u64,
     sha256: String,
-    signature: String,
 }
 
 pub struct Update {
@@ -27,12 +29,24 @@ pub struct Update {
 }
 
 pub struct VerifiedSetup {
+    version: String,
     path: PathBuf,
     digest: String,
     size: u64,
 }
 
 impl VerifiedSetup {
+    pub fn begin_update(&self, directory: &Path) -> Result<(), Fault> {
+        let target = Version::parse(&self.version).map_err(|_| Fault::Invalid)?;
+        handoff::begin(
+            directory,
+            APP_VERSION,
+            &self.version,
+            release_channel(&target).ok_or(Fault::Invalid)?,
+            reeflat_contract::now_ms(),
+        )
+        .map_err(storage)
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -51,65 +65,63 @@ impl VerifiedSetup {
 }
 
 impl Update {
+    pub fn release(bytes: &[u8], channel: &str) -> Result<Self, Fault> {
+        let metadata = manifest::parse(bytes, channel).ok_or(Fault::Invalid)?;
+        let decode = |v: &str| {
+            String::from_utf8(STANDARD.decode(v).map_err(|_| Fault::Integrity)?)
+                .map_err(|_| Fault::Integrity)
+        };
+        let key = decode(trust::compiled_key(&metadata).ok_or(Fault::Integrity)?)?;
+        let signature = decode(
+            metadata["platforms"]["windows-x86_64"]["signature"]
+                .as_str()
+                .ok_or(Fault::Invalid)?,
+        )?;
+        let signer = PublicKey::decode(&key).map_err(|_| Fault::Integrity)?;
+        let signature = Signature::decode(&signature).map_err(|_| Fault::Integrity)?;
+        Self::verified(&metadata, signer, signature)
+    }
+    fn verified(metadata: &Value, signer: PublicKey, signature: Signature) -> Result<Self, Fault> {
+        let (size, hash) = manifest::installer_metadata(metadata).ok_or(Fault::Invalid)?;
+        let version = metadata["version"].as_str().ok_or(Fault::Invalid)?;
+        if Version::parse(version).map_err(|_| Fault::Invalid)?
+            <= Version::parse(APP_VERSION).map_err(|_| Fault::Invalid)?
+        {
+            return Err(Fault::Invalid);
+        }
+        signer
+            .verify_stream(&signature)
+            .map_err(|_| Fault::Integrity)?;
+        Ok(Self {
+            manifest: Manifest {
+                version: version.into(),
+                size: size as u64,
+                sha256: hash.into(),
+            },
+            filename: format!("Reeflat_{version}_x64-setup.exe"),
+            signer,
+            signature,
+        })
+    }
     pub fn parse(
         bytes: &[u8],
         manifest_signature: &str,
         channel: &str,
         public_key: &str,
     ) -> Result<Self, Fault> {
-        if bytes.len() > 65536
-            || manifest_signature.len() > 4096
-            || manifest_signature.lines().count() != 4
-        {
-            return Err(Fault::Invalid);
-        }
+        let metadata = manifest::parse(bytes, channel).ok_or(Fault::Invalid)?;
         let signer = PublicKey::from_base64(public_key).map_err(|_| Fault::Integrity)?;
         let detached = Signature::decode(manifest_signature).map_err(|_| Fault::Integrity)?;
         signer
             .verify(bytes, &detached, false)
             .map_err(|_| Fault::Integrity)?;
-        let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| Fault::Invalid)?;
-        let release = Version::parse(&manifest.version).map_err(|_| Fault::Invalid)?;
-        let preview = release
-            .pre
+        let encoded = metadata["platforms"]["windows-x86_64"]["signature"]
             .as_str()
-            .strip_prefix("rc.")
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|v| v > 0);
-        if release <= Version::parse(APP_VERSION).map_err(|_| Fault::Invalid)?
-            || !release.build.is_empty()
-            || manifest.channel != channel
-            || !(channel == "stable" && release.pre.is_empty() || channel == "preview" && preview)
-            || !(1..=256 * 1024 * 1024).contains(&manifest.size)
-            || manifest.sha256.len() != 64
-            || !manifest
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || manifest.signature.lines().count() != 4
-            || !manifest.signature.starts_with("untrusted comment: ")
-        {
-            return Err(Fault::Invalid);
-        }
-        let filename = format!("Reeflat_{release}_x64-setup.exe");
-        let signature = Signature::decode(&manifest.signature).map_err(|_| Fault::Integrity)?;
-        if signature.trusted_comment()
-            != format!(
-                "reeflat nsis {channel} {filename} {} {}",
-                manifest.size, manifest.sha256
-            )
-        {
-            return Err(Fault::Integrity);
-        }
-        signer
-            .verify_stream(&signature)
+            .ok_or(Fault::Invalid)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| Fault::Integrity)?;
+        let signature = Signature::decode(std::str::from_utf8(&bytes).map_err(|_| Fault::Invalid)?)
             .map_err(|_| Fault::Integrity)?;
-        Ok(Self {
-            manifest,
-            filename,
-            signer,
-            signature,
-        })
+        Self::verified(&metadata, signer, signature)
     }
 
     pub fn version(&self) -> &str {
@@ -163,6 +175,7 @@ impl Update {
         }
         fs::hard_link(&staging.0, &path).map_err(storage)?;
         Ok(VerifiedSetup {
+            version: self.manifest.version.clone(),
             path,
             digest: self.manifest.sha256.clone(),
             size: total,

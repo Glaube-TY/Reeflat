@@ -339,6 +339,7 @@ impl Root {
     ) -> Result<Self> {
         destination(path)?;
         let exists = present(path)?;
+        require(!exists || !present(&path.join("manifest.json"))?, BAD)?;
         let selected = matches!(intent, Intent::Select { .. });
         let expected = match intent {
             Intent::Select { expected, .. } | Intent::Resume { expected } => expected,

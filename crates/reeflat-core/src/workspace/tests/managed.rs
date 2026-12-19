@@ -918,3 +918,50 @@ fn panel_removal_and_uninstall_detach_without_deleting_files() -> Result<()> {
     assert_eq!(fs::read(&source)?, b"original");
     Ok(())
 }
+#[test]
+fn managed_writes_share_transaction_with_publication() -> Result<()> {
+    let (_parent, _proof, root) = create()?;
+    root.prepare_sync_identity()?;
+    let epoch = id()?;
+    let generation = id()?;
+    {
+        let s = root.inner.lock().unwrap();
+        s.db[0].execute(
+            "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+            params![
+                format!("device:{}", s.g.device_id),
+                canonical(&json!({"role":"client","epoch":epoch,"memberGeneration":generation}))?,
+                now()
+            ],
+        )?;
+    }
+    let plugin = session(&root)?;
+    let request = json!({"typeKey":"entries","requestId":uid(302),"entityId":uid(301),"values":{"title":"x"}});
+    call(&plugin, "data.create", request.clone())?;
+    call(&plugin, "data.create", request)?;
+    call(&plugin, "files.write", write())?;
+    call(&plugin, "files.write", write())?;
+    let pending = root.pending_batches(&epoch)?;
+    assert_eq!(pending.len(), 2);
+    let records: sync::Batch = serde_json::from_slice(&pending[0])?;
+    assert_eq!(records.units[0].changes[0].domain, "notes");
+    assert_eq!(records.units[0].changes[1].kind, "entity-ownership");
+    let projection = json!({"deleted":false,"fields":records.units[0].changes[0].fields});
+    let (_peer_dir, _peer_secrets, peer) = create()?;
+    {
+        let stores = peer.inner.lock().unwrap();
+        let transaction = stores.db[1].unchecked_transaction()?;
+        for _ in 0..2 {
+            records::apply_replica(&transaction, "notes", "entries", &uid(301), &projection)?;
+        }
+        transaction.commit()?;
+    }
+    let mut exported = vec![];
+    peer.export_sparse(&mut exported, None)?;
+    let lines = String::from_utf8(exported).unwrap();
+    assert!(lines.contains(&uid(301)) && lines.contains("title"));
+    let files: sync::Batch = serde_json::from_slice(&pending[1])?;
+    assert_eq!(files.units[0].changes.len(), 3);
+    assert_eq!(files.units[0].transaction.member_generation, generation);
+    Ok(())
+}

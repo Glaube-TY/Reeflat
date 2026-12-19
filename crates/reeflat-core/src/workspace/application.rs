@@ -371,3 +371,17 @@ impl ApplicationSettings {
         })
     }
 }
+impl ApplicationSettings {
+    pub fn installation(&self) -> Result<String> {
+        self.change("installation", 128, |raw| {
+            if raw.is_empty() {
+                let value = id()?;
+                let encoded = encode(&value)?;
+                return Ok((value, Some(encoded)));
+            }
+            let value: String = wire::decode(raw).map_err(|_| BAD)?;
+            require(is_id(&value), BAD)?;
+            Ok((value, None))
+        })
+    }
+}

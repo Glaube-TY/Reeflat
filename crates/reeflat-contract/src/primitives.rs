@@ -77,21 +77,3 @@ impl Hlc {
         Ok(self.clone())
     }
 }
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpaceManifest {
-    pub space_id: String,
-    pub active: GenerationPointer,
-    pub history: Vec<GenerationPointer>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GenerationPointer {
-    pub id: String,
-    pub meta: String,
-    pub data: String,
-    pub sync: String,
-    pub local: String,
-}

@@ -3,6 +3,12 @@ mod entities;
 mod icons;
 mod resources;
 pub trait Platform: Send + Sync {
+    fn alarms(&self, _policy: &Value, _plan: &Value) -> Result<()> {
+        Ok(())
+    }
+    fn notify(&self, _payload: &Value) -> Result<String> {
+        Err(UNAVAILABLE)
+    }
     fn supports(&self, operation: &str) -> bool;
     fn select(&self, plugin: &str, purpose: &str) -> Result<Option<PathBuf>>;
     fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()>;
@@ -286,6 +292,9 @@ impl Host {
         }
         if op == "system.icons.normalize" || op == "system.links.icon" {
             return self.icon(ctx, op, v);
+        }
+        if op == "system.launch.outcome" {
+            return self.outcome(&caller(ctx)?.binding, op, v);
         }
         if op == "system.files.open-outcome" {
             let b = &caller(ctx)?.binding;

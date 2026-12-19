@@ -6,14 +6,20 @@ license.workspace = true
 publish = false
 
 [dependencies]
-serde_json.workspace = true
+reeflat-sync.workspace = true
+url="2"
+tokio-rustls={version="0.26",default-features=false,features=["ring","tls12"]}
 reeflat-contract.workspace = true
 reeflat-core.workspace = true
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+
 tower-http = { version = "0.6", features = ["fs"] }
 
+[target.'cfg(unix)'.dependencies]
+libc="0.2"
+
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

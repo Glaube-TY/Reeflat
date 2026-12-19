@@ -506,6 +506,7 @@ impl Session<'_> {
             ],
         )?;
         self.check(true)?;
+        s.queue_file(&c.request)?;
         tx.commit()?;
         self.checkpoint("committed")?;
         projection(runtime, &self.installation, c, "published", prior.as_ref())?;

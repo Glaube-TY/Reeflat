@@ -1,0 +1,200 @@
+{
+  "notifications.conflicts": {
+    "operationId": "notifications.conflicts",
+    "domainOperationKey": "read"
+  },
+  "notifications.status": {
+    "operationId": "notifications.status",
+    "domainOperationKey": "read"
+  },
+  "platform.notifications.configure": {
+    "operationId": "platform.notifications.configure",
+    "domainOperationKey": "write",
+    "inputSchema": {
+      "type": "object"
+    },
+    "outputSchema": {}
+  },
+  "platform.notifications.conflicts": {
+    "operationId": "platform.notifications.conflicts",
+    "domainOperationKey": "read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fireAt": {
+          "type": "string"
+        },
+        "windowMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "excludeProvider": {
+          "type": "string"
+        },
+        "excludeNotificationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fireAt"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {},
+    "agent": {
+      "safety": "read"
+    }
+  },
+  "platform.notifications.dismiss": {
+    "operationId": "platform.notifications.dismiss",
+    "domainOperationKey": "write",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "state": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "jobId",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {},
+    "agent": {
+      "safety": "routine",
+      "useResult": true
+    }
+  },
+  "platform.notifications.list": {
+    "watchable": true,
+    "operationId": "platform.notifications.list",
+    "domainOperationKey": "read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "feed": {
+          "enum": [
+            "pending",
+            "upcoming",
+            "history"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 320
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {},
+    "agent": {
+      "safety": "read"
+    }
+  },
+  "platform.notifications.open": {
+    "operationId": "platform.notifications.open",
+    "domainOperationKey": "read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {}
+  },
+  "platform.notifications.settings": {
+    "operationId": "platform.notifications.settings",
+    "domainOperationKey": "read",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "outputSchema": {},
+    "agent": {
+      "safety": "read"
+    }
+  },
+  "platform.system.actions.list": {
+    "operationId": "platform.system.actions.list",
+    "domainOperationKey": "read"
+  },
+  "platform.system.actions.observe": {
+    "operationId": "platform.system.actions.observe",
+    "domainOperationKey": "write"
+  },
+  "system.applications.icon": {
+    "operationId": "system.applications.icon",
+    "domainOperationKey": "read"
+  },
+  "system.applications.list": {
+    "operationId": "system.applications.list",
+    "domainOperationKey": "read"
+  },
+  "system.applications.open": {
+    "operationId": "system.applications.open",
+    "domainOperationKey": "write"
+  },
+  "system.desktop.icon": {
+    "operationId": "system.desktop.icon",
+    "domainOperationKey": "read"
+  },
+  "system.desktop.list": {
+    "operationId": "system.desktop.list",
+    "domainOperationKey": "read"
+  },
+  "system.desktop.menu": {
+    "operationId": "system.desktop.menu",
+    "domainOperationKey": "write"
+  },
+  "system.desktop.open": {
+    "operationId": "system.desktop.open",
+    "domainOperationKey": "write"
+  },
+  "system.files.open-outcome": {
+    "operationId": "system.files.open-outcome",
+    "domainOperationKey": "write"
+  },
+  "system.launch.outcome": {
+    "operationId": "system.launch.outcome",
+    "domainOperationKey": "write"
+  },
+  "system.links.open": {
+    "operationId": "system.links.open",
+    "domainOperationKey": "write"
+  },
+  "system.programs.icon": {
+    "operationId": "system.programs.icon",
+    "domainOperationKey": "read"
+  },
+  "system.programs.menu": {
+    "operationId": "system.programs.menu",
+    "domainOperationKey": "write"
+  },
+  "system.programs.open": {
+    "operationId": "system.programs.open",
+    "domainOperationKey": "write"
+  },
+  "system.programs.select": {
+    "operationId": "system.programs.select",
+    "domainOperationKey": "write"
+  }
+}

@@ -89,6 +89,9 @@ pub struct HubClient {
 }
 impl HubClient {
     pub fn request(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Value> {
+        parse(&self.exchange(target, bearer, body)?)
+    }
+    fn exchange(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
         require(
             hash_valid(&self.server_key)
                 && target.starts_with("/api/sync/")
@@ -111,7 +114,7 @@ impl HubClient {
         target: &str,
         bearer: &str,
         body: Option<&[u8]>,
-    ) -> Result<Value> {
+    ) -> Result<Vec<u8>> {
         let u = service_origin(address)?;
         let host = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
         let port = u.port_or_known_default().ok_or(INVALID)?;
@@ -141,16 +144,29 @@ impl HubClient {
         )
         .map_err(|_| DOWN)?;
         let mut stream = rustls::StreamOwned::new(connection, socket);
-        let method = if body.is_some() { "POST" } else { "GET" };
+        let object = target.starts_with("/api/sync/blobs/");
+        let maximum = if object { MAX_OBJECT } else { MAX_PULL };
+        let method = if object && body.is_some() {
+            "PUT"
+        } else if body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        };
         let body = body.unwrap_or_default();
-        require(body.len() <= ENVELOPE, LIMIT)?;
+        require(
+            body.len() <= if object { MAX_OBJECT } else { ENVELOPE },
+            LIMIT,
+        )?;
         let origin = &u[url::Position::BeforeHost..url::Position::AfterPort];
         let auth = if bearer.is_empty() {
             String::new()
         } else {
             format!("Authorization: Bearer {bearer}\r\n")
         };
-        let media = if target.ends_with("push-window") {
+        let media = if object {
+            "application/octet-stream"
+        } else if target.ends_with("push-window") {
             PUSH_MEDIA
         } else {
             "application/json"
@@ -158,7 +174,7 @@ impl HubClient {
         write!(stream,"{method} {target} HTTP/1.1\r\nHost: {origin}\r\n{auth}Content-Length: {}\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n",body.len()).map_err(|_|DOWN)?;
         stream.write_all(body).map_err(|_| DOWN)?;
         stream.flush().map_err(|_| DOWN)?;
-        let mut reader = BufReader::new(stream.take((MAX_PULL + 32768) as u64));
+        let mut reader = BufReader::new(stream.take((maximum + 32768) as u64));
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|_| DOWN)?;
         let status = line
@@ -186,6 +202,9 @@ impl HubClient {
                 }
             }
         }
+        if method == "PUT" && matches!(status, 201 | 204) {
+            return Ok(vec![]);
+        }
         let mut bytes = vec![];
         if chunked {
             loop {
@@ -195,7 +214,7 @@ impl HubClient {
                 if n == 0 {
                     break;
                 }
-                require(n <= MAX_PULL - bytes.len(), LIMIT)?;
+                require(n <= maximum - bytes.len(), LIMIT)?;
                 let start = bytes.len();
                 bytes.resize(start + n, 0);
                 reader.read_exact(&mut bytes[start..])?;
@@ -205,16 +224,117 @@ impl HubClient {
             }
         } else {
             let n = length.ok_or(INVALID)?;
-            require(n <= MAX_PULL, LIMIT)?;
+            require(n <= maximum, LIMIT)?;
             bytes.resize(n, 0);
             reader.read_exact(&mut bytes)?
         }
         match status {
-            200 | 410 => parse(&bytes),
+            200 | 410 => Ok(bytes),
             426 => Err(VERSION),
             409 => Err(CONFLICT),
             401 | 403 => Err(DENY),
             _ => Err(DOWN),
+        }
+    }
+}
+impl HubClient {
+    pub(in crate::workspace) fn replicate(
+        &self,
+        root: &Root,
+        welcome: &Value,
+        epoch: &str,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
+        let bearer = text(welcome, "lease");
+        require(
+            !bearer.is_empty()
+                && welcome["epoch"] == epoch
+                && welcome["spaceId"] == root.generation().space_id,
+            DENY,
+        )?;
+        let active = || {
+            require(
+                current() && !renewal_due(welcome, reeflat_contract::now_ms() as i64)?,
+                DENY,
+            )
+        };
+        active()?;
+        root.push_pending(epoch, |window| {
+            for raw in frames(window)? {
+                let batch: Batch = serde_json::from_slice(raw)?;
+                for blob in batch
+                    .units
+                    .iter()
+                    .flat_map(|u| &u.changes)
+                    .flat_map(|c| &c.blobs)
+                {
+                    active()?;
+                    let check = self.request(
+                        "/api/sync/blobs/missing",
+                        bearer,
+                        Some(&encode(&json!({"blobs":[blob]}))?),
+                    )?;
+                    if !check["missing"].as_array().ok_or(INVALID)?.is_empty() {
+                        let mut bytes = Vec::new();
+                        root.sync_object(blob)?
+                            .take(MAX_OBJECT as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        active()?;
+                        self.exchange(
+                            &format!("/api/sync/blobs/{}", blob.sha256),
+                            bearer,
+                            Some(&bytes),
+                        )?;
+                    }
+                }
+            }
+            active()?;
+            let reply = self.request("/api/sync/push-window", bearer, Some(window))?;
+            active()?;
+            Ok(reply)
+        })?;
+        let mut authors = BTreeMap::new();
+        loop {
+            active()?;
+            let after = root.watermark(epoch)?.2;
+            let page = self.request(
+                &format!("/api/sync/pull?afterSeq={after}&limit=32"),
+                bearer,
+                None,
+            )?;
+            require(page["epoch"] == epoch, MISSING)?;
+            for entry in page["entries"].as_array().ok_or(MISSING)? {
+                let writer = text(entry, "writerId");
+                for item in entry["units"].as_array().ok_or(INVALID)? {
+                    let unit: Unit = serde_json::from_value(item["original"].clone())?;
+                    let key = decode(&unit.transaction.public_key)?;
+                    require(
+                        unit.transaction.writer_id == writer
+                            && authors.get(writer).is_none_or(|v| v == &key),
+                        DENY,
+                    )?;
+                    unit.verify(text(welcome, "spaceId"), epoch, &key)?;
+                    authors.insert(writer.to_owned(), key);
+                    for blob in unit.changes.iter().flat_map(|c| &c.blobs) {
+                        if root.sync_object(blob).is_err() {
+                            active()?;
+                            let bytes = self.exchange(
+                                &format!("/api/sync/blobs/{}", blob.sha256),
+                                bearer,
+                                None,
+                            )?;
+                            active()?;
+                            root.store_sync_object(blob, bytes.as_slice())?;
+                        }
+                    }
+                }
+            }
+            active()?;
+            root.apply_page(epoch, &page, &authors)?;
+            if page["hasMore"] != true {
+                return Ok(());
+            }
+            require(root.watermark(epoch)?.2 > after, MISSING)?;
         }
     }
 }

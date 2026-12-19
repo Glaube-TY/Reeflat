@@ -408,6 +408,9 @@ impl Host {
         let ms = timestamp_ms();
         gate.tick(ms);
         gate.action(instance, space, attempt, action, ms)?;
+        if action == "local" {
+            gate.finish(ms, true, false)?;
+        }
         Ok(gate.state.clone())
     }
     pub fn startup_sync(
@@ -511,5 +514,178 @@ impl Host {
             gate.claim(timestamp_ms())?
         }
         gate.advance(stage, received, applied, timestamp_ms())
+    }
+}
+impl Host {
+    fn synchronize_once(&self, ctx: &Context) -> Result<()> {
+        require(
+            !self.closed.load(Ordering::Acquire)
+                && !self.options.force_safe
+                && !self.root.offline(),
+            UNAVAILABLE,
+        )?;
+        let relay = self.setting(RELAY)?.unwrap_or_default();
+        if relay["phase"] == "ready" && relay["paused"] != true {
+            self.sync_access().map_err(|_| DENIED)?;
+            return self
+                .relay(ctx, "check", &json!({"context":self.context}))
+                .map(|_| ());
+        }
+        let binding = self.setting(BINDING)?.unwrap_or_default();
+        if binding["role"] == "hub" {
+            let server = self.authority()?.ok_or(UNAVAILABLE)?;
+            let epoch = string(&binding, "epoch");
+            if self.root.pending_batches(epoch)?.is_empty() {
+                return Ok(());
+            }
+            let account = self.sync_access().map_err(|_| DENIED)?;
+            let proof = self.sync_credentials(ctx, false)?;
+            let probe = self.root.signed_probe(
+                &server.server_key(),
+                Some(epoch),
+                string(&proof, "token"),
+                Some(json!({"platform":1,"content":1})),
+            )?;
+            let welcome = server.handshake(&probe, false, true, timestamp_ms())?;
+            self.root.push_pending(epoch,|window|{
+                require(account.current(),DENIED)?;
+                Ok(json!({"receipts":server.push(string(&welcome,"lease"),&sync::frames(window)?,timestamp_ms())?}))
+            })?;
+            return Ok(());
+        }
+        require(
+            binding["role"] == "client" && binding["paused"] != true,
+            UNAVAILABLE,
+        )?;
+        let account = self.sync_access().map_err(|_| DENIED)?;
+        require(binding["accountId"] == account.account_id, DENIED)?;
+        let welcome = self.probe(ctx, &binding, false)?;
+        let client = HubClient {
+            address: string(&binding, "address").into(),
+            remote_address: string(&binding, "remoteAddress").into(),
+            server_key: string(&binding, "serverKey").into(),
+        };
+        client.replicate(&self.root, &welcome, string(&binding, "epoch"), || {
+            !self.closed.load(Ordering::Acquire)
+                && account.current()
+                && self
+                    .setting(BINDING)
+                    .is_ok_and(|s| s.as_ref() == Some(&binding))
+        })
+    }
+    pub fn start_replication(self: &Arc<Self>) -> Result<sync::StartupSnapshot> {
+        let ctx = Context::default();
+        let snapshot = self.startup_sync(&ctx, |service, attempt| {
+            service.startup_progress(attempt, "sync", 0, 0)?;
+            service.synchronize_once(&ctx)?;
+            service.startup_progress(attempt, "verify", 0, 0)
+        })?;
+        if snapshot.stage == "ready" && !self.options.force_safe && !self.root.offline() {
+            let mut slot = self.replication.lock().unwrap();
+            require(
+                slot.is_none() && !self.closed.load(Ordering::Acquire),
+                CONFLICT,
+            )?;
+            let owner = Arc::downgrade(self);
+            *slot = Some(
+                std::thread::Builder::new()
+                    .name("workspace-sync".into())
+                    .spawn(move || {
+                        loop {
+                            std::thread::park_timeout(Duration::from_secs(10));
+                            let Some(host) = owner.upgrade() else { return };
+                            if host.closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let _ = host.synchronize_once(&Context::default());
+                        }
+                    })?,
+            );
+        }
+        Ok(snapshot)
+    }
+}
+impl Host {
+    pub fn authority(&self) -> Result<Option<Arc<sync::SyncHub>>> {
+        let binding = self.setting(BINDING)?.unwrap_or_default();
+        if binding["role"] != "hub"
+            || self
+                .setting("embedded-hub")?
+                .is_some_and(|s| s["enabled"] == false)
+            || self.closed.load(Ordering::Acquire)
+            || self.root.offline()
+        {
+            self.authority.lock().unwrap().take();
+            return Ok(None);
+        }
+        let access = self.sync_access().map_err(|_| DENIED)?;
+        require(access.account_id == binding["accountId"], DENIED)?;
+        let history = self.accounts.signing_history()?;
+        let stamp = digest(encode(&(binding.clone(), &history))?);
+        let mut slot = self.authority.lock().unwrap();
+        if let Some((current, server)) = slot.as_ref()
+            && current == &stamp
+        {
+            return Ok(Some(server.clone()));
+        }
+        let server = Arc::new(sync::SyncHub::new(
+            self.root.clone(),
+            string(&binding, "epoch").into(),
+            access.account_id,
+            reeflat_contract::account::ISSUER.into(),
+            history,
+        )?);
+        require(server.server_key() == binding["serverKey"], DENIED)?;
+        *slot = Some((stamp, server.clone()));
+        Ok(Some(server))
+    }
+}
+#[cfg(windows)]
+impl Host {
+    #[expect(deprecated)]
+    pub fn listener_config(&self, address: std::net::Ipv4Addr) -> Result<rustls::ServerConfig> {
+        use rcgen::{
+            CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, KeyPair,
+            KeyUsagePurpose, PKCS_ED25519, SerialNumber,
+        };
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        require(
+            address.is_private() || address.is_loopback() || address.is_link_local(),
+            DENIED,
+        )?;
+        self.root.prepare_sync_identity()?;
+        let identity = self.root.signing_identity()?;
+        let mut encoded = [0u8; 48];
+        encoded[..16].copy_from_slice(&[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ]);
+        encoded[16..].copy_from_slice(identity.as_bytes());
+        let material = PrivatePkcs8KeyDer::from(encoded.as_slice());
+        let key =
+            KeyPair::from_pkcs8_der_and_sign_algo(&material, &PKCS_ED25519).map_err(|_| BAD)?;
+        let mut params = CertificateParams::new(vec![address.to_string()]).map_err(|_| BAD)?;
+        let mut serial = [0u8; 16];
+        getrandom::fill(&mut serial).map_err(|_| UNAVAILABLE)?;
+        params.serial_number = Some(SerialNumber::from_slice(&serial));
+        params.distinguished_name = DistinguishedName::new();
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let instant = time::OffsetDateTime::from_unix_timestamp(now()).map_err(|_| BAD)?;
+        params.not_before = instant - time::Duration::minutes(5);
+        params.not_after = instant
+            .replace_year(instant.year() + 10)
+            .unwrap_or(instant + time::Duration::days(3652));
+        let certificate = params.self_signed(&key).map_err(|_| BAD)?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| UNAVAILABLE)?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.der().clone()], material.clone_key().into())
+        .map_err(|_| BAD);
+        encoded.fill(0);
+        config
     }
 }

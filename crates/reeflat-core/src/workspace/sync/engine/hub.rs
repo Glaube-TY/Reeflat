@@ -281,9 +281,13 @@ impl SyncHub {
                 require(
                     u.transaction.writer_id == device
                         && u.transaction.member_generation == grant["generation"]
-                        && u.changes
+                        && (u
+                            .changes
                             .iter()
-                            .all(|c| grant["domains"].get(&c.domain).is_some()),
+                            .all(|c| grant["domains"].get(&c.domain).is_some())
+                            || grant["domains"]["content"] == 1
+                                && grant["domains"]["platform"] == 1
+                                && u.signed_records()),
                     DENY,
                 )?;
                 u.verify(text(&grant, "spaceId"), &self.epoch, &key)?;
@@ -501,7 +505,9 @@ fn commit(
     )?;
     Ok(receipt)
 }
+pub type StreamPack = Box<dyn FnOnce(&mut dyn Write) -> Result<()> + Send>;
 pub struct Response {
+    pub stream: Option<StreamPack>,
     pub status: u16,
     pub media: &'static str,
     pub body: Vec<u8>,
@@ -509,6 +515,7 @@ pub struct Response {
 fn answer(status: u16, v: Value) -> Result<Response> {
     Ok(Response {
         status,
+        stream: None,
         media: "application/json",
         body: encode(&v)?,
     })
@@ -650,6 +657,7 @@ impl SyncHub {
                 let event = json!({"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor)});
                 Ok(Response {
                     status: 200,
+                    stream: None,
                     media: "text/event-stream",
                     body: format!("id: {latest}\nevent: latest\ndata: {event}\n\n").into_bytes(),
                 })
@@ -659,16 +667,16 @@ impl SyncHub {
                     grant["domains"]["platform"] == 1 && grant["domains"]["content"] == 1,
                     Error("cold_unavailable"),
                 )?;
-                let mut result = vec![];
+                let (cut, stream) = self.prepare_pack(token, ms)?;
                 if endpoint == "cold-v1" {
-                    return answer(200, json!(self.cold_pack(token, ms, std::io::sink())?));
+                    return answer(200, json!(cut));
                 }
-                let cut = self.cold_pack(token, ms, &mut result)?;
                 require(query.get("cut") == Some(&cut.id()?), Error("cold_changed"))?;
                 Ok(Response {
                     status: 200,
+                    stream: Some(stream),
                     media: COLD_MEDIA,
-                    body: result,
+                    body: vec![],
                 })
             }
             ("POST", "blob-window") => {
@@ -696,6 +704,7 @@ impl SyncHub {
                 }
                 Ok(Response {
                     status: 204,
+                    stream: None,
                     media: "application/octet-stream",
                     body: vec![],
                 })
@@ -723,6 +732,7 @@ impl SyncHub {
                     require(digest(&body) == hash, INTEGRITY)?;
                     return Ok(Response {
                         status: 200,
+                        stream: None,
                         media: "application/octet-stream",
                         body,
                     });
@@ -737,6 +747,7 @@ impl SyncHub {
                 )?;
                 Ok(Response {
                     status: if exists { 204 } else { 201 },
+                    stream: None,
                     media: "application/octet-stream",
                     body: vec![],
                 })

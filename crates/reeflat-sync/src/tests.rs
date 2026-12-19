@@ -1,0 +1,329 @@
+use super::*;
+use crate::public::{Public, document, failure, tool_result};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::Request,
+};
+use reeflat_contract::broker::{Context, Descriptor};
+use reeflat_core::workspace;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+fn reference() -> Value {
+    serde_json::from_str(include_str!("api.json")).unwrap()
+}
+#[test]
+fn openapi_and_mcp_match_reference() {
+    let ops = [
+        Descriptor {
+            operation_id: "system.status".into(),
+            domain_operation_key: "read".into(),
+            ..Default::default()
+        },
+        Descriptor {
+            operation_id: "notes.notes.show".into(),
+            domain_operation_key: "read".into(),
+            operation_key: "show".into(),
+            api_contract_key: "notes".into(),
+            provider: "notes".into(),
+            watchable: true,
+            transports: vec!["http".into(), "mcp".into()],
+            input_schema: Some(serde_json::value::to_raw_value(&json!({"type":"object"})).unwrap()),
+            ..Default::default()
+        },
+    ];
+    let fixture = reference();
+    assert_eq!(json!(ops), fixture["ops"]);
+    assert_eq!(document(&ops, "http://localhost"), fixture["openapi"]);
+    let mut result = tool_result(failure("forbidden"));
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, result["structuredContent"]);
+    result["content"][0]["text"] = fixture["mcp"]["content"][0]["text"].clone();
+    assert_eq!(result, fixture["mcp"]);
+}
+async fn send(routes: &Router, path: &str, token: &str, input: Value) -> (u16, Value) {
+    let builder = Request::builder()
+        .uri(path)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {token}"));
+    let req = if input.is_null() {
+        builder.body(Body::empty())
+    } else {
+        builder
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(input.to_string()))
+    }
+    .unwrap();
+    let response = routes.clone().oneshot(req).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+#[tokio::test]
+async fn same_principal_distinct_entries_and_revocation() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path();
+    let secret = base.join("key");
+    std::fs::write(&secret, [31; 32]).unwrap();
+    let key = Arc::new(VolumeKey::read(&secret).unwrap());
+    let root = Root::open(&base.join("workspace"), workspace::Intent::Create, key).unwrap();
+    let settings = base.join("settings");
+    std::fs::create_dir(&settings).unwrap();
+    let host = open_host(Arc::new(root), &settings, "docker", "browser-desktop").unwrap();
+    #[cfg(windows)]
+    {
+        host.listener_config(std::net::Ipv4Addr::LOCALHOST).unwrap();
+        assert!(
+            host.listener_config(std::net::Ipv4Addr::UNSPECIFIED)
+                .is_err()
+        );
+    }
+    let stop = Context::default();
+    let routes = Gateway {
+        host: Some(host.clone()),
+        hub: None,
+        origin: "http://localhost".into(),
+        bearer: "owner".into(),
+        password: "fixture".into(),
+        api_enabled: true,
+        hub_enabled: false,
+    }
+    .routes(stop.clone());
+    let api = host.api();
+    let ctx = Context::default();
+    assert_eq!(
+        public::call(&api, &ctx, "system.status", &json!({}))["ok"],
+        true
+    );
+    assert_eq!(
+        public::call(&api, &ctx, "platform.local-api.read", &json!({}))["ok"],
+        true
+    );
+    let (status, login) = send(
+        &routes,
+        "/api/auth/login",
+        "",
+        json!({"password":"fixture"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = login["token"].as_str().unwrap();
+    let client = |method: &str, token: &str, key: &str, agent: &str| {
+        Request::builder()
+            .method(method)
+            .uri("/api/views/client")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("user-agent", agent)
+            .header("x-reeflat-view-client", key)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let run = |request| routes.clone().oneshot(request);
+    assert_eq!(
+        run(client("POST", token, "", "desktop"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let lease = run(client("POST", token, "", "mobile")).await.unwrap();
+    assert_eq!(lease.status(), 204);
+    let key = lease.headers()["x-reeflat-view-client"].to_str().unwrap();
+    let broker = |token: &str| {
+        Request::post("/api/broker")
+            .header("host", "localhost")
+            .header("user-agent", "mobile")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-reeflat-view-client", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"format":1,"id":"view","operationId":"system.status","input":{}}"#,
+            ))
+            .unwrap()
+    };
+    assert_eq!(run(broker(token)).await.unwrap().status(), 200);
+    assert_eq!(run(broker("owner")).await.unwrap().status(), 403);
+    assert_eq!(
+        run(client("DELETE", token, key, "mobile"))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(run(broker(token)).await.unwrap().status(), 410);
+    for name in [
+        "",
+        "/swagger-ui-bundle.js",
+        "/swagger-ui.css",
+        "/bootstrap.js",
+    ] {
+        let doc = run(Request::get(format!("/api/docs{name}"))
+            .header("host", "localhost")
+            .body(Body::empty())
+            .unwrap())
+        .await
+        .unwrap();
+        assert_eq!(doc.status(), 200);
+        assert_eq!(doc.headers()["cache-control"], "no-store");
+        assert!(!to_bytes(doc.into_body(), 1 << 20).await.unwrap().is_empty());
+    }
+    let packet = |op: &str| json!({"format":1,"id":"probe","operationId":op,"input":{}});
+    let rpc = |op: &str| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reeflat_call","arguments":{"operationId":op,"input":{}}}});
+    for (op, allowed) in [("system.status", true), ("platform.local-api.read", false)] {
+        let (_, browser) = send(&routes, "/api/broker", token, packet(op)).await;
+        assert_eq!(browser["ok"], allowed, "{browser}");
+        let (_, http) = send(
+            &routes,
+            &format!("/api/operations/{op}"),
+            "owner",
+            json!({}),
+        )
+        .await;
+        assert_eq!(http["ok"], allowed, "{http}");
+        let (_, mcp) = send(&routes, "/mcp", "owner", rpc(op)).await;
+        assert_eq!(mcp["result"]["structuredContent"]["ok"], allowed, "{mcp}");
+        let (_, external) = send(
+            &routes,
+            "/api/agent",
+            "rf_agent_fixture",
+            json!({"action":"invoke","operationId":op,"input":{}}),
+        )
+        .await;
+        assert_eq!(external["ok"], false, "{external}");
+    }
+    let (_, encoded) = send(
+        &routes,
+        "/api/operations/system%2Estatus",
+        "owner",
+        json!({}),
+    )
+    .await;
+    assert_eq!(encoded["ok"], true);
+    let (_, twice) = send(
+        &routes,
+        "/api/operations/system%252Estatus",
+        "owner",
+        json!({}),
+    )
+    .await;
+    assert_eq!(twice["code"], "forbidden");
+    let list = "platform.notifications.list";
+    let (_, feed) = send(&routes, "/api/broker", token, packet(list)).await;
+    assert_eq!(feed["ok"], true, "{feed}");
+    assert_eq!(feed["result"]["items"], json!([]));
+    let (_, denied) = send(
+        &routes,
+        "/api/operations/platform.notifications.list",
+        "owner",
+        json!({}),
+    )
+    .await;
+    assert_eq!(denied["ok"], false);
+    let (_, denied) = send(
+        &routes,
+        "/api/broker",
+        token,
+        packet("platform.notifications.configure"),
+    )
+    .await;
+    assert_eq!(denied["ok"], false);
+    let (_, spec) = send(&routes, "/api/openapi.json", "owner", Value::Null).await;
+    assert!(
+        spec["paths"]
+            .get("/api/operations/platform.local-api.read")
+            .is_none()
+    );
+    let (_, tools) = send(
+        &routes,
+        "/mcp",
+        "owner",
+        json!({"id":2,"jsonrpc":"2.0","method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 2);
+    let mut scoped = Context::default();
+    scoped.transport = "mcp".into();
+    assert!(
+        Public {
+            api: &api,
+            ctx: &scoped,
+            scope: "missing"
+        }
+        .operations()
+        .is_empty()
+    );
+    let stream = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/events")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer owner")
+    };
+    let denied = routes
+        .clone()
+        .oneshot(
+            stream()
+                .header("last-event-id", "3")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json!(denied.status().as_u16()), reference()["last"]);
+    let mut streams = vec![];
+    for _ in 0..8 {
+        let reply = routes
+            .clone()
+            .oneshot(
+                stream()
+                    .body(Body::from(
+                        r#"{"operationId":"platform.events.entities","input":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        streams.push(reply);
+    }
+    let overflow = routes
+        .clone()
+        .oneshot(stream().body(Body::from("{}")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(json!(overflow.status().as_u16()), reference()["busy"]);
+    drop(streams);
+    assert_eq!(
+        send(&routes, "/api/auth/logout", token, json!({})).await.0,
+        204
+    );
+    assert_eq!(
+        send(&routes, "/api/broker", token, packet("system.status"))
+            .await
+            .0,
+        401
+    );
+    for _ in 0..7 {
+        assert_eq!(
+            send(&routes, "/api/auth/login", "", json!({"password":"bad"}))
+                .await
+                .0,
+            401
+        )
+    }
+    assert_eq!(
+        send(&routes, "/api/auth/login", "", json!({"password":"bad"}))
+            .await
+            .0,
+        429
+    );
+    stop.cancel();
+    assert_eq!(
+        send(&routes, "/api/catalog", "owner", Value::Null).await.0,
+        503
+    );
+    host.close();
+}

@@ -1,0 +1,491 @@
+use crate::public::{Public, call, document};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use reeflat_contract::{broker::Context, wire};
+use reeflat_core::workspace::{catalog::Host, sync::SyncHub};
+use ring::hmac;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+pub struct Gateway {
+    pub host: Option<Arc<Host>>,
+    pub hub: Option<Arc<SyncHub>>,
+    pub origin: String,
+    pub bearer: String,
+    pub password: String,
+    pub api_enabled: bool,
+    pub hub_enabled: bool,
+}
+pub(crate) struct Server {
+    pub(crate) clients: Mutex<BTreeMap<String, crate::clients::Lease>>,
+    pub(crate) config: Gateway,
+    sessions: Mutex<BTreeMap<String, Instant>>,
+    attempts: Mutex<(Instant, u8)>,
+    normal: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
+    events: Arc<Semaphore>,
+    envelopes: Arc<Semaphore>,
+    stop: Context,
+}
+impl Gateway {
+    pub fn routes(self, stop: Context) -> Router {
+        Router::new()
+            .fallback(dispatch)
+            .with_state(Arc::new(Server {
+                config: self,
+                clients: Mutex::default(),
+                sessions: Mutex::default(),
+                attempts: Mutex::new((Instant::now(), 0)),
+                normal: Arc::new(Semaphore::new(8)),
+                waiting: Arc::new(Semaphore::new(16)),
+                events: Arc::new(Semaphore::new(8)),
+                envelopes: Arc::new(Semaphore::new(16)),
+                stop,
+            }))
+    }
+}
+fn same(expected: &str, value: &str) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_bytes());
+    !expected.is_empty()
+        && hmac::verify(
+            &key,
+            value.as_bytes(),
+            hmac::sign(&key, expected.as_bytes()).as_ref(),
+        )
+        .is_ok()
+}
+pub(crate) fn busy(delay: &'static str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, delay)],
+        "busy",
+    )
+        .into_response()
+}
+fn reject(code: u16) -> Response {
+    StatusCode::from_u16(code).unwrap().into_response()
+}
+impl Server {
+    fn login(&self, body: &Value) -> Response {
+        let mut rate = self.attempts.lock().unwrap();
+        if rate.0.elapsed() >= Duration::from_secs(60) {
+            *rate = (Instant::now(), 0)
+        }
+        if rate.1 >= 8 {
+            return busy("60");
+        }
+        rate.1 += 1;
+        drop(rate);
+        let password = body["password"].as_str().unwrap_or_default();
+        if body.as_object().map(|m| m.len()) != Some(1)
+            || password.is_empty()
+            || password.len() > 1024
+        {
+            return reject(400);
+        }
+        if !same(&self.config.password, password) {
+            return reject(401);
+        }
+        let mut bytes = [0u8; 32];
+        if getrandom::fill(&mut bytes).is_err() {
+            return reject(503);
+        }
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, start| start.elapsed() < Duration::from_secs(12 * 3600));
+        if sessions.len() >= 128 {
+            return busy("60");
+        }
+        sessions.insert(token.clone(), Instant::now());
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"token":token})),
+        )
+            .into_response()
+    }
+    async fn acquire(&self, path: &str) -> Option<OwnedSemaphorePermit> {
+        let pool = match path {
+            "/api/events" | "/api/agent/events" => &self.events,
+            p if p.starts_with("/api/sync/") => &self.envelopes,
+            _ => &self.normal,
+        };
+        if let Ok(slot) = pool.clone().try_acquire_owned() {
+            return Some(slot);
+        }
+        if !Arc::ptr_eq(pool, &self.normal) {
+            return None;
+        }
+        let _waiting = self.waiting.clone().try_acquire_owned().ok()?;
+        tokio::time::timeout(Duration::from_millis(1500), pool.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
+    }
+}
+async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    let cfg = &server.config;
+    if path == "/health" && parts.method == "GET" {
+        return Json(json!({"status":"healthy"})).into_response();
+    }
+    if server.stop.cancelled() {
+        return reject(503);
+    }
+    let headers = &parts.headers;
+    for name in [
+        "host",
+        "authorization",
+        "origin",
+        "content-type",
+        crate::clients::HEADER,
+    ] {
+        if headers.get_all(name).iter().count() > 1 {
+            return reject(400);
+        }
+    }
+    let field = |key: &str| {
+        headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    };
+    let tls = cfg.origin.starts_with("https://");
+    if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host"))
+        || headers.contains_key("origin") && field("origin") != cfg.origin
+    {
+        return reject(403);
+    }
+    let sync = path.starts_with("/api/sync/");
+    if sync && (!cfg.hub_enabled || cfg.hub.is_none())
+        || !sync && (!cfg.api_enabled || cfg.host.is_none())
+    {
+        return reject(404);
+    }
+    let client_path = path == "/api/views/client";
+    if !(client_path && parts.method == "DELETE"
+        || matches!(parts.method.as_str(), "GET" | "POST")
+        || parts.method == "PUT" && path.starts_with("/api/sync/blobs/"))
+    {
+        return reject(405);
+    }
+    if parts.method == "POST"
+        && !client_path
+        && !sync
+        && !field("content-type")
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    {
+        return reject(415);
+    }
+    let login = path == "/api/auth/login";
+    let docs = (path == "/api/docs" || path.starts_with("/api/docs/")) && parts.method == "GET";
+    let bearer = field("authorization")
+        .strip_prefix("Bearer ")
+        .unwrap_or_default();
+    let browser = server
+        .sessions
+        .lock()
+        .unwrap()
+        .get(bearer)
+        .is_some_and(|time| time.elapsed() < Duration::from_secs(43200));
+    let agent = matches!(path, "/api/agent" | "/mcp/agent" | "/api" | "/mcp")
+        && bearer.starts_with("rf_agent_");
+    if !sync && !login && !docs && !agent && !browser && !same(&cfg.bearer, bearer) {
+        return reject(401);
+    }
+    if docs {
+        let (media, content, compressed): (&str, &[u8], bool) = match path {
+            "/api/docs" | "/api/docs/" => (
+                "text/html; charset=utf-8",
+                include_bytes!("docs.html"),
+                false,
+            ),
+            "/api/docs/bootstrap.js" => (
+                "text/javascript; charset=utf-8",
+                include_bytes!("docs/bootstrap.js"),
+                false,
+            ),
+            "/api/docs/swagger-ui-bundle.js" => (
+                "text/javascript",
+                include_bytes!("docs/swagger-ui-bundle.js.gz"),
+                true,
+            ),
+            "/api/docs/swagger-ui.css" => {
+                ("text/css", include_bytes!("docs/swagger-ui.css.gz"), true)
+            }
+            _ => return reject(404),
+        };
+        let mut output=Response::builder().header(header::CONTENT_TYPE,media).header(header::REFERRER_POLICY,"no-referrer").header(header::CACHE_CONTROL,"no-store").header(header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'");
+        if compressed {
+            output = output.header(header::CONTENT_ENCODING, "gzip")
+        }
+        return output.body(Body::from(content)).unwrap();
+    }
+    if path == "/api/events" && headers.contains_key("last-event-id") {
+        return reject(409);
+    }
+    let mobile = field("sec-ch-ua-mobile") == "?1"
+        || field("user-agent").to_ascii_lowercase().contains("mobile");
+    let client_key = field(crate::clients::HEADER);
+    if client_path {
+        if !browser
+            || !mobile
+            || parts.uri.query().is_some()
+            || !matches!(to_bytes(body,0).await,Ok(bytes) if bytes.is_empty())
+        {
+            return reject(403);
+        }
+        return match parts.method.as_str() {
+            "POST" => server.client(bearer),
+            "DELETE" => {
+                server.retire(bearer, Some(client_key));
+                reject(204)
+            }
+            _ => reject(405),
+        };
+    }
+    let Some(slot) = server.acquire(path).await else {
+        return busy("1");
+    };
+    let limit = if login {
+        2048
+    } else if agent || path == "/api/events" {
+        16384
+    } else if sync {
+        (64 << 20) + 65536
+    } else {
+        6 << 20
+    };
+    let raw = match tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return reject(413),
+        Err(_) => return reject(408),
+    };
+    if sync {
+        let hub = cfg.hub.clone().unwrap();
+        let auth = field("authorization").to_owned();
+        let method = parts.method;
+        let uri = parts.uri;
+        return tokio::task::spawn_blocking(move || {
+            let response = hub.serve(
+                method.as_str(),
+                uri.path_and_query().unwrap().as_str(),
+                &auth,
+                &raw,
+                tls,
+                reeflat_contract::now_ms() as i64,
+            );
+            let body = if let Some(stream) = response.stream {
+                let (tx, rx) = mpsc::channel(2);
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let mut out = Chunks(tx);
+                    if stream(&mut out).is_err() {
+                        let _ = out
+                            .0
+                            .blocking_send(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            } else {
+                Body::from(response.body)
+            };
+            Response::builder()
+                .status(response.status)
+                .header(header::CONTENT_TYPE, response.media)
+                .body(body)
+                .unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| reject(500));
+    }
+    let input = if parts.method == "GET" {
+        Value::Null
+    } else {
+        match wire::decode_value(&raw) {
+            Ok(body) => body,
+            Err(_) => return reject(400),
+        }
+    };
+    if login {
+        return if parts.method == "POST" && !cfg.password.is_empty() {
+            server.login(&input)
+        } else {
+            reject(404)
+        };
+    }
+    if browser && path == "/api/auth/logout" && parts.method == "POST" {
+        server.sessions.lock().unwrap().remove(bearer);
+        server.retire(bearer, None);
+        return reject(204);
+    }
+    let api = cfg.host.as_ref().unwrap().api();
+    let query = url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect::<BTreeMap<_, _>>();
+    let mut ctx = server.stop.child();
+    let transport = if path.starts_with("/mcp") {
+        "mcp"
+    } else if path == "/api/catalog" {
+        query.get("transport").map_or("http", String::as_str)
+    } else {
+        "http"
+    };
+    if !matches!(transport, "http" | "mcp") {
+        return reject(400);
+    }
+    ctx.transport = transport.into();
+    ctx.browser_session = browser && matches!(path, "/api/broker" | "/api/events");
+    let mut active = None;
+    if !client_key.is_empty() {
+        if !browser || !mobile || path != "/api/broker" {
+            return reject(403);
+        }
+        let Some(id) = server.bind_client(bearer, client_key) else {
+            return reject(410);
+        };
+        active = Some(crate::clients::Active(
+            server.clone(),
+            client_key.into(),
+            id.clone(),
+        ));
+        ctx.view_client = Some(id);
+    }
+    let scope = path.strip_prefix("/mcp/plugins/").unwrap_or_default();
+    let Ok(scope) = percent_encoding::percent_decode_str(scope).decode_utf8() else {
+        return reject(400);
+    };
+    if path.starts_with("/mcp/plugins/") && !reeflat_contract::schema::plugin_key(&scope) {
+        return reject(404);
+    }
+    if path == "/api/events" && parts.method == "POST" {
+        return events(api, ctx, input, slot);
+    }
+    let origin = cfg.origin.clone();
+    let token = agent.then(|| bearer.to_owned());
+    let route = path.to_owned();
+    let scope = scope.into_owned();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _active = active;
+        let public = Public {
+            api: &api,
+            ctx: &ctx,
+            scope: &scope,
+        };
+        let result = match (parts.method.as_str(), route.as_str()) {
+            ("GET", "/api/catalog") => {
+                public.catalog(query.get("plugin").map_or("", String::as_str))
+            }
+            ("GET", "/api/openapi.json") => document(&public.operations(), &origin),
+            ("POST", "/api/agent" | "/api") if agent => {
+                public.agent(token.as_deref().unwrap(), &input)
+            }
+            ("POST", "/mcp/agent") if agent => public.mcp(&input, token.as_deref()),
+            ("POST", "/mcp") => public.mcp(&input, token.as_deref()),
+            ("POST", _) if !scope.is_empty() => public.mcp(&input, None),
+            ("POST", _) if route.starts_with("/api/operations/") => {
+                let Ok(operation) =
+                    percent_encoding::percent_decode_str(&route["/api/operations/".len()..])
+                        .decode_utf8()
+                else {
+                    return reject(400);
+                };
+                public.invoke(&operation, &input)
+            }
+            ("POST", "/api/broker") if browser => {
+                if input.get("transport").is_some() {
+                    return reject(400);
+                }
+                json!(api.handle_frame(&ctx, &raw))
+            }
+            _ => return reject(404),
+        };
+        ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| reject(500))
+}
+struct Chunks(mpsc::Sender<io::Result<Bytes>>);
+impl Write for Chunks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(65536);
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(&bytes[..n])))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn events(
+    api: reeflat_contract::broker::Broker,
+    ctx: Context,
+    input: Value,
+    slot: OwnedSemaphorePermit,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(2);
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut receipt = call(&api, &ctx, "platform.events.subscribe", &input);
+        let id = receipt["result"]["subscriptionId"].clone();
+        while !ctx.cancelled() && !tx.is_closed() {
+            let result = &receipt["result"];
+            if receipt["ok"] != true {
+                let _ = tx.blocking_send(Ok(Bytes::from(format!(
+                    "event: error\ndata: {receipt}\n\n"
+                ))));
+                break;
+            }
+            if tx
+                .blocking_send(Ok(Bytes::from(format!(
+                    "event: {}\ndata: {result}\n\n",
+                    result["kind"].as_str().unwrap_or("message")
+                ))))
+                .is_err()
+            {
+                break;
+            }
+            receipt = call(
+                &api,
+                &ctx,
+                "platform.events.next",
+                &json!({"subscriptionId":id,"afterSequence":result["sequence"],"waitMs":1000}),
+            )
+        }
+        if !id.is_null() {
+            let mut close = Context::default();
+            close.transport = ctx.transport;
+            call(
+                &api,
+                &close,
+                "platform.events.close",
+                &json!({"subscriptionId":id}),
+            );
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response()
+}

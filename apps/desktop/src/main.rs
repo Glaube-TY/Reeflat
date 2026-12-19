@@ -1,4 +1,10 @@
 #[cfg(windows)]
+mod supervisor;
+#[cfg(windows)]
+mod system;
+#[cfg(windows)]
+mod updates;
+#[cfg(windows)]
 mod windows_host;
 
 #[cfg(windows)]

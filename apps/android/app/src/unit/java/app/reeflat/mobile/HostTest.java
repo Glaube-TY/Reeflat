@@ -1,0 +1,57 @@
+package app.reeflat.mobile;
+import org.junit.Test;
+import static org.junit.Assert.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class HostTest {
+ @Test public void overlappingActivitiesCloseBeforeReopen() throws Exception {
+  AtomicInteger active = new AtomicInteger();
+  ReeflatHostCoordinator<Integer> hosts = new ReeflatHostCoordinator<>((elapsed, phase) -> {});
+  ReeflatHostCoordinator<Integer>.Lease first = hosts.acquire(active::incrementAndGet, ignored -> active.decrementAndGet());
+  assertEquals(1,first.ready.get(5,TimeUnit.SECONDS).intValue());
+  ReeflatHostCoordinator<Integer>.Lease next = hosts.acquire(active::incrementAndGet, ignored -> active.decrementAndGet());
+  first.retire();
+  assertEquals(1,next.ready.get(5,TimeUnit.SECONDS).intValue());
+  next.retire();
+ }
+ @Test public void updateGateReleasesOnFailureAndRequiresSameEdition() throws Exception {
+  AtomicInteger open=new AtomicInteger();
+  AtomicInteger releases=new AtomicInteger();
+  ReeflatHostCoordinator<Integer> hosts=new ReeflatHostCoordinator<>((elapsed,phase)->{});
+  var lease=hosts.acquire(open::incrementAndGet, ignored->open.decrementAndGet());
+  assertEquals(1,lease.ready.get(5,TimeUnit.SECONDS).intValue());
+  assertEquals("permission",lease.prepareInstallation(true,()->"failure",releases::incrementAndGet,()->fail()));
+  assertEquals("update_snapshot_failed",lease.prepareInstallation(false,()->"update_snapshot_failed",releases::incrementAndGet,()->fail()));
+  assertEquals(1,releases.get());
+  assertEquals(1,open.get());
+  assertEquals("",lease.prepareInstallation(false,()->"",releases::incrementAndGet,()->assertEquals(1,open.get())));
+  assertEquals(0,open.get());
+  assertTrue(hosts.paused());
+  assertFalse(hosts.resumeAfterUpdate(false));
+  assertTrue(hosts.resumeAfterUpdate(true));
+  assertFalse(hosts.paused());
+ }
+ @Test public void updateArtifactBoundsAndOrigin(){
+  String version="1.2.3-rc.1";
+  String hash="a".repeat(64);
+  String url=ReleaseUpdate.assetURL("github",version);
+  assertEquals("preview",ReleaseUpdate.channel(version));
+  assertTrue(ReleaseUpdate.compareVersions("1.2.3",version)>0);
+  assertTrue(ReleaseUpdate.validAsset(version,url,268435456L,hash));
+  assertFalse(ReleaseUpdate.validAsset(version,url,268435457L,hash));
+  assertFalse(ReleaseUpdate.validAsset(version,url+"?x",1,hash));
+  assertFalse(ReleaseUpdate.validRedirect(java.net.URI.create("https://example.org/apk")));
+ }
+ @Test public void debugCannotInstall() {
+  assertTrue(BuildConfig.DEBUG);
+  assertFalse(UpdatePolicy.installable());
+ }
+ @Test public void independentChannelBackoff() {
+  UpdatePolicy policy=new UpdatePolicy();
+  for(int i=1;i<=6;i++) assertEquals(Math.min(i,4),policy.record("stable",true));
+  assertEquals(1,policy.record("preview",true));
+  assertEquals(0,policy.record("stable",false));
+  assertEquals(268435456L, ReleaseUpdate.MAX_APK);
+ }
+}

@@ -1,0 +1,88 @@
+use super::{Gateway, Host, Secure};
+use reeflat_contract::broker::Context;
+use reeflat_core::workspace::sync::SyncHub;
+use serde_json::{Value, json};
+use std::{
+    net::{Ipv4Addr, UdpSocket},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+fn private_address() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip),
+        _ => None,
+    }
+}
+fn network(host: &Host) -> Value {
+    crate::public::call(
+        &host.api(),
+        &Context::default(),
+        "platform.local-api.read",
+        &json!({}),
+    )["result"]
+        .take()
+}
+fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: Ipv4Addr) -> bool {
+    if private_address() != Some(address) || network(host) != *config {
+        return false;
+    }
+    match (hub, host.authority().ok().flatten()) {
+        (None, None) => true,
+        (Some(active), Some(current)) => Arc::ptr_eq(active, &current),
+        _ => false,
+    }
+}
+pub(super) async fn serve(host: Arc<Host>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let config = network(&host);
+        let remote = config["remoteEnabled"] == true;
+        let hub = host.authority().ok().flatten();
+        if !remote && hub.is_none() {
+            continue;
+        }
+        let Some(address) = private_address() else {
+            continue;
+        };
+        let Some(port) = config["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            continue;
+        };
+        let Ok(socket) = TcpListener::bind((address, port)).await else {
+            continue;
+        };
+        let Ok(tls) = host.listener_config(address) else {
+            continue;
+        };
+        let stop = Context::default();
+        let router = Gateway {
+            host: Some(host.clone()),
+            hub: hub.clone(),
+            bearer: config["token"].as_str().unwrap_or_default().into(),
+            password: String::new(),
+            origin: format!("https://{address}:{port}"),
+            api_enabled: remote,
+            hub_enabled: hub.is_some(),
+        }
+        .routes(stop.clone());
+        let closed = shutdown.clone();
+        let current = host.clone();
+        let _ = axum::serve(Secure(socket, TlsAcceptor::from(Arc::new(tls))), router)
+            .with_graceful_shutdown(async move {
+                while !closed.load(Ordering::Acquire)
+                    && unchanged(&current, &config, hub.as_ref(), address)
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                stop.cancel();
+            })
+            .await;
+    }
+}

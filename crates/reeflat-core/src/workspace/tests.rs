@@ -878,39 +878,22 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
     Ok(())
 }
 #[test]
-fn separate_manifest_does_not_authorize_creation_or_fallback() -> Result<()> {
+fn mixed_layout_is_rejected_before_creating_any_file() -> Result<()> {
     let parent = tempfile::tempdir()?;
     let path = parent.path();
-    let legacy = path.join("reeflat.json");
-    fs::write(&legacy, b"opaque")?;
-    assert!(matches!(
-        crate::Space::open(path),
-        Err(reeflat_contract::Fault::RecoveryRequired)
-    ));
-    assert!(!path.join("manifest.json").exists());
-    fs::remove_file(&legacy)?;
-    drop(crate::Space::open(path).unwrap());
-    fs::write(&legacy, b"opaque")?;
-    fs::create_dir(path.join("database"))?;
-    let manifest = fs::read(path.join("manifest.json"))?;
-    drop(crate::Space::open(path).unwrap());
-    assert_eq!(fs::read(&legacy)?, b"opaque");
-    assert!(matches!(
-        crate::Space::rebuild(path),
-        Err(reeflat_contract::Fault::RecoveryRequired)
-    ));
-    let parsed: Value = serde_json::from_slice(&manifest)?;
-    let folder = path
-        .join("generations")
-        .join(parsed["active"]["id"].as_str().unwrap());
-    assert!(
-        folder.starts_with(path.join("generations"))
-            && folder.parent() == Some(path.join("generations").as_path())
-    );
-    fs::rename(folder, path.join("held"))?;
-    assert!(crate::Space::open(path).is_err());
-    assert!(!path.join("quarantine").exists());
-    assert_eq!(fs::read(path.join("manifest.json"))?, manifest);
+    for name in ["reeflat.json", "manifest.json"] {
+        fs::write(path.join(name), b"opaque")?;
+    }
+    for intent in [Intent::Resume { expected: "" }, Intent::Create] {
+        assert_eq!(
+            Root::open(path, intent, Arc::new(Proof::default())).err(),
+            Some(BAD)
+        );
+        assert_eq!(fs::read_dir(path)?.count(), 2);
+        for name in ["reeflat.json", "manifest.json"] {
+            assert_eq!(fs::read(path.join(name))?, b"opaque");
+        }
+    }
     Ok(())
 }
 mod managed;

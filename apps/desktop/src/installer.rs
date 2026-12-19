@@ -69,6 +69,7 @@ fn handoff(
 
 pub fn install(setup: &VerifiedSetup, folder: &Path, explicit: bool) -> Result<(), Fault> {
     handoff(setup, folder, explicit, |path| {
+        setup.begin_update(folder)?;
         Command::new(path)
             .spawn()
             .map(|_| ())

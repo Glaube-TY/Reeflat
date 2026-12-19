@@ -1,5 +1,6 @@
 use super::*;
 struct Surface {
+    client: Option<String>,
     binding: Arc<Binding>,
     description: Value,
     declaration: Value,
@@ -89,6 +90,16 @@ impl Host {
         }
         self.api().invoke(ctx, op, Some(input))
     }
+    pub fn close_view_client(&self, client: &str) {
+        self.views.lock().unwrap().mounted.retain(|_, view| {
+            if view.client.as_deref() == Some(client) {
+                view.alive.store(false, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        })
+    }
     pub fn suspend_views(&self) {
         self.views.lock().unwrap().clear()
     }
@@ -125,7 +136,9 @@ impl Host {
             INVALID,
         )?;
         require(
-            (mount != "desktop") == matches!(self.options.frontend.as_str(), "mobile" | "android"),
+            (mount != "desktop")
+                == (ctx.view_client.is_some()
+                    || matches!(self.options.frontend.as_str(), "mobile" | "android")),
             DENIED,
         )?;
         let b = self.binding(key)?;
@@ -191,6 +204,7 @@ impl Host {
             d["resources"] = r.clone()
         }
         let lease = Arc::new(Surface {
+            client: ctx.view_client.clone(),
             binding: b,
             description: d,
             declaration,
@@ -245,6 +259,7 @@ impl Host {
             .get(surface)
             .cloned()
             .ok_or(MISSING)?;
+        require(ctx.view_client == lease.client, DENIED)?;
         let alive = lease.alive.clone();
         let b = lease.binding.clone();
         require(b.current(), DENIED)?;

@@ -30,7 +30,39 @@ fn minisign_loopback_stream_cancel_tamper_and_explicit_handoff() {
         format!("untrusted comment: test\n{packet}\ntrusted comment: {comment}\n{global}\n")
     };
     let signed = sign(&bytes, &comment);
-    let manifest=serde_json::json!({"sha256":digest,"size":bytes.len(),"version":version,"channel":"stable","signature":signed}).to_string();
+    let prefix = format!(
+        "https://github.com/Glaube-TY/Reeflat/releases/download/v{version}/Reeflat_{version}_"
+    );
+    let artifact = |suffix: &str| serde_json::json!({"size":bytes.len(),"sha256":digest,"url":format!("{prefix}{suffix}")});
+    let setup = artifact("x64-setup.exe");
+    let mut apk = artifact("arm64-v8a.apk");
+    apk["minSdk"] = 26.into();
+    apk["versionCode"] = 1.into();
+    apk["packageId"] = "app.reeflat.mobile".into();
+    apk["abi"] = "arm64-v8a".into();
+    let manifest=serde_json::json!({"version":version,"platforms":{"windows-x86_64":{"url":setup["url"],"signature":STANDARD.encode(signed)}},"reeflat":{"format":"reeflat-release","schema":1,"commit":"a".repeat(40),"channel":"stable","windowsSetup":setup,"windowsPortable":artifact("x64-portable.zip"),"android":apk}}).to_string();
+    let valid = |s: &str| reeflat_core::update::manifest::parse(s.as_bytes(), "stable").is_some();
+    assert!(valid(&manifest));
+    assert!(!valid(&manifest.replacen(
+        '{',
+        "{\"version\":\"extra\",",
+        1
+    )));
+    for (field, value) in [("size", "268435457"), ("size", "0")] {
+        assert!(!valid(&manifest.replace(
+            &format!("\"{field}\":{}", bytes.len()),
+            &format!("\"{field}\":{value}")
+        )));
+    }
+    for name in [
+        "windowsSetup",
+        "windowsPortable",
+        "android",
+        "windows-x86_64",
+    ] {
+        assert!(!valid(&manifest.replace(name, "missing")))
+    }
+
     let detached = sign(manifest.as_bytes(), "release manifest");
     let mut tampered = bytes.clone();
     tampered[5000] ^= 1;

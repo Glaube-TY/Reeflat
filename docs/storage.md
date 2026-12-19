@@ -1,105 +1,42 @@
 # 空间与离线数据
 
-应用与命令行共用 Rust 内核。
-每个空间同时只允许一个写入进程。
-使用系统文件锁。进程退出后锁会释放。
-单独存在锁文件不会阻止重开。
-
 ## 打开空间
 
-根目录的 `manifest.json` 指向活动世代。
-`active.id` 选择 `generations` 下的目录。
-文件名由该指针的四个字段给出。
-`history` 按从新到旧的顺序列出检查点。
+空间以 `reeflat.json` 标识活动世代。
+`database/format-workspace-1` 是空标志文件。
+每个世代位于 `database/generations/<generation>/`。
 
-| 字段 | 职责 |
+| 数据库 | 用途 |
 | --- | --- |
-| meta | 空间和节点身份、世代历史、配置 |
-| data | 不可变操作、属性、边、墓碑、冲突 |
-| sync | 变更记录、待发布队列、游标、检查点 |
-| local | 本机缓存、作业和恢复审计 |
+| core.sqlite | 空间配置、设备、插件授权 |
+| state.sqlite | 业务记录、受管文件、同步队列与游标 |
+| index.sqlite | 可重建索引 |
+| runtime.sqlite | 本机作业、通知与运行状态 |
 
-连接开启 WAL、FULL 同步和外键。
-打开前检查文件、身份、结构和完整性。
-业务事务写入操作和待投递标记。
-同步库按操作 ID 去重后才清除标记。
-中断后再次打开即可续投。
-连接 Hub 前请阅读[同步说明](sync.md)。
-备份需同时包含清单、世代和 `objects` 目录。
+桌面进程独占空间。再次启动时请使用同一路径。
+准入失败时请检查目录、占用和身份。
+请勿手动切换世代或混合不同格式的文件。
+保护副本和热快照用于本机恢复。
+完整备份使用 `reeflat-backup` schema 1。
+请另行保管密钥和经过验证的备份。
 
-首次打开同版单库工作台时，
-内核只读导入阅读记录和画布布局。
-原文件保留。后续打开使用世代清单。
-请勿指向其他产品或旧版空间。
+## 空间命令
 
-## 合并协议
+执行 `cargo build --locked -p reeflat-sync --bin reeflat-space`。
+命令的第二个参数必须是绝对路径。
+Windows 默认使用当前用户的密钥保护。
+其他环境需设置 `REEFLAT_SECRET_FILE`。
+该文件包含 32 个随机字节。请放在空间外。
 
-`sparse-records@1` 以实体类型和实体 ID 分组。
-`Space::edit` 从当前读取状态生成操作。
-`Space::merge_ops` 提交一批操作。
-同 ID 同内容重投有效。异内容会回滚整批。
+| 命令 | 行为 |
+| --- | --- |
+| `reeflat-space create <path>` | 显式创建新空间 |
+| `reeflat-space open <path>` | 核对现有空间并返回身份 |
+| `reeflat-space command <path>` | 从标准输入接收业务请求 |
+| `reeflat-space export <path>` | 向标准输出写入 NDJSON |
+| `reeflat-space diagnostics <path>` | 输出版本、格式和离线状态 |
 
-- 单值属性以 `attr_key` 标识。
-- 集合和关系另带稳定的 `element_id`。
-  不同元素独立增删。同一元素按时钟裁决。
-- 值为 JSON null 时仍可表示已写入。
-  删除用 `deleted=true`。空属性名仅供删除实体。
-  实体墓碑阻止旧字段复活。更晚的写入可重建。
-- 全序字段依次为毫秒、逻辑计数、节点 ID、操作 ID。
-  每个节点应按单调时钟产生编辑。
-  `seen` 记录本属性已观察的各节点时钟。
-  未观察到的分叉保留在 `Space::conflicts` 中。
-  `resolve_conflict` 以新写入合并该属性的可见分支。
-  原始操作留在历史中。
-- 对象键按 Unicode 码点递增排列。
-  精确数值用 `ExactDecimal` 和 JSON 字符串。
-  普通 JSON 浮点数不承担精确金额语义。
-
-## 检查点与恢复
-
-先关闭持有空间锁的应用。
-从仓库根目录构建工具。
-
-```sh
-cargo build --locked -p reeflat-core --bin reeflat-space
-```
-
-将可执行文件所在目录加入 PATH。
-以下命令中的目录名由操作者指定。
-
-```sh
-reeflat-space checkpoint SPACE
-reeflat-space export SPACE ARCHIVE
-reeflat-space verify ARCHIVE
-reeflat-space replay EMPTY_SPACE ARCHIVE
-```
-
-检查点命令复制四库并切换活动指针。
-原世代保留为历史。检查点需要主动创建。
-恢复时先隔离损坏世代，再复制最近健康世代。
-隔离目录为 `quarantine/<世代 ID>`。
-其中的 `evidence.json` 记录时间和文件摘要。
-恢复到检查点会缺少之后的新写入。
-请保留隔离目录以便进一步取证。
-
-没有健康副本时，内核返回 `recovery_required`。
-先备份整个空间并检查隔离目录。
-仅在确认需要空白世代时执行
-`reeflat-space rebuild SPACE --confirm-empty`。
-本命令不会从受损文件找回记录。
-
-## 导出与回放
-
-导出目录必须尚不存在。
-清单 `export-manifest.json` 说明字段与顺序。
-每个 JSONL 文件都有行数和 SHA-256 摘要。
-导出包括完整操作历史和当前投影。
-其中可能包含已删除正文和冲突内容。
-按敏感数据保管。校验和只检查一致性。
-核实档案来源后再回放。
-
-校验程序不需要原空间或插件。
-它在内存中重放操作并逐份比对投影。
-回放命令会合并到指定空间。
-建议先回放到空目录再核对结果。
-导出不包含插件程序、本机缓存或凭据配置。
+调用业务命令时请指定 `REEFLAT_SETTINGS`。
+它应指向空间外的独立配置目录。
+CLI 拒绝平台控制命令和调用方指定的传输方式。
+离线导出无需执行插件。末行提供 SHA-256 校验值。

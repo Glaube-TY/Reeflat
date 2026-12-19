@@ -133,10 +133,18 @@ impl Host {
         )?;
         let (_, _, store) = self.actions(&b.installation)?;
         let mut result = json!({"requestId":v["requestId"],"outcome":"unknown"});
-        if let Some(row) = array(&store, "actions")
-            .iter()
-            .find(|r| r["invocationId"] == v["requestId"] && r["method"] == op)
-        {
+        if let Some(row) = array(&store, "actions").iter().find(|r| {
+            r["invocationId"] == v["requestId"]
+                && (r["method"] == op
+                    || op == "system.launch.outcome"
+                        && matches!(
+                            string(r, "method"),
+                            "system.applications.open"
+                                | "system.links.open"
+                                | "system.programs.open"
+                                | "system.desktop.open"
+                        ))
+        }) {
             result["outcome"] = json!(match string(row, "state") {
                 "accepted" => "confirmed",
                 "rejected" => "rejected",

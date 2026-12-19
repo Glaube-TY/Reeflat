@@ -79,9 +79,14 @@ impl Host {
             std::thread::Builder::new()
                 .name("plugin-jobs".into())
                 .spawn(move || {
+                    let mut next = Instant::now();
                     while let Some(host) = weak.upgrade() {
                         if host.closed.load(Ordering::Acquire) {
                             break;
+                        }
+                        if Instant::now() >= next {
+                            let _ = host.notification_tick();
+                            next = Instant::now() + Duration::from_secs(1);
                         }
                         if host.tick() {
                             continue;

@@ -2,6 +2,8 @@ use super::*;
 use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
+mod http;
+pub use http::AccountHttp;
 mod vault;
 use vault::*;
 mod display;
@@ -142,6 +144,17 @@ impl Host {
     }
 }
 impl Accounts {
+    pub(super) fn notifications_available(&self) -> bool {
+        self.client.is_none() || !self.notification_account().is_empty()
+    }
+    pub(super) fn notification_account(&self) -> String {
+        self.access
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|session| session.account_id.clone())
+            .unwrap_or_default()
+    }
     pub(super) fn new(
         root: &Arc<Root>,
         options: &Options,
@@ -661,4 +674,14 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     root.prepare_sync_identity()?;
     fs::remove_file(journal)?;
     Ok(())
+}
+impl Accounts {
+    pub(super) fn signing_history(&self) -> Result<KeyHistory> {
+        let client = self.client.as_ref().ok_or(UNAVAILABLE)?;
+        let history: KeyHistory = serde_json::from_value(client.vault.load(KEYS, "")?.value)?;
+        history
+            .validate(client.state.lock().unwrap().history.as_ref())
+            .map_err(|_| DENIED)?;
+        Ok(history)
+    }
 }

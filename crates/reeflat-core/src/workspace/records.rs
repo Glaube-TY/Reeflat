@@ -604,6 +604,7 @@ impl Replica<'_> {
 mod upload;
 pub use upload::*;
 mod session;
+pub(in crate::workspace) use session::apply_replica;
 pub(super) use session::validate_scoped_inputs;
 pub use session::{Authority, Session};
 mod local;

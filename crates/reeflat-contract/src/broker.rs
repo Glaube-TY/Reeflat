@@ -293,6 +293,8 @@ struct Delivery {
 
 #[derive(Clone, Default)]
 pub struct Context {
+    pub view_client: Option<String>,
+    pub browser_session: bool,
     pub transport: String,
     pub read_only: bool,
     pub system_dispatch: Option<Current>,
