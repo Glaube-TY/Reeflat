@@ -37,6 +37,7 @@ const fixtureMarker = "Reeflat isolated Go migration fixture; format 1\n"
 
 // Root is private storage authority, never a plugin SDK object.
 type Root struct {
+	extensionRescue      atomic.Bool
 	entitlementAuthority atomic.Pointer[account.Client]
 	rotation             snapshotRotation
 	UpdateGate           UpdateGate

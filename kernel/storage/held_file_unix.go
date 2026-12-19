@@ -20,7 +20,11 @@ func openHeldFile(parent *directoryPin, leaf string, create, movable bool) (*os.
 	}
 	return os.NewFile(uintptr(fd), filepath.Join(parent.nodes[len(parent.nodes)-1].path, leaf)), nil
 }
-func moveHeldFile(file *heldFile, destination *directoryPin, leaf string) (bool, error) {
+func moveHeldFile(file *heldFile, destination *directoryPin, leaf string, replace bool) (bool, error) {
+	if replace {
+		err := unix.Renameat(int(file.parent.file().Fd()), filepath.Base(file.path), int(destination.file().Fd()), leaf)
+		return err == nil, err
+	}
 	if err := renameNoReplace(int(file.parent.file().Fd()), filepath.Base(file.path), int(destination.file().Fd()), leaf); err != nil {
 		if errors.Is(err, unix.EEXIST) {
 			return false, nil

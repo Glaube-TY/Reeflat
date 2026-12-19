@@ -41,6 +41,9 @@ func extensionIssueCodes(issues map[string]error) map[string]string {
 	codes := map[string]string{}
 	for key, err := range issues {
 		codes[key] = broker.ErrorCode(err)
+		if errors.Is(err, storage.ErrPackageReinstall) {
+			codes[key] = storage.ErrPackageReinstall.Error()
+		}
 		if errors.Is(err, storage.ErrExtensionUpgrade) {
 			codes[key] = storage.ErrExtensionUpgrade.Error()
 		}

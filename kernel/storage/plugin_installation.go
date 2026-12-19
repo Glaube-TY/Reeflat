@@ -442,5 +442,10 @@ func (r *Root) BindPlugin(ctx context.Context, expected *PluginInstallation, ref
 	session.read = declaration.Runtime != "static"
 	session.write = session.read && !contract.IsReadOnly(ctx)
 	session.configuration = declaration.Configuration
+	if expected.source == PluginUser && session.write && !r.extensionRescue.Load() {
+		if err := session.resumeExtensionFiles(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return session, nil
 }

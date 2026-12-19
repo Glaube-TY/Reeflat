@@ -188,6 +188,9 @@ func (r *Root) createBackup(ctx context.Context, destPath string, snapshot bool)
 			if !entry.Type().IsRegular() {
 				return ErrUnsafePath
 			}
+			if (directory == "plugins" || directory == "themes") && (legacyPackageName(entry.Name()) || packageStagingName(entry.Name())) {
+				return nil
+			}
 			if meta.Features.Sparse() && (strings.HasPrefix(name, sparseObjects+"/") || strings.HasPrefix(name, sparseIncoming+"/")) {
 				largeFiles = append(largeFiles, name)
 				return nil

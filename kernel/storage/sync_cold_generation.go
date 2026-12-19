@@ -86,6 +86,7 @@ func (r *Root) cloneEmpty(ctx context.Context, c *Root) error {
 	c.generation = generation
 	c.spaceID, c.localDeviceID, c.coreID, c.stateID = r.spaceID, r.localDeviceID, r.coreID, r.stateID
 	c.projection.Store(r.projection.Load())
+	c.extensionRescue.Store(r.extensionRescue.Load())
 	c.nativeSecrets = r.nativeSecrets
 	c.fail = r.fail
 	c.rootPin, err = pinDirectory(c.path, true)

@@ -359,6 +359,16 @@ func (r *Root) verifyColdFiles(ctx context.Context) error {
 		}
 		ready[key] = projection
 	}
+	paused := map[string]bool{}
+	modules, err := queryRows(ctx, r.db["state"], "SELECT DISTINCT module_key FROM managed_files WHERE deleted_at IS NULL")
+	if err != nil {
+		return err
+	}
+	for _, module := range modules {
+		if err := r.checkExtensionProjection(ctx, r.db["state"], module.(map[string]any)["module_key"].(string), paused); err != nil {
+			return err
+		}
+	}
 	active, err := r.db["state"].QueryContext(ctx, `SELECT f.module_key,f.file_id,v.version_id,o.content_hash,o.size
 		FROM managed_files f LEFT JOIN managed_file_versions v ON f.file_id=v.file_id AND f.revision=v.revision
 		LEFT JOIN file_objects o ON v.object_id=o.object_id WHERE f.deleted_at IS NULL`)
@@ -373,6 +383,9 @@ func (r *Root) verifyColdFiles(ctx context.Context) error {
 		var size int64
 		if err := active.Scan(&key.module, &key.fileID, &version, &hash, &size); err != nil {
 			return err
+		}
+		if paused[key.module] {
+			continue
 		}
 		p := ready[key]
 		if p == nil || p.baseline == nil || p.baseline.VersionID != version || p.baseline.ContentHash != hash || p.baseline.Size != size {

@@ -94,6 +94,7 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 	visible := []managedPlugin{}
 	h.mu.Lock()
 	unavailable := maps.Clone(h.unavailable)
+	problems := maps.Clone(h.extensionIssues)
 	h.mu.Unlock()
 	selected := map[string]*storage.PluginInstallation{}
 	for _, record := range records {
@@ -103,12 +104,16 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		selected[record.Key()] = record
 	}
 	var intents map[string]storage.ExtensionIntent
-	if h.SafeMode() {
+	if h.SafeMode() || len(problems) != 0 {
 		intents, err = h.root.ExtensionIntents(ctx)
 		if err != nil {
 			return nil, err
 		}
 		for key, intent := range intents {
+			if !h.SafeMode() && problems[key] != storage.ErrPackageReinstall.Error() {
+				delete(intents, key)
+				continue
+			}
 			if intent.Installed && selected[key] == nil && !slices.Contains(builtinKeys, key) {
 				selected[key] = nil
 			}
@@ -203,6 +208,9 @@ func (h *Host) managementList(ctx context.Context, input json.RawMessage) (any, 
 		} else {
 			row.Issue = &extensionFailure{Stage: "parse", Code: "invalid_manifest"}
 			row.Installed = true
+		}
+		if row.SyncError == storage.ErrPackageReinstall.Error() {
+			row.Issue = &extensionFailure{Stage: "load", Code: row.SyncError}
 		}
 		if intent, ok := intents[key]; ok && !row.Bundled {
 			row.RescueVersion = intent.Version

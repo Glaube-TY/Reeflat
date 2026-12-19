@@ -40,7 +40,7 @@ func openHeldFile(parent *directoryPin, leaf string, create, movable bool) (*os.
 	}
 	return os.NewFile(uintptr(handle), filepath.Join(parent.nodes[len(parent.nodes)-1].path, leaf)), nil
 }
-func moveHeldFile(file *heldFile, destination *directoryPin, leaf string) (bool, error) {
+func moveHeldFile(file *heldFile, destination *directoryPin, leaf string, replace bool) (bool, error) {
 	name, err := windows.UTF16FromString(leaf)
 	if err != nil {
 		return false, err
@@ -60,6 +60,9 @@ func moveHeldFile(file *heldFile, destination *directoryPin, leaf string) (bool,
 		Length  uint32
 		Name    [1]uint16
 	})(unsafe.Pointer(&buffer[0]))
+	if replace {
+		value.Replace = 1
+	}
 	value.Root = windows.Handle(destination.file().Fd())
 	value.Length = uint32((len(name) - 1) * 2)
 	copy(unsafe.Slice((*uint16)(unsafe.Pointer(&buffer[offset])), len(name)-1), name[:len(name)-1])

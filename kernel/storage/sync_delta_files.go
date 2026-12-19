@@ -314,6 +314,7 @@ func hasSyncFileChanges(units []syncv1.CommittedUnit) bool {
 }
 
 func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUnit) (resultErr error) {
+	paused := map[string]bool{}
 	var group *presentationGroup
 	if len(units) <= 64 {
 		group = &presentationGroup{parents: map[string]*directoryPin{}, paths: map[string]bool{}}
@@ -346,6 +347,15 @@ func (r *Root) publishSyncFiles(ctx context.Context, units []syncv1.CommittedUni
 			var owner string
 			if err := r.db["state"].QueryRowContext(ctx, "SELECT module_key FROM managed_files WHERE file_id=?", change.ID).Scan(&owner); err != nil {
 				return err
+			}
+			if err := r.checkExtensionProjection(ctx, r.db["state"], owner, paused); err != nil {
+				return err
+			}
+			if paused[owner] {
+				if err := r.deferExtensionFile(ctx, owner, change.ID); err != nil {
+					return err
+				}
+				continue
 			}
 			record, err := r.managedFileRecord(ctx, r.db["state"], owner, "f.file_id=? AND v.revision=f.revision", change.ID)
 			if err != nil {

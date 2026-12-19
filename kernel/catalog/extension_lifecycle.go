@@ -196,7 +196,11 @@ func (h *Host) activateOne(parent context.Context, record *storage.PluginInstall
 	finish := h.TrackActivation(record.Key(), record.Digest(), stage)
 	defer func() { finish() }()
 	if _, err = h.packageFor(ctx, record); err != nil {
-		reject(err, "load_failed")
+		code := "load_failed"
+		if errors.Is(err, storage.ErrPackageReinstall) {
+			code = storage.ErrPackageReinstall.Error()
+		}
+		reject(err, code)
 		return
 	}
 	finish()
@@ -263,7 +267,10 @@ func (h *Host) rescueExtension(ctx context.Context, input json.RawMessage) (any,
 	if err := h.write(ctx); err != nil {
 		return nil, err
 	}
-	if !h.SafeMode() || request.Context != h.catalogContext {
+	h.mu.Lock()
+	damaged := h.extensionIssues[request.Key] == storage.ErrPackageReinstall.Error()
+	h.mu.Unlock()
+	if !h.SafeMode() && !damaged || request.Context != h.catalogContext {
 		return nil, storage.ErrConflict
 	}
 	record, err := h.selected(ctx, request.Key)
@@ -271,6 +278,10 @@ func (h *Host) rescueExtension(ctx context.Context, input json.RawMessage) (any,
 		return nil, err
 	}
 	_, err = h.root.RescueExtension(ctx, request.Key, request.Version, record, !request.Uninstall)
+	if err == nil && !h.SafeMode() {
+		h.detach(request.Key)
+		err = h.reconcileExtensions(ctx)
+	}
 	return map[string]bool{"ok": err == nil}, err
 }
 

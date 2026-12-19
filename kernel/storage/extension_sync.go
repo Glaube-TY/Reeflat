@@ -11,6 +11,7 @@ import (
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
 )
 
+var ErrPackageReinstall = errors.New("package_reinstall_required")
 var ErrExtensionUpgrade = errors.New("extension_update_incompatible")
 
 type extensionChunk struct {
@@ -128,7 +129,15 @@ func (r *Root) PublishExtension(ctx context.Context, pkg *contract.PackageEnvelo
 			return err
 		}
 		if bytes.Equal(stored.Content, encoded) {
-			return nil
+			if !installed {
+				return nil
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if err := r.requireExtensionSelection(ctx, previous); err != nil {
+				return err
+			}
+			return r.publishPackage(ctx, declaration, pkg.Bytes(), func() error { return nil })
 		}
 	}
 	_, err = r.writeExtensionFile(ctx, extensionPath(value.Key), encoded, previous)
@@ -152,6 +161,10 @@ func (r *Root) committedExtensionFile(ctx context.Context, name string) (*FileMe
 	if err := r.guardState(ctx, state); err != nil {
 		return nil, nil, err
 	}
+	return r.extensionObject(ctx, state, name, true)
+}
+
+func (r *Root) extensionObject(ctx context.Context, state stateReader, name string, visible bool) (*FileMetadata, []byte, error) {
 	record, err := r.managedFileRecord(ctx, state, "platform", "f.logical_path=? AND f.deleted_at IS NULL AND v.revision=f.revision", name)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil, nil
@@ -159,8 +172,10 @@ func (r *Root) committedExtensionFile(ctx context.Context, name string) (*FileMe
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := r.requireConflictFile(ctx, state, "platform", record.control.FileID); err != nil {
-		return nil, nil, err
+	if visible {
+		if err := r.requireConflictFile(ctx, state, "platform", record.control.FileID); err != nil {
+			return nil, nil, err
+		}
 	}
 	meta := metadata(record.control)
 	body, err := r.fileObjectBytes(&record.control)
@@ -179,11 +194,6 @@ func (r *Root) admitExtensionForSyncProjection(ctx context.Context, key string) 
 	}
 	if value == nil {
 		return "", ErrForbidden
-	}
-	if value.Installed {
-		if err := r.StorePluginPackage(ctx, pkg); err != nil {
-			return "", err
-		}
 	}
 	if _, err := r.adoptExtension(ctx, r.localDeviceID, value, pkg, file); err != nil {
 		return "", err
@@ -259,10 +269,20 @@ func (r *Root) RescueExtension(ctx context.Context, key, version string, record 
 			return nil, err
 		}
 	}
-	if record == nil {
-		return nil, nil
+	var selected *PluginInstallation
+	if record != nil {
+		selected, err = r.SetPluginState(ctx, record, installed, false)
 	}
-	return r.SetPluginState(ctx, record, installed, false)
+	if err == nil && !installed {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		retained, lookupErr := r.installedPackageDirectories(ctx, key)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		err = r.cleanPackageFiles(ctx, key, retained)
+	}
+	return selected, err
 }
 
 func (r *Root) readExtension(ctx context.Context, key string, lookup func(context.Context, string) (*FileMetadata, []byte, error)) (*extensionSelection, *contract.PackageEnvelope, *FileMetadata, error) {
@@ -293,11 +313,11 @@ func (r *Root) readExtension(ctx context.Context, key string, lookup func(contex
 	}
 	pkg, err := contract.DecodeExtensionPackage(body)
 	if err != nil {
-		return &value, nil, file, errors.Join(ErrExtensionUpgrade, err)
+		return &value, nil, file, errors.Join(ErrPackageReinstall, err)
 	}
 	declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())
 	if err != nil {
-		return &value, nil, file, errors.Join(ErrExtensionUpgrade, err)
+		return &value, nil, file, errors.Join(ErrPackageReinstall, err)
 	}
 	if declaration.Key != key {
 		return nil, nil, nil, ErrIncompatible
@@ -367,27 +387,25 @@ func (r *Root) ReconcileExtensions(ctx context.Context, device string) (bool, ma
 				issues[key] = decodeErr
 				continue
 			}
-			if _, issue := r.CheckPluginVersion(ctx, declaration); issue != nil && value.Installed {
+			_, issue := r.CheckPluginVersion(ctx, declaration)
+			if issue != nil && value.Installed && declaration.CompatibilityIssue() != "app_version_too_low" {
 				issues[key] = &ExtensionVersionIssue{declaration, issue}
 				continue
 			}
-			if value.Installed {
-				err = r.StorePluginPackage(ctx, pkg)
-			}
+			var updated bool
+			updated, err = r.adoptExtension(ctx, device, value, pkg, file)
+			changed = changed || updated
 			if err == nil {
-				var updated bool
-				updated, err = r.adoptExtension(ctx, device, value, pkg, file)
-				changed = changed || updated
-				if err == nil {
-					if pruneErr := r.prunePluginPackages(ctx, key, file); pruneErr != nil {
-						err = errors.Join(ErrExtensionCleanup, pruneErr)
-					}
+				if pruneErr := r.prunePluginPackages(ctx, key, file); pruneErr != nil {
+					err = errors.Join(ErrExtensionCleanup, pruneErr)
+				}
+				if issue != nil && value.Installed {
+					err = &ExtensionVersionIssue{declaration, issue}
 				}
 			}
 		}
-		if errors.Is(err, ErrExtensionUpgrade) &&
-			(value == nil || !value.Installed || !value.Enabled || previous == nil || !previous.installed || !previous.enabled) {
-			err = ErrConflict
+		if errors.Is(err, ErrExternal) || errors.Is(err, ErrIncompatible) || errors.Is(err, ErrNotFound) {
+			err = errors.Join(ErrPackageReinstall, err)
 		}
 		if err != nil {
 			issues[key] = err
@@ -397,6 +415,15 @@ func (r *Root) ReconcileExtensions(ctx context.Context, device string) (bool, ma
 	}
 	return changed, issues, nil
 }
+func (r *Root) requireExtensionSelection(ctx context.Context, file *FileMetadata) error {
+	state := r.db["state"]
+	current, err := r.managedFileRecord(ctx, state, "platform", "f.file_id=? AND f.deleted_at IS NULL AND v.revision=f.revision", file.FileID)
+	if err != nil || current.control.ExpectedRevision+1 != file.Revision || current.control.VersionID != file.VersionID {
+		return errors.Join(ErrConflict, err)
+	}
+	return r.requireConflictFile(ctx, state, "platform", file.FileID)
+}
+
 func (r *Root) adoptExtension(ctx context.Context, device string, value *extensionSelection, pkg *contract.PackageEnvelope, file *FileMetadata) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -406,11 +433,7 @@ func (r *Root) adoptExtension(ctx context.Context, device string, value *extensi
 	if err := r.guardState(ctx, r.db["state"]); err != nil {
 		return false, err
 	}
-	currentFile, err := r.managedFileRecord(ctx, r.db["state"], "platform", "f.file_id=? AND f.deleted_at IS NULL AND v.revision=f.revision", file.FileID)
-	if err != nil || currentFile.control.ExpectedRevision+1 != file.Revision || currentFile.control.VersionID != file.VersionID {
-		return false, errors.Join(ErrConflict, err)
-	}
-	if err := r.requireConflictFile(ctx, r.db["state"], "platform", file.FileID); err != nil {
+	if err := r.requireExtensionSelection(ctx, file); err != nil {
 		return false, err
 	}
 	records, err := r.pluginInstallations(ctx, device)
@@ -423,20 +446,30 @@ func (r *Root) adoptExtension(ctx context.Context, device string, value *extensi
 			previous = record
 		}
 	}
+	declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())
+	if err != nil {
+		return false, err
+	}
 	if previous != nil {
 		if previous.source != PluginUser {
 			return false, nil
 		}
 		if previous.digest == value.Digest && previous.installed == value.Installed && previous.enabled == value.Enabled && bytes.Equal(previous.descriptor, pkg.Declaration()) {
+			if value.Installed {
+				err := r.publishPackage(ctx, declaration, pkg.Bytes(), nil)
+				if errors.Is(err, ErrConflict) {
+					return false, ErrPackageReinstall
+				}
+				return false, err
+			}
 			return false, nil
 		}
 		before, err := contract.DecodePluginDeclaration(previous.descriptor)
 		if err != nil {
 			return false, err
 		}
-		after, err := contract.DecodePluginDeclaration(pkg.Declaration())
-		if err != nil || !after.PreservesPublishedContract(before) {
-			return false, errors.Join(ErrExtensionUpgrade, err)
+		if !declaration.PreservesPublishedContract(before) {
+			return false, ErrExtensionUpgrade
 		}
 	}
 	id, revision := "", int64(0)
@@ -454,20 +487,45 @@ func (r *Root) adoptExtension(ctx context.Context, device string, value *extensi
 			return false, err
 		}
 	}
-	_, err = r.storeInstallation(ctx, device, value.Key, id, revision, pkg.Declaration(), pkg.Digest(), PluginUser, value.Installed, value.Enabled, previous)
+	commit := func() error {
+		_, err := r.storeInstallation(ctx, device, value.Key, id, revision, pkg.Declaration(), pkg.Digest(), PluginUser, value.Installed, value.Enabled, previous)
+		return err
+	}
+	if value.Installed {
+		err = r.publishPackage(ctx, declaration, pkg.Bytes(), commit)
+	} else {
+		err = commit()
+	}
 	return err == nil, err
 }
 
-// ReadSelectedExtension uses only the admitted immutable package projection.
 func (r *Root) PublishExtensionState(ctx context.Context, record *PluginInstallation, installed, enabled bool) error {
 	if record == nil || record.source != PluginUser {
 		return ErrForbidden
 	}
-	pkg, err := r.LoadPluginPackage(ctx, record)
+	if !installed && enabled {
+		return ErrForbidden
+	}
+	if _, err := r.LoadPluginPackage(ctx, record); err != nil {
+		return err
+	}
+	value, file, err := readExtensionSelection(ctx, record.key, r.publishedExtensionFile)
+	if err != nil || value == nil || value.Digest != record.digest {
+		return errors.Join(ErrConflict, err)
+	}
+	if installed == value.Installed && enabled == value.Enabled {
+		return nil
+	}
+	if value.Installed != record.installed || value.Enabled != record.enabled {
+		return ErrConflict
+	}
+	value.Installed, value.Enabled = installed, enabled
+	body, err := contract.MarshalJSON(value)
 	if err != nil {
 		return err
 	}
-	return r.PublishExtension(ctx, pkg, installed, enabled)
+	_, err = r.writeExtensionFile(ctx, extensionPath(record.key), body, file)
+	return err
 }
 
 func (r *Root) PublishExtensionResources(ctx context.Context, pkg *contract.PackageEnvelope) (*extensionSelection, error) {

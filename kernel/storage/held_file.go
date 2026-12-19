@@ -136,6 +136,9 @@ func (f *heldFile) moveNoReplace(leaf string) (bool, error) {
 	return f.moveToNoReplace(f.parent, leaf)
 }
 func (f *heldFile) moveToNoReplace(destination *directoryPin, leaf string) (bool, error) {
+	return f.moveTo(destination, leaf, false)
+}
+func (f *heldFile) moveTo(destination *directoryPin, leaf string, replace bool) (bool, error) {
 	if !f.movable {
 		return false, ErrForbidden
 	}
@@ -150,7 +153,7 @@ func (f *heldFile) moveToNoReplace(destination *directoryPin, leaf string) (bool
 			return false, err
 		}
 	}
-	moved, err := moveHeldFile(f, destination, leaf)
+	moved, err := moveHeldFile(f, destination, leaf, replace)
 	if err != nil || !moved {
 		return moved, err
 	}

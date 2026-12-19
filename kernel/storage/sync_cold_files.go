@@ -98,6 +98,7 @@ func (r *Root) publishColdCreations(ctx context.Context, tx *sql.Tx, units []syn
 	var projections []projectionChange
 	var visible []coldObject
 	sessions := map[string]*Session{}
+	paused := map[string]bool{}
 	defer syncv1.Measure(ctx, "publishFiles")()
 	for _, unit := range units {
 		for _, change := range unit.Changes {
@@ -115,6 +116,15 @@ func (r *Root) publishColdCreations(ctx context.Context, tx *sql.Tx, units []syn
 			c := &record.control
 			if c.ContentDeleted || c.ExpectedRevision != 0 || record.previous != nil {
 				return ErrConflict
+			}
+			if err := r.checkExtensionProjection(ctx, tx, module, paused); err != nil {
+				return err
+			}
+			if paused[module] {
+				if err := r.deferExtensionFile(ctx, module, change.ID); err != nil {
+					return err
+				}
+				continue
 			}
 			session := sessions[module]
 			if session == nil {

@@ -28,7 +28,7 @@
 
 两项都空时拒绝打包。纯图标主题禁止 CSS 和字体。`appearance.resources` 列出全部运行资源。`files` 只收录运行资源和[展示文件](../PLUGIN_SDK.md#包展示字段)。两组路径不能重叠。封面或截图不能代替主题内容。
 
-平台语义名以 `reeflat-` 开头，如 `reeflat-settings`、`reeflat-add`、`reeflat-sidebar-collapse`、`reeflat-logo`；完整名称和来源见 [内置目录](../../themes/kestrel-web/icons/catalog.json)。主题可以覆盖内置名称，也可以用自己的命名空间添加名称。缺少或加载失败的单项使用同名内置图标，未知名称显示帮助图形。SVG 继承当前颜色，普通图标源描边为1.25；主题变量 `--rf-icon-size`、`--rf-icon-color`、`--rf-icon-stroke-width` 控制内置渲染。第三方 SVG 由隔离的图片通道呈现并通过 alpha 遮罩着色，几何和描边由包本身决定；PNG/JPEG/WebP 保留原图颜色。静态外观包最多 256 个名称及资源，单资源 1 MiB、总包 4 MiB。主题资源保存在 `themes/<key>/<version>/`。
+平台语义名以 `reeflat-` 开头，如 `reeflat-settings`、`reeflat-add`、`reeflat-sidebar-collapse`、`reeflat-logo`；完整名称和来源见 [内置目录](../../themes/kestrel-web/icons/catalog.json)。主题可以覆盖内置名称，也可以用自己的命名空间添加名称。缺少或加载失败的单项使用同名内置图标，未知名称显示帮助图形。SVG 继承当前颜色，普通图标源描边为1.25；主题变量 `--rf-icon-size`、`--rf-icon-color`、`--rf-icon-stroke-width` 控制内置渲染。第三方 SVG 由隔离的图片通道呈现并通过 alpha 遮罩着色，几何和描边由包本身决定；PNG/JPEG/WebP 保留原图颜色。静态外观包最多 256 个名称及资源，单资源 1 MiB、总包 4 MiB。活动包保存在 `themes/<key>/package.zip`。
 
 ## 变量使用
 

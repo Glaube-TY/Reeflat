@@ -21,8 +21,8 @@ Android 首次启动可使用空的应用专属目录。已有安装身份时，
     format-workspace-1         防降级标记
     generations/<generation>/  core.sqlite、state.sqlite、index.sqlite、runtime.sqlite
     snapshots/                 热快照和更新前保护快照
-  plugins/<key>/<version>/  第三方插件安装包
-  themes/<key>/<version>/   主题安装包
+  plugins/<key>/package.zip 第三方插件活动包
+  themes/<key>/package.zip  主题活动包
   files/<pluginKey>/        插件的当前文件；notes 每篇一个 .md
     .reeflat/versions/      受保护的不可变版本
     .local/                插件在本设备上的文件（按需创建）
@@ -51,7 +51,7 @@ Windows 默认恢复最后成功保存的空间。没有保存记录时按最近
 
 未来迁移须先检查容量和未决写入。保留完整副本，在新代转换。核对身份、记录、文件与源摘要后，原子发布新清单。中断后仅接受已验证的完整世代。
 
-受管文件的 .reeflat/versions/ 保留当前对象、未决冲突分支和在途引用。plugins/<key>/<version>/ 与 themes/<key>/<version>/ 保留同类引用对应的安装包。发布或同步收敛后清理无引用版本。以增量回执、未决分支、检查点和在途引用核对可回收版本。内核在空间外的临时副本检查 WAL。检查后关闭副本并清理。
+受管文件的 .reeflat/versions/ 保留当前对象、未决冲突分支和在途引用。每个扩展只保留一个活动包。宿主先校验并写入受管块，再通过 `extensions/<key>/selection.json` 比较修订并提交选择。接收端复核选择和摘要后原子替换 `package.zip`。卸载清理活动包，保留业务数据。以增量回执、未决分支、检查点和在途引用核对可回收版本。内核在空间外的临时副本检查 WAL。检查后关闭副本并清理。
 
 ### 同步范围
 

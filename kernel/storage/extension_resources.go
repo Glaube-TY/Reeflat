@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/Glaube-TY/Reeflat/kernel/contract"
@@ -33,48 +34,70 @@ func (r *Root) prunePluginPackages(ctx context.Context, key string, selection *F
 	if err != nil {
 		return err
 	}
-	versionDirectories, _, err := r.pluginPackageDirectories(key)
+	return r.cleanPackageFiles(ctx, key, retained)
+}
+
+var legacyVersionDirectory = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+func legacyPackageName(name string) bool {
+	switch name {
+	case "package.reefplugin", "package.reeftheme", "package.reeficon":
+		return true
+	}
+	return false
+}
+
+func packageStagingName(name string) bool {
+	id, found := strings.CutPrefix(name, ".staging-")
+	return found && contract.IsID(id)
+}
+
+func (r *Root) cleanPackageFiles(ctx context.Context, key string, retained map[string]bool) error {
+	directories, _, err := r.pluginPackageDirectories(key)
 	if err != nil {
 		return err
 	}
-	for _, directory := range versionDirectories {
-		if retained[directory] {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	for _, directory := range directories {
 		entries, err := fs.ReadDir(r.dir.FS(), directory)
 		if err != nil {
 			return err
 		}
-		if len(entries) > 1 || len(entries) == 1 && entries[0].Name() != "package.reefplugin" {
-			continue
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := directory + "/" + entry.Name()
+			if entry.IsDir() {
+				if !legacyVersionDirectory.MatchString(entry.Name()) {
+					continue
+				}
+				files, err := fs.ReadDir(r.dir.FS(), name)
+				if err != nil {
+					return err
+				}
+				for _, file := range files {
+					if !legacyPackageName(file.Name()) && !packageStagingName(file.Name()) {
+						return ErrUnsafePath
+					}
+					if err := r.dir.Remove(name + "/" + file.Name()); err != nil {
+						return err
+					}
+				}
+			} else if entry.Name() == "package.zip" {
+				if retained[directory] {
+					continue
+				}
+			} else if !legacyPackageName(entry.Name()) && !packageStagingName(entry.Name()) {
+				return ErrUnsafePath
+			}
+			if err := r.dir.Remove(name); err != nil {
+				return err
+			}
 		}
-		if len(entries) == 1 {
-			archive := directory + "/package.reefplugin"
-			source, err := r.read(archive, contract.MaxPluginPackageBytes)
-			if err != nil {
+		if !retained[directory] {
+			if err := r.dir.Remove(directory); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			pkg, err := contract.DecodeExtensionPackage(source)
-			if err != nil {
-				return err
-			}
-			declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())
-			if err != nil || declaration.Key != key {
-				return errors.Join(ErrIncompatible, err)
-			}
-			declared, err := r.pluginPackageDirectory(declaration)
-			if err != nil || declared != directory {
-				return errors.Join(ErrIncompatible, err)
-			}
-			if err := r.dir.Remove(archive); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		if err := r.dir.Remove(directory); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
 		}
 	}
 	return nil

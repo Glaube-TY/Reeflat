@@ -24,7 +24,7 @@ export function themeShape(locale:'zh'|'en',appearance:ExtensionManifest['appear
 
 export function extensionCompatibility(manifest:ExtensionManifest,currentVersion=appVersion.version):ExtensionIssue|undefined {
  const {minAppVersion,format,dataSchemaVersion,storedDataSchemaVersion}=manifest;
- if(manifest.issue?.code==='invalid_manifest')return manifest.issue;
+ if(manifest.issue?.code==='invalid_manifest'||manifest.issue?.code==='package_reinstall_required')return manifest.issue;
  if(format!==1||Object.hasOwn(manifest,'sdk'))return {stage:'parse',code:'unsupported_format'};
  if(manifest.issue?.code==='min_app_version_missing'||minAppVersion===undefined)return {stage:'parse',code:'min_app_version_missing'};
  if(!parseReleaseVersion(minAppVersion))return {stage:'parse',code:'invalid_min_app_version'};
@@ -44,6 +44,7 @@ const reasons:Record<string,MessageKey>={
  invalid_manifest:'extension.invalidManifest',
  data_version_too_high:'extension.upgradePlugin',
  migration_required:'extension.migrationRequired',
+ package_reinstall_required:'extension.reinstall',
  load_failed:'extension.loadFailed',
  dependency_unavailable:'extension.dependencyUnavailable',
  runtime_failed:'extension.runFailed',
@@ -55,5 +56,5 @@ export function extensionIssueMessage(locale:'zh'|'en',manifest:ExtensionManifes
  if(!issue)return;
  const stage=translate(locale,stages[issue.stage]);
  const reason=translate(locale,Object.hasOwn(reasons,issue.code)?reasons[issue.code]:'extension.isolated',[manifest.minAppVersion]);
- return stage+' · '+reason;
+ return issue.code==='app_version_too_low'||issue.code==='package_reinstall_required'?reason:stage+' · '+reason;
 }

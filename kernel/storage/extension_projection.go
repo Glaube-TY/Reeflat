@@ -213,3 +213,108 @@ func (r *Root) validateProjection(ctx context.Context, tx *sql.Tx, unit syncv1.U
 	}
 	return nil
 }
+
+func (r *Root) SetExtensionRescue(active bool) {
+	r.extensionRescue.Store(active)
+}
+
+func (r *Root) extensionLookup(state stateReader) func(context.Context, string) (*FileMetadata, []byte, error) {
+	return func(ctx context.Context, name string) (*FileMetadata, []byte, error) {
+		return r.extensionObject(ctx, state, name, false)
+	}
+}
+
+func (r *Root) checkExtensionProjection(ctx context.Context, state stateReader, key string, paused map[string]bool) error {
+	if _, checked := paused[key]; checked || !extensionKey(key) {
+		return nil
+	}
+	paused[key] = false
+	lookup := r.extensionLookup(state)
+	value, _, err := readExtensionSelection(ctx, key, lookup)
+	if err != nil {
+		if errors.Is(err, ErrIncompatible) {
+			paused[key] = true
+			return nil
+		}
+		return err
+	}
+	records, err := r.pluginInstallations(ctx, r.localDeviceID)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if record.key != key {
+			continue
+		}
+		if record.source == PluginBundled {
+			return nil
+		}
+		if value == nil || record.digest == value.Digest {
+			declaration, err := contract.DecodePluginDeclaration(record.descriptor)
+			paused[key] = r.extensionRescue.Load() || err != nil || declaration.CompatibilityIssue() != "" || value != nil && !value.Installed
+			return nil
+		}
+		r.invalidatePlugin(r.localDeviceID, key)
+	}
+	if value == nil {
+		return nil
+	}
+	if !value.Installed || r.extensionRescue.Load() {
+		paused[key] = true
+		return nil
+	}
+	_, pkg, _, err := r.readExtension(ctx, key, lookup)
+	if err != nil {
+		paused[key] = true
+		return ctx.Err()
+	}
+	declaration, err := contract.DecodePluginDeclaration(pkg.Declaration())
+	paused[key] = err != nil || declaration.CompatibilityIssue() != ""
+	return nil
+}
+
+func (r *Root) deferExtensionFile(ctx context.Context, owner, id string) error {
+	_, err := r.db["core"].ExecContext(ctx, "INSERT OR IGNORE INTO app_settings(scope,setting_key,value_json,updated_at) VALUES(?,?,'true',unixepoch())", "deferred-projection:"+owner, id)
+	return err
+}
+
+func (s *Session) resumeExtensionFiles(ctx context.Context) error {
+	r := s.root
+	scope := "deferred-projection:" + s.owner
+	rows, err := queryRows(ctx, r.db["core"], "SELECT setting_key FROM app_settings WHERE scope=?", scope)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	value, _, err := readExtensionSelection(ctx, s.owner, r.extensionLookup(r.db["state"]))
+	if err != nil || value == nil || !value.Installed || value.Digest != s.selection.digest {
+		return errors.Join(ErrConflict, err)
+	}
+	for _, row := range rows {
+		id := row.(map[string]any)["setting_key"].(string)
+		if !contract.IsID(id) {
+			return ErrIncompatible
+		}
+		if err := r.requireConflictFile(ctx, r.db["state"], s.owner, id); err != nil {
+			return err
+		}
+		record, err := r.managedFileRecord(ctx, r.db["state"], s.owner, "f.file_id=? AND v.revision=f.revision", id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		content, err := r.fileObjectBytes(&record.control)
+		if err != nil {
+			return err
+		}
+		if err := s.materialize(ctx, record.control, nil, content, record.control.RelativePath); err != nil {
+			return err
+		}
+	}
+	_, err = r.db["core"].ExecContext(ctx, "DELETE FROM app_settings WHERE scope=?", scope)
+	return err
+}

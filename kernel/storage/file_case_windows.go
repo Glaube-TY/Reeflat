@@ -50,7 +50,7 @@ func normalizePresentationParents(root, location string, check func() error) (re
 				return errors.Join(windowsFileError("open_directory", actual, err), directory.close())
 			}
 			file := os.NewFile(uintptr(handle), filepath.Join(current, actual))
-			moved, moveErr := moveHeldFile(&heldFile{file: file, parent: directory, path: filepath.Join(current, actual)}, directory, name)
+			moved, moveErr := moveHeldFile(&heldFile{file: file, parent: directory, path: filepath.Join(current, actual)}, directory, name, false)
 			closeErr := file.Close()
 			if moveErr != nil || !moved || closeErr != nil {
 				return errors.Join(ErrExternal, moveErr, closeErr, directory.close())

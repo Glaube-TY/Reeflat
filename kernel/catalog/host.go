@@ -111,6 +111,7 @@ func newHost(ctx context.Context, root *storage.Root, device string, system plat
 	h.directory.UpdateGate = &root.UpdateGate
 	h.searchKey = rand.Text()
 	h.safety = launchSafetyFrom(ctx)
+	root.SetExtensionRescue(h.SafeMode())
 	h.startupStage("kernel", 0, "")
 	h.settings, _ = ctx.Value(extensionSettingsKey{}).(extensionSettings)
 	if status, err := h.trustPreference(ctx, "", ""); err == nil {
@@ -294,6 +295,7 @@ func (h *Host) install(ctx context.Context, source []byte, expectedRevision *int
 	if err := h.root.PublishExtension(ctx, pkg, true, enable); err != nil {
 		return nil, err
 	}
+	h.extensionStamp = ""
 	if err := h.reconcileExtensions(ctx); err != nil {
 		return nil, errors.Join(storage.ErrUnknown, err)
 	}
@@ -328,6 +330,11 @@ func (h *Host) selected(ctx context.Context, key string) (*storage.PluginInstall
 	}
 	return nil, nil
 }
+func (h *Host) requiresPackageRescue(record *storage.PluginInstallation) bool {
+	issue := h.activationIssue(record)
+	return h.SafeMode() || h.extensionBlocked(record.Key()) || issue != nil && (issue.Code == storage.ErrPackageReinstall.Error() || issue.Code == "app_version_too_low")
+}
+
 func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabled bool) (*storage.PluginInstallation, error) {
 	h.mutation.Lock()
 	defer h.mutation.Unlock()
@@ -341,8 +348,13 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 	if record == nil || record.Revision() != revision || !record.Installed() || enabled && (!h.available(record) || h.AutoActivationSuppressed(key, record.Digest())) {
 		return nil, storage.ErrConflict
 	}
-	if h.SafeMode() && record.Source() == storage.PluginUser {
-		return h.root.RescueExtension(ctx, key, "", record, true)
+	if record.Source() == storage.PluginUser && !enabled && h.requiresPackageRescue(record) {
+		selected, err := h.root.RescueExtension(ctx, key, "", record, true)
+		if err != nil || h.SafeMode() {
+			return selected, err
+		}
+		h.detach(key)
+		return selected, h.refreshAfterMutation(ctx, key)
 	}
 	if enabled {
 		declaration, err := contract.DecodePluginDeclaration(record.Descriptor())
@@ -370,6 +382,7 @@ func (h *Host) SetEnabled(ctx context.Context, key string, revision int64, enabl
 		if err := h.root.PublishExtensionState(ctx, record, true, enabled); err != nil {
 			return nil, err
 		}
+		h.extensionStamp = ""
 		if err := h.reconcileExtensions(ctx); err != nil {
 			return nil, errors.Join(storage.ErrUnknown, err)
 		}
@@ -403,12 +416,18 @@ func (h *Host) Uninstall(ctx context.Context, key string, revision int64) (*stor
 	if record == nil || record.Revision() != revision || !record.Installed() || record.Source() != storage.PluginUser {
 		return nil, storage.ErrConflict
 	}
-	if h.SafeMode() {
-		return h.root.RescueExtension(ctx, key, "", record, false)
+	if h.requiresPackageRescue(record) {
+		selected, err := h.root.RescueExtension(ctx, key, "", record, false)
+		if err != nil || h.SafeMode() {
+			return selected, err
+		}
+		h.detach(key)
+		return selected, h.reconcileExtensions(ctx)
 	}
 	if err := h.root.PublishExtensionState(ctx, record, false, false); err != nil {
 		return nil, err
 	}
+	h.extensionStamp = ""
 	if err := h.reconcileExtensions(ctx); err != nil {
 		return nil, errors.Join(storage.ErrUnknown, err)
 	}
