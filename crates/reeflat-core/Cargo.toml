@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 ed25519-dalek = { version = "3", default-features = false }
 serde.workspace = true
+sha2 = "0.11"
 reeflat-contract.workspace = true
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json.workspace = true

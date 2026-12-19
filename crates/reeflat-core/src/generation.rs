@@ -68,7 +68,7 @@ fn validate(manifest: &SpaceManifest) -> Result<(), Fault> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<(), Fault> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), Fault> {
     #[cfg(unix)]
     File::open(path)
         .and_then(|file| file.sync_all())
@@ -438,6 +438,7 @@ impl Space {
             stores,
             clock: Hlc::new(node),
             _lease: lease,
+            object_lock: Default::default(),
         };
         space.resume_log()?;
         if initial {
@@ -454,19 +455,47 @@ impl Space {
     }
 
     pub fn checkpoint(&mut self) -> Result<(), Fault> {
+        self.publish_candidate("checkpoint", |_| Ok(()))
+    }
+
+    pub(crate) fn publish_candidate(
+        &mut self,
+        reason: &str,
+        prepare: impl FnOnce(&mut Self) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
         self.flush_changes()?;
         let (active, stores) = Stores::create(
             &self.root,
             &self.manifest.space_id,
             Some(&self.stores),
-            "checkpoint",
+            reason,
         )?;
         let mut next = self.manifest.clone();
         next.history.insert(0, next.active);
         next.active = active;
-        publish(&self.root, &next)?;
-        self.stores = stores;
-        self.manifest = next;
+        let mut candidate = Self {
+            root: self.root.clone(),
+            manifest: next,
+            stores,
+            clock: self.clock.clone(),
+            _lease: self._lease.try_clone().map_err(storage)?,
+            object_lock: self.object_lock.clone(),
+        };
+        prepare(&mut candidate)?;
+        candidate.stores = Stores::load(
+            &self.root,
+            &candidate.manifest.space_id,
+            &candidate.manifest.active,
+        )?;
+        if let Err(error) = publish(&self.root, &candidate.manifest) {
+            if fs::read(self.root.join("manifest.json")).ok().as_deref()
+                == Some(canonical_json(&json!(candidate.manifest)).as_slice())
+            {
+                *self = candidate;
+            }
+            return Err(error);
+        }
+        *self = candidate;
         Ok(())
     }
 }

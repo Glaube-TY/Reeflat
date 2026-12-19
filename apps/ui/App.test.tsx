@@ -5,7 +5,9 @@ test("中文录入、宿主回执、七日图和主题", async () => {
     width: 420, height: 900,
     host: { handlers: {
       reading(payload: unknown) {
+        if (payload === "sync:status") return JSON.stringify({ open:true, phase:"Local" });
         const request = JSON.parse(String(payload));
+        if (request.op === "conflicts") return JSON.stringify({Ok:[]});
         const entry = request.reading;
         const days = Array.from({ length: 7 }, (_, index) => ({
           day: "2026-12-1" + (index + 1), minutes: entry && index === 6 ? entry.minutes : 0
@@ -35,7 +37,9 @@ test("画布只在释放时提交，重开恢复位置与比例", async () => {
     width: 420, height: 900,
     host: { handlers: {
       reading(payload: unknown) {
+        if (payload === "sync:status") return JSON.stringify({ open:true, phase:"Local" });
         const request = JSON.parse(String(payload));
+        if (request.op === "conflicts") return JSON.stringify({Ok:[]});
         if (request.op === "week") return JSON.stringify({ Ok: { records: [], days: [] } });
         if (request.op === "place") {
           revision++;

@@ -6,12 +6,34 @@ use jni::{
     sys::jstring,
 };
 use reeflat_core::Space;
+use reeflat_sync::{Config, Engine};
+use std::os::fd::FromRawFd;
 use std::{
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
-static SPACE: OnceLock<Mutex<Space>> = OnceLock::new();
+static SPACE: OnceLock<Arc<Engine>> = OnceLock::new();
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_importDocument(
+    env: JNIEnv,
+    _: JClass,
+    fd: i32,
+) -> jstring {
+    if fd < 0 {
+        return std::ptr::null_mut();
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        SPACE.get()?.import(file).ok()
+    }))
+    .ok()
+    .flatten()
+    .and_then(|digest| env.new_string(digest).ok())
+    .map(|value| value.into_raw())
+    .unwrap_or(std::ptr::null_mut())
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_reeflat_mobile_MainActivity_pluginCode(
@@ -20,6 +42,9 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_pluginCode(
     directory: JString,
 ) -> jstring {
     let load = || -> Option<String> {
+        if !SPACE.get()?.ready() {
+            return None;
+        }
         let folder: String = env.get_string(&directory).ok()?.into();
         Some(reeflat_core::plugin::load(Path::new(&folder)).ok()?.native)
     };
@@ -50,10 +75,12 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_exchange(
     let dispatch = || -> Option<String> {
         if SPACE.get().is_none() {
             let path: String = env.get_string(&directory).ok()?.into();
-            let _ = SPACE.set(Mutex::new(Space::open(Path::new(&path)).ok()?));
+            let directory = Path::new(&path);
+            let config = Config::private_file(&directory.parent()?.join("hub.json")).ok()?;
+            let _ = SPACE.set(Engine::start(Space::open(directory).ok()?, config).ok()?);
         }
         let message: String = env.get_string(&request).ok()?.into();
-        Some(SPACE.get()?.lock().ok()?.dispatch(&message))
+        Some(SPACE.get()?.dispatch(&message))
     };
     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch))
         .ok()

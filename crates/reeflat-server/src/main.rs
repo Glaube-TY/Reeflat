@@ -1,3 +1,5 @@
+mod sync;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -24,6 +26,8 @@ use tower_http::services::ServeDir;
 #[derive(Clone)]
 struct Hub {
     space: Arc<Mutex<Space>>,
+    publisher: reeflat_core::replication::Publisher,
+    objects: reeflat_core::blob::Objects,
     changes: broadcast::Sender<()>,
     plugin: Option<PathBuf>,
 }
@@ -111,8 +115,15 @@ async fn events(State(hub): State<Hub>) -> Sse<impl Stream<Item = Result<Event, 
 }
 
 fn routes(space: Space, web: PathBuf, token: String) -> Router {
+    let objects = space.objects().expect("object directory");
+    let space = Arc::new(Mutex::new(space));
     let hub = Hub {
-        space: Arc::new(Mutex::new(space)),
+        publisher: reeflat_core::replication::Publisher::start(
+            space.clone(),
+            std::time::Duration::from_millis(20),
+        ),
+        objects,
+        space,
         changes: broadcast::channel(16).0,
         plugin: std::env::var_os("REEFLAT_PLUGIN").map(PathBuf::from),
     };
@@ -122,6 +133,7 @@ fn routes(space: Space, web: PathBuf, token: String) -> Router {
         .route("/extension", get(extension))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
+        .nest("/sync/0.0.1", sync::routes())
         .route_layer(middleware::from_fn_with_state(token, authorize))
         .with_state(hub);
     Router::new()
@@ -173,6 +185,50 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn sync_retries_do_not_advance_the_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut space = Space::open(root.path()).unwrap();
+        let edit = space
+            .edit("note", "title", "text", None, Some("entry".into()))
+            .unwrap();
+        let peer = space.head().unwrap().peer;
+        let api = routes(space, root.path().join("web"), "demo".into());
+        for attempt in 0..2 {
+            let response = api
+                .clone()
+                .oneshot(
+                    Request::post("/api/sync/0.0.1/push")
+                        .header("authorization", "Bearer demo")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!([edit]).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "attempt {attempt}");
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"peer":peer,"watermark":1})
+            );
+        }
+        let page = api
+            .oneshot(
+                Request::get(format!("/api/sync/0.0.1/segment/{peer}/1/0"))
+                    .header("authorization", "Bearer demo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let bytes = to_bytes(page.into_body(), 4096).await.unwrap();
+        let segment: reeflat_core::replication::Segment = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(segment.verify(&segment.head, 0), Ok(1));
+        assert_eq!(segment.ops, vec![edit]);
+    }
+
+    #[tokio::test]
     async fn authenticated_roundtrip_and_web() {
         let root = tempfile::tempdir().unwrap();
         let web = root.path().join("web");
@@ -197,6 +253,9 @@ mod tests {
         }
         for request in [
             Request::get("/api/extension"),
+            Request::get("/api/sync/0.0.1/head"),
+            Request::get("/api/sync/0.0.1/cold"),
+            Request::post("/api/sync/0.0.1/push"),
             Request::post("/api/workbench"),
         ] {
             let response = api

@@ -256,7 +256,7 @@ impl Space {
                 .records
                 .prepare(
                     "SELECT op_id,wall_ms,logical,node_id FROM operations
-                 WHERE pending=1 ORDER BY op_id",
+                 WHERE pending=1 ORDER BY rowid",
                 )
                 .map_err(storage)?;
             query

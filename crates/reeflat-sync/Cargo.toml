@@ -1,0 +1,16 @@
+[package]
+name = "reeflat-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+reeflat-contract.workspace = true
+reeflat-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "3", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true

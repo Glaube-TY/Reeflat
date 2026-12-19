@@ -1,5 +1,5 @@
 import { colorScheme, effect, host, mount, platform, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
-import { Action, applyAccent, Lab } from "./Lab";
+import { Action, applyAccent, invoke, Lab } from "./Lab";
 import { Input } from "nsh/base";
 import { Bar, Plot, PlotAxis } from "nsh/base/plot";
 
@@ -35,13 +35,15 @@ function App() {
   const windows = platform.os === "windows";
   const state = windows ? host.params : {};
   const page = signal(String(state.page ?? "阅读"));
-  void Storage.getItem("accent").then(saved => { if (saved) applyAccent(saved); }).catch(() => {});
+  const web = platform.os === "web";
+  const gate = signal({ open: web, running: false, skip: false, slow: false, cancel: false, phase: "Local" });
+  const conflicts = signal<string[]>([]);
   if (state.scheme === "dark" || state.scheme === "light") setColorScheme(state.scheme);
   const week = signal<Week>({ records: [], days: [] });
   const title = signal(String(state.title ?? ""));
   const duration = signal(String(state.duration ?? ""));
   if (windows) {
-    effect(() => host.post("session",{page:page(),scheme:colorScheme(),title:title(),duration:duration()}));
+    effect(() => { if (gate().open) host.post("session",{page:page(),scheme:colorScheme(),title:title(),duration:duration()}); });
     host.on("navigate", value => page.set(String(value)));
   }
   const token = signal("");
@@ -57,6 +59,13 @@ function App() {
     try {
       week.set(await exchange(request, token()));
       connected.set(true);
+      if (!web) {
+        const branches = await invoke<{branch: {entity_id: string; attr_key: string; value: unknown}}[]>({op: "conflicts"}, "");
+        conflicts.set(branches.map(({branch}) => {
+          const record = week().records.find(row => row.id === branch.entity_id);
+          return record && branch.attr_key === "minutes" ? record.title + " · 另一个版本 " + branch.value + " 分钟" : branch.entity_id + " · " + branch.attr_key;
+        }));
+      }
       if (windows) host.post("ready", page());
       if (request.op === "record") {
         title.set("");
@@ -89,10 +98,53 @@ function App() {
     return send({ op: "record", reading: pending });
   }
 
-  if (platform.os !== "web") void refresh();
+  async function adjust(entry: Reading, delta: number) {
+    if (busy()) return;
+    try {
+      await invoke({op:"adjust", id:entry.id, minutes:entry.minutes + delta}, token());
+      await refresh();
+      if (!web && gate().phase !== "Local") void poll("start");
+    } catch { message.set("无法更新阅读时长"); }
+  }
+
+  let revision = 0;
+  async function poll(command: string) {
+    const ticket = ++revision;
+    try {
+      const state = JSON.parse(await host.call<string>("reading", "sync:" + command));
+      if (ticket !== revision) return;
+      const first = !gate().open && state.open;
+      gate.set(state);
+      if (first) void Storage.getItem("accent").then(saved => { if (saved) applyAccent(saved); }).catch(() => {});
+      if (first || (state.open && !state.running)) void refresh();
+      if (state.running) setTimeout(() => { if (revision === ticket) void poll("status"); }, 160);
+    } catch { if (ticket === revision) message.set("无法读取同步状态"); }
+  }
+
+  async function attach() {
+    try {
+      const digest = await host.call<string>("attachment", "pick");
+      if (digest) {
+        message.set("已导入 " + digest.slice(0, 12));
+        void poll("status");
+      }
+    } catch { message.set("导入失败，请选择不超过 64 MiB 的文件"); }
+  }
+
+  if (!web) void poll("status");
 
   return (
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      {!gate().open && <View class="flex-1 justify-center items-center gap-4">
+        <Text class="text-xl font-bold text-foreground">{message() || "正在同步工作台"}</Text>
+        {gate().skip && <Action label="跳过，进入本地" press={() => poll("skip")} />}
+        {message() !== "" && <Action label="重试" press={() => poll("status")} />}
+      </View>}
+      {gate().open && <View class="flex-1">
+      {gate().slow && <View class="flex-row px-4 pt-3 items-center gap-2">
+        <Text class="text-foreground">{gate().phase === "Publishing" ? "正在完成整包发布" : "同步较慢，仍在后台运行"}</Text>
+        {gate().cancel && <Action label="取消同步" press={() => poll("cancel")} />}
+      </View>}
       <View class="flex-row flex-wrap gap-1 px-3 pt-3">
         {["阅读","表格","卡片","画布","长文","图标","插件"].map(name => (
           <Action label={name} selected={page() === name} press={() => page.set(name)} />
@@ -109,10 +161,13 @@ function App() {
             </View>
           </View>
           <View class="flex-row items-center gap-3">
-            <Text class="flex-1 text-muted-foreground">{busy() ? "连接中" : connected() ? "宿主已连接 · 同步未启用" : "宿主未连接"}</Text>
+            <Text class="flex-1 text-muted-foreground">{busy() ? "连接中" : !connected() ? "宿主未连接" : web ? "Hub 已连接" : gate().running ? "后台同步中" : gate().phase === "Completed" ? "同步完成" : gate().phase === "Local" ? "宿主已连接 · 同步未启用" : gate().phase === "Cancelled" ? "同步已取消" : "同步失败"}</Text>
+            {!web && !gate().running && gate().phase !== "Local" && <Action label="同步" press={() => poll("start")} />}
+            {platform.os === "android" && <Action label="附件" press={attach} />}
             <View role="button" onPress={refresh} class="p-2"><Text class="text-primary font-semibold">{connected() ? "刷新" : "连接"}</Text></View>
           </View>
           {platform.os === "web" && !connected() && <Input masked placeholder="服务访问令牌" accessibilityLabel="服务访问令牌" class="bg-card text-foreground rounded-xl px-3 h-12" onChange={event => token.set(event.value)} />}
+          {conflicts().map(branch => <Text class="text-foreground">冲突 · {branch}</Text>)}
           <View class="rounded-2xl bg-card p-4 pb-8 gap-3">
             <View class="flex-row justify-between items-center">
               <Text class="font-semibold text-foreground text-lg">近七天阅读</Text>
@@ -143,10 +198,13 @@ function App() {
                 <Text class="text-muted-foreground text-sm">{entry.day}</Text>
               </View>
               <Text class="text-foreground">{entry.minutes} 分钟</Text>
+              {entry.minutes < 1440 && <Action label="+1" press={() => adjust(entry, 1)} />}
+              {entry.minutes <= 1435 && <Action label="+5" press={() => adjust(entry, 5)} />}
             </View>
           ))}
         </View>
       </Scroll>}
+      </View>}
     </View>
   );
 }

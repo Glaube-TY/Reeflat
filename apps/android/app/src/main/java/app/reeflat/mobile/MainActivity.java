@@ -1,6 +1,9 @@
 package app.reeflat.mobile;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.os.Bundle;
 import com.longbridge.nsh.NshView;
 import android.widget.LinearLayout;
@@ -22,6 +25,32 @@ public final class MainActivity extends Activity {
     private static native String exchange(String directory, String request);
     private static native String pluginCode(String directory);
     private static native long summary();
+    private static native String importDocument(int descriptor);
+    private static final int PICK_DOCUMENT = 41;
+    private java.util.function.Consumer<String> completeImport;
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent result) {
+        super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode != PICK_DOCUMENT || completeImport == null) return;
+        java.util.function.Consumer<String> finishImport = completeImport;
+        completeImport = null;
+        Uri uri = resultCode == RESULT_OK && result != null ? result.getData() : null;
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            finishImport.accept("");
+            return;
+        }
+        worker.execute(() -> {
+            String digest = null;
+            try (ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r")) {
+                if (descriptor != null) digest = importDocument(descriptor.detachFd());
+            } catch (IOException | SecurityException failure) {
+                Log.w("ReeflatDocument", "Cannot read selection");
+            }
+            Log.i("ReeflatDocument", "ContentResolver sha256=" + digest);
+            if (!isDestroyed()) finishImport.accept(digest);
+        });
+    }
     private LinearLayout stack;
     private NshView guest;
     private int generation;
@@ -114,6 +143,18 @@ public final class MainActivity extends Activity {
                     guest.loadBundleFile(bundle);
                 });
             });
+        });
+        view.handle("attachment", (request, reply) -> {
+            if (completeImport != null || !"pick".equals(request)) {
+                reply.reject("Busy");
+                return;
+            }
+            completeImport = digest -> {
+                if (digest == null) reply.reject("Cannot import");
+                else reply.resolve(digest);
+            };
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_DOCUMENT);
         });
         view.handle("reading", (request, reply) -> {
             if (!(request instanceof String) || ((String) request).length() > 4096) {

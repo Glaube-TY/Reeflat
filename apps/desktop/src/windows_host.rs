@@ -1,5 +1,6 @@
 use nsh_platform_windows::{AppOptions, AppView, Bundle, set_ui_sets};
 use reeflat_core::Space;
+use reeflat_sync::{Config, Engine};
 use std::{
     path::PathBuf,
     sync::{
@@ -285,7 +286,7 @@ struct Host {
     session: Arc<Mutex<Map<String, Value>>>,
     commands: SyncSender<HostCall>,
     requests: SyncSender<HostCall>,
-    space: Arc<Mutex<Space>>,
+    space: Arc<Engine>,
     ready: Arc<AtomicBool>,
     launched: Instant,
 }
@@ -410,6 +411,10 @@ impl Host {
     }
 
     fn extension(&mut self, call: HostCall) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.space.ready() {
+            call.reject("Synchronizing");
+            return Ok(());
+        }
         self.guest = None;
         let Some(folder) = std::env::var_os("REEFLAT_PLUGIN") else {
             call.reject("Unavailable");
@@ -496,13 +501,13 @@ fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     }
 }
 
-fn serve(space: Arc<Mutex<Space>>, requests: Receiver<HostCall>) {
+fn serve(space: Arc<Engine>, requests: Receiver<HostCall>) {
     for call in requests {
         let Some(message) = call.data().as_str().filter(|message| message.len() <= 4096) else {
             call.reject("Invalid request");
             continue;
         };
-        let result = space.lock().unwrap().dispatch(message);
+        let result = space.dispatch(message);
         call.resolve(result.into());
     }
 }
@@ -529,9 +534,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let space = Arc::new(Mutex::new(
-        opened.map_err(|error| format!("Open space: {error:?}"))?,
-    ));
+    let space = Engine::start(opened?, Config::environment()?)?;
     let startup = Startup::open()?;
     set_ui_sets(vec![nsh_base::registry()]);
     let parent = create_workbench()?;
@@ -639,7 +642,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     WM_TIMER if message.wParam.0 == 2 => {
                         host.tick();
-                        if host.view.is_none() && last_job.elapsed() >= Duration::from_secs(5) {
+                        if host.view.is_none()
+                            && host.space.ready()
+                            && last_job.elapsed() >= Duration::from_secs(5)
+                        {
                             let result = host.space.lock().unwrap().plugin_summary();
                             println!("headless aggregate {}", result.is_ok());
                             last_job = Instant::now();
@@ -657,6 +663,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("View not ready".into());
     }
     host.release();
+    host.space.shutdown();
     drop(host);
     worker.join().map_err(|_| "Worker failed")?;
     Ok(())

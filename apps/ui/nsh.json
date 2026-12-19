@@ -3,7 +3,7 @@
   "id": "app.reeflat.workbench",
   "version": "0.0.1",
   "build": 1,
-  "capabilities": { "host": ["reading", "extension", "session", "ready", "desktop"] },
+  "capabilities": { "host": ["reading", "extension", "session", "ready", "desktop", "attachment"] },
   "web": { "host": "web-host.js" },
   "theme": {
     "cssVars": {

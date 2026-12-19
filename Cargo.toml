@@ -8,6 +8,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+reeflat-sync = { path = "crates/reeflat-sync" }
 reeflat-contract = { path = "crates/reeflat-contract" }
 reeflat-core = { path = "crates/reeflat-core" }
 serde = { version = "1", features = ["derive"] }

@@ -10,4 +10,5 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 reeflat-core.workspace = true
+reeflat-sync.workspace = true
 jni = "0.21"

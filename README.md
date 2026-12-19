@@ -18,13 +18,15 @@ AI 将支持跨模块分析与自动化。
 
 当前仅支持新空间。
 请勿指向已有产品的数据目录。
-同步、账号、AI 和扩展市场尚未接入。
+开发环境支持[局域网同步和附件](docs/sync.md)。
+账号、AI 和扩展市场尚未接入。
 示例服务仅供开发验证。
 
 | 目录 | 职责 |
 | --- | --- |
 | `crates/reeflat-contract` | 版本、操作、回执、错误码和信任键 |
-| `crates/reeflat-core` | 空间独占、存储、汇总和无界面作业 |
+| `crates/reeflat-core` | 空间、组提交、冷包、附件和无界面作业 |
+| `crates/reeflat-sync` | 局域网客户端、启动门控和同步命令 |
 | `crates/reeflat-server` | HTTP 接口、事件流和 Web 静态托管 |
 | `apps/ui` | 共享 NSH TSX、主题与语义图标 |
 | `apps/desktop` | Windows 宿主与内嵌 AppView |

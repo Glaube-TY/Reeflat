@@ -21,6 +21,11 @@ enum Action {
         filter: String,
     },
     Layout,
+    Adjust {
+        id: String,
+        minutes: u32,
+    },
+    Conflicts,
     Place {
         panels: [Panel; 2],
     },
@@ -30,6 +35,24 @@ impl Space {
     pub fn workbench(&mut self, message: &str) -> Result<Value, Fault> {
         let action: Action = serde_json::from_str(message).map_err(|_| Fault::Invalid)?;
         match action {
+            Action::Conflicts => Ok(json!(self.conflicts()?)),
+            Action::Adjust { id, minutes } => {
+                let exists: bool = self
+                    .stores
+                    .records
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM reading WHERE id=?1)",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage)?;
+                if !exists {
+                    return Err(Fault::Invalid);
+                }
+                let op = self.edit("reading", &id, "minutes", None, Some(minutes.into()))?;
+                self.merge_ops(&[op])?;
+                Ok(json!(minutes))
+            }
             Action::Table {
                 start,
                 descending,

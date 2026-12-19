@@ -1,6 +1,8 @@
+pub mod blob;
 mod export;
 mod generation;
 pub mod plugin;
+pub mod replication;
 mod sparse;
 mod workbench;
 
@@ -16,6 +18,23 @@ pub struct Space {
     stores: Stores,
     clock: Hlc,
     _lease: File,
+    object_lock: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+struct StagingPath(PathBuf);
+
+impl StagingPath {
+    fn create(folder: &std::path::Path) -> Result<(Self, File), Fault> {
+        let path = folder.join(format!(".{}.stage", reeflat_contract::ordered_id()?));
+        let file = File::create_new(&path).map_err(storage)?;
+        Ok((Self(path), file))
+    }
+}
+
+impl Drop for StagingPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn storage<T>(_: T) -> Fault {
