@@ -13,13 +13,13 @@ use std::{
 const MANIFEST: &str = "export-manifest.json";
 const OPERATIONS: &str = "operations.jsonl";
 
-fn lines<T: Serialize>(items: impl IntoIterator<Item = T>) -> Vec<u8> {
+fn lines<T: Serialize>(items: impl IntoIterator<Item = T>) -> Result<Vec<u8>, Fault> {
     let mut output = Vec::new();
     for item in items {
-        output.extend(canonical_json(&json!(item)));
+        output.extend(canonical_json(&json!(item))?);
         output.push(b'\n');
     }
-    output
+    Ok(output)
 }
 
 fn snapshot(connection: &Connection) -> Result<BTreeMap<&'static str, Vec<u8>>, Fault> {
@@ -43,20 +43,20 @@ fn snapshot(connection: &Connection) -> Result<BTreeMap<&'static str, Vec<u8>>, 
             lines(
                 rows.iter()
                     .filter(|op| !op.deleted && op.element_id.is_none()),
-            ),
+            )?,
         ),
         (
             "edges.jsonl",
             lines(
                 rows.iter()
                     .filter(|op| !op.deleted && op.element_id.is_some()),
-            ),
+            )?,
         ),
         (
             "tombstones.jsonl",
-            lines(rows.iter().filter(|op| op.deleted)),
+            lines(rows.iter().filter(|op| op.deleted))?,
         ),
-        ("conflicts.jsonl", lines(conflicts)),
+        ("conflicts.jsonl", lines(conflicts)?),
     ]))
 }
 
@@ -109,7 +109,7 @@ fn verified(folder: &Path) -> Result<Vec<SparseOp>, Fault> {
     connection.execute_batch(sparse::SCHEMA).map_err(storage)?;
     sparse::apply(&connection, &ops).map_err(|_| Fault::Integrity)?;
     let files = snapshot(&connection)?;
-    let expected = canonical_json(&describe(&files)?);
+    let expected = canonical_json(&describe(&files)?)?;
     if sha256(regular(&folder.join(MANIFEST))?)? != sha256(expected.as_slice())? {
         return Err(Fault::Integrity);
     }

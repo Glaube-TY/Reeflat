@@ -40,7 +40,7 @@ fn fixture() -> Vec<SparseOp> {
 }
 
 fn state(space: &Space) -> Vec<u8> {
-    canonical_json(&json!([space.rows().unwrap(), space.conflicts().unwrap()]))
+    canonical_json(&json!([space.rows().unwrap(), space.conflicts().unwrap()])).unwrap()
 }
 
 #[test]

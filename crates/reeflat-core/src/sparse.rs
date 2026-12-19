@@ -58,8 +58,8 @@ fn validate(op: &SparseOp) -> Result<(), Fault> {
     crate::workbench::validate_field(op)
 }
 
-fn text(value: &Value) -> String {
-    String::from_utf8(canonical_json(value)).expect("JSON")
+fn text(value: &Value) -> Result<String, Fault> {
+    String::from_utf8(canonical_json(value)?).map_err(|_| Fault::Invalid)
 }
 
 fn decode(payload: String) -> Result<SparseOp, Fault> {
@@ -128,8 +128,8 @@ fn project(connection: &Connection, kind: &str, id: &str) -> Result<(), Fault> {
                     id,
                     key,
                     element.as_deref().unwrap_or(""),
-                    text(&winner.value),
-                    text(&json!(winner.hlc)),
+                    text(&winner.value)?,
+                    text(&json!(winner.hlc))?,
                     winner.op_id,
                     winner.deleted
                 ],
@@ -158,7 +158,7 @@ pub(crate) fn apply(connection: &Connection, ops: &[SparseOp]) -> Result<(), Fau
     let mut affected = BTreeSet::new();
     for op in ops {
         validate(op)?;
-        let payload = text(&json!(op));
+        let payload = text(&json!(op))?;
         let added = connection
             .execute(
                 "INSERT INTO operations VALUES(?1,?2,?3,?4,?5,?6,?7,1)
@@ -282,7 +282,7 @@ impl Space {
             if log
                 .execute(
                     "INSERT INTO changes VALUES(?1,?2) ON CONFLICT DO NOTHING",
-                    params![id, text(&json!(stamp))],
+                    params![id, text(&json!(stamp))?],
                 )
                 .map_err(storage)?
                 != 0

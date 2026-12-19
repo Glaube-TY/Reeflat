@@ -178,7 +178,7 @@ impl Hub {
             head = ack;
         }
         head = self.json("head")?;
-        if head.peer.len() != 32 || !head.peer.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !reeflat_core::valid_generation_id(&head.peer) {
             return Err(Fault::Integrity);
         }
         let cursor = engine.lock()?.cursor(&head.peer)?;

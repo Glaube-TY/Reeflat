@@ -36,21 +36,22 @@ fn files(pointer: &GenerationPointer) -> [&str; 4] {
     [&pointer.meta, &pointer.data, &pointer.sync, &pointer.local]
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+pub fn valid_generation_id(id: &str) -> bool {
+    reeflat_contract::identity::valid_id(id)
+        || id.len() == 32
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn validate(manifest: &SpaceManifest) -> Result<(), Fault> {
     let mut seen = BTreeSet::new();
-    if !valid_id(&manifest.space_id) {
+    if !valid_generation_id(&manifest.space_id) {
         return Err(Fault::Integrity);
     }
     for generation in std::iter::once(&manifest.active).chain(&manifest.history) {
         let mut names = BTreeSet::new();
-        if !valid_id(&generation.id) || !seen.insert(&generation.id) {
+        if !valid_generation_id(&generation.id) || !seen.insert(&generation.id) {
             return Err(Fault::Integrity);
         }
         for name in files(generation) {
@@ -81,7 +82,7 @@ pub(crate) fn sync_directory(path: &Path) -> Result<(), Fault> {
 pub(crate) fn atomic_json(path: &Path, value: &serde_json::Value) -> Result<(), Fault> {
     let staging = path.with_extension(ordered_id()?);
     let mut file = File::create_new(&staging).map_err(storage)?;
-    file.write_all(&canonical_json(value)).map_err(storage)?;
+    file.write_all(&canonical_json(value)?).map_err(storage)?;
     file.sync_all().map_err(storage)?;
     drop(file);
     fs::rename(staging, path).map_err(storage)?;
@@ -489,7 +490,7 @@ impl Space {
         )?;
         if let Err(error) = publish(&self.root, &candidate.manifest) {
             if fs::read(self.root.join("manifest.json")).ok().as_deref()
-                == Some(canonical_json(&json!(candidate.manifest)).as_slice())
+                == Some(canonical_json(&json!(candidate.manifest))?.as_slice())
             {
                 *self = candidate;
             }

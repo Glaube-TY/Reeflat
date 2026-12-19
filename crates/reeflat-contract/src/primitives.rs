@@ -1,56 +1,11 @@
 use crate::Fault;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
-    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-
-pub fn canonical_json(value: &Value) -> Vec<u8> {
-    fn append(value: &Value, output: &mut Vec<u8>) {
-        match value {
-            Value::Object(fields) => {
-                output.push(b'{');
-                let mut keys: Vec<_> = fields.keys().collect();
-                keys.sort_unstable();
-                for (index, key) in keys.into_iter().enumerate() {
-                    if index > 0 {
-                        output.push(b',');
-                    }
-                    serde_json::to_writer(&mut *output, key).expect("string");
-                    output.push(b':');
-                    append(&fields[key], output);
-                }
-                output.push(b'}');
-            }
-            Value::Array(items) => {
-                output.push(b'[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        output.push(b',');
-                    }
-                    append(item, output);
-                }
-                output.push(b']');
-            }
-            Value::Number(number) if number.is_f64() => {
-                let encoded = number.to_string();
-                let normalized = encoded.strip_suffix(".0").unwrap_or(&encoded);
-                output.extend_from_slice(if normalized == "-0" {
-                    b"0"
-                } else {
-                    normalized.as_bytes()
-                });
-            }
-            _ => serde_json::to_writer(output, value).expect("JSON scalar"),
-        }
-    }
-    let mut bytes = Vec::new();
-    append(value, &mut bytes);
-    bytes
-}
 
 pub fn sha256(mut reader: impl Read) -> Result<String, Fault> {
     let mut digest = Sha256::new();
@@ -75,18 +30,6 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-pub fn ordered_id() -> Result<String, Fault> {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let base = now_ms().checked_mul(65536).ok_or(Fault::ClockExhausted)?;
-    let stamp = LAST
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
-            prior.checked_add(1).map(|next| next.max(base))
-        })
-        .map_err(|_| Fault::ClockExhausted)?;
-    let random = getrandom::u64().map_err(|_| Fault::Storage)?;
-    Ok(format!("{:016x}{random:016x}", (stamp + 1).max(base)))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

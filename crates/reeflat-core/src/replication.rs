@@ -35,7 +35,7 @@ pub struct Segment {
 
 impl Segment {
     fn hash(head: &Head, start: u64, ops: &[SparseOp]) -> Result<String, Fault> {
-        sha256(canonical_json(&json!([head, start, ops])).as_slice())
+        sha256(canonical_json(&json!([head, start, ops]))?.as_slice())
     }
 
     pub fn verify(&self, head: &Head, start: u64) -> Result<u64, Fault> {
@@ -176,7 +176,7 @@ impl Space {
     }
 
     pub fn business_hash(&self) -> Result<String, Fault> {
-        sha256(canonical_json(&json!([self.rows()?, self.conflicts()?])).as_slice())
+        sha256(canonical_json(&json!([self.rows()?, self.conflicts()?]))?.as_slice())
     }
 
     fn audit(&self, event: &str, head: &Head) -> Result<(), Fault> {

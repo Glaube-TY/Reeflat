@@ -2,6 +2,7 @@ pub mod account;
 pub mod blob;
 mod export;
 mod generation;
+pub use generation::valid_generation_id;
 pub mod maintenance;
 pub mod plugin;
 pub mod replication;
