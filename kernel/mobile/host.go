@@ -198,6 +198,20 @@ func (h *Host) StartupStage(instance, attempt string) string {
 	return ""
 }
 
+func (h *Host) StartupProgress() string {
+	if active := h.active.Load(); active != nil {
+		encoded, _ := json.Marshal(active.StartupSnapshot())
+		return string(encoded)
+	}
+	return ""
+}
+
+func (h *Host) StartupAction(instance, space, attempt, action string) {
+	if active := h.active.Load(); active != nil {
+		active.StartupAction(instance, space, attempt, action)
+	}
+}
+
 func (h *Host) ServiceReady() {
 	if active := h.active.Load(); active != nil && h.backend == "docker" {
 		go active.MonitorService(h.life)
@@ -310,6 +324,7 @@ func (h *Host) attach(root *storage.Root) error {
 	plugins.ConfigureOutbound(h.installationDirectory, mobileSystemProxy(h.network))
 	h.root, h.plugins, h.api = root, plugins, plugins.API(nil, true)
 	h.active.Store(plugins)
+	plugins.PrewarmStartup()
 	h.trackNotificationPolicy(plugins)
 	if h.workbenchReady != nil {
 		h.workbenchReady(plugins)

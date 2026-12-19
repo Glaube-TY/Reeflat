@@ -336,6 +336,9 @@ func run() error {
 	defer catalogHost.Close()
 	if managedLaunch {
 		catalogHost.SetBuiltinLoader(builtin.Available)
+		if *useBridge {
+			catalogHost.PrewarmStartup()
+		}
 		if !*useBridge {
 			serviceLife, stopService := context.WithCancel(launch)
 			defer stopService()

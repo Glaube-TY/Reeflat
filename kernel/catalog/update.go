@@ -46,6 +46,19 @@ func (h *Host) PrepareUpdate(ctx context.Context, target string) string {
 	defer h.updateMu.Unlock()
 	drain, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	h.startup.mu.Lock()
+	ready := h.startup.done
+	h.startup.mu.Unlock()
+	if ready != nil {
+		select {
+		case <-drain.Done():
+			return "update_drain_timeout"
+		case <-ready:
+			if h.StartupSnapshot().Stage != "ready" {
+				return "update_snapshot_failed"
+			}
+		}
+	}
 	if h.closed.Load() || h.root.UpdateGate.Drain(drain) != nil {
 		return "update_drain_timeout"
 	}

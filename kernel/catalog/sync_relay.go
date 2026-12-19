@@ -448,7 +448,7 @@ func (h *Host) relayCheck(ctx context.Context, renew bool) error {
 	}
 	ctx, cancel := context.WithDeadline(ctx, settings.VerifiedAt.Add(syncpeer.OfflineWindow))
 	defer cancel()
-	if !settings.NoAcceleration {
+	if !settings.NoAcceleration && !h.coldPending.Load() {
 		if err := h.startPeerLAN(ctx); err == nil {
 			stop := h.serveS3ThroughLAN(settings)
 			defer stop()

@@ -10,7 +10,7 @@ import {mobileHost} from './mobile';
 import {reportUpdateBoot} from './updates';
 
 interface SafetyState extends LaunchState {forced:boolean;trusted:boolean;automatic:boolean;context:string;starting:boolean;activating:boolean}
-const heartbeat=({instance,attempt}:LaunchState,stage:'shell'|'active')=>nativeInvoke<SafetyState>('platform.safety.heartbeat',{instance,attempt,stage});
+const heartbeat=({instance,attempt}:LaunchState,stage:'active')=>nativeInvoke<SafetyState>('platform.safety.heartbeat',{instance,attempt,stage});
 
 export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',prepareClose:()=>Promise<boolean>) {
  const [safety,setSafety]=useState<SafetyState>(),[catalog,setCatalog]=useState<PluginRow[]>(),[failed,setFailed]=useState(false);
@@ -29,18 +29,8 @@ export function useExtensionSession(workspace:string|undefined,locale:'zh'|'en',
    if(!current)return;
    if(!initial.context||typeof initial.safeMode!=='boolean')throw Error('invalid_safety_state');
    if(initial.safeMode)reportUpdateBoot(initial);
+   if(initial.stage!=='ready')throw Error('startup_pending');
    setSafety(initial);
-   await startupEvent('stage',initial);
-   let state=await heartbeat(initial,'shell');
-   while(current&&state.stage!=='ready'){
-    await startupEvent('stage',state);
-    if(state.stage==='failed'||state.instance!==initial.instance)throw Error('startup_failed');
-    await new Promise(resolve=>setTimeout(resolve,250));
-    state=await nativeInvoke<SafetyState>('platform.safety.read',{});
-   }
-   if(!current)return;
-   if(!state.context||typeof state.safeMode!=='boolean')throw Error('invalid_safety_state');
-   setSafety(state);
    await refresh();
    if(current)performance.mark('reeflat:catalog-read');
   };

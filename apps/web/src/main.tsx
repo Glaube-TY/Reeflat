@@ -44,7 +44,7 @@ import {ExtensionSettings} from './ExtensionSettings';
 import {GettingStartedNavigation,PanelDetailNavigation,PanelErrorBoundary,PluginPanel,readPanelCreation,readPanelDetail,type GettingStartedAction,viewIdentity,viewSelector,type ViewEntry,type PanelEntry} from './PluginManager';
 import {defaultTheme,Icon,useAppearance} from './appearance';
 import {ViewPresentationContext} from './view-presentation';
-import {startupEvent,startupFailed} from './startup-host';
+import {awaitStartup,revealStartup,startupFailed} from './startup-host';
 import {extensionsSettled} from './extension-loading';
 import {restoreTauriPresentation,tauriHost,tauriWorkbenchReady} from './tauri-host';
 import './fonts.css';
@@ -267,7 +267,13 @@ function App({space}:{space?:DataSpaceState}) {
    performance.mark('reeflat:workbench-rendered');
    if(tauriHost)tauriWorkbenchReady(()=>board.current?{panel:tauriPanel.current||null,x:board.current.scrollLeft,y:board.current.scrollTop}:undefined);
    announced.current=state.instance;
-   void startupEvent('ready',state).catch(startupFailed);
+   void revealStartup(state).then(()=>{
+    const route=state.upstream;
+    if(route==='checking'||route==='pending'||route==='deferred'||route==='background'){
+     const message=route==='checking'?(zh?'正在检查同步':'Checking sync'):route==='background'?(zh?'后台同步中':'Syncing in the background'):(zh?'待同步':'Sync pending');
+     notify(message,{key:'sync-startup'});
+    }
+   }).catch(startupFailed);
   };
   let timer=setTimeout(reveal,0);
   return()=>clearTimeout(timer);
@@ -312,7 +318,9 @@ function App({space}:{space?:DataSpaceState}) {
   return()=>{active=false;};
  },[remoteWorkspace,recovering,busy,layoutBusy,editing,accept]);
  useEffect(()=>{let current=true;performance.mark('reeflat:workbench-request');
-  const layoutRead=readWorkbench().then(async layout=>{
+  const layoutRead=awaitStartup(()=>current).then(async()=>{
+   if(!current)return;
+   const layout=await readWorkbench();
    performance.mark('reeflat:workbench-read');if(!current)return;accept(layout);
    performance.mark('reeflat:recovery-start');
    try{const reports=await loadRecovery(layout);if(current)acceptRecovery(reports);}

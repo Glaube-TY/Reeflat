@@ -233,7 +233,7 @@ func (s *launchSafety) watch() {
 	if s.watchdog != nil {
 		s.watchdog.Stop()
 	}
-	if s.closed || s.record.Background || !s.record.Startup && s.record.Activation == nil {
+	if s.closed || s.record.Network || s.record.Background || !s.record.Startup && s.record.Activation == nil {
 		s.deadline = time.Time{}
 		return
 	}
@@ -347,6 +347,7 @@ func (h *Host) FinishLaunch(clean bool) {
 	if s == nil {
 		return
 	}
+	h.startup.drain()
 	s.transition.Lock()
 	defer s.transition.Unlock()
 	s.mu.Lock()

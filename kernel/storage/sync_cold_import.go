@@ -297,7 +297,12 @@ func (r *Root) deriveCold(ctx context.Context, cut syncv1.ColdCut, src io.Reader
 	return r.verifyCold(ctx, cut)
 }
 
-func (r *Root) commitColdPage(ctx context.Context, epoch string, domains map[string]int, page SyncPage, objects []coldObject, prepared *coldPreparation) error {
+func (r *Root) commitColdPage(ctx context.Context, epoch string, domains map[string]int, page SyncPage, objects []coldObject, prepared *coldPreparation) (result error) {
+	defer func() {
+		if result == nil {
+			coldProgress(ctx, "", int64(len(page)))
+		}
+	}()
 	defer syncv1.Measure(ctx, "cold.derive")()
 	if prepared != nil {
 		applied, err := r.applyColdCreations(ctx, epoch, page, objects, prepared)

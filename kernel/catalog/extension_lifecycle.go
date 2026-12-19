@@ -63,6 +63,9 @@ func (h *Host) ActivateExtensions(ctx context.Context) error {
 	}
 	h.activated.Store(true)
 	h.activateRecords(ctx, records)
+	if h.preparing.Load() {
+		return nil
+	}
 	if h.SafeMode() {
 		err = h.root.ReplayTransactions(ctx)
 	} else {

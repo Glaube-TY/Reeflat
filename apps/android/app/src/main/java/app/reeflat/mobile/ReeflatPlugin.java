@@ -109,6 +109,13 @@ public class ReeflatPlugin extends Plugin {
             host.close();
             if (closed && !preferencesExecutor.awaitTermination(30, TimeUnit.SECONDS)) throw new IllegalStateException();
         });
+        var outstanding = lease;
+        var activity = (MainActivity) getActivity();
+        outstanding.ready.thenAccept(host -> activity.runOnUiThread(() -> {
+            if (!closed && outstanding == lease && !activity.isFinishing() && !activity.isDestroyed() && activity.startup.visible()) {
+                activity.startup.loading(host);
+            }
+        }));
     }
 
     @PluginMethod public void startupEvent(PluginCall call) {
@@ -133,7 +140,7 @@ public class ReeflatPlugin extends Plugin {
                 return;
             }
             switch (action) {
-                case "stage" -> activity.startup.loading(() -> host.startupStage(instance, attempt));
+                case "stage" -> activity.startup.loading(host);
                 case "ready" -> activity.startup.ready();
                 case "restart", "safe" -> activity.startup.restart("safe".equals(action));
                 default -> { call.reject("invalid_argument"); return; }

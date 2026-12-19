@@ -52,6 +52,7 @@ type Host struct {
 	syncService       atomic.Pointer[syncAuthority]
 	syncClientRunning atomic.Bool
 	coldPending       atomic.Bool
+	preparing         atomic.Bool
 	updateMu          sync.Mutex
 	syncWake          chan struct{}
 	syncNetworkMu     sync.Mutex
@@ -179,35 +180,34 @@ func NewWithAccount(ctx context.Context, root *storage.Root, device string, syst
 			host.Close()
 			return nil, err
 		}
-	} else if !host.SafeMode() {
-		binding, err := host.coldBinding(ctx)
-		if err != nil {
-			host.Close()
-			return nil, err
-		}
-		if binding != nil {
-			host.coldPending.Store(true)
-			return host, nil
-		}
+	} else {
+		host.coldPending.Store(true)
+		return host, nil
 	}
-	if err := host.startServices(ctx); err != nil {
+	if err := host.startServices(); err != nil {
 		host.Close()
 		return nil, err
 	}
 	return host, nil
 }
 
-func (host *Host) startServices(ctx context.Context) error {
+func (host *Host) startServices() error {
 	if err := host.background.start(); err != nil {
 		return err
 	}
-	host.coldPending.Store(false)
-	if access := host.syncAccount.Load(); access != nil && access.life != nil {
-		host.resumeAccountSync(access.life)
-	}
-	host.startRelay(ctx)
-	go host.watchAccountLogin()
+	host.releaseSync()
 	return nil
+}
+
+func (host *Host) releaseSync() {
+	host.startup.release.Do(func() {
+		host.coldPending.Store(false)
+		if access := host.syncAccount.Load(); access != nil && access.life != nil {
+			host.resumeAccountSync(access.life)
+		}
+		host.startRelay(host.lanLife)
+		go host.watchAccountLogin()
+	})
 }
 func (h *Host) current(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -222,6 +222,9 @@ func (h *Host) current(ctx context.Context) error {
 // API is trusted composition for the isolated Host owner; network/account issuers are an M6 gate.
 func (h *Host) API(session *storage.Session, manage bool) *broker.Broker {
 	return h.directory.Bind(session, func(d broker.Descriptor) bool {
+		if h.coldPending.Load() && (d.Provider != "" || strings.HasPrefix(d.OperationID, "platform.workspaces.") || strings.HasPrefix(d.OperationID, "platform.sync.") || strings.HasPrefix(d.OperationID, "platform.views.") || strings.HasPrefix(d.OperationID, "platform.extensions.")) && h.StartupSnapshot().Stage != "ready" {
+			return false
+		}
 		if d.Provider != "" {
 			return d.APIContractKey != ""
 		}
@@ -737,6 +740,7 @@ func (h *Host) Close() error {
 		return nil
 	}
 	h.CancelSyncTransfers()
+	h.startup.drain()
 	h.stopRelay()
 	if h.agent != nil {
 		h.agent.Close()

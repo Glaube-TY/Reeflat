@@ -27,6 +27,7 @@ import (
 )
 
 type syncLink struct {
+	boot              *bootRun
 	window, bulk      bool
 	deadline, renewAt time.Time
 	base              string
@@ -78,7 +79,11 @@ func (link *syncLink) request(ctx context.Context, method, path string, source i
 		request.Header.Set("Content-Type", kind)
 		request.ContentLength = length
 	}
-	return syncv1.Request(link.client, request)
+	response, err := syncv1.Request(link.client, request)
+	if err == nil && link.boot != nil && response.StatusCode == http.StatusOK && (strings.HasPrefix(path, "/pull?") || strings.HasPrefix(path, "/blobs/") || strings.HasPrefix(path, "/cold-v1/pack") || strings.HasPrefix(path, "/baseline")) {
+		response.Body = bootReader{response.Body, link.boot.task}
+	}
+	return response, err
 }
 
 func (link *syncLink) json(ctx context.Context, method, path string, body []byte, value any) (int, error) {
@@ -145,6 +150,16 @@ func (h *Host) resumeAccountSync(ctx context.Context) {
 				h.resumeAccountSync(next.life)
 			}
 		}()
+		h.startup.mu.Lock()
+		wait := time.Until(h.startup.retryAt)
+		h.startup.mu.Unlock()
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
 		var backoff syncBackoff
 		for ctx.Err() == nil {
 			h.syncNetworkMu.Lock()
@@ -443,13 +458,14 @@ func (h *Host) authenticateSyncLink(ctx context.Context, link *syncLink) (map[st
 }
 
 func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding, backoff *syncBackoff) error {
-	if !h.relay.noAcceleration.Load() {
+	boot, _ := ctx.Value(bootKey{}).(*bootRun)
+	if !h.relay.noAcceleration.Load() && boot == nil {
 		var changed bool
 		binding, changed = h.discoverSyncRoutes(ctx, binding)
 		if changed {
 			return &syncv1.ProtocolError{Status: http.StatusConflict, Code: "epoch_mismatch"}
 		}
-	} else {
+	} else if h.relay.noAcceleration.Load() {
 		binding.Address = ""
 	}
 	var lastError error
@@ -464,7 +480,11 @@ func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding, bac
 			continue
 		}
 		link := &syncLink{base: address, client: client, binding: binding}
-		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+		timeout := 4 * time.Second
+		if boot != nil {
+			timeout = 30 * time.Second
+		}
+		probe, cancel := context.WithTimeout(ctx, timeout)
 		status, err := link.json(probe, http.MethodGet, "/pull?afterSeq=0", nil, nil)
 		cancel()
 		if err != nil || status != http.StatusUnauthorized {
@@ -475,6 +495,13 @@ func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding, bac
 			lastError = err
 			continue
 		}
+		if boot != nil {
+			if !boot.task.claim() {
+				client.CloseIdleConnections()
+				return context.Canceled
+			}
+			link.boot = boot
+		}
 		work := h.syncMetrics.Work(ctx)
 		end := syncv1.Measure(work, "handshake")
 		domains, err := h.authenticateSyncLink(work, link)
@@ -484,6 +511,9 @@ func (h *Host) runSyncLink(ctx context.Context, binding storage.SyncBinding, bac
 			return err
 		}
 		defer client.CloseIdleConnections()
+		if boot != nil {
+			return h.bootPull(work, link, domains)
+		}
 		backoff.authenticated()
 		h.setSyncProgress(binding.Epoch, "connected", &link.grant.LatestSeq, false)
 		if err := h.root.ReplayHeldSyncEntries(ctx, binding.Epoch, domains); err != nil {
@@ -638,7 +668,14 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			reply.Page = turn.remainder.page
 			prefetched = turn.remainder.prefetched
 		} else {
-			status, err = link.exchange(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit=64", nil, &reply, true)
+			limit := 64
+			if link.boot != nil {
+				if after >= link.boot.target {
+					return nil
+				}
+				limit = int(min(64, link.boot.target-after))
+			}
+			status, err = link.exchange(ctx, http.MethodGet, "/pull?afterSeq="+strconv.FormatInt(int64(after), 10)+"&limit="+strconv.Itoa(limit), nil, &reply, true)
 		}
 		if turn != nil && turn.remainder != nil {
 			*turn.remainder = syncRemainder{}
@@ -647,6 +684,9 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			return err
 		}
 		if status == http.StatusGone && reply.BaselineToken != "" {
+			if link.boot != nil && !link.boot.required {
+				return errBootBackground
+			}
 			if err := h.syncBaseline(ctx, link, peer, reply.BaselineToken, domains); err != nil {
 				return err
 			}
@@ -666,6 +706,9 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			}
 			return account.ErrUnavailable
 		}
+		if link.boot != nil && reply.NextAfterSeq > link.boot.target {
+			return storage.ErrIncompatible
+		}
 		if reply.HasMore && len(reply.Entries) == 0 || reply.NextAfterSeq != after+syncv1.Sequence(len(reply.Entries)) {
 			return storage.ErrIncompatible
 		}
@@ -678,6 +721,14 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 				page, refs, err := storage.DecodeSyncPage(ctx, reply.Entries[index:], after+1)
 				if err != nil {
 					return err
+				}
+				if link.boot != nil && !link.boot.required {
+					for _, ref := range refs {
+						link.boot.bytes += int64(ref.Bytes)
+						if link.boot.bytes > 1<<20 {
+							return errBootBackground
+						}
+					}
 				}
 				if err := h.downloadSyncBlobs(ctx, link, peer, refs); err != nil {
 					return err
@@ -695,6 +746,9 @@ func (h *Host) syncPull(ctx context.Context, link *syncLink, domains map[string]
 			prefetched = prefetched[n:]
 			index += n
 			after += syncv1.Sequence(n)
+			if link.boot != nil {
+				link.boot.task.advance("", 0, int64(n))
+			}
 			if turn != nil {
 				turn.count += n - 1
 			}

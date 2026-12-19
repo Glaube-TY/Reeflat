@@ -1,4 +1,5 @@
 use crate::{app_id, native, Failure, Launch};
+use serde_json::{json, Value};
 use std::{
     cell::Cell,
     env, fs,
@@ -241,12 +242,22 @@ impl Screen {
             "space" | "kernel" => ("Opening the space", "正在打开空间", 3),
             "builtins" => ("Preparing built-in modules", "正在准备内置模块", 4),
             "extensions" => ("Loading extensions", "正在加载扩展", 5),
-            "sync" => ("Importing the space", "正在导入空间", 6),
+            "appearance" => ("Preparing the workspace", "正在准备工作台", 6),
             "saving" => ("Waiting for writes to finish", "正在等待本机保存完成", 7),
             _ => ("Starting the kernel", "正在启动内核", 1),
         };
         unsafe {
             SetWindowTextW(self.detail, wide(if self.zh { zh } else { en }).as_ptr());
+            if recovery {
+                let labels = if self.zh {
+                    ["直接重启软件", "以安全模式重启", "直接关闭"]
+                } else {
+                    ["Restart", "Restart in safe mode", "Close"]
+                };
+                for (button, text) in self.buttons.iter().zip(labels) {
+                    SetWindowTextW(*button, wide(text).as_ptr());
+                }
+            }
             for button in self.buttons {
                 ShowWindow(button, if recovery { SW_SHOW } else { SW_HIDE });
             }
@@ -268,6 +279,63 @@ impl Screen {
                 }
             } else {
                 ShowWindow(self.window, SW_HIDE);
+            }
+        }
+    }
+
+    fn sync(&self, state: &Value, visible: bool) {
+        let label = match state["stage"].as_str() {
+            Some("probe") => ("Checking sync", "正在检查同步"),
+            Some("verify") => ("Verifying", "正在验证"),
+            Some("publish") => ("Finishing local save", "正在完成本机保存"),
+            Some("draining") => ("Stopping sync safely", "正在安全停止同步"),
+            Some("resuming") => ("Waiting to retry", "正在等待重试"),
+            Some("syncFailed") => (
+                "Sync failed. Local space available",
+                "同步未完成，本机空间可用",
+            ),
+            Some("joinFailed") => ("Space not yet joined", "空间尚未加入"),
+            _ => ("Syncing", "正在同步"),
+        };
+        let mut text = if self.zh { label.1 } else { label.0 }.to_owned();
+        if state["slow"] == true {
+            text.push_str(if self.zh {
+                " · 连接较慢"
+            } else {
+                " · Slow connection"
+            });
+        }
+        let bytes = state["receivedBytes"].as_u64().unwrap_or_default();
+        let count = state["appliedRecords"].as_u64().unwrap_or_default();
+        if bytes > 0 && !matches!(state["stage"].as_str(), Some("syncFailed" | "joinFailed")) {
+            let unit = if self.zh { "条已应用" } else { "applied" };
+            text.push_str(&format!("\n{bytes} B · {count} {unit}"));
+        }
+        let keys = sync_buttons(state);
+        unsafe {
+            SetWindowTextW(self.detail, wide(&text).as_ptr());
+            ShowWindow(self.bar, SW_HIDE);
+            for (index, button) in self.buttons.iter().enumerate() {
+                let pair = match keys.get(index).copied().unwrap_or_default() {
+                    "retry" => ("Retry sync", "重试同步"),
+                    "local" => ("Open locally", "先进入软件"),
+                    "choose" => ("Choose space", "选择其他空间"),
+                    "skip" => ("Skip sync and open", "跳过同步直接进入"),
+                    "wait" => ("Keep waiting", "继续等"),
+                    "close" => ("Close", "直接关闭"),
+                    _ => {
+                        ShowWindow(*button, SW_HIDE);
+                        continue;
+                    }
+                };
+                SetWindowTextW(
+                    *button,
+                    wide(if self.zh { pair.1 } else { pair.0 }).as_ptr(),
+                );
+                ShowWindow(*button, SW_SHOW);
+            }
+            if visible && IsWindowVisible(self.window) == 0 {
+                ShowWindow(self.window, SW_SHOWNORMAL);
             }
         }
     }
@@ -302,6 +370,24 @@ impl Drop for Screen {
             DeleteObject(self.background);
         }
     }
+}
+
+fn sync_buttons(state: &Value) -> [&'static str; 3] {
+    let mut buttons = [""; 3];
+    if let Some(actions) = state["actions"].as_array() {
+        for action in actions {
+            match action.as_str() {
+                Some("wait") => buttons[0] = "wait",
+                Some("skip") => buttons[1] = "skip",
+                Some("retry") => buttons[0] = "retry",
+                Some("local") => buttons[1] = "local",
+                Some("choose") => buttons[1] = "choose",
+                Some("close") => buttons[2] = "close",
+                _ => {}
+            }
+        }
+    }
+    buttons
 }
 
 fn wait_input() {
@@ -358,6 +444,7 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
         return Ok(false);
     }
     let screen = unsafe { Screen::create()? };
+    let mut choose_space = launch.choose;
     let mut silent = launch.silent || env::args_os().any(|arg| arg == "-Embedding");
     let mut safe = launch.safe_mode || profile.join(".reeflat-safe-mode").exists();
     let mut menu = choose(launch, unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0);
@@ -396,11 +483,10 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
             .env(ROLE, std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if let Some(space) = &launch.workspace {
-            command.arg("--workspace").arg(space);
-        }
-        if launch.choose {
+        if choose_space {
             command.arg("--choose-workspace");
+        } else if let Some(space) = &launch.workspace {
+            command.arg("--workspace").arg(space);
         }
         if launch.trace {
             command.arg("--trace-lifecycle");
@@ -442,6 +528,7 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
         stage = "kernel".into();
         let mut exited = None;
         let mut disconnected = false;
+        let mut boot = Value::Null;
         loop {
             loop {
                 let event = match events.try_recv() {
@@ -455,6 +542,10 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
                 match event.as_str() {
                     "pulse" => pulse = Instant::now(),
                     "automatic" => safe = true,
+                    "choose" => {
+                        choose_space = true;
+                        outcome = Some(1);
+                    }
                     "restart" => outcome = Some(1),
                     "safe" => outcome = Some(2),
                     "close" => outcome = Some(3),
@@ -482,11 +573,22 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
                         pending = true;
                         screen.display("saving", false, true);
                     }
-                    "index" | "space" | "kernel" | "builtins" | "extensions" | "sync"
+                    line if line.starts_with("boot ") && !ready && !pending && !recovery => {
+                        if let Ok(snapshot) = serde_json::from_str::<Value>(&line[5..]) {
+                            changed = Instant::now();
+                            if snapshot != boot {
+                                stage = snapshot["stage"].as_str().unwrap_or("sync").to_owned();
+                                screen.sync(&snapshot, !silent);
+                                boot = snapshot;
+                            }
+                        }
+                    }
+                    "index" | "space" | "kernel" | "builtins" | "extensions" | "appearance"
                         if !ready && !pending && !recovery =>
                     {
                         if stage != event {
                             changed = Instant::now();
+                            boot = Value::Null;
                             stage = event;
                             screen.display(&stage, false, !silent);
                         }
@@ -537,13 +639,21 @@ pub fn dispatch(launch: &Launch, profile: &Path) -> Result<bool, Failure> {
             if !pending
                 && !recovery
                 && (pulse.elapsed() > Duration::from_secs(15)
-                    || !ready && stage != "sync" && changed.elapsed() > Duration::from_secs(45))
+                    || !ready && stage != "publish" && changed.elapsed() > Duration::from_secs(45))
             {
                 reason = "stalled";
                 recovery = true;
                 screen.display(reason, true, true);
             }
             match screen.input() {
+                id @ (1 | 2) if !ready && !pending && !recovery && !boot.is_null() => {
+                    let action = sync_buttons(&boot)[id - 1];
+                    if !action.is_empty() {
+                        let input = json!({"action":action,"instance":boot["instance"],"attempt":boot["attempt"],"spaceContext":boot["spaceContext"]});
+                        let _ = writeln!(commands, "boot {input}");
+                    }
+                }
+                3 if stage == "publish" && !recovery => {}
                 4 if recovery => {
                     native::copy_text(
                         screen.window,

@@ -262,7 +262,14 @@ func (client *Client) head(ctx context.Context, key string) (int64, string, erro
 	return response.ContentLength, response.Header.Get(sealedHashHeader), nil
 }
 
+type objectProgressKey struct{}
+
+func WithObjectProgress(ctx context.Context, progress func(int)) context.Context {
+	return context.WithValue(ctx, objectProgressKey{}, progress)
+}
+
 type boundedObject struct {
+	progress func(int)
 	*io.LimitedReader
 	io.Closer
 }
@@ -271,6 +278,9 @@ func (body boundedObject) Read(target []byte) (int, error) {
 	size, err := body.LimitedReader.Read(target)
 	if body.LimitedReader.N == 0 {
 		return size, ErrIntegrity
+	}
+	if size > 0 && body.progress != nil {
+		body.progress(size)
 	}
 	return size, err
 }
@@ -283,7 +293,8 @@ func (client *Client) GetObject(ctx context.Context, key string) (io.ReadCloser,
 	if err != nil {
 		return nil, err
 	}
-	return boundedObject{&io.LimitedReader{R: response.Body, N: MaxObjectBytes + 1}, response.Body}, nil
+	progress, _ := ctx.Value(objectProgressKey{}).(func(int))
+	return boundedObject{progress, &io.LimitedReader{R: response.Body, N: MaxObjectBytes + 1}, response.Body}, nil
 }
 
 func (client *Client) PutObject(ctx context.Context, key string, source io.Reader, length int64, digest string) error {

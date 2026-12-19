@@ -72,6 +72,9 @@ func (link *syncLink) coldProbe(ctx context.Context) (*syncv1.ColdCut, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusTooManyRequests {
+		return nil, responseFailure(response)
+	}
 	if response.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
@@ -110,6 +113,9 @@ func (h *Host) coldStart(ctx context.Context, link *syncLink, domains map[string
 		return 0, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusTooManyRequests {
+		return 0, responseFailure(response)
+	}
 	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != syncv1.ColdMedia {
 		return 0, storage.ErrIncompatible
 	}
@@ -176,6 +182,9 @@ func coldTail(ctx context.Context, c *storage.Root, link *syncLink, domains map[
 				return storage.ErrConflict
 			}
 			after += syncv1.Sequence(n)
+			if link.boot != nil {
+				link.boot.task.advance("", 0, int64(n))
+			}
 			page.Entries = page.Entries[n:]
 		}
 	}

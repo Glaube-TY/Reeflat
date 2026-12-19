@@ -22,7 +22,7 @@ func WithExtensionSettings(ctx context.Context, directory, installation string) 
 }
 
 func (h *Host) permitsExtension(record *storage.PluginInstallation) bool {
-	return record.Source() == storage.PluginBundled || record.Source() == storage.PluginUser && !h.SafeMode() && h.trusted.Load() && h.activationWritable()
+	return record.Source() == storage.PluginBundled || record.Source() == storage.PluginUser && !h.preparing.Load() && !h.SafeMode() && h.trusted.Load() && h.activationWritable()
 }
 
 type trustStatus struct {

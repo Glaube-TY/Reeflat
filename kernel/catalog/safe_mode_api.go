@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"time"
 
 	"github.com/Glaube-TY/Reeflat/kernel/broker"
@@ -62,29 +61,35 @@ func (h *Host) shellReady(ctx context.Context, instance string) (result error) {
 	s.save()
 	s.watch()
 	s.mu.Unlock()
+	h.preparing.Store(!h.SafeMode())
+	h.root.SetExtensionRescue(true)
 	if err := h.ActivateExtensions(ctx); err != nil {
 		return err
 	}
-	if h.coldPending.Load() {
-		if !h.SafeMode() {
-			h.startupStage("sync", 3, "")
-			s.mu.Lock()
-			s.record.Network = true
-			s.save()
-			s.mu.Unlock()
-			log.Print("cold stage=import status=start")
-			if err := h.initializeCold(ctx); err != nil {
-				log.Print("cold stage=import status=failed")
-				return err
-			}
-			log.Print("cold stage=import status=ok")
-		}
-		log.Print("cold stage=release status=start")
-		if err := h.startServices(ctx); err != nil {
-			log.Print("cold stage=release status=failed")
+	if h.preparing.Load() {
+		if err := h.bootSync(ctx); err != nil {
 			return err
 		}
-		log.Print("cold stage=release status=ok")
+		s.mu.Lock()
+		s.record.Network = false
+		s.watch()
+		s.mu.Unlock()
+		h.startupStage("extensions", 2, "")
+		h.mutation.Lock()
+		h.root.SetExtensionRescue(false)
+		h.preparing.Store(false)
+		err := h.activateThirdParty(ctx)
+		if err == nil && h.startup.replay != nil {
+			err = h.startup.replay(ctx)
+			h.startup.replay = nil
+		}
+		h.mutation.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	if err := h.background.start(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -103,6 +108,21 @@ func (h *Host) shellReady(ctx context.Context, instance string) (result error) {
 
 func (h *Host) safetyDefinitions() []broker.Definition {
 	return []broker.Definition{
+		{
+			Descriptor: broker.Descriptor{OperationID: "platform.safety.startup", DomainOperationKey: "write", Available: h.snapshotAccess},
+			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
+				var request struct {
+					Instance     string `json:"instance"`
+					SpaceContext string `json:"spaceContext"`
+					Attempt      string `json:"attempt"`
+					Action       string `json:"action"`
+				}
+				if contract.Decode(input, &request) != nil || request.SpaceContext == "" || request.Action == "close" {
+					return nil, errors.New("invalid_argument")
+				}
+				return h.StartupAction(request.Instance, request.SpaceContext, request.Attempt, request.Action), nil
+			},
+		},
 		{
 			Descriptor: broker.Descriptor{OperationID: "platform.safety.read", DomainOperationKey: "read", Available: h.snapshotAccess},
 			Call: func(ctx context.Context, input json.RawMessage) (any, error) {
@@ -123,7 +143,7 @@ func (h *Host) safetyDefinitions() []broker.Definition {
 					Attempt  string `json:"attempt"`
 					Stage    string `json:"stage"`
 				}
-				if contract.Decode(input, &request) != nil || request.Instance == "" || request.Attempt == "" || request.Stage != "shell" && request.Stage != "active" {
+				if contract.Decode(input, &request) != nil || request.Instance == "" || request.Attempt == "" || request.Stage != "shell" && request.Stage != "active" && request.Stage != "interactive" {
 					return nil, errors.New("invalid_argument")
 				}
 				if err := h.current(ctx); err != nil {
@@ -135,11 +155,21 @@ func (h *Host) safetyDefinitions() []broker.Definition {
 				if h.safety != nil && h.backend != "docker" {
 					if request.Stage == "shell" {
 						h.SetLaunchBackground(false)
-						if err := h.shellReady(ctx, request.Instance); err != nil {
-							return nil, err
+						if !h.prewarmed() {
+							if err := h.shellReady(ctx, request.Instance); err != nil {
+								return nil, err
+							}
 						}
 					} else {
-						h.safety.pulse(time.Now())
+						if h.StartupSnapshot().Stage != "ready" {
+							return nil, storage.ErrConflict
+						}
+						if request.Stage == "interactive" {
+							h.releaseSync()
+						}
+						if !h.coldPending.Load() {
+							h.safety.pulse(time.Now())
+						}
 					}
 				}
 				return h.safetyStatus(), nil
@@ -152,8 +182,11 @@ func (h *Host) StartHeadless(ctx context.Context) error {
 	if h.safety == nil {
 		return nil
 	}
-	if err := h.shellReady(ctx, h.safetyStatus().Context); err != nil {
-		return err
+	h.PrewarmStartup()
+	if !h.prewarmed() {
+		if err := h.shellReady(ctx, h.safetyStatus().Context); err != nil {
+			return err
+		}
 	}
 	go h.MonitorService(ctx)
 	return nil
@@ -164,9 +197,15 @@ func (h *Host) serviceHeartbeat(ctx context.Context) {
 	if status.Stage == "failed" || !status.Starting && !status.Activating {
 		return
 	}
-	if err := h.shellReady(ctx, status.Context); err != nil {
+	if !h.prewarmed() {
+		if err := h.shellReady(ctx, status.Context); err != nil {
+			return
+		}
+	}
+	if h.StartupSnapshot().Stage != "ready" {
 		return
 	}
+	h.releaseSync()
 	if _, err := h.root.ReadPluginAPIAccess(ctx, h.device); err == nil {
 		h.safety.pulse(time.Now())
 	}

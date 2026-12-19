@@ -461,6 +461,7 @@ impl Host {
         };
         let scope = self.add_window(app, root, kernel, startup, None)?;
         native::receive(self.clone(), scope.clone(), app.clone());
+        crate::startup::observe(scope.clone());
         let index_host = self.clone();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {

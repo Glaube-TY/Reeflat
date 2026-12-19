@@ -6,6 +6,12 @@ export interface LaunchState {
  instance:string;
  attempt:string;
  stage:string;
+ spaceContext?:string;
+ actions?:string[];
+ upstream?:string;
+ slow?:boolean;
+ receivedBytes?:number;
+ appliedRecords?:number;
  safeMode:boolean;
 }
 
@@ -23,6 +29,27 @@ export async function startupEvent(action:'stage'|'ready'|'restart'|'safe'|'fail
  }else if(action==='restart'||action==='safe'||action==='failed'){
   showServiceRecovery(action);
  }
+}
+
+export async function awaitStartup(active:()=>boolean){
+ if(!tauriHost&&!mobileHost)return;
+ const initial=await nativeInvoke<LaunchState>('platform.safety.read',{});
+ if(!active())return;
+ await startupEvent('stage',initial);
+ const {instance,attempt}=initial;
+ let state=await nativeInvoke<LaunchState>('platform.safety.heartbeat',{instance,attempt,stage:'shell'});
+ while(active()){
+  if(state.instance!==instance||state.spaceContext!==initial.spaceContext||state.stage==='failed')throw Error('startup_failed');
+  if(state.stage==='ready')return;
+  await new Promise(resolve=>setTimeout(resolve,250));
+  if(!active())return;
+  state=await nativeInvoke<LaunchState>('platform.safety.read',{});
+ }
+}
+
+export async function revealStartup(state:LaunchState){
+ await startupEvent('ready',state);
+ if(tauriHost||mobileHost)await nativeInvoke('platform.safety.heartbeat',{instance:state.instance,attempt:state.attempt,stage:'interactive'});
 }
 
 export function startupFailed(){

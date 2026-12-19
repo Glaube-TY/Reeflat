@@ -24,6 +24,34 @@ pub fn monitor(app: &AppHandle, host: &Arc<Host>) {
     let owner = host.clone();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if let Some(packet) = line.strip_prefix("boot ") {
+                let Ok(input) = serde_json::from_str::<Value>(packet) else {
+                    continue;
+                };
+                let app = commands.clone();
+                let host = owner.clone();
+                let spaces: Vec<_> = owner.windows.lock().unwrap().values().cloned().collect();
+                tauri::async_runtime::spawn(async move {
+                    for scope in spaces {
+                        if scope.open.load(Ordering::Acquire)
+                            && !scope.ready.load(Ordering::Acquire)
+                        {
+                            let current =
+                                scope.kernel.invoke("platform.safety.read", json!({})).await;
+                            if current["result"]["spaceContext"] == input["spaceContext"] {
+                                let choose = input["action"] == "choose";
+                                let reply =
+                                    scope.kernel.invoke("platform.safety.startup", input).await;
+                                if choose && reply["result"]["stage"] == "choosing" {
+                                    request(app, host, "choose");
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+                continue;
+            }
             let action = match line.as_str() {
                 "safe" => "safe",
                 "restart" => "restart",
@@ -82,6 +110,49 @@ pub fn reveal(host: &Host, window: &WebviewWindow) {
     report("ready");
 }
 
+pub fn observe(scope: Arc<Workspace>) {
+    if !crate::supervisor::guarded() {
+        return;
+    }
+    let kernel = scope.kernel.clone();
+    tauri::async_runtime::spawn(async move {
+        while scope.open.load(Ordering::Acquire) && !scope.ready.load(Ordering::Acquire) {
+            let snapshot = kernel.invoke("platform.safety.read", json!({})).await;
+            if kernel.workspace_error().is_some() {
+                break;
+            }
+            let state = &snapshot["result"];
+            let space = &state["spaceContext"];
+            match state["stage"].as_str() {
+                Some("kernel" | "extensions" | "builtins") => {
+                    report(state["stage"].as_str().unwrap())
+                }
+                Some(
+                    "probe" | "sync" | "verify" | "publish" | "draining" | "resuming"
+                    | "syncFailed" | "joinFailed",
+                ) => {
+                    let progress = json!({
+                        "instance":state["instance"],"spaceContext":space,"attempt":state["attempt"],
+                        "stage":state["stage"],"slow":state["slow"],"actions":state["actions"],
+                        "receivedBytes":state["receivedBytes"],"appliedRecords":state["appliedRecords"]
+                    });
+                    report(&format!("boot {progress}"));
+                }
+                Some("choosing") => break,
+                Some("ready") => {
+                    report("appearance");
+                    break;
+                }
+                _ => {
+                    report("failed");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+}
+
 pub async fn event(
     host: &Arc<Host>,
     scope: &Arc<Workspace>,
@@ -130,25 +201,11 @@ pub async fn event(
                 report("failed");
                 return rejected("restart_required");
             }
-            let kernel = scope.kernel.clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    let snapshot = kernel.invoke("platform.safety.read", json!({})).await;
-                    match snapshot["result"]["stage"].as_str() {
-                        Some("kernel" | "extensions" | "builtins" | "sync") => {
-                            report(snapshot["result"]["stage"].as_str().unwrap());
-                        }
-                        Some("ready") => break,
-                        _ => {
-                            report("failed");
-                            break;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            });
         }
         "ready" if state["stage"] == "ready" => {
+            if scope.ready.load(Ordering::Acquire) {
+                return accepted(Value::Null);
+            }
             tray::interactive(host, scope);
             reveal(host, window);
         }

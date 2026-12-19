@@ -161,6 +161,18 @@ func (r *Root) coldMove(stage, name string) error {
 	return errors.Join(r.synchronizeDirectory(parent), r.synchronizeDirectory(stage+"/"+parent))
 }
 
+type coldProgressKey struct{}
+
+func WithColdProgress(ctx context.Context, update func(string, int64, int64)) context.Context {
+	return context.WithValue(ctx, coldProgressKey{}, update)
+}
+
+func coldProgress(ctx context.Context, stage string, records int64) {
+	if update, ok := ctx.Value(coldProgressKey{}).(func(string, int64, int64)); ok {
+		update(stage, 0, records)
+	}
+}
+
 func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity fs.FileInfo, previous []byte, cut syncv1.ColdCut, phase *coldStage) error {
 	phase.begin("admission")
 	if err := r.coldAdmission(ctx, cut.Epoch); err != nil {
@@ -187,6 +199,10 @@ func (r *Root) publishCold(ctx context.Context, c *Root, stage string, identity 
 	if err != nil || !os.SameFile(current, identity) || r.check(stage, false) != nil {
 		return ErrExternal
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	coldProgress(ctx, "publish", 0)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -373,6 +389,7 @@ func (r *Root) ImportCold(ctx context.Context, cut syncv1.ColdCut, domains map[s
 	if err := errors.Join(file.Sync(), singleLink(file), r.synchronizeDirectory(stage), r.synchronizeDirectory(spaceJoinTransfers)); err != nil {
 		return err
 	}
+	coldProgress(ctx, "verify", 0)
 	if err := r.fileWriteCheckpoint(ctx, "cold-blocks"); err != nil {
 		return err
 	}

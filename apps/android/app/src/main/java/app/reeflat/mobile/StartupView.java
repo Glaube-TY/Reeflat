@@ -22,7 +22,9 @@ import androidx.activity.OnBackPressedCallback;
 import java.io.File;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
+import app.reeflat.kernel.mobile.Host;
+import org.json.JSONObject;
+import org.json.JSONException;
 
 final class StartupView {
     private final MainActivity activity;
@@ -42,7 +44,8 @@ final class StartupView {
     private boolean fresh;
     private String stage = "kernel";
     private long changed = started;
-    private Supplier<String> snapshot;
+    private Host kernel;
+    private String rendered = "";
 
     StartupView(MainActivity owner) {
         activity = owner;
@@ -127,38 +130,84 @@ final class StartupView {
         return choice;
     }
 
-    void loading(Supplier<String> read) {
-        snapshot = read;
+    void loading(Host host) {
+        kernel = host;
+        observe();
+    }
+
+    private void syncAction(JSONObject state, String action) {
+        if (kernel == null || closed) return;
+        kernel.startupAction(state.optString("instance"), state.optString("spaceContext"), state.optString("attempt"), action);
         observe();
     }
 
     private void observe() {
         if (closed || busy || failed) return;
-        String next = snapshot == null ? stage : snapshot.get();
         long now = SystemClock.elapsedRealtime();
-        if (!stage.equals(next)) {
-            changed = now;
-            stage = next;
-            status.setText(switch (stage) {
-                case "builtins" -> zh ? "正在准备内置模块" : "Preparing built-in modules";
-                case "extensions" -> zh ? "正在加载扩展" : "Loading extensions";
-                case "sync" -> zh ? "正在导入空间" : "Importing the space";
-                default -> zh ? "正在打开工作台" : "Opening the workspace";
-            });
+        if (kernel != null) {
+            try {
+                JSONObject state = new JSONObject(kernel.startupProgress());
+                String next = state.getString("stage");
+                if (!stage.equals(next)) changed = now;
+                stage = next;
+                String text = switch (stage) {
+                    case "builtins" -> zh ? "正在准备内置模块" : "Preparing built-in modules";
+                    case "extensions" -> zh ? "正在加载扩展" : "Loading extensions";
+                    case "probe" -> zh ? "正在检查同步" : "Checking sync";
+                    case "sync" -> zh ? "正在同步" : "Syncing";
+                    case "verify" -> zh ? "正在验证" : "Verifying";
+                    case "publish" -> zh ? "正在完成本机保存" : "Finishing local save";
+                    case "draining" -> zh ? "正在安全停止同步" : "Stopping sync safely";
+                    case "resuming" -> zh ? "正在等待重试" : "Waiting to retry";
+                    case "syncFailed" -> zh ? "同步未完成，本机空间可用" : "Sync failed. Local space available";
+                    case "joinFailed" -> zh ? "空间尚未加入" : "Space not yet joined";
+                    default -> zh ? "正在打开工作台" : "Opening the workspace";
+                };
+                if (state.optBoolean("slow")) text += zh ? " · 连接较慢" : " · Slow connection";
+                if (state.optLong("receivedBytes") > 0 && ("sync".equals(stage) || "verify".equals(stage))) {
+                    text += "\n" + state.optLong("receivedBytes") + " B · " + state.optLong("appliedRecords") + (zh ? " 条已应用" : " applied");
+                }
+                if (!text.contentEquals(status.getText())) status.setText(text);
+                var actions = state.getJSONArray("actions");
+                String signature = state.getString("attempt") + stage + actions;
+                if (!rendered.equals(signature)) {
+                    rendered = signature;
+                    content.removeViews(2, content.getChildCount() - 2);
+                    boolean decision = "syncFailed".equals(stage) || "joinFailed".equals(stage);
+                    if (!decision) content.addView(new ProgressBar(activity));
+                    for (int i = 0; i < actions.length(); i++) {
+                        String action = actions.getString(i);
+                        switch (action) {
+                            case "skip" -> option(zh ? "跳过同步直接进入" : "Skip sync and open", () -> syncAction(state, action), true);
+                            case "wait" -> option(zh ? "继续等" : "Keep waiting", () -> syncAction(state, action), true);
+                            case "retry" -> option(zh ? "重试同步" : "Retry sync", () -> syncAction(state, action), false);
+                            case "local" -> option(zh ? "先进入软件" : "Open locally", () -> syncAction(state, action), false);
+                            case "close" -> { if (decision) option(zh ? "直接关闭" : "Close", this::close, false); }
+                        }
+                    }
+                }
+            } catch (JSONException invalid) {
+                failure();
+                return;
+            }
         }
-        if ("failed".equals(stage) || (!"sync".equals(stage) && now - changed > 45000)) {
+        boolean timed = switch (stage) {
+            case "sync", "verify", "publish", "syncFailed", "joinFailed", "resuming" -> false;
+            default -> true;
+        };
+        if ("failed".equals(stage) || (timed && now - changed > 45000)) {
             failure();
             return;
         }
         clock.removeCallbacksAndMessages(null);
-        clock.postDelayed(this::observe, 500);
+        clock.postDelayed(this::observe, 250);
     }
 
     void ready() {
         if (closed || busy || failed) return;
         clock.removeCallbacksAndMessages(null);
         surface.setVisibility(View.GONE);
-        snapshot = null;
+        kernel = null;
     }
 
     void failure() {
@@ -219,7 +268,7 @@ final class StartupView {
     }
 
     void close() {
-        if (closed) return;
+        if (closed || "publish".equals(stage) && !failed) return;
         journal.edit().remove("next").commit();
         finish();
         activity.finishAndRemoveTask();
