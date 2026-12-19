@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+serde.workspace = true
 reeflat-contract.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json.workspace = true

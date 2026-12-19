@@ -27,3 +27,37 @@ test("中文录入、宿主回执、七日图和主题", async () => {
   await app.press("theme");
   expect(app.texts()).toContain(target);
 });
+
+test("画布只在释放时提交，重开恢复位置与比例", async () => {
+  let revision = 0;
+  let panels = [{ x: 14, y: 16, zoom: 100 }, { x: 146, y: 136, zoom: 100 }];
+  const app = await open("./App.tsx", {
+    width: 420, height: 900,
+    host: { handlers: {
+      reading(payload: unknown) {
+        const request = JSON.parse(String(payload));
+        if (request.op === "week") return JSON.stringify({ Ok: { records: [], days: [] } });
+        if (request.op === "place") {
+          revision++;
+          panels = request.panels;
+        }
+        return JSON.stringify({ Ok: { revision, panels } });
+      }
+    }}
+  });
+  await app.press("画布");
+  await app.waitFor("面板 1");
+  await app.dragAndHold("panel0", { x: 60, y: 30 });
+  expect(revision).toBe(0);
+  await app.drop();
+  expect(revision).toBe(1);
+  expect(panels[0]).toEqual({ x: 74, y: 46, zoom: 100 });
+  await app.drag("resize0", { x: 20 });
+  expect(revision).toBe(2);
+  await app.press("长文");
+  await app.waitFor("100000 字符");
+  await app.press("画布");
+  await app.waitFor("74, 46");
+  expect(app.texts()).toContain("↔ 120%");
+  expect(panels[1]).toEqual({ x: 146, y: 136, zoom: 100 });
+});

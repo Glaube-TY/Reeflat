@@ -1,4 +1,5 @@
-import { colorScheme, host, mount, platform, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { colorScheme, effect, host, mount, platform, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
+import { Action, applyAccent, Lab } from "./Lab";
 import { Input } from "nsh/base";
 import { Bar, Plot, PlotAxis } from "nsh/base/plot";
 
@@ -31,9 +32,18 @@ async function exchange(request: Request, token: string): Promise<Week> {
 }
 
 function App() {
+  const windows = platform.os === "windows";
+  const state = windows ? host.params : {};
+  const page = signal(String(state.page ?? "阅读"));
+  void Storage.getItem("accent").then(saved => { if (saved) applyAccent(saved); }).catch(() => {});
+  if (state.scheme === "dark" || state.scheme === "light") setColorScheme(state.scheme);
   const week = signal<Week>({ records: [], days: [] });
-  const title = signal("");
-  const duration = signal("");
+  const title = signal(String(state.title ?? ""));
+  const duration = signal(String(state.duration ?? ""));
+  if (windows) {
+    effect(() => host.post("session",{page:page(),scheme:colorScheme(),title:title(),duration:duration()}));
+    host.on("navigate", value => page.set(String(value)));
+  }
   const token = signal("");
   const busy = signal(false);
   const connected = signal(false);
@@ -47,6 +57,7 @@ function App() {
     try {
       week.set(await exchange(request, token()));
       connected.set(true);
+      if (windows) host.post("ready", page());
       if (request.op === "record") {
         title.set("");
         duration.set("");
@@ -82,7 +93,14 @@ function App() {
 
   return (
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-      <Scroll class="flex-1">
+      <View class="flex-row flex-wrap gap-1 px-3 pt-3">
+        {["阅读","表格","卡片","画布","长文","图标","插件"].map(name => (
+          <Action label={name} selected={page() === name} press={() => page.set(name)} />
+        ))}
+        {windows && <Action label={state.desktop ? "返回窗口" : "桌面"} press={() => host.post("desktop", "toggle")} />}
+      </View>
+      {page() !== "阅读" && <Lab page={page()} token={token()} />}
+      {page() === "阅读" && <Scroll class="flex-1">
         <View class="w-full max-w-[760px] self-center gap-4 p-5">
           <View class="flex-row items-center justify-between">
             <Text class="text-2xl font-bold text-foreground">Reeflat</Text>
@@ -128,7 +146,7 @@ function App() {
             </View>
           ))}
         </View>
-      </Scroll>
+      </Scroll>}
     </View>
   );
 }

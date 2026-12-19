@@ -1,3 +1,5 @@
+pub mod plugin;
+mod workbench;
 use reeflat_contract::{Daily, Fault, Reading, Receipt, Request, week_ending};
 use rusqlite::{Connection, params};
 use std::{fs::File, path::Path};
@@ -32,7 +34,8 @@ impl Space {
             id TEXT PRIMARY KEY NOT NULL, day TEXT NOT NULL, title TEXT NOT NULL,
             minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440)
         ) STRICT;
-        CREATE INDEX IF NOT EXISTS reading_day ON reading(day);",
+        CREATE INDEX IF NOT EXISTS reading_day ON reading(day);
+        CREATE TABLE IF NOT EXISTS layout(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,panels TEXT NOT NULL) STRICT;",
             )
             .map_err(storage)?;
         Ok(Self {
@@ -100,10 +103,11 @@ impl Space {
     }
 
     pub fn dispatch(&mut self, message: &str) -> String {
-        let response = serde_json::from_str(message)
-            .map_err(|_| Fault::Invalid)
-            .and_then(|request| self.execute(request));
-        serde_json::to_string(&response).expect("serializable receipt")
+        if let Ok(request) = serde_json::from_str(message) {
+            serde_json::to_string(&self.execute(request)).expect("serializable receipt")
+        } else {
+            serde_json::to_string(&self.workbench(message)).expect("serializable workbench")
+        }
     }
 }
 

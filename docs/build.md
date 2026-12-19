@@ -23,7 +23,7 @@ Android 使用发行版 `nsh-embed-android/nsh.aar`。
 | 组件 | 基线 |
 | --- | --- |
 | Rust 和 Cargo | 1.100.1，Windows x64 MSVC，edition 2024 |
-| NSH 桌面库 | 精确锁定 0.10.1，关闭默认功能，启用 js、plot、svg |
+| NSH 桌面库 | 精确锁定 0.10.1，关闭默认功能，启用 js、plot、svg、editor |
 | NSH TSX | CLI 内置打包器，类型检查使用 TypeScript 7.0.2 |
 | Node | 24.18.0 可选，应用运行无需 Node |
 | Android | JDK 17、Gradle 8.14、AGP 8.13.0、NDK 28.2.13676358 |
@@ -51,13 +51,16 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 两端使用同一份原生包。
 Windows 嵌入 `bundle.js` 和权限清单。
 Android 打包 `bundle.nshc` 和权限清单。
-原生桥仅开放 `reading`。
+主视图按权限清单调用宿主。
+[外部插件](workbench.md)使用独立的权限上限。
 语义名称在 `apps/ui/icons/catalog.json` 中定义。
 每个名称对应同目录的同名 SVG。
 
 ## Windows
 
 将 `REEFLAT_SPACE` 设为新空间路径。
+先将 `apps/ui/dist/native/assets` 复制到可执行文件旁。
+保留 `assets` 目录名和内部结构。
 执行 `cargo run --locked -p reeflat-desktop`。
 同一空间只能有一个写入进程。
 托盘图标可恢复窗口。关闭主窗会退出。
@@ -83,7 +86,9 @@ Android 打包 `bundle.nshc` 和权限清单。
 `GET /health` 公开返回版本号。
 `POST /api/reading` 接受 `record` 和 `week`。
 `GET /api/events` 发送 SSE 刷新事件。
-两条 API 均要求 Bearer 令牌。
+`POST /api/workbench` 处理表格和画布。
+`GET /api/extension` 返回验签脚本和汇总。
+所有 `/api` 接口均要求 Bearer 令牌。
 写入时复用记录 ID 可安全重试。
 同 ID 不同内容返回冲突。
 

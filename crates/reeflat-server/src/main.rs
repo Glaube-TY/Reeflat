@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::{
         Response, Sse,
@@ -11,6 +11,7 @@ use axum::{
 };
 use reeflat_contract::{APP_VERSION, Fault, Receipt, Request as Command};
 use reeflat_core::Space;
+use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -24,6 +25,41 @@ use tower_http::services::ServeDir;
 struct Hub {
     space: Arc<Mutex<Space>>,
     changes: broadcast::Sender<()>,
+    plugin: Option<PathBuf>,
+}
+
+async fn workbench(
+    State(hub): State<Hub>,
+    Json(command): Json<Value>,
+) -> Json<Result<Value, Fault>> {
+    Json(
+        tokio::task::spawn_blocking(move || {
+            hub.space
+                .lock()
+                .map_err(|_| Fault::Storage)?
+                .workbench(&command.to_string())
+        })
+        .await
+        .unwrap_or(Err(Fault::Storage)),
+    )
+}
+
+async fn extension(State(hub): State<Hub>) -> Result<Json<Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let folder = hub.plugin.ok_or(StatusCode::NOT_FOUND)?;
+        let code = reeflat_core::plugin::load(&folder)
+            .map_err(|_| StatusCode::FORBIDDEN)?
+            .web;
+        let minutes = hub
+            .space
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .plugin_summary()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(json!({"code":code,"summary":minutes})))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 async fn authorize(
@@ -39,7 +75,12 @@ async fn authorize(
     if supplied != Some(token.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(next.run(request).await)
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 async fn execute(
@@ -73,9 +114,12 @@ fn routes(space: Space, web: PathBuf, token: String) -> Router {
     let hub = Hub {
         space: Arc::new(Mutex::new(space)),
         changes: broadcast::channel(16).0,
+        plugin: std::env::var_os("REEFLAT_PLUGIN").map(PathBuf::from),
     };
     let protected = Router::new()
         .route("/reading", post(execute))
+        .route("/workbench", post(workbench))
+        .route("/extension", get(extension))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
         .route_layer(middleware::from_fn_with_state(token, authorize))
@@ -151,6 +195,17 @@ mod tests {
                 expected
             );
         }
+        for request in [
+            Request::get("/api/extension"),
+            Request::post("/api/workbench"),
+        ] {
+            let response = api
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+        }
         let mut stream = api
             .clone()
             .oneshot(
@@ -180,6 +235,7 @@ mod tests {
             let response = api.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             if status == 200 {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
                 let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
                 assert!(
                     std::str::from_utf8(&bytes)

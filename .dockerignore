@@ -1,0 +1,12 @@
+**
+.local/
+!target/
+!target/x86_64-unknown-linux-musl/
+!target/x86_64-unknown-linux-musl/release/
+!target/x86_64-unknown-linux-musl/release/reeflat-server
+!apps/
+!apps/ui/
+!apps/ui/dist/
+!apps/ui/dist/web/
+!apps/ui/dist/web/Reeflat/
+!apps/ui/dist/web/Reeflat/**

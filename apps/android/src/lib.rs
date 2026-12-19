@@ -14,6 +14,33 @@ use std::{
 static SPACE: OnceLock<Mutex<Space>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_pluginCode(
+    mut env: JNIEnv,
+    _: JClass,
+    directory: JString,
+) -> jstring {
+    let load = || -> Option<String> {
+        let folder: String = env.get_string(&directory).ok()?.into();
+        Some(reeflat_core::plugin::load(Path::new(&folder)).ok()?.native)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .ok()
+        .flatten()
+        .and_then(|code| env.new_string(code).ok())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_summary(_: JNIEnv, _: JClass) -> i64 {
+    SPACE
+        .get()
+        .and_then(|space| space.lock().ok()?.plugin_summary().ok())
+        .map(|minutes| minutes as i64)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_reeflat_mobile_MainActivity_exchange(
     mut env: JNIEnv,
     _: JClass,
