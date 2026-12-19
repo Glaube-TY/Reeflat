@@ -1,6 +1,6 @@
 use super::*;
 use service::device_key;
-const PANEL_SCOPE: &str = " FROM workspace_panels p JOIN workspaces w ON w.workspace_id=p.workspace_id JOIN entity_ownerships o ON o.entity_id=p.panel_id WHERE p.workspace_id=? AND p.deleted_at IS NULL AND w.deleted_at IS NULL AND o.data_class='platform' AND o.owner_domain_key='platform' AND o.entity_type_key='workspace-panel' AND o.container_entity_id IS NULL AND o.purged_at IS NULL";
+pub(super) const PANEL_SCOPE: &str = " FROM workspace_panels p JOIN workspaces w ON w.workspace_id=p.workspace_id JOIN entity_ownerships o ON o.entity_id=p.panel_id WHERE p.workspace_id=? AND p.deleted_at IS NULL AND w.deleted_at IS NULL AND o.data_class='platform' AND o.owner_domain_key='platform' AND o.entity_type_key='workspace-panel' AND o.container_entity_id IS NULL AND o.purged_at IS NULL";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PanelLayout {
@@ -104,9 +104,13 @@ fn store(
         return Ok(old);
     }
     let stamp = now();
-    db.execute("INSERT INTO devices VALUES(?,?,?,'isolated','{}',?,?,NULL,NULL) ON CONFLICT(device_id) DO NOTHING",params![device,format!("pending:{device}"),device,stamp,stamp])?;
+    ensure_device(db, device, stamp)?;
     db.execute("INSERT INTO device_workspace_layouts VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id,workspace_id,panel_id) DO UPDATE SET x=excluded.x,y=excluded.y,width=excluded.width,height=excluded.height,z_index=excluded.z_index,locked=excluded.locked,view_config_json=excluded.view_config_json,updated_at=max(updated_at,excluded.updated_at)",params![device,old.workspace_id,old.panel_id,next.x,next.y,next.width,next.height,next.z_index,next.locked,next.view_config_json,stamp])?;
     layout(db, g, device, &old.workspace_id, &old.panel_id)
+}
+pub(super) fn ensure_device(db: &Connection, device: &str, stamp: i64) -> Result<()> {
+    db.execute("INSERT INTO devices VALUES(?,?,?,'isolated','{}',?,?,NULL,NULL) ON CONFLICT(device_id) DO NOTHING",params![device,format!("pending:{device}"),device,stamp,stamp])?;
+    Ok(())
 }
 fn valid_sidebar(key: &str, width: u64) -> bool {
     key.rsplit_once('-').is_some_and(|(name, suffix)| {

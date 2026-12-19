@@ -296,7 +296,7 @@ impl ApplicationSettings {
             "CREATE TABLE IF NOT EXISTS application_settings(setting_key TEXT PRIMARY KEY,value_json TEXT NOT NULL)",
         )?))
     }
-    fn change<T>(
+    pub(super) fn change<T>(
         &self,
         key: &str,
         max: usize,

@@ -1,7 +1,7 @@
 use super::*;
 use reeflat_contract::broker::{Context, UpdateGate as Admission};
 #[derive(Default)]
-struct Proof(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
+pub(super) struct Proof(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
 impl SecretProtector for Proof {
     fn kind(&self) -> &str {
         "aes256-gcm"
@@ -25,7 +25,7 @@ macro_rules! fixture {
         include_bytes!(concat!("../../tests/workspace/", $name)).as_slice()
     };
 }
-fn create() -> Result<(tempfile::TempDir, Arc<Proof>, Root)> {
+pub(super) fn create() -> Result<(tempfile::TempDir, Arc<Proof>, Root)> {
     let parent = tempfile::tempdir()?;
     let secrets = Arc::new(Proof::default());
     let root = Root::open(

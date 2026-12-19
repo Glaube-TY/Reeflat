@@ -16,6 +16,7 @@ mod paths;
 use paths::*;
 mod application;
 mod backup;
+pub mod catalog;
 mod database;
 mod preferences;
 pub mod records;

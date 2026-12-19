@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+reeflat-runner = { path = "../reeflat-runner" }
 ed25519-dalek = { version = "3", default-features = false }
 serde.workspace = true
 sha2 = "0.11"
@@ -18,6 +19,8 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json.workspace = true
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "ico", "gif", "jpeg"] }
+url = "2"
 getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]

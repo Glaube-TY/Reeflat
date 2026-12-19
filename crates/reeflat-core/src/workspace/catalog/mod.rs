@@ -1,0 +1,494 @@
+use super::*;
+use reeflat_contract::{
+    broker::{
+        self, Broker, CallEffect, Context, Definition, Descriptor, Directory, Failure,
+        Registration, Session,
+    },
+    schema::{AgentOperationPolicy, EnvironmentSupport, OperationSchema, plugin_key},
+};
+use serde_json::value::RawValue;
+use std::sync::{
+    Condvar, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::Instant;
+mod package;
+pub use package::Package;
+use package::*;
+mod api;
+mod background;
+mod bridge;
+mod lifecycle;
+mod views;
+pub use bridge::{exchange, suspend};
+mod capabilities;
+#[cfg(test)]
+mod tests;
+use background::*;
+pub use capabilities::Platform;
+use views::*;
+const UNAVAILABLE: Error = Error("capability_unavailable");
+const MISSING: Error = Error("not_found");
+const BUSY: Error = Error("plugin_busy");
+const LARGE: Error = Error("body_too_large");
+fn string<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn number(v: &Value, k: &str) -> i64 {
+    v[k].as_i64().unwrap_or_default()
+}
+fn array<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v[k].as_array().map_or(&[], Vec::as_slice)
+}
+fn shape(v: &Value, required: &str, optional: &str) -> bool {
+    v.as_object().is_some_and(|map| {
+        required.split_whitespace().all(|k| map.contains_key(k))
+            && map.keys().all(|k| {
+                required
+                    .split_whitespace()
+                    .chain(optional.split_whitespace())
+                    .any(|n| n == k)
+            })
+    })
+}
+fn raw(value: &Value) -> Result<Box<RawValue>> {
+    RawValue::from_string(canonical(value)?).map_err(|_| INVALID)
+}
+fn policy(v: &Value) -> AgentOperationPolicy {
+    AgentOperationPolicy {
+        safety: string(v, "safety").into(),
+        use_result: v["useResult"] == true,
+        outcome: string(v, "outcome").into(),
+        allocate: array(v, "allocate")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        ..Default::default()
+    }
+}
+fn fault(e: Error) -> Failure {
+    match e {
+        UNKNOWN
+        | DENIED
+        | MISSING
+        | CONFLICT
+        | CHANGED
+        | UNSAFE
+        | Error("system_action_pending" | "upgrade_required") => Failure::Storage(e.0),
+        PACKAGE | DECL | UNSUP | Error("invalid_operation_schema") => Failure::Contract(e.0),
+        _ => Failure::Cause(e.0.to_owned()),
+    }
+}
+fn checked(current: bool) -> std::result::Result<(), Failure> {
+    if current { Ok(()) } else { Err(fault(DENIED)) }
+}
+fn argument(bytes: &[u8]) -> Result<Value> {
+    if bytes.len() > 2 << 20 {
+        return Err(LARGE);
+    }
+    let mut outer = wire::decode_value(&[b"{\"value\":" as &[u8], bytes, b"}"].concat())
+        .map_err(|_| INVALID)?;
+    require(shape(&outer, "value", ""), INVALID)?;
+    Ok(outer["value"].take())
+}
+fn unpack(effect: CallEffect) -> Result<Value> {
+    if let Some(error) = effect.error {
+        return Err(match error.code() {
+            "conflict" => CONFLICT,
+            "unknown" => UNKNOWN,
+            "invalid_argument" => INVALID,
+            "forbidden" => DENIED,
+            "not_found" => MISSING,
+            "plugin_busy" => BUSY,
+            "body_too_large" => LARGE,
+            "cancelled" => Error("cancelled"),
+            "plugin_outcome_unknown" => Error("plugin_outcome_unknown"),
+            "execution_failed" => Error("execution_failed"),
+            _ => UNAVAILABLE,
+        });
+    }
+    effect
+        .value
+        .map_or(Ok(Value::Null), |v| argument(v.get().as_bytes()))
+}
+pub struct Options {
+    pub settings: PathBuf,
+    pub installation: String,
+    pub backend: String,
+    pub frontend: String,
+    pub capabilities: Vec<String>,
+    pub platform: Option<Arc<dyn Platform>>,
+    pub force_safe: bool,
+}
+pub struct Host {
+    root: Arc<Root>,
+    device: String,
+    space: String,
+    context: String,
+    options: Options,
+    directory: Directory,
+    controls: Mutex<Vec<Registration>>,
+    bindings: Mutex<BTreeMap<String, Arc<Binding>>>,
+    mutation: Mutex<()>,
+    registry: Mutex<BTreeMap<String, Value>>,
+    builtins: BTreeMap<String, Arc<Package>>,
+    trusted: AtomicBool,
+    closed: AtomicBool,
+    safety: Mutex<lifecycle::Safety>,
+    hub: Mutex<Hub>,
+    wake: Condvar,
+    revision: AtomicU64,
+    views: Mutex<Views>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+struct Binding {
+    owner: Weak<Host>,
+    package: Arc<Package>,
+    installation: String,
+    revision: i64,
+    builtin: bool,
+    active: AtomicBool,
+    service: Option<reeflat_runner::Service>,
+    registration: Mutex<Option<Registration>>,
+    dependencies: Vec<Weak<Binding>>,
+}
+impl Binding {
+    fn live(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self.owner.upgrade().is_some_and(|h| {
+                !h.closed.load(Ordering::Acquire) && (self.builtin || h.permitted())
+            })
+            && self.service.as_ref().is_none_or(|s| !s.closed())
+            && self.dependencies.iter().all(|d| {
+                d.upgrade()
+                    .is_some_and(|p| p.active.load(Ordering::Acquire))
+            })
+    }
+    fn current(&self) -> bool {
+        self.live() && self.owner.upgrade().is_some_and(|h| h.bound(self))
+    }
+    fn key(&self) -> &str {
+        self.package.key()
+    }
+    fn close(&self) {
+        self.active.store(false, Ordering::Release);
+        if let Some(reg) = self.registration.lock().unwrap().take() {
+            reg.close()
+        }
+        if let Some(s) = &self.service {
+            s.close()
+        }
+    }
+    fn grant(&self, d: &Descriptor) -> bool {
+        !d.api_contract_key.is_empty()
+            && (self.key() == d.provider
+                || array(&self.package.manifest, "apiDependencies")
+                    .iter()
+                    .any(|a| {
+                        a["provider"] == d.provider
+                            && a["apiContractKey"] == d.api_contract_key
+                            && a["operationKey"] == d.domain_operation_key
+                    }))
+    }
+}
+#[derive(Clone)]
+struct Caller {
+    binding: Arc<Binding>,
+    stack: Vec<String>,
+    callback: bool,
+    view: Option<Value>,
+}
+impl Session for Caller {
+    fn current(&self) -> std::result::Result<(), Failure> {
+        checked(self.binding.current())
+    }
+    fn jobs_allowed(&self) -> bool {
+        self.binding.live()
+    }
+    fn configuration_allowed(&self) -> bool {
+        !array(&self.binding.package.manifest, "configuration").is_empty()
+    }
+    fn can_read(&self) -> bool {
+        self.binding.live()
+    }
+    fn can_write(&self) -> bool {
+        self.binding.live()
+    }
+}
+fn caller(ctx: &Context) -> Result<&Caller> {
+    let session = ctx.session().ok_or(DENIED)?;
+    (session as &dyn std::any::Any)
+        .downcast_ref::<Caller>()
+        .ok_or(DENIED)
+}
+impl records::Authority for Binding {
+    fn current(&self) -> bool {
+        self.live()
+    }
+    fn reference(&self, intent: &str, fields: &Value, _creating: bool) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|h| h.reference(self, intent, fields))
+    }
+    fn open(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+        self.owner
+            .upgrade()
+            .and_then(|h| h.options.platform.clone())
+            .ok_or(UNAVAILABLE)?
+            .open_file(path, hash, size)
+    }
+}
+impl Host {
+    pub fn new(root: Arc<Root>, options: Options, builtins: Vec<Package>) -> Result<Arc<Self>> {
+        let generation = root.generation();
+        let device = generation.device_id;
+        let space = generation.space_id;
+        require(is_id(&options.installation), INVALID)?;
+        let safety = lifecycle::Safety::begin(&root, &options)?;
+        let mut bundled = BTreeMap::new();
+        for p in builtins {
+            compatible(&p.manifest)?;
+            require(
+                bundled.insert(p.key().to_string(), Arc::new(p)).is_none(),
+                CONFLICT,
+            )?
+        }
+        let mut directory = Directory::default();
+        directory.update_gate = Some(Arc::new(root.gate.clone()));
+        let host = Arc::new(Self {
+            root,
+            device,
+            space,
+            context: id()?,
+            options,
+            directory,
+            controls: Mutex::default(),
+            bindings: Mutex::default(),
+            mutation: Mutex::default(),
+            registry: Mutex::default(),
+            builtins: bundled,
+            trusted: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            safety: Mutex::new(safety),
+            hub: Mutex::default(),
+            wake: Condvar::new(),
+            revision: AtomicU64::new(1),
+            views: Mutex::default(),
+            worker: Mutex::default(),
+        });
+        host.register()?;
+        host.load()?;
+        host.start_worker()?;
+        host.connect()?;
+        Ok(host)
+    }
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+    pub fn api(&self) -> Broker {
+        self.directory.bind(
+            None,
+            Some(Arc::new(|d| {
+                if !d.provider.is_empty() {
+                    !d.api_contract_key.is_empty()
+                } else {
+                    d.operation_id.starts_with("platform.")
+                        || matches!(
+                            d.operation_id.as_str(),
+                            "identity.allocate" | "system.status" | "system.environment"
+                        )
+                }
+            })),
+        )
+    }
+    fn scoped(&self, c: Caller) -> Broker {
+        let b = c.binding.clone();
+        self.directory.bind(
+            Some(Arc::new(c)),
+            Some(Arc::new(move |d| {
+                if !d.provider.is_empty() {
+                    return d.provider == b.key();
+                }
+                !d.operation_id.starts_with("platform.")
+            })),
+        )
+    }
+    fn binding(&self, key: &str) -> Result<Arc<Binding>> {
+        let b = self
+            .bindings
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or(UNAVAILABLE)?;
+        require(b.current(), DENIED)?;
+        Ok(b)
+    }
+    fn environment(&self, e: Option<&EnvironmentSupport>) -> bool {
+        e.is_none_or(|env| {
+            env.supports(
+                &self.options.backend,
+                &self.options.frontend,
+                &self.options.capabilities,
+            )
+        })
+    }
+    fn register(self: &Arc<Self>) -> Result<()> {
+        let items: Vec<Value> = serde_json::from_str(include_str!("operations.json"))?;
+        let mut defs = vec![];
+        for v in items {
+            let name = string(&v, "operationId").to_owned();
+            if !self.supported(&name) {
+                continue;
+            }
+            let weak = Arc::downgrade(self);
+            let external = name.starts_with("platform.") && !name.starts_with("platform.events.");
+            let d = Descriptor {
+                available: Some(Arc::new(move |ctx| !external || ctx.transport.is_empty())),
+                operation_id: name.clone(),
+                domain_operation_key: string(&v, "domainOperationKey").into(),
+                description: string(&v, "description").into(),
+                input_schema: v.get("inputSchema").map(raw).transpose()?,
+                output_schema: v.get("outputSchema").map(raw).transpose()?,
+                agent: v.get("agent").map(policy),
+                ..Default::default()
+            };
+            let write = d.domain_operation_key == "write";
+            defs.push(Definition {
+                descriptor: d,
+                call: Arc::new(move |ctx, input| {
+                    let Some(h) = weak.upgrade() else {
+                        return CallEffect::failure(fault(DENIED));
+                    };
+                    let bytes = input.map_or(&[][..], |v| v.get().as_bytes());
+                    match h.route(ctx, &name, bytes) {
+                        Ok(mut response) => {
+                            response.may_write |= write;
+                            if response.may_write
+                                && response.error.is_none()
+                                && (name == "platform.plugins.configuration.write"
+                                    || matches!(
+                                        name.split_once('.').map(|v| v.0),
+                                        Some("config" | "files" | "data" | "jobs")
+                                    ))
+                            {
+                                h.changed()
+                            }
+                            response
+                        }
+                        Err(e) => CallEffect::failure(fault(e)),
+                    }
+                }),
+            });
+        }
+        let weak = Arc::downgrade(self);
+        let check: broker::Current = Arc::new(move |_| {
+            checked(weak.upgrade().is_some_and(|h| {
+                !h.closed.load(Ordering::Acquire) && h.root.inner.lock().unwrap().check().is_ok()
+            }))
+        });
+        while !defs.is_empty() {
+            let count = defs.len().min(128);
+            let registration = self
+                .directory
+                .register(defs.drain(..count).collect(), Some(check.clone()))
+                .map_err(|_| CONFLICT)?;
+            self.controls.lock().unwrap().push(registration);
+        }
+        Ok(())
+    }
+    fn route(self: &Arc<Self>, ctx: &Context, op: &str, bytes: &[u8]) -> Result<CallEffect> {
+        if op.starts_with("data.") || op.starts_with("files.") {
+            let b = &caller(ctx)?.binding;
+            let session = self.root.record_session(
+                b.key(),
+                &b.installation,
+                true,
+                !ctx.read_only,
+                b.as_ref(),
+            )?;
+            return session.execute(op, bytes).map(|v| CallEffect::result(&v));
+        }
+        if op.starts_with("platform.backup.")
+            || op.starts_with("platform.workspaces.")
+            || op.starts_with("platform.storage.")
+            || op.starts_with("platform.local-api.")
+            || matches!(op, "system.status" | "system.environment")
+        {
+            let options = &self.options;
+            let caps = options
+                .capabilities
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            return Services {
+                root: &self.root,
+                device: &self.device,
+                catalog_context: &self.context,
+                backend: &options.backend,
+                frontend: &options.frontend,
+                capabilities: &caps,
+                agent_request: "",
+                external_transport: !ctx.transport.is_empty(),
+                resources: Some((&self.directory, self.as_ref())),
+            }
+            .call(ctx, op, bytes);
+        }
+        let v: Value = if matches!(op, "platform.plugins.install" | "platform.plugins.inspect") {
+            wire::decode_package_control(bytes).map_err(|_| INVALID)?
+        } else {
+            argument(bytes)?
+        };
+        let result = match op {
+            "identity.allocate" => {
+                require(matches!(bytes, b"null" | b"{}"), INVALID)?;
+                json!(id()?)
+            }
+            op if op.starts_with("ui.view.") => self.panel(ctx, op, &v)?,
+            "api.invoke" | "api.discover" => return self.delegate(ctx, op, &v),
+            "config.read"
+            | "config.write"
+            | "platform.plugins.configuration.read"
+            | "platform.plugins.configuration.write" => self.configuration(ctx, op, &v)?,
+            op if op.starts_with("api.calendar.") || op.starts_with("entities.") => {
+                self.entities(ctx, op, &v)?
+            }
+            op if op.starts_with("api.") => self.watch(ctx, op, &v)?,
+            op if op.starts_with("platform.events.") => self.events(ctx, op, &v)?,
+            op if op.starts_with("jobs.") => self.jobs(ctx, op, &v)?,
+            op if op.starts_with("platform.views.") => return self.view(ctx, op, &v),
+            op if op.starts_with("system.")
+                || op.starts_with("platform.system.")
+                || op == "platform.plugins.resources.read"
+                || op.starts_with("platform.plugins.api-access.") =>
+            {
+                self.capability(ctx, op, &v)?
+            }
+            _ => self.manage(ctx, op, &v)?,
+        };
+        Ok(CallEffect::result(&result))
+    }
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for registration in self.controls.lock().unwrap().drain(..) {
+            registration.close()
+        }
+        self.disconnect();
+        self.detach_all();
+        self.safety.lock().unwrap().finish();
+        self.wake.notify_all();
+        if let Some(worker) = self.worker.lock().unwrap().take()
+            && worker.thread().id() != std::thread::current().id()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.close()
+    }
+}

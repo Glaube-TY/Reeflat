@@ -1,0 +1,358 @@
+use super::*;
+mod entities;
+mod icons;
+mod resources;
+pub trait Platform: Send + Sync {
+    fn supports(&self, operation: &str) -> bool;
+    fn select(&self, plugin: &str, purpose: &str) -> Result<Option<PathBuf>>;
+    fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()>;
+    fn resolve(&self, _host: &str, _deadline: Instant) -> Result<Vec<std::net::IpAddr>> {
+        Err(UNAVAILABLE)
+    }
+    fn fetch(
+        &self,
+        _url: &str,
+        _addresses: &[std::net::IpAddr],
+        _limit: usize,
+        _deadline: Instant,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        Err(UNAVAILABLE)
+    }
+    fn dispatch(&self, installation: &str, operation: &str, input: &Value) -> Result<Value>;
+}
+fn actor(binding: Arc<Binding>) -> Caller {
+    Caller {
+        binding,
+        stack: vec![],
+        callback: false,
+        view: None,
+    }
+}
+fn authority(storage: &StorageBinding) -> Result<&Arc<Binding>> {
+    (storage.session.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<Caller>()
+        .map(|c| &c.binding)
+        .ok_or(DENIED)
+}
+impl Resources for Host {
+    fn binding(&self, key: &str) -> Option<StorageBinding> {
+        let b = self.binding(key).ok()?;
+        Some(StorageBinding {
+            installation_id: b.installation.clone(),
+            revision: b.revision,
+            session: Arc::new(actor(b.clone())),
+            current: Arc::new(move |_| checked(b.live())),
+        })
+    }
+    fn select(&self, ctx: &Context, plugin: &str, purpose: &str) -> Result<Option<PathBuf>> {
+        ctx.check_system_dispatch().map_err(|_| DENIED)?;
+        self.options
+            .platform
+            .as_ref()
+            .ok_or(UNAVAILABLE)?
+            .select(plugin, purpose)
+    }
+    fn grant(
+        &self,
+        storage: &StorageBinding,
+        path: &Path,
+        export: bool,
+        replace: &str,
+    ) -> Result<Value> {
+        let b = authority(storage)?;
+        require(b.current(), DENIED)?;
+        self.root
+            .record_session(b.key(), &b.installation, true, true, b.as_ref())?
+            .set_directory(path, export, (!replace.is_empty()).then_some(replace))
+    }
+    fn revoke(&self, storage: &StorageBinding, key: &str) -> Result<()> {
+        let b = authority(storage)?;
+        require(b.current(), DENIED)?;
+        self.root
+            .record_session(b.key(), &b.installation, true, true, b.as_ref())?
+            .revoke_directory(key)
+    }
+}
+impl Host {
+    pub(super) fn supported(&self, name: &str) -> bool {
+        if name.starts_with("platform.system.actions.")
+            || name.starts_with("system.resources.")
+            || matches!(name, "system.icons.normalize" | "system.links.icon")
+        {
+            return true;
+        }
+        if matches!(
+            name,
+            "system.status"
+                | "system.environment"
+                | "system.files.open"
+                | "system.files.open-outcome"
+        ) {
+            return true;
+        }
+        if name.starts_with("system.") || name.starts_with("platform.system.") {
+            return self
+                .options
+                .platform
+                .as_ref()
+                .is_some_and(|p| p.supports(name));
+        }
+        true
+    }
+    pub(super) fn external(&self, ctx: &Context, b: &Binding, op: &str) -> bool {
+        if ctx.transport.is_empty() {
+            return true;
+        }
+        match self.setting("plugin-api-access") {
+            Ok(None) => true,
+            Ok(Some(v)) => {
+                v["enabled"] == true
+                    && !array(&v, "disabledInstallationIds").contains(&json!(b.installation))
+                    && !array(&v, "disabledOperations")
+                        .contains(&json!(format!("{}/{op}", b.installation)))
+            }
+            Err(_) => false,
+        }
+    }
+    fn access(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        require(ctx.transport.is_empty(), DENIED)?;
+        let key = string(v, "key");
+        if op.ends_with("operations") {
+            require(shape(v, "", "key"), INVALID)?;
+            if !key.is_empty() {
+                self.binding(key)?;
+            }
+            let mut list = vec![];
+            for d in self
+                .api()
+                .discover(ctx)
+                .iter()
+                .filter(|d| d.provider == key && (!key.is_empty() || d.agent.is_some()))
+            {
+                let safety = if d.domain_operation_key == "read" {
+                    "read"
+                } else {
+                    d.agent.as_ref().map_or("highImpact", |a| a.safety.as_str())
+                };
+                list.push(json!({"key":if key.is_empty(){&d.operation_id}else{&d.operation_key},"description":d.description,"safety":safety}))
+            }
+            return Ok(json!(list));
+        }
+        let old = self.setting("plugin-api-access")?;
+        let mut state = digest(old.as_ref().map(encode).transpose()?.unwrap_or_default());
+        let mut next = old
+            .clone()
+            .unwrap_or_else(|| json!({"format":1,"enabled":true,"disabledInstallationIds":[]}));
+        if op.ends_with("configure") {
+            require(
+                shape(
+                    v,
+                    "context state enabled",
+                    "key operation installationId installationRevision",
+                ) && v["enabled"].is_boolean(),
+                INVALID,
+            )?;
+            require(
+                v["context"] == self.context && v["state"] == state,
+                CONFLICT,
+            )?;
+            let operation = string(v, "operation");
+            if key.is_empty() && operation.is_empty() {
+                next["enabled"] = v["enabled"].clone()
+            } else {
+                let (field, scope, add) = if key.is_empty() {
+                    require(
+                        self.api().discover(ctx).iter().any(|d| {
+                            d.operation_id == operation
+                                && d.provider.is_empty()
+                                && d.agent.is_some()
+                        }),
+                        DENIED,
+                    )?;
+                    (
+                        "platformOperations",
+                        operation.to_owned(),
+                        v["enabled"] == true,
+                    )
+                } else {
+                    let b = self.binding(key)?;
+                    require(
+                        b.installation == v["installationId"]
+                            && b.revision == v["installationRevision"],
+                        CONFLICT,
+                    )?;
+                    if operation.is_empty() {
+                        (
+                            "disabledInstallationIds",
+                            b.installation.clone(),
+                            v["enabled"] == false,
+                        )
+                    } else {
+                        require(
+                            b.package
+                                .operations
+                                .get(operation)
+                                .is_some_and(|o| !o.descriptor.api_contract_key.is_empty()),
+                            DENIED,
+                        )?;
+                        (
+                            "disabledOperations",
+                            format!("{}/{operation}", b.installation),
+                            v["enabled"] == false,
+                        )
+                    }
+                };
+                let mut values = array(&next, field).to_vec();
+                values.retain(|v| v != &scope);
+                if add {
+                    values.push(json!(scope))
+                }
+                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                next[field] = json!(values)
+            }
+            self.save("plugin-api-access", old.as_ref(), &next)?;
+            state = digest(canonical(&next)?.into_bytes());
+            self.hub.lock().unwrap().revoke_external();
+        } else {
+            require(shape(v, "", ""), INVALID)?
+        }
+        let mut plugins = vec![];
+        for b in self.bindings.lock().unwrap().values() {
+            let descriptors = b.package.descriptors();
+            if descriptors.iter().all(|d| d.api_contract_key.is_empty()) {
+                continue;
+            }
+            let external = descriptors.iter().any(|d| {
+                d.transports
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "http" | "mcp"))
+            });
+            plugins.push(json!({"key":b.key(),"name":b.package.manifest["name"],"installationId":b.installation,"installationRevision":b.revision,"enabled":!array(&next,"disabledInstallationIds").contains(&json!(b.installation)),"external":external}))
+        }
+        Ok(
+            json!({"enabled":next["enabled"],"state":state,"context":self.context,"plugins":plugins,"disabledOperations":array(&next,"disabledOperations"),"platformOperations":array(&next,"platformOperations")}),
+        )
+    }
+    pub(super) fn capability(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        if op.starts_with("platform.plugins.api-access.") {
+            return self.access(ctx, op, v);
+        }
+        if op == "platform.plugins.resources.read" {
+            require(
+                shape(
+                    v,
+                    "context key installationId installationRevision",
+                    "path icon",
+                ) && canonical(v)?.len() <= 2048,
+                INVALID,
+            )?;
+            let record = self.previous(string(v, "key")).ok_or(MISSING)?;
+            require(
+                v["context"] == self.context
+                    && record["installationId"] == v["installationId"]
+                    && record["revision"] == v["installationRevision"],
+                CONFLICT,
+            )?;
+            let p = self.package(&record)?;
+            let appearance = &p.manifest["appearance"];
+            let name = if let Some(icon) = v.get("icon") {
+                require(v.get("path").is_none(), INVALID)?;
+                string(&appearance["icons"], icon.as_str().ok_or(INVALID)?)
+            } else {
+                string(v, "path")
+            };
+            require(
+                !name.is_empty()
+                    && (p.manifest["appIcon"] == name
+                        || self.binding(p.key()).is_ok()
+                            && array(appearance, "resources").contains(&json!(name))),
+                DENIED,
+            )?;
+            let mime = match name.rsplit('.').next() {
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("webp") => "image/webp",
+                Some("jpeg" | "jpg") => "image/jpeg",
+                Some("css") => "text/css",
+                Some("woff2") => "font/woff2",
+                _ => return Err(INVALID),
+            };
+            return Ok(
+                json!({"mime":mime,"base64":STANDARD.encode(p.files.get(name).ok_or(BAD)?)}),
+            );
+        }
+        if op.starts_with("platform.system.actions.") || op.starts_with("system.resources.") {
+            return self.resources(ctx, op, v);
+        }
+        if op == "system.icons.normalize" || op == "system.links.icon" {
+            return self.icon(ctx, op, v);
+        }
+        if op == "system.files.open-outcome" {
+            let b = &caller(ctx)?.binding;
+            require(b.builtin && matches!(b.key(), "notes" | "tasks"), DENIED)?;
+            return self.outcome(b, "system.files.open", v);
+        }
+        let platform = self
+            .options
+            .platform
+            .as_ref()
+            .filter(|p| p.supports(op) && self.options.capabilities.iter().any(|c| c == op))
+            .ok_or(UNAVAILABLE)?;
+        let actor = caller(ctx)?;
+        let b = &actor.binding;
+        require(b.current(), DENIED)?;
+        if op.ends_with(".open") || op.ends_with(".menu") {
+            let identity = actor.view.as_ref().ok_or(Error("plugin_ui_unavailable"))?;
+            let valid = match op {
+                "system.files.open" => {
+                    shape(v, "fileId revision name", "")
+                        && is_id(string(v, "fileId"))
+                        && number(v, "revision") > 0
+                        && leaf(string(v, "name"))
+                }
+                "system.programs.open" | "system.programs.menu" => {
+                    shape(v, "targetId", "") && is_id(string(v, "targetId"))
+                }
+                "system.desktop.open" | "system.desktop.menu" => {
+                    shape(v, "entryKey", "")
+                        && (1..=2048).contains(&string(v, "entryKey").encode_utf16().count())
+                }
+                "system.applications.open" => {
+                    shape(v, "applicationKey", "")
+                        && (1..=2048).contains(&string(v, "applicationKey").encode_utf16().count())
+                }
+                "system.links.open" => {
+                    shape(v, "uri", "")
+                        && url::Url::parse(string(v, "uri")).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https")
+                                && url.host_str().is_some()
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                        })
+                }
+                _ => false,
+            };
+            require(valid, INVALID)?;
+            let panel = resources::Panel {
+                host: self,
+                b,
+                identity,
+                slot: "",
+            };
+            return self.dispatch_once(ctx, &panel, op, v, v.clone(), || {
+                if op == "system.files.open" {
+                    self.root
+                        .record_session(b.key(), &b.installation, true, true, b.as_ref())?
+                        .execute(op, &encode(v)?)
+                } else {
+                    platform.dispatch(&b.installation, op, v)
+                }
+            });
+        }
+        if op.ends_with(".select") {
+            require(actor.view.is_some() && !ctx.read_only, DENIED)?;
+            ctx.check_system_dispatch().map_err(|_| DENIED)?
+        }
+        platform.dispatch(&b.installation, op, v)
+    }
+}

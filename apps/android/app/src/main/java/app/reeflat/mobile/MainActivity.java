@@ -21,10 +21,8 @@ public final class MainActivity extends Activity {
     }
 
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private static final String GUEST_POLICY = "{\"host\":[\"reading\",\"result\"]}";
     private static native String exchange(String directory, String request);
-    private static native String pluginCode(String directory);
-    private static native long summary();
+    private static native String extension(String directory, String request);
     private static native String specimen();
     private static native boolean isolate();
     private static native String importDocument(int descriptor);
@@ -89,17 +87,28 @@ public final class MainActivity extends Activity {
             });
         }
         view.handle("extension", (request, reply) -> {
+            if (!(request instanceof String)) {
+                reply.reject("invalid_argument");
+                return;
+            }
+            if (example == null || !"text-tools".equals(request)) {
+                if ("close".equals(request)) retire();
+                int lease = generation;
+                worker.execute(() -> {
+                    String response = extension(path, (String) request);
+                    runOnUiThread(() -> {
+                        if (generation != lease) reply.reject("forbidden");
+                        else if (response == null) reply.reject("capability_unavailable");
+                        else reply.resolve(response);
+                    });
+                });
+                return;
+            }
             retire();
-            if ("close".equals(request)) return;
             int lease = generation;
             worker.execute(() -> {
-                boolean fixture = example != null && "text-tools".equals(request);
-                String source = fixture ? example : pluginCode(getFilesDir().getAbsolutePath());
-                if (source == null) {
-                    reply.reject("Invalid signature");
-                    return;
-                }
-                String policy = fixture ? "{\"host\":[\"result\"]}" : GUEST_POLICY;
+                String source = example;
+                String policy = "{\"host\":[\"result\"]}";
                 File folder = new File(getCacheDir(), "guest");
                 File bundle = new File(folder, "bundle.js");
                 try {
@@ -121,22 +130,7 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     final boolean[] answered = {false};
-                    final boolean[] used = {false};
-                    guest.handle("reading", (operation, answer) -> {
-                        if (fixture || generation != lease || used[0] || !"summary".equals(operation)) {
-                            Log.i("ReeflatGuest", "Denied");
-                            answer.reject("Denied");
-                            return;
-                        }
-                        used[0] = true;
-                        worker.execute(() -> {
-                            long minutes = summary();
-                            runOnUiThread(() -> {
-                                if (generation == lease && minutes >= 0) answer.resolve(minutes);
-                                else answer.reject("Expired");
-                            });
-                        });
-                    });
+
                     guest.handle("result", (value, answer) -> {
                         if (generation == lease && !answered[0] && value instanceof String && ((String)value).length() <= 256) {
                             answered[0] = true;
@@ -182,6 +176,13 @@ public final class MainActivity extends Activity {
         if (!view.loadAssetBundle("nsh")) {
             finish();
         }
+    }
+
+    @Override
+    protected void onStop() {
+        retire();
+        extension(new File(getFilesDir(), "workbench").getAbsolutePath(), "close");
+        super.onStop();
     }
 
     @Override

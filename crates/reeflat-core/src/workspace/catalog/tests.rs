@@ -1,0 +1,858 @@
+use super::*;
+use std::io::{Cursor, Write};
+const PROVIDER: &str = r#"let value=1;
+reeflat.registerOperation('read',()=>value);
+reeflat.registerOperation('send',async n=>{for(let i=0;i<n;i++)await reeflat.publishEvent('sample','read',++value);return value;});
+reeflat.registerEntitySource('notes');
+reeflat.registerView('main');"#;
+const CONSUMER: &str = r#"let received=[];
+reeflat.registerOperation('start',async requestId=>{
+ const observe=e=>received.push(e);
+ const watch=await reeflat.watchApi('provider','sample','provider/read',null,observe);
+ await reeflat.watchApi('provider','sample','provider/read',null,observe,true);
+ const value=await reeflat.invokeApi('provider','sample','provider/read',null);
+ await reeflat.enqueueJob('task',{requestId,runAt:'2020-01-01T00:00:00.000Z',input:value});
+ return [watch.value,value];
+});
+reeflat.registerOperation('burst',()=>reeflat.invokeApi('provider','sample','provider/send',9));
+reeflat.registerOperation('state',async requestId=>[received,await reeflat.jobStatus(requestId)]);
+reeflat.registerOperation('task',job=>job.input+5);"#;
+fn manifest(key: &str, code: &str, ops: &[(&str, &str)]) -> Value {
+    let name = json!({"en":"Plugin","zh":"测试"});
+    let mut m = json!({"format":1,"key":key,"name":name,"version":"1.0.0","minAppVersion":"0.0.1","runtime":"ecmascript","entry":"main.js","operations":ops.iter().map(|(k,d)|json!({"key":k,"domainOperationKey":d,"inputSchema":{},"outputSchema":{}})).collect::<Vec<_>>(),"providedApis":[{"apiContractKey":"sample","operations":ops.iter().map(|v|v.0).collect::<Vec<_>>(),"transports":["http"]}],"apiDependencies":[],"dependencies":[],"configuration":[],"intervals":[],"files":{"main.js":{"size":code.len(),"sha256":digest(code)}},"storage":null,"maxInstances":null,"views":[],"defaultViewKey":null});
+    if key == "provider" {
+        m["configuration"] = json!([{"key":"label","kind":"text","initial":"","label":name}]);
+        m["entitySources"] = json!([{"key":"notes","name":name,"intents":["relate"],"binding":{"kind":"records","typeKey":"note"}}]);
+        m["views"] = json!([{"key":"main","title":name,"kind":"component","role":"primary","hosts":["desktopCanvas"],"preferredWidth":0.5,"preferredHeight":0.5,"maxInstances":null,"iconKey":"home","operations":["read"],"menus":[{"key":"peek","title":name,"operationKey":"read"}]}]);
+        m["defaultViewKey"] = json!("main");
+    }
+    if key == "consumer" {
+        m["apiDependencies"]=json!(["read","write"].map(|kind|json!({"provider":"provider","apiContractKey":"sample","operationKey":kind,"required":true})));
+        m["entitySourceIntents"] = json!(["relate"]);
+    }
+    m
+}
+fn archive(m: &Value, code: &str) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("plugin.json", options).unwrap();
+    zip.write_all(&encode(m).unwrap()).unwrap();
+    zip.start_file("main.js", options).unwrap();
+    zip.write_all(code.as_bytes()).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+fn call(api: &Broker, op: &str, v: Value) -> Value {
+    let result = api.invoke(&Context::default(), op, Some(&raw(&v).unwrap()));
+    if let Some(e) = &result.error {
+        panic!("{op}: {e:?}")
+    }
+    unpack(result).unwrap()
+}
+fn install(h: &Host, m: &Value, code: &str, enable: bool) -> Value {
+    let bytes = archive(m, code);
+    Package::inspect(&bytes).unwrap();
+    let package = STANDARD.encode(bytes);
+    println!("PACKAGE {} {package}", m["key"]);
+    let api = h.api();
+    let info = call(
+        &api,
+        "platform.plugins.inspect",
+        json!({"packageBase64":package}),
+    );
+    call(
+        &api,
+        "platform.plugins.install",
+        json!({"packageBase64":package,"context":h.context,"key":m["key"],"expectedRevision":info["expectedRevision"],"enable":enable}),
+    )
+}
+fn bundled() -> Package {
+    let code = "reeflat.registerOperation('check',()=>true)";
+    let m = manifest("bundled", code, &[("check", "read")]);
+    Package::builtin(
+        &encode(&json!({"manifest":m,"files":{"main.js":STANDARD.encode(code)}})).unwrap(),
+    )
+    .unwrap()
+}
+fn actor(b: &Arc<Binding>) -> Caller {
+    Caller {
+        binding: b.clone(),
+        stack: vec![b.key().into()],
+        view: None,
+        callback: false,
+    }
+}
+#[test]
+fn independent_services_and_revocation() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let settings = parent.path().join("settings");
+    std::fs::create_dir(&settings)?;
+    let root = Arc::new(root);
+    let installation = id()?;
+    let directory = parent.path().join("selected");
+    std::fs::create_dir(&directory)?;
+    let native = Arc::new(Native {
+        directory,
+        opened: AtomicU64::new(0),
+    });
+    let options = |force_safe| Options {
+        settings: settings.clone(),
+        installation: installation.clone(),
+        backend: "windows".into(),
+        frontend: "desktop".into(),
+        capabilities: [
+            "system.resources.read",
+            "system.resources.select",
+            "system.resources.open",
+            "system.resources.context-menu",
+            "system.links.icon",
+        ]
+        .map(String::from)
+        .to_vec(),
+        platform: Some(native.clone()),
+        force_safe,
+    };
+    let h = Host::new(root.clone(), options(false), vec![bundled()])?;
+    let api = h.api();
+    let status = call(&api, "platform.extensions.trust.status", json!({}));
+    call(
+        &api,
+        "platform.extensions.trust.set",
+        json!({"context":h.context,"state":status["state"],"value":"trusted"}),
+    );
+    let mut a = manifest("provider", PROVIDER, &[("read", "read"), ("send", "write")]);
+    let b = manifest(
+        "consumer",
+        CONSUMER,
+        &[
+            ("start", "write"),
+            ("task", "write"),
+            ("state", "read"),
+            ("burst", "write"),
+        ],
+    );
+    let required = Package::inspect(&archive(&b, CONSUMER))?;
+    assert_eq!(h.providers(&required).unwrap_err(), UNAVAILABLE);
+    let mut optional = b.clone();
+    for dep in optional["apiDependencies"].as_array_mut().unwrap() {
+        dep["required"] = json!(false);
+    }
+    let optional = Package::inspect(&archive(&optional, CONSUMER))?;
+    assert!(h.providers(&optional)?.is_empty());
+    let first = install(&h, &a, PROVIDER, true);
+    assert_eq!(h.providers(&optional)?.len(), 1);
+    assert_eq!(h.providers(&required)?.len(), 1);
+    assert_eq!(first["revision"], 0);
+    let provider = h.binding("provider")?;
+    let scope = h.scoped(actor(&provider));
+    let descriptors = api
+        .discover(&Context::default())
+        .into_iter()
+        .chain(scope.discover(&Context::default()))
+        .filter(|d| d.provider.is_empty())
+        .map(|d| (d.operation_id.clone(), d))
+        .collect::<BTreeMap<_, _>>();
+    println!(
+        "PROJECTION {}",
+        serde_json::to_string(&descriptors).unwrap()
+    );
+    let names = |broker: &Broker, ctx: &Context| {
+        broker
+            .discover(ctx)
+            .into_iter()
+            .map(|d| d.operation_id)
+            .collect::<BTreeSet<_>>()
+    };
+    let management = names(&api, &Context::default());
+    let plugin = names(&scope, &Context::default());
+    let mut query = Context::default();
+    query.read_only = true;
+    let read_management = names(&api, &query);
+    let read_plugin = names(&scope, &query);
+    for (id, descriptor) in &descriptors {
+        let admin = id.starts_with("platform.")
+            || matches!(
+                id.as_str(),
+                "identity.allocate" | "system.status" | "system.environment"
+            );
+        let scoped = !id.starts_with("platform.");
+        let read = descriptor.domain_operation_key == "read";
+        assert_eq!(management.contains(id), admin, "{id}");
+        assert_eq!(plugin.contains(id), scoped, "{id}");
+        assert_eq!(read_management.contains(id), admin && read, "{id}");
+        assert_eq!(read_plugin.contains(id), scoped && read, "{id}");
+        for (broker, permitted) in [(&api, admin), (&scope, scoped)] {
+            if !permitted || !read {
+                assert_eq!(
+                    broker.invoke(&query, id, None).error.unwrap().code(),
+                    "forbidden",
+                    "{id}"
+                );
+            }
+        }
+    }
+    println!(
+        "PERMISSIONS {}",
+        json!({"management":management,"plugin":plugin,"readManagement":read_management,"readPlugin":read_plugin})
+    );
+    install(&h, &b, CONSUMER, true);
+    let consumer = h.binding("consumer")?;
+    let client = h.scoped(actor(&consumer));
+    let apis = call(
+        &client,
+        "api.discover",
+        json!({"provider":"provider","apiContractKey":"sample"}),
+    );
+    assert_eq!(apis["watchableOperations"], json!(["provider/read"]));
+    let config = call(&scope, "config.read", Value::Null);
+    let change = json!({"requestId":id()?,"revision":config["revision"],"values":{"label":"中文"}});
+    assert_eq!(
+        call(&scope, "config.write", change.clone()),
+        call(&scope, "config.write", change)
+    );
+    let row = id()?;
+    let create =
+        json!({"entityId":row,"requestId":id()?,"typeKey":"note","values":{"title":"测试"}});
+    let created = call(&scope, "data.create", create.clone());
+    assert_eq!(created["revision"], 1);
+    let basis = call(
+        &scope,
+        "data.get",
+        json!({"entityId":row,"typeKey":"note","withHeads":true}),
+    );
+    assert_eq!(basis["record"]["title"], "测试");
+    let address = json!({"provider":"provider","sourceKey":"notes","entityId":row});
+    let resolved = call(&client, "entities.resolve", address.clone());
+    assert_eq!(resolved["status"], "available");
+    assert!(resolved.get("title").is_none());
+    assert_eq!(call(&client, "entities.describe", address), resolved);
+    let entities = call(&client, "entities.list", json!({"intent":"relate"}));
+    assert_eq!(entities["items"][0]["provider"], "provider");
+    let workspace = id()?;
+    let panel = id()?;
+    {
+        let stores = root.inner.lock().unwrap();
+        stores.db[1].execute(
+            "INSERT INTO workspaces VALUES(?,'Test',NULL,0,1,1,NULL)",
+            [&workspace],
+        )?;
+        stores.db[1].execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','workspace-panel',NULL,NULL)",[&panel])?;
+        stores.db[1].execute(
+            "INSERT INTO workspace_panels VALUES(?,?,'provider','main',1,1,NULL)",
+            params![panel, workspace],
+        )?;
+    }
+    let path = parent.path().join("active");
+    let frame = |op: &str, input: Value| {
+        encode(&json!({"format":1,"id":"frame","operationId":op,"input":input})).unwrap()
+    };
+    let discover = exchange(
+        &path,
+        "desktop",
+        &frame("platform.operations.discover", json!({})),
+    )?;
+    assert!(
+        discover["ok"] == true
+            && discover["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| string(d, "operationId").starts_with("platform.views.")),
+        "{discover}"
+    );
+    assert_eq!(
+        exchange(&path, "desktop", &frame("platform.plugins.list", json!({})))?["ok"],
+        false
+    );
+    assert!(
+        exchange(
+            &path,
+            "mobile",
+            &frame("platform.operations.discover", json!({}))
+        )
+        .is_err()
+    );
+    let view = call(
+        &api,
+        "platform.views.open",
+        json!({"key":"provider","viewKey":"main","mount":"desktop","panelId":panel,"workspaceId":workspace}),
+    );
+    let mut mounted = actor(&provider);
+    mounted.view = Some(view.clone());
+    h.navigate(&mounted, "provider", "main", None)?;
+    let view_api = h.scoped(mounted);
+    let lease = json!({"surfaceId":view["surfaceId"]});
+    let available = call(&api, "platform.views.discover", lease.clone());
+    assert!(
+        available
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["operationId"] == "provider/read")
+    );
+    let interaction = json!({"surfaceId":view["surfaceId"],"generation":view["generation"],"operationId":"provider/read","input":null});
+    assert_eq!(
+        api.invoke(
+            &Context::default(),
+            "platform.views.interact",
+            Some(&raw(&interaction)?)
+        )
+        .error
+        .unwrap()
+        .code(),
+        "forbidden"
+    );
+    let description = call(&api, "platform.views.describe", lease.clone());
+    let mut ticket =
+        json!({"surfaceId":view["surfaceId"],"requestId":description["navigation"]["id"]});
+    assert_eq!(
+        call(&api, "platform.views.navigation.claim", ticket.clone()),
+        true
+    );
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.views.navigation.claim",
+            Some(&raw(&ticket)?)
+        )
+        .error
+        .is_some()
+    );
+    ticket["panelId"] = json!(panel);
+    assert_eq!(
+        call(&api, "platform.views.navigation.complete", ticket),
+        true
+    );
+    assert!(
+        call(&api, "platform.views.describe", lease)
+            .get("navigation")
+            .is_none()
+    );
+    let undeclared = json!({"surfaceId":view["surfaceId"],"path":"main.js"});
+    assert_eq!(
+        api.invoke(
+            &Context::default(),
+            "platform.views.resource",
+            Some(&raw(&undeclared)?)
+        )
+        .error
+        .unwrap()
+        .code(),
+        "forbidden"
+    );
+    let context = call(&view_api, "ui.view.context", Value::Null);
+    assert_eq!(context["panelId"], panel);
+    assert!(context.get("sessionId").is_none());
+    #[cfg(windows)]
+    resource_contract(&api, &view_api, &native, &provider)?;
+    let prefs = call(&view_api, "ui.view.state.read", json!({}));
+    call(
+        &view_api,
+        "ui.view.state.write",
+        json!({"state":prefs["state"],"value":{"position":2}}),
+    );
+    let request = json!({"operationId":"platform.events.entities","input":null});
+    let stream = call(&api, "platform.events.subscribe", request);
+    assert_eq!(stream["value"], json!([]));
+    let event = json!({"kind":"entity.changed","spaceId":h.space,"domain":"provider","type":"item","entityId":id()?,"revision":1,"origin":"sync","serverSeq":2,"queryVersion":digest("v"),"requestId":id()?});
+    h.publish_entities(&[event.clone(), event.clone()])?;
+    let poll = json!({"subscriptionId":stream["subscriptionId"],"afterSequence":0,"waitMs":0});
+    let change = call(&api, "platform.events.next", poll.clone());
+    assert_eq!(change["value"], json!([event]));
+    assert_eq!(call(&api, "platform.events.next", poll), change);
+    call(
+        &api,
+        "platform.events.close",
+        json!({"subscriptionId":stream["subscriptionId"]}),
+    );
+    h.verify_limits(&provider, &consumer)?;
+    let surface = &view["surfaceId"];
+    assert_eq!(
+        call(
+            &api,
+            "platform.views.invoke",
+            json!({"surfaceId":surface,"operationId":"provider/read","input":null})
+        ),
+        1
+    );
+    let menu = call(
+        &api,
+        "platform.views.menu.open",
+        json!({"surfaceId":surface,"keys":["peek"],"input":null}),
+    );
+    assert_eq!(
+        call(
+            &api,
+            "platform.views.menu.invoke",
+            json!({"surfaceId":surface,"id":menu["id"],"key":"peek"})
+        )["result"],
+        1
+    );
+    let next = call(
+        &api,
+        "platform.views.menu.open",
+        json!({"surfaceId":surface,"keys":["peek"],"input":null}),
+    );
+    assert_eq!(
+        call(
+            &api,
+            "platform.views.menu.close",
+            json!({"surfaceId":surface,"id":next["id"]})
+        ),
+        true
+    );
+    assert_eq!(
+        call(&api, "platform.views.close", json!({"surfaceId":surface})),
+        true
+    );
+    let reopened = call(
+        &api,
+        "platform.views.open",
+        json!({"key":"provider","viewKey":"main","mount":"desktop","panelId":panel,"workspaceId":workspace}),
+    );
+    assert_ne!(reopened["surfaceId"], view["surfaceId"]);
+    assert_ne!(reopened["generation"], view["generation"]);
+    let surface = &reopened["surfaceId"];
+    h.suspend_views();
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.views.describe",
+            Some(&raw(&json!({"surfaceId":surface}))?)
+        )
+        .error
+        .is_some()
+    );
+    let due = id()?;
+    let queued = call(
+        &client,
+        "jobs.enqueue",
+        json!({"requestId":due,"operationKey":"task","input":1,"runAt":"2099-01-01T00:00:00.000Z"}),
+    );
+    let cancel = call(
+        &client,
+        "jobs.cancel",
+        json!({"requestId":due,"revision":queued["revision"]}),
+    );
+    assert_eq!(cancel["state"], "cancelled");
+    call(
+        &client,
+        "jobs.forget",
+        json!({"requestId":due,"revision":cancel["revision"]}),
+    );
+    assert_eq!(call(&client, "jobs.list", Value::Null), json!([]));
+    let job = json!(id()?);
+    assert_eq!(call(&api, "consumer/start", job.clone()), json!([1, 1]));
+    let request = json!({"operationId":"provider/read","input":null});
+    let subs = (0..8)
+        .map(|_| call(&api, "platform.events.subscribe", request.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(subs[0]["value"], 1);
+    assert_eq!(
+        h.events(&Context::default(), "platform.events.subscribe", &request),
+        Err(BUSY)
+    );
+    call(&api, "provider/send", json!(1));
+    let poll = json!({"subscriptionId":subs[0]["subscriptionId"],"afterSequence":0,"waitMs":10000});
+    assert_eq!(call(&api, "platform.events.next", poll.clone())["value"], 2);
+    let mut invalid = poll.clone();
+    invalid["waitMs"] = json!(10001);
+    assert_eq!(
+        h.events(&Context::default(), "platform.events.next", &invalid),
+        Err(INVALID)
+    );
+    for sub in subs {
+        call(
+            &api,
+            "platform.events.close",
+            json!({"subscriptionId":sub["subscriptionId"]}),
+        );
+    }
+    let wait = |code: &str| {
+        let start = Instant::now();
+        loop {
+            let state = call(&api, "consumer/state", job.clone());
+            if state[1]["state"] == "completed" && state[0].to_string().contains(code) {
+                println!("DELIVERY {state}");
+                return state;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "{state}");
+            std::thread::sleep(Duration::from_millis(45))
+        }
+    };
+    let state = wait("event");
+    assert_eq!(state[1]["result"], 6);
+    assert_eq!(call(&api, "consumer/burst", Value::Null), 11);
+    wait("plugin_event_overflow");
+    wait("changed");
+    assert_eq!(h.resources_in_use().1, 1);
+    let mut remote = Context::default();
+    remote.transport = "http".into();
+    let access = call(&api, "platform.plugins.api-access.read", json!({}));
+    assert!(
+        api.invoke(&remote, "provider/read", Some(&raw(&Value::Null)?))
+            .error
+            .is_none()
+    );
+    call(
+        &api,
+        "platform.plugins.api-access.configure",
+        json!({"context":h.context,"state":access["state"],"enabled":false,"key":"provider","installationId":provider.installation,"installationRevision":provider.revision}),
+    );
+    assert!(
+        api.invoke(&remote, "provider/read", Some(&raw(&Value::Null)?))
+            .error
+            .is_some()
+    );
+    a["version"] = json!("1.0.1");
+    let second = install(&h, &a, PROVIDER, false);
+    assert_eq!(first["installationId"], second["installationId"]);
+    assert!(!provider.current() && !consumer.current());
+    assert_eq!(h.providers(&required).unwrap_err(), UNAVAILABLE);
+    assert!(scope.discover(&Context::default()).is_empty());
+    assert_eq!(h.resources_in_use(), (0, 0, 0, 0, 0));
+    call(
+        &api,
+        "platform.plugins.enable",
+        json!({"key":"provider","revision":second["revision"],"enabled":true}),
+    );
+    assert_eq!(call(&api, "provider/read", Value::Null), 1);
+    h.close();
+    assert!(api.discover(&Context::default()).is_empty());
+    let mut other = options(false);
+    other.installation = id()?;
+    let isolated = Host::new(root.clone(), other, vec![bundled()])?;
+    assert!(isolated.binding("provider").is_err());
+    assert_eq!(
+        call(
+            &isolated.api(),
+            "platform.extensions.trust.status",
+            json!({})
+        )["value"],
+        "unset"
+    );
+    assert_eq!(
+        call(&isolated.api(), "platform.plugins.sync-status", json!({}))["issues"],
+        json!({})
+    );
+    let untrusted = call(&isolated.api(), "platform.plugins.list", json!({}));
+    assert!(
+        array(&untrusted, "items")
+            .iter()
+            .any(|m| m["key"] == "provider" && m["pendingTrust"] == true)
+    );
+    isolated.close();
+    let safe = Host::new(root.clone(), options(true), vec![bundled()])?;
+    assert!(safe.binding("provider").is_err() && safe.binding("consumer").is_err());
+    assert_eq!(call(&safe.api(), "bundled/check", Value::Null), true);
+    let platform = safe.platform_files()?;
+    let selected = platform.execute(
+        "files.lookup",
+        &encode(&json!({"path":"extensions/consumer/selection.json","logicalOnly":true}))?,
+    )?;
+    assert_eq!(
+        call(
+            &safe.api(),
+            "platform.extensions.rescue",
+            json!({"context":safe.context,"key":"consumer","version":selected["versionId"]})
+        ),
+        json!({"ok":true})
+    );
+    safe.request_safe_mode(false)?;
+    safe.close();
+    let h = Host::new(root, options(false), vec![bundled()])?;
+    let api = h.api();
+    let a = h.binding("provider")?;
+    let consumer_record = h.previous("consumer").ok_or(BAD)?;
+    assert_eq!(consumer_record["enabled"], false);
+    call(
+        &api,
+        "platform.plugins.enable",
+        json!({"key":"consumer","revision":consumer_record["revision"],"enabled":true}),
+    );
+    let failed = h.binding("consumer")?;
+    assert_eq!(
+        call(
+            &api,
+            "platform.plugins.report-failure",
+            json!({"key":"consumer","installationId":failed.installation,"revision":failed.revision,"stage":"run","code":"runtime_failed"})
+        )["ok"],
+        true
+    );
+    assert!(!failed.current() && a.current());
+    assert_eq!(
+        call(
+            &h.scoped(actor(&a)),
+            "data.get",
+            json!({"entityId":row,"typeKey":"note"})
+        )["title"],
+        "测试"
+    );
+    let status = call(&api, "platform.safety.read", json!({}));
+    let shell = json!({"instance":status["instance"],"attempt":status["attempt"],"stage":"shell"});
+    let snapshot = call(
+        &api,
+        "platform.safety.startup",
+        json!({"spaceContext":h.context,"instance":status["instance"],"attempt":status["attempt"],"action":"restart"}),
+    );
+    assert!(snapshot.get("trusted").is_none());
+    assert_eq!(snapshot["actions"], json!(["restart", "safe", "close"]));
+    assert_eq!(snapshot["attempt"], h.context);
+    assert_eq!(
+        call(&api, "platform.safety.heartbeat", shell)["activating"],
+        true
+    );
+    assert_eq!(
+        call(
+            &api,
+            "platform.plugins.compatibility",
+            json!({"minAppVersion":"0.0.2"})
+        )["issue"],
+        "app_version_too_low"
+    );
+    call(
+        &api,
+        "platform.plugins.enable",
+        json!({"key":"provider","revision":a.revision,"enabled":false}),
+    );
+    assert!(!a.current() && h.binding("consumer").is_err());
+    for key in ["consumer", "provider"] {
+        call(
+            &api,
+            "platform.plugins.uninstall",
+            json!({"key":key,"revision":h.previous(key).unwrap()["revision"]}),
+        );
+    }
+    h.close();
+    assert_eq!(h.resources_in_use(), (0, 0, 0, 0, 0));
+    println!("RETIRED {:?}", h.resources_in_use());
+    Ok(())
+}
+#[test]
+fn package_oracle() {
+    let code = "reeflat.registerOperation('check',()=>true)";
+    let base = manifest("entries", code, &[("check", "read")]);
+    let mut collection = base.clone();
+    let schema = json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false});
+    let spec = json!({"key":"note","apiContractKey":"notes","operations":["list","get","create","update","delete","restore"],"fields":schema});
+    collection["collections"] = json!([spec]);
+    let mut collision = collection.clone();
+    collision["collections"][0]["operationPrefix"] = json!("note");
+    collision["operations"].as_array_mut().unwrap().push(
+        json!({"key":"note-list","domainOperationKey":"read","inputSchema":{},"outputSchema":{}}),
+    );
+    let mut too_many = base.clone();
+    too_many["collections"] = json!(
+        (0..9)
+            .map(|n| {
+                let mut s = spec.clone();
+                s["key"] = json!(format!("note{n}"));
+                s
+            })
+            .collect::<Vec<_>>()
+    );
+    let mut digest_error = base.clone();
+    digest_error["files"]["main.js"]["sha256"] = json!("0".repeat(64));
+    let mut bilingual = base.clone();
+    bilingual["name"] = json!({"en":"Test"});
+    let mut component = base.clone();
+    component["entry"] = json!("../main.js");
+    let mut collision_case = archive(&base, code);
+    let mut duplicate = zip::ZipWriter::new_append(Cursor::new(collision_case)).unwrap();
+    duplicate
+        .start_file(
+            "MAIN.JS",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+    duplicate.write_all(code.as_bytes()).unwrap();
+    collision_case = duplicate.finish().unwrap().into_inner();
+    let mut raw = archive(&base, code);
+    raw.pop();
+    for (name, bytes) in [
+        ("valid", archive(&base, code)),
+        ("truncated", raw),
+        ("casefold", collision_case),
+        ("collection", archive(&collection, code)),
+        ("collision", archive(&collision, code)),
+        ("nine", archive(&too_many, code)),
+        ("digest", archive(&digest_error, code)),
+        ("bilingual", archive(&bilingual, code)),
+        ("escape", archive(&component, code)),
+    ] {
+        let result = Package::inspect(&bytes);
+        let details = match &result {
+            Ok(p) => json!(
+                p.descriptors()
+                    .into_iter()
+                    .map(|d| (d.operation_key, d.domain_operation_key))
+                    .collect::<BTreeMap<_, _>>()
+            ),
+            Err(e) => json!(e.0),
+        };
+        println!("CASE {name} {} {details}", STANDARD.encode(bytes));
+        assert_eq!(
+            result.is_ok(),
+            matches!(name, "valid" | "collection"),
+            "{name} {details}"
+        );
+    }
+    let mut versions = json!({});
+    for v in [
+        "",
+        "0.0.1",
+        "0.0.2",
+        "0.0.1-rc.1",
+        "0.01.1",
+        "1.1.0-rc.0",
+        "0.0.0",
+    ] {
+        let request = if v.is_empty() {
+            json!({})
+        } else {
+            json!({"minAppVersion":v})
+        };
+        versions[v] = json!(compatible(&request).err().map_or("", |e| e.0));
+    }
+    println!("VERSIONS {versions}");
+}
+struct Native {
+    directory: PathBuf,
+    opened: AtomicU64,
+}
+impl Platform for Native {
+    fn supports(&self, op: &str) -> bool {
+        op.starts_with("system.resources.") || op == "system.links.icon"
+    }
+    fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
+        Ok(Some(self.directory.clone()))
+    }
+    fn open_file(&self, _: &Path, _: &str, _: usize) -> Result<()> {
+        Err(UNAVAILABLE)
+    }
+    fn resolve(&self, host: &str, _: Instant) -> Result<Vec<std::net::IpAddr>> {
+        Ok(vec![
+            if host == "example.org" {
+                "1.1.1.1"
+            } else {
+                "127.0.0.1"
+            }
+            .parse()
+            .unwrap(),
+        ])
+    }
+    fn fetch(
+        &self,
+        url: &str,
+        addresses: &[std::net::IpAddr],
+        _: usize,
+        _: Instant,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        assert_eq!(addresses.len(), 1);
+        match url {
+            "https://example.org/" => Ok((br#"<link rel="icon" href="/icon.png">"#.to_vec(), None)),
+            "https://example.org/icon.png" => Ok((sample_icon(), None)),
+            _ => panic!("unexpected origin"),
+        }
+    }
+    fn dispatch(&self, _: &str, op: &str, args: &Value) -> Result<Value> {
+        assert_eq!(Path::new(string(&args["grant"], "path")), self.directory);
+        match op {
+            "system.resources.open" | "system.resources.menu" => {
+                self.opened.fetch_add(1, Ordering::AcqRel);
+                Ok(Value::Null)
+            }
+            "system.resources.list" => Ok(
+                json!({"items":[{"entryKey":"demo.md","displayName":"demo.md","kind":"file"}],"nextOffset":null}),
+            ),
+            "system.resources.icon" => Ok(json!({"pngBase64":STANDARD.encode(sample_icon())})),
+            _ => Err(UNAVAILABLE),
+        }
+    }
+}
+fn sample_icon() -> Vec<u8> {
+    let mut png = Cursor::new(vec![]);
+    image::RgbaImage::new(8, 16)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+#[cfg(windows)]
+fn resource_contract(api: &Broker, view: &Broker, native: &Native, p: &Binding) -> Result<()> {
+    let slot = json!({"slot":"folder"});
+    let entry = json!({"slot":"folder","entryKey":"demo.md"});
+    assert_eq!(
+        call(view, "system.resources.binding", slot.clone())["bound"],
+        false
+    );
+    assert_eq!(
+        call(view, "system.resources.select", slot.clone())["cancelled"],
+        false
+    );
+    let bound = call(view, "system.resources.binding", slot.clone());
+    assert_eq!(bound["bound"], true);
+    assert!(bound.get("path").is_none());
+    let options = json!({"slot":"folder","state":bound["state"],"hideWindowsShortcutFiles":true,"launchableOnly":false});
+    assert_eq!(
+        call(view, "system.resources.options", options.clone())["hideWindowsShortcutFiles"],
+        true
+    );
+    assert!(
+        view.invoke(
+            &Context::default(),
+            "system.resources.options",
+            Some(&raw(&options)?)
+        )
+        .error
+        .is_some()
+    );
+    assert_eq!(
+        call(view, "system.resources.list", slot.clone())["items"][0]["entryKey"],
+        "demo.md"
+    );
+    let icon = call(view, "system.resources.icon", entry.clone());
+    assert_eq!(call(view, "system.icons.normalize", icon.clone()), icon);
+    assert_eq!(
+        call(
+            view,
+            "system.links.icon",
+            json!({"uri":"https://example.org/private?query=redacted"})
+        ),
+        icon
+    );
+    assert!(
+        view.invoke(
+            &Context::default(),
+            "system.links.icon",
+            Some(&raw(&json!({"uri":"https://localhost/private"}))?)
+        )
+        .error
+        .is_some()
+    );
+    assert_eq!(native.opened.load(Ordering::Acquire), 0);
+    for action in ["system.resources.open", "system.resources.menu"] {
+        call(view, action, entry.clone());
+        assert!(
+            view.invoke(&Context::default(), action, Some(&raw(&entry)?))
+                .error
+                .is_some()
+        );
+        let rows = call(
+            api,
+            "platform.system.actions.list",
+            json!({"installationId":p.installation}),
+        );
+        let row = rows.as_array().unwrap().last().unwrap();
+        assert_eq!(row["state"], "accepted");
+        call(
+            api,
+            "platform.system.actions.observe",
+            json!({"installationId":p.installation,"requestIds":[row["requestId"]],"allowUnknown":false}),
+        );
+    }
+    assert_eq!(native.opened.load(Ordering::Acquire), 2);
+    call(view, "system.resources.clear", slot.clone());
+    assert_eq!(call(view, "system.resources.binding", slot)["bound"], false);
+    Ok(())
+}

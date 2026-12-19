@@ -153,7 +153,7 @@ pub(super) fn schema(db: &Connection, module: &str, key: &str) -> Result<Option<
     Ok(Some(normalize(v)?))
 }
 impl Root {
-    pub fn declare_records(&self, module: &str, raw: &[u8]) -> Result<()> {
+    pub(in crate::workspace) fn compile_records(module: &str, raw: &[u8]) -> Result<Map<Value>> {
         require(
             reeflat_contract::schema::plugin_key(module)
                 && !matches!(module, "platform" | "replication" | "knowledge")
@@ -210,6 +210,10 @@ impl Root {
             dependencies.remove(&key);
             ready.insert(key);
         }
+        Ok(plans)
+    }
+    pub fn declare_records(&self, module: &str, raw: &[u8]) -> Result<()> {
+        let plans = Self::compile_records(module, raw)?;
         let mut s = self.inner.lock().unwrap();
         s.check()?;
         let db = s.db[1].unchecked_transaction()?;

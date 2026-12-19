@@ -455,3 +455,43 @@ impl Session<'_> {
         }
     }
 }
+impl Session<'_> {
+    pub(in crate::workspace) fn extension_file(
+        &self,
+        name: &str,
+        change: Option<(&[u8], i64)>,
+    ) -> Result<Option<(String, i64, Vec<u8>)>> {
+        require(
+            self.module == "platform" && name.starts_with("extensions/"),
+            DENY,
+        )?;
+        let mut s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let logical = self.logical(&s, name)?;
+        let existing:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path=? AND deleted_at IS NULL",[&logical],|r|r.get(0)).optional()?;
+        let prior = existing
+            .as_ref()
+            .map(|key| self.file_version(&s, key, None))
+            .transpose()?;
+        let Some((bytes, expected)) = change else {
+            return prior
+                .map(|c| Ok((c.file.clone(), c.revision(), c.bytes(&s)?)))
+                .transpose();
+        };
+        require(
+            prior.as_ref().map_or(0, Control::revision) == expected,
+            CONFLICT,
+        )?;
+        if let Some(c) = prior
+            && c.bytes(&s)? == bytes
+        {
+            return Ok(Some((c.file.clone(), c.revision(), bytes.to_vec())));
+        }
+        let file = existing.unwrap_or(id()?);
+        let mut c=self.new_control(&s,&json!({"requestId":id()?,"fileId":file,"expectedRevision":expected,"fileExtension":name.rsplit('.').next(),"path":logical,"totalBytes":bytes.len()}))?;
+        c.content_hash = digest(bytes);
+        self.publish(&s, &c, bytes)?;
+        s.changed();
+        Ok(Some((file, c.revision(), bytes.to_vec())))
+    }
+}

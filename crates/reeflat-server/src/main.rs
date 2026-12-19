@@ -13,7 +13,7 @@ use axum::{
 };
 use reeflat_contract::{APP_VERSION, Fault, Receipt, Request as Command};
 use reeflat_core::Space;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -29,7 +29,7 @@ struct Hub {
     publisher: reeflat_core::replication::Publisher,
     objects: reeflat_core::blob::Objects,
     changes: broadcast::Sender<()>,
-    plugin: Option<PathBuf>,
+    directory: PathBuf,
 }
 
 async fn workbench(
@@ -48,21 +48,14 @@ async fn workbench(
     )
 }
 
-async fn extension(State(hub): State<Hub>) -> Result<Json<Value>, StatusCode> {
+async fn extension(
+    State(hub): State<Hub>,
+    packet: axum::body::Bytes,
+) -> Result<Json<Value>, StatusCode> {
     tokio::task::spawn_blocking(move || {
-        let folder = hub.plugin.ok_or(StatusCode::NOT_FOUND)?;
-        let space = hub
-            .space
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let code = space
-            .provisioned_plugin(&folder)
-            .map_err(|_| StatusCode::FORBIDDEN)?
-            .web;
-        let minutes = space
-            .plugin_summary()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        Ok(Json(json!({"code":code,"summary":minutes})))
+        reeflat_core::workspace::catalog::exchange(&hub.directory, "web", &packet)
+            .map(Json)
+            .map_err(|_| StatusCode::NOT_FOUND)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -116,7 +109,7 @@ async fn events(State(hub): State<Hub>) -> Sse<impl Stream<Item = Result<Event, 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-fn routes(space: Space, web: PathBuf, token: String) -> Router {
+fn routes(space: Space, directory: PathBuf, web: PathBuf, token: String) -> Router {
     let objects = space.objects().expect("object directory");
     let space = Arc::new(Mutex::new(space));
     let hub = Hub {
@@ -127,14 +120,17 @@ fn routes(space: Space, web: PathBuf, token: String) -> Router {
         objects,
         space,
         changes: broadcast::channel(16).0,
-        plugin: std::env::var_os("REEFLAT_PLUGIN").map(PathBuf::from),
+        directory,
     };
     let protected = Router::new()
         .route("/reading", post(execute))
         .route("/workbench", post(workbench))
-        .route("/extension", get(extension))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
+        .route(
+            "/extension",
+            post(extension).layer(DefaultBodyLimit::max(reeflat_contract::wire::FRAME)),
+        )
         .nest("/sync/0.0.1", sync::routes())
         .route_layer(middleware::from_fn_with_state(token, authorize))
         .with_state(hub);
@@ -173,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = std::env::var("REEFLAT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, routes(space, web, token)).await?;
+    axum::serve(listener, routes(space, directory, web, token)).await?;
     Ok(())
 }
 
@@ -184,6 +180,7 @@ mod tests {
         body::{Body, to_bytes},
         http::Request,
     };
+    use serde_json::json;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -194,7 +191,12 @@ mod tests {
             .edit("note", "title", "text", None, Some("entry".into()))
             .unwrap();
         let peer = space.head().unwrap().peer;
-        let api = routes(space, root.path().join("web"), "demo".into());
+        let api = routes(
+            space,
+            root.path().to_owned(),
+            root.path().join("web"),
+            "demo".into(),
+        );
         for attempt in 0..2 {
             let response = api
                 .clone()
@@ -238,6 +240,7 @@ mod tests {
         std::fs::write(web.join("index.html"), "entry").unwrap();
         let api = routes(
             Space::open(&root.path().join("db")).unwrap(),
+            root.path().join("db"),
             web,
             "demo".into(),
         );
@@ -254,7 +257,7 @@ mod tests {
             );
         }
         for request in [
-            Request::get("/api/extension"),
+            Request::post("/api/extension"),
             Request::get("/api/sync/0.0.1/head"),
             Request::get("/api/sync/0.0.1/cold"),
             Request::post("/api/sync/0.0.1/push"),
@@ -266,6 +269,16 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 401);
+        }
+        for (size, status) in [
+            (reeflat_contract::wire::FRAME, 404),
+            (reeflat_contract::wire::FRAME + 1, 413),
+        ] {
+            let packet = Request::post("/api/extension")
+                .header("authorization", "Bearer demo")
+                .body(Body::from(vec![b' '; size]))
+                .unwrap();
+            assert_eq!(api.clone().oneshot(packet).await.unwrap().status(), status);
         }
         let mut stream = api
             .clone()

@@ -197,7 +197,7 @@ pub type Current = Arc<dyn Fn(&Context) -> Result<(), Failure> + Send + Sync>;
 pub type Available = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
 pub type Permit = Arc<dyn Fn(&Descriptor) -> bool + Send + Sync>;
 pub type Call = Arc<dyn Fn(&Context, Option<&RawValue>) -> CallEffect + Send + Sync>;
-pub trait Session: Send + Sync {
+pub trait Session: Send + Sync + std::any::Any {
     fn current(&self) -> Result<(), Failure>;
     fn jobs_allowed(&self) -> bool;
     fn configuration_allowed(&self) -> bool;

@@ -1,0 +1,641 @@
+use super::*;
+use std::collections::VecDeque;
+mod jobs;
+type Slot = (String, i64);
+struct Watch {
+    id: String,
+    source: Arc<Binding>,
+    target: Arc<Binding>,
+    request: Value,
+    events: bool,
+    queue: VecDeque<Value>,
+    last: Value,
+    revision: u64,
+    sequence: i64,
+    closed: bool,
+}
+#[derive(Clone)]
+struct Subscription {
+    binding: Option<Arc<Binding>>,
+    entities: VecDeque<Value>,
+    waiting: Arc<Mutex<()>>,
+    transport: String,
+    request: Value,
+    last: Instant,
+    sequence: i64,
+    revision: u64,
+    value: Value,
+}
+#[derive(Default)]
+pub(super) struct Hub {
+    slots: BTreeMap<Slot, Watch>,
+    subscriptions: BTreeMap<String, Subscription>,
+    intervals: BTreeMap<(String, String), Instant>,
+    pub issues: BTreeMap<String, String>,
+    jobs: BTreeMap<String, i64>,
+}
+impl Hub {
+    pub fn revoke_external(&mut self) {
+        self.subscriptions.retain(|_, s| s.transport.is_empty())
+    }
+    pub fn reset(&mut self) {
+        self.slots.clear();
+        self.subscriptions.clear();
+        self.intervals.clear();
+        self.jobs.clear()
+    }
+    pub fn retire(&mut self, key: &str) {
+        self.slots
+            .retain(|_, w| w.source.key() != key && w.target.key() != key);
+        self.subscriptions
+            .retain(|_, s| s.binding.as_ref().is_none_or(|b| b.key() != key));
+        self.jobs.remove(key);
+        self.intervals.retain(|(k, _), _| k != key)
+    }
+    fn expire(&mut self, now: Instant) {
+        self.subscriptions
+            .retain(|_, s| now.duration_since(s.last) <= Duration::from_secs(120))
+    }
+}
+impl Host {
+    pub fn resources_in_use(&self) -> (usize, usize, usize, usize, usize) {
+        let views = self.views.lock().unwrap().len();
+        let h = self.hub.lock().unwrap();
+        (
+            views,
+            h.slots.len(),
+            h.subscriptions.len(),
+            h.jobs.len(),
+            h.intervals.len(),
+        )
+    }
+    pub(super) fn changed(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify_all()
+    }
+    pub(super) fn start_worker(self: &Arc<Self>) -> Result<()> {
+        let weak = Arc::downgrade(self);
+        *self.worker.lock().unwrap() = Some(
+            std::thread::Builder::new()
+                .name("plugin-jobs".into())
+                .spawn(move || {
+                    while let Some(host) = weak.upgrade() {
+                        if host.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if host.tick() {
+                            continue;
+                        }
+                        let guard = host.hub.lock().unwrap();
+                        let _wait = host.wake.wait_timeout(guard, Duration::from_millis(100));
+                    }
+                })?,
+        );
+        Ok(())
+    }
+    fn tick(self: &Arc<Self>) -> bool {
+        let _ = self.safety.lock().unwrap().timeout(Instant::now());
+        let revision = self.revision.load(Ordering::Acquire);
+        let next = {
+            let mut h = self.hub.lock().unwrap();
+            h.expire(Instant::now());
+            h.slots
+                .iter_mut()
+                .find(|(_, w)| {
+                    !w.source.service.as_ref().is_some_and(|s| s.busy())
+                        && (w.closed || !w.queue.is_empty() || !w.events && w.revision != revision)
+                })
+                .map(|(key, w)| {
+                    w.revision = revision;
+                    (
+                        key.clone(),
+                        w.id.clone(),
+                        w.source.clone(),
+                        w.target.clone(),
+                        w.request.clone(),
+                        w.closed,
+                        w.queue.pop_front(),
+                    )
+                })
+        };
+        if let Some((slot, id, source, target, request, closed, payload)) = next {
+            let mut context = Context::default();
+            context.read_only = true;
+            let actor = Caller {
+                binding: source.clone(),
+                stack: vec![source.key().into()],
+                callback: true,
+                view: None,
+            };
+            let event = payload.is_some();
+            let projection = if closed {
+                Ok(Value::Null)
+            } else if let Some(payload) = payload {
+                Ok(payload)
+            } else {
+                self.project(&source, &target, &request)
+            };
+            let message = {
+                let mut h = self.hub.lock().unwrap();
+                let Some(w) = h.slots.get_mut(&slot).filter(|w| w.id == id) else {
+                    return true;
+                };
+                if !source.live() || !target.live() || projection.is_err() {
+                    h.slots.remove(&slot);
+                    return true;
+                }
+                let value = projection.unwrap();
+                if !closed
+                    && !event
+                    && (w.last == value || self.revision.load(Ordering::Acquire) != revision)
+                {
+                    return true;
+                }
+                w.last = value.clone();
+                w.sequence += 1;
+                let seq = w.sequence;
+                if closed {
+                    h.slots.remove(&slot);
+                    json!({"subscriptionId":id,"sequence":seq,"kind":"closed","code":"plugin_event_overflow"})
+                } else {
+                    json!({"subscriptionId":id,"sequence":seq,"kind":if event{"event"}else{"changed"},"value":value})
+                }
+            };
+            if self
+                .guest(
+                    &context,
+                    actor,
+                    if closed { "notice" } else { "watch" },
+                    &slot.1.to_string(),
+                    &message,
+                )
+                .is_err()
+            {
+                let mut h = self.hub.lock().unwrap();
+                if h.slots.get(&slot).is_some_and(|w| w.id == id) {
+                    h.slots.remove(&slot);
+                }
+            }
+            return true;
+        }
+        self.run_due()
+    }
+    fn project(
+        &self,
+        source: &Arc<Binding>,
+        target: &Arc<Binding>,
+        request: &Value,
+    ) -> Result<Value> {
+        require(source.current() && target.current(), DENIED)?;
+        let mut ctx = Context::default();
+        ctx.read_only = true;
+        let actor = Caller {
+            binding: source.clone(),
+            stack: vec![source.key().into()],
+            callback: false,
+            view: None,
+        };
+        let mut args = request.clone();
+        let map = args.as_object_mut().ok_or(INVALID)?;
+        map.remove("slot");
+        map.remove("subscriptionId");
+        let effect = self
+            .scoped(actor)
+            .invoke(&ctx, "api.invoke", Some(&raw(&args)?));
+        let value = unpack(effect)?;
+        require(canonical(&value)?.len() <= 15872, LARGE)?;
+        require(source.current() && target.current(), DENIED)?;
+        Ok(value)
+    }
+    pub(super) fn watch(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        let actor = caller(ctx)?;
+        let source = &actor.binding;
+        require(canonical(v)?.len() <= 15872, LARGE)?;
+        if op == "api.event.publish" {
+            require(
+                shape(v, "apiContractKey operationKey value", "")
+                    && plugin_key(string(v, "apiContractKey")),
+                INVALID,
+            )?;
+            let o = source
+                .package
+                .operations
+                .get(string(v, "operationKey"))
+                .ok_or(DENIED)?;
+            require(
+                o.descriptor.watchable && o.descriptor.api_contract_key == v["apiContractKey"],
+                DENIED,
+            )?;
+            require(o.output.accepts(&v["value"]), INVALID)?;
+            require(canonical(&v["value"])?.len() <= 8192, LARGE)?;
+            let mut hub = self.hub.lock().unwrap();
+            for w in hub.slots.values_mut().filter(|w| {
+                w.events
+                    && !w.closed
+                    && Arc::ptr_eq(&w.target, source)
+                    && w.request["operationId"] == o.descriptor.operation_id
+            }) {
+                if w.queue.len() == 8 {
+                    w.closed = true;
+                    w.queue.clear()
+                } else {
+                    w.queue.push_back(v["value"].clone())
+                }
+            }
+            self.wake.notify_all();
+            return Ok(Value::Null);
+        }
+        let slot = v["slot"]
+            .as_i64()
+            .filter(|n| (0..16).contains(n))
+            .ok_or(INVALID)?;
+        let id = string(v, "subscriptionId");
+        require(is_id(id), INVALID)?;
+        let key = (source.installation.clone(), slot);
+        if matches!(op, "api.unwatch" | "api.watch.current") {
+            require(shape(v, "slot subscriptionId", ""), INVALID)?;
+            let mut h = self.hub.lock().unwrap();
+            let current = h.slots.get(&key).is_some_and(|w| {
+                w.id == id && !w.closed && w.target.live() && Arc::ptr_eq(&w.source, source)
+            });
+            if op == "api.unwatch" {
+                if h.slots.get(&key).is_some_and(|w| w.id == id) {
+                    h.slots.remove(&key);
+                }
+            } else {
+                require(current, UNAVAILABLE)?
+            }
+            return Ok(json!(true));
+        }
+        require(!actor.callback, DENIED)?;
+        require(
+            shape(
+                v,
+                "slot subscriptionId provider apiContractKey operationId input",
+                "",
+            ),
+            INVALID,
+        )?;
+        let target = self.binding(string(v, "provider"))?;
+        let operation = target
+            .package
+            .operations
+            .values()
+            .find(|o| o.descriptor.operation_id == v["operationId"])
+            .ok_or(DENIED)?;
+        require(
+            operation.descriptor.watchable
+                && operation.descriptor.api_contract_key == v["apiContractKey"]
+                && source.grant(&operation.descriptor),
+            DENIED,
+        )?;
+        let revision = self.revision.load(Ordering::Acquire);
+        let events = op == "api.event.watch";
+        let initial = if events {
+            Value::Null
+        } else {
+            self.project(source, &target, v)?
+        };
+        let mut h = self.hub.lock().unwrap();
+        require(h.slots.len() < 256, UNAVAILABLE)?;
+        require(!h.slots.contains_key(&key), CONFLICT)?;
+        require(source.live() && target.live(), DENIED)?;
+        h.slots.insert(
+            key,
+            Watch {
+                id: id.into(),
+                source: source.clone(),
+                target,
+                request: v.clone(),
+                events,
+                queue: VecDeque::new(),
+                last: initial.clone(),
+                revision,
+                sequence: 0,
+                closed: false,
+            },
+        );
+        Ok(json!({"value":initial}))
+    }
+    fn snapshot(&self, ctx: &Context, v: &Value) -> Result<(Option<Arc<Binding>>, Value)> {
+        if v["operationId"] == "platform.events.entities" {
+            require(
+                matches!(
+                    self.options.frontend.as_str(),
+                    "desktop" | "mobile" | "web" | "browser-desktop" | "browser-mobile"
+                ),
+                DENIED,
+            )?;
+            return Ok((None, json!([])));
+        }
+        let mut ctx = ctx.clone();
+        ctx.read_only = true;
+        let operation = string(v, "operationId");
+        let api = self.api();
+        let desc = api
+            .discover(&ctx)
+            .into_iter()
+            .find(|d| d.operation_id == operation && d.watchable && !d.api_contract_key.is_empty())
+            .ok_or(DENIED)?;
+        let b = self.binding(&desc.provider)?;
+        let result = unpack(api.invoke(&ctx, operation, Some(&raw(&v["input"])?)))?;
+        require(b.current(), DENIED)?;
+        require(canonical(&result)?.len() <= 15360, LARGE)?;
+        Ok((Some(b), result))
+    }
+    pub(super) fn events(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        if op == "platform.events.subscribe" {
+            require(
+                shape(v, "operationId input", "") && canonical(v)?.len() <= 15360,
+                INVALID,
+            )?;
+            let revision = self.revision.load(Ordering::Acquire);
+            let (binding, value) = self.snapshot(ctx, v)?;
+            let id = id()?;
+            let mut h = self.hub.lock().unwrap();
+            h.expire(Instant::now());
+            require(h.subscriptions.len() < 8, BUSY)?;
+            require(binding.as_ref().is_none_or(|b| b.live()), DENIED)?;
+            h.subscriptions.insert(
+                id.clone(),
+                Subscription {
+                    binding,
+                    entities: VecDeque::new(),
+                    waiting: Arc::default(),
+                    transport: ctx.transport.clone(),
+                    request: v.clone(),
+                    last: Instant::now(),
+                    sequence: 0,
+                    revision,
+                    value: value.clone(),
+                },
+            );
+            return Ok(json!({"subscriptionId":id,"sequence":0,"kind":"snapshot","value":value}));
+        }
+        let id = string(v, "subscriptionId");
+        require(is_id(id), INVALID)?;
+        if op == "platform.events.close" {
+            require(shape(v, "subscriptionId", ""), INVALID)?;
+            let mut h = self.hub.lock().unwrap();
+            require(
+                h.subscriptions
+                    .get(id)
+                    .is_none_or(|s| s.transport == ctx.transport),
+                DENIED,
+            )?;
+            h.subscriptions.remove(id);
+            self.wake.notify_all();
+            return Ok(json!(true));
+        }
+        require(shape(v, "subscriptionId afterSequence", "waitMs"), INVALID)?;
+        let wait = v
+            .get("waitMs")
+            .map_or(Some(10000), Value::as_u64)
+            .filter(|w| *w <= 10000)
+            .ok_or(INVALID)?;
+        let after = v["afterSequence"].as_i64().ok_or(INVALID)?;
+        let waiting = self
+            .hub
+            .lock()
+            .unwrap()
+            .subscriptions
+            .get(id)
+            .ok_or(MISSING)?
+            .waiting
+            .clone();
+        let _reading = waiting.try_lock().map_err(|_| CONFLICT)?;
+        let deadline = Instant::now() + Duration::from_millis(wait);
+        loop {
+            ctx.check_current().map_err(|_| Error("cancelled"))?;
+            let mut h = self.hub.lock().unwrap();
+            h.expire(Instant::now());
+            let s = h.subscriptions.get_mut(id).ok_or(MISSING)?;
+            require(
+                s.transport == ctx.transport && s.binding.as_ref().is_none_or(|b| b.live()),
+                DENIED,
+            )?;
+            require(
+                wait == 0 || s.binding.is_none() || self.options.frontend != "mobile",
+                UNAVAILABLE,
+            )?;
+            require((0..=s.sequence).contains(&after), CONFLICT)?;
+            s.last = Instant::now();
+            if s.binding.is_none() && after == s.sequence && !s.entities.is_empty() {
+                s.value = Value::Array(s.entities.drain(..s.entities.len().min(24)).collect());
+                s.sequence += 1
+            }
+            let revision = self.revision.load(Ordering::Acquire);
+            if s.binding.is_some() && s.revision != revision {
+                let previous = s.clone();
+                drop(h);
+                let (b, value) = match self.snapshot(ctx, &previous.request) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.hub.lock().unwrap().subscriptions.remove(id);
+                        return Err(e);
+                    }
+                };
+                require(
+                    b.zip(previous.binding)
+                        .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+                    DENIED,
+                )?;
+                let mut h = self.hub.lock().unwrap();
+                let s = h.subscriptions.get_mut(id).ok_or(MISSING)?;
+                if s.revision == previous.revision
+                    && revision == self.revision.load(Ordering::Acquire)
+                {
+                    s.revision = revision;
+                    if value != s.value {
+                        s.sequence += 1;
+                        s.value = value
+                    }
+                }
+                continue;
+            }
+            if s.sequence > after || Instant::now() >= deadline {
+                let changed = s.sequence > after;
+                return Ok(
+                    json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}}),
+                );
+            }
+            let _wait = self.wake.wait_timeout(
+                h,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
+    }
+}
+impl Host {
+    pub fn publish_entities(&self, changes: &[Value]) -> Result<()> {
+        for event in changes {
+            require(
+                shape(
+                    event,
+                    "kind spaceId domain type entityId revision queryVersion origin requestId serverSeq",
+                    "workspaceId",
+                ) && event["spaceId"] == self.space
+                    && matches!(string(event, "kind"), "query.changed" | "entity.changed")
+                    && event["revision"].is_u64()
+                    && event["serverSeq"].is_u64()
+                    && plugin_key(string(event, "domain")),
+                INVALID,
+            )?
+        }
+        let mut h = self.hub.lock().unwrap();
+        for sub in h.subscriptions.values_mut().filter(|s| s.binding.is_none()) {
+            let mut positions = BTreeMap::new();
+            let mut domains = BTreeMap::new();
+            let mut merged = VecDeque::<Value>::new();
+            for e in sub.entities.iter().chain(changes) {
+                let domain = string(e, "domain");
+                let key = (domain, string(e, "type"), string(e, "entityId"));
+                let last = domains.entry(domain).or_insert(e);
+                if number(e, "serverSeq") >= number(last, "serverSeq") {
+                    *last = e
+                }
+                let index = *positions.entry(key).or_insert(merged.len());
+                if index == merged.len() {
+                    merged.push_back(e.clone())
+                } else if number(e, "revision") >= number(&merged[index], "revision") {
+                    merged[index] = e.clone()
+                }
+            }
+            if merged.len() > 256 {
+                merged = domains
+                    .into_values()
+                    .map(|e| {
+                        let mut event = e.clone();
+                        event["kind"] = json!("query.changed");
+                        event["entityId"] = json!("");
+                        event["type"] = json!("");
+                        event.as_object_mut().unwrap().remove("workspaceId");
+                        event
+                    })
+                    .collect()
+            }
+            sub.entities = merged
+        }
+        drop(h);
+        self.changed();
+        Ok(())
+    }
+}
+#[cfg(test)]
+impl Host {
+    pub(super) fn verify_limits(
+        &self,
+        provider: &Arc<Binding>,
+        consumer: &Arc<Binding>,
+    ) -> Result<()> {
+        let mut hub = self.hub.lock().unwrap();
+        let clock = Instant::now();
+        for age in [119, 121] {
+            hub.subscriptions.insert(
+                age.to_string(),
+                Subscription {
+                    binding: None,
+                    entities: VecDeque::new(),
+                    waiting: Arc::default(),
+                    transport: String::new(),
+                    request: Value::Null,
+                    last: clock - Duration::from_secs(age),
+                    sequence: 0,
+                    revision: 0,
+                    value: Value::Null,
+                },
+            );
+        }
+        hub.expire(clock);
+        assert!(hub.subscriptions.contains_key("119") && !hub.subscriptions.contains_key("121"));
+        hub.subscriptions.clear();
+        for k in 0..255 {
+            let slot = (format!("{k}"), k % 16);
+            hub.slots.insert(
+                slot,
+                Watch {
+                    id: id()?,
+                    source: consumer.clone(),
+                    target: provider.clone(),
+                    request: Value::Null,
+                    events: true,
+                    queue: VecDeque::new(),
+                    last: Value::Null,
+                    revision: 0,
+                    sequence: 0,
+                    closed: false,
+                },
+            );
+        }
+        drop(hub);
+        let scoped = |binding: &Arc<Binding>| {
+            self.scoped(Caller {
+                binding: binding.clone(),
+                stack: vec![binding.key().into()],
+                callback: false,
+                view: None,
+            })
+        };
+        let request = |slot: i64| json!({"provider":"provider","apiContractKey":"sample","operationId":"provider/read","slot":slot,"input":null,"subscriptionId":id().unwrap()});
+        let invoke = |op: &str, v: &Value| {
+            scoped(consumer)
+                .invoke(&Context::default(), op, Some(&raw(v).unwrap()))
+                .error
+                .map(|e| e.code().to_string())
+        };
+        let last = request(15);
+        for index in [-1, 16] {
+            assert_eq!(
+                invoke("api.event.watch", &request(index)).as_deref(),
+                Some("invalid_argument")
+            )
+        }
+        assert_eq!(invoke("api.event.watch", &last), None);
+        assert_eq!(self.resources_in_use().1, 256);
+        assert_eq!(
+            invoke("api.event.watch", &request(0)).as_deref(),
+            Some("capability_unavailable")
+        );
+        assert_eq!(
+            invoke(
+                "api.unwatch",
+                &json!({"slot":15,"subscriptionId":last["subscriptionId"]})
+            ),
+            None
+        );
+        self.hub.lock().unwrap().slots.clear();
+        for n in [8192, 8193] {
+            let args =
+                json!({"apiContractKey":"sample","operationKey":"read","value":"a".repeat(n-2)});
+            let result = scoped(provider).invoke(
+                &Context::default(),
+                "api.event.publish",
+                Some(&raw(&args)?),
+            );
+            assert_eq!(result.error.is_some(), n > 8192)
+        }
+        let handle_id = id()?;
+        let waits = [-1, 0, 10000, 10001].map(|wait| {
+            self.events(
+                &Context::default(),
+                "platform.events.next",
+                &json!({"subscriptionId":handle_id,"afterSequence":0,"waitMs":wait}),
+            )
+            .unwrap_err()
+            .0
+        });
+        println!("WAIT {}", json!(waits));
+        assert_eq!(
+            waits,
+            [
+                "invalid_argument",
+                "not_found",
+                "not_found",
+                "invalid_argument"
+            ]
+        );
+        Ok(())
+    }
+}

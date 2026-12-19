@@ -175,8 +175,12 @@ fn create_workbench() -> windows::core::Result<HWND> {
     }
 }
 
-use nsh_engine::{HostCall, Policy, parse_capabilities};
-use nsh_platform_windows::{AssetBase, Limits};
+use nsh_engine::HostCall;
+#[cfg(feature = "adapter-proof")]
+use nsh_engine::{Policy, parse_capabilities};
+use nsh_platform_windows::AssetBase;
+#[cfg(feature = "adapter-proof")]
+use nsh_platform_windows::Limits;
 use serde_json::{Map, Value};
 use std::{
     rc::Rc,
@@ -335,6 +339,7 @@ impl Host {
     }
 
     fn release(&mut self) {
+        reeflat_core::workspace::catalog::suspend(&self.directory, "desktop");
         self.guest = None;
         self.view = None;
         self.ready.store(false, Ordering::Release);
@@ -458,59 +463,23 @@ impl Host {
             return self.attach(
                 call,
                 include_str!("../../ui/dist/guest/bundle.js").to_owned(),
-                true,
             );
         }
-        let Some(folder) = std::env::var_os("REEFLAT_PLUGIN") else {
-            call.reject("Unavailable");
-            return Ok(());
-        };
-        let plugin = {
-            let space = self.space.lock()?;
-            let approval = call
-                .data()
-                .get("fingerprint")
-                .and_then(Value::as_str)
-                .map(Approval::Confirm)
-                .unwrap_or(Approval::Check);
-            match space.plugin(std::path::Path::new(&folder), approval) {
-                Ok(Package::Trusted(plugin)) => {
-                    let _ = space.record_event(Event::Approved, self.account);
-                    println!("guest trusted");
-                    plugin
-                }
-                Ok(Package::Pending(fingerprint)) => {
-                    let _ = space.record_event(Event::ApprovalRequired, self.account);
-                    call.resolve(serde_json::json!({"fingerprint":fingerprint}));
-                    return Ok(());
-                }
-                Err(_) if self.safe => {
-                    let _ = space.record_event(Event::ThirdPartyBlocked, self.account);
-                    println!("safe mode blocked guest");
-                    call.resolve("安全模式已停用第三方插件".into());
-                    return Ok(());
-                }
-                Err(_) => {
-                    let _ = space.record_event(Event::InvalidSignature, self.account);
-                    call.reject("Invalid signature");
-                    return Ok(());
-                }
-            }
-        };
-        self.attach(call, plugin.native, false)
+        let packet = call.data().as_str().ok_or("Expected a request frame")?;
+        match reeflat_core::workspace::catalog::exchange(
+            &self.directory,
+            "desktop",
+            packet.as_bytes(),
+        ) {
+            Ok(reply) => call.resolve(reply.to_string().into()),
+            Err(error) => call.reject(error.0),
+        }
+        Ok(())
     }
 
-    fn attach(
-        &mut self,
-        call: HostCall,
-        source: String,
-        specimen: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let caps = parse_capabilities(if specimen {
-            r#"{"host":["result"]}"#
-        } else {
-            r#"{"host":["reading","result"]}"#
-        })?;
+    #[cfg(feature = "adapter-proof")]
+    fn attach(&mut self, call: HostCall, source: String) -> Result<(), Box<dyn std::error::Error>> {
+        let caps = parse_capabilities(r#"{"host":["result"]}"#)?;
         let bundle = Bundle::source(source).with_policy(Policy {
             harden: true,
             declared: Some(caps.clone()),
@@ -533,21 +502,7 @@ impl Host {
                 ..Default::default()
             },
         )?;
-        let summary = self.space.lock().unwrap().plugin_summary();
-        let used = AtomicBool::new(false);
-        view.host().handle("reading", move |request| {
-            if specimen
-                || request.data().as_str() != Some("summary")
-                || used.swap(true, Ordering::AcqRel)
-            {
-                println!("guest denied");
-                request.reject("Denied");
-            } else if let Ok(total) = summary {
-                request.resolve(total.into())
-            } else {
-                request.reject("Unavailable")
-            }
-        });
+
         let reply = Arc::new(Mutex::new(Some(call)));
         let receipt = reply.clone();
         view.host().handle("result", move |result| {
