@@ -1,0 +1,457 @@
+use super::*;
+use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
+mod vault;
+use vault::*;
+mod display;
+use display::*;
+mod operations;
+mod proof;
+#[cfg(test)]
+mod tests;
+type AccountResult<T> = std::result::Result<T, Failure>;
+const AUTH: Failure = Failure::Account("authentication_required");
+const ENTITLEMENT: Failure = Failure::Account("entitlement_required");
+const OFFLINE: Failure = Failure::Account("capability_unavailable");
+const PROTOCOL: Failure = Failure::Account("account_protocol_error");
+const STALE: Failure = Failure::Account("conflict");
+const UNCERTAIN: Failure = Failure::Account("unknown");
+const ORIGIN: &str = "https://api.reeflat.cn";
+fn invalid() -> Failure {
+    Failure::Cause("invalid_argument".into())
+}
+fn validate(valid: bool) -> AccountResult<()> {
+    if valid { Ok(()) } else { Err(PROTOCOL) }
+}
+fn api_error(code: &str, status: u16) -> Failure {
+    Failure::Api {
+        code: code.into(),
+        status,
+        unknown: false,
+    }
+}
+pub struct AccountRequest<'a> {
+    pub path: &'a str,
+    pub access: &'a str,
+    pub installation: Option<&'a str>,
+    pub body: Option<&'a [u8]>,
+    pub timeout: Duration,
+}
+pub struct AccountResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub retry_after: Option<u32>,
+}
+pub trait AccountTransport: Send + Sync {
+    fn send(&self, request: AccountRequest<'_>) -> std::io::Result<AccountResponse>;
+}
+pub fn sync_account_required(operation: &str) -> bool {
+    operation
+        .strip_prefix("platform.sync.")
+        .is_some_and(|name| {
+            !name.starts_with("relay.")
+                && !matches!(
+                    name,
+                    "maintenance.read"
+                        | "maintenance.change"
+                        | "status.read"
+                        | "connection.read"
+                        | "connection.pause"
+                        | "connection.check"
+                        | "identity.read"
+                        | "conflicts.list"
+                        | "conflicts.version"
+                        | "conflicts.outcome"
+                )
+        })
+}
+#[derive(Clone)]
+pub struct SyncAccess {
+    pub account_id: String,
+    valid: Arc<AtomicBool>,
+    expires: Option<i64>,
+}
+impl SyncAccess {
+    pub fn current(&self) -> bool {
+        self.valid.load(Ordering::Acquire) && self.expires.is_none_or(|at| now() < at)
+    }
+}
+struct Browser {
+    secret: String,
+    code: String,
+    expires: i64,
+    revision: String,
+    manage: bool,
+}
+struct Limit {
+    ticket: String,
+    status: Value,
+    revision: String,
+    unclaimed: bool,
+    request: String,
+}
+#[derive(Default)]
+struct State {
+    browser: Option<Browser>,
+    limit: Option<Limit>,
+    history: Option<KeyHistory>,
+    unknown: Option<Instant>,
+    attempt: Option<Instant>,
+    success: Option<Instant>,
+}
+struct Client {
+    transport: Arc<dyn AccountTransport>,
+    vault: Vault,
+    state: Mutex<State>,
+}
+pub(super) struct Accounts {
+    client: Option<Client>,
+    access: Mutex<Option<SyncAccess>>,
+}
+impl Host {
+    pub(super) fn sync_guard(&self, operation: &str) -> AccountResult<Option<broker::Current>> {
+        if !sync_account_required(operation) {
+            return Ok(None);
+        }
+        let access = self.sync_access()?;
+        Ok(Some(Arc::new(move |_| {
+            if access.current() { Ok(()) } else { Err(AUTH) }
+        })))
+    }
+    pub fn sync_access(&self) -> AccountResult<SyncAccess> {
+        checked(!self.closed.load(Ordering::Acquire))?;
+        let client = self.accounts.client.as_ref().ok_or(OFFLINE)?;
+        let stored = client
+            .session()
+            .inspect_err(|_| self.accounts.invalidate())?;
+        let session = &stored.value;
+        if session.is_null() {
+            self.accounts.invalidate();
+            return Err(AUTH);
+        }
+        let access = self.accounts.access.lock().unwrap();
+        let current = access.as_ref().ok_or(AUTH)?;
+        if session["account"]["accountId"] != current.account_id {
+            return Err(AUTH);
+        }
+        if !current.current() || !entitled(session) {
+            return Err(ENTITLEMENT);
+        }
+        Ok(current.clone())
+    }
+}
+impl Accounts {
+    pub(super) fn new(
+        root: &Arc<Root>,
+        options: &Options,
+        transport: Option<Arc<dyn AccountTransport>>,
+    ) -> Self {
+        let client = transport.and_then(|transport| {
+            Vault::new(root, options).ok().map(|vault| Client {
+                transport,
+                vault,
+                state: Mutex::default(),
+            })
+        });
+        let accounts = Self {
+            client,
+            access: Mutex::default(),
+        };
+        if let Some(c) = &accounts.client
+            && let Ok(s) = c.session()
+        {
+            accounts.update(&s.value)
+        }
+        accounts
+    }
+    pub(super) fn invalidate(&self) {
+        self.update(&Value::Null)
+    }
+    fn update(&self, session: &Value) {
+        let mut access = self.access.lock().unwrap();
+        let id = string(&session["account"], "accountId");
+        let allowed = entitled(session);
+        let expires = expiry(session);
+        if access
+            .as_ref()
+            .is_some_and(|a| a.account_id == id && a.current() == allowed && a.expires == expires)
+        {
+            return;
+        }
+        if let Some(old) = access.take() {
+            old.valid.store(false, Ordering::Release)
+        }
+        if !id.is_empty() {
+            *access = Some(SyncAccess {
+                account_id: id.into(),
+                valid: Arc::new(AtomicBool::new(allowed)),
+                expires,
+            })
+        }
+    }
+    pub(super) fn invoke(&self, h: &Host, ctx: &Context, op: &str, bytes: &[u8]) -> CallEffect {
+        let mut detail = None;
+        let mut run = || -> AccountResult<Value> {
+            let keys = match op {
+                "login" | "register" => "email password",
+                "portal" | "browser.start" | "wechat.start" => "action language",
+                "code.send" => "action recipient",
+                "code.verify" => "action recipient code password",
+                "browser.poll" => "code",
+                "login.replace" | "workspace-device.revoke" => "deviceId",
+                "installation.release" => "installationId",
+                "identity.unlink" => "identityId",
+                "profile.update" => "displayName expectedDisplayName",
+                "entitlement.redeem" => "accountId code",
+                "proof" | "proof.status" => "requestId",
+                _ => "",
+            };
+            if bytes.len() > 8192 {
+                return Err(invalid());
+            }
+            let mut input = wire::decode_value(bytes).map_err(|_| invalid())?;
+            if !shape(&input, &format!("context {keys}"), "")
+                || !input
+                    .as_object()
+                    .is_some_and(|o| o.values().all(Value::is_string))
+                || keys == "requestId" && !is_id(string(&input, "requestId"))
+            {
+                return Err(invalid());
+            }
+            let docker = h.options.backend == "docker";
+            if docker
+                && matches!(
+                    op,
+                    "identity.unlink" | "installation.release" | "workspace-device.revoke"
+                )
+                || op == "entitlement.redeem"
+                    && !ctx.transport.is_empty()
+                    && !(docker
+                        && ctx.transport == "http"
+                        && matches!(
+                            h.options.frontend.as_str(),
+                            "browser-desktop" | "browser-mobile"
+                        ))
+            {
+                return Err(fault(DENIED));
+            }
+            if input["context"] != h.context {
+                return Err(STALE);
+            }
+            input.as_object_mut().unwrap().remove("context");
+            let Some(c) = &self.client else {
+                return match op {
+                    "status" => Ok(status(&Value::Null, false)),
+                    "login.limit.status" => Ok(Value::Null),
+                    _ => Err(OFFLINE),
+                };
+            };
+            let mut state = c.state.lock().unwrap();
+            ctx.check_current()?;
+            checked(!h.closed.load(Ordering::Acquire))?;
+            let mut flow = Flow {
+                h,
+                c,
+                ctx,
+                detail: &mut detail,
+                state: &mut state,
+                stored: Stored::default(),
+            };
+            flow.call(op, input)
+        };
+        match run() {
+            Ok(result) => CallEffect::result(&result),
+            Err(e) => {
+                let mut effect = CallEffect::failure(e);
+                effect.value = detail.and_then(|v| raw(&v).ok());
+                effect
+            }
+        }
+    }
+}
+struct Flow<'a> {
+    h: &'a Host,
+    c: &'a Client,
+    ctx: &'a Context,
+    detail: &'a mut Option<Value>,
+    state: &'a mut State,
+    stored: Stored,
+}
+impl Client {
+    fn session(&self) -> AccountResult<Stored> {
+        let mut s = self.vault.load(SESSION, "").map_err(|_| OFFLINE)?;
+        if !s.value.is_null() {
+            validate(s.value["account"].is_object())?;
+            let mut profile = s.value["account"].take();
+            let id = profile["id"].take();
+            let email = profile["email"].take();
+            let map = profile.as_object_mut().ok_or(PROTOCOL)?;
+            map.remove("id");
+            map.remove("email");
+            profile["accountId"] = id;
+            profile["emailLabel"] = email;
+            s.value["account"] = profile;
+            s.value = session(s.value, None)?;
+        }
+        Ok(s)
+    }
+}
+impl Flow<'_> {
+    fn save(&mut self, session: Value) -> AccountResult<Value> {
+        let mut secret = session.clone();
+        if !secret.is_null() {
+            let profile = &mut secret["account"];
+            let map = profile.as_object_mut().ok_or(PROTOCOL)?;
+            let id = map.remove("accountId").ok_or(PROTOCOL)?;
+            let email = map.remove("emailLabel").ok_or(PROTOCOL)?;
+            map.insert("id".into(), id);
+            map.insert("email".into(), email);
+        }
+        self.ctx.check_current()?;
+        checked(!self.h.closed.load(Ordering::Acquire))?;
+        self.stored = self
+            .c
+            .vault
+            .save(SESSION, "", &self.stored, secret, None)
+            .map_err(|_| {
+                self.h.accounts.invalidate();
+                UNCERTAIN
+            })?;
+        self.stored.value = session;
+        self.h.accounts.update(&self.stored.value);
+        Ok(status(&self.stored.value, true))
+    }
+    fn request(
+        &mut self,
+        path: &str,
+        body: Option<Value>,
+        authorized: bool,
+    ) -> AccountResult<Value> {
+        let access = if authorized {
+            let token = string(&self.stored.value, "accessToken");
+            if token.is_empty() {
+                return Err(AUTH);
+            }
+            token
+        } else {
+            ""
+        };
+        let header = matches!(
+            path,
+            "login/methods"
+                | "login"
+                | "register"
+                | "login/verify"
+                | "browser/poll"
+                | "login/replace"
+                | "login/claim"
+                | "account/identities/unlink"
+                | "account/installations/release"
+                | "account/workspace-devices/revoke"
+        );
+        self.ctx.check_current()?;
+        checked(!self.h.closed.load(Ordering::Acquire))?;
+        let encoded = if matches!(path, "logout" | "revoke") {
+            Some(vec![])
+        } else {
+            body.as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(|_| PROTOCOL)?
+        };
+        let write = encoded.is_some();
+        let failed = if write { UNCERTAIN } else { PROTOCOL };
+        if encoded.as_ref().is_some_and(|v| v.len() > 32768) {
+            return Err(PROTOCOL);
+        }
+        let AccountResponse {
+            status: code,
+            bytes,
+            retry_after,
+        } = self
+            .c
+            .transport
+            .send(AccountRequest {
+                path: &format!("/api/reeflat/{path}"),
+                access,
+                installation: header.then_some(&self.c.vault.header),
+                body: encoded.as_deref(),
+                timeout: Duration::from_secs(if path == "entitlement-key" { 3 } else { 30 }),
+            })
+            .map_err(|_| if write { UNCERTAIN } else { OFFLINE })?;
+        if self.ctx.check_current().is_err() || self.h.closed.load(Ordering::Acquire) {
+            return Err(if write { UNCERTAIN } else { fault(DENIED) });
+        }
+        if path == "login/claim" && matches!(code, 404 | 405) {
+            return Ok(json!({"claimed":true}));
+        }
+        if bytes.is_empty() || bytes.len() > 1 << 20 {
+            return Err(failed);
+        }
+        let response = wire::decode_value(&bytes).ok().filter(Value::is_object);
+        if !(200..300).contains(&code) {
+            let v = response.unwrap_or(Value::Null);
+            let error = string(&v, "error");
+            if code == 409 && error == "device_limit_reached" {
+                self.state.limit = Some(
+                    limit(&v, &self.stored.revision, path == "login/claim")
+                        .map_err(|_| failed.clone())?,
+                );
+                self.h.accounts.invalidate();
+                self.state.browser = None;
+                return Err(Failure::DeviceLimit);
+            }
+            if write
+                && (code >= 500 || code == 408 || code < 400)
+                && !(code == 503
+                    && path == "redemption/redeem"
+                    && matches!(error, "account_service_unavailable" | "redemption_disabled"))
+            {
+                return Err(UNCERTAIN);
+            }
+            if path == "redemption/redeem"
+                && code == 429
+                && error == "redemption_rate_limited"
+                && shape(&v, "error", "")
+                && let Some(seconds @ 1..=86400) = retry_after
+            {
+                *self.detail = Some(json!({"retryAfter":seconds}));
+            }
+            if code == 401
+                && matches!(
+                    error,
+                    "invalid_credentials" | "invalid_password" | "account_code_invalid"
+                )
+            {
+                return Err(api_error(error, code));
+            }
+            if code == 401 {
+                return Err(AUTH);
+            }
+            return Err(api_error(
+                if shape(&v, "error", "") {
+                    error
+                } else {
+                    "request_failed"
+                },
+                code,
+            ));
+        }
+        if bytes.len() > 32768
+            && matches!(
+                path,
+                "login"
+                    | "register"
+                    | "login/verify"
+                    | "login/replace"
+                    | "token/refresh"
+                    | "browser/poll"
+            )
+            || path == "entitlement-key" && bytes.len() > 65536
+        {
+            return Err(failed);
+        }
+        response.ok_or(failed)
+    }
+}

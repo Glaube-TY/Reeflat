@@ -1,0 +1,765 @@
+use super::*;
+use crate::workspace::{records::Authority, tests::create};
+use ed25519_dalek::{Signer, SigningKey};
+use std::collections::VecDeque;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+const DEVICE: &str = "01812345-0000-7000-8000-000000000001";
+const SPACE: &str = "01812345-0000-7000-8000-000000000002";
+const KEY: &str = "edge@+._:-1";
+fn date(at: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(at)
+        .unwrap()
+        .format(&Rfc3339)
+        .unwrap()
+}
+fn key(name: &str, material: &[u8]) -> Value {
+    json!({"keyId":name,"algorithm":"Ed25519","purpose":"account-entitlement","status":"active","generation":2,"publicKey":B64.encode(material)})
+}
+fn signer() -> SigningKey {
+    SigningKey::from_bytes(&[17; 32])
+}
+fn ring(name: &str) -> Value {
+    json!({"minGeneration":2,"keys":[key(name,signer().verifying_key().as_bytes())]})
+}
+fn claims(binding: &AccountBinding, at: i64) -> Value {
+    json!({"proofVersion":1,"keyId":KEY,"issuer":"api.reeflat.cn","accountId":binding.account_id,"deviceId":binding.device_id,"dataSpaceId":binding.data_space_id,"entitlementId":"grant+A","issuedAt":at,"capability":SYNC_CAPABILITY})
+}
+fn sign(v: &Value) -> String {
+    let bytes = encode(v).unwrap();
+    format!(
+        "{}.{}",
+        B64.encode(&bytes),
+        B64.encode(signer().sign(&bytes).to_bytes())
+    )
+}
+#[test]
+fn go_vectors() {
+    let mut results = json!({});
+    let mut history = KeyHistory::default();
+    history
+        .rotate(serde_json::from_value(ring(KEY)).unwrap())
+        .unwrap();
+    let binding = AccountBinding {
+        account_id: "a+b".into(),
+        device_id: DEVICE.into(),
+        data_space_id: SPACE.into(),
+    };
+    for (label, field, value, expected) in [
+        ("independent", "entitlementId", json!("grant+A"), true),
+        ("permanent", "issuedAt", json!(1), true),
+        ("30s", "issuedAt", json!(100030), true),
+        ("31s", "issuedAt", json!(100031), false),
+        ("negative", "issuedAt", json!(-1), false),
+        ("upper", "issuedAt", json!(253402300800_i64), false),
+        ("wrongIssuer", "issuer", json!("wrong"), false),
+        ("wrongAccount", "accountId", json!("other"), false),
+        ("wrongDevice", "deviceId", json!("other"), false),
+        ("wrongSpace", "dataSpaceId", json!("other"), false),
+        ("badId", "entitlementId", json!("!"), false),
+        ("256", "entitlementId", json!("x".repeat(256)), true),
+        ("257", "entitlementId", json!("x".repeat(257)), false),
+        ("extra", "expiresAt", Value::Null, false),
+        ("version", "proofVersion", json!(2), false),
+        ("capability", "capability", json!("other"), false),
+        ("kid", "keyId", json!("other"), false),
+    ] {
+        let mut v = claims(&binding, 100000);
+        v[field] = value;
+        let ok = history.verify(&sign(&v), &binding, 100000).is_ok();
+        assert_eq!(ok, expected, "{label}");
+        results[label] = json!(ok)
+    }
+    let mut cache = KeyHistory::default();
+    let rows = |start: i32, count: i32| {
+        (start..start + count)
+            .map(|n| {
+                let name = format!("key-{n}");
+                key(&name, &Sha256::digest(name.as_bytes()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut put = |label: &str, minimum: u32, keys: Vec<Value>, expected: bool| {
+        let ok = cache
+            .rotate(serde_json::from_value(json!({"minGeneration":minimum,"keys":keys})).unwrap())
+            .is_ok();
+        assert_eq!(ok, expected, "{label}");
+        results[label] = json!(ok)
+    };
+    put("33", 2, rows(0, 33), false);
+    put("32", 2, rows(0, 32), true);
+    put("rollback", 1, rows(0, 2), false);
+    let mut renamed = rows(0, 1);
+    renamed[0]["keyId"] = json!("new");
+    put("rename", 2, renamed, false);
+    let mut revoked = rows(0, 2);
+    revoked[0]["status"] = json!("revoked");
+    put("revoke", 2, revoked, true);
+    put("revive", 2, rows(0, 2), false);
+    for n in (32..1024).step_by(32) {
+        put("1024", 2, rows(n, 32), true)
+    }
+    put("1025", 2, rows(1024, 1), false);
+    assert_eq!(json!(cache)["seen"].as_object().unwrap().len(), 1024);
+    let mut bad = json!(cache);
+    bad["seen"]["key-0"]["publicKey"] = json!("bad");
+    assert!(
+        serde_json::from_value::<KeyHistory>(bad)
+            .unwrap()
+            .validate(None)
+            .is_err()
+    );
+    println!("VECTORS {results}")
+}
+#[derive(Default)]
+struct Service {
+    replies: Mutex<VecDeque<(String, u16, Value)>>,
+    requests: Mutex<Vec<String>>,
+}
+impl Service {
+    fn reply(&self, path: &str, status: u16, value: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back((format!("/api/reeflat/{path}"), status, value))
+    }
+    fn ok(&self, path: &str, value: Value) {
+        self.reply(path, 200, value)
+    }
+}
+impl AccountTransport for Service {
+    fn send(&self, r: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
+        let (path, status, reply) = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected {}", r.path));
+        assert_eq!(r.path, path);
+        if let Some(header) = r.installation {
+            let v = wire::decode_value(&B64.decode(header).unwrap()).unwrap();
+            assert_eq!(B64.decode(string(&v, "key")).unwrap().len(), 32)
+        }
+        if path.ends_with("/login/replace") {
+            let input = wire::decode_value(r.body.unwrap()).unwrap();
+            assert!(is_id(string(&input, "requestId")));
+            self.requests
+                .lock()
+                .unwrap()
+                .push(string(&input, "requestId").into());
+        }
+        if path.ends_with("/account")
+            || path.ends_with("/devices")
+            || path.ends_with("/entitlements")
+        {
+            assert!(!r.access.is_empty())
+        }
+        if status == 0 {
+            return Err(std::io::ErrorKind::NotConnected.into());
+        }
+        Ok(AccountResponse {
+            status,
+            bytes: encode(&reply).unwrap(),
+            retry_after: Some(20),
+        })
+    }
+}
+fn start(root: Root, settings: &Path, service: Arc<Service>) -> Result<Arc<Host>> {
+    fs::create_dir_all(settings)?;
+    Host::with_account(
+        Arc::new(root),
+        Options {
+            settings: settings.into(),
+            installation: DEVICE.into(),
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+        Some(service),
+    )
+}
+fn invoke(h: &Host, name: &str, mut input: Value) -> AccountResult<Value> {
+    input["context"] = json!(h.context);
+    let effect = h.api().invoke(
+        &Context::default(),
+        &format!("platform.account.{name}"),
+        Some(&raw(&input).unwrap()),
+    );
+    if let Some(e) = effect.error {
+        return Err(e);
+    }
+    let v = unpack(effect).unwrap();
+    for secret in [
+        "accessToken",
+        "refreshToken",
+        "deviceCode",
+        "ticket",
+        "credential",
+        "fixture-bearer",
+    ] {
+        assert!(!v.to_string().contains(secret))
+    }
+    Ok(v)
+}
+fn call(h: &Host, op: &str, v: Value) -> Value {
+    invoke(h, op, v).unwrap_or_else(|e| panic!("{op}: {e:?}"))
+}
+fn info() -> Value {
+    json!({"account":{"accountId":SPACE,"emailLabel":"","membership":"permanent","membershipState":"permanent","expiresAt":null},"entitlements":[SYNC_CAPABILITY,"officialCloudHub"],"redemptionAvailable":true})
+}
+fn login() -> Value {
+    let mut v = info();
+    v["accessToken"] = json!("fixture-bearer");
+    v["refreshToken"] = json!("fixture-refresh");
+    v["accessExpiresAt"] = json!(date(now() + 1000));
+    v["refreshExpiresAt"] = json!(date(now() + 2000));
+    v
+}
+fn credentials() -> Value {
+    json!({"email":"demo","password":"fixture"})
+}
+fn login_limit() -> Value {
+    json!({"error":"device_limit_reached","ticket":"fixture","devices":[{"id":B64.encode([3;32]),"displayName":"Device","platform":"windows","lastSeenAt":date(now())}],"limit":1})
+}
+fn proof_reply(h: &Host, kid: &str) -> Value {
+    let issued = now();
+    let mut v = claims(&proof::binding(h, SPACE), issued);
+    v["keyId"] = json!(kid);
+    json!({"token":sign(&v),"capability":SYNC_CAPABILITY,"issuedAt":date(issued)})
+}
+fn bind(service: &Service) {
+    service.ok("account", info());
+    service.ok("devices", json!({"bound":true}))
+}
+#[test]
+fn broker_account_lifecycle() -> Result<()> {
+    let (parent, _secrets, root) = create()?;
+    let s = Arc::new(Service::default());
+    let h = start(root, &parent.path().join("settings"), s.clone())?;
+    let descriptors = h
+        .api()
+        .discover(&Context::default())
+        .into_iter()
+        .filter(|d| d.operation_id.starts_with("platform.account."))
+        .map(|d| (d.operation_id.clone(), d))
+        .collect::<BTreeMap<_, _>>();
+    println!("DESCRIPTORS {}", json!(descriptors));
+    assert_eq!(descriptors.len(), 27);
+    let mut visited = BTreeSet::new();
+    let mut run = |name: &'static str, input| {
+        visited.insert(name);
+        call(&h, name, input)
+    };
+    assert_eq!(run("status", json!({}))["signedIn"], false);
+    assert_eq!(
+        run("portal", json!({"action":"forgot","language":"zh"}))["state"],
+        "client-required"
+    );
+    s.ok("login/methods",json!({"identities":[],"summary":null,"linked":null,"actions":{"passwordSignIn":true,"emailCodeSignIn":true,"register":true,"recover":false,"phoneSignIn":false,"wechatSignIn":false}}));
+    assert_eq!(run("methods", json!({}))["email"], true);
+    s.ok("login/code", json!({"retryAfter":20}));
+    run(
+        "code.send",
+        json!({"action":"email-login","recipient":"demo"}),
+    );
+    s.ok("login/verify", login());
+    run(
+        "code.verify",
+        json!({"action":"email-login","recipient":"demo","code":"012345","password":""}),
+    );
+    let lease = h.sync_access().unwrap();
+    let guard = h
+        .sync_guard("platform.sync.connection.resume")
+        .unwrap()
+        .unwrap();
+    guard(&Context::default()).unwrap();
+    s.ok("logout", json!({"revoked":true}));
+    run("logout", json!({}));
+    assert!(matches!(guard(&Context::default()), Err(AUTH)));
+    assert!(matches!(
+        h.sync_guard("platform.sync.connection.resume"),
+        Err(AUTH)
+    ));
+    assert!(h.sync_guard("data.update").unwrap().is_none());
+    assert!(!lease.current());
+    for wechat in [false, true] {
+        let state = "b".repeat(64);
+        let uri = if wechat {
+            format!(
+                "https://open.weixin.qq.com/connect/qrconnect?appid=wx0123456789abcdef&redirect_uri=https%3A%2F%2Fapi.reeflat.cn%2Fapi%2Freeflat%2Fbrowser%2Fwechat%2Fframe-callback&response_type=code&scope=snsapi_login&state={state}&login_type=jssdk&self_redirect=true#wechat_redirect"
+            )
+        } else {
+            format!("{ORIGIN}/api/reeflat/browser?launch={state}")
+        };
+        let code = json!({"code":"1234ABCD"});
+        s.ok(if wechat{"browser/wechat/start"}else{"browser/start"},json!({"uri":uri,"deviceCode":"a".repeat(64),"code":code["code"],"expiresAt":date(now()+120)}));
+        run(
+            if wechat {
+                "wechat.start"
+            } else {
+                "browser.start"
+            },
+            json!({"action":if wechat{"manage"}else{"signin"},"language":"zh"}),
+        );
+        assert!(matches!(
+            invoke(&h, "browser.poll", json!({"code":"00000000"})),
+            Err(STALE)
+        ));
+        s.ok("browser/poll", json!({"pending":true}));
+        assert_eq!(run("browser.poll", code.clone())["pending"], true);
+        s.ok(
+            "browser/poll",
+            if wechat {
+                json!({"bound":true})
+            } else {
+                login()
+            },
+        );
+        run("browser.poll", code);
+    }
+    s.ok("register", login());
+    run("register", credentials());
+    s.reply("login", 409, login_limit());
+    assert!(invoke(&h, "login", credentials()).is_err());
+    assert!(h.sync_access().is_err());
+    assert_eq!(run("login.limit.status", json!({}))["limit"], 1);
+    run("login.cancel", json!({}));
+    assert!(h.sync_access().is_ok());
+    s.reply("login", 409, login_limit());
+    assert!(invoke(&h, "login", credentials()).is_err());
+    let choice = json!({"deviceId":B64.encode([3;32])});
+    s.reply("login/replace", 500, json!({}));
+    assert!(matches!(
+        invoke(&h, "login.replace", choice.clone()),
+        Err(UNCERTAIN)
+    ));
+    assert!(matches!(invoke(&h, "login.cancel", json!({})), Err(STALE)));
+    s.ok("login/replace", login());
+    run("login.replace", choice);
+    {
+        let requests = s.requests.lock().unwrap();
+        assert_eq!(requests[0], requests[1])
+    }
+    s.ok("login", login());
+    assert_eq!(
+        run("login", credentials())["entitlements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    s.ok("profile", json!({"displayName":"Name"}));
+    run("profile.read", json!({}));
+    s.ok("profile", json!({"displayName":"新名"}));
+    run(
+        "profile.update",
+        json!({"displayName":"新名","expectedDisplayName":"Name"}),
+    );
+    s.ok(&format!("account/devices?dataSpaceId={}",h.space),json!({"sessions":[],"installations":[],"workspaceDevices":[{"deviceId":h.device,"label":"•••0001","platform":"windows","current":true,"lastActiveAt":date(now())}]}));
+    run("devices.read", json!({}));
+    s.ok("account/grants",json!({"accountId":SPACE,"grants":[],"redemptions":[],"effectiveAccess":{"selfHostedSync":{"state":"permanent","endsAt":null},"officialCloudHub":{"state":"none","endsAt":null,"purchasable":false}}}));
+    run("grants.read", json!({}));
+    s.ok("account/identities/unlink", json!({"unlinked":true}));
+    run("identity.unlink", json!({"identityId":DEVICE}));
+    s.ok("account/installations/release", json!({"released":true}));
+    run(
+        "installation.release",
+        json!({"installationId":B64.encode([2;32])}),
+    );
+    s.ok("account/workspace-devices/revoke", json!({"revoked":true}));
+    run("workspace-device.revoke", json!({"deviceId":DEVICE}));
+    s.reply("login/claim", 401, json!({}));
+    s.ok("token/refresh", login());
+    s.ok("login/claim", json!({"claimed":true}));
+    s.ok("account", info());
+    run("refresh", json!({}));
+    let mut redeemed = info();
+    redeemed["redemption"] = json!({"id":DEVICE,"membership":"permanent","expiresAtApplied":null,"redeemedAt":date(now()),"replayed":false});
+    s.reply(
+        "redemption/redeem",
+        429,
+        json!({"error":"redemption_rate_limited"}),
+    );
+    let failure = h.api().invoke(
+        &Context::default(),
+        "platform.account.entitlement.redeem",
+        Some(&raw(
+            &json!({"context":h.context,"accountId":SPACE,"code":"fixture"}),
+        )?),
+    );
+    assert_eq!(failure.error.unwrap().code(), "redemption_rate_limited");
+    assert_eq!(
+        argument(failure.value.unwrap().get().as_bytes())?,
+        json!({"retryAfter":20})
+    );
+    s.ok("redemption/redeem", redeemed);
+    run(
+        "entitlement.redeem",
+        json!({"accountId":SPACE,"code":"fixture"}),
+    );
+    let request = json!({"requestId":id()?});
+    assert!(matches!(invoke(&h, "proof", request.clone()), Err(OFFLINE)));
+    h.root.prepare_sync_identity()?;
+    bind(&s);
+    s.ok("entitlement-key", ring(KEY));
+    s.ok("entitlements", proof_reply(&h, KEY));
+    let outcome = run("proof", request.clone());
+    assert_eq!(outcome["claims"]["entitlementId"], "grant+A");
+    assert_eq!(outcome, run("proof", request.clone()));
+    assert_eq!(outcome, run("proof.status", request));
+    assert_eq!(outcome, run("proofs", json!({}))[0]);
+    for n in 0..2 {
+        bind(&s);
+        s.ok("entitlements", proof_reply(&h, "missing"));
+        if n == 0 {
+            s.ok("entitlement-key", ring(KEY))
+        }
+        assert!(invoke(&h, "proof", json!({"requestId":id()?})).is_err())
+    }
+    let lease = h.sync_access().unwrap();
+    s.ok("revoke", json!({"revoked":true}));
+    run("revoke", json!({}));
+    assert!(!lease.current() && h.sync_access().is_err());
+    assert_eq!(visited.len(), 27);
+    assert!(s.replies.lock().unwrap().is_empty());
+    h.close();
+    Ok(())
+}
+struct Local;
+impl Authority for Local {
+    fn current(&self) -> bool {
+        true
+    }
+}
+fn local(root: &Root, parent: &Path, stage: &str) -> Result<()> {
+    let entity = id()?;
+    let request = id()?;
+    let rows = root.record_session("notes", DEVICE, true, true, &Local)?;
+    let exec = |op, v: Value| rows.execute(op, &encode(&v)?);
+    let created = exec(
+        "data.create",
+        json!({"requestId":request,"typeKey":"entries","entityId":entity,"values":{"title":"original"}}),
+    )?;
+    exec(
+        "data.update",
+        json!({"requestId":id()?,"typeKey":"entries","entityId":entity,"expectedRevision":1,"values":{"title":stage}}),
+    )?;
+    let row = exec(
+        "data.get",
+        json!({"typeKey":"entries","entityId":entity,"withHeads":true}),
+    )?;
+    assert!(row.to_string().contains(stage));
+    assert!(!created.is_null() && !exec("data.outcome", json!({"requestId":request}))?.is_null());
+    let mut export = vec![];
+    root.export_sparse(&mut export, None)?;
+    let lines = String::from_utf8(export).unwrap();
+    assert!(
+        lines
+            .lines()
+            .any(|line| line.contains(&entity) && line.contains(stage))
+    );
+    let file = id()?;
+    for (revision, text) in [(0, "original"), (1, stage)] {
+        exec(
+            "files.write",
+            json!({"fileId":file,"requestId":id()?,"expectedRevision":revision,"text":text}),
+        )?;
+    }
+    assert_eq!(
+        exec("files.read", json!({"fileId":file,"revision":1}))?["contentBase64"],
+        STANDARD.encode("original")
+    );
+    assert!(!lines.contains("fixture-bearer"));
+    root.create_backup(&parent.join(format!("{stage}.zip")))?;
+    println!("LOCAL {stage} read write outcome history export backup");
+    Ok(())
+}
+#[test]
+fn offline_reopen_expiry_and_corruption() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let settings = parent.path().join("settings");
+    let service = Arc::new(Service::default());
+    let h = start(root, &settings, service.clone())?;
+    assert!(matches!(h.sync_access(), Err(AUTH)));
+    h.save(
+        "sync-v1-binding",
+        None,
+        &json!({"role":"hub","accountId":SPACE,"epoch":DEVICE,"serverKey":digest("hub")}),
+    )?;
+    local(&h.root, parent.path(), "anonymous")?;
+    service.ok("login", login());
+    call(&h, "login", credentials());
+    let lease = h.sync_access().unwrap();
+    let scope = format!("{SESSION}:{}", h.device);
+    let ciphertext: String = h.root.inner.lock().unwrap().db[0].query_row(
+        "SELECT value_json FROM app_settings WHERE scope=?",
+        [&scope],
+        |r| r.get(0),
+    )?;
+    assert!(!ciphertext.contains("fixture-") && !ciphertext.contains(SPACE));
+    let reopen = || {
+        Root::open(
+            &parent.path().join("active"),
+            Intent::Resume { expected: "" },
+            secrets.clone(),
+        )
+    };
+    h.close();
+    drop(h);
+    assert!(!lease.current());
+    let h = start(reopen()?, &parent.path().join("different"), service.clone())?;
+    assert!(h.sync_access().is_err() && invoke(&h, "status", json!({})).is_err());
+    h.close();
+    drop(h);
+    let h = start(reopen()?, &settings, service.clone())?;
+    assert!(h.sync_access().unwrap().current());
+    assert_eq!(call(&h, "status", json!({}))["account"]["accountId"], SPACE);
+    for (stage, code) in [("disconnected", 0), ("server", 500)] {
+        service.reply("login/claim", code, json!({}));
+        assert!(matches!(invoke(&h, "refresh", json!({})), Err(UNCERTAIN)));
+        local(&h.root, parent.path(), stage)?;
+    }
+    let lease = h.sync_access().unwrap();
+    let mut expired = info();
+    expired["account"]["membership"] = json!("term");
+    expired["account"]["membershipState"] = json!("term_expired");
+    expired["account"]["expiresAt"] = json!(date(now() - 10));
+    expired["entitlements"] = json!([]);
+    service.ok("login/claim", json!({"claimed":true}));
+    service.ok("account", expired);
+    call(&h, "refresh", json!({}));
+    assert!(!lease.current() && matches!(h.sync_access(), Err(ENTITLEMENT)));
+    local(&h.root, parent.path(), "expired")?;
+    service.ok("login/claim", json!({"claimed":true}));
+    service.ok("account", info());
+    service.ok("entitlement-key", ring(KEY));
+    service.ok("entitlements", proof_reply(&h, KEY));
+    assert_eq!(
+        call(&h, "refresh", json!({}))["authorizationPending"],
+        false
+    );
+    let lease = h.sync_access().unwrap();
+    service.reply("login/claim", 401, json!({}));
+    service.reply("token/refresh", 401, json!({}));
+    assert!(matches!(invoke(&h, "refresh", json!({})), Err(AUTH)));
+    assert!(!lease.current());
+    service.ok("login", login());
+    call(&h, "login", credentials());
+    service.reply("logout", 0, json!({}));
+    assert!(matches!(invoke(&h, "logout", json!({})), Err(UNCERTAIN)));
+    assert!(matches!(h.sync_access(), Err(AUTH)));
+    service.ok("login", login());
+    call(&h, "login", credentials());
+    let lease = h.sync_access().unwrap();
+    h.root.inner.lock().unwrap().db[0].execute(
+        "UPDATE app_settings SET value_json='{}' WHERE scope=?",
+        [&scope],
+    )?;
+    assert!(invoke(&h, "status", json!({})).is_err());
+    assert!(!lease.current());
+    local(&h.root, parent.path(), "damaged")?;
+    h.close();
+    Ok(())
+}
+#[test]
+fn binding_fences_and_gate() -> Result<()> {
+    for suffix in [
+        "relay.any",
+        "maintenance.read",
+        "maintenance.change",
+        "status.read",
+        "connection.read",
+        "connection.pause",
+        "connection.check",
+        "identity.read",
+        "conflicts.list",
+        "conflicts.version",
+        "conflicts.outcome",
+    ] {
+        assert!(!sync_account_required(&format!("platform.sync.{suffix}")))
+    }
+    assert!(sync_account_required("platform.sync.connection.resume"));
+    assert!(!sync_account_required("platform.account.status"));
+    let (parent, secrets, root) = create()?;
+    let s = Arc::new(Service::default());
+    let settings = parent.path().join("settings");
+    let h = start(root, &settings, s.clone())?;
+    s.ok("login", login());
+    call(&h, "login", credentials());
+    fs::create_dir(parent.path().join("second"))?;
+    let second = Root::open(
+        &parent.path().join("second/active"),
+        Intent::Join {
+            space: &id()?,
+            device: &h.device,
+        },
+        secrets,
+    )?;
+    let other = start(second, &settings, s.clone())?;
+    assert_eq!(other.device, h.device);
+    assert_ne!(other.space, h.space);
+    h.root.prepare_sync_identity()?;
+    let copy = |kind: &str, key: &str| {
+        let (k, v): (String, String) = h.root.inner.lock().unwrap().db[0].query_row(
+            "SELECT setting_key,value_json FROM app_settings WHERE scope=?",
+            [format!("{kind}:{}", h.device)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        other.root.inner.lock().unwrap().db[0].execute(
+            "INSERT INTO app_settings(scope,setting_key,value_json,updated_at) VALUES(?,?,?,?)",
+            params![format!("{kind}:{}", other.device), k, v, now()],
+        )?;
+        assert!(
+            other
+                .accounts
+                .client
+                .as_ref()
+                .unwrap()
+                .vault
+                .load(kind, key)
+                .is_err()
+        );
+        Ok::<_, Error>(())
+    };
+    copy(SESSION, "")?;
+    assert!(other.sync_access().is_err());
+    let request = id()?;
+    bind(&s);
+    s.ok("entitlement-key", ring(KEY));
+    s.ok("entitlements", proof_reply(&h, KEY));
+    call(&h, "proof", json!({"requestId":request}));
+    copy(PROOF, &request)?;
+    copy(KEYS, "")?;
+    h.root.inner.lock().unwrap().db[0].execute(
+        "UPDATE app_settings SET value_json='{}' WHERE scope=?",
+        [format!("{KEYS}:{}", h.device)],
+    )?;
+    bind(&s);
+    s.ok("entitlements", proof_reply(&h, KEY));
+    assert!(invoke(&h, "proof", json!({"requestId":id()?})).is_err());
+    assert!(s.replies.lock().unwrap().is_empty());
+    h.close();
+    other.close();
+    Ok(())
+}
+#[test]
+fn directory_and_transport_boundaries() -> Result<()> {
+    for (backend, frontend) in [
+        ("windows", "desktop"),
+        ("android", "mobile"),
+        ("docker", "browser-desktop"),
+        ("docker", "browser-mobile"),
+    ] {
+        let (parent, _secrets, root) = create()?;
+        let settings = parent.path().join("settings");
+        fs::create_dir(&settings)?;
+        let server = Arc::new(Service::default());
+        let options = Options {
+            settings,
+            installation: id()?,
+            backend: backend.into(),
+            frontend: frontend.into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        };
+        let h = Host::with_account(Arc::new(root), options, vec![], Some(server.clone()))?;
+        let api = h.api();
+        let count = api
+            .discover(&Context::default())
+            .into_iter()
+            .filter(|v| v.operation_id.starts_with("platform.account."))
+            .count();
+        assert_eq!(count, 27);
+        assert_eq!(call(&h, "status", json!({}))["supported"], true);
+        let mut ctx = Context::default();
+        ctx.transport = "http".into();
+        let failure = |op: &str, v: Value| {
+            api.invoke(&ctx, op, Some(&raw(&v).unwrap()))
+                .error
+                .unwrap()
+                .code()
+                .to_owned()
+        };
+        assert_eq!(
+            failure(
+                "platform.account.entitlement.redeem",
+                json!({"context":h.context,"accountId":SPACE,"code":"fixture"})
+            ),
+            if backend == "docker" {
+                "authentication_required"
+            } else {
+                "forbidden"
+            }
+        );
+        for (op, key, value) in [
+            ("identity.unlink", "identityId", DEVICE.into()),
+            (
+                "installation.release",
+                "installationId",
+                B64.encode([1; 32]),
+            ),
+            ("workspace-device.revoke", "deviceId", SPACE.into()),
+        ] {
+            assert_eq!(
+                failure(
+                    &format!("platform.account.{op}"),
+                    json!({"context":h.context,(key):value})
+                ),
+                if backend == "docker" {
+                    "forbidden"
+                } else {
+                    "authentication_required"
+                }
+            )
+        }
+        assert_eq!(
+            failure("platform.account.status", json!({"context":id()?})),
+            "conflict"
+        );
+        println!("EXPOSURE {backend} {frontend} {count}");
+        h.close();
+    }
+    Ok(())
+}
+#[test]
+fn proof_reservation_and_renewal_fences() -> Result<()> {
+    let (parent, _secrets, root) = create()?;
+    let s = Arc::new(Service::default());
+    let h = start(root, &parent.path().join("settings"), s.clone())?;
+    h.root.prepare_sync_identity()?;
+    s.ok("login", login());
+    call(&h, "login", credentials());
+    let request = json!({"requestId":id()?});
+    s.ok("account", info());
+    s.reply("devices", 500, json!({}));
+    for _ in 0..2 {
+        assert!(matches!(
+            invoke(&h, "proof", request.clone()),
+            Err(UNCERTAIN)
+        ))
+    }
+    assert_eq!(call(&h, "proof.status", request)["outcome"], "unknown");
+    let wrong = json!({"accountId":DEVICE,"role":"hub","serverKey":digest("hub"),"epoch":id()?});
+    h.save("sync-v1-binding", None, &wrong)?;
+    assert!(matches!(
+        invoke(&h, "proof", json!({"requestId":id()?})),
+        Err(STALE)
+    ));
+    s.reply("login/claim", 409, login_limit());
+    assert!(invoke(&h, "refresh", json!({})).is_err());
+    assert_eq!(call(&h, "login.cancel", json!({}))["signedIn"], false);
+    let mut expired = login();
+    expired["accessExpiresAt"] = json!(date(now() - 1));
+    s.ok("login", expired);
+    call(&h, "login", credentials());
+    s.ok("token/refresh", login());
+    s.ok("logout", json!({"revoked":true}));
+    assert_eq!(call(&h, "logout", json!({}))["signedIn"], false);
+    assert!(h.sync_access().is_err());
+    assert!(s.replies.lock().unwrap().is_empty());
+    h.close();
+    Ok(())
+}

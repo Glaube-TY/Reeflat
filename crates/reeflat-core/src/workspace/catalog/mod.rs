@@ -15,6 +15,10 @@ use std::time::Instant;
 mod package;
 pub use package::Package;
 use package::*;
+mod accounts;
+pub use accounts::{
+    AccountRequest, AccountResponse, AccountTransport, SyncAccess, sync_account_required,
+};
 mod api;
 mod background;
 mod bridge;
@@ -127,6 +131,7 @@ pub struct Host {
     space: String,
     context: String,
     options: Options,
+    accounts: accounts::Accounts,
     directory: Directory,
     controls: Mutex<Vec<Registration>>,
     bindings: Mutex<BTreeMap<String, Arc<Binding>>>,
@@ -241,6 +246,14 @@ impl records::Authority for Binding {
 }
 impl Host {
     pub fn new(root: Arc<Root>, options: Options, builtins: Vec<Package>) -> Result<Arc<Self>> {
+        Self::with_account(root, options, builtins, None)
+    }
+    pub fn with_account(
+        root: Arc<Root>,
+        options: Options,
+        builtins: Vec<Package>,
+        transport: Option<Arc<dyn AccountTransport>>,
+    ) -> Result<Arc<Self>> {
         let generation = root.generation();
         let device = generation.device_id;
         let space = generation.space_id;
@@ -256,7 +269,9 @@ impl Host {
         }
         let mut directory = Directory::default();
         directory.update_gate = Some(Arc::new(root.gate.clone()));
+        let accounts = accounts::Accounts::new(&root, &options, transport);
         let host = Arc::new(Self {
+            accounts,
             root,
             device,
             space,
@@ -343,7 +358,9 @@ impl Host {
                 continue;
             }
             let weak = Arc::downgrade(self);
-            let external = name.starts_with("platform.") && !name.starts_with("platform.events.");
+            let external = name.starts_with("platform.")
+                && !name.starts_with("platform.events.")
+                && !name.starts_with("platform.account.");
             let d = Descriptor {
                 available: Some(Arc::new(move |ctx| !external || ctx.transport.is_empty())),
                 operation_id: name.clone(),
@@ -362,8 +379,32 @@ impl Host {
                         return CallEffect::failure(fault(DENIED));
                     };
                     let bytes = input.map_or(&[][..], |v| v.get().as_bytes());
+                    if let Some(operation) = name.strip_prefix("platform.account.") {
+                        return h.accounts.invoke(&h, ctx, operation, bytes);
+                    }
+                    let guard = match h.sync_guard(&name) {
+                        Ok(guard) => guard,
+                        Err(e) => return CallEffect::failure(e),
+                    };
+                    let guarded;
+                    let ctx = if let Some(check) = guard.clone() {
+                        guarded = ctx.clone().with_current(check);
+                        &guarded
+                    } else {
+                        ctx
+                    };
                     match h.route(ctx, &name, bytes) {
                         Ok(mut response) => {
+                            if let Some(check) = guard {
+                                let delegated = response.current.take();
+                                response.current = Some(Arc::new(move |ctx| {
+                                    check(ctx)?;
+                                    if let Some(inner) = &delegated {
+                                        inner(ctx)?;
+                                    }
+                                    Ok(())
+                                }))
+                            }
                             response.may_write |= write;
                             if response.may_write
                                 && response.error.is_none()
@@ -476,6 +517,7 @@ impl Host {
         for registration in self.controls.lock().unwrap().drain(..) {
             registration.close()
         }
+        self.accounts.invalidate();
         self.disconnect();
         self.detach_all();
         self.safety.lock().unwrap().finish();

@@ -30,6 +30,102 @@ use windows::{
 #[cfg(test)]
 mod tests;
 
+use reeflat_core::workspace::{
+    self,
+    catalog::{AccountRequest, AccountResponse, AccountTransport},
+};
+
+pub struct WindowsCredentials;
+impl workspace::SecretProtector for WindowsCredentials {
+    fn kind(&self) -> &str {
+        "windows-dpapi"
+    }
+    fn protect(&self, scope: &str, plain: &[u8]) -> workspace::Result<Vec<u8>> {
+        windows_credentials(plain, scope.as_bytes(), true)
+            .map_err(|_| workspace::Error("capability_unavailable"))
+    }
+    fn unprotect(&self, scope: &str, sealed: &[u8]) -> workspace::Result<Vec<u8>> {
+        windows_credentials(sealed, scope.as_bytes(), false)
+            .map_err(|_| workspace::Error("capability_unavailable"))
+    }
+}
+pub struct AccountHttp {
+    agent: Agent,
+    #[cfg(test)]
+    loopback: Option<String>,
+}
+impl Default for AccountHttp {
+    fn default() -> Self {
+        Self {
+            agent: transport(),
+            #[cfg(test)]
+            loopback: None,
+        }
+    }
+}
+impl AccountTransport for AccountHttp {
+    fn send(&self, request: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
+        let origin = format!("https://{ISSUER}");
+        #[cfg(test)]
+        let origin = self.loopback.as_ref().unwrap_or(&origin);
+        let url = format!("{origin}{}", request.path);
+        let mut builder = ureq::http::Request::builder()
+            .uri(url)
+            .method(if request.body.is_some() {
+                "POST"
+            } else {
+                "GET"
+            })
+            .header("Accept", "application/json");
+        if !request.access.is_empty() {
+            builder = builder.header("Authorization", format!("Bearer {}", request.access))
+        }
+        if let Some(header) = request.installation {
+            builder = builder.header("X-Reeflat-Installation", header)
+        }
+        if request.body.is_some_and(|v| !v.is_empty()) {
+            builder = builder.header("Content-Type", "application/json; charset=utf-8")
+        }
+        let outbound = builder
+            .body(request.body.unwrap_or_default())
+            .map_err(std::io::Error::other)?;
+        let outbound = self
+            .agent
+            .configure_request(outbound)
+            .http_status_as_error(false)
+            .timeout_global(Some(request.timeout))
+            .build();
+        let response = self.agent.run(outbound).map_err(std::io::Error::other)?;
+        let status = response.status().as_u16();
+        let headers = response.headers();
+        let retry_after = headers
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        if !headers
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()?.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        {
+            return Ok(AccountResponse {
+                status,
+                bytes: vec![],
+                retry_after: None,
+            });
+        }
+        let bytes = response
+            .into_body()
+            .into_with_config()
+            .limit(1 << 20)
+            .read_to_vec()
+            .map_err(std::io::Error::other)?;
+        Ok(AccountResponse {
+            status,
+            bytes,
+            retry_after,
+        })
+    }
+}
+
 pub fn transport() -> Agent {
     Agent::config_builder()
         .proxy(None)

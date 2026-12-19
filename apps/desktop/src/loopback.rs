@@ -72,7 +72,7 @@ impl Server {
                 }
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     bytes.len()
                 )
                 .unwrap();

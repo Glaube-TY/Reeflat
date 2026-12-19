@@ -1,6 +1,10 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
-use reeflat_contract::{Fault, account::*, sha256};
+use reeflat_contract::{
+    Fault,
+    account::*,
+    trust::{select_trust_key, valid_trust_id},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -25,14 +29,22 @@ fn public_key(key: &IssuerKey) -> Result<VerifyingKey, Fault> {
         || key.algorithm != "Ed25519"
         || verifier.is_weak()
         || !(1..=i32::MAX as u32).contains(&key.generation)
-        || key.key_id != format!("reeflat-{}", &sha256(bytes.as_slice())?[..32])
+        || !valid_trust_id(&key.key_id)
     {
         return Err(Fault::Integrity);
     }
     Ok(verifier)
 }
 
-#[derive(Default, Serialize, Deserialize)]
+fn claim(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@+._:-".contains(&b))
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyHistory {
     minimum: u32,
     active: BTreeSet<String>,
@@ -40,8 +52,62 @@ pub struct KeyHistory {
 }
 
 impl KeyHistory {
+    pub(crate) fn anchor(&self, id: &str) -> Option<&IssuerKey> {
+        self.seen.get(id)
+    }
+    pub(crate) fn known(&self, id: &str) -> bool {
+        self.active.contains(id)
+            || self
+                .seen
+                .get(id)
+                .is_some_and(|k| k.status == KeyStatus::Revoked || k.generation < self.minimum)
+    }
+
+    pub(crate) fn validate(&self, prior: Option<&Self>) -> Result<(), Fault> {
+        let mut materials = BTreeSet::new();
+        if self.minimum == 0
+            || self.minimum > i32::MAX as u32
+            || !(1..=32).contains(&self.active.len())
+            || self.seen.len() > 1024
+            || self.active.iter().any(|id| {
+                self.seen
+                    .get(id)
+                    .is_none_or(|k| k.status != KeyStatus::Active || k.generation < self.minimum)
+            })
+            || self.seen.iter().any(|(id, k)| {
+                *id != k.key_id
+                    || !valid_trust_id(id)
+                    || k.algorithm != "Ed25519"
+                    || k.purpose != "account-entitlement"
+                    || !(1..=i32::MAX as u32).contains(&k.generation)
+                    || URL_SAFE_NO_PAD
+                        .decode(&k.public_key)
+                        .map_or(true, |v| v.len() != 32)
+                    || !materials.insert(&k.public_key)
+            })
+            || prior.is_some_and(|previous| {
+                previous.minimum > self.minimum
+                    || previous.seen.iter().any(|(id, k)| {
+                        self.seen.get(id).is_none_or(|next| {
+                            next.public_key != k.public_key
+                                || next.generation != k.generation
+                                || k.status == KeyStatus::Revoked
+                                    && next.status != KeyStatus::Revoked
+                        })
+                    })
+            })
+        {
+            return Err(Fault::Integrity);
+        }
+        Ok(())
+    }
+
     pub fn rotate(&mut self, ring: KeySet) -> Result<(), Fault> {
+        if !self.seen.is_empty() {
+            self.validate(None)?;
+        }
         if ring.min_generation == 0
+            || ring.min_generation > i32::MAX as u32
             || ring.min_generation < self.minimum
             || !(1..=32).contains(&ring.keys.len())
         {
@@ -49,9 +115,28 @@ impl KeyHistory {
         }
         let mut ids = BTreeSet::new();
         let mut active = BTreeSet::new();
+        let chosen = ring
+            .keys
+            .iter()
+            .find(|k| k.status == KeyStatus::Active && k.generation >= ring.min_generation)
+            .ok_or(Fault::Integrity)?;
+        select_trust_key(
+            &ring.keys,
+            "account-entitlement",
+            &chosen.key_id,
+            ring.min_generation,
+        )
+        .map_err(|_| Fault::Integrity)?;
+        let materials: BTreeMap<_, _> = self
+            .seen
+            .iter()
+            .map(|(id, k)| (&k.public_key, id))
+            .collect();
         for key in &ring.keys {
-            public_key(key)?;
             if !ids.insert(key.key_id.as_str())
+                || materials
+                    .get(&key.public_key)
+                    .is_some_and(|id| **id != key.key_id)
                 || self.seen.get(&key.key_id).is_some_and(|old| {
                     old.generation != key.generation
                         || old.public_key != key.public_key
@@ -83,6 +168,7 @@ impl KeyHistory {
     }
 
     pub fn verify(&self, token: &str, binding: &Binding, now: i64) -> Result<Ticket, Fault> {
+        self.validate(None)?;
         if token.len() > 16384 {
             return Err(Fault::Invalid);
         }
@@ -111,9 +197,17 @@ impl KeyHistory {
             || claims.account_id != binding.account_id
             || claims.device_id != binding.device_id
             || claims.data_space_id != binding.data_space_id
-            || claims.entitlement_id != binding.device_id
-            || !binding.valid()
-            || !(0..=now.saturating_add(30)).contains(&claims.issued_at)
+            || ![
+                &claims.key_id,
+                &claims.issuer,
+                &claims.entitlement_id,
+                &claims.account_id,
+                &claims.device_id,
+                &claims.data_space_id,
+            ]
+            .into_iter()
+            .all(|v| claim(v))
+            || !(0..=now.saturating_add(30).min(253402300799)).contains(&claims.issued_at)
         {
             return Err(Fault::Integrity);
         }

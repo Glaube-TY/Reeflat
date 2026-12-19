@@ -28,7 +28,7 @@ pub enum KeyStatus {
     Revoked,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ticket {
     pub proof_version: u8,
