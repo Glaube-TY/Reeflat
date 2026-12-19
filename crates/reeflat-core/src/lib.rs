@@ -1,9 +1,12 @@
+pub mod account;
 pub mod blob;
 mod export;
 mod generation;
+pub mod maintenance;
 pub mod plugin;
 pub mod replication;
 mod sparse;
+pub mod update;
 mod workbench;
 
 use generation::Stores;

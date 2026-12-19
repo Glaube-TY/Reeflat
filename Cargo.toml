@@ -14,3 +14,6 @@ reeflat-core = { path = "crates/reeflat-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[patch.crates-io]
+nsh-updater = { path = "compat/disabled-updater" }

@@ -9,6 +9,10 @@ publish = false
 ed25519-dalek = { version = "3", default-features = false }
 serde.workspace = true
 sha2 = "0.11"
+base64 = "0.22"
+time = { version = "0.3", features = ["parsing"] }
+minisign-verify = "0.3"
+semver = "1"
 reeflat-contract.workspace = true
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json.workspace = true

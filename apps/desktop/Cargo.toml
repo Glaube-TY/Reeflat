@@ -11,7 +11,16 @@ reeflat-sync.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 serde_json.workspace = true
+serde.workspace = true
+base64 = "0.22"
+reeflat-contract.workspace = true
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 nsh-engine = { version = "=0.10.1", default-features = false, features = ["js-core"] }
 nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["js", "plot", "svg", "editor"] }
 nsh-base = { version = "=0.10.1", default-features = false, features = ["plot"] }
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Ole", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Ole", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+ed25519-dalek = { version = "3", default-features = false }
+blake2 = "0.10"

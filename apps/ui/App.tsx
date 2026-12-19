@@ -31,9 +31,28 @@ async function exchange(request: Request, token: string): Promise<Week> {
   return response.Ok;
 }
 
+function accessLabel(state:string) {
+  const labels:Record<string,string> = {signed_out:"未登录", unavailable:"暂无权益", expired:"已过期", rejected:"未通过验证", verified:"本机验证有效", online_only:"仅在线可用"};
+  return labels[state] ?? "状态未知";
+}
+
 function App() {
   const windows = platform.os === "windows";
   const state = windows ? host.params : {};
+  const safe = state.safe === true;
+  const account = state.account as {selfHostedSync:string;officialCloudHub:string} | undefined;
+  const maintenanceStatus = signal("");
+  const themeFingerprint = signal("");
+  async function maintain(command:string) {
+    try {
+      const reply = JSON.parse(await host.call<string>("reading", "maintenance:" + command));
+      if (command === "diagnostics") maintenanceStatus.set("已导出至空间目录 · " + reply);
+      if (command.startsWith("theme:")) {
+        themeFingerprint.set(reply?.fingerprint ?? "");
+        if (reply?.accent) applyAccent(reply.accent);
+      }
+    } catch { maintenanceStatus.set("操作失败，请检查本机配置"); }
+  }
   const page = signal(String(state.page ?? "阅读"));
   const web = platform.os === "web";
   const gate = signal({ open: web, running: false, skip: false, slow: false, cancel: false, phase: "Local" });
@@ -115,7 +134,9 @@ function App() {
       if (ticket !== revision) return;
       const first = !gate().open && state.open;
       gate.set(state);
-      if (first) void Storage.getItem("accent").then(saved => { if (saved) applyAccent(saved); }).catch(() => {});
+      if (first) void Storage.getItem("accent").then(saved => { if (saved) applyAccent(saved); }).catch(() => {}).then(() => {
+        if (windows && !safe) void maintain("theme:");
+      });
       if (first || (state.open && !state.running)) void refresh();
       if (state.running) setTimeout(() => { if (revision === ticket) void poll("status"); }, 160);
     } catch { if (ticket === revision) message.set("无法读取同步状态"); }
@@ -150,8 +171,25 @@ function App() {
           <Action label={name} selected={page() === name} press={() => page.set(name)} />
         ))}
         {windows && <Action label={state.desktop ? "返回窗口" : "桌面"} press={() => host.post("desktop", "toggle")} />}
+        {windows && <Action label={safe ? "安全模式" : "维护"} selected={page() === "维护"} press={() => page.set("维护")} />}
       </View>
-      {page() !== "阅读" && <Lab page={page()} token={token()} />}
+      {windows && page() === "维护" && <Scroll class="flex-1">
+        <View class="w-full max-w-[760px] self-center gap-4 p-5">
+          <Text class="text-xl font-bold text-foreground">{safe ? "安全模式 · 第三方插件和主题已停用" : "正常模式"}</Text>
+          <Action label={safe ? "退出安全模式并正常重启" : "重启进入安全模式"} press={() => maintain(safe ? "restart-normal" : "restart-safe")} />
+          <Text class="text-foreground">本地空间与离线导出始终可用</Text>
+          <Text class="text-foreground">自托管多设备 · {accessLabel(account?.selfHostedSync ?? "signed_out")}</Text>
+          <Text class="text-foreground">官方云端 · {accessLabel(account?.officialCloudHub ?? "signed_out")}</Text>
+          <Action label="导出脱敏诊断包" press={() => maintain("diagnostics")} />
+          {maintenanceStatus() !== "" && <Text class="text-foreground">{maintenanceStatus()}</Text>}
+          {!safe && themeFingerprint() !== "" && <View class="gap-3">
+            <Text class="text-foreground">待验证的外部主题 · {themeFingerprint()}</Text>
+            <Action label="信任并应用此主题" press={() => maintain("theme:" + themeFingerprint())} />
+            <Action label="拒绝" press={() => themeFingerprint.set("")} />
+          </View>}
+        </View>
+      </Scroll>}
+      {page() !== "阅读" && page() !== "维护" && <Lab page={page()} token={token()} />}
       {page() === "阅读" && <Scroll class="flex-1">
         <View class="w-full max-w-[760px] self-center gap-4 p-5">
           <View class="flex-row items-center justify-between">

@@ -1,5 +1,11 @@
 use nsh_platform_windows::{AppOptions, AppView, Bundle, set_ui_sets};
-use reeflat_core::Space;
+use reeflat_contract::account::AccountSummary;
+use reeflat_core::{
+    Space,
+    maintenance::Event,
+    plugin::{Approval, Package},
+};
+use reeflat_desktop::issuer::AccountStore;
 use reeflat_sync::{Config, Engine};
 use std::{
     path::PathBuf,
@@ -61,6 +67,8 @@ const RESIZE: u32 = WM_APP + 5;
 const EXTENSION: u32 = WM_APP + 6;
 const RETIRE: u32 = WM_APP + 7;
 const TASKBAR: u32 = WM_APP + 8;
+const SAFE: u32 = WM_APP + 9;
+const NORMAL: u32 = WM_APP + 10;
 static EXPLORER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRIMARY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -287,6 +295,8 @@ struct Host {
     commands: SyncSender<HostCall>,
     requests: SyncSender<HostCall>,
     space: Arc<Engine>,
+    account: AccountSummary,
+    safe: bool,
     ready: Arc<AtomicBool>,
     launched: Instant,
 }
@@ -363,6 +373,8 @@ impl Host {
         let channel = view.host();
         let mut params = self.session.lock().unwrap().clone();
         params.insert("desktop".into(), Value::Bool(embedded));
+        params.insert("safe".into(), Value::Bool(self.safe));
+        params.insert("account".into(), serde_json::json!(self.account));
         channel.set_params(params);
         let saved = self.session.clone();
         channel.handle("session", move |call| {
@@ -420,9 +432,37 @@ impl Host {
             call.reject("Unavailable");
             return Ok(());
         };
-        let Ok(plugin) = reeflat_core::plugin::load(std::path::Path::new(&folder)) else {
-            call.reject("Invalid signature");
-            return Ok(());
+        let plugin = {
+            let space = self.space.lock()?;
+            let approval = call
+                .data()
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .map(Approval::Confirm)
+                .unwrap_or(Approval::Check);
+            match space.plugin(std::path::Path::new(&folder), approval) {
+                Ok(Package::Trusted(plugin)) => {
+                    let _ = space.record_event(Event::Approved, self.account);
+                    println!("guest trusted");
+                    plugin
+                }
+                Ok(Package::Pending(fingerprint)) => {
+                    let _ = space.record_event(Event::ApprovalRequired, self.account);
+                    call.resolve(serde_json::json!({"fingerprint":fingerprint}));
+                    return Ok(());
+                }
+                Err(_) if self.safe => {
+                    let _ = space.record_event(Event::ThirdPartyBlocked, self.account);
+                    println!("safe mode blocked guest");
+                    call.resolve("安全模式已停用第三方插件".into());
+                    return Ok(());
+                }
+                Err(_) => {
+                    let _ = space.record_event(Event::InvalidSignature, self.account);
+                    call.reject("Invalid signature");
+                    return Ok(());
+                }
+            }
         };
         let caps = parse_capabilities(r#"{"host":["reading","result"]}"#)?;
         let bundle = Bundle::source(plugin.native).with_policy(Policy {
@@ -501,13 +541,67 @@ fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     }
 }
 
-fn serve(space: Arc<Engine>, requests: Receiver<HostCall>) {
+fn maintenance(
+    engine: &Engine,
+    command: &str,
+    directory: &std::path::Path,
+    account: AccountSummary,
+) -> Result<Value, reeflat_contract::Fault> {
+    if !engine.ready() {
+        return Err(reeflat_contract::Fault::Busy);
+    }
+    let space = engine.lock()?;
+    match command {
+        "diagnostics" => {
+            let filename = format!("diagnostics-{}.json", reeflat_contract::ordered_id()?);
+            space.export_diagnostics(&directory.join(&filename), account)?;
+            println!("diagnostics exported");
+            Ok(Value::String(filename))
+        }
+        "restart-safe" | "restart-normal" => {
+            notify(if command == "restart-safe" {
+                SAFE
+            } else {
+                NORMAL
+            });
+            Ok(Value::Bool(true))
+        }
+        theme if theme.starts_with("theme:") => {
+            let Some(folder) = std::env::var_os("REEFLAT_THEME") else {
+                return Ok(Value::Null);
+            };
+            let approval = Approval::Confirm(&theme[6..]);
+            match space.theme(std::path::Path::new(&folder), approval)? {
+                Package::Trusted(theme) => Ok(serde_json::json!({"accent":theme.accent})),
+                Package::Pending(fingerprint) => Ok(serde_json::json!({"fingerprint":fingerprint})),
+            }
+        }
+        _ => Err(reeflat_contract::Fault::Invalid),
+    }
+}
+
+fn serve(
+    space: Arc<Engine>,
+    requests: Receiver<HostCall>,
+    directory: PathBuf,
+    account: AccountSummary,
+) {
     for call in requests {
         let Some(message) = call.data().as_str().filter(|message| message.len() <= 4096) else {
             call.reject("Invalid request");
             continue;
         };
-        let result = space.dispatch(message);
+        let result = if let Some(command) = message.strip_prefix("maintenance:") {
+            match maintenance(&space, command, &directory, account) {
+                Ok(value) => value.to_string(),
+                Err(_) => {
+                    call.reject("Maintenance unavailable");
+                    continue;
+                }
+            }
+        } else {
+            space.dispatch(message)
+        };
         call.resolve(result.into());
     }
 }
@@ -534,7 +628,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let space = Engine::start(opened?, Config::environment()?)?;
+    let opened = opened?;
+    let store = AccountStore::for_space(&opened.manifest().space_id);
+    if std::env::args().any(|arg| arg == "--account-login") {
+        use std::io::Read;
+        let login = serde_json::from_reader(std::io::stdin().lock().take(8192))
+            .map_err(|_| "Invalid login input")?;
+        store?.login(login)?;
+        return Ok(());
+    }
+    if std::env::args().any(|arg| arg == "--refresh-account-keys") {
+        store?.refresh_keys()?;
+        return Ok(());
+    }
+    let account = store.map(|value| value.summary()).unwrap_or_default();
+    let mode = std::env::args().find_map(|arg| match arg.as_str() {
+        "--safe-mode" => Some(true),
+        "--normal-mode" => Some(false),
+        _ => None,
+    });
+    let safe = opened.begin_boot(mode)?;
+    let _ = opened.record_event(Event::Startup, account);
+    println!("safe-mode={safe}");
+    let space = Engine::start(opened, Config::environment()?)?;
     let startup = Startup::open()?;
     set_ui_sets(vec![nsh_base::registry()]);
     let parent = create_workbench()?;
@@ -554,12 +670,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tray = Tray::attach(parent).ok();
     let (sender, requests) = sync_channel(8);
     let active = space.clone();
-    let worker = std::thread::spawn(move || serve(active, requests));
+    let root = directory.clone();
+    let worker = std::thread::spawn(move || serve(active, requests, root, account));
     let (commands, events) = sync_channel(1);
     let mut host = Host {
         parent,
         directory,
         space,
+        safe,
+        account,
         view: None,
         desktop: None,
         guest: None,
@@ -572,6 +691,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     host.mount(false)?;
     drop(startup);
     let mut last_job = Instant::now();
+    let mut restart = None;
     unsafe {
         if probe {
             SetTimer(Some(parent), 1, 3500, None);
@@ -585,6 +705,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if message.hwnd == parent {
                 match message.message {
+                    SAFE | NORMAL => {
+                        restart = Some(if message.message == SAFE {
+                            "--safe-mode"
+                        } else {
+                            "--normal-mode"
+                        });
+                        DestroyWindow(parent)?;
+                        continue;
+                    }
                     SHOW => {
                         if host.view.is_none() || host.desktop.is_some() {
                             host.mount(false)?;
@@ -664,7 +793,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     host.release();
     host.space.shutdown();
+    let engine = host.space.clone();
     drop(host);
     worker.join().map_err(|_| "Worker failed")?;
+    {
+        let space = engine.lock()?;
+        let _ = space.record_event(Event::Shutdown, account);
+        space.clean_exit()?;
+    }
+    drop(engine);
+    if let Some(mode) = restart {
+        std::process::Command::new(std::env::current_exe()?)
+            .arg(mode)
+            .spawn()?;
+    }
     Ok(())
 }

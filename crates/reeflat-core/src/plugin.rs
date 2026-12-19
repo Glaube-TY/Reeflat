@@ -1,5 +1,6 @@
+use crate::Space;
 use ed25519_dalek::{Signature, VerifyingKey};
-use reeflat_contract::Fault;
+use reeflat_contract::{Fault, sha256};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
 
@@ -28,19 +29,99 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Fault> {
     Ok(bytes)
 }
 
-pub fn load(directory: &Path) -> Result<Plugin, Fault> {
-    let key = read(&directory.join("publisher.pub"), 32)?;
-    verify(&key, &read(&directory.join("plugin.json"), 256 * 1024)?)
+pub enum Approval<'a> {
+    Check,
+    Confirm(&'a str),
+    Provisioned,
 }
 
-fn verify(key: &[u8], content: &[u8]) -> Result<Plugin, Fault> {
+pub enum Package<T> {
+    Trusted(T),
+    Pending(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Theme {
+    pub accent: String,
+}
+
+impl Space {
+    fn package<T>(
+        &self,
+        directory: &Path,
+        kind: &str,
+        approval: Approval<'_>,
+        decode: impl FnOnce(&str) -> Result<T, Fault>,
+    ) -> Result<Package<T>, Fault> {
+        if self.safe_mode()? {
+            return Err(Fault::Busy);
+        }
+        let key = read(&directory.join("publisher.pub"), 32)?;
+        let content = read(&directory.join(format!("{kind}.json")), 256 * 1024)?;
+        let payload = verify(&key, &content)?;
+        let value = decode(&payload)?;
+        let fingerprint = sha256(
+            kind.as_bytes()
+                .chain(key.as_slice())
+                .chain(content.as_slice()),
+        )?;
+        let slot = format!("trust:{kind}");
+        let prior: Option<String> = self.local_value(&slot)?;
+        if prior.as_ref() != Some(&fingerprint) {
+            match approval {
+                Approval::Confirm(expected) if expected == fingerprint => {}
+                Approval::Provisioned if prior.is_none() => {}
+                _ => return Ok(Package::Pending(fingerprint)),
+            }
+            self.save_local(&slot, &fingerprint)?;
+        }
+        Ok(Package::Trusted(value))
+    }
+
+    pub fn plugin(
+        &self,
+        directory: &Path,
+        approval: Approval<'_>,
+    ) -> Result<Package<Plugin>, Fault> {
+        self.package(directory, "plugin", approval, decode_plugin)
+    }
+
+    pub fn provisioned_plugin(&self, directory: &Path) -> Result<Plugin, Fault> {
+        match self.plugin(directory, Approval::Provisioned)? {
+            Package::Trusted(plugin) => Ok(plugin),
+            Package::Pending(_) => Err(Fault::Integrity),
+        }
+    }
+
+    pub fn theme(&self, directory: &Path, approval: Approval<'_>) -> Result<Package<Theme>, Fault> {
+        self.package(directory, "theme", approval, |payload| {
+            let theme: Theme = serde_json::from_str(payload).map_err(|_| Fault::Invalid)?;
+            if theme.accent.len() != 7
+                || !theme.accent.starts_with('#')
+                || !theme.accent.as_bytes()[1..]
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+            {
+                return Err(Fault::Invalid);
+            }
+            Ok(theme)
+        })
+    }
+}
+
+fn verify(key: &[u8], content: &[u8]) -> Result<String, Fault> {
     let key = VerifyingKey::from_bytes(key.try_into().map_err(|_| Fault::Invalid)?)
         .map_err(|_| Fault::Invalid)?;
     let envelope: Envelope = serde_json::from_slice(content).map_err(|_| Fault::Invalid)?;
     let signature = Signature::from_slice(&envelope.signature).map_err(|_| Fault::Invalid)?;
     key.verify_strict(envelope.payload.as_bytes(), &signature)
         .map_err(|_| Fault::Invalid)?;
-    let plugin: Plugin = serde_json::from_str(&envelope.payload).map_err(|_| Fault::Invalid)?;
+    Ok(envelope.payload)
+}
+
+fn decode_plugin(payload: &str) -> Result<Plugin, Fault> {
+    let plugin: Plugin = serde_json::from_str(payload).map_err(|_| Fault::Invalid)?;
     for source in [&plugin.native, &plugin.web] {
         if source.trim().is_empty() || source.len() > 128 * 1024 || source.contains('\0') {
             return Err(Fault::Invalid);

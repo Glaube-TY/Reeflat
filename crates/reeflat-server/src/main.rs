@@ -51,13 +51,15 @@ async fn workbench(
 async fn extension(State(hub): State<Hub>) -> Result<Json<Value>, StatusCode> {
     tokio::task::spawn_blocking(move || {
         let folder = hub.plugin.ok_or(StatusCode::NOT_FOUND)?;
-        let code = reeflat_core::plugin::load(&folder)
-            .map_err(|_| StatusCode::FORBIDDEN)?
-            .web;
-        let minutes = hub
+        let space = hub
             .space
             .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let code = space
+            .provisioned_plugin(&folder)
+            .map_err(|_| StatusCode::FORBIDDEN)?
+            .web;
+        let minutes = space
             .plugin_summary()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(Json(json!({"code":code,"summary":minutes})))

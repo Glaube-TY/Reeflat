@@ -1,0 +1,9 @@
+[package]
+name = "nsh-updater"
+version = "0.10.1"
+edition = "2024"
+publish = false
+description = "Fail-closed NSH configuration interface for embedded hosts without self-update"
+
+[dependencies]
+nsh-package = "=0.10.1"

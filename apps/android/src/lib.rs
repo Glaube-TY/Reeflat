@@ -46,7 +46,15 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_pluginCode(
             return None;
         }
         let folder: String = env.get_string(&directory).ok()?.into();
-        Some(reeflat_core::plugin::load(Path::new(&folder)).ok()?.native)
+        Some(
+            SPACE
+                .get()?
+                .lock()
+                .ok()?
+                .provisioned_plugin(Path::new(&folder))
+                .ok()?
+                .native,
+        )
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
         .ok()

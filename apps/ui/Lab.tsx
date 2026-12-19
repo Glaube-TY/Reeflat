@@ -218,21 +218,33 @@ function Symbols() {
 }
 
 function Extension(props:{token:string}) {
+  const pending = signal("");
   const status = signal("");
   let lease = 0;
   cleanup(() => { lease++; host.post("extension", "close"); });
-  async function open() {
+  async function open(fingerprint = "") {
+    pending.set("");
     const current = ++lease;
     status.set("加载中");
     try {
       const request = platform.os === "web" ? await (await fetch("/api/extension", { headers: {Authorization:"Bearer "+props.token} })).json() : {};
       if (current !== lease) return;
-      const result = await host.call<string>("extension", request);
-      if (current === lease) status.set(result);
+      const result = await host.call<string | {fingerprint:string}>("extension", fingerprint ? {fingerprint} : request);
+      if (current !== lease) return;
+      if (typeof result === "string") status.set(result);
+      else {
+        pending.set(result.fingerprint);
+        status.set("核对插件指纹后再信任");
+      }
     } catch { if (current === lease) status.set("未安装或验证失败"); }
   }
   return <View class="gap-3">
-    <Action label="加载外部插件" press={open} />
+    <Action label="加载外部插件" press={() => open()} />
+    {pending() !== "" && <View class="gap-3">
+      <Text class="text-foreground">{pending()}</Text>
+      <Action label="信任此版本并加载" press={() => open(pending())} />
+      <Action label="拒绝" press={() => { pending.set(""); status.set("已拒绝"); }} />
+    </View>}
     <Text class="text-foreground">{status()}</Text>
   </View>;
 }
