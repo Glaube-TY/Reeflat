@@ -1,11 +1,20 @@
+mod export;
+mod generation;
 pub mod plugin;
+mod sparse;
 mod workbench;
-use reeflat_contract::{Daily, Fault, Reading, Receipt, Request, week_ending};
-use rusqlite::{Connection, params};
-use std::{fs::File, path::Path};
+
+use generation::Stores;
+use reeflat_contract::{Daily, Fault, Hlc, Reading, Receipt, Request, SpaceManifest, week_ending};
+use rusqlite::OptionalExtension;
+use serde_json::json;
+use std::{fs::File, path::PathBuf};
 
 pub struct Space {
-    connection: Connection,
+    root: PathBuf,
+    manifest: SpaceManifest,
+    stores: Stores,
+    clock: Hlc,
     _lease: File,
 }
 
@@ -14,58 +23,57 @@ fn storage<T>(_: T) -> Fault {
 }
 
 impl Space {
-    pub fn open(directory: &Path) -> Result<Self, Fault> {
-        std::fs::create_dir_all(directory).map_err(storage)?;
-        let lease = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(directory.join("space.lock"))
-            .map_err(storage)?;
-        lease.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => Fault::Busy,
-            _ => Fault::Storage,
-        })?;
-        let connection = Connection::open(directory.join("reading.sqlite")).map_err(storage)?;
-        connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS reading(
-            id TEXT PRIMARY KEY NOT NULL, day TEXT NOT NULL, title TEXT NOT NULL,
-            minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440)
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS reading_day ON reading(day);
-        CREATE TABLE IF NOT EXISTS layout(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,panels TEXT NOT NULL) STRICT;",
-            )
-            .map_err(storage)?;
-        Ok(Self {
-            connection,
-            _lease: lease,
-        })
-    }
-
     pub fn run_job(&mut self, reading: &Reading) -> Result<String, Fault> {
         reading.validate()?;
-        let transaction = self.connection.transaction().map_err(storage)?;
-        transaction
-            .execute(
-                "INSERT INTO reading(id, day, title, minutes) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(id) DO NOTHING",
-                params![reading.id, reading.day, reading.title, reading.minutes],
-            )
-            .map_err(storage)?;
-        let stored = transaction
+        let prior = self
+            .stores
+            .records
             .query_row(
                 "SELECT id,day,title,minutes FROM reading WHERE id=?1",
                 [&reading.id],
                 read_row,
             )
+            .optional()
             .map_err(storage)?;
-        if &stored != reading {
-            return Err(Fault::Conflict);
+        if let Some(entry) = prior {
+            if entry != *reading {
+                return Err(Fault::Conflict);
+            }
+            self.flush_changes()?;
+        } else {
+            let ops = [
+                self.edit(
+                    "reading",
+                    &reading.id,
+                    "day",
+                    None,
+                    Some(json!(reading.day)),
+                )?,
+                self.edit(
+                    "reading",
+                    &reading.id,
+                    "title",
+                    None,
+                    Some(json!(reading.title)),
+                )?,
+                self.edit(
+                    "reading",
+                    &reading.id,
+                    "minutes",
+                    None,
+                    Some(json!(reading.minutes)),
+                )?,
+            ];
+            self.merge_ops(&ops)?;
         }
-        transaction.commit().map_err(storage)?;
-        Ok(stored.id)
+        self.stores
+            .local
+            .execute(
+                "INSERT INTO jobs VALUES(?1,'done') ON CONFLICT DO NOTHING",
+                [&reading.id],
+            )
+            .map_err(storage)?;
+        Ok(reading.id.clone())
     }
 
     pub fn execute(&mut self, request: Request) -> Result<Receipt, Fault> {
@@ -78,10 +86,10 @@ impl Space {
             }
         };
         let mut query = self
-            .connection
+            .stores.records
             .prepare(
                 "SELECT id,day,title,minutes FROM reading
-             WHERE day BETWEEN ?1 AND ?2 ORDER BY day DESC,rowid DESC",
+             WHERE day BETWEEN ?1 AND ?2 ORDER BY day DESC,wall_ms DESC,logical DESC,node_id DESC,id DESC",
             )
             .map_err(storage)?;
         let records = query
@@ -124,6 +132,38 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reading> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn each_connection_uses_the_space_policy() {
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("space.lock"), b"stale").unwrap();
+        let space = Space::open(root.path()).unwrap();
+        for store in [
+            &space.stores.meta,
+            &space.stores.records,
+            &space.stores.sync,
+            &space.stores.local,
+        ] {
+            for (name, expected) in [
+                ("journal_mode", "wal"),
+                ("foreign_keys", "1"),
+                ("synchronous", "2"),
+                ("busy_timeout", "5000"),
+                ("quick_check", "ok"),
+            ] {
+                let actual: String = store
+                    .pragma_query_value(None, name, |row| {
+                        if let Ok(number) = row.get::<_, i64>(0) {
+                            Ok(number.to_string())
+                        } else {
+                            row.get(0)
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     fn sample() -> Reading {
         Reading {

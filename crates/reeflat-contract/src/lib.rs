@@ -1,6 +1,35 @@
 use serde::{Deserialize, Serialize};
 use time::{Date, macros::format_description};
 
+mod decimal;
+pub use decimal::ExactDecimal;
+mod primitives;
+pub use primitives::*;
+
+pub const SPARSE_FORMAT: &str = "sparse-records@1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SparseOp {
+    pub op_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub attr_key: String,
+    pub element_id: Option<String>,
+    pub value: serde_json::Value,
+    pub deleted: bool,
+    pub hlc: Hlc,
+    #[serde(default)]
+    pub seen: std::collections::BTreeMap<String, (u64, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conflict {
+    pub winner_id: String,
+    pub branch: SparseOp,
+}
+
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -16,7 +45,20 @@ pub enum Fault {
     Conflict,
     Busy,
     Storage,
+    Corrupt,
+    RecoveryRequired,
+    Integrity,
+    ClockExhausted,
 }
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
+        output.write_str(code.as_str().ok_or(std::fmt::Error)?)
+    }
+}
+
+impl std::error::Error for Fault {}
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -48,22 +90,36 @@ pub fn week_ending(end: &str) -> Result<[String; 7], Fault> {
 }
 
 impl Reading {
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 80
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+
+    pub fn valid_day(day: &str) -> bool {
+        calendar_day(day).is_ok()
+    }
+
+    pub fn valid_title(title: &str) -> bool {
+        !title.trim().is_empty()
+            && title.chars().count() <= 160
+            && !title.chars().any(char::is_control)
+    }
+
+    pub fn valid_minutes(minutes: u64) -> bool {
+        (1..=1440).contains(&minutes)
+    }
+
     pub fn validate(&self) -> Result<(), Fault> {
-        calendar_day(&self.day)?;
-        if self.id.is_empty()
-            || self.id.len() > 80
-            || !self
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || self.title.trim().is_empty()
-            || self.title.chars().count() > 160
-            || self.title.chars().any(char::is_control)
-            || !(1..=1440).contains(&self.minutes)
+        if Self::valid_id(&self.id)
+            && Self::valid_day(&self.day)
+            && Self::valid_title(&self.title)
+            && Self::valid_minutes(self.minutes.into())
         {
-            return Err(Fault::Invalid);
+            Ok(())
+        } else {
+            Err(Fault::Invalid)
         }
-        Ok(())
     }
 }
 

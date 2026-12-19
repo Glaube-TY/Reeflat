@@ -57,44 +57,126 @@ impl Space {
                 Ok(json!({"start":start,"total":total,"rows":rows}))
             }
             Action::Place { panels } => {
-                if panels.iter().any(|panel| {
-                    !(-4096..=4096).contains(&panel.x)
-                        || !(-4096..=4096).contains(&panel.y)
-                        || !(50..=200).contains(&panel.zoom)
-                }) {
+                if !panels.iter().all(Panel::valid) {
                     return Err(Fault::Invalid);
                 }
-                self.connection.execute("INSERT INTO layout(id,revision,panels) VALUES(1,1,?1) ON CONFLICT(id) DO UPDATE SET revision=revision+1,panels=excluded.panels",[json!(panels).to_string()]).map_err(storage)?;
-                self.layout()
+                let revision = self.layout()?["revision"]
+                    .as_u64()
+                    .ok_or(Fault::Corrupt)?
+                    .checked_add(1)
+                    .ok_or(Fault::Invalid)?;
+                let value = json!({"revision":revision,"panels":panels});
+                self.save_layout(value.clone())?;
+                Ok(value)
             }
             Action::Layout => self.layout(),
         }
     }
 
+    fn save_layout(&mut self, value: Value) -> Result<(), Fault> {
+        let op = self.edit("workbench", "canvas", "layout", None, Some(value))?;
+        self.merge_ops(&[op])
+    }
+
     fn layout(&self) -> Result<Value, Fault> {
-        let row: Option<(i64, String)> = self
-            .connection
-            .query_row("SELECT revision,panels FROM layout WHERE id=1", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+        let row: Option<String> = self
+            .stores
+            .records
+            .query_row(
+                "SELECT value_json FROM attributes WHERE entity_type='workbench'
+             AND entity_id='canvas' AND attr_key='layout' AND element_id='' AND deleted=0",
+                [],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(storage)?;
         match row {
+            Some(encoded) => serde_json::from_str(&encoded).map_err(storage),
             None => Ok(
                 json!({"revision":0,"panels":[{"x":14,"y":16,"zoom":100},{"x":146,"y":136,"zoom":100}]}),
-            ),
-            Some((revision, text)) => Ok(
-                json!({"revision":revision,"panels":serde_json::from_str::<[Panel;2]>(&text).map_err(storage)?}),
             ),
         }
     }
 
+    pub(crate) fn import_workbench(&mut self) -> Result<(), Fault> {
+        let path = self.root.join("reading.sqlite");
+        if !path.try_exists().map_err(storage)? {
+            return Ok(());
+        }
+        if !std::fs::symlink_metadata(&path).map_err(storage)?.is_file() {
+            return Err(Fault::Integrity);
+        }
+        let original =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(storage)?;
+        original
+            .execute_batch("PRAGMA trusted_schema=OFF;")
+            .map_err(storage)?;
+        let mut query = original
+            .prepare("SELECT id,day,title,minutes FROM reading ORDER BY rowid")
+            .map_err(storage)?;
+        for entry in query.query_map([], crate::read_row).map_err(storage)? {
+            self.run_job(&entry.map_err(storage)?)?;
+        }
+        if original.table_exists(None, "layout").map_err(storage)?
+            && let Some((revision, encoded)) = original
+                .query_row("SELECT revision,panels FROM layout WHERE id=1", [], |row| {
+                    Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(storage)?
+        {
+            let panels: [Panel; 2] = serde_json::from_str(&encoded).map_err(storage)?;
+            self.save_layout(json!({"revision":revision,"panels":panels}))?;
+        }
+        Ok(())
+    }
+
     pub fn plugin_summary(&self) -> Result<u64, Fault> {
-        self.connection
+        self.stores
+            .records
             .query_row("SELECT COALESCE(SUM(minutes),0) FROM reading", [], |row| {
                 row.get(0)
             })
             .map_err(storage)
+    }
+}
+
+pub(crate) fn validate_field(op: &reeflat_contract::SparseOp) -> Result<(), Fault> {
+    use reeflat_contract::Reading;
+    if op.entity_type == "reading" && !Reading::valid_id(&op.entity_id) {
+        return Err(Fault::Invalid);
+    }
+    if op.deleted {
+        return Ok(());
+    }
+    let valid = match (op.entity_type.as_str(), op.attr_key.as_str()) {
+        ("reading", "title") => {
+            op.element_id.is_none() && op.value.as_str().is_some_and(Reading::valid_title)
+        }
+        ("reading", "day") => {
+            op.element_id.is_none() && op.value.as_str().is_some_and(Reading::valid_day)
+        }
+        ("reading", "minutes") => {
+            op.element_id.is_none() && op.value.as_u64().is_some_and(Reading::valid_minutes)
+        }
+        ("workbench", "layout") => {
+            let panels: [Panel; 2] =
+                serde_json::from_value(op.value["panels"].clone()).map_err(|_| Fault::Invalid)?;
+            op.element_id.is_none()
+                && op.value["revision"].is_u64()
+                && panels.iter().all(Panel::valid)
+        }
+        _ => true,
+    };
+    if valid { Ok(()) } else { Err(Fault::Invalid) }
+}
+
+impl Panel {
+    fn valid(&self) -> bool {
+        (-4096..=4096).contains(&self.x)
+            && (-4096..=4096).contains(&self.y)
+            && (50..=200).contains(&self.zoom)
     }
 }
 

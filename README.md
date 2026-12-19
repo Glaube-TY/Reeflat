@@ -31,6 +31,7 @@ AI 将支持跨模块分析与自动化。
 | `apps/android` | Android 8.0 及以上的 NshView 和 JNI 桥 |
 
 请先阅读[构建说明](docs/build.md)。
+[空间与离线数据](docs/storage.md)介绍检查点、恢复和导出。
 另见[贡献指南](CONTRIBUTING.md)和[安全说明](SECURITY.md)。
 
 ## 许可
