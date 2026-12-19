@@ -18,6 +18,7 @@ mod application;
 mod backup;
 mod database;
 mod preferences;
+pub mod records;
 mod recovery;
 mod service;
 mod snapshots;

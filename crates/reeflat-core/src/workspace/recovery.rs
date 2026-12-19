@@ -288,13 +288,13 @@ fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
         BAD,
     )?;
     for query in [
-        "SELECT 1 FROM managed_files f WHERE revision!=(SELECT count(*) FROM managed_file_versions v WHERE v.file_id=f.file_id) OR revision<1",
-        "SELECT 1 FROM managed_file_versions v LEFT JOIN managed_file_versions p ON v.previous_version_id=p.version_id WHERE (v.revision=1 AND v.previous_version_id IS NOT NULL) OR (v.revision>1 AND (p.file_id IS NOT v.file_id OR p.revision!=v.revision-1))",
+        "SELECT 1 FROM managed_files f WHERE f.revision<1 OR NOT EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision=f.revision AND v.created_at=f.updated_at AND f.deleted_at IS CASE WHEN v.content_deleted THEN v.created_at ELSE NULL END) OR EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision>f.revision)",
+        "SELECT 1 FROM managed_file_versions v LEFT JOIN managed_file_versions p ON v.previous_version_id=p.version_id WHERE (v.revision=1 AND v.previous_version_id IS NOT NULL) OR (v.revision>1 AND ((p.version_id IS NULL AND NOT EXISTS(SELECT 1 FROM entity_ownerships WHERE entity_id=v.previous_version_id AND entity_type_key='managed-file-version' AND purged_at IS NOT NULL)) OR (p.version_id IS NOT NULL AND (p.file_id!=v.file_id OR p.revision!=v.revision-1 OR p.created_at>v.created_at))))",
         "SELECT 1 FROM workspace_panels p LEFT JOIN workspaces w USING(workspace_id) WHERE w.workspace_id IS NULL OR (w.deleted_at IS NOT NULL AND p.deleted_at IS NULL)",
         "SELECT 1 FROM managed_file_versions v LEFT JOIN file_objects o USING(object_id) WHERE v.content_deleted=0 AND (o.object_id IS NULL OR length(v.request_digest)!=64)",
-        "SELECT 1 FROM sparse_receipts r LEFT JOIN sparse_records s ON s.entity_id=r.entity WHERE s.entity_id IS NULL OR r.revision>s.revision OR r.revision<1 OR length(r.digest)!=64",
+        "SELECT 1 FROM sparse_receipts r LEFT JOIN sparse_records s ON s.entity_id=r.entity WHERE r.revision<1 OR length(r.digest)!=64 OR (NOT EXISTS (SELECT 1 FROM sparse_journal j WHERE j.request=r.request AND j.id=r.digest AND j.pending=0 AND j.isolation='') AND (s.entity_id IS NULL OR r.revision>s.revision))",
         "SELECT 1 FROM sparse_history h JOIN sparse_records s ON s.entity_id=h.entity WHERE h.revision>s.revision OR h.revision<1",
-        "SELECT 1 FROM sparse_journal WHERE NOT json_valid(envelope) OR request NOT IN (SELECT request FROM sparse_receipts)",
+        "SELECT 1 FROM sparse_journal WHERE NOT json_valid(envelope) OR (pending=0 AND isolation='' AND NOT EXISTS (SELECT 1 FROM sparse_receipts r WHERE r.request=sparse_journal.request AND r.digest=sparse_journal.id))",
     ] {
         require(!db.prepare(query)?.exists([])?, BAD)?
     }
@@ -339,7 +339,7 @@ fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
             BAD,
         )?;
         if let Some(control) = result["fileVersion"]["control"].as_object() {
-            require(control.get("RequestID")==Some(&row["request_id"])&&db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=? AND file_id=? AND version_id=? AND object_id=?")?.exists(params![row["request_id"].as_str(),control.get("FileID").and_then(Value::as_str),control.get("VersionID").and_then(Value::as_str),control.get("ObjectID").and_then(Value::as_str)])?,BAD)?
+            require(control.get("RequestID")==Some(&row["request_id"])&&db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=?1 AND file_id=?2 AND version_id=?3 AND object_id=?4 UNION ALL SELECT 1 FROM entity_ownerships v JOIN entity_ownerships o ON o.entity_id=?4 WHERE v.entity_id=?3 AND v.entity_type_key='managed-file-version' AND o.entity_type_key='file-object' AND v.purged_at IS NOT NULL AND o.purged_at IS NOT NULL AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)")?.exists(params![row["request_id"].as_str(),control.get("FileID").and_then(Value::as_str),control.get("VersionID").and_then(Value::as_str),control.get("ObjectID").and_then(Value::as_str)])?,BAD)?
         }
     }
     references(path, db)
@@ -383,6 +383,7 @@ fn runtime(db: &Connection) -> Result<()> {
         size += body.len();
         require(count <= 4096 && *items <= 128 && size <= 40 << 20, BAD)?
     }
+    records::validate_scoped_inputs(db)?;
     service::validate_intents(db)
 }
 pub(super) fn inspect(path: &Path, g: &Generation, rebuild: bool) -> Result<()> {

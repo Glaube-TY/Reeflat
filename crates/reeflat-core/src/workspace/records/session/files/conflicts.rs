@@ -1,0 +1,266 @@
+use super::*;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Selection<'a> {
+    conflict_fingerprint: &'a str,
+    file_id: &'a str,
+    transaction_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<Blob>,
+}
+#[derive(Serialize)]
+struct Blob {
+    sha256: String,
+    bytes: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Unit<'a> {
+    kind: &'static str,
+    rule: &'static str,
+    changes: Option<()>,
+    file_resolution: Selection<'a>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Batch<'a> {
+    epoch: &'a str,
+    request_id: &'a str,
+    units: [Unit<'a>; 1],
+}
+struct Branches {
+    proof: String,
+    versions: Vec<Value>,
+    base: Option<Control>,
+    remote: Map<String>,
+}
+impl Session<'_> {
+    pub(super) fn has_conflict(&self, s: &Stores, file: &str) -> Result<bool> {
+        Ok(s.db[1].prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=? AND json_array_length(CAST(conflicts AS TEXT))>0")?.exists([file])?)
+    }
+    fn branches(&self, s: &Stores, c: &Control) -> Result<Branches> {
+        let db = &s.db[1];
+        let (raw,revision):(Vec<u8>,i64)=db.query_row("SELECT conflicts,revision FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=?",[&c.file],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(CONFLICT)?;
+        let conflicts: Vec<Value> = serde_json::from_slice(&raw)?;
+        require(!conflicts.is_empty(), CONFLICT)?;
+        let mut versions = vec![
+            json!({"transactionId":c.request,"versionId":c.version,"deviceId":s.g.device_id,"local":true,"revision":c.revision(),"size":c.size,"deleted":c.content_deleted}),
+        ];
+        let mut base = None;
+        let mut remote = Map::new();
+        for branch in conflicts {
+            let uuid = string(&branch, "id");
+            require(is_id(uuid), BAD)?;
+            let incoming = &branch["incoming"];
+            let text = &incoming["body"]["value"];
+            if base.is_none()
+                && let Some(hash) = text["baseSha256"].as_str()
+                && valid_digest(hash)
+            {
+                let request:Option<String>=db.query_row("SELECT v.request_id FROM managed_file_versions v JOIN file_objects o USING(object_id) WHERE v.file_id=? AND o.content_hash=? AND v.content_deleted=0 ORDER BY v.revision DESC LIMIT 1",params![c.file,hash],|r|r.get(0)).optional()?;
+                if let Some(request) = request {
+                    base = self.committed(s, &request)?
+                }
+            }
+            if uuid == c.request {
+                continue;
+            }
+            let size = string(text, "bytes").parse::<u64>().unwrap_or_default();
+            let deleted = branch["kind"] == "delete_edit"
+                && incoming.as_object().is_none_or(|m| m.is_empty());
+            versions.push(json!({"transactionId":uuid,"versionId":uuid,"deviceId":"","local":false,"revision":revision,"size":size,"deleted":deleted}));
+            if !deleted {
+                remote.insert(uuid.into(), string(text, "sha256").into());
+            }
+        }
+        Ok(Branches {
+            proof: format!("sha256:{}", digest(raw)),
+            versions,
+            base,
+            remote,
+        })
+    }
+    fn resolution(&self, s: &Stores, c: &Control, v: &Value, write: bool) -> Result<Value> {
+        let fp = string(v, "conflictFingerprint");
+        let transaction = string(v, "transactionId");
+        let request = string(v, "requestId");
+        require(
+            fp.strip_prefix("sha256:").is_some_and(valid_digest),
+            CONFLICT,
+        )?;
+        let mut result =
+            json!({"requestId":request,"status":"unknown","selection":null,"published":false});
+        let binding:Option<String>=s.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND setting_key='sync-v1-binding'",[format!("device:{}",s.g.device_id)],|r|r.get(0)).optional()?;
+        let Some(raw) = binding.filter(|_| !s.offline) else {
+            require(!write, DENY)?;
+            return Ok(result);
+        };
+        let binding: Value = serde_json::from_str(&raw)?;
+        let epoch = string(&binding, "epoch");
+        let db = &s.db[1];
+        let pending: Option<(Vec<u8>, String, Option<i64>)> = db
+            .query_row(
+                "SELECT body,status,server_seq FROM sync_outbox WHERE request_id=? AND epoch=?",
+                params![request, epoch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((raw, status, seq)) = pending {
+            let batch: Value = serde_json::from_slice(&raw)?;
+            let selected = &batch["units"][0]["fileResolution"];
+            require(
+                selected["fileId"] == c.file
+                    && selected["transactionId"] == transaction
+                    && selected["conflictFingerprint"] == fp,
+                CONFLICT,
+            )?;
+            if write {
+                require(
+                    status != "blocked"
+                        && match v["sourceBase64"].as_str() {
+                            Some(encoded) => {
+                                selected["blob"]["sha256"]
+                                    == digest(STANDARD.decode(encoded).map_err(|_| ARG)?)
+                            }
+                            None => selected["blob"].is_null(),
+                        },
+                    CONFLICT,
+                )?
+            }
+            result["selection"] = selected.clone();
+            if status=="blocked"{result["status"]=json!("rejected")}else if let Some(n)=seq&&db.prepare("SELECT 1 FROM sync_cursor WHERE space_id=? AND epoch=? AND last_applied_seq>=?")?.exists(params![s.g.space_id,epoch,n])?{
+ result["status"]=json!("confirmed");result["published"]=json!(true)
+ }
+            return Ok(result);
+        }
+        if !write {
+            result["status"] = json!("not-found");
+            return Ok(result);
+        }
+        require(v["blob"].is_null(), DENY)?;
+        require(binding["role"] != "hub", UNAVAILABLE)?;
+        let branches = self.branches(s, c)?;
+        require(
+            fp == branches.proof
+                && branches
+                    .versions
+                    .iter()
+                    .any(|b| b["transactionId"] == transaction),
+            CONFLICT,
+        )?;
+        let blob = if let Some(encoded) = v["sourceBase64"].as_str() {
+            let bytes = STANDARD.decode(encoded).map_err(|_| ARG)?;
+            require(
+                !bytes.is_empty()
+                    && bytes.len() <= 4 << 20
+                    && std::str::from_utf8(&bytes).is_ok()
+                    && !bytes.contains(&0),
+                ARG,
+            )?;
+            let sha256 = digest(&bytes);
+            let base = s.path.join("files/.platform/sync-blobs/durable");
+            backup::ensure_dir(&base)?;
+            let path = base.join(&sha256);
+            if !present(&path)? {
+                write_new(&path, &bytes)?
+            } else {
+                require(read(&path, 4 << 20)? == bytes, BAD)?
+            }
+            Some(Blob {
+                sha256,
+                bytes: bytes.len().to_string(),
+            })
+        } else {
+            None
+        };
+        let selection = Selection {
+            conflict_fingerprint: fp,
+            file_id: &c.file,
+            transaction_id: transaction,
+            blob,
+        };
+        result["selection"] = serde_json::to_value(&selection)?;
+        let raw = encode(&Batch {
+            epoch,
+            request_id: request,
+            units: [Unit {
+                kind: "transaction",
+                rule: "file-resolution",
+                changes: None,
+                file_resolution: selection,
+            }],
+        })?;
+        self.check(true)?;
+        db.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,raw,digest(&raw)])?;
+        Ok(result)
+    }
+    pub(super) fn conflicts(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
+        self.check(false)?;
+        if op == "files.conflicts.list" {
+            let limit = v["limit"].as_u64().unwrap_or(5) as usize;
+            require(limit <= 5, ARG)?;
+            let mut items = vec![];
+            for file in ids(
+                &s.db[1],
+                "SELECT file_id FROM managed_files WHERE module_key=? ORDER BY file_id",
+                [&self.module],
+            )? {
+                if !self.has_conflict(s, &file)? {
+                    continue;
+                }
+                let c = self.current_file(s, &file)?.ok_or(BAD)?;
+                let b = self.branches(s, &c)?;
+                items.push(json!({"fingerprint":b.proof,"fileId":file,"name":c.relative_path.rsplit('/').next().unwrap_or_default().chars().take(160).collect::<String>(),"versionCount":b.versions.len(),"base":b.base.map(|a|json!({"versionId":a.version,"revision":a.revision()}))}))
+            }
+            return index::page(items, v, &self.file_state(s)?, limit);
+        }
+        let mut c = self.current_file(s, string(v, "fileId"))?.ok_or(MISS)?;
+        if matches!(op, "files.conflicts.outcome" | "files.conflicts.resolve") {
+            return self.resolution(s, &c, v, op.ends_with("resolve"));
+        }
+        let b = self.branches(s, &c)?;
+        require(v["fingerprint"] == b.proof, CONFLICT)?;
+        if op == "files.conflicts.versions" {
+            let limit = v["limit"].as_u64().unwrap_or(8) as usize;
+            require(limit <= 8, ARG)?;
+            return index::page(b.versions, v, &b.proof, limit);
+        }
+        let tx = string(v, "transactionId");
+        require((v["base"] == true) == tx.is_empty(), ARG)?;
+        let bytes = if tx.is_empty() {
+            c = b.base.ok_or(MISS)?;
+            c.bytes(s)?
+        } else if tx == c.request {
+            c.bytes(s)?
+        } else {
+            let hash = b.remote.get(tx).filter(|h| valid_digest(h)).ok_or(MISS)?;
+            let row = b
+                .versions
+                .iter()
+                .find(|v| v["transactionId"] == tx)
+                .ok_or(MISS)?;
+            let object:Option<String>=s.db[1].query_row("SELECT relative_path FROM file_objects WHERE content_hash=? ORDER BY object_id LIMIT 1",[hash],|r|r.get(0)).optional()?;
+            let path = if let Some(p) = object {
+                require(p.split('/').all(leaf), BAD)?;
+                s.path.join("files").join(p)
+            } else {
+                s.path.join("files/.platform/sync-blobs/durable").join(hash)
+            };
+            let bytes = read(&path, 4 << 20)?;
+            require(
+                digest(&bytes) == *hash && bytes.len() == number(row, "size") as usize,
+                EXTERNAL,
+            )?;
+            c.version = tx.into();
+            c.request = tx.into();
+            c.content_hash = hash.clone();
+            c.size = bytes.len();
+            c.content_deleted = false;
+            c.expected_revision = number(row, "revision") - 1;
+            bytes
+        };
+        let mut info = c.metadata();
+        chunk(&mut info, &bytes, v, true, false)?;
+        Ok(info)
+    }
+}

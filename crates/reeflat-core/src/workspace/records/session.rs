@@ -1,0 +1,327 @@
+use super::*;
+mod files;
+mod mutations;
+mod scoped;
+
+use files::*;
+const ARG: Error = Error("invalid_argument");
+const DENY: Error = Error("forbidden");
+const MISS: Error = Error("not_found");
+const CONFLICT: Error = Error("conflict");
+const LIMIT: Error = Error("body_too_large");
+const UNAVAILABLE: Error = Error("capability_unavailable");
+const ASSETS: &str = "reeflat-attachments";
+pub trait Authority: Send + Sync {
+    fn current(&self) -> bool;
+    fn reference(&self, _intent: &str, _fields: &Value, _creating: bool) -> bool {
+        false
+    }
+    fn field(&self, _collection: &str, _field: &str, _write: bool) -> bool {
+        true
+    }
+    fn open(&self, _path: &Path, _hash: &str, _size: usize) -> Result<()> {
+        Err(UNAVAILABLE)
+    }
+}
+pub struct Session<'a> {
+    root: &'a Root,
+    module: String,
+    installation: String,
+    read: bool,
+    write: bool,
+    authority: &'a dyn Authority,
+    grants: Mutex<Map<Pin>>,
+    prefixes: Mutex<Map<Sha256>>,
+    #[cfg(test)]
+    pub interrupt: Option<&'static str>,
+}
+impl Root {
+    pub fn record_session<'a>(
+        &'a self,
+        module: &str,
+        installation: &str,
+        read: bool,
+        write: bool,
+        authority: &'a dyn Authority,
+    ) -> Result<Session<'a>> {
+        require(
+            reeflat_contract::schema::plugin_key(module)
+                && leaf(module)
+                && is_id(installation)
+                && authority.current(),
+            DENY,
+        )?;
+        Ok(Session {
+            root: self,
+            module: module.into(),
+            installation: installation.into(),
+            read,
+            write,
+            authority,
+            grants: Mutex::new(Map::new()),
+            prefixes: Mutex::new(Map::new()),
+            #[cfg(test)]
+            interrupt: None,
+        })
+    }
+}
+fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
+    let (write, shape) = match operation {
+        "data.attachment.read" => (false, "attachmentId versionId offset"),
+        "data.attachment.write" => (
+            true,
+            "requestId expectedRevision manifest offset name mime ?predecessor ?contentBase64",
+        ),
+        "data.get" => (false, "typeKey entityId ?includeDeleted ?withHeads"),
+        "data.list" => (
+            false,
+            "typeKey ?filters ?anyFilters ?deleted ?limit ?cursor ?descending ?orderBy",
+        ),
+        "data.commit" => (true, "requestId mutations"),
+        "data.pending" => (true, "null"),
+        "data.create" => (true, "requestId typeKey entityId values"),
+        "data.update" => (
+            true,
+            "requestId typeKey entityId expectedRevision values ?replace",
+        ),
+        "data.patch" => (true, "requestId typeKey entityId values readHeads"),
+        "data.delete" => (true, "requestId typeKey entityId expectedRevision"),
+        "data.restore" => (true, "requestId typeKey entityId expectedRevision"),
+        "data.outcome" => (true, "requestId"),
+        "data.forget" => (true, "requestId"),
+        "files.conflicts.list" => (false, "?limit ?cursor"),
+        "files.conflicts.versions" => (false, "fileId fingerprint ?limit ?cursor"),
+        "files.conflicts.read" => (
+            false,
+            "fileId fingerprint ?transactionId ?base ?offset ?encoding",
+        ),
+        "files.conflicts.resolve" => (
+            true,
+            "requestId conflictFingerprint fileId transactionId ?blob ?sourceBase64",
+        ),
+        "files.conflicts.outcome" => (
+            false,
+            "requestId conflictFingerprint fileId transactionId ?blob ?sourceBase64",
+        ),
+        "files.lookup" => (false, "path ?logicalOnly"),
+        "files.index.rebuild" => (false, "?cursor"),
+        "files.search" => (false, "query ?limit ?cursor ?markdown ?literal"),
+        "files.candidate.capture" => (true, "fileId requestId"),
+        "files.materialize" => (true, "fileId revision ?path ?checkOnly"),
+        "files.edit.prepare" => (
+            true,
+            "fileId requestId expectedRevision edits ?expectedVersionId ?expectedState",
+        ),
+        "files.upload.begin" => (
+            true,
+            "fileId requestId expectedRevision totalBytes ?expectedState ?fileExtension ?path ?mime",
+        ),
+        "files.upload.append" => (true, "requestId revision offset ?text ?contentBase64"),
+        "files.upload.state" => (true, "requestId"),
+        "files.upload.read" => (true, "requestId ?offset ?revision ?encoding ?maxTextBytes"),
+        "files.upload.commit" => (true, "requestId revision"),
+        "files.upload.discard" => (true, "requestId fileId revision"),
+        "files.list" => (
+            false,
+            "?bodyQuery ?limit ?cursor ?deleted ?newestDeleted ?newestUpdated ?fileExtension ?createdFrom ?createdUntil ?pathPrefix",
+        ),
+        "files.recent" => (
+            false,
+            "pathPrefix fileExtension limit ?offset ?sortBy ?ascendingWindow ?includeDisplay",
+        ),
+        "files.index.filtered" => (
+            false,
+            "pathPrefix fileExtension limit filter ?offset ?sortBy ?ascendingWindow ?includeDisplay",
+        ),
+        "files.index.branch" => (false, "parentId fileExtension mime limit ?state ?offset"),
+        "files.index.references" => (
+            false,
+            "pathPrefix referenceMime fileExtension fileMime sortBy sortOrder ?cursor",
+        ),
+        "files.index.summaries" => (false, "fileIds"),
+        "files.index.displays" => (false, "items"),
+        "files.read" => (false, "fileId ?revision ?encoding ?deleted"),
+        "files.read.chunk" => (
+            false,
+            "fileId ?revision ?encoding ?deleted ?seek ?offset ?maxTextBytes",
+        ),
+        "files.write" => (
+            true,
+            "fileId requestId expectedRevision ?fileExtension ?path ?mime ?expectedState ?text ?contentBase64 ?presentationPath",
+        ),
+        "files.delete" => (true, "fileId requestId expectedRevision ?expectedState"),
+        "files.restore" => (true, "fileId requestId expectedRevision ?expectedState"),
+        "files.pending" => (true, "null"),
+        "files.reconcile" => (true, "fileId requestId expectedRevision"),
+        "files.outcome" => (true, "requestId"),
+        "files.grants.list" => (false, "{}"),
+        "files.scoped.read" => (false, "path scope ?encoding ?offset ?expectedHash"),
+        "files.scoped.begin" => (
+            true,
+            "path scope requestId totalBytes ?expectedHash ?delete",
+        ),
+        "files.scoped.append" => (true, "requestId revision offset ?text ?contentBase64"),
+        "files.scoped.pending" => (false, "{}"),
+        "files.scoped.commit" => (true, "requestId ?revision"),
+        "files.scoped.outcome" => (false, "requestId ?revision"),
+        "files.scoped.forget" => (true, "requestId ?revision"),
+        "files.scoped.cancel" => (true, "requestId ?revision"),
+        "files.scoped.reconcile" => (true, "requestId ?revision"),
+        "system.files.open" => (true, "fileId revision name"),
+        _ => return Err(UNAVAILABLE),
+    };
+    if matches!(shape, "null" | "{}") {
+        require(input == shape.as_bytes(), ARG)?;
+        return Ok((write, json!({})));
+    }
+    let scoped = operation.starts_with("files.scoped.");
+    require(
+        input.len()
+            <= if scoped {
+                if shape == "requestId ?revision" {
+                    1024
+                } else {
+                    16384
+                }
+            } else {
+                15872
+            },
+        if scoped { ARG } else { LIMIT },
+    )?;
+    let v = wire::decode_value(input).map_err(|_| ARG)?;
+    let fields = v.as_object().ok_or(ARG)?;
+    for k in shape.split_whitespace().filter(|k| !k.starts_with('?')) {
+        require(fields.contains_key(k), ARG)?
+    }
+    for (k, item) in fields {
+        require(
+            shape
+                .split_whitespace()
+                .any(|s| s.trim_start_matches('?') == k),
+            ARG,
+        )?;
+        if item.is_null()
+            && (k == "cursor" && operation == "data.list"
+                || k == "mime" && operation.starts_with("files.")
+                || scoped && k == "expectedHash")
+        {
+            continue;
+        }
+        require(
+            match k.as_str() {
+                "entityId" | "fileId" | "requestId" | "versionId" | "attachmentId"
+                | "transactionId" | "expectedVersionId" | "predecessor" => {
+                    item.as_str().is_some_and(is_id)
+                }
+                "revision" | "expectedRevision" | "offset" | "totalBytes" | "ascendingWindow" => {
+                    item.as_i64().is_some_and(|n| n >= 0)
+                }
+                "limit" | "maxTextBytes" => item.as_i64().is_some_and(|n| n > 0),
+                "values" | "manifest" | "readHeads" | "filter" | "blob" => item.is_object(),
+                "filters" | "anyFilters" | "mutations" | "edits" | "items" | "fileIds" => {
+                    item.is_array()
+                }
+                "withHeads" | "includeDeleted" | "replace" | "deleted" | "descending"
+                | "literal" | "markdown" | "base" | "logicalOnly" | "checkOnly"
+                | "newestDeleted" | "newestUpdated" | "includeDisplay" | "delete" => {
+                    item.is_boolean()
+                }
+                "encoding" => matches!(item.as_str(), Some("utf8" | "base64")),
+                _ => item.is_string(),
+            },
+            ARG,
+        )?
+    }
+    Ok((write, v))
+}
+fn string<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn number(v: &Value, k: &str) -> i64 {
+    v[k].as_i64().unwrap_or_default()
+}
+fn stamp(seconds: i64) -> Result<String> {
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .map_err(|_| BAD)?
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].000Z"
+        ))
+        .map_err(|_| BAD)
+}
+fn ids(db: &Connection, sql: &str, parameters: impl rusqlite::Params) -> Result<Vec<String>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(parameters, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+fn receipt(
+    db: &Connection,
+    device: &str,
+    request: &str,
+    module: &str,
+    fingerprint: &str,
+) -> Result<Option<Value>> {
+    let row:Option<(String,String,String)>=db.query_row("SELECT owner_domain_key,request_fingerprint,result_json FROM local_command_receipts WHERE device_id=? AND request_id=?",params![device,request],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    if let Some((owner, proof, result)) = row {
+        require(owner == module && proof == fingerprint, CONFLICT)?;
+        return Ok(Some(recovery::receipt(&result)?));
+    }
+    Ok(None)
+}
+impl Session<'_> {
+    fn check(&self, write: bool) -> Result<()> {
+        require(
+            self.authority.current() && if write { self.write } else { self.read },
+            DENY,
+        )
+    }
+    fn checkpoint(&self, _phase: &str) -> Result<()> {
+        #[cfg(test)]
+        require(self.interrupt != Some(_phase), UNKNOWN)?;
+        self.check(true)
+    }
+    pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
+        let (write, request) = arguments(operation, input)?;
+        self.check(write)?;
+        let mut stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let result = if operation.starts_with("data.") {
+            self.records(&stores, operation, &request)
+        } else if operation.starts_with("files.scoped.") || operation == "files.grants.list" {
+            self.scoped(&stores, operation, &request)
+        } else {
+            self.files(&stores, operation, &request)
+        };
+        if write {
+            stores.changed()
+        }
+        self.check(write)?;
+        result
+    }
+}
+pub(in crate::workspace) fn validate_scoped_inputs(db: &Connection) -> Result<()> {
+    require(db.query_row("SELECT count(*)<=4096 AND coalesce(sum(total_bytes),0)<=41943040 AND coalesce(max(length(body)),0)<=1048576 FROM plugin_scoped_file_requests",[],|row|row.get(0))?,BAD)?;
+    require(!db.prepare("SELECT 1 FROM plugin_scoped_file_requests GROUP BY installation_id HAVING count(*)>128")?.exists([])?,BAD)?;
+    require(!db.prepare("SELECT 1 FROM plugin_scoped_file_requests WHERE typeof(body)<>'blob' OR total_bytes NOT BETWEEN 0 AND 1048576 OR length(body)>total_bytes OR revision NOT BETWEEN 0 AND 9007199254740990 OR created_at NOT BETWEEN 0 AND 8640000000000 OR deleting NOT IN(0,1) OR (deleting AND total_bytes<>0) OR phase NOT IN ('uploading','prepared','committed') OR (phase<>'uploading' AND length(body)<>total_bytes)")?.exists([])?,BAD)?;
+    let mut stmt=db.prepare("SELECT request_id,installation_id,module_key,path,scope,expected_hash FROM plugin_scoped_file_requests")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(3)?;
+        require(
+            is_id(&row.get::<_, String>(0)?)
+                && is_id(&row.get::<_, String>(1)?)
+                && reeflat_contract::schema::plugin_key(&row.get::<_, String>(2)?)
+                && match row.get::<_, String>(4)?.as_str() {
+                    "device" => valid_path(&path).is_ok(),
+                    "external" => path.len() <= 8192 && Path::new(&path).is_absolute(),
+                    _ => false,
+                }
+                && row
+                    .get::<_, Option<String>>(5)?
+                    .as_deref()
+                    .is_none_or(valid_digest),
+            BAD,
+        )?;
+    }
+    Ok(())
+}

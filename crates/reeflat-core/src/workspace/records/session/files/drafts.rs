@@ -1,0 +1,457 @@
+use super::*;
+pub(super) struct Draft {
+    pub control: Control,
+    pub revision: i64,
+    pub bytes: Vec<u8>,
+    pub upload: bool,
+}
+pub(super) fn progress(c: &Control, revision: i64, received: usize) -> Value {
+    let mut v = json!({"status":"uploading","requestId":c.request,"fileId":c.file,"path":c.path(),"expectedRevision":c.expected_revision,"totalBytes":c.size,"receivedBytes":received,"revision":revision,"ready":received==c.size});
+    if c.expected_state.is_some() {
+        v["expectedState"] = json!(c.expected_state)
+    }
+    v
+}
+fn edit(original: &[u8], v: &Value) -> Result<Vec<u8>> {
+    let source = std::str::from_utf8(original).map_err(|_| ARG)?;
+    let edits = v["edits"].as_array().ok_or(ARG)?;
+    require((1..=8).contains(&edits.len()), ARG)?;
+    let mut bytes = vec![];
+    let mut position = 0;
+    for edit in edits {
+        let start = edit["start"].as_u64().ok_or(ARG)? as usize;
+        let end = edit["end"].as_u64().ok_or(ARG)? as usize;
+        let text = edit["text"].as_str().ok_or(ARG)?;
+        require(
+            edit.as_object().is_some_and(|m| m.len() == 3)
+                && text.encode_utf16().count() <= 8192
+                && start >= position
+                && end >= start
+                && source.is_char_boundary(start)
+                && source.is_char_boundary(end),
+            ARG,
+        )?;
+        bytes.extend_from_slice(&original[position..start]);
+        bytes.extend_from_slice(text.as_bytes());
+        position = end;
+    }
+    bytes.extend_from_slice(&original[position..]);
+    Ok(bytes)
+}
+impl Session<'_> {
+    pub(super) fn draft(&self, s: &Stores, request: &str, upload: bool) -> Result<Option<Draft>> {
+        let sql = if upload {
+            "SELECT file_id,version_id,object_id,expected_revision,total_bytes,revision,content_hash,file_extension,logical_path,mime,expected_state,body,0 FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=?"
+        } else {
+            "SELECT file_id,version_id,object_id,expected_revision,byte_count,0,content_hash,file_extension,logical_path,mime,expected_state,body,content_deleted FROM plugin_file_write_intents WHERE request_id=? AND installation_id=? AND module_key=?"
+        };
+        let draft = s.db[3]
+            .query_row(sql, params![request, self.installation, self.module], |r| {
+                Ok(Draft {
+                    upload,
+                    revision: r.get(5)?,
+                    bytes: r.get(11)?,
+                    control: Control {
+                        file: r.get(0)?,
+                        version: r.get(1)?,
+                        object: r.get(2)?,
+                        request: request.into(),
+                        module_key: self.module.clone(),
+                        expected_revision: r.get(3)?,
+                        size: r.get(4)?,
+                        content_hash: r.get(6)?,
+                        extension: r.get(7)?,
+                        relative_path: r.get(8)?,
+                        mime: r.get(9)?,
+                        expected_state: r.get(10)?,
+                        content_deleted: r.get(12)?,
+                    },
+                })
+            })
+            .optional()?;
+        if let Some(d) = &draft {
+            d.control.verify()?;
+            require(d.control.content_hash == digest(&d.bytes), BAD)?
+        }
+        Ok(draft)
+    }
+    fn new_control(&self, s: &Stores, v: &Value) -> Result<Control> {
+        let file = string(v, "fileId");
+        let prior = self.current_file(s, file)?;
+        let revision = number(v, "expectedRevision");
+        require(
+            prior.as_ref().map_or(0, Control::revision) == revision,
+            CONFLICT,
+        )?;
+        let relative_path = if let Some(name) = v["path"].as_str() {
+            self.logical(s, name)?
+        } else {
+            prior
+                .as_ref()
+                .map_or_else(String::new, |p| p.relative_path.clone())
+        };
+        let extension = v["fileExtension"].as_str().unwrap_or("txt").to_string();
+        require(
+            prior
+                .as_ref()
+                .is_none_or(|p| p.extension == extension && p.relative_path == relative_path),
+            CONFLICT,
+        )?;
+        Ok(Control {
+            file: file.into(),
+            version: id()?,
+            object: id()?,
+            request: string(v, "requestId").into(),
+            mime: v["mime"].as_str().map(str::to_owned),
+            module_key: self.module.clone(),
+            relative_path,
+            extension,
+            expected_state: v["expectedState"].as_str().map(str::to_owned),
+            expected_revision: revision,
+            content_hash: digest([]),
+            size: number(v, "totalBytes") as usize,
+            content_deleted: false,
+        })
+    }
+    fn prepare_upload(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
+        let request = string(v, "requestId");
+        let file = string(v, "fileId");
+        require(
+            self.fence(s, request)?.is_none()
+                && self.committed(s, request)?.is_none()
+                && self.draft(s, request, false)?.is_none(),
+            CONFLICT,
+        )?;
+        let (c, bytes) = if op == "files.upload.begin" {
+            (self.new_control(s, v)?, vec![])
+        } else {
+            self.check(false)?;
+            let mut prior = self.current_file(s, file)?.ok_or(MISS)?;
+            let original = prior.bytes(s)?;
+            let bytes = if op == "files.candidate.capture" {
+                require(s.db[3].prepare("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=? AND phase='ready'")?.exists(params![self.module,file])?,CONFLICT)?;
+                read(&self.base(s).join(location(&s.db[3], &prior)?), 4 << 20)?
+            } else {
+                require(
+                    number(v, "expectedRevision") == prior.revision()
+                        && v["expectedVersionId"]
+                            .as_str()
+                            .is_none_or(|h| h == prior.version),
+                    CONFLICT,
+                )?;
+                edit(&original, v)?
+            };
+            prior.request = request.into();
+            prior.content_deleted = false;
+            prior.version = id()?;
+            prior.object = id()?;
+            prior.size = bytes.len();
+            prior.content_hash = digest(&bytes);
+            prior.expected_revision += 1;
+            prior.expected_state = v["expectedState"].as_str().map(str::to_owned);
+            (prior, bytes)
+        };
+        c.verify()?;
+        if let Some(d) = self.draft(s, request, true)? {
+            let old = d.control;
+            require(
+                old.file == file
+                    && old.size == c.size
+                    && old.expected_revision == c.expected_revision
+                    && old.expected_state == c.expected_state
+                    && old.extension == c.extension
+                    && old.mime == c.mime
+                    && old.path() == c.path()
+                    && (op == "files.upload.begin" || old.content_hash == c.content_hash),
+                CONFLICT,
+            )?;
+            return Ok(progress(&old, d.revision, d.bytes.len()));
+        }
+        require(s.db[3].execute("INSERT OR IGNORE INTO plugin_file_uploads VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)",params![request,self.installation,self.module,file,c.version,c.object,c.expected_revision,c.size,bytes.len(),c.content_hash,c.extension,c.relative_path,c.mime,c.expected_state,bytes,now()])?==1,CONFLICT)?;
+        let mut result = progress(&c, 0, bytes.len());
+        if op != "files.upload.begin" {
+            result["contentHash"] = json!(c.content_hash)
+        }
+        Ok(result)
+    }
+    fn upload_operation(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
+        let request = string(v, "requestId");
+        if op == "files.upload.begin" {
+            return self.prepare_upload(s, op, v);
+        }
+        if matches!(op, "files.upload.state" | "files.upload.commit")
+            && let Some(c) = self.committed(s, request)?
+        {
+            return Ok(c.committed());
+        }
+        let mut d = match self.draft(s, request, true)? {
+            Some(d) => d,
+            None if op == "files.upload.read" => self.draft(s, request, false)?.ok_or(MISS)?,
+            None if op == "files.upload.state" => {
+                let mut report = self.outcome(s, v, false)?;
+                report.as_object_mut().ok_or(BAD)?.remove("contentBase64");
+                return Ok(report);
+            }
+            None => return Err(MISS),
+        };
+        let c = &mut d.control;
+        require(
+            v["revision"].as_i64().is_none_or(|rev| d.revision == rev),
+            CONFLICT,
+        )?;
+        match op {
+            "files.upload.append" => {
+                let frame = frame(v)?;
+                require(
+                    number(v, "offset") as usize == d.bytes.len()
+                        && d.bytes.len() + frame.len() <= c.size,
+                    CONFLICT,
+                )?;
+                d.bytes.extend(frame);
+                c.content_hash = digest(&d.bytes);
+                d.revision += 1;
+                s.db[3].execute("UPDATE plugin_file_uploads SET body=?,received_bytes=?,content_hash=?,revision=? WHERE request_id=?",params![d.bytes,d.bytes.len(),c.content_hash,d.revision,request])?;
+                Ok(progress(c, d.revision, d.bytes.len()))
+            }
+            "files.upload.state" => Ok(progress(c, d.revision, d.bytes.len())),
+            "files.upload.read" => {
+                self.check(false)?;
+                let mut result = json!({"requestId":request,"fileId":c.file,"revision":d.upload.then_some(d.revision),"totalBytes":c.size,"receivedBytes":d.bytes.len(),"contentHash":c.content_hash});
+                chunk(&mut result, &d.bytes, v, true, false)?;
+                Ok(result)
+            }
+            "files.upload.commit" => {
+                require(d.bytes.len() == c.size, CONFLICT)?;
+                self.publish(s, c, &d.bytes)
+            }
+            "files.upload.discard" => {
+                require(
+                    v["fileId"] == c.file && self.draft(s, request, false)?.is_none(),
+                    CONFLICT,
+                )?;
+                s.db[3].execute(
+                    "DELETE FROM plugin_file_uploads WHERE request_id=?",
+                    [request],
+                )?;
+                Ok(Value::Null)
+            }
+            _ => Err(ARG),
+        }
+    }
+    fn direct(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
+        let file = string(v, "fileId");
+        let request = string(v, "requestId");
+        let expected = number(v, "expectedRevision");
+        if let Some(c) = self.committed(s, request)? {
+            require(
+                c.file == file
+                    && c.expected_revision == expected
+                    && c.content_deleted == (op == "files.delete")
+                    && c.expected_state.as_deref() == v["expectedState"].as_str(),
+                CONFLICT,
+            )?;
+            if op == "files.write" {
+                require(
+                    c.content_hash == digest(frame(v)?)
+                        && c.extension == v["fileExtension"].as_str().unwrap_or("txt")
+                        && c.mime.as_deref() == v["mime"].as_str()
+                        && v["path"]
+                            .as_str()
+                            .is_none_or(|name| name == c.relative_path),
+                    CONFLICT,
+                )?
+            }
+            return Ok(c.committed());
+        }
+        require(self.draft(s, request, true)?.is_none(), CONFLICT)?;
+        if self.draft(s, request, false)?.is_some() {
+            return Err(UNKNOWN);
+        }
+        if op == "files.write" {
+            if let Some(name) = v["presentationPath"].as_str() {
+                require(expected == 0, ARG)?;
+                self.check_location(s, file, name)?
+            }
+            let bytes = frame(v)?;
+            let mut c = self.new_control(s, v)?;
+            c.content_hash = digest(&bytes);
+            c.size = bytes.len();
+            let ack = self.publish(s, &c, &bytes)?;
+            if let Some(name) = v["presentationPath"].as_str() {
+                self.relocate(s, &c, name)?
+            }
+            return Ok(ack);
+        }
+        require(expected > 0, ARG)?;
+        let mut c = self.current_file(s, file)?.ok_or(MISS)?;
+        require(
+            expected == c.revision() && c.content_deleted == (op == "files.restore"),
+            CONFLICT,
+        )?;
+        let bytes = c.bytes(s)?;
+        c.request = request.into();
+        c.version = id()?;
+        c.object = id()?;
+        c.expected_revision = expected;
+        c.content_deleted = op == "files.delete";
+        c.expected_state = v["expectedState"].as_str().map(str::to_owned);
+        self.publish(s, &c, &bytes)
+    }
+    pub(in crate::workspace::records::session) fn files(
+        &self,
+        s: &Stores,
+        op: &str,
+        v: &Value,
+    ) -> Result<Value> {
+        let file = string(v, "fileId");
+        match op {
+            "files.write" | "files.delete" | "files.restore" => self.direct(s, op, v),
+            "files.outcome" | "files.reconcile" => self.outcome(s, v, op == "files.reconcile"),
+            "files.pending" => Ok(json!(ids(
+                &s.db[3],
+                "SELECT request_id FROM (SELECT request_id,created_at FROM plugin_file_write_intents WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM plugin_file_uploads WHERE installation_id=?1 AND module_key=?2) ORDER BY created_at,request_id LIMIT 129",
+                params![self.installation, self.module]
+            )?)),
+            "files.candidate.capture" | "files.edit.prepare" => self.prepare_upload(s, op, v),
+            "files.read" | "files.read.chunk" | "system.files.open" | "files.materialize" => {
+                if op == "files.materialize" && v["checkOnly"] == true {
+                    let name = string(v, "path");
+                    require(!name.is_empty(), ARG)?;
+                    require(
+                        number(v, "revision")
+                            == self
+                                .current_file(s, file)?
+                                .as_ref()
+                                .map_or(0, Control::revision),
+                        CONFLICT,
+                    )?;
+                    self.check_location(s, file, name)?;
+                    return Ok(
+                        json!({"status":"available","fileId":file,"revision":v["revision"]}),
+                    );
+                }
+                let c = if op.starts_with("files.read") {
+                    self.file_version(s, file, v["revision"].as_i64())?
+                } else {
+                    self.current_file(s, file)?.ok_or(MISS)?
+                };
+                require(
+                    v["revision"].as_i64().is_none_or(|n| n == c.revision()),
+                    CONFLICT,
+                )?;
+                let bytes = c.bytes(s)?;
+                if op == "files.materialize" {
+                    if let Some(name) = v["path"].as_str() {
+                        self.check_location(s, file, name)?
+                    }
+
+                    self.materialize(s, &c, Some(&c), &bytes, false)?;
+                    if let Some(name) = v["path"].as_str() {
+                        self.relocate(s, &c, name)?
+                    }
+                    let result = json!({"status":"ready","fileId":file,"revision":c.revision(),"versionId":c.version});
+                    return Ok(result);
+                }
+                require(c.content_deleted == (v["deleted"] == true), MISS)?;
+                if op == "system.files.open" {
+                    self.check(false)?;
+                    let mut name = string(v, "name").to_string();
+                    require(leaf(&name), ARG)?;
+                    if !name.contains('.') {
+                        name.push('.');
+                        name.push_str(&c.extension)
+                    }
+                    require(
+                        leaf(&name)
+                            && c.size <= 1 << 20
+                            && name
+                                .rsplit_once('.')
+                                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&c.extension))
+                            && matches!(
+                                c.extension.as_str(),
+                                "txt"
+                                    | "md"
+                                    | "markdown"
+                                    | "log"
+                                    | "csv"
+                                    | "tsv"
+                                    | "json"
+                                    | "xml"
+                                    | "yaml"
+                                    | "yml"
+                                    | "toml"
+                                    | "ini"
+                                    | "pdf"
+                                    | "rtf"
+                                    | "doc"
+                                    | "docx"
+                                    | "odt"
+                                    | "xls"
+                                    | "xlsx"
+                                    | "ods"
+                                    | "ppt"
+                                    | "pptx"
+                                    | "odp"
+                                    | "epub"
+                                    | "mobi"
+                                    | "png"
+                                    | "jpg"
+                                    | "jpeg"
+                                    | "gif"
+                                    | "webp"
+                                    | "bmp"
+                                    | "tif"
+                                    | "tiff"
+                                    | "avif"
+                                    | "heic"
+                                    | "mp3"
+                                    | "wav"
+                                    | "flac"
+                                    | "ogg"
+                                    | "m4a"
+                                    | "mp4"
+                                    | "mkv"
+                                    | "mov"
+                                    | "avi"
+                                    | "webm"
+                                    | "zip"
+                                    | "7z"
+                                    | "rar"
+                                    | "tar"
+                                    | "gz"
+                            ),
+                        DENY,
+                    )?;
+                    let folder = s
+                        .path
+                        .join("files/.platform/open")
+                        .join(&c.content_hash[..2])
+                        .join(&c.content_hash);
+                    backup::ensure_dir(&folder)?;
+                    let pin = Pin::new(&folder)?;
+                    let path = folder.join(&name);
+                    if !present(&path)? {
+                        write_new(&path, &bytes)?;
+                        let mut permissions = path.metadata()?.permissions();
+                        permissions.set_readonly(true);
+                        fs::set_permissions(&path, permissions)?;
+                    }
+                    require(
+                        recovery::hash_file(&path)? == (c.size as u64, c.content_hash.clone()),
+                        BAD,
+                    )?;
+                    self.check(true)?;
+                    pin.verify()?;
+                    self.authority.open(&path, &c.content_hash, c.size)?;
+                    return Ok(Value::Null);
+                }
+                let mut info = c.metadata();
+                chunk(&mut info, &bytes, v, op == "files.read.chunk", false)?;
+                Ok(info)
+            }
+            _ if op.starts_with("files.upload.") => self.upload_operation(s, op, v),
+            _ if op.starts_with("files.conflicts.") => self.conflicts(s, op, v),
+            _ => self.file_index(s, op, v),
+        }
+    }
+}

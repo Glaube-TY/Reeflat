@@ -1,0 +1,920 @@
+use super::super::records::{Authority, FRAME, OBJECT_BLOCK, Session};
+use super::replay::uid;
+use super::*;
+struct Plugin;
+impl Authority for Plugin {
+    fn current(&self) -> bool {
+        true
+    }
+    fn open(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+        assert_eq!(path.file_name().unwrap(), "example.txt");
+        let content = read(path, size as u64)?;
+        assert_eq!(digest(&content), hash);
+        assert_eq!(content, b"hello");
+        Ok(())
+    }
+    fn field(&self, _key: &str, k: &str, _write: bool) -> bool {
+        k != "hidden"
+    }
+}
+fn session(root: &Root) -> Result<Session<'_>> {
+    root.record_session("notes", &uid(200), true, true, &Plugin)
+}
+fn call(session: &Session<'_>, operation: &str, v: Value) -> Result<Value> {
+    let result = session.execute(operation, &encode(&v)?);
+    if let Err(e) = &result {
+        eprintln!("{operation} {}", e.0)
+    }
+    result
+}
+fn fixture(name: &str) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(format!(
+        "{}/tests/records/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))?)?)
+}
+fn write() -> Value {
+    json!({"fileId":uid(201),"requestId":uid(202),"expectedRevision":0,"text":"hello"})
+}
+fn asset(byte: u8, rev: i32) -> Value {
+    json!({"requestId":uid(208+rev),"expectedRevision":rev,"manifest":{"attachmentId":uid(210),"versionId":uid(211+rev*2),"objectId":uid(212+rev*2),"sha256":digest([byte]),"layout":"whole","bytes":1},"offset":0,"name":"example.txt","mime":"text/plain","contentBase64":STANDARD.encode([byte])})
+}
+#[test]
+fn go_acknowledgments_and_heads() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let ack = call(&plugin, "files.write", write())?;
+    assert_eq!(call(&plugin, "files.write", write())?, ack);
+    for (k, mut actual) in [
+        ("write", ack.clone()),
+        (
+            "read",
+            call(&plugin, "files.read", json!({"fileId":uid(201)}))?,
+        ),
+    ] {
+        assert!(is_id(actual["versionId"].as_str().unwrap()));
+        let expected = fixture(k)?;
+        actual["versionId"] = expected["versionId"].clone();
+        assert_eq!(actual, expected)
+    }
+    for (i, op) in ["create", "update", "delete", "restore"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req =
+            json!({"entityId":uid(203),"requestId":uid(204+i as i32),"typeKey":"entries"});
+        if i > 0 {
+            req["expectedRevision"] = json!(i)
+        }
+        if i < 2 {
+            req["values"] = json!({"title":op})
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                call(&plugin, &format!("data.{op}"), req.clone())?,
+                fixture(op)?
+            )
+        }
+    }
+    let get = json!({"typeKey":"entries","entityId":uid(203),"withHeads":true});
+    let mut row = call(&plugin, "data.get", get.clone())?;
+    let expected = fixture("get")?;
+    for k in ["createdAt", "updatedAt"] {
+        assert_eq!(row["record"][k].as_str().unwrap().len(), 24);
+        row["record"][k] = expected["record"][k].clone()
+    }
+    assert_eq!(row, expected);
+    assert_eq!(
+        call(&plugin, "data.attachment.write", asset(65, 0))?,
+        fixture("asset")?
+    );
+    let mut next = asset(66, 1);
+    next["predecessor"] = json!(uid(211));
+    call(&plugin, "data.attachment.write", next)?;
+    let mut stale = asset(67, 2);
+    stale["predecessor"] = json!(uid(211));
+    assert!(call(&plugin, "data.attachment.write", stale).is_err());
+    let state_id = root.generation().generation;
+    drop(plugin);
+    drop(root);
+    let root = Root::open(
+        &parent.path().join("active"),
+        Intent::Resume { expected: "" },
+        secrets,
+    )?;
+    assert_eq!(root.generation().generation, state_id);
+    let plugin = session(&root)?;
+    assert_eq!(
+        call(&plugin, "files.outcome", json!({"requestId":uid(202)}))?,
+        ack
+    );
+    assert_eq!(
+        call(&plugin, "data.get", get)?["readHeads"],
+        expected["readHeads"]
+    );
+    for n in 0..2 {
+        let response = call(
+            &plugin,
+            "data.attachment.read",
+            json!({"attachmentId":uid(210),"versionId":uid(211+2*n),"offset":0}),
+        )?;
+        assert_eq!(response["contentBase64"], STANDARD.encode([65 + n as u8]))
+    }
+    let mut out = vec![];
+    root.export_sparse(&mut out, None)?;
+    assert!(String::from_utf8(out).unwrap().contains("example.txt"));
+    Ok(())
+}
+#[test]
+fn original_request_at_three_boundaries() -> Result<()> {
+    for stop in ["intent", "committed", "projected"] {
+        let (parent, secrets, root) = create()?;
+        let mut plugin = session(&root)?;
+        plugin.interrupt = Some(stop);
+        let create = json!({"typeKey":"entries","requestId":uid(302),"entityId":uid(301),"values":{"title":"x"}});
+        assert_eq!(call(&plugin, "data.create", create.clone()), Err(UNKNOWN));
+        assert_eq!(call(&plugin, "files.write", write()), Err(UNKNOWN));
+        let generation = root.generation().generation;
+        drop(plugin);
+        drop(root);
+        let root = Root::open(
+            &parent.path().join("active"),
+            Intent::Resume { expected: "" },
+            secrets,
+        )?;
+        assert_eq!(root.generation().generation, generation);
+        let plugin = session(&root)?;
+        let req = json!({"requestId":uid(302)});
+        let before = stop == "intent";
+        let report = call(&plugin, "data.outcome", req.clone())?;
+        assert_eq!(
+            report["outcome"],
+            if before { "unknown" } else { "confirmed" }
+        );
+        assert_eq!(
+            call(&plugin, "data.pending", Value::Null)?,
+            json!([uid(302)])
+        );
+        assert_eq!(call(&plugin, "data.forget", req.clone()).is_err(), before);
+        assert_eq!(call(&plugin, "data.create", create).is_err(), before);
+        let other = root.record_session("notes", &uid(303), true, true, &Plugin)?;
+        assert!(call(&other, "data.outcome", req)?.is_null());
+        let result = call(
+            &plugin,
+            "files.reconcile",
+            json!({"fileId":uid(201),"requestId":uid(202),"expectedRevision":0}),
+        )?;
+        assert_eq!(
+            result["status"],
+            if before { "unknown" } else { "committed" }
+        );
+        assert_eq!(call(&plugin, "files.write", write()).is_err(), before);
+        let mut independent = write();
+        independent["fileId"] = json!(uid(305));
+        independent["requestId"] = json!(uid(306));
+        call(&plugin, "files.write", independent)?;
+    }
+    Ok(())
+}
+#[test]
+fn arguments_are_closed() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let session = session(&root)?;
+    let operations = [
+        "data.attachment.read",
+        "data.attachment.write",
+        "data.get",
+        "data.list",
+        "data.commit",
+        "data.pending",
+        "data.create",
+        "data.update",
+        "data.patch",
+        "data.delete",
+        "data.restore",
+        "data.outcome",
+        "data.forget",
+        "files.conflicts.list",
+        "files.conflicts.versions",
+        "files.conflicts.read",
+        "files.conflicts.resolve",
+        "files.conflicts.outcome",
+        "files.lookup",
+        "files.index.rebuild",
+        "files.search",
+        "files.candidate.capture",
+        "files.materialize",
+        "files.edit.prepare",
+        "files.upload.begin",
+        "files.upload.append",
+        "files.upload.state",
+        "files.upload.read",
+        "files.upload.commit",
+        "files.upload.discard",
+        "files.list",
+        "files.recent",
+        "files.index.filtered",
+        "files.index.branch",
+        "files.index.references",
+        "files.index.summaries",
+        "files.index.displays",
+        "files.read",
+        "files.read.chunk",
+        "files.write",
+        "files.delete",
+        "files.restore",
+        "files.pending",
+        "files.reconcile",
+        "files.outcome",
+        "files.grants.list",
+        "files.scoped.read",
+        "files.scoped.begin",
+        "files.scoped.append",
+        "files.scoped.pending",
+        "files.scoped.commit",
+        "files.scoped.outcome",
+        "files.scoped.forget",
+        "files.scoped.cancel",
+        "files.scoped.reconcile",
+        "system.files.open",
+    ];
+    assert_eq!(operations.len(), 56);
+    for operation in operations {
+        assert_eq!(
+            call(&session, operation, json!({"extra":1})),
+            Err(Error("invalid_argument")),
+            "{operation}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn block_and_sdk_boundaries() -> Result<()> {
+    assert_eq!(FRAME, 8192);
+    assert_eq!(OBJECT_BLOCK, 524288);
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    for size in [0, 1, 8192, 8193, 67108865] {
+        let mut req = asset(65, 0);
+        let bytes = vec![65; size.min(8193)];
+        req["manifest"]["bytes"] = json!(size);
+        req["manifest"]["sha256"] = json!(digest(&bytes));
+        req["manifest"]["attachmentId"] = json!(uid(1000 + size as i32));
+        req["requestId"] = json!(uid(2000 + size as i32));
+        req["manifest"]["versionId"] = json!(uid(3000 + size as i32));
+        req["manifest"]["objectId"] = json!(uid(4000 + size as i32));
+        req["contentBase64"] = json!(STANDARD.encode(&bytes));
+        assert_eq!(
+            call(&plugin, "data.attachment.write", req).is_ok(),
+            matches!(size, 1 | 8192)
+        )
+    }
+    Ok(())
+}
+#[test]
+fn batch_patch_filter_permissions() -> Result<()> {
+    let (_parent, _key, root) = create()?;
+    let plugin = session(&root)?;
+    let commands = |n: i32| json!({"operation":"create","typeKey":"entries","entityId":uid(n),"values":{"a":n,"b":"first"},"expectedRevision":0});
+    let req = json!({"requestId":uid(301),"mutations":[commands(320),commands(321)]});
+    assert_eq!(
+        call(&plugin, "data.commit", req.clone())?
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut bad = req;
+    bad["requestId"] = json!(uid(302));
+    bad["mutations"][0] = commands(322);
+    assert!(call(&plugin, "data.commit", bad).is_err());
+    let get = json!({"typeKey":"entries","entityId":uid(320),"withHeads":true});
+    let row = call(&plugin, "data.get", get)?;
+    let mut patch = json!({"requestId":uid(303),"typeKey":"entries","entityId":uid(320),"values":{"a":0},"readHeads":{"b":row["readHeads"]["b"]}});
+    assert!(call(&plugin, "data.patch", patch.clone()).is_err());
+    patch["readHeads"] = row["readHeads"].clone();
+    assert_eq!(call(&plugin, "data.patch", patch.clone())?["revision"], 2);
+    patch["requestId"] = json!(uid(304));
+    assert!(call(&plugin, "data.patch", patch).is_err());
+    let mut query = json!({"typeKey":"entries","orderBy":"a","limit":1});
+    let first = call(&plugin, "data.list", query.clone())?;
+    assert_eq!(first["totalCount"], 2);
+    assert_eq!(first["items"][0]["a"], 0);
+    query["cursor"] = first["nextCursor"].clone();
+    assert_eq!(call(&plugin, "data.list", query)?["items"][0]["a"], 321);
+    assert_eq!(
+        call(
+            &plugin,
+            "data.list",
+            json!({"typeKey":"entries","filters":[{"field":"hidden","op":"eq","value":null}]})
+        ),
+        Err(Error("forbidden"))
+    );
+    assert_eq!(
+        call(
+            &plugin,
+            "data.list",
+            json!({"typeKey":"entries","orderBy":"hidden"})
+        ),
+        Err(Error("forbidden"))
+    );
+    assert_eq!(
+        call(
+            &plugin,
+            "data.patch",
+            json!({"requestId":uid(305),"typeKey":"reeflat-attachments","entityId":uid(310),"values":{"name":"y"},"readHeads":{"name":""}})
+        ),
+        Err(Error("forbidden"))
+    );
+    Ok(())
+}
+#[test]
+fn files_upload_edit_index_and_fence() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let mut first = write();
+    first["path"] = json!("folder/test.txt");
+    first["mime"] = json!("text/plain");
+    let ack = call(&plugin, "files.write", first)?;
+    let get = json!({"fileId":uid(201),"encoding":"utf8"});
+    assert_eq!(
+        call(&plugin, "files.read.chunk", get.clone())?["text"],
+        "hello"
+    );
+    call(
+        &plugin,
+        "system.files.open",
+        json!({"fileId":uid(201),"revision":1,"name":"example.txt"}),
+    )?;
+    assert_eq!(
+        call(&plugin, "files.lookup", json!({"path":"folder/test.txt"}))?["fileId"],
+        uid(201)
+    );
+    call(
+        &plugin,
+        "files.materialize",
+        json!({"fileId":uid(201),"revision":1,"path":"folder/test.txt","checkOnly":true}),
+    )?;
+    assert_eq!(call(&plugin, "files.list", json!({}))?["totalCount"], 1);
+    assert_eq!(
+        call(&plugin, "files.index.rebuild", json!({}))?["indexed"],
+        1
+    );
+    assert_eq!(
+        call(&plugin, "files.search", json!({"query":"HELLO"}))?["items"][0]["fileId"],
+        uid(201)
+    );
+    let recent = json!({"pathPrefix":"folder","fileExtension":"txt","limit":3});
+    assert_eq!(
+        call(&plugin, "files.recent", recent.clone())?[0]["fileId"],
+        uid(201)
+    );
+    call(
+        &plugin,
+        "files.index.displays",
+        json!({"items":[{"fileId":uid(201),"versionId":ack["versionId"],"contentHash":ack["contentHash"],"title":"Example","icon":null,"tags":["tag"],"branch":{"parentId":"","updated":"2026-01-01T00:00:00.000Z"}}]}),
+    )?;
+    let mut filtered = recent;
+    filtered["filter"] = json!({"tag":"tag","mime":"text/plain"});
+    assert_eq!(
+        call(&plugin, "files.index.filtered", filtered)?["items"][0]["fileId"],
+        uid(201)
+    );
+    assert_eq!(
+        call(
+            &plugin,
+            "files.index.branch",
+            json!({"parentId":"","fileExtension":"txt","mime":"text/plain","limit":3})
+        )?["totalCount"],
+        1
+    );
+    assert_eq!(
+        call(
+            &plugin,
+            "files.index.summaries",
+            json!({"fileIds":[uid(201)]})
+        )?[0]["display"]["title"],
+        "Example"
+    );
+    call(
+        &plugin,
+        "files.index.references",
+        json!({"pathPrefix":"folder","referenceMime":"application/json","fileExtension":"txt","fileMime":"text/plain","sortBy":"updated","sortOrder":"desc"}),
+    )?;
+    let edit = json!({"fileId":uid(201),"requestId":uid(303),"expectedRevision":1,"edits":[{"start":1,"end":5,"text":"i"}]});
+    let prepared = call(&plugin, "files.edit.prepare", edit)?;
+    assert_eq!(
+        call(
+            &plugin,
+            "files.upload.commit",
+            json!({"requestId":uid(303),"revision":prepared["revision"]})
+        )?["revision"],
+        2
+    );
+    assert_eq!(call(&plugin, "files.read", get.clone())?["text"], "hi");
+    call(
+        &plugin,
+        "files.materialize",
+        json!({"fileId":uid(201),"revision":2,"path":"folder/moved.txt"}),
+    )?;
+    assert_eq!(
+        call(&plugin, "files.lookup", json!({"path":"folder/moved.txt"}))?["fileId"],
+        uid(201)
+    );
+    let path = parent.path().join("active/files/notes/folder/moved.txt");
+    fs::write(&path, b"candidate")?;
+    let candidate = call(
+        &plugin,
+        "files.candidate.capture",
+        json!({"fileId":uid(201),"requestId":uid(304)}),
+    )?;
+    assert_eq!(candidate["contentHash"], digest("candidate"));
+    call(
+        &plugin,
+        "files.upload.commit",
+        json!({"requestId":uid(304),"revision":candidate["revision"]}),
+    )?;
+    for (op, n) in [("files.delete", 3), ("files.restore", 4)] {
+        call(
+            &plugin,
+            op,
+            json!({"fileId":uid(201),"requestId":uid(400+n),"expectedRevision":n}),
+        )?;
+        assert_eq!(path.exists(), n == 4)
+    }
+    let stale = json!({"fileId":uid(201),"requestId":uid(405),"expectedRevision":1});
+    assert_eq!(
+        call(&plugin, "files.reconcile", stale.clone())?["status"],
+        "superseded"
+    );
+    let mut retry = stale;
+    retry["text"] = json!("refused");
+    retry["expectedRevision"] = json!(5);
+    assert!(call(&plugin, "files.write", retry).is_err());
+    let begin = json!({"fileId":uid(310),"requestId":uid(311),"expectedRevision":0,"totalBytes":3});
+    call(&plugin, "files.upload.begin", begin)?;
+    let req = json!({"requestId":uid(311)});
+    assert_eq!(
+        call(&plugin, "files.pending", Value::Null)?,
+        json!([uid(311)])
+    );
+    call(
+        &plugin,
+        "files.upload.append",
+        json!({"requestId":uid(311),"revision":0,"offset":0,"text":"abc"}),
+    )?;
+    assert_eq!(
+        call(&plugin, "files.upload.state", req.clone())?["ready"],
+        true
+    );
+    assert_eq!(
+        call(&plugin, "files.upload.read", req)?["contentBase64"],
+        "YWJj"
+    );
+    call(
+        &plugin,
+        "files.upload.discard",
+        json!({"requestId":uid(311),"fileId":uid(310),"revision":1}),
+    )?;
+    drop(plugin);
+    drop(root);
+    let root = Root::open(
+        &parent.path().join("active"),
+        Intent::Resume { expected: "" },
+        secrets,
+    )?;
+    assert_eq!(
+        call(&session(&root)?, "files.read", get)?["text"],
+        "candidate"
+    );
+    Ok(())
+}
+#[test]
+fn scoped_directory_identity_and_resume() -> Result<()> {
+    let (parent, key, root) = create()?;
+    let mut plugin = session(&root)?;
+    let mut begin = json!({"scope":"device","requestId":uid(401),"totalBytes":3,"path":"a/b.txt"});
+    let request = json!({"requestId":uid(401)});
+    for path in [
+        "../escape",
+        "a/.reeflat/z",
+        "a/.local/q",
+        "a/CON.txt",
+        "a/file:stream",
+    ] {
+        let mut invalid = begin.clone();
+        invalid["path"] = json!(path);
+        assert!(call(&plugin, "files.scoped.begin", invalid).is_err())
+    }
+    call(&plugin, "files.scoped.begin", begin.clone())?;
+    call(
+        &plugin,
+        "files.scoped.append",
+        json!({"requestId":uid(401),"revision":0,"offset":0,"text":"abc"}),
+    )?;
+    assert_eq!(
+        call(&plugin, "files.scoped.pending", json!({}))?[0]["receivedBytes"],
+        3
+    );
+    plugin.interrupt = Some("published");
+    assert_eq!(
+        call(
+            &plugin,
+            "files.scoped.commit",
+            json!({"requestId":uid(401),"revision":1})
+        ),
+        Err(UNKNOWN)
+    );
+    drop(plugin);
+    drop(root);
+    let root = Root::open(
+        &parent.path().join("active"),
+        Intent::Resume { expected: "" },
+        key,
+    )?;
+    let plugin = session(&root)?;
+    assert_eq!(
+        call(&plugin, "files.scoped.outcome", request.clone())?["status"],
+        "unknown"
+    );
+    assert_eq!(
+        call(&plugin, "files.scoped.reconcile", request.clone())?["status"],
+        "committed"
+    );
+    assert_eq!(
+        call(
+            &plugin,
+            "files.scoped.read",
+            json!({"scope":"device","path":"a/b.txt"})
+        )?["text"],
+        "abc"
+    );
+    call(&plugin, "files.scoped.forget", request)?;
+    begin["requestId"] = json!(uid(402));
+    call(&plugin, "files.scoped.begin", begin)?;
+    call(
+        &plugin,
+        "files.scoped.cancel",
+        json!({"requestId":uid(402)}),
+    )?;
+    let file = parent.path().join("active/files/notes/.local/a/b.txt");
+    fs::hard_link(&file, parent.path().join("alias"))?;
+    assert!(
+        call(
+            &plugin,
+            "files.scoped.read",
+            json!({"scope":"device","path":"a/b.txt"})
+        )
+        .is_err()
+    );
+    #[cfg(windows)]
+    {
+        let external = parent.path().join("external");
+        fs::create_dir(&external)?;
+        let original = external.join("doc.txt");
+        fs::write(&original, "keep")?;
+        let grant = plugin.grant_directory(&external, true)?;
+        assert_eq!(
+            call(&plugin, "files.grants.list", json!({}))?[0]["id"],
+            grant["id"]
+        );
+        let read = json!({"scope":"external","path":original});
+        assert_eq!(
+            call(&plugin, "files.scoped.read", read.clone())?["text"],
+            "keep"
+        );
+        plugin.revoke_directory(grant["id"].as_str().unwrap())?;
+        assert!(call(&plugin, "files.scoped.read", read.clone()).is_err());
+        assert_eq!(fs::read(&original)?, b"keep");
+        plugin.grant_directory(&external, true)?;
+        assert!(fs::rename(&external, parent.path().join("blocked")).is_err());
+        drop(plugin);
+        let moved = parent.path().join("moved");
+        fs::rename(&external, &moved)?;
+        fs::create_dir(&external)?;
+        fs::write(&original, "replacement")?;
+        let plugin = session(&root)?;
+        assert!(call(&plugin, "files.scoped.read", read).is_err());
+        assert_eq!(fs::read(moved.join("doc.txt"))?, b"keep");
+    }
+    Ok(())
+}
+#[test]
+fn conflict_graph_and_client_choice() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let ack = call(&plugin, "files.write", write())?;
+    let request = uid(391);
+    let reference =
+        json!({"baseSha256":ack["contentHash"],"sha256":ack["contentHash"],"bytes":"5"});
+    let branch = json!({"id":uid(390),"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
+    let epoch = uid(392);
+    {
+        let s = root.inner.lock().unwrap();
+        s.db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![uid(201),encode(&[branch])?])?;
+    }
+    let list = call(&plugin, "files.conflicts.list", json!({}))?;
+    assert_eq!(list["totalCount"], 1);
+    let mut req = json!({"fileId":uid(201),"fingerprint":list["items"][0]["fingerprint"]});
+    assert_eq!(
+        call(&plugin, "files.conflicts.versions", req.clone())?["totalCount"],
+        2
+    );
+    req["transactionId"] = json!(uid(390));
+    req["encoding"] = json!("utf8");
+    assert_eq!(
+        call(&plugin, "files.conflicts.read", req.clone())?["text"],
+        "hello"
+    );
+    let resolve = json!({"fileId":uid(201),"requestId":request,"transactionId":uid(390),"conflictFingerprint":req["fingerprint"]});
+    assert_eq!(
+        call(&plugin, "files.conflicts.resolve", resolve.clone()),
+        Err(Error("forbidden"))
+    );
+    {
+        let s = root.inner.lock().unwrap();
+        let binding = json!({"role":"client","epoch":epoch,"serverKey":digest("server"),"address":"https://example.invalid","accountId":uid(411)});
+        s.db[0].execute(
+            "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+            params![
+                format!("device:{}", s.g.device_id),
+                canonical(&binding)?,
+                now()
+            ],
+        )?;
+    }
+    let choice = call(&plugin, "files.conflicts.resolve", resolve.clone())?;
+    assert_eq!(choice["published"], false);
+    assert_eq!(
+        call(&plugin, "files.conflicts.outcome", resolve.clone())?,
+        choice
+    );
+    assert_eq!(call(&plugin, "files.conflicts.resolve", resolve)?, choice);
+    assert_eq!(
+        root.inner.lock().unwrap().db[1].query_row(
+            "SELECT count(*) FROM sync_outbox",
+            [],
+            |r| r.get::<_, usize>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+#[test]
+fn typed_constraints_and_original_cells() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    root.declare_records(
+        "notes",
+        include_bytes!("../../../tests/records/schema.json"),
+    )?;
+    let plugin = session(&root)?;
+    let mut input = json!({"requestId":uid(402),"entityId":uid(401),"typeKey":"entry","values":{"title":"Alpha","flag":true,"amount":7,"at":"2026-01-01T00:00:00.000Z","parent":null}});
+    assert_eq!(
+        call(&plugin, "data.create", input.clone())?,
+        fixture("typed-create")?
+    );
+    let mut row = call(
+        &plugin,
+        "data.get",
+        json!({"entityId":uid(401),"typeKey":"entry","withHeads":true}),
+    )?;
+    let expected = fixture("typed-get")?;
+    for key in ["createdAt", "updatedAt"] {
+        row["record"][key] = expected["record"][key].clone()
+    }
+    assert_eq!(row, expected);
+    let payload: String = root.inner.lock().unwrap().db[1].query_row(
+        "SELECT payload FROM sparse_records WHERE entity_id=?",
+        [uid(401)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        payload,
+        include_str!("../../../tests/records/typed-cells.json")
+    );
+    input["requestId"] = json!(uid(404));
+    input["entityId"] = json!(uid(403));
+    assert_eq!(
+        call(&plugin, "data.create", input.clone()),
+        Err(Error("conflict"))
+    );
+    input["requestId"] = json!(uid(405));
+    input["values"]["title"] = json!("Beta");
+    input["values"]["parent"] = json!(uid(404));
+    assert_eq!(
+        call(&plugin, "data.create", input.clone()),
+        Err(Error("conflict"))
+    );
+    input["requestId"] = json!(uid(406));
+    input["values"]["parent"] = json!(uid(401));
+    assert_eq!(call(&plugin, "data.create", input)?["entryId"], uid(403));
+    Ok(())
+}
+#[test]
+fn object_lease_and_path_substitution() -> Result<()> {
+    let (parent, _key, root) = create()?;
+    let plugin = session(&root)?;
+    let path = parent.path().join("active/files/notes/.local");
+    backup::ensure_dir(&path)?;
+    let outside = parent.path().join("private");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("source"), "keep")?;
+    let alias = path.join("link");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside, &alias)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &alias)?;
+    assert!(
+        call(
+            &plugin,
+            "files.scoped.read",
+            json!({"path":"link/source","scope":"device"})
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &plugin,
+            "files.scoped.begin",
+            json!({"path":"link/source","scope":"device","requestId":uid(661),"totalBytes":4})
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(outside.join("source"))?, b"keep");
+    let mut req = asset(65, 0);
+    req["manifest"]["bytes"] = json!(2);
+    req["manifest"]["sha256"] = json!(digest("AB"));
+    assert_eq!(
+        call(&plugin, "data.attachment.write", req.clone())?["received"],
+        1
+    );
+    let stage = parent
+        .path()
+        .join("active/files/.platform/attachment-staging");
+    assert_eq!(entries(&stage)?.len(), 1);
+    root.collect_sparse_objects(|_| Ok(records::Retention::default()))?;
+    assert_eq!(entries(&stage)?.len(), 1);
+    req["offset"] = json!(1);
+    req["contentBase64"] = json!("Qg==");
+    assert_eq!(
+        call(&plugin, "data.attachment.write", req)?["complete"],
+        true
+    );
+    let dir = parent.path().join("active/files/.platform/attachments");
+    let orphan = dir.join(digest("orphan"));
+    fs::write(&orphan, "orphan")?;
+    assert_eq!(
+        root.collect_sparse_objects(|_| Ok(records::Retention {
+            offline: true,
+            ..Default::default()
+        }))?,
+        0
+    );
+    assert_eq!(
+        root.collect_sparse_objects(|_| Ok(records::Retention::default()))?,
+        1
+    );
+    assert!(!orphan.exists());
+    assert_eq!(fs::read(dir.join(digest("AB")))?, b"AB");
+    Ok(())
+}
+#[test]
+fn scoped_prepared_move_and_retained_delete() -> Result<()> {
+    for phase in ["prepared", "backed-up", "published"] {
+        let (parent, proof, root) = create()?;
+        let mut plugin = session(&root)?;
+        let folder = parent.path().join("active/files/notes/.local");
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("doc.txt");
+        fs::write(&path, b"before")?;
+        let request = uid(549);
+        let input = json!({"requestId":request,"revision":1});
+        call(
+            &plugin,
+            "files.scoped.begin",
+            json!({"path":"doc.txt","scope":"device","totalBytes":5,"expectedHash":digest(b"before"),"requestId":request}),
+        )?;
+        assert_eq!(
+            call(
+                &plugin,
+                "files.scoped.append",
+                json!({"requestId":request,"offset":0,"revision":0,"text":""})
+            ),
+            Err(Error("invalid_argument"))
+        );
+        call(
+            &plugin,
+            "files.scoped.append",
+            json!({"requestId":request,"offset":0,"revision":0,"text":"after"}),
+        )?;
+        plugin.interrupt = Some(phase);
+        assert_eq!(
+            call(&plugin, "files.scoped.commit", input.clone()),
+            Err(UNKNOWN)
+        );
+        drop(plugin);
+        drop(root);
+        let root = Root::open(
+            &parent.path().join("active"),
+            Intent::Resume { expected: "" },
+            proof,
+        )?;
+        let plugin = session(&root)?;
+        if phase == "prepared" {
+            let stage = folder.join(format!(".reeflat-write-{request}"));
+            fs::write(&stage, b"other")?;
+            assert!(call(&plugin, "files.scoped.reconcile", input.clone()).is_err());
+            assert_eq!(fs::read(&path)?, b"before");
+            fs::write(stage, b"after")?;
+        }
+        assert_eq!(
+            call(&plugin, "files.scoped.reconcile", input.clone())?["status"],
+            "committed"
+        );
+        assert_eq!(fs::read(&path)?, b"after");
+        assert!(!folder.join(format!(".reeflat-backup-{request}")).exists());
+        let deletion = uid(550);
+        call(
+            &plugin,
+            "files.scoped.begin",
+            json!({"path":"doc.txt","scope":"device","delete":true,"totalBytes":0,"expectedHash":digest(b"after"),"requestId":deletion}),
+        )?;
+        call(
+            &plugin,
+            "files.scoped.commit",
+            json!({"requestId":deletion}),
+        )?;
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(folder.join(format!(".reeflat-backup-{deletion}")))?,
+            b"after"
+        );
+    }
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn panel_removal_and_uninstall_detach_without_deleting_files() -> Result<()> {
+    let (parent, key, root) = create()?;
+    let plugin = session(&root)?;
+    let folder = parent.path().join("external");
+    fs::create_dir(&folder)?;
+    let source = folder.join("paper.txt");
+    fs::write(&source, b"original")?;
+    let old = plugin.grant_directory(&folder, true)?;
+    let id = old["id"].as_str().unwrap();
+    assert!(plugin.set_directory(&folder, false, Some(id)).is_err());
+    let new = plugin.set_directory(&folder, true, Some(id))?;
+    assert_ne!(old["id"], new["id"]);
+    plugin.revoke_directory(id)?;
+    plugin.revoke_directory(id)?;
+    let read = json!({"scope":"external","path":source});
+    let marker = folder.join("reeflat.json");
+    fs::write(&marker, b"{}")?;
+    assert!(call(&plugin, "files.scoped.read", read.clone()).is_err());
+    fs::remove_file(marker)?;
+    let ack = call(&plugin, "files.write", write())?;
+    let binding = format!("plugin-resource:{}:main", uid(200));
+    {
+        let stores = root.inner.lock().unwrap();
+        let panel = uid(551);
+        let device = &stores.g.device_id;
+        stores.db[0].execute("INSERT INTO devices VALUES(?,?,?,'isolated','{}',?,?,NULL,NULL) ON CONFLICT(device_id) DO NOTHING",params![device,format!("pending:{device}"),device,now(),now()])?;
+        stores.db[1].execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','workspace-panel',NULL,NULL)",[&panel])?;
+        stores.db[1].execute("INSERT INTO workspace_panels SELECT ?,workspace_id,'notes','main',1,1,NULL FROM workspaces LIMIT 1",[&panel])?;
+        stores.db[0].execute(
+            "INSERT INTO device_panel_bindings VALUES(?,?,?,'directory','{}',1)",
+            params![stores.g.device_id, panel, binding],
+        )?;
+        assert_eq!(stores.db[1].execute("UPDATE workspace_panels SET updated_at=2,deleted_at=2 WHERE panel_id=? AND deleted_at IS NULL",[panel])?,1);
+    }
+    assert_eq!(
+        call(&plugin, "files.scoped.read", read.clone())?["text"],
+        "original"
+    );
+    root.detach_file_bindings("notes", &uid(200))?;
+    assert!(call(&plugin, "files.scoped.read", read).is_err());
+    assert!(
+        !root.inner.lock().unwrap().db[0]
+            .prepare("SELECT 1 FROM device_panel_bindings WHERE binding_key=?")?
+            .exists([binding])?
+    );
+    drop(plugin);
+    drop(root);
+    let root = Root::open(
+        &parent.path().join("active"),
+        Intent::Resume { expected: "" },
+        key,
+    )?;
+    let reinstalled = root.record_session("notes", &uid(552), true, true, &Plugin)?;
+    assert_eq!(
+        call(&reinstalled, "files.grants.list", json!({}))?,
+        json!([])
+    );
+    assert_eq!(
+        call(&reinstalled, "files.read", json!({"fileId":uid(201)}))?["versionId"],
+        ack["versionId"]
+    );
+    assert_eq!(fs::read(&source)?, b"original");
+    Ok(())
+}

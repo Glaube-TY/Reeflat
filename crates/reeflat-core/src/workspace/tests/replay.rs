@@ -1,0 +1,311 @@
+use super::super::records::{Envelope, Hello, Member, Outcome, View};
+use super::*;
+use ed25519_dalek::SigningKey;
+use reeflat_contract::foundation::{Grants, Scope};
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Scenario {
+    name: String,
+    steps: Vec<Step>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Step {
+    entries: Vec<Envelope>,
+    outcome: Outcome,
+}
+pub(super) fn uid(n: i32) -> String {
+    format!("01812345-0000-7000-8000-{n:012x}")
+}
+fn compare(left: &[u8], right: &[u8]) {
+    if left != right {
+        let i = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+        let excerpt = |v: &[u8]| {
+            String::from_utf8_lossy(&v[i.saturating_sub(55)..v.len().min(i + 135)]).to_string()
+        };
+        panic!("byte {i} Rust {} Go {}", excerpt(left), excerpt(right))
+    }
+}
+#[test]
+fn signed_go_histories() -> Result<()> {
+    let cases = include_bytes!("../../../tests/records/cases.json");
+    let scenarios: Vec<Scenario> = serde_json::from_slice(cases).unwrap();
+    compare(&encode(&scenarios)?, cases);
+    let mut grants = Grants::new();
+    for n in 8..=14 {
+        for role in ["read", "write"] {
+            grants.insert(Scope {
+                subject: uid(4),
+                dataset: uid(5),
+                field: uid(n),
+                channel: "local".into(),
+                purpose: role.into(),
+            });
+        }
+    }
+    let key = SigningKey::from_bytes(&[7; 32]);
+    for scenario in scenarios {
+        let (parent, secrets, root) = create()?;
+        let replica = root.bind_sparse(
+            Hello {
+                space: uid(1),
+                epoch: uid(2),
+                authorization: uid(3),
+                features: vec![SPARSE_FORMAT.into()],
+            },
+            BTreeMap::from([(
+                uid(4),
+                Member {
+                    key: key.verifying_key(),
+                    dataset: uid(5),
+                    source: uid(6),
+                    schema: true,
+                    lifecycle: true,
+                    hub: false,
+                    declared: grants.clone(),
+                    granted: grants.clone(),
+                },
+            )]),
+            |_| true,
+        )?;
+        let mut basis = String::new();
+        for (i, s) in scenario.steps.into_iter().enumerate() {
+            eprintln!("{} {i}", scenario.name);
+            let entry = &s.entries[0];
+            let t = &entry.transaction;
+            if i <= 2 && scenario.name != "pending" {
+                let signed = replica
+                    .prepare(&uid(4), &t.request, &basis, t.operations.clone())?
+                    .sign(&key)?;
+                compare(&encode(&signed)?, &encode(entry)?)
+            }
+            if t.operations[0].manifest.is_some() {
+                replica.upload(entry, 0, 0, &[b'A' + i as u8 - 2][..])?;
+            }
+            let result = replica.receive(&s.entries, None)?;
+            assert_eq!(result, s.outcome);
+            basis = result.proof;
+        }
+        drop(replica);
+        drop(root);
+        let root = Root::open(
+            &parent.path().join("active"),
+            Intent::Resume { expected: "" },
+            secrets,
+        )?;
+        let mut view = View {
+            subject: uid(4),
+            dataset: uid(5),
+            collection: uid(7),
+            channel: "local".into(),
+            declared: grants.clone(),
+            granted: grants.clone(),
+            fields: vec![uid(8), uid(9)],
+        };
+        for (suffix, scope) in [("", None), ("-view", Some(&view))] {
+            let mut bytes = vec![];
+            root.export_sparse(&mut bytes, scope)?;
+            let expected = fs::read(format!(
+                "{}/tests/records/{}{suffix}.ndjson",
+                env!("CARGO_MANIFEST_DIR"),
+                scenario.name
+            ))?;
+            compare(&bytes, &expected)
+        }
+        view.granted.clear();
+        let mut output = vec![];
+        assert!(root.export_sparse(&mut output, Some(&view)).is_err() && output.is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn large_object_stream_offset_and_signature() -> Result<()> {
+    let raw = include_bytes!("../../../tests/records/cases.json");
+    let mut scenario = serde_json::from_slice::<Vec<Scenario>>(raw)?
+        .into_iter()
+        .find(|s| s.name == "attachment")
+        .unwrap();
+    let grants: Grants = (8..=14)
+        .flat_map(|n| {
+            ["read", "write"].map(|role| Scope {
+                subject: uid(4),
+                dataset: uid(5),
+                field: uid(n),
+                channel: "local".into(),
+                purpose: role.into(),
+            })
+        })
+        .collect();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let (_parent, _secrets, root) = create()?;
+    let replica = root.bind_sparse(
+        Hello {
+            space: uid(1),
+            epoch: uid(2),
+            authorization: uid(3),
+            features: vec![SPARSE_FORMAT.into()],
+        },
+        BTreeMap::from([(
+            uid(4),
+            Member {
+                key: key.verifying_key(),
+                dataset: uid(5),
+                source: uid(6),
+                schema: true,
+                lifecycle: true,
+                hub: false,
+                declared: grants.clone(),
+                granted: grants.clone(),
+            },
+        )]),
+        |_| true,
+    )?;
+    for step in &scenario.steps[..2] {
+        replica.receive(&step.entries, None)?;
+    }
+    let mut tx = scenario.steps[2].entries.remove(0).transaction;
+    let limit = 64_i64 << 20;
+    let block = records::OBJECT_BLOCK as i64;
+    let source = |length: i64| std::io::repeat(65).take(length as u64);
+    for size in [0, limit + 1] {
+        tx.operations[0].manifest.as_mut().unwrap().bytes = size;
+        let invalid = tx.clone().sign(&key)?;
+        assert!(replica.upload(&invalid, 0, 0, source(size)).is_err())
+    }
+    let m = tx.operations[0].manifest.as_mut().unwrap();
+    m.bytes = limit;
+    m.sha256 = reeflat_contract::sha256(source(limit)).unwrap();
+    let mut forged = tx.clone().sign(&key)?;
+    forged.transaction.operations[0].name = "altered".into();
+    assert!(replica.upload(&forged, 0, 0, source(1)).is_err());
+    let entry = tx.sign(&key)?;
+    assert_eq!(replica.upload(&entry, 0, 0, source(block))?, block);
+    assert!(replica.upload(&entry, 0, 0, source(block)).is_err());
+    assert!(replica.upload(&entry, 0, block, source(limit)).is_err());
+    let resumed = limit - block;
+    assert_eq!(replica.upload(&entry, 0, resumed, source(block))?, limit);
+    let outcome = replica.receive(&[entry], None)?;
+    assert_eq!(outcome.watermark, 3);
+    Ok(())
+}
+#[test]
+fn edition_unique_permissions_and_keyset() -> Result<()> {
+    use records::{SparseMatch, SparseQuery};
+    use reeflat_contract::foundation as f;
+    let cases: Vec<Scenario> =
+        serde_json::from_slice(include_bytes!("../../../tests/records/cases.json"))?;
+    let ops = &cases[0].steps[0].entries[0].transaction.operations;
+    let descriptors: Vec<_> = ops.iter().filter_map(|o| o.descriptor.clone()).collect();
+    let (_parent, _key, root) = create()?;
+    let source = f::SourceBinding {
+        source_id: uid(6),
+        installation_id: uid(222),
+    };
+    let edition = root.define_sparse(&source, "", true, &descriptors)?;
+    assert_eq!(root.sparse_catalog(&edition)?.1.len(), descriptors.len());
+    let mut grants = Grants::new();
+    for n in 8..=14 {
+        for (purpose, channel) in [
+            ("read", "local"),
+            ("write", "local"),
+            ("read", "search-index"),
+        ] {
+            grants.insert(Scope {
+                subject: uid(4),
+                dataset: uid(5),
+                field: uid(n),
+                purpose: purpose.into(),
+                channel: channel.into(),
+            });
+        }
+    }
+    let mut v = View {
+        subject: uid(4),
+        dataset: uid(5),
+        collection: uid(7),
+        channel: "local".into(),
+        declared: grants.clone(),
+        granted: grants,
+        fields: vec![uid(8)],
+    };
+    let value = |name: &str| f::Value {
+        kind: f::Kind::Text,
+        scalar: name.into(),
+        ..Default::default()
+    };
+    let make = |n: i32, name: &str| f::Patch {
+        request: uid(300 + n),
+        author: uid(4),
+        dataset: uid(5),
+        collection: uid(7),
+        record: uid(n),
+        catalog: edition.clone(),
+        channel: "local".into(),
+        strict: false,
+        revision: 0,
+        read_heads: Some(BTreeMap::from([
+            (uid(8), String::new()),
+            (uid(10), String::new()),
+        ])),
+        writes: Some(BTreeMap::from([
+            (uid(8), value("same")),
+            (uid(10), value(name)),
+        ])),
+        parents: Some(vec![edition.clone()]),
+    };
+    assert_eq!(root.apply_sparse(&v, &make(20, "u"), true)?, 1);
+    assert_eq!(root.apply_sparse(&v, &make(20, "u"), true)?, 1);
+    assert!(root.apply_sparse(&v, &make(21, "u"), true).is_err());
+    root.apply_sparse(&v, &make(21, "v"), true)?;
+    let mut query = SparseQuery {
+        limit: 1,
+        fields: vec![uid(8)],
+        count: true,
+        equal: Some(SparseMatch {
+            field: uid(8),
+            equal: value("same"),
+        }),
+        ..Default::default()
+    };
+    assert!(root.query_sparse(&v, &[query.clone()]).is_err());
+    root.rebuild_sparse_projection(&v, &uid(8))?;
+    let first = root.query_sparse(&v, &[query.clone()])?.remove(0);
+    assert_eq!(first.total, Some(2));
+    let row = first.rows.unwrap().remove(0);
+    query.after = first.next;
+    let next = root.query_sparse(&v, &[query.clone()])?.remove(0);
+    assert_ne!(next.rows.unwrap()[0].entity, row.entity);
+    let head = &row.cells[&uid(8)].head;
+    root.record_sparse_conflict(
+        &row.entity,
+        &uid(8),
+        head,
+        f::Cell {
+            head: uid(801),
+            value: value("alternative"),
+        },
+    )?;
+    assert!(root.query_sparse(&v, &[query.clone()]).is_err());
+    assert!(root.rebuild_sparse_projection(&v, &uid(8)).is_err());
+    query.after = None;
+    query.equal = None;
+    v.granted.retain(|g| g.field != uid(14));
+    assert!(root.query_sparse(&v, &[query]).is_err());
+    let mut retired = descriptors.iter().find(|d| d.id == uid(8)).unwrap().clone();
+    retired.successor = uid(9);
+    retired.description.retired = true;
+    retired.definition.as_mut().unwrap().retired = true;
+    assert!(
+        root.define_sparse(&source, &edition, false, &[retired.clone()])
+            .is_err()
+    );
+    let changed = root.define_sparse(&source, &edition, true, &[retired])?;
+    assert_ne!(changed, edition);
+    assert!(
+        root.sparse_catalog(&edition)?.1[&uid(8)]
+            .successor
+            .is_empty()
+    );
+    assert_eq!(root.sparse_catalog("")?.1[&uid(8)].successor, uid(9));
+    Ok(())
+}

@@ -913,3 +913,5 @@ fn separate_manifest_does_not_authorize_creation_or_fallback() -> Result<()> {
     assert_eq!(fs::read(path.join("manifest.json"))?, manifest);
     Ok(())
 }
+mod managed;
+mod replay;

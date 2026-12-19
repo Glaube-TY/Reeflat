@@ -1,0 +1,553 @@
+use super::*;
+mod asset;
+mod query;
+mod typed;
+fn valid_field(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 128
+        && !k.contains('\0')
+        && !matches!(
+            k,
+            "entityId" | "revision" | "createdAt" | "updatedAt" | "deletedAt"
+        )
+}
+fn source(module: &str) -> String {
+    derived(&format!("reeflat/records/source/{module}"))
+}
+fn collection(module: &str, key: &str) -> String {
+    derived(&format!("reeflat/records/collection/{module}/{key}"))
+}
+fn field(module: &str, key: &str, name: &str) -> String {
+    derived(&format!("reeflat/records/field/{module}/{key}/{name}"))
+}
+fn created(uuid: &str) -> String {
+    derived(&format!("reeflat/records/create/{uuid}"))
+}
+fn validate_key(key: &str) -> Result<()> {
+    require(
+        key.len() <= 126 && reeflat_contract::schema::plugin_key(key),
+        ARG,
+    )
+}
+fn declare(db: &Connection, module: &str, key: &str, values: &Value, typed: bool) -> Result<()> {
+    let dataset = derived(&format!("reeflat/records/dataset/{module}"));
+    let group = collection(module, key);
+    let owner = source(module);
+    for definitions in [
+        vec![
+            (Class::Dataset, dataset.clone(), "", module),
+            (Class::Collection, group.clone(), &dataset, key),
+        ],
+        values
+            .as_object()
+            .ok_or(ARG)?
+            .keys()
+            .map(|name| {
+                (
+                    Class::Field,
+                    field(module, key, name),
+                    group.as_str(),
+                    name.as_str(),
+                )
+            })
+            .collect(),
+    ] {
+        let mut version = None;
+        for (kind, uuid, parent, name) in definitions {
+            let identity = f::Identity {
+                kind: kind.clone(),
+                id: uuid.clone(),
+                parent: parent.into(),
+                source: owner.clone(),
+                created_by: created(&uuid),
+            };
+            let d = Descriptor {
+                description: f::Description {
+                    identity,
+                    title: name.into(),
+                    position: 0,
+                    retired: false,
+                },
+                definition: if kind == Class::Field {
+                    Some(Definition {
+                        id: uuid.clone(),
+                        kind: if typed {
+                            typed::field_kind(&values[name])?
+                        } else {
+                            Kind::Text
+                        },
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                },
+                timeline: false,
+                unique: false,
+                target: String::new(),
+                successor: String::new(),
+            };
+            if let Some(raw) = db
+                .query_row("SELECT body FROM sparse_catalog WHERE id=?", [&uuid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                require(body(&d)? == raw, CONFLICT)?;
+                continue;
+            }
+            if version.is_none() {
+                let edition = id()?;
+                let next: i64 = db.query_row(
+                    "UPDATE sparse_clock SET revision=revision+1,catalog=? RETURNING revision",
+                    [&edition],
+                    |r| r.get(0),
+                )?;
+                db.execute(
+                    "INSERT INTO sparse_editions VALUES(?,?)",
+                    params![edition, next],
+                )?;
+                version = Some(next)
+            }
+            let raw = body(&d)?;
+            require(
+                db.execute(
+                    "INSERT OR IGNORE INTO sparse_ids VALUES(?,?,?,?,?)",
+                    params![
+                        uuid,
+                        serde_json::to_value(kind)?.as_str(),
+                        owner,
+                        parent,
+                        d.created_by
+                    ],
+                )? == 1,
+                CONFLICT,
+            )?;
+            db.execute(
+                "INSERT INTO sparse_catalog VALUES(?,?,?)",
+                params![uuid, raw, version],
+            )?;
+            db.execute(
+                "INSERT INTO sparse_descriptions VALUES(?,?,?)",
+                params![uuid, version, raw],
+            )?;
+        }
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO record_collections VALUES(?,?,?,?,?)",
+        params![
+            module,
+            key,
+            owner,
+            group,
+            body(&json!({"key":key,"open":true}))?
+        ],
+    )?;
+    Ok(())
+}
+#[derive(Default)]
+struct Stored {
+    revision: i64,
+    created: i64,
+    updated: i64,
+    deleted: bool,
+    cells: Map<Cell>,
+}
+fn load_row(db: &Connection, group: &str, entity: &str) -> Result<Option<Stored>> {
+    let mut stmt=db.prepare("SELECT revision,created_at,updated_at,deleted,payload FROM sparse_records WHERE collection=? AND entity_id=?")?;
+    let mut iter = stmt.query(params![group, entity])?;
+    let Some(row) = iter.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(Stored {
+        revision: row.get(0)?,
+        created: row.get(1)?,
+        updated: row.get(2)?,
+        deleted: row.get(3)?,
+        cells: serde_json::from_str(&row.get::<_, String>(4)?)?,
+    }))
+}
+fn ack(db: &Connection, module: &str, command: &Value, revision: i64) -> Result<Value> {
+    let schema = typed::schema(db, module, string(command, "typeKey"))?;
+    let name = schema.as_ref().map_or("entityId", |d| string(d, "idKey"));
+    Ok(json!({(name):command["entityId"],"revision":revision}))
+}
+fn response(db: &Connection, module: &str, input: &Value, result: &Value) -> Result<Value> {
+    if result["outcome"] == "rejected" {
+        return Err(match string(result, "error") {
+            "conflict" => CONFLICT,
+            "forbidden" => DENY,
+            "not_found" => MISS,
+            "capability_unavailable" => UNAVAILABLE,
+            _ => ARG,
+        });
+    }
+    let revisions = result["revisions"].as_array().ok_or(BAD)?;
+    if let Some(commands) = input["mutations"].as_array() {
+        require(commands.len() == revisions.len(), BAD)?;
+        return Ok(Value::Array(
+            commands
+                .iter()
+                .zip(revisions)
+                .map(|(cmd, n)| ack(db, module, cmd, n.as_i64().unwrap_or_default()))
+                .collect::<Result<Vec<_>>>()?,
+        ));
+    }
+    ack(
+        db,
+        module,
+        input,
+        revisions.first().and_then(Value::as_i64).ok_or(BAD)?,
+    )
+}
+impl Session<'_> {
+    fn validate_mutation(&self, command: &mut Value, batch: bool, attachment: bool) -> Result<()> {
+        let op = string(command, "operation");
+        let key = string(command, "typeKey");
+        validate_key(key)?;
+        require(attachment || key != ASSETS, DENY)?;
+        let rev = command["expectedRevision"].as_i64().ok_or(ARG)?;
+        let values = command["values"].as_object().ok_or(ARG)?;
+        require(
+            is_id(string(command, "entityId"))
+                && (0..=9007199254740991).contains(&rev)
+                && matches!(op, "create" | "patch") == (rev == 0)
+                && (matches!(op, "create" | "update" | "delete" | "restore")
+                    || batch && op == "check"
+                    || !batch && op == "patch")
+                && values.len() <= 32
+                && (values.is_empty()
+                    || !matches!(op, "delete" | "check") && (op != "restore" || batch)),
+            ARG,
+        )?;
+        require(
+            command.as_object().is_some_and(|fields| {
+                fields.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "operation"
+                            | "typeKey"
+                            | "entityId"
+                            | "expectedRevision"
+                            | "values"
+                            | "replace"
+                            | "readHeads"
+                    )
+                })
+            }),
+            ARG,
+        )?;
+        if let Some(replace) = command.get("replace") {
+            require(
+                replace.is_boolean() && (replace == false || op == "update"),
+                ARG,
+            )?
+        }
+        if op == "patch" {
+            self.check(false)?;
+            let heads = command["readHeads"].as_object().ok_or(ARG)?;
+            require(
+                !values.is_empty()
+                    && heads.len() <= 256
+                    && values.keys().all(|k| heads.contains_key(k)),
+                ARG,
+            )?;
+            for (k, h) in heads {
+                require(
+                    valid_field(k) && h.as_str().is_some_and(|s| s.is_empty() || is_id(s)),
+                    ARG,
+                )?;
+                require(self.authority.field(key, k, false), DENY)?
+            }
+        } else {
+            require(command.get("readHeads").is_none(), ARG)?
+        }
+        for k in values.keys() {
+            require(valid_field(k), ARG)?;
+            require(self.authority.field(key, k, true), DENY)?
+        }
+        if command["replace"] == false {
+            command.as_object_mut().ok_or(ARG)?.remove("replace");
+        }
+        Ok(())
+    }
+    fn mutate(&self, db: &Connection, cmd: &Value) -> Result<i64> {
+        let key = string(cmd, "typeKey");
+        let entity = string(cmd, "entityId");
+        let op = string(cmd, "operation");
+        let group = collection(&self.module, key);
+        let mut row = load_row(db, &group, entity)?;
+        let create = op == "create";
+        let time = now();
+        if create {
+            require(
+                row.is_none()
+                    && !db
+                        .prepare("SELECT 1 FROM entity_ownerships WHERE lower(entity_id)=lower(?)")?
+                        .exists([entity])?,
+                CONFLICT,
+            )?;
+            row = Some(Stored {
+                created: time,
+                updated: time,
+                ..Default::default()
+            })
+        }
+        let mut row = row.ok_or(MISS)?;
+        if !create {
+            require(db.prepare("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND owner_domain_key=? AND entity_type_key=? AND purged_at IS NULL")?.exists(params![entity,self.module,key])?,DENY)?
+        }
+        if op == "patch" {
+            require(!row.deleted, CONFLICT)?;
+            for (k, h) in cmd["readHeads"].as_object().ok_or(ARG)? {
+                let uuid = field(&self.module, key, k);
+                require(
+                    db.prepare("SELECT 1 FROM sparse_catalog WHERE id=?")?
+                        .exists([&uuid])?,
+                    DENY,
+                )?;
+                require(
+                    h == row.cells.get(&uuid).map_or("", |c| c.head.as_str()),
+                    CONFLICT,
+                )?
+            }
+        } else {
+            require(row.revision == number(cmd, "expectedRevision"), CONFLICT)?
+        }
+        if op == "check" {
+            return Ok(row.revision);
+        }
+        let updates = cmd["values"].as_object().ok_or(ARG)?;
+        require(
+            !(row.deleted && op == "update"
+                || !row.deleted && op == "restore" && !updates.is_empty()),
+            CONFLICT,
+        )?;
+        let mut changed = create || row.deleted != (op == "delete");
+        let plan = typed::schema(db, &self.module, key)?;
+        if let Some(plan) = &plan {
+            changed |= self.typed_values(&mut row, plan, cmd)?
+        } else {
+            declare(db, &self.module, key, &cmd["values"], false)?;
+            if cmd["replace"] == true {
+                for (uuid, c) in &mut row.cells {
+                    let name: String = db.query_row(
+                        "SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",
+                        [uuid],
+                        |r| r.get(0),
+                    )?;
+                    if c.value.kind != Kind::Clear
+                        && !updates.contains_key(&name)
+                        && self.authority.field(key, &name, true)
+                    {
+                        c.head = derived(&body(&(entity, uuid, &c.head, Value::Null))?);
+                        c.value = Fact {
+                            kind: Kind::Clear,
+                            ..Default::default()
+                        };
+                        changed = true
+                    }
+                }
+            }
+            for (name, value) in updates {
+                let uuid = field(&self.module, key, name);
+                let scalar = canonical(value)?;
+                let prior = row.cells.entry(uuid.clone()).or_default();
+                if prior.value.scalar != scalar || prior.head.is_empty() {
+                    prior.head = derived(&body(&(entity, uuid, &prior.head, &scalar))?);
+                    prior.value = Fact {
+                        kind: Kind::Text,
+                        scalar,
+                        ..Default::default()
+                    };
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            return Ok(row.revision);
+        }
+        require(
+            row.cells
+                .values()
+                .map(|c| c.value.scalar.len())
+                .sum::<usize>()
+                <= 12288,
+            LIMIT,
+        )?;
+        let updated = time.max(row.updated);
+        let deleted = (op == "delete").then_some(updated);
+        let payload = body(&row.cells)?;
+        if create {
+            db.execute(
+                "INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)",
+                params![entity, self.module, key],
+            )?;
+            require(
+                db.execute(
+                    "INSERT OR IGNORE INTO sparse_ids VALUES(?,'record',?,?,?)",
+                    params![entity, source(&self.module), group, created(entity)],
+                )? == 1,
+                CONFLICT,
+            )?;
+            db.execute(
+                "INSERT INTO sparse_records VALUES(?,?,0,'',?,1,?,NULL,?)",
+                params![entity, group, time, time, payload],
+            )?;
+        } else {
+            require(db.execute("UPDATE sparse_records SET revision=revision+1,updated_at=?,deleted_at=?,deleted=?,payload=? WHERE entity_id=? AND revision=?",params![updated,deleted,deleted.is_some(),payload,entity,row.revision])?==1,CONFLICT)?
+        }
+        if let Some(plan) = &plan {
+            self.constraints(db, plan, &row, cmd)?
+        }
+        if key == ASSETS {
+            self.persist_asset(db, &cmd["values"], !create)?
+        }
+        db.execute("UPDATE sparse_clock SET revision=revision+1", [])?;
+        Ok(row.revision + 1)
+    }
+    pub(super) fn records(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
+        let request = string(v, "requestId");
+        let runtime = &s.db[3];
+        match op {
+            "data.attachment.read" | "data.attachment.write" => {
+                self.asset(s, v, op.ends_with("write"))
+            }
+            "data.get" | "data.list" => self.query_records(s, v, op == "data.list"),
+            "data.pending" => Ok(json!(ids(
+                runtime,
+                "SELECT request_id FROM plugin_data_write_intents WHERE installation_id=? AND module_key=? ORDER BY created_at,request_id",
+                params![self.installation, self.module]
+            )?)),
+            "data.outcome" | "data.forget" => self.report(s, request, op == "data.forget"),
+            "data.commit" => self.commit_records(
+                s,
+                request,
+                json!({"operation":"commit","mutations":v["mutations"]}),
+                false,
+            ),
+            _ => {
+                let mut command = v.clone();
+                command.as_object_mut().ok_or(ARG)?.remove("requestId");
+                command["operation"] = json!(&op[5..]);
+                if command["expectedRevision"].is_null() {
+                    command["expectedRevision"] = json!(0)
+                }
+                if command["values"].is_null() {
+                    command["values"] = json!({})
+                }
+                self.commit_records(s, request, command, false)
+            }
+        }
+    }
+    fn commit_records(
+        &self,
+        s: &Stores,
+        request: &str,
+        mut input: Value,
+        attachment: bool,
+    ) -> Result<Value> {
+        if let Some(commands) = input.get_mut("mutations").and_then(Value::as_array_mut) {
+            require((1..=32).contains(&commands.len()), ARG)?;
+            for cmd in commands {
+                self.validate_mutation(cmd, true, false)?
+            }
+        } else {
+            self.validate_mutation(&mut input, false, attachment)?
+        }
+        let raw = canonical(&input)?;
+        require(raw.len() <= 7168, ARG)?;
+        let fingerprint = database::fingerprint(&self.installation, &self.module, &raw)?;
+        let db = &s.db[1];
+        let runtime = &s.db[3];
+        if let Some(proof) = receipt(db, &s.g.device_id, request, &self.module, &fingerprint)? {
+            return response(db, &self.module, &input, &proof);
+        }
+        if let Some((owner,module,bytes))=runtime.query_row("SELECT installation_id,module_key,body FROM plugin_data_write_intents WHERE request_id=?",[request],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).optional()?{
+ require(owner==self.installation&&module==self.module&&bytes==raw.as_bytes(),CONFLICT)?;return Err(UNKNOWN)
+ }
+        require(runtime.execute("INSERT INTO plugin_data_write_intents SELECT ?,?,?,?,?,?,'unknown',NULL,NULL,NULL WHERE (SELECT count(*)<4096 AND coalesce(sum(body_size),0)+?<=8388608 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_data_write_intents)",params![request,self.installation,self.module,raw.len(),raw.as_bytes(),now(),raw.len(),self.installation,self.module])?==1,LIMIT)?;
+        self.checkpoint("intent")?;
+        let mut tx = db.unchecked_transaction()?;
+        let commands = input["mutations"]
+            .as_array()
+            .map_or(std::slice::from_ref(&input), Vec::as_slice);
+        let mut writes = tx.savepoint()?;
+        let result = commands
+            .iter()
+            .map(|c| self.mutate(&writes, c))
+            .collect::<Result<Vec<_>>>();
+        let mut proof = json!({"outcome":"confirmed","workspace":null,"preferences":null,"error":null,"revisions":null});
+        match result {
+            Ok(revs) => {
+                writes.commit()?;
+                proof["revisions"] = json!(revs)
+            }
+            Err(err @ (ARG | MISS | DENY | CONFLICT | UNAVAILABLE)) => {
+                writes.rollback()?;
+                drop(writes);
+                proof["outcome"] = json!("rejected");
+                proof["error"] = json!(err.0)
+            }
+            Err(e) => return Err(e),
+        }
+        tx.execute(
+            "INSERT INTO local_command_receipts VALUES(?,?,?,?,?,?)",
+            params![
+                s.g.device_id,
+                request,
+                self.module,
+                fingerprint,
+                canonical(&proof)?,
+                now()
+            ],
+        )?;
+        self.check(true)?;
+        tx.commit()?;
+        self.checkpoint("committed")?;
+        let batch = input.get("mutations").is_some();
+        let revisions = if batch && !proof["revisions"].is_null() {
+            Some(encode(&proof["revisions"])?)
+        } else {
+            None
+        };
+        runtime.execute("UPDATE plugin_data_write_intents SET outcome=?,result_revision=?,result_revisions=?,error_code=? WHERE request_id=?",params![proof["outcome"].as_str(),if batch{None}else{proof["revisions"][0].as_i64()},revisions,proof["error"].as_str(),request])?;
+        self.checkpoint("projected")?;
+        response(db, &self.module, &input, &proof)
+    }
+    fn report(&self, s: &Stores, request: &str, forget: bool) -> Result<Value> {
+        let runtime = &s.db[3];
+        let Some((raw,time))=runtime.query_row("SELECT body,created_at FROM plugin_data_write_intents WHERE request_id=? AND installation_id=? AND module_key=?",params![request,self.installation,self.module],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,i64>(1)?))).optional()? else{return if forget{Err(MISS)}else{Ok(Value::Null)}};
+        let mut cmd: Value = serde_json::from_slice(&raw)?;
+        let key = database::fingerprint(&self.installation, &self.module, &canonical(&cmd)?)?;
+        let proof = receipt(&s.db[1], &s.g.device_id, request, &self.module, &key)?;
+        if forget {
+            require(proof.is_some(), CONFLICT)?;
+            runtime.execute(
+                "DELETE FROM plugin_data_write_intents WHERE request_id=?",
+                [request],
+            )?;
+            return Ok(Value::Null);
+        }
+        let proof = proof.unwrap_or(json!({"outcome":"unknown"}));
+        for c in cmd["mutations"]
+            .as_array()
+            .map_or(std::slice::from_ref(&cmd), Vec::as_slice)
+        {
+            for k in c["values"].as_object().ok_or(BAD)?.keys() {
+                require(self.authority.field(string(c, "typeKey"), k, true), DENY)?
+            }
+        }
+        cmd["result"] = if proof["outcome"] != "confirmed" {
+            Value::Null
+        } else if cmd.get("mutations").is_some() {
+            proof["revisions"].clone()
+        } else {
+            response(&s.db[1], &self.module, &cmd, &proof)?
+        };
+        cmd["error"] = proof["error"].clone();
+        cmd["outcome"] = proof["outcome"].clone();
+        cmd["createdAt"] = json!(stamp(time)?);
+        cmd["requestId"] = json!(request);
+        Ok(cmd)
+    }
+}

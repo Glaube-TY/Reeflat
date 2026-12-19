@@ -332,3 +332,45 @@ impl Drop for Staging {
         }
     }
 }
+impl Pin {
+    #[cfg(windows)]
+    pub(super) fn directory_key(&self) -> Result<String> {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        #[repr(C)]
+        struct FileIdInfo {
+            volume: u64,
+            file_id: [u8; 16],
+        }
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: *mut std::ffi::c_void,
+                class: u32,
+                info: *mut FileIdInfo,
+                size: u32,
+            ) -> i32;
+        }
+        let mut info = FileIdInfo {
+            volume: 0,
+            file_id: [0; 16],
+        };
+        let result = unsafe {
+            GetFileInformationByHandleEx(
+                self.held.as_raw_handle(),
+                18,
+                &mut info,
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        require(result != 0, UNSAFE)?;
+        let uuid = u128::from_be_bytes(info.file_id);
+        Ok(format!(
+            "{:016x}:{uuid:032x}:{:016x}",
+            info.volume,
+            self.held.metadata()?.creation_time()
+        ))
+    }
+    #[cfg(not(windows))]
+    pub(super) fn directory_key(&self) -> Result<String> {
+        Err(Error("capability_unavailable"))
+    }
+}
