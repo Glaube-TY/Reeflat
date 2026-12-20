@@ -80,11 +80,11 @@ export function MobileBento(p:{layout:HomeLayout;records:Plugin[];locale:Languag
   cleanup(()=>{alive=false;clearTimeout(timer);if(p.cards.get(card.id)===summary)p.cards.delete(card.id);if(surface)void closeSurface(surface);});
   return <View onLayout={event=>top.set(event.bounds.origin.y)} style={{width:card.size==="W"||p.width<316?p.width:(p.width-12)/2,height,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],borderRadius:14,boxShadow:theme()["mobile-home-shadow"],overflow:"hidden"}}>
   {!entry||failed()?<Text role="status" style={{textAlign:"center",marginTop:14,fontSize:14,color:theme()["text-secondary"]}}>{translate(p.locale,"workbench.theComponentIsUnavailable")}</Text>:
-  ready()&&<View focusable focusVisibleStyle={ring()} role="button" accessibilityLabel={entry.view.title[p.locale]} onPress={()=>p.open(entry.row.key+"/"+entry.view.targetViewKey)} style={{flex:1,padding:12}}>
-  <View class="flex-row items-center" style={{gap:8}}><PluginAppIcon row={entry.row} size={16}/><Text style={{fontSize:14,fontWeight:600,color:theme().text}}>{entry.view.title[p.locale]}</Text><Icon name="reeflat-chevron-right" size={14} color={theme()["text-muted"]}/></View>
-  {unavailable()?<View class="flex-row items-center justify-center" style={{gap:4,height:48,marginTop:16}}>
+  ready()&&<View focusable focusVisibleStyle={ring()} role="button" accessibilityLabel={entry.view.title[p.locale]} onPress={()=>p.open(entry.row.key+"/"+entry.view.targetViewKey)} style={{flex:1,paddingHorizontal:card.size==="S"?12:16,paddingTop:6}}>
+  <View class="flex-row items-center" style={{height:44,gap:6}}><PluginAppIcon row={entry.row} size={18}/><Text style={{fontSize:14,fontWeight:600,color:theme().text}}>{entry.view.title[p.locale]}</Text><Icon name="reeflat-chevron-right" size={16} color={theme()["text-muted"]}/></View>
+  {unavailable()?<View class="flex-row items-center justify-center" style={{height:48,marginTop:8}}>
   <Text style={{fontSize:12,color:theme()["text-secondary"]}}>{p.locale==="zh"?"无法读取。":"Unable to read."}</Text>
-  <Button variant="text" label={translate(p.locale,"sdk.retry")} press={()=>enqueue(mount)}/></View>:
+  <Button variant="text" height={48} width={44} fontSize={12} color={theme()["text-secondary"]} label={translate(p.locale,"sdk.retry")} press={()=>enqueue(mount)}/></View>:
   lines().map(title=><Text style={{color:theme().text,fontSize:14,marginTop:8,numberOfLines:1,textOverflow:"ellipsis"}}>{title}</Text>)}
   </View>}</View>;
  }

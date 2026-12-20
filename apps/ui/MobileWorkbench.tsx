@@ -11,7 +11,7 @@ import {native,type SettingsScope} from "./SettingsControls";
 import {entries,readHome,mobileHome,visit,homeWidth,columns,pullDistance,eligiblePull,refreshCards,type HomeSnapshot} from "./mobile-home";
 import {MobileBento,openSurface,closeSurface,type Summary,type Surface} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
-import {Header,Tool,MobileSettings,inset} from "./MobileSettings";
+import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
 import {MobileSearch} from "./MobileSearch";
 import type {SearchRoute} from "./mobile-search";
 
@@ -19,15 +19,16 @@ type Props={appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];in
 function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>void;extensions:()=>void}){
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
- const style=()=>({minHeight:56,paddingHorizontal:12,gap:12,borderBottomWidth:1,borderColor:theme()["border-soft"]});
+ const style=()=>({minHeight:56,paddingHorizontal:12,gap:12});
  return <Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(13),paddingVertical:17}}>
  <View style={{borderRadius:14,backgroundColor:theme().surface,overflow:"hidden"}}>
- {rows().map(({row,route,title})=><View role="button" accessibilityLabel={title} accessibilityState={{disabled:!route}} focusable={!!route} focusVisibleStyle={ring()} onPress={()=>{if(route)p.open(route);}} class="flex-row items-center" style={{...style(),opacity:route?1:.6}}>
- <PluginAppIcon row={row} size={36}/><Text style={{flex:1,fontSize:14,color:theme().text}}>{title}</Text>
- {route?<Icon name="reeflat-chevron-right"/>:<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{translate(p.locale,"workbench.unavailableOnThisDevice3")}</Text>}
+ {rows().map(({row,route,title},i)=><View role="button" accessibilityLabel={title} accessibilityState={{disabled:!route}} focusable={!!route} focusVisibleStyle={ring()} onPress={()=>{if(route)p.open(route);}} class="flex-row items-center" style={style()}>
+  {i>0&&<Divider left={60}/>}
+ <PluginAppIcon row={row} size={36}/><Text style={{flex:1,fontSize:14,color:route?theme().text:theme()["text-muted"]}}>{title}</Text>
+ {route?<Icon name="reeflat-chevron-right" color={theme()["text-muted"]}/>:<Text style={{fontSize:12,color:theme()["text-muted"]}}>{translate(p.locale,"workbench.unavailableOnThisDevice3")}</Text>}
  </View>)}
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={translate(p.locale,"workbench.mobileExtensions")} onPress={p.extensions} class="flex-row items-center" style={style()}>
- <Icon name="reeflat-puzzle"/><Text style={{flex:1,fontSize:15,color:theme().text}}>{translate(p.locale,"workbench.mobileExtensions")}</Text><Icon name="reeflat-chevron-right"/>
+ {rows().length>0&&<Divider left={60}/>}<Icon name="reeflat-puzzle" size={20}/><Text style={{flex:1,fontSize:14,color:theme().text}}>{translate(p.locale,"workbench.mobileExtensions")}</Text><Icon name="reeflat-chevron-right"/>
  </View></View></View></Scroll>;
 }
 export function MobileWorkbench(p:Props){
@@ -196,7 +197,7 @@ export function MobileWorkbench(p:Props){
   const label=()=>entry?.view.title[p.locale]??t("workbench.more");
   let node:ViewRef;
   return <View ref={ref=>node=ref} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={label()} onPress={()=>{origin=node;open(entry?.route??"library");}} class="items-center" style={{width:Math.floor(width()*100/count())/100,gap:6}}>
-  {entry?<PluginAppIcon row={entry.row} size={46}/>:<View class="items-center justify-center" style={{height:46,width:46,borderRadius:14,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["surface-soft"]}}><Icon name="reeflat-more" size={22} color={theme()["text-muted"]}/></View>}
+  {entry?<PluginAppIcon row={entry.row} size={46}/>:<View class="items-center justify-center" style={{height:46,width:46,borderRadius:14,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface,overflow:"hidden"}}><View class="absolute inset-0" style={{backgroundColor:theme()["text-muted"],opacity:Number(theme()["mobile-home-tint"])}}/><Icon name="reeflat-more" size={22} color={theme()["text-muted"]}/></View>}
   <Text style={{fontSize:12,lineHeight:16,fontWeight:500,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{label()}</Text>
   </View>;
  })}
@@ -215,9 +216,9 @@ export function MobileWorkbench(p:Props){
  {!secondary()&&!!tabs().length&&<View class="flex-row" style={{height:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
  {[undefined,...tabs()].map(entry=>{
   const route=entry?.route??"",label=()=>entry?.view.title[p.locale]??t("workbench.mobileHome"),color=()=>theme()[selected()===route?"mobile-nav-active-text":"mobile-nav-text"];
-  return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onPress={()=>open(route,undefined,true)} class="items-center justify-center" style={{flex:1}}>
-  <View class="items-center justify-center" style={{height:28,width:56,borderRadius:14,backgroundColor:selected()===route?theme()["mobile-nav-active-bg"]:"transparent"}}><Icon name={entry?.view.iconKey??"reeflat-grid-3x3"} color={color()} size={20}/></View>
-  <Text style={{fontSize:12,color:color()}}>{label()}</Text></View>;
+  return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onPress={()=>open(route,undefined,true)} class="items-center justify-center" style={{flex:1,paddingBottom:3}}>
+  <View class="items-center justify-center" style={{height:28,width:48,borderRadius:14,backgroundColor:selected()===route?theme()["mobile-nav-active-bg"]:"transparent"}}><Icon name={entry?.view.iconKey??"reeflat-grid-3x3"} color={color()} size={22}/></View>
+  <Text style={{fontSize:12,lineHeight:18,color:color()}}>{label()}</Text></View>;
  })}
  </View>}
  </View>;

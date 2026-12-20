@@ -1,9 +1,9 @@
 import {View,Text,Scroll,windowSize,signal,effect,cleanup,lifecycle,type ViewRef,type ScrollRef} from "nsh";
 import {Input} from "nsh/base";
-import {Tool,inset} from "./MobileSettings";
+import {Divider,Tool,inset} from "./MobileSettings";
 import {PluginAppIcon} from "./PluginAppIcon";
 import {Icon,ring,Button} from "./ShellControls";
-import {Toggle} from "./SettingsControls";
+import {SettingSwitch} from "./SettingsControls";
 import {translate,type Language} from "./language";
 import {appearanceTokens as theme} from "./native-appearance";
 import {invoke,type Plugin} from "./workbench";
@@ -56,12 +56,17 @@ export function MobileSearch(p:{locale:Language;records:Plugin[];favorites:strin
   });
  }
  function Heading(props:{text:string}){
-  return <Text style={{fontSize:13,fontWeight:500,color:theme()["text-secondary"],marginTop:20,marginHorizontal:4,marginBottom:8}}>{props.text}</Text>;
+  return <Text style={{fontSize:13,fontWeight:500,color:theme()["text-secondary"],lineHeight:18,marginTop:20,marginHorizontal:4,marginBottom:8}}>{props.text}</Text>;
  }
- const tile=()=>({backgroundColor:theme().surface,borderRadius:14,overflow:"hidden" as const});
- const row=()=>({paddingHorizontal:16,minHeight:56,paddingVertical:8,gap:12,borderBottomWidth:1,borderColor:theme()["border-soft"]});
+ const tile=()=>({backgroundColor:theme().surface,borderRadius:14,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden" as const});
+ const row=()=>({paddingHorizontal:16,minHeight:56,paddingVertical:8,gap:12});
+ function More(props:{label:string;press:()=>void;inset:number}){
+  return <View focusable focusVisibleStyle={ring()} role="button" accessibilityLabel={props.label} class="justify-center" style={{minHeight:56,paddingHorizontal:16}} onPress={props.press}>
+   <Divider left={props.inset}/><Text style={{fontSize:14,color:theme()["text-secondary"]}}>{props.label}</Text>
+  </View>;
+ }
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
- <View class="flex-row items-center" style={{paddingVertical:8,paddingLeft:8,paddingRight:16}}>
+ <View class="flex-row items-center" style={{paddingVertical:8,paddingLeft:8,paddingRight:16,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
  <Tool icon="reeflat-chevron-left" label={t("workbench.mobileBack")} disabled={busy()} press={p.back}/>
  <View class="flex-row items-center" style={{flex:1,height:48,paddingLeft:12,borderRadius:14,borderWidth:1,borderColor:focused()?theme().accent:"transparent",backgroundColor:theme().surface}}>
  <Icon name="reeflat-search" color={theme()["text-secondary"]} size={20}/>
@@ -71,26 +76,28 @@ export function MobileSearch(p:{locale:Language;records:Plugin[];favorites:strin
  <Scroll class="flex-1" ref={node=>scroll=node}><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingBottom:16}}>
  {failed()&&<Heading text={t("search.unavailable")}/>}
  {matches().length>0&&<View><Heading text={t(term()?"search.entries":"search.common")}/>
- <View style={tile()}>{matches().slice(0,expanded()?undefined:5).map(entry=>
+ <View style={tile()}>{matches().slice(0,expanded()?undefined:5).map((entry,i)=>
  <View class="flex-row items-center" ref={node=>nodes.set(entry.route,node)} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={entry.view.title[p.locale]} onPress={()=>{remember(entry.route);p.open(entry.route);}} style={row()}>
- <PluginAppIcon row={entry.row} size={36}/><View style={{flex:1}}><Match label={entry.view.title[p.locale]} term={term()}/></View><Icon name="reeflat-chevron-right"/>
+ {i>0&&<Divider left={64}/>}<PluginAppIcon row={entry.row} size={36}/><View style={{flex:1}}><Match label={entry.view.title[p.locale]} term={term()}/></View><Icon name="reeflat-chevron-right"/>
  </View>)}
- {!expanded()&&matches().length>5&&<Button variant="text" label={t("search.more")} press={()=>expanded.set(true)}/>}</View></View>}
+ {!expanded()&&matches().length>5&&<More inset={64} label={t("search.more")} press={()=>expanded.set(true)}/>}</View></View>}
  {sources().filter(source=>source.enabled).map(source=>{
   const id=key(source),group=()=>groups()[id];
   return <View>{group()&&!exhausted(group())&&<View><Heading text={source.name}/>
   <View style={tile()} ref={node=>nodes.set(id,node)} focusable>
-  {group().items.slice(0,group().visible).map(item=><View class="flex-row items-center" ref={node=>nodes.set(id+"#"+item.id,node)} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={item.title} onPress={()=>{remember(id+"#"+item.id);resolve(source,item);}} style={row()}>
-  <View style={{flex:1,gap:4}}><Match label={item.title} term={term()}/>
+  {group().items.slice(0,group().visible).map((item,i)=><View class="flex-row items-center" ref={node=>nodes.set(id+"#"+item.id,node)} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={item.title} onPress={()=>{remember(id+"#"+item.id);resolve(source,item);}} style={{...row(),minHeight:58}}>
+  {i>0&&<Divider left={16}/>}<View style={{flex:1,gap:4}}><Match label={item.title} term={term()}/>
   {(item.snippet||source.body)&&<Match small label={(source.body?t(item.field==="body"?"search.body":"search.title")+" · ":"")+(item.snippet??"")} term={term()}/>}</View><Icon name="reeflat-chevron-right"/></View>)}
   {(group().loading||group().failed)&&<Heading text={t(group().loading?"search.loading":group().blocked?"search.unavailable":"search.failed")}/>}
-  {!group().blocked&&!group().loading&&(group().failed||group().incomplete||group().cursor||group().items.length>group().visible)&&<Button variant="text" label={t(group().incomplete?"search.continue":"search.more")} press={()=>{const current=currentSources.find(item=>key(item)===id);if(current)batch?.more(current);}}/>}
+  {!group().blocked&&!group().loading&&(group().failed||group().incomplete||group().cursor||group().items.length>group().visible)&&<More inset={16} label={t(group().incomplete?"search.continue":"search.more")} press={()=>{const current=currentSources.find(item=>key(item)===id);if(current)batch?.more(current);}}/>}
   </View></View>}</View>;
  })}
  {!matches().length&&sources().filter(s=>s.enabled).every(s=>!term()||exhausted(groups()[key(s)]))&&<Heading text={t(term()?"search.noMatches":"search.empty")}/>}
  {!entries(p.records).length&&<Button label={t("workbench.mobileExtensions")} press={p.extensions}/>}
- {!term()&&sources().some(s=>s.optional)&&<View><Heading text={t("search.sources")}/><View style={{...tile(),paddingHorizontal:16}}>
- {sources().filter(s=>s.optional).map(source=><Toggle title={source.name} checked={source.enabled} disabled={busy()} change={enabled=>request(async()=>{await invoke("platform.search.enable",{...identify(source),enabled});await p.reload();})}/>)}
+ {!term()&&sources().some(s=>s.optional)&&<View><Heading text={t("search.sources")}/><View style={tile()}>
+ {sources().filter(s=>s.optional).map((source,i)=><View class="flex-row items-center" style={{minHeight:48,paddingHorizontal:16,gap:12}}>
+  {i>0&&<Divider left={16}/>}<Text style={{flex:1,fontSize:14,fontWeight:400,color:theme().text}}>{source.name}</Text>
+  <SettingSwitch title={source.name} checked={source.enabled} disabled={busy()} change={enabled=>request(async()=>{await invoke("platform.search.enable",{...identify(source),enabled});await p.reload();})}/></View>)}
  </View></View>}
  </View></Scroll></View>;
 }

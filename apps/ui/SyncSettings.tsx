@@ -176,7 +176,7 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
   }catch{unknown.set(true);throw Error(t("sync.recoveryIsUnconfirmedCheckTheOriginalRequest"));}
   finally{busy.set(false);}
  }
- dialog("merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!unknown()&&!busy()}>
+ dialog(scope,"merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!unknown()&&!busy()}>
    <View class="flex-row flex-wrap" style={{gap:16}}>
     <Button variant="text" label={t("sync.keepCurrentVersion")} disabled={busy()||unknown()} press={()=>apply(undefined,own.transactionId)}/>
     <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted} press={()=>apply()}/>
@@ -222,7 +222,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
    await call(s3?"relay.revoke":approve?"devices.approve":"devices.revoke",{deviceId:row.id,...(approve?{generation:row.generation}:{})});
    items.set(await list());
   };
-  dialog("sync-members",available?t("sync.chooseHubDevice"):(zh()?"同步成员":"Members"),560,()=> <>
+  dialog(scope,"sync-members",available?t("sync.chooseHubDevice"):(zh()?"同步成员":"Members"),560,()=> <>
    {items().map(row=><Row inset title={row.displayName||row.id} detail={row.platform||row.status}>
     {available?<Button label={t("sync.bindDataHub")} disabled={!row.available} press={async()=>{await request("connection.write",{deviceId:row.id});if(!hub.disabled()&&layers.top()?.key==="sync-members")await closeDialog();}}/>:
      !row.current&&(!s3||relay.value().administrator)&&<Button label={row.status==="revoked"?(zh()?"重新批准":"Approve"):t("sync.revokeMember")} disabled={s3&&row.status==="revoked"} press={()=>{
@@ -261,7 +261,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
   const plan=rebind?{...await call<Plan>("relay.mode-review"),...(binding??await call<Plan>("connection.rebind.preflight",{address:value("address"),serverKey:value("serverKey")}))}:await call<Plan>("relay.mode-preflight",{mode:target(),...config,password:value("password")});
   if(!plan)throw Error("stale_plan");
   const seal=signal(false),working=signal(false);
-  dialog("sync-review",t("sync.modePreflight"),520,()=> <>
+  dialog(scope,"sync-review",t("sync.modePreflight"),520,()=> <>
    <Label text={[plan.address,plan.serverKey].filter(Boolean).join(" · ")}/>
    {(["drafts","pending","unknown","conflicts"] as const).map(key=><Row inset title={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}><Label text={String(plan[key])}/></Row>)}
    {!!plan.pending&&<Toggle title={t("sync.modeSealPending")} checked={seal()} change={seal.set}/>}
@@ -274,7 +274,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  }
  const secret=async(action:string,label:string)=>{
   const value=await call<string>("relay."+action);
-  dialog(action,label,480,()=> <Label text={value}/>);
+  dialog(scope,action,label,480,()=> <Label text={value}/>);
  };
 
  const modes=["none","hub","s3"];
@@ -328,7 +328,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
      <Button label={zh()?"批准设备":"Approve device"} disabled={!value("code")||relay.disabled()} press={()=>relay.write(async()=>{
       const invitation=await call<string>("relay.approve",{code:value("code")});
       fields.set({...fields(),code:""});
-      dialog("invitation",t("sync.relayInvitation"),480,()=> <Label text={invitation}/>);
+      dialog(scope,"invitation",t("sync.relayInvitation"),480,()=> <Label text={invitation}/>);
      })}/>
     </>}
    </>}

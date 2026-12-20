@@ -7,6 +7,9 @@ import {visit,leavePage} from "./mobile-home";
 import {translate,type Language} from "./language";
 
 export const inset=(pad=16)=>Math.max(pad,(windowSize().width-480)/2);
+export function Divider(p:{left:number}){
+ return <View style={{position:"absolute",top:0,left:p.left,right:0,height:1,backgroundColor:theme()["border-soft"],pointerEvents:"none"}}/>;
+}
 export function Tool(p:{label:string;icon:string;press:()=>void;dot?:boolean;size?:number;disabled?:boolean;bind?:(node:ViewRef)=>void}){
  const width=()=>p.size??48;
  return <View ref={node=>p.bind?.(node)} role="button" focusable={!p.disabled} focusVisibleStyle={ring()} accessibilityLabel={p.label} accessibilityState={{disabled:!!p.disabled}} onPress={()=>{if(!p.disabled)p.press();}} class="items-center justify-center" style={{width:width(),height:width(),opacity:p.disabled?.35:1,borderRadius:24}} pressedStyle={{backgroundColor:theme()["button-hover-bg"]}}>
@@ -18,7 +21,7 @@ export function Header(p:{surface?:boolean;title:string;locale:Language;back:()=
  return <View class="flex-row items-center" style={{height:56,paddingHorizontal:8,backgroundColor:p.surface?theme().surface:theme().canvas,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
  <Tool label={translate(p.locale,"workbench.mobileBack")} icon="reeflat-chevron-left" press={p.back} bind={p.bind}/>
  <Text style={{flex:1,fontSize:15.87,fontWeight:600,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>
- {p.save&&<View role="button" focusable={!p.disabled} accessibilityLabel={p.label} accessibilityState={{disabled:!!p.disabled}} focusVisibleStyle={ring()} onPress={()=>{if(!p.disabled)p.save?.();}} class="justify-center" style={{height:48,paddingHorizontal:12,opacity:p.disabled?0.55:1}}><Text style={{fontSize:15,color:p.disabled?theme()["text-secondary"]:theme().accent}}>{p.label}</Text></View>}
+ {p.save&&<View role="button" focusable={!p.disabled} accessibilityLabel={p.label} accessibilityState={{disabled:!!p.disabled}} focusVisibleStyle={ring()} onPress={()=>{if(!p.disabled)p.save?.();}} class="justify-center" style={{height:48,paddingHorizontal:12,opacity:p.disabled?0.8:1}}><Text style={{fontSize:14,color:p.disabled?theme()["text-secondary"]:theme().accent}}>{p.label}</Text></View>}
  </View>;
 }
 export type Sheet={back:()=>void;register:(back:()=>void)=>void};

@@ -139,12 +139,13 @@ export function About(props:Page){
  const offer=()=>update()?.offer;
  const downloading=()=>update()?.phase==="downloading";
  const ready=()=>update()?.phase==="ready";
+ let licensesButton:ViewRef,diagnosticsButton:ViewRef;
  async function licenses(){
 let rows=info()?.licenses;
 if(scope.seed.browser){
 try{rows=await native<Info["licenses"]>("application.licenses");}catch{rows=[];}
 }
-dialog("licenses",t("settings.licenses"),680,()=> <>{rows?.length?rows.map(([name,text])=><View><Label bold text={name}/><Label small text={text}/></View>):<Label text={t("settings.licensesUnavailable")}/>}</>);
+dialog(scope,"licenses",t("settings.licenses"),680,()=> <>{rows?.length?rows.map(([name,text])=><View><Label bold text={name}/><Label small text={text}/></View>):<Label text={t("settings.licensesUnavailable")}/>}</>,undefined,undefined,licensesButton);
 }
 async function diagnostics(){
 if(scope.seed.browser){
@@ -160,7 +161,7 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersi
   <View class="flex-row items-center" style={{gap:12}}><Icon name="reeflat-logo" size={36} builtin/><View style={{gap:4}}>
    <Text style={{fontWeight:600,fontSize:20,color:theme().text}}>Reeflat</Text>
   <Label small text={t("settings.aboutDescription")}/></View></View>
-  {!!info()&&<View class="flex-row"><Button variant="text" color={theme()["text-secondary"]} label={t("settings.softwareVersion")+" "+info()!.version} press={()=>dialog("build-info",t("settings.softwareVersion"),420,()=> <Label text={[info()?.version,info()?.system,info()?.arch,update()?.edition].join(" · ")}/>)}/></View>}
+  {!!info()&&<View class="flex-row"><Button variant="text" color={theme()["text-secondary"]} label={t("settings.softwareVersion")+" "+info()!.version} press={()=>dialog(scope,"build-info",t("settings.softwareVersion"),420,()=> <Label text={[info()?.version,info()?.system,info()?.arch,update()?.edition].join(" · ")}/>)}/></View>}
   {!!update()?.postUpdate&&<Label text={update()!.postUpdate!.targetVersion+" · "+update()!.postUpdate!.outcome}/>}
   {!!prefs()&&<>
    <View class="flex-row flex-wrap" style={{gap:16}}>
@@ -184,13 +185,13 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersi
    {["releases","repository","issues"].map((key,index)=><View role="button" focusable disabled={!desktop&&!scope.seed.browser} focusVisibleStyle={ring()} onPress={()=>run(()=>native("application.link",{key}))} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
     <Label text={t(["settings.releasePage","settings.projectRepository","settings.issueTracker"][index])}/><Icon name="reeflat-external-link" size={16}/>
    </View>)}
-   <View role="button" focusable disabled={!info()&&!scope.seed.browser} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10}} onPress={()=>run(licenses)}><Label text={t("settings.licenses")}/><Icon name="reeflat-chevron-right" size={16}/></View>
+   <View role="button" focusable accessibilityLabel={t("settings.licenses")} ref={node=>licensesButton=node} disabled={!info()&&!scope.seed.browser} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10}} onPress={()=>run(licenses)}><Label text={t("settings.licenses")}/><Icon name="reeflat-chevron-right" size={16}/></View>
   </View>
   {(desktop||scope.seed.browser)&&<>
    {heading(t("settings.aboutSupport"))}
    <View class="flex-row flex-wrap" style={{gap:8}}>
     <Button label={t("settings.copyDiagnostics")} press={async()=>copyText(scope.locale(),await diagnostics())}/>
-    <Button label={t("settings.previewDiagnostics")} press={async()=>{const report=await diagnostics();dialog("diagnostics",t("settings.previewDiagnostics"),480,()=> <><Text style={{fontFamily:"monospace",fontSize:13,lineHeight:20,color:theme().text}}>{report}</Text><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/>{desktop&&<Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/>}</View></>);}}/>
+    <Button label={t("settings.previewDiagnostics")} bind={node=>diagnosticsButton=node} press={async()=>{const report=await diagnostics();dialog(scope,"diagnostics",t("settings.previewDiagnostics"),480,()=> <><Text style={{fontFamily:"monospace",fontSize:13,lineHeight:20,color:theme().text}}>{report}</Text><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/>{desktop&&<Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/>}</View></>,undefined,undefined,diagnosticsButton);}}/>
     {desktop&&<Button label={t("settings.exportDiagnostics")} press={async()=>native("application.save",{kind:"diagnostics",content:await diagnostics()})}/>}
     {scope.seed.desktop&&<Button variant="text" label={zh()?"打开日志目录":"Open logs"} press={()=>native("application.open-logs")}/>}
    </View>

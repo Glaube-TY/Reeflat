@@ -49,7 +49,7 @@ export function General(props:Page){
  });
  const preferences=guarded(scope,"display",async()=>{await scope.reload();return scope.current().preferences;},scope.current().preferences);
  const panels=()=>scope.current().panels.filter(panel=>panel.workspaceId===scope.current().activeWorkspaceId);
- const manage=()=>dialog("manage-panels",t("workbench.manageWorkspacePanels"),560,()=> <>{panels().map(panel=>
+ const manage=()=>dialog(scope,"manage-panels",t("workbench.manageWorkspacePanels"),560,()=> <>{panels().map(panel=>
   <Row inset title={panel.moduleKey+" · "+panel.viewKey}><Button variant="text" label={t("settings.remove")} press={()=>confirmAction(scope.locale(),t("workbench.removePanel")+" · "+panel.moduleKey,t("settings.remove"),()=>scope.change({action:"removePanel",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/></Row>)}</>);
  return <>
  <Group title={t("workbench.appearanceAndLanguage")}>
@@ -88,7 +88,7 @@ export function DataSpace(props:Page){
    catch{failed.set(true);}
    finally{busy.set(false);}
   }
-  dialog("recover-snapshot",t("settings.snapshotQuestion"),480,()=> <>
+  dialog(scope,"recover-snapshot",t("settings.snapshotQuestion"),480,()=> <>
    <Label bold text={description(item)}/><Warning text={t("settings.snapshotGap")}/><Label text={t("settings.snapshotSeparate")}/>
    {result()?<Label text={t("settings.snapshotDone")+" · "+result()}/>:failed()?<Label danger text={t("settings.snapshotFailure")}/>:<View class="flex-row justify-end" style={{gap:8}}><Button disabled={busy()} label={t("workbench.cancel")} press={closeDialog}/><Button variant="primary" label={t(busy()?"settings.snapshotRestoring":"settings.snapshotConfirm")} disabled={busy()} press={restore}/></View>}
   </>,()=>!busy());

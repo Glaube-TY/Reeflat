@@ -34,7 +34,7 @@ export function PluginAPI(props:Page){
   const operations=await invoke<Operation[]>("platform.plugins.api-access.operations",plugin?{key:plugin.key}:{});
   const search=signal("");
   const allowed=(key:string)=>plugin?!api.value().disabledOperations.includes(plugin.installationId+"/"+key):api.value().platformOperations.includes(key);
-  dialog("operation-access",plugin?.name[scope.locale()]??t("settings.softwareOperations"),540,()=> <>
+  dialog(scope,"operation-access",plugin?.name[scope.locale()]??t("settings.softwareOperations"),540,()=> <>
    <Field search label={t("settings.searchOperations")} value={search()} set={search.set}/>
    {operations.filter(op=>(op.key+op.description).toLowerCase().includes(search().trim().toLowerCase())).map((op,index)=><Toggle inset first={!index} title={op.key} warning={op.safety==="read"||op.safety==="routine"?undefined:risk(op.safety)} detail={op.safety==="read"||op.safety==="routine"?[risk(op.safety),op.description].filter(Boolean).join(" · "):op.description} checked={allowed(op.key)} disabled={api.disabled()||!api.value().enabled||plugin?.enabled===false} change={enabled=>configure(enabled,plugin,op.key)}/>)}
    {api.feedback()}
@@ -90,7 +90,7 @@ async function configure(scope:SettingsScope,row:Extension){
   revision++;dirty.set(true);values.set({...values(),[key]:value});schedule();
  }
  const discard=()=>{clearTimeout(timer);dirty.set(false);return closeDialog();};
- dialog("plugin-configuration",row.name[scope.locale()],560,()=> <>
+ dialog(scope,"plugin-configuration",row.name[scope.locale()],560,()=> <>
   {config.fields.map(field=>field.kind==="toggle"?<Toggle inset first title={field.label[scope.locale()]} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>:
   <Row inset first stack title={field.label[scope.locale()]}><Field label={field.label[scope.locale()]} value={String(values()[field.key]??"")} set={value=>change(field.key,value)}/></Row>)}
   {blocked()&&<><Label danger text={t("settings.settingsDidNotSaveCheckTheFields")}/><Button label={t("settings.checkState")} press={async()=>checked.set(await read())}/>
@@ -145,7 +145,7 @@ export function Extensions(props:Page){
    await trust.write(()=>invoke("platform.extensions.trust.set",{...trust.value(),value}));
    if(!trust.disabled()){await closeDialog();if(value==="trusted"){await list.refresh();await action();}}
   };
-  dialog("trust-extension",t("extension.trustTitle"),480,()=> <>
+  dialog(scope,"trust-extension",t("extension.trustTitle"),480,()=> <>
    <Label text={t("extension.trustMessage")}/>
    <View class="flex-row justify-end" style={{gap:8}}>
     <Button label={t("extension.decline")} press={()=>decide("declined")}/>
@@ -160,7 +160,7 @@ export function Extensions(props:Page){
   const inspected=await invoke<Extension&{expectedRevision?:number;activationAvailable:boolean}>("platform.plugins.inspect",request);
   const {key,context,expectedRevision}=inspected;
   const apply=()=>list.write(()=>invoke("platform.plugins.install",{...request,key,context,expectedRevision,enable:inspected.activationAvailable}));
-  dialog("install-extension",name(inspected),480,()=> <>
+  dialog(scope,"install-extension",name(inspected),480,()=> <>
    <Label text={inspected.version+" · Reeflat ≥ "+inspected.minAppVersion}/>
    <Label small text={inspected.issue||t("extension.trustMessage")}/>
    <Button disabled={!!inspected.issue} label={inspected.installed?(zh()?"更新":"Update"):(zh()?"安装":"Install")} variant="primary" press={async()=>{
@@ -192,7 +192,7 @@ export function Extensions(props:Page){
    [t("workbench.clients"),row.environments?.frontends?.map(key=>clients[key]?t("workbench."+clients[key]):key).join(" · ")]
   ];
   const views=row.views?.filter(view=>view.kind==="component")??[];
-  dialog("extension-detail",name(row),840,()=> <>
+  dialog(scope,"extension-detail",name(row),840,()=> <>
    <View style={{flexDirection:windowSize().width<760?"column":"row",gap:24}}>
     <View style={{width:windowSize().width<760?"100%":288,gap:12}}>
      {facts.filter(([,value])=>value).map(([label,value])=><View class="flex-row" style={{gap:10}}>
@@ -225,7 +225,7 @@ export function Extensions(props:Page){
     {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{height:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
      page.set(index);
      if(index&&!safe()&&trust.value().value==="unset")trusted(()=>{});
-    }}><Label bold={page()===index} text={label}/></View>)}
+    }}><Label bold={page()===index} color={page()===index?theme().text:theme()["text-secondary"]} text={label}/></View>)}
    </View>
    {(scope.seed.desktop||scope.seed.android)&&<Button variant="ghost" color={theme()["text-secondary"]} fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} disabled={list.disabled()} press={()=>{
     const next=!safe();

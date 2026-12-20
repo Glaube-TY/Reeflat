@@ -4,7 +4,7 @@ import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,Button,confirmAction,ring,run} from "./ShellControls";
 import {Input} from "nsh/base";
 import {Label} from "./SettingsControls";
-import {Header,Tool,inset,type Sheet} from "./MobileSettings";
+import {Divider,Header,Tool,inset,type Sheet} from "./MobileSettings";
 import {discardChanges} from "./SettingsWindow";
 import {allocate,type Plugin} from "./workbench";
 import {entries,homeSizeError,createHome,readHome,saveHome,type Entry,type HomeSnapshot,type HomeLayout,type HomeCard} from "./mobile-home";
@@ -145,7 +145,7 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
 <Label bold text={t("version",i+1)}/></View>
 {sections.map(section=><View class="flex-row" style={{gap:8,paddingTop:8}}>
 <View style={{flex:1}}><Text style={{color:theme()["text-secondary"],fontSize:13,lineHeight:20,fontWeight:500}}>{t(section)}</Text>
-{differences.includes(section)&&<Text style={{color:theme().accent,fontSize:12,lineHeight:18}}>{t("different")}</Text>}</View>
+{differences.includes(section)&&<Text style={{color:theme().accent,fontSize:12,lineHeight:18,fontWeight:600}}>{t("different")}</Text>}</View>
 <Text style={{flex:3,fontSize:13,lineHeight:20,color:theme().text,fontWeight:differences.includes(section)?500:400}}>{(section==="cards"?cards(value,ids):value[section].map(name).join(" · "))||t("empty")}</Text></View>)}
 </View>)}
 <View style={{alignSelf:"flex-start",opacity:(choice()<0||locked())?0.55:1}}><Button label={t("adjust")} variant="text" disabled={choice()<0||locked()} press={()=>compare.set(false)}/></View></View>;
@@ -177,8 +177,9 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
  <Segments wide options={sections.map(key=>t(key))} selected={sections.indexOf(area())} change={index=>{stop();area.set(sections[index]);}}/>
  <View class="flex-row justify-between" style={{marginTop:8}}><Text style={heading()}>{t(area())}</Text><Text style={heading()}>{rows().length+(limit()?" / "+limit():"")}</Text></View>
  {!rows().length&&<Label text={t("empty")}/>}
- <View style={{...box(),zIndex:drag()>=0?2:0}}>{rows().map(({id,route,card},i)=>
- <View onLayout={event=>heights.set(i,event.bounds.size.height)} style={{...box(),borderTopWidth:i?1:0,borderColor:drag()===i?theme().accent:theme()["border-soft"],outlineWidth:drag()===i?1:0,outlineColor:theme().accent,zIndex:drag()===i?2:0,transform:[{translateY:drag()===i?shift():0}]}}>
+ <View style={{...box(),overflow:drag()>=0?"visible":"hidden",zIndex:drag()>=0?2:0}}>{rows().map(({id,route,card},i)=>
+ <View onLayout={event=>heights.set(i,event.bounds.size.height)} style={{backgroundColor:theme().surface,borderRadius:drag()===i?14:0,outlineWidth:drag()===i?1:0,outlineColor:theme().accent,zIndex:drag()===i?2:0,transform:[{translateY:drag()===i?shift():0}]}}>
+ {i>0&&drag()!==i&&<Divider left={44}/>}
  <View class="flex-row items-center" style={{minHeight:56}}>
  <View ref={node=>grips.set(id,node)} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("drag",name(route))} captureKeys={["ArrowUp","ArrowDown","Escape"]} onKeyDown={event=>{if(event.key==="Escape")stop();else if(event.key==="ArrowUp"?i>0:i+1<rows().length)move(i,i+(event.key==="ArrowUp"?-1:1));}}
  {...grip(i)} class="items-center justify-center" style={{width:44,height:44}}><Icon name="reeflat-grip" color={theme()["text-muted"]}/></View>
@@ -191,9 +192,10 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
  </View>)}</View>
  {(!limit()||rows().length<limit())&&<View style={{marginTop:8,gap:8}}><Text style={heading()}>{t(area()==="cards"?"addCard":"addEntry")}</Text>
  {!available().length&&<Label text={t("noComponents")}/>}
- <View style={box()}>{available().map(entry=><View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={entry.view.title[p.locale]} class="flex-row items-center" onPress={()=>run(()=>add(entry))} style={{height:52,paddingHorizontal:16,gap:12}}>
- <Icon name={entry.view.iconKey??"reeflat-component"}/><Text style={{flex:1,fontSize:15,color:theme().text}}>{entry.view.title[p.locale]}</Text><Icon name="reeflat-add" color={theme().accent}/></View>)}</View></View>}
+ <View style={box()}>{available().map((entry,i)=><View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={entry.view.title[p.locale]} class="flex-row items-center" onPress={()=>run(()=>add(entry))} style={{height:56,paddingHorizontal:12,gap:12}}>
+ {i>0&&<Divider left={12}/>}
+ <Icon name={entry.view.iconKey??"reeflat-component"}/><Text style={{flex:1,fontSize:15,color:theme().text}}>{entry.view.title[p.locale]}</Text><Icon name="reeflat-add" color={theme()["text-secondary"]}/></View>)}</View></View>}
  {!!base().conflict&&<Button variant="text" label={t("compare")} press={()=>confirmAction(p.locale,t("discardAdjust"),t("compare"),()=>{choice.set(-1);compare.set(true);})}/>}
- <View class="flex-row justify-between"><Button variant="text" label={t("clear")} disabled={locked()||!sections.some(key=>draft()[key].length)} press={()=>reset(true)}/><Button variant="text" disabled={locked()} label={t("restore")} press={()=>reset(false)}/></View>
+ <View class="flex-row justify-between" style={{marginTop:6}}><Button variant="text" color={theme().danger} height={48} label={t("clear")} disabled={locked()||!sections.some(key=>draft()[key].length)} press={()=>reset(true)}/><Button variant="text" color={theme()["text-secondary"]} height={48} disabled={locked()} label={t("restore")} press={()=>reset(false)}/></View>
  </View>}</View></Scroll></View>;
 }
