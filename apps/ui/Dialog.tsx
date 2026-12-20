@@ -1,6 +1,6 @@
 import {Text,View,Scroll,safeAreaInsets,keyboardFrame,signal,cleanup,host,windowSize} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
-import {Button,ring} from "./ShellControls";
+import {Button,Icon,ring} from "./ShellControls";
 import {SettingSwitch} from "./SettingsControls";
 import {Input,Select} from "nsh/base";
 import {DialogSession,DialogError,type DialogCall,type Inputs,type Prompt} from "./dialog-session";
@@ -73,7 +73,7 @@ export function Dialog(props:{touch?:boolean;call:DialogCall;locale:Language;tit
  const large=()=>prompt()?.kind==="editor"||prompt()?.kind==="markdown";
  return <View role="dialog" style={{width:Math.min(large()?760:420,windowSize().width-48),maxHeight:height(),height:large()?Math.min(640,height()):undefined,borderWidth:1,borderColor:theme().border,borderRadius:10,backgroundColor:theme()["dialog-bg"],paddingHorizontal:24,paddingTop:20,paddingBottom:16,gap:12}} focusable ref={node=>{if(node)void Promise.resolve().then(()=>{if(mounted)node.focus();});}} accessibilityLabel={prompt()?.title[props.locale]??t("opening")}>
   <Text style={{fontWeight:600,fontSize:20.53,lineHeight:29,color:theme().text}}>{prompt()?.title[props.locale]??t("opening")}</Text>
-  <Scroll style={{flexShrink:1}}><View style={{gap:10}}>
+  <Scroll style={{flexShrink:1}}><View style={{gap:10,paddingRight:12,paddingVertical:6}}>
   {prompt()?.message&&<Text style={{color:theme()["text-secondary"]}}>{prompt()?.message?.[props.locale]}</Text>}
   {prompt()?.kind==="editor"&&prompt()?.documentTitle!==undefined&&<Input ref={node=>props.focus?.register("title",node)} onFocus={()=>props.focus?.focus("title")} accessibilityLabel={t("title")} readonly={locked()} maxLength={512} value={String(input().values.title??prompt()?.documentTitle??"")} onChange={event=>setField("title",event.value)}/>}
   {(prompt()?.kind==="editor"||prompt()?.kind==="markdown")&&<View style={{height:Math.max(180,height()-204)}}>{editor(t("markdownContent"),input().text,value=>change({...input(),text:value}),prompt()?.editorProfile,prompt()?.editorOptions)}</View>}
@@ -83,7 +83,7 @@ export function Dialog(props:{touch?:boolean;call:DialogCall;locale:Language;tit
    field.kind==="toggle"?<SettingSwitch touch={props.touch} bind={node=>props.focus?.register(field.key,node)} focus={()=>props.focus?.focus(field.key)} title={field.label[props.locale]} disabled={locked()} checked={input().values[field.key]===true} change={checked=>setField(field.key,checked)}/>:
    field.kind==="choice"?<Select focusable focusVisibleStyle={ring()} open={choice()===field.key}
     onOpenChange={event=>{choice.set(event.open?field.key:"");layers.childPopup(event.open);}} ref={node=>props.focus?.register(field.key,node)} onFocusIn={()=>props.focus?.focus(field.key)} accessibilityLabel={field.label[props.locale]} style={{height:40,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"]}}
-    trigger={<View class="flex-row items-center" style={{paddingHorizontal:12,height:38}}><Text style={{flex:1,color:theme().text}}>{field.choices?.find(choice=>choice.key===input().values[field.key])?.label[props.locale]??field.label[props.locale]}</Text><Text style={{color:theme()["text-secondary"]}}>⌄</Text></View>}
+    trigger={<View class="flex-row items-center" style={{paddingHorizontal:12,height:38}}><Text style={{flex:1,color:theme().text}}>{field.choices?.find(choice=>choice.key===input().values[field.key])?.label[props.locale]??field.label[props.locale]}</Text><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>}
     popupStyle={{padding:6,backgroundColor:theme().surface,borderRadius:8}} itemStyle={{color:theme().text,padding:8}} disabled={locked()} value={String(input().values[field.key]??"")} items={field.choices?.map(choice=>({value:choice.key,title:choice.label[props.locale]}))} onChange={event=>{if(event.value!==null)setField(field.key,event.value);}}/>:
    <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} style={{height:40,paddingHorizontal:10,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"],color:theme().text}} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?dates()[field.key]??localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{if(field.kind==="dateTime")dates.set({...dates(),[field.key]:event.value});const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value!==null)setField(field.key,value);}}/>}
   {field.kind==="dateTime"&&utcDate(dates()[field.key]??"")===null&&<Text role="alert" style={{color:theme().danger}}>{message("invalid_argument")}</Text>}

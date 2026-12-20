@@ -1,4 +1,5 @@
 import {View,Text,signal} from "nsh";
+import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {Action,Choice,Caption,Field,muted,type TaskContext} from "./Controls";
 import {organizations,manage} from "./Organization";
 import {localDay,type TaskQuery} from "./collections";
@@ -17,7 +18,7 @@ export function Filters(p:{ctx:TaskContext;current:TaskFilters;query:TaskQuery;a
   if(key==="projectId")delete next.sectionId;
   return p.apply(next);
  }
- const group=(key:string,icon:string)=><View style={{borderTopWidth:1,borderColor:muted()+"20"}}><Action ctx={c} left label={t(key)} icon={icon} active={expanded()===key} press={()=>expanded.set(expanded()===key?"":key)}/></View>;
+ const group=(key:string,icon:string)=><View style={{borderTopWidth:1,borderColor:theme()["border-soft"]}}><Action ctx={c} label={t(key)} icon={icon} expanded={expanded()===key} press={()=>expanded.set(expanded()===key?"":key)}/></View>;
  const choose=(key:keyof TaskFilters,label:string,items:[string,string][])=>{
   const value=()=>p.current[key];
   return <Choice ctx={c} initial={!c.compact&&key==="status"} label={t(label)} items={[["",all],...items]} value={value()===null?"none":String(value()??"")} change={value=>set(key,value==="none"?null:value||undefined)}/>;
@@ -40,7 +41,7 @@ export function Filters(p:{ctx:TaskContext;current:TaskFilters;query:TaskQuery;a
   try{await c.run(()=>c.api.writeOrganization("saved-view",null,{name:name().trim(),sortKey:Date.now(),query:JSON.stringify(query)}));name.set("");error.set(false);}catch{error.set(true);}
  }
  return <View style={{gap:8}}>
-  <View class="flex-row items-center justify-between"><Text style={{fontWeight:600,color:muted(),fontSize:16}}>{t(c.compact?"listSettings":"filterAndSort")}</Text>{!!Object.keys(p.current).length&&<Action ctx={c} label={t("clearFilters")} press={()=>p.apply({})}/>}</View>
+  <View class="flex-row items-center justify-between"><Text style={{fontWeight:600,color:theme().text,fontSize:18}}>{t(c.compact?"listSettings":"filterAndSort")}</Text>{!!Object.keys(p.current).length&&<Action ctx={c} label={t("clearFilters")} press={()=>p.apply({})}/>}</View>
   {(["status","priority","sort"] as const).map((key,index)=><View class="flex-row items-center" style={{gap:8}}>
    <View style={{flex:1}}><Caption label={t(key)} icon={["reeflat-square-check","reeflat-flag","reeflat-list-ordered"][index]}/></View>
    <View class="flex-row items-center" style={{flex:2,gap:6}}>
@@ -61,8 +62,13 @@ export function Filters(p:{ctx:TaskContext;current:TaskFilters;query:TaskQuery;a
    <Action ctx={c} label={t("saveFilter")} icon="reeflat-check" disabled={!name().trim()||c.locked} press={save}/>
    {error()&&<Text style={{color:muted()}}>{t("filterSaveIncomplete")}</Text>}
   </>}
-  <Action ctx={c} left label={t("manageFilters")} icon="reeflat-settings" press={node=>manage(c,node,"saved-view")}/>
+  <Action ctx={c} text={muted()} small label={t("manageFilters")} icon="reeflat-settings" press={node=>manage(c,node,"saved-view")}/>
   {c.compact&&group("listActions","reeflat-more")}
-  {expanded()==="listActions"&&p.actions.map(item=>item.children?<><Caption label={item.label}/>{item.children.map(child=><Action ctx={c} label={child.label} active={child.checked} press={()=>child.press?.()}/>)}</>:<Action ctx={c} label={item.label} disabled={item.disabled} press={async()=>{if(await p.close())await item.press?.();}}/>)}
+  {expanded()==="listActions"&&p.actions.map(item=>item.children?
+   <View class="flex-row items-center" style={{gap:8}}>
+    <View style={{flex:1}}><Caption label={item.label} icon="reeflat-layers"/></View>
+    <View style={{flex:2}}><Choice ctx={c} label={item.label} value={String(item.children.findIndex(child=>child.checked))}
+     items={item.children.map((child,i)=>[String(i),child.label])} change={value=>item.children?.[Number(value)]?.press?.()}/></View>
+   </View>:<Action ctx={c} label={item.label} icon={item.icon} disabled={item.disabled} press={async()=>{if(await p.close())await item.press?.();}}/>)}
  </View>;
 }

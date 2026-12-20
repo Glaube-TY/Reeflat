@@ -58,6 +58,7 @@ test("组合输入和按住 Escape 不关闭；确认层使父层惰性", async 
 });
 
 test("菜单退让到左侧并避开标题栏", () => {
+  expect(placeLayer("anchor-side",{width:1280,height:800},{width:180,height:240},34,{x:1092,y:146,width:180,height:36}).x).toBe(908);
   expect(placeLayer("anchor-side", {width:300,height:200}, {width:100,height:120}, 24, {x:245,y:0,width:30,height:20})).toEqual({x:141,y:32,availableWidth:284,availableHeight:160});
 });
 

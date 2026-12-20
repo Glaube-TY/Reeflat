@@ -4,7 +4,7 @@ import {Input} from "nsh/base";
 import {mergeFields} from "../../../sdk/plugin/sync.js";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {translate} from "../i18n/messages.mts";
-import {Action,Choice,Field,Caption,muted,popup,type TaskContext} from "./Controls";
+import {Action,Choice,Field,Caption,Heading,TaskCheck,priorityColor,muted,popup,type TaskContext} from "./Controls";
 import type {TaskRow,Reminder,ReminderOwner,taskValues} from "./client";
 import {fromLocalInput,toLocalInput,localDay} from "./collections";
 import {TaskOrganization} from "./Organization";
@@ -22,6 +22,10 @@ export function taskError(error:unknown,zh:boolean){
  return translate(zh, "tasks.saveUnconfirmedYourInputIsKept");
 }
 
+export function taskMoment(local:string,zh:boolean){
+ const month=local.slice(5,7),day=local.slice(8,10);
+ return (zh?Number(month)+"月"+Number(day)+"日":month+"/"+day)+" "+local.slice(11,16);
+}
 function reminderTime(row:TaskRow,rule:Pick<Reminder,'anchorKind'|'offsetSecondsBefore'|'enabled'>){
  const anchor=rule.anchorKind==='start'?row.startAt:row.dueAt;
  return row.statusKey==='open'&&rule.enabled&&anchor?new Date(Date.parse(anchor)-rule.offsetSecondsBefore*1000).toISOString():'';
@@ -72,12 +76,12 @@ function Reminders(p:Detail&{series?:boolean}){
     <Action ctx={c} label={t("removeReminder")} only icon="reeflat-delete" disabled={disabled()} press={()=>save(item,null)}/>
    </View>{collision(item,item.reminderId)}</View>)}
    {cursor()&&<Action ctx={c} label={t("moreReminders")} press={()=>load(cursor()!)}/>}
-   <Action ctx={c} label={t("addReminder")} icon="reeflat-add" disabled={disabled()||!p.row.startAt&&!p.row.dueAt} press={()=>save(null,suggested())}/>
+   <Action ctx={c} text={muted()} label={t("addReminder")} icon="reeflat-add" disabled={disabled()||!p.row.startAt&&!p.row.dueAt} press={()=>save(null,suggested())}/>
    {!p.row.startAt&&!p.row.dueAt?<Caption label={t("setAPlannedTimeOrDeadlineToAdd")}/>:!items().length&&collision(suggested())}{retry()}
   </>;
  }
  const first=()=>items().map(item=>reminderTime(p.row,item)).filter(Boolean).sort()[0];
- return <View><Action ctx={c} icon="reeflat-bell" only={!items().length&&!p.row.seriesId} label={first()?translate(zh,"tasks.reminderRegistration",[toLocalInput(first()).slice(5).replace("-",zh?"月":"/").replace("T",zh?"日 ":" ")]):label+(items().length?" "+items().length+(cursor()?"+":""):"")} press={node=>popup(c,node,label,editor,360,()=>!busy()&&!api.uncertain)}/>{retry()}</View>;
+ return <View><Action ctx={c} icon="reeflat-bell" only={!items().length&&!p.row.seriesId} label={first()?translate(zh,"tasks.reminderRegistration",[taskMoment(toLocalInput(first()),zh)]):label+(items().length?" "+items().length+(cursor()?"+":""):"")} press={node=>popup(c,node,label,editor,360,()=>!busy()&&!api.uncertain)}/>{retry()}</View>;
 }
 function Subtasks(p:Detail){
  const c=p.ctx,t=c.t,items=signal<TaskRow[]>([]),cursor=signal<string|null>(null),count=signal([0,0]),failed=signal(false),adding=signal(false),name=signal(""),expanded=signal(true);
@@ -95,16 +99,16 @@ function Subtasks(p:Detail){
   const {taskId,projectId,sectionId}=p.row;
   await c.run(()=>c.api.create(name(),null,{parentId:taskId,projectId,sectionId}));name.set("");adding.set(false);
  }
- return <View>
+ return <View style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingVertical:8}}>
   {!!count()[1]&&<Action ctx={c} label={t("subtasks")+" "+count().join("/")} icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} press={()=>expanded.set(!expanded())}/>}
-  {expanded()&&items().map(child=><View class="flex-row items-center"><Action ctx={c} label={t("completeSubtask")+child.title} icon={child.statusKey==="completed"?"reeflat-check":"reeflat-square-check"} only disabled={p.disabled} press={async()=>{if(await c.before())await c.run(()=>c.api.complete(child));}}/><Action ctx={c} label={child.title} grow press={()=>c.inspect(child)}/></View>)}
+  {expanded()&&items().map(child=><View class="flex-row items-center"><TaskCheck ctx={c} label={t("completeSubtask")+child.title} checked={child.statusKey==="completed"} priority={child.priorityKey} disabled={p.disabled} press={async()=>{if(await c.before())await c.run(()=>c.api.complete(child));}}/><Action ctx={c} label={child.title} grow press={()=>c.inspect(child)}/></View>)}
   {cursor()&&expanded()&&<Action ctx={c} label={t("loadMore")} press={()=>load(cursor()!)}/>}
-  {adding()?<Field ctx={c} label={t("addSubtask")} value={name()} placeholder={t("addSubtaskPressEnter")} bind={node=>requestAnimationFrame(()=>node?.focus())} change={name.set} submit={create}/>:<Action ctx={c} left label={t("addSubtask")} icon="reeflat-add" disabled={p.disabled} press={()=>adding.set(true)}/>}
+  {adding()?<Field ctx={c} label={t("addSubtask")} value={name()} placeholder={t("addSubtaskPressEnter")} bind={node=>requestAnimationFrame(()=>node?.focus())} change={name.set} submit={create}/>:<Action ctx={c} text={muted()} label={t("addSubtask")} icon="reeflat-add" disabled={p.disabled} press={()=>adding.set(true)}/>}
   {failed()&&<Action ctx={c} label={t("subtaskOperationIncomplete")+" "+t("reload")} press={()=>load()}/>}
  </View>;
 }
 export function TaskDetails(p:{ctx:TaskContext;row:TaskRow;bind:(flush:()=>Promise<boolean>)=>void;dirty:(dirty:boolean)=>void;complete:()=>Promise<void>;command:(name:string)=>void;authoritative:boolean}){
- const c=p.ctx,t=c.t,zh=c.locale==="zh",api=c.api,fields=signal(form(p.row)),saving=signal(false),fault=signal<unknown>(undefined),width=signal(0);
+ const c=p.ctx,t=c.t,zh=c.locale==="zh",api=c.api,fields=signal(form(p.row)),saving=signal(false),fault=signal<unknown>(undefined);
  let base=p.row,live=true,composing=false,bodyDirty=false,bodyFlush=async()=>true,flight:Promise<boolean>|undefined,timer:ReturnType<typeof setTimeout>|undefined;
  const historical=()=>!!p.row.seriesId&&p.row.statusKey!=="open",locked=()=>c.locked||historical()||!!p.row.deletedAt;
  const protect=()=>p.dirty(bodyDirty||!same(fields(),form(base)));
@@ -152,28 +156,28 @@ export function TaskDetails(p:{ctx:TaskContext;row:TaskRow;bind:(flush:()=>Promi
  const repeat=()=>p.row.seriesId?"future-rule":"new-series";
  function schedule(close:()=>Promise<boolean>){
   const extra=signal(untracked(()=>!!fields().defer||fields().someday==="true"));
-  return <><Caption label={t("datesAndPlanning")}/>{dateField("planDay","planDay")}{dateField("start","plannedTime")}{dateField("due","deadline")}
-   <Action ctx={c} label={t("deferAndSomeday")} icon={extra()?"reeflat-chevron-down":"reeflat-chevron-right"} press={()=>extra.set(!extra())}/>
+  return <><Heading label={t("datesAndPlanning")}/>{dateField("planDay","planDay")}{dateField("start","plannedTime")}{dateField("due","deadline")}
+   <Action ctx={c} label={t("deferAndSomeday")} expanded={extra()} press={()=>extra.set(!extra())}/>
    {extra()&&<>{dateField("defer","deferUntil")}<View class="flex-row items-center justify-between"><Text style={{color:theme().text}}>{t("someday2")}</Text><SettingSwitch touch={c.touch} title={t("someday2")} checked={fields().someday==="true"} disabled={locked()} change={checked=>change("someday",String(checked))}/></View></>}
    <Action ctx={c} label={t(p.row.seriesId?"repeatRule":"setRepeat")} icon="reeflat-repeat" disabled={locked()} press={async()=>{if(await close())p.command(repeat());}}/>
   </>;
  }
- function priorities(){return <><Caption label={t("priority")}/>{["high","medium","low",""].map(value=><Action ctx={c} icon="reeflat-flag" label={t((value||"no")+"Priority")} disabled={locked()} active={fields().priority===value} press={()=>change("priority",value)}/>)}</>;}
- const summary=()=>[fields().planDay===localDay()?t("todayPlan"):fields().planDay,fields().start.replace("T"," "),fields().due?t("due")+fields().due.slice(5).replace("-",zh?"月":"/").replace("T",zh?"日 ":" "):"",fields().defer,fields().someday==="true"?t("someday"):""].filter(Boolean).join(" · ")||t("schedule");
+ function priorities(){return <><Heading label={t("priority")}/>{["high","medium","low",""].map(value=><Action ctx={c} icon="reeflat-flag" label={t((value||"no")+"Priority")} disabled={locked()} iconColor={priorityColor(value)} radio={fields().priority===value} press={()=>change("priority",value)}/>)}</>;}
+ const summary=()=>[fields().planDay===localDay()?t("todayPlan"):fields().planDay,fields().start.replace("T"," "),fields().due?t("due")+taskMoment(fields().due,zh):"",fields().defer,fields().someday==="true"?t("someday"):""].filter(Boolean).join(" · ")||t("schedule");
  const closeFields=()=>{void flush();return true;};
- return <Scroll style={{flex:1}} onLayout={event=>width.set(event.bounds.size.width)}>
-  <View style={{paddingHorizontal:width()<=480?16:24,paddingBottom:20,gap:6}}>
+ return <Scroll style={{flex:1}}>
+  <View style={{paddingHorizontal:c.compact?12:24,paddingBottom:20,gap:4}}>
    {historical()&&<Caption label={t("thisRecurringOccurrenceHasEndedItsHistoryIs")}/>}
-   <View class="flex-row items-center">
-    <Action ctx={c} label={t(p.row.statusKey==="completed"?"markIncomplete":"completeTask")} icon={p.row.statusKey==="completed"?"reeflat-check":"reeflat-square-check"} only disabled={locked()} press={p.complete}/>
+   <View class="flex-row items-center" style={{gap:8}}>
+    <TaskCheck ctx={c} label={t(p.row.statusKey==="completed"?"markIncomplete":"completeTask")} checked={p.row.statusKey==="completed"} priority={fields().priority} disabled={locked()} press={p.complete}/>
     <Input accessibilityLabel={t("taskTitle")} value={fields().title} readonly={locked()} multiline onChange={event=>change("title",event.value)} onBlur={()=>void flush()} onCompositionChange={e=>{composing=e.composing;if(!composing)change("title",fields().title);}}
-     style={{flex:1,minHeight:44,fontWeight:600,fontSize:20,color:theme().text,backgroundColor:"transparent",borderWidth:0,padding:0}}/>
+     style={{flex:1,minHeight:44,fontWeight:600,fontSize:c.compact?20:24,color:theme().text,backgroundColor:"transparent",borderWidth:0,padding:0}}/>
    </View>
    <TaskOrganization ctx={c} row={p.row} disabled={locked()}/>
    {p.row.parentId&&<TaskParent ctx={c} row={p.row} disabled close={async()=>true}/>}
    <View class="flex-row flex-wrap items-center">
     <Action ctx={c} text={fields().due&&localDay(new Date(p.row.dueAt??0))<=localDay()?theme()["due-color"]:undefined} label={summary()} icon="reeflat-calendar" press={node=>popup(c,node,t("datesAndPlanning"),schedule,380,closeFields)}/>
-    <Action ctx={c} only={!fields().priority} label={t(fields().priority||"priority")} icon="reeflat-flag" press={node=>popup(c,node,t("priority"),priorities,260,closeFields)}/>
+    <Action ctx={c} only={!fields().priority} label={t(fields().priority||"priority")} iconColor={priorityColor(fields().priority)} icon="reeflat-flag" press={node=>popup(c,node,t("priority"),priorities,260,closeFields)}/>
     {p.row.seriesId&&<Action ctx={c} label={t("repeats")} icon="reeflat-repeat" disabled={locked()} press={()=>p.command("future-rule")}/>}
     <Reminders ctx={c} row={p.row} disabled={locked()}/>{p.row.seriesId&&<Reminders ctx={c} row={p.row} disabled={locked()} series/>}
    </View>

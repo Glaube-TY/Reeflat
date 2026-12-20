@@ -3,10 +3,12 @@ import {todayTime} from "../../plugins/tasks/src/views/today";
 import {recurrenceZone} from "../../plugins/tasks/src/views/main";
 import {expect,test} from "nsh/test";
 import {resetSelection,selectRange,deadlineDraft} from "../../plugins/tasks/src/Batch";
-import {taskError} from "../../plugins/tasks/src/Details";
+import {taskError,taskMoment} from "../../plugins/tasks/src/Details";
 import {localDate,utcDate} from "./Dialog";
 
 test("今日待办使用本地时间与中英文时制",()=>{
+ expect(taskMoment("2026-07-01T09:05",true)).toBe("7月1日 09:05");
+ expect(taskMoment("2026-12-21T08:50",false)).toBe("12/21 08:50");
  expect(todayTime(new Date(2026,6,1,9,5),true)).toBe("9:05");
  expect(todayTime(new Date(2026,6,1,0,5),false)).toBe("12:05 AM");
  expect(todayTime(new Date(2026,6,1,12,5),false)).toBe("12:05 PM");

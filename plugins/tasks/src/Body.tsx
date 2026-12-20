@@ -68,8 +68,8 @@ export function TaskBody(p:{ctx:TaskContext;id:string;disabled:boolean;bind:(flu
   if(!isWebLink(info.src))void api.assets.resolveReference(id,{href:info.src}).then(ref=>cache.get(ref.id,ref.revision)).then(src.set,()=>resourceError.set(true));
   return <View>{src()?<Image src={src()} accessibilityLabel={info.alt} style={{width:240,height:150,objectFit:"contain"}}/>:<Text style={{color:muted()}}>{info.alt??""}</Text>}</View>;
  }
- return <View accessibilityLabel={t("taskBody")} style={{paddingTop:4,paddingBottom:12}}>
-  {ready()&&<View style={{height:Math.min(640,Math.max(c.compact?72:340,source().split("\n").length*24+40))}}><Editor embedded profile="compact" touch={c.touch} options={{mode:"live",toolbar:false,placeholder:t("addADescription")}} label={t("taskMarkdownBody")} locale={c.locale} resetToken={reset()} source={source()} onChange={change} readOnly={p.disabled||error()} onCompositionChange={value=>{composing=value;if(!value)change(source());}} image={image} onLink={open}/></View>}
+ return <View accessibilityLabel={t("taskBody")} style={{paddingTop:4,paddingBottom:4,paddingHorizontal:c.touch?0:2,minHeight:c.compact?80:348,flexShrink:0}}>
+  {ready()?<View style={{height:Math.min(640,Math.max(c.compact?72:340,source().split("\n").length*24+40))}}><Editor embedded profile="compact" touch={c.touch} options={{mode:"live",toolbar:false,placeholder:t("addADescription")}} label={t("taskMarkdownBody")} locale={c.locale} resetToken={reset()} source={source()} onChange={change} readOnly={p.disabled||error()} onCompositionChange={value=>{composing=value;if(!value)change(source());}} image={image} onLink={open}/></View>:!error()&&<Text style={{color:muted()}}>{t("loadingTasks")}</Text>}
   {saving()&&<Text style={{color:muted()}}>{t("savingDescription")}</Text>}
   {error()&&<><Text role="alert" style={{color:muted()}}>{t("descriptionSaveOrReadUnconfirmedInputKept")}</Text><Action ctx={c} label={t(api.uncertain?"checkSave":"reload")} press={check}/></>}
   {resourceError()&&<Text role="alert" style={{color:muted()}}>{t("attachmentCouldNotBeOpenedCheckThatThe")}</Text>}

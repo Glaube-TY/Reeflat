@@ -1,4 +1,6 @@
 import {View,Text,signal} from "nsh";
+import {Button} from "../../../apps/ui/ShellControls";
+import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {translate} from "../i18n/messages.mts";
 import {localDay,fromLocalInput} from "./collections";
 import type {TaskRow,taskValues} from "./client";
@@ -37,19 +39,19 @@ export function BatchTools(p:{ctx:TaskContext;rows:TaskRow[];trash:boolean;apply
    {choice("priority",["choosePriority","none","high","medium","low"].map((key,i)=>[i?key:"",t(key)]),value=>save({priorityKey:value==="none"?null:value}))}
    <Caption label={t("deadline")}/><Field ctx={c} label={t("deadline")} value={due.value()} change={due.change} placeholder="YYYY-MM-DDTHH:mm" disabled={locked()||due.busy()}/>
    {due.invalid()&&<Text role="alert" style={{color:muted()}}>{t("checkTheValuesDateRangeAndTaskHierarchy")}</Text>}
-   <View class="flex-row"><Action ctx={c} label={c.locale==="zh"?"取消":"Cancel"} press={close}/><Action ctx={c} accent label={c.locale==="zh"?"确认":"Confirm"} disabled={!due.value()||locked()||due.busy()} press={async()=>{if(await due.confirm())await close();}}/></View>
+   <View class="flex-row" style={{gap:8}}><Button height={c.touch?44:32} label={c.locale==="zh"?"取消":"Cancel"} press={close}/><Button height={c.touch?44:32} variant="primary" label={c.locale==="zh"?"确认":"Confirm"} disabled={!due.value()||locked()||due.busy()} press={async()=>{if(await due.confirm())await close();}}/></View>
    <Action ctx={c} label={t("clearDeadline")} disabled={locked()} press={()=>save({dueAt:null})}/>
    {choice("setTag",[["",t("chooseTag")],["none",t("clearTags")],...tags.options()],value=>save({tagIds:JSON.stringify(value==="none"?[]:[value])}))}{tags.more()}
    <Action ctx={c} label={t("someday")} disabled={locked()} press={()=>save({someday:true,planDay:null})}/>
    <Action ctx={c} label={t("markIncomplete")} disabled={locked()} press={()=>save({statusKey:"open"})}/>
   </>;
  }
- return <View class="flex-row flex-wrap items-center" accessibilityLabel={t("batchActions")} style={{paddingHorizontal:c.compact?8:16,paddingVertical:8,gap:4}}>
+ return <View class="flex-row flex-wrap items-center" accessibilityLabel={t("batchActions")} style={{paddingHorizontal:c.compact?8:16,paddingVertical:8,gap:6,backgroundColor:theme()["surface-muted"],borderTopWidth:1,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
   <Text style={{color:muted()}}>{translate(c.locale==="zh","tasks.8Selected",[p.rows.length])}</Text>
   {p.trash?<Action ctx={c} label={t("restore")} icon="reeflat-undo" disabled={locked()} press={()=>p.apply({},"restore")}/>:<>
    <Action ctx={c} label={t("complete")} icon="reeflat-check" disabled={locked()} press={()=>p.apply({statusKey:"completed"})}/>
    <Action ctx={c} label={t("today")} disabled={locked()} press={()=>p.apply({planDay:localDay(),someday:false,deferUntil:null})}/>
-   <Action ctx={c} label={t("edit")} icon="reeflat-settings" disabled={locked()} press={node=>popup(c,node,t("batchEdit"),edit,480,undefined,"center")}/>
+   <Action ctx={c} outlined label={t("edit")} icon="reeflat-settings" disabled={locked()} press={node=>popup(c,node,t("batchEdit"),edit,480,undefined,"center")}/>
    <Action ctx={c} label={t("trash")} icon="reeflat-delete" disabled={locked()} press={()=>p.apply({},"delete")}/>
   </>}
   <Action ctx={c} label={t("exitSelection")} only icon="reeflat-close" press={p.exit}/>

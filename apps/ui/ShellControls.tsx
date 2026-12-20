@@ -4,7 +4,7 @@ import {icons} from "./icons";
 import {feedback} from "./Notifications";
 import {layers,presentLayer,focusRing} from "./LayerHost";
 import {menuGroups,type Locale} from "./workbench";
-import type {Point} from "./layers";
+import type {Point,Anchor} from "./layers";
 export const shellTitlebar=signal(0);
 export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
@@ -43,12 +43,13 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
   </View>
  </View>});
 }
-export interface Item {label:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
+export interface Item {label:string;icon?:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
 export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void){
  let selected=false;
  const policy=menuGroups(source,items.length);
  const rows=policy.more?[...items,{label:locale==="zh"?"更多":"More",children:global,divider:true}]:policy.workbench?global:items;
- function show(options:Item[],position:Point,child=false){
+ function show(options:Item[],position:Point,anchor?:Anchor){
+  const child=!!anchor;
   const refs:ViewRef[]=[],current=signal(-1);
   const move=(step:number)=>{
    for(let i=0;i<options.length;i++){const index=(current()+step+options.length)%options.length;current.set(index);if(!options[index].disabled){refs[index]?.focus();break;}}
@@ -58,7 +59,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
    if(item.children){
     if(layers.top()?.kind==="submenu")return;
     const box=await refs[index]?.measure();if(!box)return;
-    show(item.children,{x:box.pagePosition.x+box.bounds.size.width,y:box.pagePosition.y},true);return;
+    show(item.children,position,{x:box.pagePosition.x-7,y:box.pagePosition.y,width:box.bounds.size.width+14,height:box.bounds.size.height});return;
    }
    selected=true;
    if(await layers.dismiss("programmatic")){
@@ -66,7 +67,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
     if(item.press)run(item.press);
    }
   };
-  presentLayer({key:child?"workbench-submenu":"workbench-menu",group:"commands",kind:child?"submenu":"menu",placement:child?"anchor-side":"cursor",point:position,
+  presentLayer({key:child?"workbench-submenu":"workbench-menu",group:"commands",kind:child?"submenu":"menu",placement:child?"anchor-side":"cursor",point:child?undefined:position,anchor,
    returnFocus:()=>{if(!child&&!selected)onCancel?.();origin?.focus();},initialFocus:()=>move(1),
    content:()=><View role="menu" style={{minWidth:180,padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:10}}>
     {options.map((item,index)=><>
@@ -80,7 +81,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
       if(event.key==="Enter"||event.key==="ArrowRight"&&item.children)run(()=>activate(item,index));
       if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
      }}>
-     <Text style={{fontSize:14,color:item.danger?theme().danger:theme().text}}>{item.label}</Text>
+     <View class="flex-row items-center" style={{gap:8}}>{item.icon&&<Icon name={item.icon} size={16} color={item.danger?theme().danger:theme()["text-secondary"]}/>}<Text style={{fontSize:14,color:item.danger?theme().danger:theme().text}}>{item.label}</Text></View>
      {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={theme().text}/>}</View>}
      {item.children&&<Icon name="reeflat-chevron-right" size={10}/>}
     </View></>)}

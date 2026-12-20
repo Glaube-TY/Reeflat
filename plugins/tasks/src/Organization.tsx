@@ -4,7 +4,7 @@ import {ColorPicker} from "../../../apps/ui/SharedControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {taskTags} from "./validation";
 import type {Organization,OrganizationKind,TaskRow} from "./client";
-import {Action,Caption,Choice,Field,muted,popup,type TaskContext} from "./Controls";
+import {Action,Heading,Caption,Choice,Field,muted,popup,type TaskContext} from "./Controls";
 
 export const organizationId=(row:Organization)=>row.viewId??row.tagId??row.sectionId??row.projectId!;
 export function organizations(c:TaskContext,kind:OrganizationKind,project?:()=>string|undefined,archived=()=>false){
@@ -49,7 +49,7 @@ export function OrganizationManager(p:{ctx:TaskContext;kind:OrganizationKind}){
   </View>;
  }
  return <View style={{gap:8}}>
-  <Caption label={t("organizationDetail."+kind)}/>
+  <Heading label={t("organizationDetail."+kind)}/>
   {kind==="project"&&<View class="flex-row items-center justify-between"><Text style={{color:theme().text}}>{t("archived")}</Text><SettingSwitch title={t("archived")} touch={c.touch} checked={archived()} change={value=>archived.set(value)}/></View>}
   {list.rows().map(entry)}{list.more()}
   {projects&&<><Choice ctx={c} label={t("list2")} items={[["",t("chooseList")],...projects.options()]} value={project()} change={project.set}/>{projects.more()}</>}

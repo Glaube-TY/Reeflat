@@ -27,28 +27,29 @@ export function SummaryCard(props:{title:string;locale:Language;available:boolea
 }
 export function ColorPicker(props:{label:string;value:string;locale:Language;disabled?:boolean;touch?:boolean;palette?:string;onChange:(value:string)=>void}){
  let trigger:ViewRef;
+ const preview=signal<string|undefined>(undefined),selected=()=>preview()??props.value.toLowerCase();
  const size=()=>props.touch?44:32,t=(key:string)=>translate(props.locale,"sdk."+key);
  const open=async()=>{
   if(props.disabled)return;
   const measured=await trigger.measure();if(!measured)return;
   const colors=()=>paletteColors(props.palette??theme()["color-palette"]),draft=signal(props.value||colors()[0]||"");
-  const choose=(color:string)=>{if(!props.disabled&&(!color||/^#[a-f0-9]{6}$/i.test(color)))props.onChange(color.toLowerCase());};
-  presentLayer({key:"color-"+props.label,kind:"popover",keyboard:true,placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>trigger.focus(),
-   content:()=><View style={{width:280,padding:12,gap:8,backgroundColor:theme().surface,borderWidth:1,borderColor:theme().border,borderRadius:8}}>
+  const choose=(color:string)=>{if(!props.disabled&&(!color||/^#[a-f0-9]{6}$/i.test(color))){preview.set(color.toLowerCase());props.onChange(color.toLowerCase());}};
+  presentLayer({key:"color-"+props.label,kind:"popover",keyboard:true,placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>{preview.set(undefined);trigger.focus();},
+   content:()=><View style={{width:props.touch?244:224,padding:12,gap:8,backgroundColor:theme().surface,borderWidth:1,borderColor:theme().border,borderRadius:8}}>
     <View role="radiogroup" accessibilityLabel={t("color")} class="flex-row flex-wrap">
      {colors().map(color=><View role="radio" focusable focusVisibleStyle={ring()} class="items-center justify-center" accessibilityLabel={t("color2")+color}
-       accessibilityState={{checked:props.value.toLowerCase()===color}} disabled={props.disabled} style={{width:size(),height:size()}} onPress={()=>{draft.set(color);choose(color);}}>
-       <View style={{backgroundColor:color,width:22,height:22,borderRadius:11,outlineWidth:props.value.toLowerCase()===color?2:0,outlineColor:theme().accent,outlineOffset:2}}/>
+       accessibilityState={{checked:selected()===color}} disabled={props.disabled} style={{width:"25%",height:size()}} onPress={()=>{draft.set(color);choose(color);}}>
+       <View style={{backgroundColor:color,width:22,height:22,borderRadius:11,outlineWidth:selected()===color?2:0,outlineColor:theme().accent,outlineOffset:2}}/>
      </View>)}
     </View>
     <View class="flex-row items-center" style={{gap:10}}><Text style={{color:theme().text}}>{t("customColor")}</Text>
      <Input accessibilityLabel={t("customColor")} readonly={props.disabled} value={draft()} maxLength={7} onChange={event=>{draft.set(event.value);if(event.value)choose(event.value);}} focusStyle={{borderColor:theme().accent}}
       style={{flex:1,height:size(),color:theme().text,borderWidth:1,borderColor:theme()["input-border"],paddingHorizontal:8,borderRadius:6}}/>
     </View>
-    <Button variant="text" height={size()} label={t("noColor")} disabled={props.disabled||!props.value} press={()=>choose("")}/>
+    <Button variant="text" height={size()} label={t("noColor")} disabled={props.disabled||!selected()} press={()=>{draft.set("");choose("");}}/>
    </View>});
  };
- return <View ref={node=>trigger=node} role="button" focusable focusVisibleStyle={ring()} class="items-center justify-center" style={{width:size(),height:size(),opacity:props.disabled?0.5:1}} disabled={props.disabled} accessibilityLabel={props.label} onPress={()=>void open()}><View style={{width:16,height:16,borderRadius:8,backgroundColor:props.value||theme()["input-border"]}}/></View>;
+ return <View ref={node=>trigger=node} role="button" focusable focusVisibleStyle={ring()} class="items-center justify-center" style={{width:size(),height:size(),opacity:props.disabled?0.5:1}} disabled={props.disabled} accessibilityLabel={props.label} onPress={()=>void open()}><View style={{width:16,height:16,borderRadius:8,borderWidth:selected()?0:1,borderColor:theme()["text-secondary"],backgroundColor:selected()||"transparent"}}/></View>;
 }
 export function IconPicker(props:{label:string;value?:string;disabled?:boolean;onSelect:(icon:keyof typeof icons)=>void;names?:readonly(keyof typeof icons)[]}){
  let anchor:ViewRef;async function open(){if(props.disabled)return;const measured=await anchor.measure();if(!measured)return;
