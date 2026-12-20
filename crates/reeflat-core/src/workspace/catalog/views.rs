@@ -1,10 +1,12 @@
 use super::*;
-struct Surface {
-    client: Option<String>,
-    binding: Arc<Binding>,
-    description: Value,
+pub(super) struct Surface {
+    pub(super) client: Option<String>,
+    pub(super) binding: Arc<Binding>,
+    pub(super) description: Value,
     declaration: Value,
-    alive: Arc<AtomicBool>,
+    pub(super) alive: Arc<AtomicBool>,
+    pub(super) dialogs_enabled: bool,
+    pub(super) dialogs: Mutex<Vec<dialogs::DialogPresentation>>,
     menu: Mutex<Option<(String, Vec<Value>, Value)>>,
     navigation: Mutex<Option<(Value, bool)>>,
 }
@@ -19,6 +21,9 @@ pub(super) struct Views {
     mounted: BTreeMap<String, Arc<Surface>>,
 }
 impl Views {
+    pub fn surface(&self, key: &str) -> Option<Arc<Surface>> {
+        self.mounted.get(key).cloned()
+    }
     pub fn len(&self) -> usize {
         self.mounted.len()
     }
@@ -43,6 +48,9 @@ impl Surface {
         if let Some((v, _)) = &*self.navigation.lock().unwrap() {
             d["navigation"] = v.clone()
         }
+        if let Some(dialog) = self.dialogs.lock().unwrap().first() {
+            d["dialogRequestId"] = json!(dialog.id());
+        }
         d
     }
     fn broker(&self, h: &Host, menu: bool) -> Broker {
@@ -53,6 +61,7 @@ impl Surface {
             stack: vec![],
             callback: false,
             view: Some(self.description.clone()),
+            dialog_delivery: None,
         };
         h.directory.bind(
             Some(Arc::new(actor)),
@@ -76,6 +85,8 @@ impl Surface {
                         | "system.status"
                         | "system.environment"
                         | "system.links.open"
+                        | "ui.dialog.open"
+                        | "ui.view.context"
                 ) || ["files.", "data.", "config."]
                     .iter()
                     .any(|prefix| op.operation_id.starts_with(prefix))
@@ -190,6 +201,25 @@ impl Host {
                 )?
             }
         }
+        if v["dialogs"] == true {
+            let selected = views.mounted.values().filter(|other| other.dialogs_enabled);
+            require(
+                selected.clone().count() < if mount == "mobileBento" { 15 } else { 16 },
+                UNAVAILABLE,
+            )?;
+            require(
+                !selected.into_iter().any(|other| {
+                    other.client == ctx.view_client
+                        && other.binding.key() == key
+                        && other.description["mount"] == mount
+                        && other.description["viewKey"] == v["viewKey"]
+                        && other.description["workspaceId"] == v["workspaceId"]
+                        && other.description["panelId"] == v["panelId"]
+                        && other.description["cardId"] == v["cardId"]
+                }),
+                CONFLICT,
+            )?;
+        }
         views.generation += 1;
         let mut d = json!({"surfaceId":surface,"sessionId":id()?,"generation":views.generation,"moduleKey":key,"viewKey":v["viewKey"],"mount":mount,"entry":"","kind":"component","hasContextMenu":!array(&declaration,"menus").is_empty(),"trustedBuiltin":b.builtin,"readOnly":ctx.read_only});
         for name in ["workspaceId", "panelId", "cardId"] {
@@ -209,6 +239,8 @@ impl Host {
             description: d,
             declaration,
             alive: Arc::new(AtomicBool::new(true)),
+            dialogs_enabled: v["dialogs"] == true,
+            dialogs: Mutex::default(),
             menu: Mutex::default(),
             navigation: Mutex::default(),
         });

@@ -24,6 +24,9 @@ pub use accounts::{
 mod api;
 mod background;
 mod bridge;
+mod dialog_state;
+pub use dialog_state::RecoveredDialog;
+mod dialogs;
 mod lifecycle;
 mod notifications;
 mod views;
@@ -151,6 +154,7 @@ pub struct Host {
     revision: AtomicU64,
     reminders: Mutex<notifications::Reminders>,
     views: Mutex<Views>,
+    dialog_deliveries: Mutex<std::collections::VecDeque<Arc<dialogs::DialogDelivery>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     replication: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -210,6 +214,7 @@ struct Caller {
     stack: Vec<String>,
     callback: bool,
     view: Option<Value>,
+    dialog_delivery: Option<Arc<dialogs::DialogDelivery>>,
 }
 impl Session for Caller {
     fn current(&self) -> std::result::Result<(), Failure> {
@@ -302,6 +307,7 @@ impl Host {
             revision: AtomicU64::new(1),
             reminders: Mutex::default(),
             views: Mutex::default(),
+            dialog_deliveries: Mutex::default(),
             worker: Mutex::default(),
             replication: Mutex::default(),
         });
@@ -314,6 +320,16 @@ impl Host {
     }
     pub fn context(&self) -> &str {
         &self.context
+    }
+    pub fn appearance_seed(&self) -> Result<Value> {
+        let settings = ApplicationSettings::open(&self.options.settings)?;
+        let preferences = self.root.read_workbench()?;
+        Ok(json!({
+            "theme":preferences["preferences"]["globalThemeKey"],
+            "mode":settings.appearance_mode(None)?,
+            "language":settings.language(None)?,
+            "safe":self.options.force_safe || !self.permitted(),
+        }))
     }
     pub fn api(&self) -> Broker {
         self.directory.bind(
@@ -462,6 +478,15 @@ impl Host {
         Ok(())
     }
     fn route(self: &Arc<Self>, ctx: &Context, op: &str, bytes: &[u8]) -> Result<CallEffect> {
+        if let Some(action) = op.strip_prefix("platform.dialogs.") {
+            require(bytes.len() <= 190000, INVALID)?;
+            return self.dialog_transport(ctx, action, &argument(bytes)?);
+        }
+        if op == "files.upload.dialog" {
+            return self
+                .upload_dialog(ctx, &argument(bytes)?)
+                .map(|value| CallEffect::result(&value));
+        }
         if op.starts_with("data.") || op.starts_with("files.") {
             let b = &caller(ctx)?.binding;
             let session = self.root.record_session(
@@ -516,6 +541,7 @@ impl Host {
                 require(matches!(bytes, b"null" | b"{}"), INVALID)?;
                 json!(id()?)
             }
+            "ui.dialog.open" => self.open_dialog(ctx, &v)?,
             op if op.starts_with("ui.view.") => self.panel(ctx, op, &v)?,
             "api.invoke" | "api.discover" => return self.delegate(ctx, op, &v),
             "config.read"

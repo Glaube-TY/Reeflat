@@ -199,7 +199,48 @@ public final class MainActivity extends Activity {
                 reply.reject("diagnostics_unavailable");
             }
         });
-        view.handle("ready", (request, reply) -> reply.resolve(true));
+        view.handle("ready", (request, reply) -> {
+            try {
+                android.content.SharedPreferences appearance = getSharedPreferences("reeflat.appearance", MODE_PRIVATE);
+                String locale = getResources().getConfiguration().getLocales().get(0).toLanguageTag();
+                reply.resolve(new org.json.JSONObject()
+                    .put("language", appearance.getString("language", "system"))
+                    .put("systemLanguage", locale)
+                    .put("mode", appearance.getString("reeflat.appearanceMode", "system"))
+                    .put("safe", true).toString());
+            } catch (org.json.JSONException failure) {
+                reply.reject("appearance_unavailable");
+            }
+        });
+        view.handle("appearance.preference", (request, reply) -> {
+            if (!(request instanceof String preference) || preference.length() > 128) {
+                reply.reject("invalid_argument");
+                return;
+            }
+            try {
+                org.json.JSONObject setting = new org.json.JSONObject(preference);
+                String key = setting.getString("key");
+                String value = setting.getString("value");
+                boolean valid = setting.length() == 2 && switch (key) {
+                    case "language" -> value.equals("system") || value.equals("zh") || value.equals("en");
+                    case "reeflat.appearanceMode" -> value.equals("system") || value.equals("light") || value.equals("dark");
+                    default -> false;
+                };
+                if (!valid) {
+                    reply.reject("invalid_argument");
+                    return;
+                }
+                worker.execute(() -> {
+                    boolean stored = getSharedPreferences("reeflat.appearance", MODE_PRIVATE).edit().putString(key, value).commit();
+                    runOnUiThread(() -> {
+                        if (stored && !isDestroyed()) reply.resolve(value);
+                        else reply.reject("appearance_save_failed");
+                    });
+                });
+            } catch (org.json.JSONException failure) {
+                reply.reject("invalid_argument");
+            }
+        });
         view.handle("attachment", (request, reply) -> {
             if (preparing || completeImport != null || !"pick".equals(request)) {
                 reply.reject("Busy");

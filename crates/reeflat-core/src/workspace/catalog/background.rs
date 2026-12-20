@@ -99,6 +99,9 @@ impl Host {
         Ok(())
     }
     fn tick(self: &Arc<Self>) -> bool {
+        if self.dialog_tick() {
+            return true;
+        }
         let _ = self.safety.lock().unwrap().timeout(Instant::now());
         let revision = self.revision.load(Ordering::Acquire);
         let next = {
@@ -131,6 +134,7 @@ impl Host {
                 stack: vec![source.key().into()],
                 callback: true,
                 view: None,
+                dialog_delivery: None,
             };
             let event = payload.is_some();
             let projection = if closed {
@@ -199,6 +203,7 @@ impl Host {
             stack: vec![source.key().into()],
             callback: false,
             view: None,
+            dialog_delivery: None,
         };
         let mut args = request.clone();
         let map = args.as_object_mut().ok_or(INVALID)?;
@@ -581,6 +586,7 @@ impl Host {
                 stack: vec![binding.key().into()],
                 callback: false,
                 view: None,
+                dialog_delivery: None,
             })
         };
         let request = |slot: i64| json!({"provider":"provider","apiContractKey":"sample","operationId":"provider/read","slot":slot,"input":null,"subscriptionId":id().unwrap()});

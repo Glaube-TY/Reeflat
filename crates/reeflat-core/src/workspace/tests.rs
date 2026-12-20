@@ -788,6 +788,13 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
         maximized: false,
     }))?;
     assert_eq!(settings.geometry(None)?.unwrap().bounds.x, -1);
+    assert_eq!(settings.appearance_mode(None)?, "system");
+    assert_eq!(settings.appearance_mode(Some("dark"))?, "dark");
+    assert_eq!(settings.appearance_mode(Some("invalid")), Err(INVALID));
+    assert_eq!(
+        ApplicationSettings::open(&parent.path().join("configuration"))?.appearance_mode(None)?,
+        "dark"
+    );
     let sidebar = root.sidebar("desktop", None)?;
     let hash = sidebar["state"].as_str().unwrap();
     assert_eq!(

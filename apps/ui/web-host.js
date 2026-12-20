@@ -1,5 +1,5 @@
 const sessionKey = "reeflat_session_token";
-const mobile = navigator.userAgent.toLowerCase().includes("mobile") || navigator.userAgentData?.mobile;
+const mobile = typeof navigator !== "undefined" && (navigator.userAgent.toLowerCase().includes("mobile") || navigator.userAgentData?.mobile);
 let client;
 let pending;
 
@@ -338,8 +338,8 @@ function retire() {
   client = undefined;
 }
 let active = true;
-window.addEventListener("pagehide",()=>{active=false;retire();});
-window.addEventListener("pageshow",()=>{active=true;});
+globalThis.window?.addEventListener("pagehide",()=>{active=false;retire();});
+globalThis.window?.addEventListener("pageshow",()=>{active=true;});
 
 async function claimToast(jobId) {
   const token = sessionStorage.getItem(sessionKey);
@@ -356,7 +356,22 @@ async function claimToast(jobId) {
 
 export function createHost() {
   return { async call(name, packet) {
-    if (name === "ready") return (localStorage.getItem("reeflat.language") || navigator.language).startsWith("zh") ? "zh" : "en";
+    if (name === "ready") {
+      const language = localStorage.getItem("reeflat.language");
+      return JSON.stringify({language:language==="zh"||language==="en"?language:"system",
+        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe:true});
+    }
+    if (name === "appearance.preference") {
+      if (typeof packet !== "string" || packet.length > 128) throw new Error("invalid_argument");
+      const preference = JSON.parse(packet);
+      if (!preference || Object.keys(preference).length !== 2) throw new Error("invalid_argument");
+      const {key,value} = preference;
+      const storageKey = key === "language" && ["system","zh","en"].includes(value) ? "reeflat.language"
+        : key === "reeflat.appearanceMode" && ["system","light","dark"].includes(value) ? key : undefined;
+      if (!storageKey) throw new Error("invalid_argument");
+      localStorage.setItem(storageKey,value);
+      return localStorage.getItem(storageKey);
+    }
     if (name === "claimToast") return claimToast(packet);
     if (name !== "command" || typeof packet !== "string") throw new Error("forbidden");
     const token = sessionStorage.getItem(sessionKey) || await (pending ??= login().finally(()=>{pending=undefined;}));

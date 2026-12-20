@@ -352,6 +352,24 @@ impl ApplicationSettings {
             Ok((Some(v), None))
         })
     }
+    pub fn appearance_mode(&self, next: Option<&str>) -> Result<String> {
+        self.change("reeflat.appearanceMode", 64, |raw| {
+            let valid = |mode: &str| matches!(mode, "system" | "light" | "dark");
+            let current: String = if raw.is_empty() {
+                "system".into()
+            } else {
+                serde_json::from_slice(raw)?
+            };
+            require(valid(&current), BAD)?;
+            if let Some(mode) = next {
+                require(valid(mode), INVALID)?;
+                if mode != current {
+                    return Ok((mode.into(), Some(encode(&mode)?)));
+                }
+            }
+            Ok((current, None))
+        })
+    }
     pub fn language(&self, next: Option<(&str, bool)>) -> Result<String> {
         self.change("language", 512, |raw| {
             let valid = |s: &str| matches!(s, "system" | "zh" | "en");

@@ -199,6 +199,7 @@ impl Host {
                 stack: vec![key.clone()],
                 callback: false,
                 view: None,
+                dialog_delivery: None,
             };
             let result = self.guest(
                 &Context::default(),

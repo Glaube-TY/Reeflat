@@ -32,6 +32,7 @@ fn actor(binding: Arc<Binding>) -> Caller {
         stack: vec![],
         callback: false,
         view: None,
+        dialog_delivery: None,
     }
 }
 fn authority(storage: &StorageBinding) -> Result<&Arc<Binding>> {

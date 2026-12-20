@@ -1,0 +1,73 @@
+import {Image,Text,View,Scroll,signal,cleanup,effect,windowSize,type ViewRef} from "nsh";
+import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
+import {translate,type Language} from "./language";
+import {layers,presentLayer} from "./LayerHost";
+import {instantFeedback,notificationCenter,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
+
+const feedbackEpoch=signal(0);
+export const feedback=instantFeedback(()=>feedbackEpoch.set(feedbackEpoch()+1));
+const feedNames={pending:"notificationPending",upcoming:"notificationUpcoming",history:"notificationHistory"} as const;
+const delivery:Record<string,string>={accepted:"reminderDelivered",unknown:"systemDeliveryUnconfirmed",unavailable:"systemNotificationUnavailableReminderKept",failed:"systemNotificationFailed",missed:"reminderTimePassed","permission-denied":"systemNotificationPermissionDenied",dispatching:"submitting"};
+function groupAt(now:Date,stamp:number){
+ const day=(offset:number)=>+new Date(now.getFullYear(),now.getMonth(),now.getDate()+offset);
+ return stamp<day(1)?"notificationToday":stamp<day(2)?"notificationTomorrow":stamp<day(7-(now.getDay()+6)%7)?"notificationThisWeek":"notificationLater";
+}
+const clockLabel=(locale:Language,stamp:number)=>new Intl.DateTimeFormat(locale==="zh"?"zh-CN":"en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(stamp);
+export function FeedbackHost(props:{locale:Language;titlebar?:number}){
+ const visible=()=>{feedbackEpoch();return feedback.visible();};
+ return <View class="absolute" style={{pointerEvents:"box-none",top:(props.titlebar??0)+16,right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),windowSize().width-32)}}>
+ {visible().map(entry=><View class="flex-row items-center" onMouseEnter={()=>feedback.pause(entry.id,"hover",true)} onMouseLeave={()=>feedback.pause(entry.id,"hover",false)}
+  style={{backgroundColor:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),padding:12,gap:12}}>
+  <Text class="flex-1" style={{color:tokens()["alert-text"]}}>{entry.text}</Text>
+  {entry.action&&<View role="button" focusable accessibilityLabel={entry.action.label} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>{feedback.close(entry.id);entry.action?.run();}}><Text style={{color:tokens()["alert-text"]}}>{entry.action.label}</Text></View>}
+  <View role="button" focusable accessibilityLabel={translate(props.locale,"ui.dismiss")} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>feedback.close(entry.id)}>
+   <Image src={semanticIcons()["reeflat-close"]} style={{width:16,height:16,tintColor:tokens()["alert-text"]}}/>
+  </View>
+ </View>)}</View>;
+}
+export async function presentNotificationCenter(options:{locale:Language;trigger:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
+ const key="notification-center";
+ if(layers.top()?.key===key){await layers.dismiss("programmatic");return;}
+ const measured=await options.trigger.measure();if(!measured&&!options.compact)return;
+ presentLayer({key,kind:"popover",placement:options.compact?"bottom":"anchor-side",
+  anchor:measured?{...measured.pagePosition,...measured.bounds.size}:undefined,
+  returnFocus:()=>options.trigger.focus(),content:()=><View style={{width:options.compact?undefined:400,backgroundColor:tokens().surface}}><NotificationCenter {...options}/></View>});
+}
+export function NotificationCenter(props:{locale:Language;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
+ const center=notificationCenter(props.invoke),history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);
+ let active=true,revision=0;
+ cleanup(()=>{active=false;revision++;});
+ const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
+ const button=(label:string,run:()=>void,disabled=false)=><View role="button" focusable disabled={disabled} accessibilityLabel={label} onPress={run}><Text style={{color:tokens()["button-text"]}}>{label}</Text></View>;
+ async function refresh(past:boolean){
+  const order=++revision;fault.set(false);
+  try{await Promise.all((past?["history"]:["pending","upcoming"] as Feed[]).map(feed=>center.list(feed as Feed)));}catch{if(active&&revision===order)fault.set(true);}
+  if(active&&revision===order)epoch.set(epoch()+1);
+ }
+ effect(()=>{void refresh(history());});
+ async function act(run:()=>Promise<unknown>){
+  if(busy())return;busy.set(true);fault.set(false);
+  try{await run();}catch{if(active)fault.set(true);}finally{if(active){busy.set(false);epoch.set(epoch()+1);}}
+ }
+ const reveal=()=>{history.set(false);void refresh(false);};
+ function row(item:Notice,feed:Feed){
+  const label=delivery[item.deliveryState],source= item.provider==="tasks"?t("notificationSourceTasks"):item.provider==="calendar"?t("calendar"):t("notificationSourceExtension",[item.provider]);
+  return <View><View role="button" focusable accessibilityLabel={item.payload.title[props.locale]} onPress={()=>void act(()=>center.open({jobId:item.jobId},props.navigate,reveal))}>
+   <Text>{source}</Text><Text>{item.payload.title[props.locale]}</Text>{feed!=="upcoming"&&!!item.payload.body[props.locale]&&<Text>{item.payload.body[props.locale]}</Text>}
+   <Text>{clockLabel(props.locale,item.fireAt)}</Text>{!!item.conflictCount&&<Text>{t("notificationSameTime",[item.conflictCount])}</Text>}{!!label&&<Text>{t(label)}</Text>}
+  </View>{feed==="pending"&&item.status!=="dispatching"&&button(t("markRead"),()=>void act(()=>center.markRead(item)),busy())}</View>;
+ }
+ function feedView(feed:Feed){
+  epoch();const page=center.current(feed);let prior="";
+  return <View role="group" accessibilityLabel={t(feedNames[feed])}><Text>{t(feedNames[feed])}</Text>
+   {page&&feed==="upcoming"&&<Text>{t("notificationCoverage",[clockLabel(props.locale,page.coverageUntil)])}</Text>}
+   {!page&&!fault()&&<Text>{t("loadingNotifications")}</Text>}{page&&!page.items.length&&!page.errors.length&&<Text>{t(feed==="upcoming"?"notificationNoUpcoming":feed==="history"?"notificationNoHistory":"noUnreadNotifications")}</Text>}
+   {page?.items.map(item=>{const next=feed==="upcoming"?groupAt(new Date(),item.fireAt):"",heading=next!==prior?next:"";prior=next;return <>{!!heading&&<Text>{t(heading)}</Text>}{row(item,feed)}</>;})}
+   {page?.nextCursor&&button(t("moreNotifications"),()=>void act(()=>center.list(feed,true)),busy())}
+  </View>;
+ }
+ return <Scroll><Text>{t("notifications")}</Text>{button(t(history()?"notificationCurrent":"notificationHistory"),()=>history.set(!history()))}
+  {fault()&&<View><Text role="alert">{t("notificationStateIsUnconfirmedRefreshToCheck")}</Text>{button(t("retry"),()=>void refresh(history()))}</View>}
+  {history()?feedView("history"):<>{feedView("pending")}{feedView("upcoming")}</>}
+ </Scroll>;
+}

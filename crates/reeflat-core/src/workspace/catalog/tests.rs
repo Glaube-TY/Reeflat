@@ -79,9 +79,258 @@ fn actor(b: &Arc<Binding>) -> Caller {
         binding: b.clone(),
         stack: vec![b.key().into()],
         view: None,
+        dialog_delivery: None,
         callback: false,
     }
 }
+#[test]
+fn r9_dialog_directory_transport_and_recovery() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let root = Arc::new(root);
+    let settings = parent.path().join("settings");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        root.clone(),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let api = host.api();
+    let trust = call(&api, "platform.extensions.trust.status", json!({}));
+    call(
+        &api,
+        "platform.extensions.trust.set",
+        json!({"context":host.context(),"state":trust["state"],"value":"trusted"}),
+    );
+    let script = r#"
+reeflat.registerView('main');
+reeflat.registerOperation('read', async input => reeflat.openDialog(input.prompt, 'result', input.context, input.complete ? 'complete' : undefined));
+reeflat.registerOperation('result', async answer => {
+    if (!answer.confirmed) return {cancelled:true};
+    if (answer.context.fail) reeflat.rejectOperation('invalid_argument');
+    if (!answer.context.fileId) return answer.values;
+    return reeflat.prepareFileWriteFromDialog({requestId:answer.context.uploadId,fileId:answer.context.fileId,
+         expectedRevision:1,input:answer.values.text,prefixEdits:[{start:0,end:1,text:'Q'}]});
+});
+reeflat.registerOperation('complete', async prepared => reeflat.commitFileWrite({requestId:prepared.requestId,revision:prepared.revision}));
+"#;
+    let mut package = manifest(
+        "provider",
+        script,
+        &[
+            ("read", "write"),
+            ("result", "write"),
+            ("complete", "write"),
+        ],
+    );
+    package.as_object_mut().unwrap().remove("entitySources");
+    package["configuration"] = json!([]);
+    package["providedApis"] = json!([]);
+    install(&host, &package, script, true);
+    let binding = host.binding("provider")?;
+    let descriptors = api
+        .discover(&Context::default())
+        .into_iter()
+        .chain(host.scoped(actor(&binding)).discover(&Context::default()))
+        .filter(|entry| {
+            matches!(
+                entry.operation_id.as_str(),
+                "files.upload.dialog"
+                    | "platform.dialogs.ack"
+                    | "platform.dialogs.edit"
+                    | "platform.dialogs.read"
+                    | "platform.dialogs.submit"
+                    | "platform.plugins.resources.read"
+                    | "ui.dialog.open"
+                    | "ui.view.context"
+            )
+        })
+        .map(|entry| (entry.operation_id.clone(), entry))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(descriptors.len(), 8);
+    println!("R9_DESCRIPTORS {}", serde_json::to_string(&descriptors)?);
+    let workspace = id()?;
+    let panel = id()?;
+    {
+        let lock = root.inner.lock().unwrap();
+        lock.db[1].execute(
+            "INSERT INTO workspaces VALUES(?,'Dialog fixture',NULL,0,1,1,NULL)",
+            [&workspace],
+        )?;
+        lock.db[1].execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','workspace-panel',NULL,NULL)",[&panel])?;
+        lock.db[1].execute(
+            "INSERT INTO workspace_panels VALUES(?,?,'provider','main',1,1,NULL)",
+            params![panel, workspace],
+        )?;
+    }
+    let view = call(
+        &api,
+        "platform.views.open",
+        json!({"key":"provider","viewKey":"main","mount":"desktop","panelId":panel,"workspaceId":workspace,"dialogs":true}),
+    );
+    let surface = &view["surfaceId"];
+    let open = |prompt: Value, context: Value, complete: bool| {
+        let menu = call(
+            &api,
+            "platform.views.menu.open",
+            json!({"surfaceId":surface,"keys":["peek"],"input":{"prompt":prompt,"context":context,"complete":complete}}),
+        );
+        call(
+            &api,
+            "platform.views.menu.invoke",
+            json!({"surfaceId":surface,"id":menu["id"],"key":"peek"}),
+        )["result"]["requestId"]
+            .clone()
+    };
+    let transport = |op: &str, request: &Value, mut input: Value| {
+        input["surfaceId"] = surface.clone();
+        input["requestId"] = request.clone();
+        unpack(api.invoke(
+            &Context::default(),
+            &format!("platform.dialogs.{op}"),
+            Some(&raw(&input).unwrap()),
+        ))
+    };
+    let wait = |request: &Value| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let reply = transport("read", request, json!({})).unwrap();
+            if reply["completed"] == true {
+                break reply;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let fields = json!({"kind":"form","title":{"zh":"草稿","en":"Draft"},"fields":[{"kind":"number","key":"count","initial":1,"label":{"zh":"个数","en":"Count"}}]});
+    let request = open(fields.clone(), json!({}), false);
+    assert_eq!(
+        call(
+            &api,
+            "platform.views.describe",
+            json!({"surfaceId":surface})
+        )["dialogRequestId"],
+        request
+    );
+    let before = transport("read", &request, json!({}))?;
+    assert_eq!(before["phase"], "waiting");
+    let part = transport(
+        "read",
+        &request,
+        json!({"part":"values","revision":1,"offset":2}),
+    )?;
+    assert_eq!(part["offset"], 2);
+    assert_eq!(part["totalBytes"], 13);
+    let edit = transport(
+        "edit",
+        &request,
+        json!({"revision":1,"valuesBase64":STANDARD.encode(br#"{"count":"-"}"#)}),
+    )?;
+    assert_eq!(edit["revision"], 2);
+    assert_eq!(
+        transport("submit", &request, json!({"confirmed":true,"revision":1})),
+        Err(CONFLICT)
+    );
+    assert_eq!(
+        transport("submit", &request, json!({"confirmed":true,"revision":2})),
+        Err(INVALID)
+    );
+    assert_eq!(transport("ack", &request, json!({})), Err(CONFLICT));
+    assert!(transport("submit", &request, json!({"confirmed":false,"revision":2}))?.is_null());
+    assert_eq!(wait(&request)["code"], "");
+    transport("ack", &request, json!({}))?;
+    let failing = open(fields, json!({"fail":true}), false);
+    transport("submit", &failing, json!({"confirmed":true,"revision":1}))?;
+    let failure = wait(&failing);
+    assert!(
+        failure["code"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty())
+    );
+    assert!(transport("abandon", &failing, json!({})).is_err());
+    assert_eq!(transport("read", &failing, json!({}))?, failure);
+    let retained = |request: &Value| -> Result<Option<String>> {
+        let lock = root.inner.lock().unwrap();
+        Ok(lock.db[3]
+            .query_row(
+                "SELECT phase FROM plugin_dialog_drafts WHERE draft_id=?",
+                [request.as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    assert_eq!(retained(&failing)?.as_deref(), Some("unknown"));
+    transport("ack", &failing, json!({}))?;
+    let recovered = host.retained_dialogs(binding.key(), &binding.installation)?;
+    assert!(
+        recovered
+            .iter()
+            .any(|draft| failing == draft.request_id && draft.phase == "unknown")
+    );
+    assert!(
+        recovered
+            .iter()
+            .any(|draft| request == draft.request_id && draft.phase == "delivered")
+    );
+    let file_id = id()?;
+    let upload_id = id()?;
+    let session = root.record_session(
+        binding.key(),
+        &binding.installation,
+        true,
+        true,
+        binding.as_ref(),
+    )?;
+    session.execute(
+        "files.write",
+        &encode(&json!({"fileId":file_id,"requestId":id()?,"expectedRevision":0,"text":"P:旧💡"}))?,
+    )?;
+    let source = json!({"fileId":file_id,"revision":1,"offset":2});
+    let editor = open(
+        json!({"kind":"editor","title":{"zh":"编辑","en":"Edit"},"documentTitle":"Test","source":source}),
+        json!({"fileId":file_id,"uploadId":upload_id}),
+        true,
+    );
+    let input = transport(
+        "read",
+        &editor,
+        json!({"part":"text","revision":1,"offset":0}),
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<String>(
+            &STANDARD
+                .decode(input["contentBase64"].as_str().unwrap())
+                .unwrap()
+        )?,
+        "旧💡"
+    );
+    assert_eq!(
+        transport(
+            "edit",
+            &editor,
+            json!({"revision":1,"start":0,"end":3,"insertBase64":STANDARD.encode("\"新文本\"")})
+        )?["revision"],
+        2
+    );
+    transport("submit", &editor, json!({"confirmed":true,"revision":2}))?;
+    assert_eq!(wait(&editor)["code"], "");
+    transport("ack", &editor, json!({}))?;
+    assert!(retained(&editor)?.is_none());
+    assert_eq!(
+        session.dialog_source(&json!({"fileId":file_id,"revision":2,"offset":0}))?,
+        "Q:新文本"
+    );
+    host.close();
+    Ok(())
+}
+
 #[test]
 fn independent_services_and_revocation() -> Result<()> {
     let (parent, _proof, root) = super::super::tests::create()?;

@@ -30,6 +30,9 @@ impl Host {
             view: source
                 .filter(|s| Arc::ptr_eq(&s.binding, b))
                 .and_then(|s| s.view.clone()),
+            dialog_delivery: source
+                .filter(|s| Arc::ptr_eq(&s.binding, b))
+                .and_then(|s| s.dialog_delivery.clone()),
         };
         if let Some((collection, action)) = &op.collection {
             if action != "outcome" {

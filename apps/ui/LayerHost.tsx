@@ -1,0 +1,77 @@
+import {Overlay, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent} from "nsh";
+import type { JSX } from "nsh/jsx-runtime";
+import {createLayerRegistry, placeLayer, type Anchor, type LayerEntry, type Placement, type Point} from "./layers";
+
+export type FocusTarget={focus:()=>void};
+export function focusRing(){
+  const targets=new Map<string,FocusTarget>();let focused="";
+  return {register(key:string,node?:FocusTarget){if(node)targets.set(key,node);else targets.delete(key);},
+    focus(key:string){focused=key;},items:()=>[...targets.values()],index:()=>[...targets.keys()].indexOf(focused)};
+}
+interface NativeEntry extends LayerEntry {
+  content:()=>JSX.Element;
+  placement:Placement;
+  titlebar?:number;
+  anchor?:Anchor;
+  point?:Point;
+  focusables?:()=>readonly FocusTarget[];
+  focusedIndex?:()=>number;
+}
+const revision=signal(0);
+export const layers=createLayerRegistry(()=>revision.set(revision()+1));
+export function presentLayer(entry:NativeEntry){layers.open(entry);}
+export function LayerHost(){
+  const entries=()=>{revision();return layers.snapshot() as NativeEntry[];};
+  const recorded=new Map<string,{width:number;height:number}>();
+  const initialized=new WeakSet<NativeEntry>();
+  const layout=signal(0);
+  const bounds=(entry:NativeEntry)=>{layout();return recorded.get(entry.key)??{width:0,height:0};};
+  const placement=(entry:NativeEntry)=>placeLayer(entry.placement,windowSize(),bounds(entry),entry.titlebar??0,entry.anchor,entry.point);
+  function inside(event:GestureResponderEvent){
+    const top=layers.top() as NativeEntry|undefined;if(!top)return false;
+    const at=placement(top),size=bounds(top);
+    return event.pageX>=at.x&&event.pageX<=at.x+size.width&&event.pageY>=at.y&&event.pageY<=at.y+size.height;
+  }
+  let removeEscape:(()=>void)|undefined;
+  let removeTab:(()=>void)|undefined;
+  function step(reverse:boolean){
+    const active=layers.top() as NativeEntry|undefined;
+    const items=active?.focusables?.();
+    if(!items?.length)return;
+    const old=active?.focusedIndex?.()??-1;
+    const next=old<0?(reverse?items.length-1:0):(old+(reverse?-1:1)+items.length)%items.length;
+    items[next]?.focus();
+  }
+  effect(()=>{
+    const active=entries().at(-1);
+    if(active&&!removeEscape)removeEscape=keymap.bind("escape",()=>layers.escapeKey(false,false),{when:"always",repeat:false,overFocused:true});
+    else if(!active&&removeEscape){removeEscape();removeEscape=undefined;layers.composition(false);}
+    const trap=(active?.kind==="modal"||active?.kind==="confirm")&&!!active.focusables;
+    if(trap&&!removeTab)removeTab=keymap.bind({tab:()=>step(false),"shift+tab":()=>step(true)},{when:"always",repeat:false,overFocused:true});
+    else if(!trap&&removeTab){removeTab();removeTab=undefined;}
+  });
+  cleanup(()=>{removeEscape?.();removeTab?.();layers.cancelPointer();layers.composition(false);recorded.clear();});
+  return <>{!!entries().length&&<Overlay class="absolute inset-0">
+    <View class="absolute inset-0" captureKeys={["Escape"]} accessible={false}
+      onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
+      onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
+      onTouchCancelCapture={()=>layers.cancelPointer()}
+      onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
+      {entries().map(entry=><View testID={entry.key} importantForAccessibility={layers.isInert(entry.key)?"no-hide-descendants":"auto"}
+        style={{pointerEvents:layers.isInert(entry.key)?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y,maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight}}
+        onLayout={event=>{
+          const size=event.bounds.size,old=recorded.get(entry.key);
+          if(size.width!==old?.width||size.height!==old.height){recorded.set(entry.key,size);layout.set(layout()+1);}
+          if(!size.width||!size.height||layers.top()!==entry||initialized.has(entry))return;
+          initialized.add(entry);
+          requestAnimationFrame(()=>{
+            if(layers.top()!==entry)return;
+            if(entry.initialFocus)entry.initialFocus();
+            else if(entry.kind==="modal"||entry.kind==="confirm")entry.focusables?.()[0]?.focus();
+          });
+        }}>
+        {entry.content()}
+      </View>)}
+    </View>
+  </Overlay>}</>;
+}

@@ -235,6 +235,12 @@
   {"operationId":"system.programs.menu","domainOperationKey":"write"},
   {"operationId":"system.programs.open","domainOperationKey":"write"},
   {"operationId":"system.programs.select","domainOperationKey":"write"},
+  {"operationId":"ui.dialog.open","domainOperationKey":"read"},
+  {"operationId":"files.upload.dialog","domainOperationKey":"write"},
+  {"operationId":"platform.dialogs.read","domainOperationKey":"read"},
+  {"operationId":"platform.dialogs.edit","domainOperationKey":"write"},
+  {"operationId":"platform.dialogs.submit","domainOperationKey":"write"},
+  {"operationId":"platform.dialogs.ack","domainOperationKey":"read"},
   {"operationId":"ui.view.context","domainOperationKey":"read"},
   {"operationId":"ui.view.state.read","domainOperationKey":"read"},
   {"operationId":"ui.view.state.write","domainOperationKey":"write"}

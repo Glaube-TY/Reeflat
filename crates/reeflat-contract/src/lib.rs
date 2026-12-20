@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 pub mod account;
+pub mod dialog;
 pub mod foundation;
 pub mod identity;
+pub mod protected_text;
 pub use identity::ordered_id;
 pub mod broker;
 pub mod schema;

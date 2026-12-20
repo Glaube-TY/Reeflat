@@ -3,29 +3,29 @@
   "id": "app.reeflat.workbench",
   "version": "0.0.1",
   "build": 1,
-  "capabilities": { "host": ["command", "ready", "attachment", "application.diagnostics", "update.logs", "update.snapshot", "update.configure", "update.auto", "update.check", "update.download", "update.cancel", "update.install", "application.update", "claimToast"] },
+  "capabilities": { "host": ["command", "ready", "attachment", "application.diagnostics", "update.logs", "update.snapshot", "update.configure", "update.auto", "update.check", "update.download", "update.cancel", "update.install", "application.update", "claimToast", "appearance.preference"] },
   "web": { "host": "web-host.js" },
   "theme": {
     "cssVars": {
       "light": {
-        "background": "#f3f6f6",
-        "foreground": "#142e35",
+        "background": "#f2f3f5",
+        "foreground": "#14171c",
         "card": "#ffffff",
-        "muted": "#ebf1f1",
-        "muted-foreground": "#50666f",
-        "primary": "#006d67",
+        "muted": "#f6f7f9",
+        "muted-foreground": "#596474",
+        "primary": "#295ea8",
         "primary-foreground": "#ffffff",
-        "border": "#dce6e7"
+        "border": "#0f172a17"
       },
       "dark": {
-        "background": "#0e1b20",
-        "foreground": "#eef8f6",
-        "card": "#18292f",
-        "muted": "#24383f",
-        "muted-foreground": "#adc3c8",
-        "primary": "#74e2c8",
-        "primary-foreground": "#082624",
-        "border": "#35474e"
+        "background": "#111317",
+        "foreground": "#eceef2",
+        "card": "#181b20",
+        "muted": "#20242c",
+        "muted-foreground": "#99a3b2",
+        "primary": "#4c84d6",
+        "primary-foreground": "#080e19",
+        "border": "#ffffff17"
       }
     }
   }

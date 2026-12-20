@@ -292,6 +292,8 @@ struct Window {
     requests: SyncSender<HostCall>,
     updater: Arc<crate::updates::Updates>,
     update_requests: SyncSender<(&'static str, HostCall)>,
+    ready: serde_json::Value,
+    settings: PathBuf,
     directory: PathBuf,
 }
 impl Window {
@@ -364,7 +366,25 @@ impl Window {
                         .into(),
                 );
             });
-            channel.handle("ready", move |call| call.resolve(true.into()));
+            let initial_appearance = self.ready.clone();
+            let settings = self.settings.clone();
+            channel.handle("ready", move |call| {
+                let mut appearance = initial_appearance.clone();
+                if let Ok(profile) = reeflat_core::workspace::ApplicationSettings::open(&settings) {
+                    let prefs = profile
+                        .appearance_mode(None)
+                        .and_then(|mode| profile.language(None).map(|language| (mode, language)));
+                    if let Ok((mode, language)) = prefs {
+                        appearance["mode"] = mode.into();
+                        appearance["language"] = language.into();
+                    }
+                }
+                call.resolve(appearance.to_string().into());
+            });
+            let settings = self.settings.clone();
+            channel.handle("appearance.preference", move |call| {
+                answer_appearance(&settings, call);
+            });
             let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
                 .with_capabilities_json(Some(include_str!(
                     "../../ui/dist/native/capabilities.json"
@@ -379,6 +399,36 @@ impl Window {
             let _ = ShowWindow(self.view.as_ref().unwrap().0.hwnd(), SW_SHOW);
         }
         Ok(())
+    }
+}
+fn answer_appearance(path: &std::path::Path, call: HostCall) {
+    let Some(input) = call.data().as_str().and_then(|raw| {
+        (raw.len() <= 128)
+            .then(|| reeflat_contract::wire::decode_value(raw.as_bytes()).ok())
+            .flatten()
+    }) else {
+        call.reject("invalid_argument");
+        return;
+    };
+    let Some(preference) = input
+        .as_object()
+        .filter(|fields| fields.len() == 2)
+        .and_then(|fields| Some((fields.get("key")?.as_str()?, fields.get("value")?.as_str()?)))
+    else {
+        call.reject("invalid_argument");
+        return;
+    };
+    let result =
+        reeflat_core::workspace::ApplicationSettings::open(path).and_then(
+            |profile| match preference {
+                ("language", value) => profile.language(Some((value, false))),
+                ("reeflat.appearanceMode", value) => profile.appearance_mode(Some(value)),
+                _ => Err(reeflat_core::workspace::Error("invalid_argument")),
+            },
+        );
+    match result {
+        Ok(value) => call.resolve(value.into()),
+        Err(error) => call.reject(error.0),
     }
 }
 fn answer_update(updater: &crate::updates::Updates, action: &str, call: HostCall) {
@@ -645,7 +695,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             answer_update(&controller, action, call);
         }
     });
+    let mut appearance = host
+        .appearance_seed()
+        .unwrap_or_else(|_| serde_json::json!({"safe":true}));
+    appearance["systemLanguage"] = serde_json::json!(crate::supervisor::system_language());
     let mut window = Window {
+        ready: appearance,
+        settings: profile.clone(),
         updater: updater.clone(),
         update_requests,
         edition,

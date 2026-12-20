@@ -1,0 +1,269 @@
+import { Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ScrollRef } from "nsh";
+import { Input, Switch, RichEditor, createRichEditor, history, baseKeymap, setTextSelection, undo, redo, type RichEditorRef, type TextViewImage } from "nsh/base";
+import type { JSX } from "nsh/jsx-runtime";
+import {appearanceTokens as tokens,semanticIcons} from "../native-appearance";
+import { icons } from "../icons";
+import { translate,type Language } from "../language";
+import { markdownDocument,markdownSource,sharedDraft } from "../adapters";
+import type {MarkdownEditorOptions,MarkdownEditorProfile,EditorMode} from "../editor-options";
+import {layers,presentLayer} from "../LayerHost";
+import {Preview} from "./preview";
+import {markdownBlocks,markdownHeadings,previewLimit} from "./structure";
+import {replaceSource,treePosition,type Change,type Selection} from "./source";
+import {formatImage,imageDimension,imageSpans,type MarkdownImage} from "./image-format";
+import {toggleFormat,headingLevel,link,fence,insertBlock,listFormat,quoteFormat,indentLines} from "./formatting";
+import {changeTable,markdownTables,tableCellAt,type TableAction} from "./tables";
+import {footnote} from "./references";
+import {chooseWiki,wikiQuery} from "./completion";
+import {lineForOffset,offsetForLine,type SourceRange} from "./scroll";
+
+const modeIcons={source:"reeflat-square-code",live:"reeflat-notes",preview:"reeflat-eye",split:"reeflat-split"} as const;
+const modeNames={source:"markdown.sourceMode",live:"markdown.livePreview",preview:"markdown.previewMode",split:"markdown.splitView"};
+type Action={label:string;icon?:keyof typeof icons;disabled?:boolean;run:()=>void};
+let nextMenuNumber=0;
+
+export interface SharedEditorProps {
+  source:string; onChange:(next:string)=>void; label:string;
+  readOnly?:boolean;profile?:MarkdownEditorProfile;options?:MarkdownEditorOptions;locale?:Language;
+  onCompositionChange?:(active:boolean)=>void;onLink?:(target:string,wiki?:boolean)=>void;
+  image?:(image:TextViewImage)=>JSX.Element;
+  completions?:(query:string)=>Promise<readonly {target:string;label:string}[]>;
+}
+export function Editor(props:SharedEditorProps) {
+  const text=(key:string)=>translate(props.locale??"en",key);
+  const profile=()=>props.profile??"full", toolbar=()=>props.options?.toolbar??profile()!=="input";
+  const requested=signal<EditorMode>(profile()==="input"?"source":"live");
+  const source=signal(props.source), composition=signal(false), selection=signal<Selection>({anchor:0,head:0});
+  const active=signal(0), headings=signal(false);
+  const draft=sharedDraft(props.source);
+  const mode=():EditorMode=>source().length>previewLimit?"source":props.options?.mode??(profile()==="input"?"source":profile()!=="full"&&requested()==="split"?"live":requested());
+  const editable=()=>!props.readOnly&&!composition()&&mode()!=="preview";
+  let focusEditor:RichEditorRef|undefined, trigger:ViewRef|undefined, splitScroll:ScrollRef|undefined;
+  const scrollRanges=new Map<number,SourceRange>();
+  let requestedPreview:number|undefined,requestedSource:number|undefined;
+  const measuredRanges=()=>markdownBlocks(source()).flatMap(block=>{
+    const range=scrollRanges.get(block.from);
+    return range&&range.to===block.to+1&&range.height>0?[range]:[];
+  });
+  effect(()=>{
+    const starts=new Set(markdownBlocks(source()).map(block=>block.from));
+    for(const start of scrollRanges.keys())if(!starts.has(start))scrollRanges.delete(start);
+  });
+  const content=createRichEditor({doc:markdownDocument(source()),plugins:[history(),baseKeymap()]});
+  const activeSpan=()=>mode()==="live"?markdownBlocks(source()).find(group=>group.from<=active()&&group.to>=active()):undefined;
+  let currentSpan:{from:number;to:number}|undefined;
+  let synchronizing=false;
+  const visibleSource=()=>{const span=activeSpan();return span?{text:span.source,from:span.from,to:span.to}:{text:source(),from:0,to:source().length};};
+  effect(()=>{
+    const incoming=props.source;
+    const next=draft.receive(incoming);
+    if(next!==undefined&&next!==source())source.set(next);
+  });
+  effect(()=>{
+    const visible=visibleSource();
+    currentSpan={from:visible.from,to:visible.to};
+    if(content.composing||composition()||markdownSource(content.doc).text===visible.text)return;
+    synchronizing=true;
+    try{content.setContent(markdownDocument(visible.text)); const bounds=selection();
+      content.run(setTextSelection(treePosition(visible.text,bounds.anchor-visible.from),treePosition(visible.text,bounds.head-visible.from)));
+    }finally{synchronizing=false;}
+  });
+  cleanup(()=>content.dispose());
+  function syncSelection(){
+    if(synchronizing)return;
+    const snapshot=markdownSource(content.doc),base=currentSpan?.from??0;
+    selection.set({anchor:base+snapshot.offset(content.selection.anchor??1),head:base+snapshot.offset(content.selection.head??1)});
+  }
+  function publish(next:string){draft.input(next,content.redoDepth>0);source.set(next);props.onChange(next);}
+  function capture(){
+    if(synchronizing||props.readOnly)return;
+    const value=markdownSource(content.doc).text,span=currentSpan??{from:0,to:source().length};
+    const next=source().slice(0,span.from)+value+source().slice(span.to);
+    currentSpan={from:span.from,to:span.from+value.length};if(next!==source())publish(next);syncSelection(); if(trigger&&props.completions&&wikiQuery(next,selection().head)&&!composition())void suggestions(trigger);
+  }
+  function apply(change?:Change,holdFocus=false){
+    if(!change||!editable()||content.composing)return;
+    selection.set(change.selection);active.set(change.selection.head);publish(change.source);
+    const visible=visibleSource();currentSpan={from:visible.from,to:visible.to};
+    synchronizing=true;
+    try{if(markdownSource(content.doc).text!==visible.text)content.setContent(markdownDocument(visible.text));
+      content.run(setTextSelection(treePosition(visible.text,change.selection.anchor-visible.from),treePosition(visible.text,change.selection.head-visible.from)));
+    }finally{synchronizing=false;}
+    if(!holdFocus)focusEditor?.focus();
+  }
+  async function menu(actions:Action[],origin?:ViewRef){
+    if(composition()||!origin)return;
+    const measured=await origin.measure();if(!measured)return;
+    const key="markdown-menu-"+(++nextMenuNumber);
+    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:parseFloat(tokens().space)}}>
+      {actions.map(action=><View role="menuitem" focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
+        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{color:tokens().text}}>{action.label}</Text></View>)}</View>});
+  }
+  function button(icon:keyof typeof icons,label:string,action:(origin:ViewRef)=>void,disabled=false){
+    let origin:ViewRef;
+    return <View ref={node=>origin=node} role="button" focusable accessibilityLabel={label} disabled={disabled} onPress={()=>action(origin)}>
+      <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/></View>;
+  }
+  function movedSource(offset:number){
+    if(mode()!=="split"||!splitScroll||composition())return;
+    if(requestedSource!==undefined){
+      const target=requestedSource;requestedSource=undefined;
+      if(Math.abs(target-offset)<=2)return;
+    }
+    const position=content.posAtCoords({x:0,y:offset});
+    if(position===null&&offset>0)return;
+    const at=position===null?0:markdownSource(content.doc).offset(position);
+    const target=offset<=0?0:offsetForLine(measuredRanges(),at);
+    if(target!==undefined){requestedPreview=target;splitScroll.scrollTo({y:target,animated:false});}
+  }
+  function movedPreview(offset:number){
+    if(!focusEditor||composition())return;
+    if(requestedPreview!==undefined){
+      const target=requestedPreview;requestedPreview=undefined;
+      if(Math.abs(target-offset)<=2)return;
+    }
+    const target=offset<=0?0:lineForOffset(measuredRanges(),offset);
+    if(target===undefined)return;
+    const position=treePosition(source(),Math.round(target));
+    const bounds=content.coordsAtPos(position) as {y:number}|null;
+    if(!bounds||!Number.isFinite(bounds.y))return;
+    requestedSource=offset<=0?0:Math.max(0,bounds.y);
+    focusEditor.setScrollOffset({x:0,y:requestedSource});
+  }
+  function sourceField(){
+    return <RichEditor class="flex-1" ref={node=>focusEditor=node} editor={content} editable={!props.readOnly} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
+      styles={{root:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"],fontSize:parseFloat(tokens()["editor-font-size"]),fontFamily:tokens()["type-font-family"]}}}
+      onChange={capture} onSelectionChange={syncSelection} onScroll={event=>movedSource(event.offset.y)} onFocus={()=>draft.focus(true)}
+      onBlur={()=>{const next=draft.focus(false);if(next!==undefined)source.set(next);}}
+      onCompositionChange={event=>{composition.set(event.composing);props.onCompositionChange?.(event.composing);if(!event.composing)capture();const next=draft.composition(event.composing);if(next!==undefined)source.set(next);}}/>;
+  }
+  const preview=(value:string,base=0)=><Preview source={value} onLink={props.onLink} image={props.image}
+    onImageContext={(image,origin)=>void openImage({...image,from:image.from+base,to:image.to+base},origin)}/>;
+  const modes=()=>profile()==="full"?(["live","source","preview","split"] as const):(["live","source","preview"] as const);
+  const literal=()=>markdownBlocks(source()).some(block=>block.kind==="codeBlock"&&block.from<=selection().head&&selection().head<=block.to);
+  const paragraph=()=>Array.from({length:7},(_,level):Action=>({
+    label:text(level?"markdown.heading"+level:"markdown.paragraph"),
+    icon:level?("reeflat-heading-"+level) as keyof typeof icons:"reeflat-pilcrow",
+    disabled:literal()&&level!==0,
+    run:()=>apply(headingLevel(source(),selection(),level)),
+  }));
+  const lists=():Action[]=>[
+    ...(["bullet","ordered","task"] as const).map((kind,index):Action=>({
+      label:text(["markdown.bulletList","markdown.numberedList","markdown.taskList"][index]),
+      icon:(["reeflat-list","reeflat-list-ordered","reeflat-square-check"] as const)[index],
+      run:()=>apply(listFormat(source(),selection(),kind)),
+    })),
+    {label:text("markdown.indent"),icon:"reeflat-arrow-up-wide-narrow",run:()=>apply(indentLines(source(),selection(),false))},
+    {label:text("markdown.outdent"),icon:"reeflat-arrow-up-wide-narrow",run:()=>apply(indentLines(source(),selection(),true))},
+  ];
+  const insert=():Action[]=>{
+   const column=text("markdown.column1"), title=text("markdown.column2"), phrase=text("markdown.text2");
+   return [
+    {label:text("markdown.codeBlock"),icon:"reeflat-square-code",run:()=>apply(fence(source(),selection()))},
+    {label:text("markdown.table"),icon:"reeflat-table",disabled:literal(),run:()=>apply(insertBlock(source(),selection(),"| "+column+" | "+title+" |\n| --- | --- |\n| "+phrase+" | "+phrase+" |",2,column.length))},
+    {label:text("markdown.horizontalRule"),icon:"reeflat-minus",disabled:literal(),run:()=>apply(insertBlock(source(),selection(),"---"))},
+    {label:text("markdown.webImage"),icon:"reeflat-image",disabled:literal(),run:()=>apply(link(source(),selection(),"",true,text("markdown.imageDescription")))},
+    {label:text("markdown.footnote"),icon:"reeflat-notes",disabled:literal(),run:()=>apply(footnote(source(),Math.max(selection().anchor,selection().head)))},
+   ];
+  };
+  const cell=()=>tableCellAt(source(),selection().head);
+  function tableMenu(origin:ViewRef){
+    const selected=cell();if(!selected)return;
+    const table=markdownTables(source()).find(candidate=>candidate.from===selected.from);
+    if(!table)return;
+    const labels=["insertRowAbove","insertRowBelow","deleteRow","insertColumnLeft","insertColumnRight","deleteColumn","alignLeft","alignCenter","alignRight","defaultAlignment"];
+    void menu((["row-before","row-after","row-delete","column-before","column-after","column-delete","left","center","right","none"] as TableAction[]).map((action,index)=>({
+      label:text("markdown."+labels[index]),
+      disabled:action==="row-delete"&&(selected.row===0||table.rows.length<=2)||action==="column-delete"&&table.align.length<=1,
+      run:()=>apply(changeTable(source(),selected.from,selected.row,selected.column,action)),
+    })),origin);
+  }
+  async function tableCellEditor(origin:ViewRef){
+    const selected=cell();if(!selected||!editable())return;
+    const value=markdownTables(source()).find(candidate=>candidate.from===selected.from)?.rows[selected.row]?.[selected.column];
+    const area=await origin.measure();if(value===undefined||!area)return;
+    const key="markdown-cell-"+(++nextMenuNumber);
+    const buffer=signal(value);let cellComposing=false;
+    const update=(value:string)=>{buffer.set(value);if(cellComposing)return;apply(changeTable(source(),selected.from,selected.row,selected.column,"cell",value),true);};
+    presentLayer({key,kind:"popover",placement:"anchor",anchor:{...area.pagePosition,...area.bounds.size},
+     beforeClose:()=>!cellComposing,returnFocus:()=>focusEditor?.focus(),content:()=><Input
+       accessibilityLabel={text("markdown.cellMarkdown")} value={buffer()}
+       readonly={!editable()&&!cellComposing}
+       onCompositionChange={event=>{cellComposing=event.composing;layers.composition(cellComposing);if(!cellComposing)update(buffer());}}
+       onChange={event=>update(event.value)}/>});
+  }
+  function changeImage(original:MarkdownImage,patch:Partial<Pick<MarkdownImage,"width"|"height"|"align">>,holdFocus=false){
+   const current=imageSpans(source()).find(image=>image.from===original.from&&image.src===original.src);
+   if(!current||!editable())return;
+   apply(replaceSource(source(),current.from,current.to,formatImage({...current,...patch})),holdFocus);
+  }
+  async function resizeImage(original:MarkdownImage,origin:ViewRef){
+   const area=await origin.measure();if(!area||!editable())return;
+   const ratio=original.width&&original.height?original.width/original.height:0;
+   const proportional=signal(true);
+   const entry=()=>imageSpans(source()).find(image=>image.from===original.from&&image.src===original.src);
+   const allowed=()=>!!entry()&&editable();
+   function size(dimension:"width"|"height",value:string){
+    const next=imageDimension(value);if(value!==""&&next===undefined)return;
+    const patch={ [dimension]:next };
+    if(next&&ratio>0&&proportional()){
+     const other=Math.max(1,Math.round(dimension==="width"?next/ratio:next*ratio));
+     if(other>32768)return;
+     patch[dimension==="width"?"height":"width"]=other;
+    }
+    changeImage(original,patch,true);
+   }
+   presentLayer({key:"markdown-image-size-"+(++nextMenuNumber),kind:"popover",placement:"anchor",
+     anchor:{...area.pagePosition,...area.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="group" accessibilityLabel={text("markdown.imageSize")}>
+      <Text>{text("markdown.imageSize")}</Text>
+      {(["width","height"] as const).map(dimension=>{
+       const title=text(dimension==="width"?"markdown.imageWidthPixels":"markdown.imageHeightPixels");
+       return <View><Text>{title}</Text><Input readonly={!allowed()} accessibilityLabel={title} placeholder={text("markdown.auto")}
+         value={String(entry()?.[dimension]??"")} onChange={event=>size(dimension,event.value)}/></View>;
+      })}
+      <View class="flex-row"><Switch disabled={!ratio} checked={proportional()} onChange={event=>proportional.set(event.checked)}/><Text>{text("markdown.keepProportions")}</Text></View>
+      <View role="button" focusable disabled={!allowed()} onPress={()=>changeImage(original,{width:undefined,height:undefined},true)}><Text>{text("markdown.resetSize")}</Text></View>
+     </View>});
+  }
+  async function openImage(image:MarkdownImage,origin:ViewRef){
+   if(profile()!=="full"||!toolbar()||mode()==="source"||!editable())return;
+   await menu([
+    ...(["left","center","right"] as const).map(align=>({label:text("markdown.align"+align[0].toUpperCase()+align.slice(1)),run:()=>changeImage(image,{align})})),
+    {label:text("markdown.resizeImage"),icon:"reeflat-image",run:()=>void resizeImage(image,origin)},
+   ],origin);
+  }
+  async function suggestions(origin:ViewRef){
+    const query=wikiQuery(source(),selection().head);if(!query||!props.completions)return;
+    const snapshot=source(),cursor=selection().head;
+    const found=await props.completions(query.query);
+    if(snapshot!==source()||composition())return;
+    await menu(found.map(item=>({label:item.label,run:()=>apply(chooseWiki(snapshot,cursor,item.target))})),origin);
+  }
+  return <View class="flex-1" style={{backgroundColor:tokens()["editor-bg"]}}>
+    {toolbar()&&<View class="flex-row flex-wrap items-center" style={{gap:parseFloat(tokens().space),padding:parseFloat(tokens().space),borderBottomWidth:parseFloat(tokens()["border-width"]),borderColor:tokens().border}}>
+      {profile()==="full"&&button("reeflat-heading-1",text("markdown.paragraph"),origin=>void menu(Array.from({length:7},(_,level)=>({label:level?text("markdown.heading")+" "+level:text("markdown.paragraph"),run:()=>apply(headingLevel(source(),selection(),level))})),origin),!editable())}
+      {profile()==="full"&&button("reeflat-pilcrow",text("markdown.paragraphStyle"),origin=>void menu(paragraph(),origin),!editable())}
+      {button("reeflat-bold",text("markdown.bold"),()=>apply(toggleFormat(source(),selection(),"bold")),!editable()||literal())}
+      {button("reeflat-italic",text("markdown.italic"),()=>apply(toggleFormat(source(),selection(),"italic")),!editable())}
+      {profile()==="full"&&button("reeflat-list",text("markdown.lists"),origin=>void menu(lists(),origin),!editable()||literal())}
+      {profile()==="full"&&button("reeflat-quote",text("markdown.quote"),()=>apply(quoteFormat(source(),selection())),!editable()||literal())}
+      {button("reeflat-link",text("markdown.link"),()=>apply(link(source(),selection(),"",false,text("markdown.linkText"))),!editable())}
+      {profile()==="full"&&button("reeflat-add",text("markdown.insert"),origin=>void menu(insert(),origin),!editable())}
+      {profile()==="full"&&cell()&&button("reeflat-table",text("markdown.tableActions"),tableMenu,!editable())}
+      {profile()==="full"&&cell()&&button("reeflat-rename",text("markdown.editCell"),origin=>void tableCellEditor(origin),!editable())}
+      {button("reeflat-undo",text("markdown.undo"),()=>{content.run(undo());focusEditor?.focus();},!editable())}
+      {button("reeflat-redo",text("markdown.redo"),()=>{content.run(redo());focusEditor?.focus();},!editable())}
+      {props.options?.mode===undefined&&button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),icon:modeIcons[value],disabled:composition()||value!=="source"&&source().length>previewLimit,run:()=>requested.set(value)})),origin),composition())}
+      {profile()==="full"&&button("reeflat-outline",text("markdown.documentOutline"),()=>headings.set(!headings()))}
+    </View>}
+    {headings()&&<View>{markdownHeadings(source()).map(heading=><View role="button" onPress={()=>{active.set(heading.from);selection.set({anchor:heading.from,head:heading.from});if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),heading.from),{block:"start"});focusEditor?.focus();}}><Text>{heading.text}</Text></View>)}</View>}
+    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node}>
+      {mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()!=="preview"&&sourceField()}
+      {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
+      {mode()==="split"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onScroll={event=>movedPreview(event.offset.y)}>
+        <View>{markdownBlocks(source()).map(block=><View onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
+      </Scroll>}
+    </View>
+    {profile()==="full"&&<Text>{Array.from(source()).length}{text("markdown.characters")}</Text>}
+  </View>;
+}

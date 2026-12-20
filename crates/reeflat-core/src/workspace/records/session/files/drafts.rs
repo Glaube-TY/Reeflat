@@ -38,7 +38,146 @@ fn edit(original: &[u8], v: &Value) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&original[position..]);
     Ok(bytes)
 }
+fn dialog_file_state(token: &str, module: &str) -> bool {
+    #[derive(Serialize)]
+    struct State<'a> {
+        module: &'a str,
+        fingerprint: &'a str,
+    }
+    if token.len() > 1024 {
+        return false;
+    }
+    let Ok(value) = wire::decode_value(token.as_bytes()) else {
+        return false;
+    };
+    let fingerprint = string(&value, "fingerprint");
+    value["module"] == module
+        && valid_digest(fingerprint)
+        && serde_json::to_string(&State {
+            module,
+            fingerprint,
+        })
+        .is_ok_and(|expected| token == expected)
+}
 impl Session<'_> {
+    pub(in crate::workspace) fn dialog_source(&self, source: &Value) -> Result<String> {
+        self.check(false)?;
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let control = self.file_version(
+            &stores,
+            string(source, "fileId"),
+            Some(number(source, "revision")),
+        )?;
+        require(control.size <= 1 << 20 && !control.content_deleted, LIMIT)?;
+        let bytes = control.bytes(&stores)?;
+        let start = source["offset"].as_u64().unwrap_or_default() as usize;
+        let slice = bytes.get(start..).ok_or(ARG)?;
+        let result = std::str::from_utf8(slice).map_err(|_| ARG)?.to_owned();
+        self.check(false)?;
+        Ok(result)
+    }
+    pub(in crate::workspace) fn prepare_dialog_upload(
+        &self,
+        input: &Value,
+        source: &Value,
+        verify: impl FnOnce(&Connection) -> Result<String>,
+        current: impl Fn() -> bool,
+    ) -> Result<Value> {
+        self.check(false)?;
+        self.check(true)?;
+        require(current(), DENY)?;
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let tx = stores.db[3].unchecked_transaction()?;
+        let text = verify(&tx)?;
+        let file = string(input, "fileId");
+        let request = string(input, "requestId");
+        let expected = number(input, "expectedRevision");
+        require(
+            file == string(source, "fileId") && expected == number(source, "revision"),
+            CONFLICT,
+        )?;
+        require(
+            is_id(request)
+                && input.get("expectedState").is_none_or(|state| {
+                    state
+                        .as_str()
+                        .is_some_and(|token| dialog_file_state(token, &self.module))
+                })
+                && input.get("fileExtension").is_none_or(Value::is_string)
+                && input.get("mime").is_none_or(Value::is_string),
+            ARG,
+        )?;
+        require(
+            self.fence(&stores, request)?.is_none()
+                && self.committed(&stores, request)?.is_none()
+                && self.draft(&stores, request, false)?.is_none()
+                && self.draft(&stores, request, true)?.is_none(),
+            CONFLICT,
+        )?;
+        let mut control = self.file_version(&stores, file, Some(expected))?;
+        require(control.size <= 1 << 20 && !control.content_deleted, LIMIT)?;
+        let original = control.bytes(&stores)?;
+        let offset = source["offset"].as_u64().unwrap_or_default() as usize;
+        let prefix = original.get(..offset).ok_or(CONFLICT)?;
+        let mut bytes = if let Some(edits) = input.get("prefixEdits") {
+            if edits.as_array().is_some_and(Vec::is_empty) {
+                prefix.to_vec()
+            } else {
+                edit(prefix, &json!({"edits":edits}))?
+            }
+        } else {
+            prefix.to_vec()
+        };
+        bytes.extend_from_slice(text.as_bytes());
+        require(bytes.len() <= 1 << 20, LIMIT)?;
+        control.request = request.into();
+        control.version = id()?;
+        control.object = id()?;
+        control.expected_revision = expected;
+        control.expected_state = input["expectedState"].as_str().map(str::to_owned);
+        control.mime = input["mime"].as_str().map(str::to_owned);
+        control.extension = input["fileExtension"].as_str().unwrap_or("txt").into();
+        control.size = bytes.len();
+        control.content_hash = digest(&bytes);
+        control.verify()?;
+        let revision = i64::from(!bytes.is_empty());
+        require(tx.query_row("SELECT count(*)<4096 AND coalesce(sum(total_bytes),0)+?<=41943040 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_file_uploads",
+            params![control.size,self.installation,self.module],|row| row.get(0))?,LIMIT)?;
+        require(
+            tx.execute(
+                "INSERT INTO plugin_file_uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    request,
+                    self.installation,
+                    self.module,
+                    file,
+                    control.version,
+                    control.object,
+                    expected,
+                    control.size,
+                    revision,
+                    control.size,
+                    control.content_hash,
+                    control.extension,
+                    control.relative_path,
+                    control.mime,
+                    control.expected_state,
+                    bytes,
+                    now()
+                ],
+            )? == 1,
+            CONFLICT,
+        )?;
+        self.check(true)?;
+        require(current(), DENY)?;
+        tx.commit().map_err(|_| UNKNOWN)?;
+        require(current(), UNKNOWN)?;
+        let mut result = progress(&control, revision, control.size);
+        result["contentHash"] = json!(control.content_hash);
+        Ok(result)
+    }
     pub(super) fn draft(&self, s: &Stores, request: &str, upload: bool) -> Result<Option<Draft>> {
         let sql = if upload {
             "SELECT file_id,version_id,object_id,expected_revision,total_bytes,revision,content_hash,file_extension,logical_path,mime,expected_state,body,0 FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=?"
