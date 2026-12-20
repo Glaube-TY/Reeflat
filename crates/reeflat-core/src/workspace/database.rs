@@ -168,7 +168,7 @@ pub(super) fn initialize(path: &Path, g: &Generation, welcome: bool) -> Result<(
     bind(&runtime, g, "runtime")?;
     Pin::new(&dir)?.sync()
 }
-fn reserve(db: &Connection, key: &str, kind: &str) -> Result<()> {
+pub(super) fn reserve(db: &Connection, key: &str, kind: &str) -> Result<()> {
     db.execute(
         "INSERT INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",
         [key, kind],

@@ -592,6 +592,14 @@ impl Host {
                 view["available"] = json!(active)
             }
             let mut item = json!({"key":k,"kind":kind,"context":self.context,"installationId":r["installationId"],"revision":r["revision"],"format":1,"name":m["name"],"version":m["version"],"minAppVersion":m["minAppVersion"],"storedDataSchemaVersion":number(m,"dataSchemaVersion"),"installed":r["installed"],"enabled":r["enabled"],"bundled":r["source"]=="bundled","trustedBuiltin":r["source"]=="bundled","registered":active,"available":active,"views":views,"appearance":m["appearance"],"maxInstances":m["maxInstances"],"configurable":!array(m,"configuration").is_empty()});
+            if active && m.get("searchSources").is_some() {
+                let binding = self.binding(&k)?;
+                let mut sources = vec![];
+                for source in array(m, "searchSources") {
+                    sources.push(self.search_preference(&binding, source, None, None)?);
+                }
+                item["searchSources"] = json!(sources);
+            }
             for field in [
                 "appIcon",
                 "description",
@@ -832,7 +840,11 @@ impl Host {
             "platform.plugins.compatibility" => {
                 require(shape(v, "", "minAppVersion"), INVALID)?;
                 if v["minAppVersion"].is_null() {
-                    Ok(json!({"appVersion":APP_VERSION,"builtins":[]}))
+                    let builtins=self.builtins.values().map(|package|{
+                        let m=&package.manifest;
+                        json!({"key":m["key"],"kind":if m["runtime"]=="static"{"theme"}else{"plugin"},"name":m["name"],"format":m["format"],"version":m["version"],"minAppVersion":m["minAppVersion"],"issue":compatible(m).err().map_or("",|e|e.0)})
+                    }).collect::<Vec<_>>();
+                    Ok(json!({"appVersion":APP_VERSION,"builtins":builtins}))
                 } else {
                     require(v["minAppVersion"].is_string(), INVALID)?;
                     Ok(

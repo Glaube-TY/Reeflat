@@ -377,7 +377,7 @@ impl Services<'_> {
         Ok(json!({"value":value,"state":stamp}))
     }
 }
-fn workbench_state(g: &Generation, state: &Connection) -> Result<String> {
+pub(super) fn workbench_state(g: &Generation, state: &Connection) -> Result<String> {
     let (epoch, revision): (String, i64) = state.query_row(
         "SELECT context_epoch,revision FROM domain_query_states WHERE domain_key='platform'",
         [],

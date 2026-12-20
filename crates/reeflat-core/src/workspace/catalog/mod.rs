@@ -12,7 +12,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Instant;
+mod builtins;
 mod package;
+pub use builtins::builtin_packages;
 pub use package::Package;
 use package::*;
 mod accounts;
@@ -29,7 +31,9 @@ pub use dialog_state::RecoveredDialog;
 mod dialogs;
 mod lifecycle;
 mod notifications;
+mod search;
 mod views;
+mod workbench;
 pub use bridge::{exchange, suspend};
 mod capabilities;
 #[cfg(test)]
@@ -132,6 +136,7 @@ pub struct Options {
     pub force_safe: bool,
 }
 pub struct Host {
+    search_key: ring::hmac::Key,
     root: Arc<Root>,
     device: String,
     space: String,
@@ -284,7 +289,10 @@ impl Host {
         directory.update_gate = Some(Arc::new(root.gate.clone()));
         let accounts = accounts::Accounts::new(&root, &options, transport);
         let context = id()?;
+        let mut search_secret = [0; 32];
+        getrandom::fill(&mut search_secret).map_err(|_| UNAVAILABLE)?;
         let host = Arc::new(Self {
+            search_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &search_secret),
             accounts,
             root,
             device,
@@ -391,6 +399,20 @@ impl Host {
             let external = name.starts_with("platform.")
                 && !name.starts_with("platform.events.")
                 && !name.starts_with("platform.account.");
+            let browser_workbench = self.options.backend == "docker"
+                && (workbench::handles(&name)
+                    || matches!(
+                        name.as_str(),
+                        "platform.workspaces.forget"
+                            | "platform.workspaces.outcome"
+                            | "platform.plugins.compatibility"
+                            | "platform.plugins.list"
+                            | "platform.plugins.resources.read"
+                            | "platform.views.open"
+                            | "platform.views.close"
+                            | "platform.views.resource"
+                            | "platform.views.describe"
+                    ));
             let browser_center = self.options.backend == "docker"
                 && name.starts_with("platform.notifications.")
                 && !name.ends_with(".configure");
@@ -398,6 +420,10 @@ impl Host {
                 available: Some(Arc::new(move |ctx| {
                     !external
                         || ctx.transport.is_empty()
+                        || browser_workbench
+                            && ctx.browser_session
+                            && ctx.session().is_none()
+                            && ctx.view_client.is_some()
                         || browser_center && ctx.browser_session && ctx.session().is_none()
                 })),
                 watchable: v["watchable"] == true,
@@ -478,6 +504,16 @@ impl Host {
         Ok(())
     }
     fn route(self: &Arc<Self>, ctx: &Context, op: &str, bytes: &[u8]) -> Result<CallEffect> {
+        if op.starts_with("platform.search.") {
+            return self
+                .search(ctx, op, bytes)
+                .map(|value| CallEffect::result(&value));
+        }
+        if workbench::handles(op) {
+            return self
+                .workbench(ctx, op, bytes)
+                .map(|value| CallEffect::result(&value));
+        }
         if let Some(action) = op.strip_prefix("platform.dialogs.") {
             require(bytes.len() <= 190000, INVALID)?;
             return self.dialog_transport(ctx, action, &argument(bytes)?);

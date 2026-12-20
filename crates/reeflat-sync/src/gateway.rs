@@ -244,7 +244,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     let client_key = field(crate::clients::HEADER);
     if client_path {
         if !browser
-            || !mobile
+            || !mobile && field("x-reeflat-view-mode") != "desktop"
             || parts.uri.query().is_some()
             || !matches!(to_bytes(body,0).await,Ok(bytes) if bytes.is_empty())
         {
@@ -353,7 +353,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     ctx.browser_session = browser && matches!(path, "/api/broker" | "/api/events");
     let mut active = None;
     if !client_key.is_empty() {
-        if !browser || !mobile || path != "/api/broker" {
+        if !browser || path != "/api/broker" {
             return reject(403);
         }
         let Some(id) = server.bind_client(bearer, client_key) else {
@@ -365,6 +365,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             id.clone(),
         ));
         ctx.view_client = Some(id);
+        ctx.browser_desktop = !mobile;
     }
     let scope = path.strip_prefix("/mcp/plugins/").unwrap_or_default();
     let Ok(scope) = percent_encoding::percent_decode_str(scope).decode_utf8() else {

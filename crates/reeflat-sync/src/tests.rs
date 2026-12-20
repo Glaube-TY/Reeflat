@@ -129,6 +129,54 @@ async fn same_principal_distinct_entries_and_revocation() {
         403
     );
     let lease = run(client("POST", token, "", "mobile")).await.unwrap();
+    let desktop = |method: &str, key: &str| {
+        let mut request = client(method, token, key, "desktop");
+        request
+            .headers_mut()
+            .insert("x-reeflat-view-mode", "desktop".parse().unwrap());
+        request
+    };
+    let acquire = || run(desktop("POST", ""));
+    let first = acquire().await.unwrap();
+    let second = acquire().await.unwrap();
+    assert_eq!(first.status(), 204);
+    let first = first.headers()["x-reeflat-view-client"].to_str().unwrap();
+    let second = second.headers()["x-reeflat-view-client"].to_str().unwrap();
+    assert_ne!(first, second);
+    let desktop_call = |key: &str, operation: &str| {
+        run(Request::post("/api/broker")
+            .header("host", "localhost")
+            .header("user-agent", "desktop")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-reeflat-view-client", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"format":1,"id":"tab","operationId":operation,"input":{}}).to_string(),
+            ))
+            .unwrap())
+    };
+    assert_eq!(run(desktop("DELETE", first)).await.unwrap().status(), 204);
+    assert_eq!(
+        desktop_call(first, "platform.workspaces.read")
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    for (op, allowed) in [
+        ("platform.workspaces.read", true),
+        ("platform.local-api.read", false),
+    ] {
+        let response = desktop_call(second, op).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+        if allowed {
+            assert_eq!(body["result"]["panels"][0]["moduleKey"], "welcome");
+        }
+    }
+    assert_eq!(run(desktop("DELETE", second)).await.unwrap().status(), 204);
     assert_eq!(lease.status(), 204);
     let key = lease.headers()["x-reeflat-view-client"].to_str().unwrap();
     let broker = |token: &str| {

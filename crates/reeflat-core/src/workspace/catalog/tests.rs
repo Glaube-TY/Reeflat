@@ -1152,3 +1152,356 @@ fn native_directory_matches_controls() -> Result<()> {
     host.close();
     Ok(())
 }
+
+#[test]
+fn mobile_workbench_search() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let settings = parent.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "android".into(),
+            frontend: "mobile".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let api = host.api();
+    let trust = call(&api, "platform.extensions.trust.status", json!({}));
+    call(
+        &api,
+        "platform.extensions.trust.set",
+        json!({"context":host.context(),"state":trust["state"],"value":"trusted"}),
+    );
+    let file = id()?;
+    let script = r#"reeflat.registerView('main');
+reeflat.registerEntitySource('notes');
+reeflat.registerOperation('read',async input=>{
+ const [file]=await reeflat.fileSummaries(['DOCUMENT']);
+ const item={id:file.fileId,version:file.versionId,title:'Result',field:'title'};
+ return input.entityId?{items:[item]}:input.cursor?{items:[]}:{items:[item,item],nextCursor:'page'};
+});"#
+        .replace("DOCUMENT", &file);
+    let mut package = manifest("provider", &script, &[("read", "read")]);
+    package["providedApis"] = json!([]);
+    package["views"][0]["hosts"] = json!(["desktopCanvas", "mobilePage"]);
+    package["entitySources"][0]["binding"] = json!({"kind":"files","extensions":["txt"]});
+    package["entitySources"][0]["open"] =
+        json!({"viewKey":"main","operationKey":"read","focus":true});
+    package["searchSources"] = json!([{"key":"documents","name":{"zh":"文档","en":"Documents"},"entitySourceKey":"notes","readOperation":"read","fields":["title"]}]);
+    install(&host, &package, &script, true);
+    let b = host.binding("provider")?;
+    let session = host
+        .root
+        .record_session(b.key(), &b.installation, true, true, b.as_ref())?;
+    session.execute(
+        "files.write",
+        &encode(&json!({"fileId":file,"requestId":id()?,"expectedRevision":0,"text":"example"}))?,
+    )?;
+    let list = call(&api, "platform.plugins.list", json!({"kind":"plugin"}));
+    let source = &list["items"][0]["searchSources"][0];
+    assert_eq!(source["enabled"], false);
+    let enable = json!({"pluginKey":"provider","sourceKey":"documents","state":source["state"],"enabled":true});
+    let enabled = call(&api, "platform.search.enable", enable.clone());
+    assert_eq!(enabled["enabled"], true);
+    let rejected = |op: &str, v: &Value| {
+        api.invoke(&Context::default(), op, Some(&raw(v).unwrap()))
+            .error
+            .is_some()
+    };
+    assert!(rejected("platform.search.enable", &enable));
+    let mut query = json!({"pluginKey":"provider","sourceKey":"documents","state":enabled["state"],"query":"result","locale":"en","limit":5});
+    let result = call(&api, "platform.search.query", query.clone());
+    assert_eq!(array(&result, "items").len(), 1);
+    query["cursor"] = result["nextCursor"].clone();
+    assert_eq!(
+        call(&api, "platform.search.query", query.clone())["items"],
+        json!([])
+    );
+    query["query"] = json!("other");
+    assert!(rejected("platform.search.query", &query));
+    let mut hit = json!({"pluginKey":"provider","sourceKey":"documents","state":enabled["state"],"query":"result","entityId":file,"version":result["items"][0]["version"]});
+    assert_eq!(
+        call(&api, "platform.search.resolve", hit.clone())["detail"]["entityId"],
+        file
+    );
+    hit["version"] = json!(id()?);
+    assert!(rejected("platform.search.resolve", &hit));
+    host.close();
+    Ok(())
+}
+#[test]
+fn desktop_workbench() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let settings = parent.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        builtin_packages()?,
+    )?;
+    if let Ok(path) = std::env::var("REEFLAT_CONTROL_ORACLE") {
+        let expected: BTreeMap<String, Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+        let registered = host
+            .directory
+            .bind(None, Some(Arc::new(|_| true)))
+            .discover(&Context::default())
+            .into_iter()
+            .filter(|d| expected.contains_key(&d.operation_id))
+            .map(|d| (d.operation_id.clone(), json!(d)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(expected.len(), 19);
+        assert_eq!(registered, expected);
+        println!("19 descriptors match");
+    }
+    let api = host.api();
+    let read = || call(&api, "platform.workspaces.read", json!({}));
+    let initial = read();
+    let panel = &initial["panels"][0];
+    assert_eq!(initial["workspaces"][0]["name"], "开始使用");
+    assert_eq!(panel["moduleKey"], "welcome");
+    let workspace = &panel["workspaceId"];
+    let selected = call(
+        &api,
+        "platform.workspaces.select",
+        json!({"context":host.context(),"workspaceId":workspace,"selectionState":initial["selectionState"]}),
+    );
+    assert_eq!(selected["activeWorkspaceId"], *workspace);
+    assert_eq!(read()["activeWorkspaceId"], *workspace);
+    let blocked = json!({"pluginKey":"welcome","operation":"read","offset":0});
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.workspaces.panels",
+            Some(&raw(&blocked)?)
+        )
+        .error
+        .is_some()
+    );
+    let addresses = json!({"workspaceId":workspace,"panelId":panel["panelId"]});
+    let before = call(&api, "platform.workspaces.layout.read", addresses.clone());
+    let saved = call(
+        &api,
+        "platform.workspaces.layout.write",
+        json!({"context":host.context(),"workspaceId":workspace,"panelId":panel["panelId"],"layoutState":before["layoutState"],"layout":{"x":0,"y":0,"width":0.5,"height":1,"locked":false,"zIndex":1,"viewConfigJson":"{}"}}),
+    );
+    let batch = json!({"context":host.context(),"workspaceId":workspace,"complete":true,"updates":[{"panelId":panel["panelId"],"layoutState":saved["layoutState"],"x":0.1,"y":0,"width":0.6,"height":1}]});
+    let states = call(&api, "platform.workspaces.layout.batch", batch.clone());
+    let after = call(&api, "platform.workspaces.layout.read", addresses);
+    assert_eq!(states[string(panel, "panelId")], after["layoutState"]);
+    assert_eq!(after["layout"]["width"], 0.6);
+    assert_eq!(after["layout"]["zIndex"], 1);
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.workspaces.layout.batch",
+            Some(&raw(&batch)?)
+        )
+        .error
+        .is_some()
+    );
+    let list = call(&api, "platform.plugins.list", json!({"kind":"plugin"}));
+    assert_eq!(list["items"][0]["key"], "welcome");
+    assert_eq!(
+        array(
+            &call(&api, "platform.plugins.compatibility", json!({})),
+            "builtins"
+        )
+        .len(),
+        2
+    );
+    let view = call(
+        &api,
+        "platform.views.open",
+        json!({"key":"welcome","viewKey":"main","mount":"desktop","workspaceId":panel["workspaceId"],"panelId":panel["panelId"]}),
+    );
+    let resource = call(
+        &api,
+        "platform.views.resource",
+        json!({"surfaceId":view["surfaceId"],"path":"assets/app-icon.webp","offset":1}),
+    );
+    assert_eq!(resource["offset"], 1);
+    assert_eq!(resource["mime"], "image/webp");
+    for (op, input) in [
+        (
+            "platform.views.resource",
+            json!({"surfaceId":view["surfaceId"],"path":"main.js"}),
+        ),
+        (
+            "platform.views.interact",
+            json!({"surfaceId":view["surfaceId"],"generation":view["generation"],"operationId":"system.status","input":null}),
+        ),
+    ] {
+        assert!(
+            api.invoke(&Context::default(), op, Some(&raw(&input)?))
+                .error
+                .is_some()
+        );
+    }
+    let read_home = || {
+        call(
+            &api,
+            "platform.settings.shared.read",
+            json!({"key":"mobile-home","defaultValue":null}),
+        )
+    };
+    let home = read_home();
+    let mut value = home["value"].clone();
+    assert_eq!(array(&value, "icons").len(), 9);
+    assert_eq!(array(&value, "tabs").len(), 3);
+    assert_eq!(array(&value, "cards").len(), 3);
+    for (key, bad) in [
+        ("icons", json!(["welcome/main", "welcome/main"])),
+        ("tabs", json!(["a/b", "b/c", "c/d", "d/e"])),
+        ("schema", json!(2)),
+        ("cards", json!([value["cards"][0], value["cards"][0]])),
+        (
+            "cards",
+            json!([{"id":id()?,"view":"welcome/main","size":"W"}]),
+        ),
+        (
+            "cards",
+            json!([{"id":id()?,"view":"tasks/main","size":"W","options":{"title":"x".repeat(4096)}}]),
+        ),
+    ] {
+        let mut invalid = value.clone();
+        invalid[key] = bad;
+        let input =
+            json!({"key":"mobile-home","value":invalid,"requestId":id()?,"state":home["state"]});
+        assert!(
+            api.invoke(
+                &Context::default(),
+                "platform.settings.shared.change",
+                Some(&raw(&input)?)
+            )
+            .error
+            .is_some()
+        );
+    }
+    assert_eq!(read_home(), home);
+    value["tabs"] = json!(["welcome/main"]);
+    let input = json!({"key":"mobile-home","value":value,"requestId":id()?,"state":home["state"]});
+    let changed = call(&api, "platform.settings.shared.change", input.clone());
+    assert_eq!(changed, read_home());
+    assert_eq!(
+        changed,
+        call(&api, "platform.settings.shared.change", input)
+    );
+    assert_eq!(changed["value"], value);
+    let mobile = call(&api, "platform.ui.mobile.read", json!({}));
+    let write = json!({"state":mobile["state"],"value":{"pinned":[panel["panelId"]],"slots":6,"selected":null,"shortcut":null}});
+    assert_eq!(
+        call(&api, "platform.ui.mobile.write", write.clone())["configured"],
+        true
+    );
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.ui.mobile.write",
+            Some(&raw(&write)?)
+        )
+        .error
+        .is_some()
+    );
+    let mut prefs = initial["preferences"].clone();
+    prefs["id"] = json!(id()?);
+    prefs["globalThemeKey"] = json!("kestrel-web");
+    let request = json!({"context":host.context(),"preferences":prefs,"requestId":id()?});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&api, "platform.workspaces.preferences", request.clone())["revision"],
+            1
+        );
+    }
+    assert_eq!(read()["preferences"]["globalThemeKey"], "kestrel-web");
+    let mut stale = request;
+    stale["requestId"] = json!(id()?);
+    stale["preferences"]["globalThemeKey"] = json!("reeflat-default");
+    assert_eq!(
+        api.invoke(
+            &Context::default(),
+            "platform.workspaces.preferences",
+            Some(&raw(&stale)?)
+        )
+        .error
+        .unwrap()
+        .code(),
+        "conflict"
+    );
+    assert_eq!(read()["preferences"]["globalThemeKey"], "kestrel-web");
+    let widths = call(&api, "platform.ui.sidebars.read", json!({}));
+    let resize = json!({"state":widths["state"],"key":"workspace-sidebar","width":225});
+    assert_eq!(
+        call(&api, "platform.ui.sidebars.write", resize.clone())["widths"]["workspace-sidebar"],
+        225
+    );
+    assert_eq!(
+        api.invoke(
+            &Context::default(),
+            "platform.ui.sidebars.write",
+            Some(&raw(&resize)?)
+        )
+        .error
+        .unwrap()
+        .code(),
+        "conflict"
+    );
+    let other = id()?;
+    for action in ["create", "rename", "remove"] {
+        let mut change = json!({"context":host.context(),"requestId":id()?,"action":action,"workspaceId":other,"state":read()["state"]});
+        if action != "remove" {
+            change["name"] = json!(action);
+        }
+        let result = call(&api, "platform.workspaces.change", change.clone());
+        assert_eq!(result, call(&api, "platform.workspaces.change", change));
+        assert_eq!(result["state"], read()["state"]);
+    }
+    let trust = call(&api, "platform.extensions.trust.status", json!({}));
+    call(
+        &api,
+        "platform.extensions.trust.set",
+        json!({"context":host.context(),"state":trust["state"],"value":"trusted"}),
+    );
+    let mut provider = manifest("provider", PROVIDER, &[("read", "read"), ("send", "write")]);
+    provider["operations"][0]["inputSchema"] = json!({"type":"object","properties":{"panel":{"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false}},"required":["panel"],"additionalProperties":false});
+    install(&host, &provider, PROVIDER, true);
+    let reference = id()?;
+    call(
+        &api,
+        "platform.workspaces.change",
+        json!({"context":host.context(),"requestId":id()?,"action":"createPanel","workspaceId":workspace,"panelId":reference,"moduleKey":"provider","viewKey":"main","state":read()["state"]}),
+    );
+    let listing = call(
+        &api,
+        "platform.workspaces.panels",
+        json!({"pluginKey":"provider","operation":"read","offset":0}),
+    );
+    assert_eq!(
+        listing,
+        json!({"items":[{"workspaceId":workspace,"panelId":reference,"viewKey":"main"}],"nextOffset":null})
+    );
+    assert!(
+        api.invoke(
+            &Context::default(),
+            "platform.workspaces.panels",
+            Some(&raw(&json!({"pluginKey":"provider","operation":"send"}))?)
+        )
+        .error
+        .is_some()
+    );
+    host.close();
+    Ok(())
+}

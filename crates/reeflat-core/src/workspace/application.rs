@@ -397,7 +397,7 @@ impl ApplicationSettings {
                 let encoded = encode(&value)?;
                 return Ok((value, Some(encoded)));
             }
-            let value: String = wire::decode(raw).map_err(|_| BAD)?;
+            let value: String = serde_json::from_slice(raw).map_err(|_| BAD)?;
             require(is_id(&value), BAD)?;
             Ok((value, None))
         })

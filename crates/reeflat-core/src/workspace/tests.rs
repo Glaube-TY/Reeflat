@@ -765,6 +765,12 @@ fn independent_backup_limits_and_tamper() -> Result<()> {
 fn layout_sidebar_and_application_settings() -> Result<()> {
     let (parent, key, root) = create()?;
     let settings = ApplicationSettings::open(&parent.path().join("configuration"))?;
+    let installation = settings.installation()?;
+    assert!(is_id(&installation));
+    assert_eq!(
+        ApplicationSettings::open(&parent.path().join("configuration"))?.installation()?,
+        installation
+    );
     assert_eq!(settings.language(None)?, "system");
     assert_eq!(settings.language(Some(("zh", false)))?, "zh");
     assert_eq!(settings.language(Some(("en", true)))?, "zh");

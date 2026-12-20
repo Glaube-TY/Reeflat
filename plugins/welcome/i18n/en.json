@@ -1,0 +1,6 @@
+{
+  "welcome.notes": "New note",
+  "welcome.tasks": "New task",
+  "welcome.components": "Add components",
+  "welcome.unavailable": "Could not open the component. Check Extensions."
+}

@@ -1,0 +1,50 @@
+use super::*;
+
+fn bundle(mut manifest: Value, files: &[(&str, &[u8])]) -> Result<Package> {
+    let mut encoded = json!({});
+    for &(name, bytes) in files {
+        manifest["files"][name] = json!({"size":bytes.len(),"sha256":digest(bytes)});
+        encoded[name] = json!(STANDARD.encode(bytes));
+    }
+    Package::builtin(canonical(&json!({"manifest":manifest,"files":encoded}))?.as_bytes())
+}
+
+pub fn builtin_packages() -> Result<Vec<Package>> {
+    let theme: Value = serde_json::from_str(include_str!(
+        "../../../../../themes/kestrel-web/plugin.json"
+    ))?;
+    let resources: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/theme.rs"));
+    let mut welcome = json!({"version":"1.0.0","maxInstances":null,"operations":[],"providedApis":[],"apiDependencies":[],"configuration":[],"intervals":[],"storage":null});
+    for document in [
+        include_str!("../../../../../plugins/welcome/plugin.json"),
+        include_str!("../../../../../plugins/welcome/manifest/views.json"),
+    ] {
+        welcome
+            .as_object_mut()
+            .unwrap()
+            .extend(serde_json::from_str::<serde_json::Map<String, Value>>(
+                document,
+            )?);
+    }
+    let entry = include_str!("../../../../../plugins/welcome/src/main.js").replace(
+        "import { registerView } from '@reeflat/plugin';",
+        "const { registerView } = reeflat;",
+    );
+    let files = &[
+        ("main.js", entry.as_bytes()),
+        (
+            "assets/app-icon.webp",
+            include_bytes!("../../../../../plugins/welcome/assets/app-icon.webp").as_slice(),
+        ),
+    ];
+    Ok(vec![bundle(theme, resources)?, bundle(welcome, files)?])
+}
+
+#[test]
+fn admitted_packages() {
+    let packages = builtin_packages().unwrap();
+    for package in &packages {
+        compatible(&package.manifest).unwrap();
+    }
+    assert_eq!(packages[1].manifest["views"][0]["maxInstances"], 1);
+}

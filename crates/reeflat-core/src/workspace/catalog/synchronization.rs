@@ -4,6 +4,7 @@ use super::super::sync::{
 use super::*;
 use ed25519_dalek::Signer;
 mod conflicts;
+mod mobile_home;
 pub(super) mod mode;
 mod relay;
 use mode::*;
@@ -70,6 +71,14 @@ impl Host {
                 },
                 INVALID,
             )?;
+            if key == "mobile-home" {
+                if change {
+                    self.mobile_layout(&v["value"], true)?;
+                }
+                if let Some(snapshot) = self.mobile_conflict(&v, change)? {
+                    return Ok(snapshot);
+                }
+            }
             require(v["resolution"].is_null(), CONFLICT)?;
             let request = string(&v, "requestId");
             let result = self.platform_files()?.shared_setting(
@@ -77,6 +86,9 @@ impl Host {
                 &v[if change { "value" } else { "defaultValue" }],
                 change.then_some((request, string(&v, "state"))),
             )?;
+            if key == "mobile-home" {
+                self.mobile_layout(&result["value"], false)?;
+            }
             if change
                 && result["state"] != v["state"]
                 && let Some(binding) = self
@@ -535,7 +547,8 @@ impl Host {
         if binding["role"] == "hub" {
             let server = self.authority()?.ok_or(UNAVAILABLE)?;
             let epoch = string(&binding, "epoch");
-            if self.root.pending_batches(epoch)?.is_empty() {
+            let baseline = self.root.mobile_baseline(epoch)?;
+            if baseline.is_none() && self.root.pending_batches(epoch)?.is_empty() {
                 return Ok(());
             }
             let account = self.sync_access().map_err(|_| DENIED)?;
@@ -547,6 +560,13 @@ impl Host {
                 Some(json!({"platform":1,"content":1})),
             )?;
             let welcome = server.handshake(&probe, false, true, timestamp_ms())?;
+            if let Some(request) = baseline {
+                self.root.enqueue_file(
+                    epoch,
+                    string(&welcome["maintenance"], "memberGeneration"),
+                    &request,
+                )?;
+            }
             self.root.push_pending(epoch,|window|{
                 require(account.current(),DENIED)?;
                 Ok(json!({"receipts":server.push(string(&welcome,"lease"),&sync::frames(window)?,timestamp_ms())?}))

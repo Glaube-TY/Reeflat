@@ -54,6 +54,11 @@ fn capture(
     })
 }
 impl Root {
+    pub(crate) fn mobile_baseline(&self, epoch: &str) -> Result<Option<String>> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        Ok(s.db[1].query_row("SELECT v.request_id FROM managed_files f JOIN managed_file_versions v ON f.file_id=v.file_id AND v.revision=f.revision WHERE f.module_key='platform' AND f.logical_path='settings/k-mobile-home.json' AND f.revision=1 AND f.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=f.file_id) AND NOT EXISTS(SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=v.request_id)",[epoch],|r|r.get(0)).optional()?)
+    }
     pub fn enqueue_file(&self, epoch: &str, generation: &str, request: &str) -> Result<Batch> {
         let s = self.inner.lock().unwrap();
         s.check()?;
@@ -191,6 +196,15 @@ fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     Ok(row)
 }
 pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit) -> Result<()> {
+    for change in unit.changes.iter().filter(|c| {
+        c.domain == "platform"
+            && matches!(
+                c.kind.as_str(),
+                "workspace" | "workspace-panel" | "user-preferences"
+            )
+    }) {
+        project_workbench(db, &change.kind, &change.entity_id)?;
+    }
     for change in unit.changes.iter().filter(|c| c.domain != "platform") {
         let state = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
         if state["fields"].get("reeflatCollectionSchema").is_some()
@@ -413,6 +427,97 @@ pub(super) fn verify_choice(db: &Connection, choice: &Value, u: &Unit) -> Result
     )
 }
 impl Root {
+    pub(crate) fn mobile_heads(&self) -> Result<Option<(Value, Value)>> {
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let db = &s.db[1];
+        let Some(file)=db.query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path='settings/k-mobile-home.json' AND deleted_at IS NULL",[],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
+        let state = read_entity(db, "platform", "managed-file", &file)?;
+        let conflicts = state["conflicts"].as_array().ok_or(BAD)?;
+        if conflicts.is_empty() {
+            return Ok(None);
+        }
+        let (item, _) = versions(db, &s.g.device_id, &file)?;
+        let mut heads = BTreeSet::new();
+        for conflict in conflicts {
+            let head = text(conflict, "id");
+            let record = transaction(db, head)?.ok_or(BAD)?;
+            heads.insert(head.to_string());
+            for other in record["Branches"].as_array().ok_or(BAD)? {
+                heads.insert(other.as_str().ok_or(BAD)?.to_string());
+            }
+        }
+        let read_document = |change: &Change| -> Result<Value> {
+            let blob: Blob =
+                serde_json::from_value(change.fields.get("body").ok_or(BAD)?.value.clone())?;
+            require(blob.bytes.0 <= 8192, BAD)?;
+            verify_object(&s.path, &blob)?;
+            let document: Value =
+                serde_json::from_reader(open_file(&object(&s.path, &blob.sha256)?)?.take(8193))?;
+            require(hash_valid(text(&document, "priorState")), BAD)?;
+            Ok(document["value"].clone())
+        };
+        let mut common: Option<Vec<String>> = None;
+        let mut branches = vec![];
+        let mut hashes = vec![];
+        for head in heads {
+            let record = transaction(db, &head)?.ok_or(BAD)?;
+            let unit: Unit = serde_json::from_value(record["Unit"].clone())?;
+            let Some(change) = unit.changes.iter().find(|c| {
+                c.domain == "platform" && c.kind == "managed-file" && c.entity_id == file
+            }) else {
+                continue;
+            };
+            let key = change.key();
+            let mut parents = Vec::new();
+            let mut cursor = unit
+                .transaction
+                .dependencies
+                .iter()
+                .find(|d| d.key == key)
+                .ok_or(BAD)?
+                .head
+                .clone();
+            while !cursor.is_empty() {
+                require(parents.len() < 4096 && !parents.contains(&cursor), BAD)?;
+                let record = transaction(db, &cursor)?.ok_or(BAD)?;
+                let parent: Unit = serde_json::from_value(record["Unit"].clone())?;
+                parents.push(cursor);
+                cursor = parent
+                    .transaction
+                    .dependencies
+                    .iter()
+                    .find(|d| d.key == key)
+                    .ok_or(BAD)?
+                    .head
+                    .clone();
+            }
+            if let Some(earlier) = common.as_mut() {
+                earlier.retain(|id| parents.contains(id));
+            } else {
+                common = Some(parents);
+            }
+            branches.push(json!({"head":head,"writerId":unit.transaction.writer_id,"requestId":unit.transaction.request_id,"value":read_document(change)?}));
+            hashes.push(head);
+        }
+        require(hashes.len() >= 2, BAD)?;
+        let fingerprint = digest(format!("mobile-home\0{}", hashes.join("\0")));
+        let choice = json!({"fileId":file,"conflictFingerprint":item["fingerprint"],"transactionId":item["versions"][0]["transactionId"]});
+        let prior = common.as_ref().and_then(|ids| ids.first()).ok_or(BAD)?;
+        let record = transaction(db, prior)?.ok_or(BAD)?;
+        let parent: Unit = serde_json::from_value(record["Unit"].clone())?;
+        let value = read_document(
+            parent
+                .changes
+                .iter()
+                .find(|c| c.domain == "platform" && c.kind == "managed-file" && c.entity_id == file)
+                .ok_or(BAD)?,
+        )?;
+        Ok(Some((
+            json!({"value":value,"state":fingerprint,"conflict":{"heads":hashes,"fingerprint":fingerprint,"branches":branches}}),
+            choice,
+        )))
+    }
     pub(crate) fn file_conflicts(&self, target: &Value) -> Result<Value> {
         let s = self.inner.lock().unwrap();
         s.check()?;
@@ -517,4 +622,117 @@ impl Root {
         drop(s);
         self.queue_unit(epoch, generation, request, changes, Some(choice))
     }
+}
+
+impl Stores {
+    pub(in crate::workspace) fn queue_workbench(
+        &self,
+        request: &str,
+        changed: &[(&str, String)],
+    ) -> Result<()> {
+        let Some((epoch, generation)) = self.publication()? else {
+            return Ok(());
+        };
+        let db = &self.db[1];
+        let mut changes = Vec::new();
+        for (kind, key) in changed {
+            let query = match *kind {
+                "workspace" => {
+                    "SELECT json_object('name',name,'sortOrder',sort_order,'created',created_at,'updated',updated_at,'removed',deleted_at) FROM workspaces WHERE workspace_id=?"
+                }
+                "workspace-panel" => {
+                    "SELECT json_object('workspaceId',workspace_id,'moduleKey',module_key,'viewKey',view_key,'created',created_at,'updated',updated_at,'removed',deleted_at) FROM workspace_panels WHERE panel_id=?"
+                }
+                "user-preferences" => {
+                    "SELECT json_object('revision',revision,'globalThemeKey',global_theme_key,'workspaceSidebarVisible',workspace_sidebar_visible,'panelHeadersVisible',panel_headers_visible,'created',created_at,'updated',updated_at) FROM platform_user_preferences WHERE preference_id=?"
+                }
+                _ => return Err(INVALID),
+            };
+            let body: String = db.query_row(query, [key], |r| r.get(0))?;
+            let change = row_change(
+                db,
+                kind,
+                key,
+                serde_json::from_str(&body)?,
+                (Sequence(elapsed().as_millis() as i64), 0),
+                vec![],
+            )?;
+            if !change.fields.is_empty() {
+                changes.push(change)
+            }
+        }
+        if !changes.is_empty() {
+            self.signed_batch(&epoch, &generation, request, changes, None)?;
+        }
+        Ok(())
+    }
+}
+
+fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
+    let entity = read_entity(db, "platform", kind, key)?;
+    if entity["conflicts"] != json!([]) {
+        return Ok(());
+    }
+    let row = fields(db, kind, key)?;
+    let created = row["created"].as_i64().ok_or(INVALID)?;
+    let updated = row["updated"].as_i64().ok_or(INVALID)?;
+    let removed = row["removed"].as_i64();
+    require(
+        (0..=253402300799).contains(&updated)
+            && (0..=updated).contains(&created)
+            && (row["removed"].is_null() || removed == Some(updated)),
+        INVALID,
+    )?;
+    let owner=db.query_row("SELECT entity_type_key FROM entity_ownerships WHERE entity_id=? AND owner_domain_key='platform' AND purged_at IS NULL",[key],|r|r.get::<_,String>(0)).optional()?;
+    if let Some(old) = owner {
+        require(old == kind, CONFLICT)?
+    } else {
+        database::reserve(db, key, kind)?;
+    }
+    match kind {
+        "user-preferences" => {
+            let revision = row["revision"].as_i64().ok_or(INVALID)?;
+            let theme = text(&row, "globalThemeKey");
+            let sidebar = row["workspaceSidebarVisible"].as_i64().ok_or(INVALID)?;
+            let headers = row["panelHeadersVisible"].as_i64().ok_or(INVALID)?;
+            require(
+                revision > 0
+                    && matches!(sidebar, 0 | 1)
+                    && matches!(headers, 0 | 1)
+                    && service::valid_preferences(
+                        &json!({"id":key,"revision":revision,"globalThemeKey":theme,"panelHeadersVisible":headers==1,"workspaceSidebarVisible":sidebar==1}),
+                    ),
+                INVALID,
+            )?;
+            db.execute("INSERT INTO platform_user_preferences VALUES(?,?,?,NULL,?,'user',?,?,?) ON CONFLICT(preference_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,global_theme_key=excluded.global_theme_key,workspace_sidebar_visible=excluded.workspace_sidebar_visible,panel_headers_visible=excluded.panel_headers_visible WHERE excluded.revision>=revision",params![revision,created,updated,key,theme,sidebar,headers])?;
+            return Ok(());
+        }
+        "workspace" => {
+            let name = text(&row, "name");
+            let position = row["sortOrder"].as_i64().ok_or(INVALID)?;
+            require(
+                !name.trim().is_empty()
+                    && name.len() <= 4096
+                    && (0..=wire::SAFE).contains(&position),
+                INVALID,
+            )?;
+            db.execute("INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET name=excluded.name,sort_order=excluded.sort_order,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at",params![key,name,position,created,updated,removed])?;
+        }
+        "workspace-panel" => {
+            let parent = text(&row, "workspaceId");
+            let module = text(&row, "moduleKey");
+            let view = text(&row, "viewKey");
+            require(
+                is_id(parent) && plugin_key(module) && plugin_key(view),
+                INVALID,
+            )?;
+            require(db.execute("INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,?) ON CONFLICT(panel_id) DO UPDATE SET updated_at=excluded.updated_at,deleted_at=excluded.deleted_at WHERE workspace_id=excluded.workspace_id AND module_key=excluded.module_key AND view_key=excluded.view_key",params![key,parent,module,view,created,updated,removed])?==1,CONFLICT)?;
+        }
+        _ => return Err(INVALID),
+    }
+    db.execute(
+        "UPDATE domain_query_states SET revision=revision+1 WHERE domain_key='platform'",
+        [],
+    )?;
+    Ok(())
 }

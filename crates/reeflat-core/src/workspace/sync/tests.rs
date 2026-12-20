@@ -821,7 +821,7 @@ fn managed_roundtrip() -> Result<()> {
             name,
             Some(&raw),
         );
-        require(answer.error.is_none(), BAD)?;
+        assert!(answer.error.is_none(), "{name}: {:?}", answer.error);
         Ok(serde_json::from_str(answer.value.ok_or(BAD)?.get())?)
     };
     let read = |h: &catalog::Host| {
@@ -964,6 +964,80 @@ fn managed_roundtrip() -> Result<()> {
     assert_eq!(read(&fresh)?, read(&sender)?);
     assert_eq!(c.file_conflicts(&Value::Null)?["unresolved"], 0);
     println!("FILE branch=2 decision=signed selected=remote peer=verified");
+    let home = |h: &catalog::Host| {
+        call(
+            h,
+            "platform.settings.shared.read",
+            json!({"key":"mobile-home","defaultValue":null}),
+        )
+    };
+    let baseline = a.mobile_baseline(&epoch)?.ok_or(BAD)?;
+    let batch = a.enqueue_file(
+        &epoch,
+        text(&first["maintenance"], "memberGeneration"),
+        &baseline,
+    )?;
+    let blob = &batch.units[0].changes[0].blobs[0];
+    c.store_sync_object(blob, a.sync_object(blob)?)?;
+    let receipt = hub.push(
+        text(&handshake(&a)?, "lease"),
+        &[&encode(&batch)?],
+        now() * 1000,
+    )?;
+    a.acknowledge(&epoch, &receipt[0])?;
+    assert_eq!(a.mobile_baseline(&epoch)?, None);
+    c.apply_page(
+        &epoch,
+        &hub.pull(
+            text(&handshake(&c)?, "lease"),
+            Sequence(4),
+            32,
+            now() * 1000,
+        )?,
+        &owners,
+    )?;
+    let initial = home(&sender)?;
+    println!("mobile baseline sent");
+    assert_eq!(initial, home(&fresh)?);
+    println!("mobile baseline received");
+    for (host, device, tab, expected) in [
+        (&sender, &a, "welcome/main", "accepted"),
+        (&fresh, &c, "journal/main", "conflict"),
+    ] {
+        let mut value = initial["value"].clone();
+        value["tabs"] = json!([tab]);
+        let request = id()?;
+        call(
+            host,
+            "platform.settings.shared.change",
+            json!({"key":"mobile-home","value":value,"state":initial["state"],"requestId":request}),
+        )?;
+        let session = handshake(device)?;
+        let batch = device.enqueue_file(
+            &epoch,
+            text(&session["maintenance"], "memberGeneration"),
+            &request,
+        )?;
+        let blob = &batch.units[0].changes[0].blobs[0];
+        if expected == "conflict" {
+            a.store_sync_object(blob, device.sync_object(blob)?)?;
+        }
+        let receipt = hub.push(text(&session, "lease"), &[&encode(&batch)?], now() * 1000)?;
+        assert_eq!(receipt[0]["results"][0]["state"], expected);
+    }
+    let split = home(&sender)?;
+    assert_eq!(split["value"], initial["value"]);
+    let branches = split["conflict"]["branches"].as_array().ok_or(BAD)?;
+    assert_eq!(branches.len(), 2);
+    let heads: Vec<String> = serde_json::from_value(split["conflict"]["heads"].clone())?;
+    assert!(heads[0] < heads[1]);
+    assert_eq!(
+        split["state"],
+        digest(format!("mobile-home\0{}", heads.join("\0")))
+    );
+    assert_eq!(split["state"], split["conflict"]["fingerprint"]);
+    assert_ne!(branches[0]["value"]["tabs"], branches[1]["value"]["tabs"]);
+    println!("MOBILE_HOME branches=2 signed=true sorted=true fingerprint=verified");
     sender.close();
     peer.close();
     fresh.close();
@@ -1118,5 +1192,231 @@ fn parallel_windows() -> Result<()> {
     let page = hub.pull(lease, Sequence(0), 32, ms)?;
     assert_eq!(page["entries"].as_array().unwrap().len(), 32);
     println!("PARALLEL {}", json!(hub.measurements()));
+    Ok(())
+}
+
+#[test]
+fn workbench_replication() -> Result<()> {
+    use crate::workspace::catalog::{Host, Options, builtin_packages};
+    let (dir, proof, root) = create()?;
+    let a = Arc::new(root);
+    let g = a.generation();
+    let b = Root::open(
+        &dir.path().join("replica"),
+        Intent::Join {
+            space: &g.space_id,
+            device: &id()?,
+        },
+        proof,
+    )?;
+    let settings = dir.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        a.clone(),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        builtin_packages()?,
+    )?;
+    let epoch = id()?;
+    let account = id()?;
+    let at = now() * 1000;
+    let hub = SyncHub::new(
+        a.clone(),
+        epoch.clone(),
+        account.clone(),
+        ISSUER.into(),
+        keys(),
+    )?;
+    let connect = |r: &Root| -> Result<Value> {
+        let probe = r.signed_probe(
+            &hub.server_key(),
+            Some(&epoch),
+            &ticket(r, &account, at)?,
+            Some(json!({"platform":1,"content":1})),
+        )?;
+        hub.handshake(&probe, false, true, at)
+    };
+    let first = connect(&a)?;
+    let second = connect(&b)?;
+    let binding =
+        json!({"epoch":epoch,"memberGeneration":first["maintenance"]["memberGeneration"]});
+    a.inner.lock().unwrap().db[0].execute(
+        "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+        params![
+            format!("device:{}", g.device_id),
+            canonical(&binding)?,
+            now()
+        ],
+    )?;
+    let workspace = id()?;
+    let panel = id()?;
+    for (operation, mut input) in [
+        (
+            "preferences",
+            json!({"preferences":{"id":id()?,"revision":0,"globalThemeKey":"kestrel-web","workspaceSidebarVisible":true,"panelHeadersVisible":true}}),
+        ),
+        (
+            "change",
+            json!({"action":"create","workspaceId":workspace,"name":"shared"}),
+        ),
+        (
+            "change",
+            json!({"action":"createPanel","workspaceId":workspace,"panelId":panel,"moduleKey":"welcome","viewKey":"main"}),
+        ),
+    ] {
+        input["requestId"] = json!(id()?);
+        input["context"] = json!(host.context());
+        if operation == "change" {
+            input["state"] = a.read_workbench()?["state"].clone();
+        }
+        let packet = json!({"format":1,"id":"workbench","operationId":format!("platform.workspaces.{operation}"),"input":input});
+        let response = json!(
+            host.api()
+                .handle_frame(&Default::default(), &encode(&packet)?)
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let batches = a.pending_batches(&epoch)?;
+        assert_eq!(batches.len(), 1);
+        let reply = hub.push(text(&first, "lease"), &[&batches[0]], at)?;
+        a.acknowledge(&epoch, &reply[0])?;
+    }
+    let page = hub.pull(text(&second, "lease"), Sequence(0), 16, at)?;
+    b.apply_page(
+        &epoch,
+        &page,
+        &BTreeMap::from([(
+            g.device_id.clone(),
+            a.signing_identity()?.verifying_key().to_bytes().to_vec(),
+        )]),
+    )?;
+    let result = b.read_workbench()?;
+    assert_eq!(result["preferences"]["globalThemeKey"], "kestrel-web");
+    assert_eq!(result["panels"][0]["panelId"], panel);
+    for (root, width, sidebar) in [(a.as_ref(), 0.55, 192), (&b, 0.85, 280)] {
+        let device = root.generation().device_id;
+        let widths = root.sidebar(&device, None)?;
+        root.sidebar(
+            &device,
+            Some((text(&widths, "state"), "workspace-sidebar", sidebar)),
+        )?;
+        assert_eq!(
+            root.sidebar(&device, None)?["widths"]["workspace-sidebar"],
+            sidebar
+        );
+        let state = root.panel_layout(&device, &workspace, &panel, None)?;
+        let layout = PanelLayout {
+            x: 0.,
+            y: 0.,
+            width,
+            height: 1.,
+            z_index: 0,
+            locked: false,
+            view_config_json: "{}".into(),
+        };
+        root.panel_layout(
+            &device,
+            &workspace,
+            &panel,
+            Some((&state.layout_state, &layout)),
+        )?;
+        assert!(root.pending_batches(&epoch)?.is_empty());
+    }
+    assert_ne!(
+        a.panel_layout(&g.device_id, &workspace, &panel, None)?
+            .layout,
+        b.panel_layout(&b.generation().device_id, &workspace, &panel, None)?
+            .layout
+    );
+    let b = Arc::new(b);
+    let peer = b.generation().device_id;
+    let settings = dir.path().join("second-installation");
+    std::fs::create_dir(&settings)?;
+    let second_host = Host::new(
+        b.clone(),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        builtin_packages()?,
+    )?;
+    let peer_binding =
+        json!({"epoch":epoch,"memberGeneration":second["maintenance"]["memberGeneration"]});
+    b.inner.lock().unwrap().db[0].execute(
+        "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+        params![format!("device:{peer}"), canonical(&peer_binding)?, now()],
+    )?;
+    let authors = BTreeMap::from([(
+        peer,
+        b.signing_identity()?.verifying_key().to_bytes().to_vec(),
+    )]);
+    let mut preferences = result["preferences"].clone();
+    preferences["globalThemeKey"] = json!("reeflat-default");
+    let mut cursor = serde_json::from_value(page["latestSeq"].clone())?;
+    for (operation, mut input) in [
+        ("preferences", json!({"preferences":preferences})),
+        (
+            "change",
+            json!({"action":"rename","workspaceId":workspace,"name":"revised"}),
+        ),
+        ("change", json!({"action":"remove","workspaceId":workspace})),
+    ] {
+        input["requestId"] = json!(id()?);
+        input["context"] = json!(second_host.context());
+        if operation == "change" {
+            input["state"] = b.read_workbench()?["state"].clone();
+        }
+        let packet = json!({"format":1,"id":"return","operationId":format!("platform.workspaces.{operation}"),"input":input});
+        let response = json!(
+            second_host
+                .api()
+                .handle_frame(&Default::default(), &encode(&packet)?)
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let batches = b.pending_batches(&epoch)?;
+        assert_eq!(batches.len(), 1);
+        let reply = hub.push(text(&second, "lease"), &[&batches[0]], at)?;
+        b.acknowledge(&epoch, &reply[0])?;
+        let page = hub.pull(text(&second, "lease"), cursor, 16, at)?;
+        b.apply_page(&epoch, &page, &authors)?;
+        cursor = serde_json::from_value(page["latestSeq"].clone())?;
+        let received = a.read_workbench()?;
+        assert_eq!(received["preferences"]["globalThemeKey"], "reeflat-default");
+        assert_eq!(received["preferences"]["revision"], 2);
+        assert_eq!(received["preferences"], b.read_workbench()?["preferences"]);
+        let workspaces = received["workspaces"].as_array().unwrap();
+        let found = workspaces.iter().find(|item| item["id"] == workspace);
+        match input["action"].as_str() {
+            Some("rename") => assert_eq!(found.unwrap()["name"], "revised"),
+            Some("remove") => assert!(found.is_none()),
+            _ => assert!(found.is_some()),
+        }
+        assert!(a.pending_batches(&epoch)?.is_empty());
+        println!("B to A confirmed {operation} {}", input["action"]);
+    }
+    assert_eq!(
+        a.sidebar(&g.device_id, None)?["widths"]["workspace-sidebar"],
+        192
+    );
+    assert_eq!(
+        b.sidebar(&b.generation().device_id, None)?["widths"]["workspace-sidebar"],
+        280
+    );
+    println!(
+        "A to B kestrel-web, B to A reeflat-default. Local widths 0.55 and 0.85, sidebars 192 and 280"
+    );
+    second_host.close();
+    host.close();
     Ok(())
 }

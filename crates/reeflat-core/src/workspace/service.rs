@@ -23,7 +23,7 @@ pub(super) fn device_key(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
-fn valid_change(v: &Value, request: &str) -> bool {
+pub(super) fn valid_change(v: &Value, request: &str) -> bool {
     let string = |key: &str| v[key].as_str().unwrap_or("");
     let workspace = string("workspaceId");
     let name = string("name");

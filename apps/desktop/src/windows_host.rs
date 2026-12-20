@@ -644,7 +644,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let host = Host::with_account(
         root,
         options,
-        vec![],
+        reeflat_core::workspace::catalog::builtin_packages().map_err(|e| e.0)?,
         Some(Arc::new(AccountHttp::default())),
     )
     .map_err(|e| e.0)?;

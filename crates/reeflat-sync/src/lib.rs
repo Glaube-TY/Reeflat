@@ -50,7 +50,7 @@ pub fn platform_host(
             platform,
             force_safe: false,
         },
-        vec![],
+        reeflat_core::workspace::catalog::builtin_packages()?,
         Some(Arc::new(AccountHttp::default())),
     )
 }

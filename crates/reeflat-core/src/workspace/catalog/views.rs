@@ -148,16 +148,19 @@ impl Host {
         )?;
         require(
             (mount != "desktop")
-                == (ctx.view_client.is_some()
+                == (ctx.view_client.is_some() && !ctx.browser_desktop
                     || matches!(self.options.frontend.as_str(), "mobile" | "android")),
             DENIED,
         )?;
         let b = self.binding(key)?;
-        let declaration = array(&b.package.manifest, "views")
+        let mut declaration = array(&b.package.manifest, "views")
             .iter()
             .find(|d| d["key"] == v["viewKey"] && array(d, "hosts").iter().any(|h| h == host))
             .ok_or(DENIED)?
             .clone();
+        if b.builtin && key == "welcome" && declaration["key"] == "main" {
+            declaration["resources"] = json!([b.package.manifest["appIcon"]]);
+        }
         require(
             self.environment(EnvironmentSupport::decode(&declaration["environments"]).as_ref()),
             UNAVAILABLE,
@@ -192,7 +195,10 @@ impl Host {
                         .mounted
                         .values()
                         .filter(|s| {
-                            s.binding.key() == key
+                            s.client == ctx.view_client
+                                && (mount != "desktop"
+                                    || s.description["workspaceId"] == v["workspaceId"])
+                                && s.binding.key() == key
                                 && (!owner || s.declaration["key"] == declaration["key"])
                         })
                         .count()
