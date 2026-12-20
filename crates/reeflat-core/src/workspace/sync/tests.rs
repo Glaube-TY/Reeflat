@@ -1,4 +1,5 @@
 use super::*;
+mod maintenance;
 #[test]
 fn limits() {
     assert_eq!(capabilities()["bytes"], 1048641)
@@ -1245,8 +1246,7 @@ fn workbench_replication() -> Result<()> {
     };
     let first = connect(&a)?;
     let second = connect(&b)?;
-    let binding =
-        json!({"epoch":epoch,"memberGeneration":first["maintenance"]["memberGeneration"]});
+    let binding = json!({"role":"hub","epoch":epoch,"memberGeneration":first["maintenance"]["memberGeneration"]});
     a.inner.lock().unwrap().db[0].execute(
         "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
         params![
@@ -1284,7 +1284,7 @@ fn workbench_replication() -> Result<()> {
         assert_eq!(response["ok"], true, "{response}");
         let batches = a.pending_batches(&epoch)?;
         assert_eq!(batches.len(), 1);
-        let reply = hub.push(text(&first, "lease"), &[&batches[0]], at)?;
+        let reply = hub.push(text(&first, "lease"), &[&batches[0]], now() * 1000)?;
         a.acknowledge(&epoch, &reply[0])?;
     }
     let page = hub.pull(text(&second, "lease"), Sequence(0), 16, at)?;
@@ -1351,11 +1351,17 @@ fn workbench_replication() -> Result<()> {
         },
         builtin_packages()?,
     )?;
-    let peer_binding =
-        json!({"epoch":epoch,"memberGeneration":second["maintenance"]["memberGeneration"]});
+    let peer_binding = json!({"role":"client","serverKey":hub.server_key(),"epoch":epoch,"memberGeneration":second["maintenance"]["memberGeneration"]});
     b.inner.lock().unwrap().db[0].execute(
         "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
         params![format!("device:{peer}"), canonical(&peer_binding)?, now()],
+    )?;
+    b.accept_seal(
+        &epoch,
+        &hub.server_key(),
+        &second["maintenance"],
+        &Value::Null,
+        false,
     )?;
     let authors = BTreeMap::from([(
         peer,
@@ -1386,7 +1392,7 @@ fn workbench_replication() -> Result<()> {
         assert_eq!(response["ok"], true, "{response}");
         let batches = b.pending_batches(&epoch)?;
         assert_eq!(batches.len(), 1);
-        let reply = hub.push(text(&second, "lease"), &[&batches[0]], at)?;
+        let reply = hub.push(text(&second, "lease"), &[&batches[0]], now() * 1000)?;
         b.acknowledge(&epoch, &reply[0])?;
         let page = hub.pull(text(&second, "lease"), cursor, 16, at)?;
         b.apply_page(&epoch, &page, &authors)?;

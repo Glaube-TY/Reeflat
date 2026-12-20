@@ -135,6 +135,14 @@ pub struct Options {
     pub platform: Option<Arc<dyn Platform>>,
     pub force_safe: bool,
 }
+#[derive(PartialEq)]
+struct DifferenceExport {
+    key: String,
+    epoch: String,
+    generation: String,
+    identity: Identity,
+    size: u64,
+}
 pub struct Host {
     search_key: ring::hmac::Key,
     root: Arc<Root>,
@@ -143,6 +151,7 @@ pub struct Host {
     context: String,
     startup: Mutex<sync::Startup>,
     authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
+    difference_export: Mutex<Option<DifferenceExport>>,
     options: Options,
     accounts: accounts::Accounts,
     directory: Directory,
@@ -309,6 +318,7 @@ impl Host {
             trusted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
+            difference_export: Mutex::default(),
             safety: Mutex::new(safety),
             hub: Mutex::default(),
             wake: Condvar::new(),
@@ -401,6 +411,7 @@ impl Host {
                 && !name.starts_with("platform.account.");
             let browser_workbench = self.options.backend == "docker"
                 && (workbench::handles(&name)
+                    || synchronization::maintenance_operation(&name)
                     || matches!(
                         name.as_str(),
                         "platform.workspaces.forget"

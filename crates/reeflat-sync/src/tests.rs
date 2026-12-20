@@ -144,6 +144,11 @@ async fn same_principal_distinct_entries_and_revocation() {
     let second = second.headers()["x-reeflat-view-client"].to_str().unwrap();
     assert_ne!(first, second);
     let desktop_call = |key: &str, operation: &str| {
+        let input = if operation == "platform.sync.maintenance.read" {
+            json!({"context":host.context()})
+        } else {
+            json!({})
+        };
         run(Request::post("/api/broker")
             .header("host", "localhost")
             .header("user-agent", "desktop")
@@ -151,7 +156,7 @@ async fn same_principal_distinct_entries_and_revocation() {
             .header("x-reeflat-view-client", key)
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"format":1,"id":"tab","operationId":operation,"input":{}}).to_string(),
+                json!({"format":1,"id":"tab","operationId":operation,"input":input}).to_string(),
             ))
             .unwrap())
     };
@@ -174,6 +179,18 @@ async fn same_principal_distinct_entries_and_revocation() {
         assert_eq!(body["ok"], allowed, "{body}");
         if allowed {
             assert_eq!(body["result"]["panels"][0]["moduleKey"], "welcome");
+        }
+    }
+    for (key, allowed) in [(second, true), ("", false)] {
+        let response = desktop_call(key, "platform.sync.maintenance.read")
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+        if allowed {
+            assert_eq!(body["result"]["role"], "none");
         }
     }
     assert_eq!(run(desktop("DELETE", second)).await.unwrap().status(), 204);

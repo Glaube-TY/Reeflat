@@ -1,166 +1,188 @@
 use super::*;
+impl DifferenceExport {
+    fn capture(s: &Stores, key: &str, epoch: &str, file: &File) -> Result<Self> {
+        Ok(Self {
+            key: key.into(),
+            epoch: epoch.into(),
+            generation: s.g.generation.clone(),
+            identity: identity(file)?,
+            size: file.metadata()?.len(),
+        })
+    }
+}
 impl Host {
-    fn difference(&self, op: &str, v: &Value) -> Result<Value> {
-        let key = if op == "export" {
-            id()?
+    fn may_manage(&self, b: &Value) -> bool {
+        b["role"] == "hub"
+            && (string(b, "issuer").is_empty()
+                || self.authority().is_ok_and(|authority| {
+                    authority.is_some_and(|server| server.server_key() == b["serverKey"])
+                }))
+    }
+    fn difference_source(&self, key: &str) -> Result<File> {
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let b = s.sync_binding()?;
+        let file = s.difference_file(key)?;
+        let token = DifferenceExport::capture(&s, key, string(&b, "epoch"), &file)?;
+        require(
+            !self.closed.load(Ordering::Acquire)
+                && !s.offline
+                && b["role"] == "client"
+                && self.difference_export.lock().unwrap().as_ref() == Some(&token),
+            DENIED,
+        )?;
+        Ok(file)
+    }
+    pub fn save_difference(
+        &self,
+        key: &str,
+        target: &Path,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        use std::io::Write;
+        let mut source = self.difference_source(key)?;
+        let size = source.metadata()?.len();
+        let folder = target.parent().ok_or(INVALID)?;
+        let pin = Pin::new(folder)?;
+        let previous = if present(target)? {
+            Some(file_id(target)?)
         } else {
-            string(v, "id").into()
+            None
         };
-        require(is_id(&key), INVALID)?;
-        let name = format!("sync-difference:{key}");
-        let old = self.setting(&name)?;
-        let mut bytes = if let Some(blob) = &old {
-            STANDARD.decode(string(blob, "chunk")).map_err(|_| BAD)?
-        } else {
-            vec![]
-        };
-        let offset = usize::try_from(number(v, "offset")).map_err(|_| INVALID)?;
-        match op {
-            "export" => {
-                let s = self.root.inner.lock().unwrap();
-                s.check()?;
-                let mut stmt = s.db[1].prepare(
-                    "SELECT body FROM sync_outbox WHERE status<>'terminal' ORDER BY local_order",
-                )?;
-                for row in stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-                    bytes.extend(row?);
-                    bytes.push(b'\n');
-                    require(bytes.len() <= 16 << 20, LARGE)?
-                }
-            }
-            "upload" => {
-                require(bytes.len() == offset, CONFLICT)?;
-                bytes.extend(STANDARD.decode(string(v, "chunk")).map_err(|_| INVALID)?);
-                require(bytes.len() <= 16 << 20, LARGE)?
-            }
-            "read" => {
-                require(old.is_some() && offset <= bytes.len(), MISSING)?;
-                let end = bytes.len().min(offset + 8192);
-                return Ok(
-                    json!({"id":key,"offset":offset,"chunk":STANDARD.encode(&bytes[offset..end]),"nextOffset":(end<bytes.len()).then_some(end)}),
-                );
-            }
-            "import" => {
+        require(previous != Some(identity(&source)?), CONFLICT)?;
+        let staged = folder.join(format!(".{}.part", id()?));
+        let mut output = File::create_new(&staged)?;
+        let token = identity(&output)?;
+        let result = (|| -> Result<()> {
+            let mut offset = 0;
+            let mut block = [0; 8192];
+            while offset < size {
                 require(
-                    old.is_some()
-                        && self.setting("sync-maintenance")?.is_some_and(|p| {
-                            p["decisionId"] == v["decisionId"] && p["stage"] == "sealed"
-                        }),
-                    CONFLICT,
+                    !self.closed.load(Ordering::Acquire) && progress(offset, size),
+                    DENIED,
                 )?;
-                let binding = self.setting(BINDING)?.ok_or(DENIED)?;
-                let epoch = string(&binding, "epoch");
-                let mut s = self.root.inner.lock().unwrap();
-                s.check()?;
-                let [core, state, _, _] = &mut s.db;
-                let tx = state.transaction()?;
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    let batch: sync::Batch = serde_json::from_slice(line)?;
-                    require(
-                        batch.epoch == epoch
-                            && !batch.units.is_empty()
-                            && line.len() <= sync::MAX_BATCH,
-                        INVALID,
-                    )?;
-                    for unit in &batch.units {
-                        let writer = &unit.transaction.writer_id;
-                        let raw: String = core.query_row(
-                            "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
-                            params![format!("sync-v1-members:{epoch}"), writer],
-                            |r| r.get(0),
-                        )?;
-                        let m: Value = serde_json::from_str(&raw)?;
-                        require(
-                            m["revoked"] == false
-                                && m["generation"] == unit.transaction.member_generation,
-                            DENIED,
-                        )?;
-                        unit.verify(
-                            &self.space,
-                            epoch,
-                            &B64.decode(string(&m, "publicKey")).map_err(|_| BAD)?,
-                        )?;
-                    }
-                    tx.execute("INSERT OR IGNORE INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(0,?,'difference',?,?)",params![format!("sealed:{epoch}"),batch.request_id,line])?;
-                }
-                tx.commit()?;
+                let n = (size - offset).min(8192) as usize;
+                source.read_exact(&mut block[..n])?;
+                output.write_all(&block[..n])?;
+                offset += n as u64;
             }
-            _ => return Err(INVALID),
+            output.sync_all()?;
+            drop(output);
+            self.difference_source(key)?;
+            pin.verify()?;
+            require(
+                file_id(&staged)? == token
+                    && previous
+                        == if present(target)? {
+                            Some(file_id(target)?)
+                        } else {
+                            None
+                        }
+                    && progress(size, size),
+                CHANGED,
+            )?;
+            fs::rename(&staged, target)?;
+            Ok(())
+        })();
+        if result.is_err() && file_id(&staged).is_ok_and(|p| p == token) {
+            let _ = fs::remove_file(staged);
         }
-        if op != "import" {
-            self.save(
-                &name,
-                old.as_ref(),
-                &json!({"chunk":STANDARD.encode(&bytes)}),
-            )?
+        result
+    }
+    pub fn upload_difference(
+        &self,
+        path: &Path,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Value> {
+        let mut source = open_file(path)?;
+        let b = self.setting(BINDING)?.ok_or(DENIED)?;
+        require(self.may_manage(&b), DENIED)?;
+        let generation = self.root.generation();
+        let size = source.metadata()?.len();
+        require((1..=256 << 20).contains(&size), INVALID)?;
+        let mut offset = 0;
+        let mut key = String::new();
+        let mut block = [0; 8192];
+        while offset < size {
+            require(
+                !self.closed.load(Ordering::Acquire) && progress(offset, size),
+                DENIED,
+            )?;
+            let n = (size - offset).min(8192) as usize;
+            source.read_exact(&mut block[..n])?;
+            let s = self.root.inner.lock().unwrap();
+            require(s.g == generation, CHANGED)?;
+            let reply = s.upload_difference(string(&b, "epoch"), &key, offset, &block[..n])?;
+            if key.is_empty() {
+                key = string(&reply, "id").to_owned();
+            }
+            offset += n as u64;
+            require(reply["id"] == key && reply["offset"] == offset, CONFLICT)?;
         }
-        Ok(
-            json!({"id":key,"deviceId":self.device,"count":bytes.split(|b|*b==b'\n').filter(|l|!l.is_empty()).count(),"hash":digest(bytes)}),
-        )
+        require(
+            progress(size, size)
+                && file_id(path)? == identity(&source)?
+                && source.metadata()?.len() == size
+                && self.may_manage(&b),
+            CONFLICT,
+        )?;
+        Ok(json!({"id":key,"size":size}))
     }
     pub(super) fn maintenance(&self, kind: &str, v: &Value) -> Result<Value> {
         let op = string(v, "action");
-        require((kind == "read") == op.is_empty(), INVALID)?;
-        if kind == "read" && v.get("id").is_some() {
-            return self.difference("read", v);
-        }
-        let binding = self.setting(BINDING)?.unwrap_or_default();
-        let epoch = string(&binding, "epoch");
-        let hub = binding["role"] == "hub";
-        let key = "sync-maintenance";
-        let previous = self.setting(key)?;
-        let mut result = previous
-            .clone()
-            .unwrap_or(json!({"stage":"active","decisionId":"","sealSeq":"0","sealHash":""}));
-        let review = self.mode("mode-review", v)?;
-        if kind == "change" {
-            require(!binding.is_null() && (hub || op == "export"), DENIED)?;
-            match op {
-                "export" | "import" | "upload" => return self.difference(op, v),
-                "seal" => {
-                    require(
-                        result["stage"] == "active" && review["unknown"] == 0,
-                        CONFLICT,
-                    )?;
-                    let seq = Sequence(self.root.watermark(epoch)?.0);
-                    result = json!({"stage":"sealed","decisionId":id()?,"sealSeq":seq,"sealHash":digest(encode(&(epoch,seq,&review))?)})
-                }
-                "retire" | "activate" => {
-                    require(
-                        result["decisionId"] == v["decisionId"] && result["stage"] == "sealed",
-                        CONFLICT,
-                    )?;
-                    if op == "retire" {
-                        self.members("devices.revoke", v, &binding)?;
-                    } else {
-                        require(
-                            review["pending"] == 0
-                                && review["unknown"] == 0
-                                && review["conflicts"] == 0
-                                && review["drafts"] == 0,
-                            CONFLICT,
-                        )?;
-                        result["stage"] = json!("active")
-                    }
-                }
-                _ => return Err(INVALID),
-            }
-            self.save(key, previous.as_ref(), &result)?
-        }
-        for key in ["pending", "unknown", "conflicts", "drafts"] {
-            result[key] = review[key].clone()
-        }
-        result["members"] = if hub {
-            self.members("devices.members", v, &binding)?
-        } else {
-            json!([])
+        require(
+            shape(v, "context", "action decisionId deviceId id offset chunk")
+                && matches!(
+                    (kind, op),
+                    ("read", "")
+                        | (
+                            "change",
+                            "export" | "upload" | "import" | "seal" | "activate" | "retire"
+                        )
+                ),
+            INVALID,
+        )?;
+        let key = string(v, "id");
+        let offset = match v.get("offset") {
+            Some(n) => n.as_u64().ok_or(INVALID)?,
+            None => 0,
         };
-        result["imports"] = json!([]);
-        result["protocol"] = json!(1);
-        result["epoch"] = json!(epoch);
-        result["role"] = json!(binding["role"].as_str().unwrap_or("none"));
-        result["canManage"] = json!(hub);
-        Ok(result)
+        let b = self.setting(BINDING)?.unwrap_or_default();
+        let admin = self.may_manage(&b);
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        require(s.sync_binding()? == b, CONFLICT)?;
+        if kind == "read" && !key.is_empty() {
+            return s.read_difference(key, offset);
+        }
+        if kind == "change" {
+            require(!s.offline && !self.closed.load(Ordering::Acquire), DENIED)?;
+            let epoch = string(&b, "epoch");
+            if op == "export" {
+                let reply = s.export_difference(epoch)?;
+                let key = string(&reply, "id");
+                let file = s.difference_file(key)?;
+                *self.difference_export.lock().unwrap() =
+                    Some(DifferenceExport::capture(&s, key, epoch, &file)?);
+                return Ok(reply);
+            }
+            require(admin, DENIED)?;
+            match op {
+                "upload" => {
+                    return s.upload_difference(
+                        epoch,
+                        key,
+                        offset,
+                        &STANDARD.decode(string(v, "chunk")).map_err(|_| INVALID)?,
+                    );
+                }
+                "import" => s.import_difference(epoch, string(v, "decisionId"), key)?,
+                _ => {
+                    s.change_maintenance(epoch, v)?;
+                }
+            }
+        }
+        s.maintenance_review(&b, admin)
     }
     pub(super) fn conflicts(&self, kind: &str, v: &Value) -> Result<Value> {
         require(v["surfaceId"].is_null(), DENIED)?;

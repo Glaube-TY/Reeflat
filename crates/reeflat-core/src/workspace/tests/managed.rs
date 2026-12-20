@@ -643,6 +643,7 @@ fn conflict_graph_and_client_choice() -> Result<()> {
             ],
         )?;
     }
+    root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{epoch}"),canonical(&json!({"protocol":1,"role":"client","epoch":epoch,"stage":"active","decisionId":id()?,"memberGeneration":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
     let choice = call(&plugin, "files.conflicts.resolve", resolve.clone())?;
     assert_eq!(choice["published"], false);
     assert_eq!(
@@ -930,11 +931,12 @@ fn managed_writes_share_transaction_with_publication() -> Result<()> {
             "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
             params![
                 format!("device:{}", s.g.device_id),
-                canonical(&json!({"role":"client","epoch":epoch,"memberGeneration":generation}))?,
+                canonical(&json!({"serverKey":digest("server"),"role":"client","epoch":epoch,"memberGeneration":generation}))?,
                 now()
             ],
         )?;
     }
+    root.accept_seal(&epoch,&digest("server"),&json!({"stage":"active","memberGeneration":generation,"decisionId":id()?,"sealHash":digest("seal"),"sealSeq":"0"}),&Value::Null,false)?;
     let plugin = session(&root)?;
     let request = json!({"typeKey":"entries","requestId":uid(302),"entityId":uid(301),"values":{"title":"x"}});
     call(&plugin, "data.create", request.clone())?;

@@ -7,10 +7,12 @@ const REVOKED: Error = Error("device_revoked");
 const MEMBERSHIP: Error = Error("membership_required");
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct Member {
-    generation: String,
-    public_key: String,
-    revoked: bool,
+pub(super) struct Member {
+    pub(super) generation: String,
+    pub(super) public_key: String,
+    pub(super) revoked: bool,
+    #[serde(default)]
+    platform: String,
 }
 pub struct SyncHub {
     pub(super) root: Arc<Root>,
@@ -28,7 +30,7 @@ pub fn renewal_due(welcome: &Value, ms: i64) -> Result<bool> {
     Ok(ms.saturating_add(12000)
         >= serde_json::from_value::<Sequence>(welcome["leaseExpiresAtMs"].clone())?.0)
 }
-fn member(db: &Connection, epoch: &str, device: &str) -> Result<Option<Member>> {
+pub(super) fn member(db: &Connection, epoch: &str, device: &str) -> Result<Option<Member>> {
     let row: Option<String> = db
         .query_row(
             "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
@@ -95,17 +97,27 @@ impl SyncHub {
         server_fingerprint(self.signing.verifying_key().as_bytes())
     }
     pub fn approve(&self, device: &str, key: &str) -> Result<String> {
-        self.admit(device, key, true)
-    }
-    fn admit(&self, device: &str, key: &str, explicit: bool) -> Result<String> {
-        require(is_id(device) && public(key)?.len() == 32, AUTH)?;
         let _order = self.writer.lock().unwrap();
         let s = self.root.inner.lock().unwrap();
         s.check()?;
-        let db = &s.db[0];
+        s.check_peer(&self.epoch, device)?;
+        self.admit(&s.db[0], device, key, true, "")
+    }
+    fn admit(
+        &self,
+        db: &Connection,
+        device: &str,
+        key: &str,
+        explicit: bool,
+        platform: &str,
+    ) -> Result<String> {
+        require(is_id(device) && public(key)?.len() == 32, AUTH)?;
         if let Some(m) = member(db, &self.epoch, device)? {
             require(m.public_key == key, AUTH)?;
             if !m.revoked {
+                if !platform.is_empty() && m.platform != platform {
+                    db.execute("UPDATE app_settings SET value_json=json_set(value_json,'$.platform',?) WHERE scope=? AND setting_key=?",params![platform,format!("sync-v1-members:{}",self.epoch),device])?;
+                }
                 return Ok(m.generation);
             }
             require(explicit, REVOKED)?
@@ -116,6 +128,7 @@ impl SyncHub {
             generation: id()?,
             public_key: key.into(),
             revoked: false,
+            platform: platform.into(),
         };
         write_member(db, &self.epoch, device, &m)?;
         Ok(m.generation)
@@ -167,6 +180,7 @@ impl SyncHub {
         )?;
         let m = member(&s.db[0], &self.epoch, text(&grant, "deviceId"))?.ok_or(DENY)?;
         require(!m.revoked && grant["generation"] == m.generation, REVOKED)?;
+        s.check_peer(&self.epoch, text(&grant, "deviceId"))?;
         Ok(grant)
     }
     pub fn handshake(&self, r: &Value, join: bool, tls: bool, ms: i64) -> Result<Value> {
@@ -215,6 +229,13 @@ impl SyncHub {
         )
         .map_err(|_| AUTH)?;
         if join {
+            let s = self.root.inner.lock().unwrap();
+            s.check()?;
+            s.check_peer(&self.epoch, device)?;
+            if let Some(m) = member(&s.db[0], &self.epoch, device)? {
+                require(!m.revoked, REVOKED)?;
+                require(m.public_key == key, AUTH)?;
+            }
             let mut nonces = self.nonces.lock().unwrap();
             nonces.retain(|_, end| *end > ms);
             require(
@@ -239,12 +260,54 @@ impl SyncHub {
             .iter()
             .filter(|(name, version)| supported[name.as_str()] == **version)
             .collect::<BTreeMap<_, _>>();
-        let generation = self.admit(device, key, false)?;
-        let (latest, floor, _) = self.root.watermark(&self.epoch)?;
+        let _order = self.writer.lock().unwrap();
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        s.check_peer(&self.epoch, device)?;
+        require(
+            s.sync_binding()?.is_null() || s.g.device_id != device,
+            REVOKED,
+        )?;
+        let core = s.db[0].unchecked_transaction()?;
+        let admitting = member(&core, &self.epoch, device)?.is_none();
+        let generation = self.admit(&core, device, key, false, text(r, "platform"))?;
+        let maintenance = s.handshake_seal(
+            &self.epoch,
+            device,
+            &generation,
+            after,
+            &r["position"],
+            admitting,
+        )?;
+        core.commit()?;
+        let (latest, floor, _) = cursor(&s.db[1], space, &self.epoch)?;
         let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"expires":expires}))?;
         Ok(
-            json!({"requiredFeatures":[SPARSE_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":1,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":{"stage":"active","sealSeq":"0","sealHash":"","decisionId":"","memberGeneration":generation}}),
+            json!({"requiredFeatures":[SPARSE_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":1,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
         )
+    }
+    pub(crate) fn local_publication(&self, ms: i64) -> Result<(String, String)> {
+        let _order = self.writer.lock().unwrap();
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let epoch = &self.epoch;
+        let binding = s.sync_binding()?;
+        require(binding["epoch"] == *epoch && binding["role"] == "hub", DENY)?;
+        let generation = s.administrator(epoch)?;
+        if s.db[1]
+            .prepare("SELECT 1 FROM hub_sync_log WHERE published=0")?
+            .exists([])?
+        {
+            flush_state(&s.g.directory(&s.path))?;
+            let tx = s.db[1].unchecked_transaction()?;
+            publish_log(&tx, epoch)?;
+            tx.commit()?;
+        }
+        let d = s.mutate_decision(epoch, "hub", |d, counts| s.seal(d, counts, ""))?;
+        require(d["stage"] == "active", PENDING)?;
+        compact(&s, epoch, ms / 1000)?;
+        let token=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":s.g.space_id,"epoch":epoch,"deviceId":s.g.device_id,"generation":generation,"domains":{"platform":1,"content":1},"expires":ms+120000}))?;
+        Ok((generation, token))
     }
     pub fn measurements(&self) -> Vec<Measurement> {
         self.metrics.lock().unwrap().clone()
@@ -331,7 +394,7 @@ impl SyncHub {
                 .take_while(|(f, _, _)| f == file)
                 .count();
             self.grant(token, ms)?;
-            let mut s = self.root.inner.lock().unwrap();
+            let s = self.root.inner.lock().unwrap();
             let lock_start = Instant::now();
             s.check()?;
             let active = member(&s.db[0], &self.epoch, device)?.ok_or(DENY)?;
@@ -341,11 +404,12 @@ impl SyncHub {
             )?;
             let g = s.g.clone();
             let path = s.path.clone();
-            let tx = s.db[1].transaction()?;
+            let tx = s.db[1].unchecked_transaction()?;
+            s.check_peer(&self.epoch, device)?;
             let mut stop = false;
             for (index, (_, batch, hash)) in remaining[..take].iter().enumerate() {
                 tx.execute_batch("SAVEPOINT sync_item")?;
-                let receipt = match commit(&tx, &path, &g.space_id, device, batch, hash) {
+                let receipt = match commit(&s, &path, &g.space_id, device, batch, hash) {
                     Ok(value) => {
                         tx.execute_batch("RELEASE sync_item")?;
                         value
@@ -377,25 +441,14 @@ impl SyncHub {
             let held = lock_start.elapsed();
             drop(s);
             let flush = Instant::now();
-            let wal = g.directory(&path).join("state.sqlite-wal");
-            let file_path = if present(&wal)? {
-                wal
-            } else {
-                g.directory(&path).join("state.sqlite")
-            };
-            ancestry(&file_path)?;
-            OpenOptions::new().write(true).open(file_path)?.sync_all()?;
+            flush_state(&g.directory(&path))?;
             let sync = flush.elapsed();
             let mut s = self.root.inner.lock().unwrap();
             let publish = Instant::now();
             s.check()?;
             require(g == s.g, CONFLICT)?;
             let tx = s.db[1].transaction()?;
-            tx.execute("UPDATE hub_sync_log SET published=1 WHERE published=0", [])?;
-            tx.execute(
-                "UPDATE sync_cursor SET visible_seq=latest_seq WHERE epoch=?",
-                [&self.epoch],
-            )?;
+            publish_log(&tx, &self.epoch)?;
             tx.commit()?;
             s.changed();
             drop(s);
@@ -451,14 +504,65 @@ impl SyncHub {
         )
     }
 }
+fn compact(s: &Stores, epoch: &str, at: i64) -> Result<()> {
+    let tx = s.db[1].unchecked_transaction()?;
+    s.check_sync_write(epoch)?;
+    tx.execute(
+        "DELETE FROM hub_sync_checkpoint WHERE checkpoint_seq>0 AND replaced_at<=?",
+        [at - 600],
+    )?;
+    let (visible, floor, _) = cursor(&tx, &s.g.space_id, epoch)?;
+    if visible>floor
+        && tx.prepare("SELECT 1 FROM sync_cursor WHERE epoch=? AND visible_seq=latest_seq")?.exists([epoch])?
+        && !tx.prepare("SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND setting_key GLOB 'v2tx:*'")?.exists([])?
+        && (visible-floor>=100000||tx.prepare("SELECT 1 FROM hub_sync_log WHERE server_seq>? AND created_at<=?")?.exists([floor,at-30*86400])?)
+    {
+        let mut entities=tx.prepare("SELECT domain,type,entity_id FROM sync_entity_clock ORDER BY domain,type,entity_id")?;
+        let mut rows=entities.query([])?;
+        let mut saved=false;
+        while let Some(r)=rows.next()?{
+            let (domain,kind,key):(String,String,String)=(r.get(0)?,r.get(1)?,r.get(2)?);
+            let entity=read_entity(&tx,&domain,&kind,&key)?;
+            tx.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(?,?,?,?,?)",params![visible,domain,kind,key,encode(&entity)?])?;
+            saved=true;
+        }
+        if saved{
+            tx.execute("UPDATE hub_sync_checkpoint SET replaced_at=? WHERE checkpoint_seq=? AND checkpoint_seq>0 AND replaced_at IS NULL",[at,floor])?;
+            tx.execute("DELETE FROM hub_sync_log WHERE server_seq<=?",[visible])?;
+            tx.execute("UPDATE sync_cursor SET floor_seq=? WHERE space_id=? AND epoch=?",params![visible,s.g.space_id,epoch])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+fn flush_state(directory: &Path) -> Result<()> {
+    let wal = directory.join("state.sqlite-wal");
+    let path = if present(&wal)? {
+        wal
+    } else {
+        directory.join("state.sqlite")
+    };
+    ancestry(&path)?;
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    Ok(())
+}
+fn publish_log(tx: &Connection, epoch: &str) -> Result<()> {
+    tx.execute("UPDATE hub_sync_log SET published=1 WHERE published=0", [])?;
+    tx.execute(
+        "UPDATE sync_cursor SET visible_seq=latest_seq WHERE epoch=?",
+        [epoch],
+    )?;
+    Ok(())
+}
 fn commit(
-    db: &Connection,
+    s: &Stores,
     path: &Path,
     space: &str,
     device: &str,
     b: &Batch,
     hash: &str,
 ) -> Result<Value> {
+    let db = &s.db[1];
     if let Some((old, receipt)) = db
         .query_row(
             "SELECT body_sha256,result FROM hub_sync_receipts WHERE writer_id=? AND request_id=?",
@@ -470,6 +574,7 @@ fn commit(
         require(old == hash, CONFLICT)?;
         return parse(&receipt);
     }
+    s.check_sync_write(&b.epoch)?;
     let seq=Sequence(db.query_row("UPDATE sync_cursor SET latest_seq=latest_seq+1 WHERE space_id=? AND epoch=? RETURNING latest_seq",[space,&b.epoch],|r|r.get(0))?);
     let mut results = vec![];
     let mut units = vec![];
@@ -547,7 +652,8 @@ impl SyncHub {
                     VERSION => 426,
                     Error("baseline_expired") => 410,
                     AUTH => 401,
-                    DENY | MEMBERSHIP | REVOKED => 403,
+                    DENY | MEMBERSHIP | REVOKED | RETIRED => 403,
+                    PENDING | UNSETTLED => 423,
                     CONFLICT
                     | MISSING
                     | Error("epoch_mismatch" | "cold_changed" | "cold_unavailable") => 409,
@@ -557,7 +663,7 @@ impl SyncHub {
                 };
                 answer(
                     status,
-                    json!({"error":e.0,"requestId":null,"retryable":e.0=="cold_changed"}),
+                    json!({"error":e.0,"requestId":null,"retryable":matches!(e,PENDING|UNSETTLED|Error("cold_changed"))}),
                 )
                 .unwrap()
             })
@@ -581,10 +687,16 @@ impl SyncHub {
             .collect::<BTreeMap<_, _>>();
         if method == "POST" && matches!(endpoint, "handshake" | "space-join") {
             require(body.len() <= 16384, LIMIT)?;
-            return answer(
-                200,
-                self.handshake(&parse(body)?, endpoint == "space-join", tls, ms)?,
-            );
+            return match self.handshake(&parse(body)?, endpoint == "space-join", tls, ms) {
+                Err(RETIRED) if endpoint == "handshake" => {
+                    let s = self.root.inner.lock().unwrap();
+                    answer(
+                        403,
+                        json!({"error":RETIRED.0,"retryable":false,"details":retirement_details(&s.db[1],&self.epoch)?}),
+                    )
+                }
+                welcome => answer(200, welcome?),
+            };
         }
         require(tls, AUTH)?;
         let token = authorization.strip_prefix("Bearer ").ok_or(AUTH)?;
@@ -770,7 +882,17 @@ impl Root {
         let join = domains.is_none();
         if let Some(domains) = domains {
             r["domains"] = domains;
-            r["afterSeq"] = json!(Sequence(self.watermark(epoch.unwrap_or_default())?.2));
+            let epoch_name = epoch.unwrap_or_default();
+            let s = self.inner.lock().unwrap();
+            s.check()?;
+            let after = cursor(&s.db[1], &g.space_id, epoch_name)?.2;
+            r["afterSeq"] = json!(Sequence(after));
+            if s.sync_binding()?["serverKey"] == server
+                && let Some(position) = s.position(epoch_name, after)?
+            {
+                r["position"] = position
+            }
+            r["platform"] = json!(std::env::consts::OS);
             r["epoch"] = json!(epoch)
         } else if let Some(epoch) = epoch {
             r["epoch"] = json!(epoch)

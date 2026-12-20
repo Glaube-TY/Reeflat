@@ -47,8 +47,10 @@ test("共享主题写回与本机偏好隔离",async()=>{
  expect(await store.read("windows","reeflat.appearanceMode")).toBe("light");
 });
 
-async function settingsApp(width=1280){
+async function settingsApp(width=1280,initial=""){
  const writes:unknown[]=[],device:unknown[]=[];
+ let stage=initial,fail=true;
+ const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
  const app=await open("./App.tsx",{width,height:800,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language:"zh",mode:"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
@@ -58,6 +60,9 @@ async function settingsApp(width=1280){
   "network.proxy.read":()=>JSON.stringify("auto"),
   "network.status":()=>"{}",
   "update.snapshot":()=>"{}",
+  "difference.progress":()=>JSON.stringify(50),
+  "difference.upload":()=>JSON.stringify({name:"sample.zip",size:8193,id:"archive"}),
+  "application.save":(input:unknown)=>{device.push(JSON.parse(String(input)));return "false";},
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
    const {operationId,input}=JSON.parse(String(packet));
@@ -66,7 +71,7 @@ async function settingsApp(width=1280){
     "platform.notifications.settings":{enabled:false,showPreview:true},
     "platform.ui.sidebars.read":{widths:{}},
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
-    "platform.sync.maintenance.read":{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
+    "platform.sync.maintenance.read":initial?review():{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
     "platform.sync.relay.read":{},
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
@@ -82,6 +87,15 @@ async function settingsApp(width=1280){
    };
    if(operationId==="platform.workspaces.preferences"){writes.push(input);Object.assign(preferences,input.preferences);}
    if(operationId==="platform.sync.maintenance.change"||operationId==="platform.sync.conflicts.resolve")writes.push(input);
+   if(initial&&operationId==="platform.sync.maintenance.change"){
+    if(input.action==="export")return JSON.stringify({ok:true,result:{id:"archive",path:"archive.zip",size:8193}});
+    if(input.action==="seal"&&fail){fail=false;return JSON.stringify({ok:false,code:"conflict"});}
+    stage=({seal:"sealed",retire:"cleared",activate:"active",import:"done"} as Record<string,string>)[input.action];
+    const result=review();
+    if(stage==="cleared")result.stage="sealed";
+    if(stage==="done")result.stage="active";
+    return JSON.stringify({ok:true,result});
+   }
    if(operationId==="platform.local-api.read")device.push("read");
    if(operationId==="platform.local-api.configure")writes.push(input);
    return JSON.stringify({ok:true,result:results[operationId]??{items:[],unreadCount:0}});
@@ -91,6 +105,42 @@ async function settingsApp(width=1280){
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("维护决议失败刷新、退役、显式激活与导入二次确认",async()=>{
+ const {app,writes}=await settingsApp(1280,"pending");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:维护窗口");await app.press("id:维护窗口");
+  const confirm=async(label:string)=>{
+   await app.waitFor("id:"+label);
+   await app.press("id:"+label);
+   await app.waitFor("id:取消");
+   await app.press("id:"+label+" >> nth=1");
+  };
+  await confirm("封存旧版写入");
+  await app.waitFor("text:维护状态已改变。请刷新后核对。");
+  await confirm("封存旧版写入");
+  await confirm("退役设备");
+  await confirm("启用 Sync v2");
+  await app.waitFor("id:导入差异");
+  await app.press("id:导入差异");await app.waitFor("id:取消");await app.press("id:取消");
+  expect(writes.length).toBe(4);
+  await confirm("导入差异");
+  await app.waitFor("text:待审核 · 3 条差异");
+  expect(writes[2]).toEqual({context:"ctx",action:"retire",decisionId:"decision",deviceId:"peer"});
+  expect(writes[4]).toEqual({context:"ctx",action:"import",decisionId:"decision",id:"archive"});
+ }finally{app.dispose();}
+});
+test("退役后按回执另存，取消不导入",async()=>{
+ const {app,writes,device}=await settingsApp(1280,"retired");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:维护窗口");await app.press("id:维护窗口");
+  await app.waitFor("id:导出差异");
+  expect(app.shows("id:另存 ZIP")).toBe(false);
+  await app.press("id:导出差异");await app.waitFor("id:另存 ZIP");await app.press("id:另存 ZIP");
+  await app.waitUntil(()=>device.length>0);
+  expect(device[0]).toEqual({kind:"difference",id:"archive"});
+  expect(writes).toEqual([{context:"ctx",action:"export"}]);
+ }finally{app.dispose();}
+});
 test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>{
  const {app,writes,device}=await settingsApp();
  try{

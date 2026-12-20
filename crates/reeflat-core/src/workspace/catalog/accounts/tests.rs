@@ -704,6 +704,16 @@ fn sync_directory_and_modes() -> Result<()> {
         let plan = run("sync.relay.mode-preflight", json!({"mode":target})).unwrap();
         run("sync.relay.mode-apply", json!({"planId":plan["planId"]})).unwrap();
         assert_eq!(read("sync.relay.mode-review")["mode"], target);
+        if target == "hub" {
+            let binding = h.setting("sync-v1-binding")?.ok_or(BAD)?;
+            let epoch = string(&binding, "epoch");
+            let s = h.root.inner.lock().unwrap();
+            assert_eq!(s.check_sync_write(epoch), Err(Error("sync_switch_pending")));
+            assert_eq!(
+                s.change_maintenance(epoch, &json!({"action":"seal"}))?["stage"],
+                "active"
+            );
+        }
         if target == "s3" {
             send_setting("renewed-relay")
         }
@@ -774,6 +784,7 @@ fn offline_reopen_expiry_and_corruption() -> Result<()> {
         None,
         &json!({"role":"hub","accountId":SPACE,"epoch":DEVICE,"serverKey":digest("hub")}),
     )?;
+    h.root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{DEVICE}"),canonical(&json!({"protocol":1,"role":"hub","epoch":DEVICE,"stage":"active","decisionId":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
     local(&h.root, parent.path(), "anonymous")?;
     service.ok("login", login());
     call(&h, "login", credentials());

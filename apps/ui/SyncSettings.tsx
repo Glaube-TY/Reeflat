@@ -1,8 +1,8 @@
-import {View,signal,type ViewRef} from "nsh";
-import {layers} from "./LayerHost";
+import {View,Scroll,windowSize,Picker,signal,type ViewRef} from "nsh";
+import {layers,presentLayer} from "./LayerHost";
 import {Button,confirmAction} from "./ShellControls";
 import {allocate,invoke} from "./workbench";
-import {Group,Pill,Warning,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
+import {Group,native,Pill,Warning,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
 import type {AccountState} from "./AccountSettings";
 import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
@@ -14,7 +14,7 @@ type Plan={planId:string;drafts:number;pending:number;unknown:number;conflicts:n
 type Hub={role:string;state:string;paused:boolean;hostEnabled:boolean;canToggle:boolean;canEnable:boolean;canJoinEmptySpace:boolean;location?:{address:string;remoteAddress?:string};serverKey?:string;address?:string};
 type Location={endpoint:string;region:string;bucket:string;prefix:string;virtualHosted:boolean};
 type Relay={mode?:string;location?:Location;paused:boolean;phase?:string;administrator:boolean;acceleration:boolean;code?:string};
-type Maintenance={role:string;stage:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;count:number}[]};
+type Maintenance={role:string;stage:string;sealSeq?:string;sealHash?:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;deviceId:string;count:number}[]};
 type Version={transactionId:string;local:boolean;deleted:boolean};
 type Conflict={fileId:string;fingerprint:string;name:string;versions:Version[]};
 type Chunk={fileId:string;contentBase64:string;offset:number;nextOffset:number|null;size:number};
@@ -26,26 +26,119 @@ const bytes64=(bytes:Uint8Array)=>{
  for(let offset=0;offset<bytes.length;offset+=8192)result+=String.fromCharCode(...bytes.subarray(offset,offset+8192));
  return btoa(result);
 };
+type Difference={id:string;size:number;path:string};
+type Upload={id:string;size:number;name:string};
+type Action="retire"|"activate"|"seal"|"import";
+const limit=256*1024*1024;
 async function maintenance(scope:SettingsScope){
  const call=client(scope),t=message(scope),read=()=>call<Maintenance>("maintenance.read");
- const status=signal(await read());
- const heading=()=>t("sync.maintenance"+({pending:"Pending",sealed:"Sealed",active:"Active",retired:"Retired"}[status().stage]??"Local"));
- const blocked=(label:string)=><Button disabled label={label} press={()=>{}}/>;
- dialog("maintenance",t("sync.maintenance"),560,()=> <>
-  <View class="flex-row justify-between items-center"><Label bold text={heading()}/><Button variant="text" label={t("workbench.refresh")} press={async()=>status.set(await read())}/></View>
-  {(["pending","unknown","conflicts","drafts"] as const).map(key=><View class="flex-row items-center justify-between" style={{minHeight:30,borderBottomWidth:1,borderColor:theme()["border-soft"]}}><Label text={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}/><Label text={String(status()[key])}/></View>)}
-  {status().members?.map(member=><Row inset title={member.displayName||member.platform||member.deviceId} detail={member.state||member.status}>
-   {status().canManage&&member.state==="waiting"&&status().stage==="sealed"&&blocked(t("sync.retire"))}
-  </Row>)}
-  {status().imports?.map(item=><Label small text={item.id+" · "+item.count}/>)}
-  {status().role!=="none"&&<Warning text={scope.locale()==="zh"?"当前服务暂不支持签名差异包和设备退役。":"Signed difference archives and device retirement are unavailable."}/>}
-  <View class="flex-row flex-wrap justify-end" style={{gap:8}}>
-   {status().canManage&&status().stage==="pending"&&blocked(t("sync.seal"))}
-   {status().canManage&&status().stage==="sealed"&&blocked(t("sync.activate"))}
-   {status().role==="client"&&blocked(t("sync.exportDifference"))}
-   {status().canManage&&blocked(t("sync.importDifference"))}
+ const status=signal<Maintenance>({role:"none",stage:"",pending:0,unknown:0,conflicts:0,drafts:0,canManage:false});
+ const busy=signal(false),error=signal(""),progress=signal<number|undefined>(undefined),archive=signal<Difference|undefined>(undefined);
+ const heading=()=>t(status().role==="none"?"sync.maintenanceLocal":"sync.maintenance"+({pending:"Pending",sealed:"Sealed",active:"Active",retired:"Retired"}[status().stage]??"Local"));
+ const run=async(mode:"read"|"upload"|"save"|"change",work:()=>Promise<void>)=>{
+  if(busy())return;
+  busy.set(true);error.set("");
+  try{await work();}
+  catch(reason){
+   const code=reason instanceof Error?reason.message:String(reason);
+   const key=mode==="save"?"saveDifferenceFailed":mode==="read"?"maintenanceUnavailable":code==="forbidden"?"maintenanceApproval":code==="sync_switch_unsettled"?"modeResolveFirst":code==="conflict"?"maintenanceChanged":mode==="upload"||["invalid_argument","incompatible_root","body_too_large","relay_object_integrity"].includes(code)?"invalidDifference":"maintenanceUnknown";
+   error.set(t("sync."+key));
+   try{status.set(await read());}catch{status.set({...status(),stage:"",role:"none",canManage:false});}
+  }finally{busy.set(false);progress.set(undefined);}
+ };
+ const refresh=()=>run("read",async()=>status.set(await read()));
+ const confirm=(action:Action,deviceId?:string,upload?:Upload)=>{
+  const decisionId=action==="seal"?undefined:status().decisionId;
+  const question=t("sync.confirm"+action[0].toUpperCase()+action.slice(1),deviceId??"");
+  const review=upload?[upload.name,upload.size+" B",upload.id,question].join("\n"):question;
+  confirmAction(scope.locale(),review,t(action==="import"?"sync.importDifference":"sync."+action),()=>run("change",async()=>{
+   status.set(await call<Maintenance>("maintenance.change",{action,decisionId,deviceId,id:upload?.id}));
+  }));
+ };
+ const transfer=async<T,>(operation:string,input:object={})=>{
+  progress.set(0);
+  let live=true;
+  const timer=setInterval(()=>void native<number|null>("difference.progress").then(value=>{if(live&&value!==null)progress.set(value);}).catch(()=>{}),120);
+  try{return await native<T>(operation,input);}finally{live=false;clearInterval(timer);}
+ };
+ const upload=()=>run("upload",async()=>{
+  let selected:Upload|false;
+  if(scope.seed.desktop)selected=await transfer<Upload|false>("difference.upload");
+  else{
+   const [picked]=await Picker.pickFiles({filters:[{name:"ZIP",extensions:["zip"]}],maxSize:limit});
+   if(!picked)return;
+   if(!picked.file||!picked.name.toLowerCase().endsWith(".zip")||!picked.size||picked.size>limit)throw Error("invalid_argument");
+   const bytes=new Uint8Array(await picked.file.arrayBuffer());
+   if(bytes.length!==picked.size)throw Error("invalid_argument");
+   let id:string|undefined;
+   for(let offset=0;offset<bytes.length;offset+=8192){
+    const chunk=bytes.subarray(offset,offset+8192);
+    const result:{id:string;offset:number}=await call("maintenance.change",{action:"upload",id,offset,chunk:bytes64(chunk)});
+    if(!result.id||id&&id!==result.id||result.offset!==offset+chunk.length)throw Error("invalid_argument");
+    id=result.id;
+    progress.set(Math.floor(result.offset*100/bytes.length));
+   }
+   if(!id)throw Error("invalid_argument");
+   selected={id,name:picked.name,size:bytes.length};
+  }
+  if(selected)confirm("import",undefined,selected);
+ });
+ const save=()=>run("save",async()=>{
+  const item=archive();
+  if(!item||!item.size||item.size>limit)throw Error("invalid_argument");
+  if(scope.seed.desktop){await transfer("application.save",{kind:"difference",id:item.id});return;}
+  const parts:Uint8Array<ArrayBuffer>[]=[];
+  for(let offset=0;offset<item.size;){
+   const result=await call<{chunk:string;size:number}>("maintenance.read",{id:item.id,offset});
+   const raw=atob(result.chunk);
+   if(result.size!==item.size||!raw.length||raw.length>8192||offset+raw.length>item.size)throw Error("invalid_argument");
+   parts.push(Uint8Array.from(raw,c=>c.charCodeAt(0)));
+   offset+=raw.length;
+   progress.set(Math.floor(offset*100/item.size));
+  }
+  const link=(globalThis as typeof globalThis&{document:{createElement(tag:"a"):{href:string;download:string;click:()=>void}}}).document.createElement("a");
+  link.href=URL.createObjectURL(new Blob(parts,{type:"application/zip"}));
+  link.download=item.id+".zip";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+ });
+ const admin=()=>status().role==="hub"&&status().canManage;
+ const blocked=()=>!!(status().members?.some(member=>member.state==="waiting")||status().pending||status().unknown||status().conflicts);
+ await refresh();
+ presentLayer({key:"maintenance",kind:"modal",placement:"center",titlebar:34,beforeClose:()=>!busy(),content:()=> <View role="dialog" accessibilityLabel={t("sync.maintenance")} style={{width:Math.min(560,windowSize().width-48),maxHeight:windowSize().height-120,paddingHorizontal:20,paddingVertical:16,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["dialog-bg"]}}>
+  <Scroll style={{flexShrink:1}}><View style={{gap:16,width:Math.min(518,windowSize().width-90)}}>
+  <View style={{alignItems:"flex-start",paddingVertical:8,gap:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
+   <Label bold text={status().stage?heading():""}/>
+   <Button variant="text" height={24} fontSize={12} color={theme()["text-secondary"]} disabled={busy()} label={t("sync.refresh")} press={refresh}/>
   </View>
- </>);
+  {status().role!=="none"&&<>
+   <View>
+    {status().sealHash&&<View class="flex-row items-start" style={{gap:12,paddingVertical:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
+     <View style={{width:44}}><Label text={t("sync.sealPoint")}/></View>
+     <View style={{flex:1}}><Label text={status().sealSeq+" · "+status().sealHash}/></View>
+    </View>}
+   {(["pending","unknown","conflicts","drafts"] as const).map(key=><View class="flex-row items-center justify-between" style={{minHeight:37,borderBottomWidth:1,borderColor:theme()["border-soft"]}}><Label text={t(key==="conflicts"?"sync.conflicts":"sync.mode"+key[0].toUpperCase()+key.slice(1))}/><Label text={String(status()[key])}/></View>)}
+   </View>
+   {status().members?.map(member=><View class="flex-row items-center justify-between">
+    <View style={{flex:1}}><Label text={member.platform+" · "+t("sync."+member.state)}/><Label small text={member.deviceId}/></View>
+    {admin()&&member.state==="waiting"&&status().stage==="sealed"&&<Button variant="ghost" color={theme().danger} fontSize={13} disabled={busy()} label={t("sync.retire")} press={()=>confirm("retire",member.deviceId)}/>}
+   </View>)}
+   {status().role==="hub"&&!admin()&&<Label text={t("sync.maintenanceApproval")+" "+t("sync.maintenanceReview")}/>}
+   {admin()&&status().stage==="sealed"&&blocked()&&<Label text={t("sync.maintenanceBlocked")}/>}
+   <View class="flex-row flex-wrap justify-end" style={{gap:8}}>
+    {admin()&&status().stage==="pending"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.seal")} press={()=>confirm("seal")}/>}
+    {admin()&&status().stage==="sealed"&&<Button height={30} fontSize={13} disabled={busy()||blocked()} label={t("sync.activate")} press={()=>confirm("activate")}/>}
+    {admin()&&status().stage==="active"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.importDifference")} press={upload}/>}
+    {status().role==="client"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.exportDifference")} press={()=>run("change",async()=>archive.set(await call<Difference>("maintenance.change",{action:"export"})))}/>}
+    {status().role==="client"&&archive()&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.saveDifference")} press={save}/>}
+   </View>
+   {archive()&&status().role==="client"&&<Label small text={t("sync.exportReady")+" "+archive()?.path}/>}
+   {status().imports?.map(item=><View><Label bold text={t("sync.reviewImport",item.count)}/><Label text={item.deviceId+" · "+item.id}/></View>)}
+  </>}
+  {progress()!==undefined&&<Label text={t("sync.differenceProgress",progress()??0)}/>}
+  {!!error()&&<Warning text={error()}/>}
+  </View></Scroll>
+ </View>});
 }
 export async function readConflictText(fileId:string,readChunk:(offset:number)=>Promise<Chunk>){
   let offset=0;

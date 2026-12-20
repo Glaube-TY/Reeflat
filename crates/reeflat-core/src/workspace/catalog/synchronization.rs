@@ -10,6 +10,12 @@ mod relay;
 use mode::*;
 const BINDING: &str = "sync-v1-binding";
 const RELAY: &str = "s3-relay";
+pub(super) fn maintenance_operation(name: &str) -> bool {
+    matches!(
+        name,
+        "platform.sync.maintenance.read" | "platform.sync.maintenance.change"
+    )
+}
 fn device_bytes(v: &Value) -> Result<Vec<u8>> {
     Ok(format!(
         "Reeflat synchronization device identity 1\n{}",
@@ -42,7 +48,13 @@ impl Host {
         require(
             (bytes.len() <= 24000
                 || name == "platform.sync.conflicts.resolve" && bytes.len() <= 6 << 20)
-                && ctx.transport.is_empty(),
+                && (ctx.transport.is_empty()
+                    || maintenance_operation(name)
+                        && self.options.backend == "docker"
+                        && ctx.transport == "http"
+                        && ctx.browser_session
+                        && ctx.view_client.is_some()
+                        && ctx.session().is_none()),
             DENIED,
         )?;
         let v = argument(bytes)?;
@@ -71,6 +83,13 @@ impl Host {
                 },
                 INVALID,
             )?;
+            if change && let Some(b) = self.setting(BINDING)? {
+                self.root
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .check_sync_write(string(&b, "epoch"))?;
+            }
             if key == "mobile-home" {
                 if change {
                     self.mobile_layout(&v["value"], true)?;
@@ -115,6 +134,7 @@ impl Host {
             return self.conflicts(kind, &v);
         }
         if let Some(kind) = op.strip_prefix("maintenance.") {
+            require(bytes.len() <= 16 << 10, INVALID)?;
             return self.maintenance(kind, &v);
         }
         match op {
@@ -275,6 +295,11 @@ impl Host {
                     let s = self.root.inner.lock().unwrap();
                     require(empty(&s)?, Error("space_not_empty"))?
                 }
+                let already_bound = old.as_ref().is_some_and(|b| {
+                    b["role"] == "client"
+                        && b["epoch"] == next["epoch"]
+                        && b["serverKey"] == next["serverKey"]
+                });
                 let welcome = self.probe(ctx, &next, join)?;
                 require(
                     welcome["protocol"] == 1
@@ -307,7 +332,21 @@ impl Host {
                     );
                 }
                 ctx.check_current().map_err(|_| DENIED)?;
-                self.save(BINDING, old.as_ref(), &next)?
+                let previous = if already_bound {
+                    self.setting(BINDING)?
+                } else {
+                    old
+                };
+                self.save(BINDING, previous.as_ref(), &next)?;
+                if !join && !already_bound {
+                    self.root.accept_seal(
+                        string(&next, "epoch"),
+                        string(&next, "serverKey"),
+                        &welcome["maintenance"],
+                        &Value::Null,
+                        false,
+                    )?;
+                }
             }
             "devices.members" | "devices.approve" | "devices.revoke" | "devices.rename" => {
                 return self.members(op, v, old.as_ref().ok_or(MISSING)?);
@@ -331,15 +370,15 @@ impl Host {
             string(&credential, "token"),
             (!join).then(|| json!({"platform":1,"content":1})),
         )?;
-        client.request(
-            if join {
-                "/api/sync/space-join"
-            } else {
-                "/api/sync/handshake"
-            },
-            "",
-            Some(&encode(&probe)?),
-        )
+        if join {
+            return client.request("/api/sync/space-join", "", Some(&encode(&probe)?));
+        }
+        let bound = self.setting(BINDING)?.is_some_and(|current| {
+            current["role"] == "client"
+                && current["epoch"] == b["epoch"]
+                && current["serverKey"] == b["serverKey"]
+        });
+        client.handshake(&self.root, &probe, bound)
     }
     fn join_space(&self, ctx: &Context, w: &Value, b: &Value) -> Result<Value> {
         let target = string(w, "spaceId");
@@ -547,29 +586,17 @@ impl Host {
         if binding["role"] == "hub" {
             let server = self.authority()?.ok_or(UNAVAILABLE)?;
             let epoch = string(&binding, "epoch");
-            let baseline = self.root.mobile_baseline(epoch)?;
-            if baseline.is_none() && self.root.pending_batches(epoch)?.is_empty() {
+            let (generation, lease) = server.local_publication(timestamp_ms())?;
+            if let Some(request) = self.root.mobile_baseline(epoch)? {
+                self.root.enqueue_file(epoch, &generation, &request)?;
+            }
+            if self.root.pending_batches(epoch)?.is_empty() {
                 return Ok(());
             }
             let account = self.sync_access().map_err(|_| DENIED)?;
-            let proof = self.sync_credentials(ctx, false)?;
-            let probe = self.root.signed_probe(
-                &server.server_key(),
-                Some(epoch),
-                string(&proof, "token"),
-                Some(json!({"platform":1,"content":1})),
-            )?;
-            let welcome = server.handshake(&probe, false, true, timestamp_ms())?;
-            if let Some(request) = baseline {
-                self.root.enqueue_file(
-                    epoch,
-                    string(&welcome["maintenance"], "memberGeneration"),
-                    &request,
-                )?;
-            }
-            self.root.push_pending(epoch,|window|{
-                require(account.current(),DENIED)?;
-                Ok(json!({"receipts":server.push(string(&welcome,"lease"),&sync::frames(window)?,timestamp_ms())?}))
+            self.root.push_pending(epoch, |window| {
+                require(account.current(), DENIED)?;
+                Ok(json!({"receipts":server.push(&lease,&sync::frames(window)?,timestamp_ms())?}))
             })?;
             return Ok(());
         }
@@ -580,6 +607,15 @@ impl Host {
         let account = self.sync_access().map_err(|_| DENIED)?;
         require(binding["accountId"] == account.account_id, DENIED)?;
         let welcome = self.probe(ctx, &binding, false)?;
+        let current = self.setting(BINDING)?.ok_or(DENIED)?;
+        require(
+            current["epoch"] == binding["epoch"]
+                && current["serverKey"] == binding["serverKey"]
+                && current["accountId"] == binding["accountId"]
+                && current["paused"] != true,
+            CONFLICT,
+        )?;
+        let binding = current;
         let client = HubClient {
             address: string(&binding, "address").into(),
             remote_address: string(&binding, "remoteAddress").into(),

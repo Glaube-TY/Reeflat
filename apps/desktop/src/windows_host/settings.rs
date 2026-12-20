@@ -16,6 +16,8 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.link",
     "application.open-logs",
     "application.save",
+    "difference.upload",
+    "difference.progress",
     "application.info",
     "api.docs",
     "account.wechat.open",
@@ -28,6 +30,7 @@ pub(super) struct Settings {
     pub host: Arc<Host>,
     pub bindings: reeflat_sync::BindingStatus,
     pub scan: Arc<Mutex<Option<String>>>,
+    pub transfer: Arc<Mutex<Option<u64>>>,
 }
 pub(super) fn scale(profile: &std::path::Path) -> f32 {
     ApplicationSettings::open(profile)
@@ -63,6 +66,30 @@ impl Settings {
             .as_str()
             .filter(|raw| raw.len() <= 24 * 1024 * 1024)
             .and_then(|raw| reeflat_contract::wire::decode_value(raw.as_bytes()).ok());
+        if let Some(v) = input.as_ref()
+            && (action == "difference.upload"
+                || action == "application.save" && v["kind"] == "difference")
+        {
+            let upload = action == "difference.upload";
+            let key = v["id"].as_str().unwrap_or_default().to_owned();
+            let mut state = self.transfer.lock().unwrap();
+            if state.is_some() {
+                call.reject("busy");
+                return;
+            }
+            *state = Some(0);
+            drop(state);
+            let controls = self.clone();
+            std::thread::spawn(move || {
+                let result = controls.transfer(parent, upload, &key);
+                *controls.transfer.lock().unwrap() = None;
+                match result {
+                    Ok(v) => call.resolve(v.to_string().into()),
+                    Err(code) => call.reject(code),
+                }
+            });
+            return;
+        }
         match input
             .as_ref()
             .filter(|v| v.is_object())
@@ -71,6 +98,32 @@ impl Settings {
         {
             Ok(result) => call.resolve(result.to_string().into()),
             Err(code) => call.reject(code),
+        }
+    }
+    fn transfer(&self, parent: usize, upload: bool, key: &str) -> Result<Value, &'static str> {
+        let Some(path) = choose(parent, upload, false)? else {
+            return Ok(json!(false));
+        };
+        let progress = |offset: u64, size: u64| {
+            *self.transfer.lock().unwrap() = Some(offset * 100 / size);
+            unsafe { IsWindow(Some(HWND(parent as *mut _))).as_bool() }
+        };
+        if upload {
+            let mut reply = self
+                .host
+                .upload_difference(&path, progress)
+                .map_err(|e| e.0)?;
+            reply["name"] = json!(
+                path.file_name()
+                    .ok_or("invalid_argument")?
+                    .to_string_lossy()
+            );
+            Ok(reply)
+        } else {
+            self.host
+                .save_difference(key, &path, progress)
+                .map_err(|e| e.0)?;
+            Ok(json!(true))
         }
     }
     fn dispatch(&self, action: &str, parent: usize, input: &Value) -> Result<Value, &'static str> {
@@ -175,27 +228,26 @@ impl Settings {
                 "licenses":[["QuickJS",include_str!("../../../../crates/reeflat-runner/LICENSE.quickjs")],["fastSchema",include_str!("../../../../crates/reeflat-runner/LICENSE.fastSchema")],["Swagger UI",include_str!("../../../../crates/reeflat-sync/src/docs/LICENSE")],["Emoji",include_str!("../../../ui/messages/EMOJI_LICENSES.txt")]]}),
                 );
             }
-            "application.save" => return save(parent, text("kind")?, text("content")?),
+            "difference.progress" => return Ok(json!(*self.transfer.lock().unwrap())),
+            "application.save" if text("kind")? == "diagnostics" => {
+                let content = text("content")?;
+                if content.len() > 1 << 20 {
+                    return Err(invalid);
+                }
+                let Some(path) = choose(parent, false, true)? else {
+                    return Ok(json!(false));
+                };
+                std::fs::write(path, content).map_err(|_| "storage_error")?;
+            }
             _ => return Err(invalid),
         }
         Ok(json!(true))
     }
 }
-fn save(parent: usize, kind: &str, content: &str) -> Result<Value, &'static str> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+fn choose(parent: usize, upload: bool, diagnostics: bool) -> Result<Option<PathBuf>, &'static str> {
     use windows::Win32::UI::Controls::Dialogs::*;
     let invalid = "invalid_argument";
-    let (extension, bytes) = match kind {
-        "diagnostics" if content.len() <= 1024 * 1024 => (w!("txt"), content.as_bytes().to_vec()),
-        "difference" => {
-            let archive = STANDARD.decode(content).map_err(|_| invalid)?;
-            if !archive.starts_with(b"PK") {
-                return Err(invalid);
-            }
-            (w!("zip"), archive)
-        }
-        _ => return Err(invalid),
-    };
+    let extension = if diagnostics { w!("txt") } else { w!("zip") };
     let mut file = [0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -203,23 +255,46 @@ fn save(parent: usize, kind: &str, content: &str) -> Result<Value, &'static str>
         lpstrDefExt: extension,
         lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
-        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST,
+        Flags: (if upload {
+            OFN_FILEMUSTEXIST
+        } else {
+            OFN_OVERWRITEPROMPT
+        }) | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_PATHMUSTEXIST,
+        lpstrFilter: if diagnostics {
+            w!("Text\0*.txt\0")
+        } else {
+            w!("ZIP\0*.zip\0")
+        },
         ..Default::default()
     };
-    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
-        return Ok(json!(false));
+    if !unsafe {
+        if upload {
+            GetOpenFileNameW(&mut dialog)
+        } else {
+            GetSaveFileNameW(&mut dialog)
+        }
+    }
+    .as_bool()
+    {
+        return if unsafe { CommDlgExtendedError() }.0 == 0 {
+            Ok(None)
+        } else {
+            Err("storage_error")
+        };
     }
     let path = PathBuf::from(
         String::from_utf16(&file[..file.iter().position(|c| *c == 0).ok_or(invalid)?])
             .map_err(|_| invalid)?,
     );
-    if !path.extension().is_some_and(|suffix| {
-        suffix.eq_ignore_ascii_case(if kind == "diagnostics" { "txt" } else { "zip" })
-    }) {
+    if !path
+        .extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(if diagnostics { "txt" } else { "zip" }))
+    {
         return Err(invalid);
     }
-    std::fs::write(path, bytes).map_err(|_| "storage_error")?;
-    Ok(json!(true))
+    Ok(Some(path))
 }
 
 #[test]

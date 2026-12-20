@@ -137,6 +137,7 @@ impl Session<'_> {
             result["status"] = json!("not-found");
             return Ok(result);
         }
+        s.check_sync_write(epoch)?;
         require(v["blob"].is_null(), DENY)?;
         require(binding["role"] != "hub", UNAVAILABLE)?;
         let branches = self.branches(s, c)?;

@@ -73,6 +73,7 @@ impl Root {
         if let Some(raw) = existing {
             return Ok(serde_json::from_slice(&raw)?);
         }
+        s.check_sync_write(epoch)?;
         let changes = s.file_changes(request)?;
         drop(s);
         self.enqueue(epoch, generation, request, changes)

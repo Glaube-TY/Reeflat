@@ -51,6 +51,7 @@ impl SyncHub {
         let grant = self.grant(token, ms)?;
         let s = self.root.inner.lock().unwrap();
         s.check()?;
+        s.check_sync_write(&self.epoch)?;
         let db = &s.db[1];
         let stage = Staging::new(&s.path.join("files/.platform/transfers"))?;
         let file = stage.path.join("pack");
@@ -145,6 +146,7 @@ impl Root {
         let s = self.inner.lock().unwrap();
         s.check()?;
         require(!s.offline, DENY)?;
+        s.check_sync_write(anchor.epoch)?;
         cut.check(
             &s.g.space_id,
             &s.g.device_id,

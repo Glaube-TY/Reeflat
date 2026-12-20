@@ -60,24 +60,10 @@ fn review(s: &Stores) -> Result<Value> {
             }
         }
     }
-    let db = &s.db[1];
-    let (drafts,unknown):(i64,i64)=s.db[3].query_row("SELECT (SELECT count(*) FROM editor_recovery_drafts)+(SELECT count(*) FROM plugin_dialog_drafts WHERE phase='waiting'),(SELECT count(*) FROM plugin_data_write_intents WHERE outcome='unknown')+(SELECT count(*) FROM plugin_file_write_intents)+(SELECT count(*) FROM plugin_dialog_drafts WHERE phase IN ('submitting','unknown'))+(SELECT count(*) FROM platform_command_intents)",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let pending = count(
-        db,
-        "SELECT count(*) FROM sync_outbox WHERE status IN ('queued','blocked')",
-    )?;
-    let unknown = unknown
-        + count(
-            db,
-            "SELECT (SELECT count(*) FROM sync_outbox WHERE status='sent')+(SELECT count(*) FROM hub_sync_log WHERE published=0)",
-        )?;
-    let conflicts = count(
-        db,
-        "SELECT (SELECT count(*) FROM sync_cursor WHERE pending_entry IS NOT NULL OR held_entries IS NOT NULL AND CAST(held_entries AS TEXT) NOT IN ('[]','null'))+(SELECT count(*) FROM sync_entity_clock WHERE json_array_length(CAST(conflicts AS TEXT))>0)",
-    )?;
-    Ok(
-        json!({"mode":mode,"epoch":epoch,"pending":pending,"unknown":unknown,"conflicts":conflicts,"drafts":drafts}),
-    )
+    let mut result = s.sync_counts(&epoch)?;
+    result["mode"] = json!(mode);
+    result["epoch"] = json!(epoch);
+    Ok(result)
 }
 fn settled(r: &Value, seal: bool) -> Result<()> {
     require(
@@ -179,6 +165,9 @@ impl Host {
         require(is_id(&epoch), BAD)?;
         let current = review(&s)?;
         settled(&current, v["sealPending"] == true)?;
+        if target == "s3" && current["mode"] == "hub" {
+            s.check_sync_write(string(&current, "epoch"))?;
+        }
         if plan["stage"] == "" {
             require(
                 current == plan["review"] && number(&plan, "expires") >= now(),

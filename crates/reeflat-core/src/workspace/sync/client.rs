@@ -92,6 +92,67 @@ impl HubClient {
         parse(&self.exchange(target, bearer, body)?)
     }
     fn exchange(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
+        let (status, bytes) = self.response(target, bearer, body)?;
+        match status {
+            200 | 201 | 204 | 410 => Ok(bytes),
+            426 => Err(VERSION),
+            409 => Err(CONFLICT),
+            403 if parse(&bytes).is_ok_and(|v| v["error"] == "device_retired") => {
+                Err(Error("device_retired"))
+            }
+            401 | 403 => Err(DENY),
+            423 => Err(Error("sync_switch_pending")),
+            _ => Err(DOWN),
+        }
+    }
+    pub(in crate::workspace) fn handshake(
+        &self,
+        root: &Root,
+        probe: &Value,
+        bound: bool,
+    ) -> Result<Value> {
+        let (status, bytes) = self.response("/api/sync/handshake", "", Some(&encode(probe)?))?;
+        let response = parse(&bytes)?;
+        let epoch = text(probe, "epoch");
+        if status == 403 && response["error"] == "device_retired" {
+            if bound && !response["details"].is_null() {
+                root.accept_seal(
+                    epoch,
+                    &self.server_key,
+                    &response["details"],
+                    &probe["position"],
+                    true,
+                )?;
+            }
+            return Err(Error("device_retired"));
+        }
+        match status {
+            200 => {}
+            409 => return Err(CONFLICT),
+            423 => return Err(Error("sync_switch_pending")),
+            426 => return Err(VERSION),
+            _ => return Err(DENY),
+        }
+        require(
+            response["protocol"] == 1
+                && response["requiredFeatures"] == json!([SPARSE_FORMAT])
+                && response["spaceId"] == probe["spaceId"]
+                && (epoch.is_empty() || response["epoch"] == epoch)
+                && !text(&response, "lease").is_empty(),
+            DENY,
+        )?;
+        if bound {
+            root.accept_seal(
+                epoch,
+                &self.server_key,
+                &response["maintenance"],
+                &probe["position"],
+                false,
+            )?;
+        }
+        Ok(response)
+    }
+    fn response(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
         require(
             hash_valid(&self.server_key)
                 && target.starts_with("/api/sync/")
@@ -114,7 +175,7 @@ impl HubClient {
         target: &str,
         bearer: &str,
         body: Option<&[u8]>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(u16, Vec<u8>)> {
         let u = service_origin(address)?;
         let host = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
         let port = u.port_or_known_default().ok_or(INVALID)?;
@@ -203,7 +264,7 @@ impl HubClient {
             }
         }
         if method == "PUT" && matches!(status, 201 | 204) {
-            return Ok(vec![]);
+            return Ok((status, vec![]));
         }
         let mut bytes = vec![];
         if chunked {
@@ -228,13 +289,7 @@ impl HubClient {
             bytes.resize(n, 0);
             reader.read_exact(&mut bytes)?
         }
-        match status {
-            200 | 410 => Ok(bytes),
-            426 => Err(VERSION),
-            409 => Err(CONFLICT),
-            401 | 403 => Err(DENY),
-            _ => Err(DOWN),
-        }
+        Ok((status, bytes))
     }
 }
 impl HubClient {
@@ -259,40 +314,44 @@ impl HubClient {
             )
         };
         active()?;
-        root.push_pending(epoch, |window| {
-            for raw in frames(window)? {
-                let batch: Batch = serde_json::from_slice(raw)?;
-                for blob in batch
-                    .units
-                    .iter()
-                    .flat_map(|u| &u.changes)
-                    .flat_map(|c| &c.blobs)
-                {
-                    active()?;
-                    let check = self.request(
-                        "/api/sync/blobs/missing",
-                        bearer,
-                        Some(&encode(&json!({"blobs":[blob]}))?),
-                    )?;
-                    if !check["missing"].as_array().ok_or(INVALID)?.is_empty() {
-                        let mut bytes = Vec::new();
-                        root.sync_object(blob)?
-                            .take(MAX_OBJECT as u64 + 1)
-                            .read_to_end(&mut bytes)?;
+        let pushing = welcome["maintenance"]["stage"] == "active";
+        require(pushing || welcome["maintenance"]["stage"] == "sealed", DENY)?;
+        if pushing {
+            root.push_pending(epoch, |window| {
+                for raw in frames(window)? {
+                    let batch: Batch = serde_json::from_slice(raw)?;
+                    for blob in batch
+                        .units
+                        .iter()
+                        .flat_map(|u| &u.changes)
+                        .flat_map(|c| &c.blobs)
+                    {
                         active()?;
-                        self.exchange(
-                            &format!("/api/sync/blobs/{}", blob.sha256),
+                        let check = self.request(
+                            "/api/sync/blobs/missing",
                             bearer,
-                            Some(&bytes),
+                            Some(&encode(&json!({"blobs":[blob]}))?),
                         )?;
+                        if !check["missing"].as_array().ok_or(INVALID)?.is_empty() {
+                            let mut bytes = Vec::new();
+                            root.sync_object(blob)?
+                                .take(MAX_OBJECT as u64 + 1)
+                                .read_to_end(&mut bytes)?;
+                            active()?;
+                            self.exchange(
+                                &format!("/api/sync/blobs/{}", blob.sha256),
+                                bearer,
+                                Some(&bytes),
+                            )?;
+                        }
                     }
                 }
-            }
-            active()?;
-            let reply = self.request("/api/sync/push-window", bearer, Some(window))?;
-            active()?;
-            Ok(reply)
-        })?;
+                active()?;
+                let reply = self.request("/api/sync/push-window", bearer, Some(window))?;
+                active()?;
+                Ok(reply)
+            })?;
+        }
         let mut authors = BTreeMap::new();
         loop {
             active()?;
@@ -332,7 +391,7 @@ impl HubClient {
             active()?;
             root.apply_page(epoch, &page, &authors)?;
             if page["hasMore"] != true {
-                return Ok(());
+                return require(pushing, Error("sync_switch_pending"));
             }
             require(root.watermark(epoch)?.2 > after, MISSING)?;
         }

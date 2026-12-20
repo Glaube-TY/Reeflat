@@ -1,6 +1,9 @@
 use super::*;
 use std::time::Instant;
+mod difference;
 mod hub;
+mod maintenance;
+use maintenance::*;
 mod peer;
 pub use peer::*;
 mod generation;
@@ -496,6 +499,7 @@ impl Stores {
         let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
         let binding: Value = serde_json::from_str(&raw)?;
         let epoch = text(&binding, "epoch");
+        self.check_sync_write(epoch)?;
         let generation = if binding["role"] == "hub" {
             self.db[0].query_row("SELECT json_extract(value_json,'$.generation') FROM app_settings WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.revoked')=0",params![format!("sync-v1-members:{epoch}"),self.g.device_id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()
         } else {
@@ -518,6 +522,7 @@ impl Stores {
         changes: Vec<Change>,
         file_resolution: Option<Value>,
     ) -> Result<Batch> {
+        self.check_sync_write(epoch)?;
         let s = self;
         let key = s.sync_key()?;
         let db = &s.db[1];
@@ -792,6 +797,7 @@ impl Root {
             let mut s = self.inner.lock().unwrap();
             s.check()?;
             require(!s.offline, DENY)?;
+            s.check_sync_write(epoch)?;
             let tx = s.db[1].transaction()?;
             for raw in pending {
                 let batch: Batch = serde_json::from_slice(&raw)?;

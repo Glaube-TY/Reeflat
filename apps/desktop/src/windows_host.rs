@@ -957,6 +957,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             space: directory.clone(),
             bindings: http.bindings.clone(),
             scan,
+            transfer: Arc::default(),
         },
         settings: profile.clone(),
         updater: updater.clone(),
