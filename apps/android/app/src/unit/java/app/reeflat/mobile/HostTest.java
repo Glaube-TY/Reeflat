@@ -5,6 +5,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class HostTest {
+ @Test public void attachmentBoundaries() {
+  for (String name : new String[]{"", "a..b", "a/b", "a:b", "a\\b", "a.", "a ", "prn", "com1.txt", "LPT²", "\u0001"}) {
+   assertThrows(IllegalArgumentException.class, () -> Attachment.decode(name,"YQ=="));
+  }
+  for (String invalid : new String[]{"", "YR==", "YQ", "!!!=", java.util.Base64.getEncoder().encodeToString(new byte[1048577])}) {
+   assertThrows(IllegalArgumentException.class, () -> Attachment.decode("a.txt",invalid));
+  }
+  assertEquals(1,Attachment.decode("文件.txt","YQ==").length);
+  assertEquals(1048576,Attachment.decode("文件.txt",java.util.Base64.getEncoder().encodeToString(new byte[1048576])).length);
+ }
  @Test public void overlappingActivitiesCloseBeforeReopen() throws Exception {
   AtomicInteger active = new AtomicInteger();
   ReeflatHostCoordinator<Integer> hosts = new ReeflatHostCoordinator<>((elapsed, phase) -> {});

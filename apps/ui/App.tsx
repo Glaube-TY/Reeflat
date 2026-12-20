@@ -1,6 +1,6 @@
 import {translate} from "./language";
 import type {NoticeRoute} from "./notification-feed";
-import {refreshViews} from "./view-host";
+import {refreshViews,retirementChannel} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
@@ -68,6 +68,8 @@ function StartupScreen() {
   const seen = new Set<string>();
   const started = Date.now();
   let active = true;
+  let disconnect:(()=>void)|undefined;
+  cleanup(()=>disconnect?.());
   let initial = true;
   let notice:((route:NoticeRoute)=>Promise<void>)|undefined;
   const registerNotice=(open:(route:NoticeRoute)=>Promise<void>)=>{notice=open;};
@@ -141,6 +143,7 @@ function StartupScreen() {
         context=current.context;
         applyWorkbench(current);
         if(active)session.set({current,plugins});
+        if(active&&(next.desktop||next.browser)&&!disconnect)disconnect=retirementChannel(!!next.browser);
         if(active&&(next.desktop||next.android))requestAnimationFrame(()=>void signalReady().catch(()=>{}));
       }
       if(active)void readPending();

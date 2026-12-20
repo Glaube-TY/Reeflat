@@ -1,0 +1,9 @@
+{
+  "name": "reeflat-workbench",
+  "private": true,
+  "dependencies": {
+    "@reeflat/contracts": "file:packages/contracts",
+    "node-diff3": "3.2.0",
+    "yaml": "2.9.1"
+  }
+}

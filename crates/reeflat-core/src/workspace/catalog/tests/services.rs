@@ -3,6 +3,16 @@ use super::*;
 pub(in crate::workspace::catalog) fn with_services(
     test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
 ) -> Result<()> {
+    with_platform(None, test)
+}
+fn with_platform(
+    platform: Option<Arc<dyn Platform>>,
+    test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
+) -> Result<()> {
+    static SERVICE_FIXTURES: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+    let _fixture = SERVICE_FIXTURES[0]
+        .try_lock()
+        .unwrap_or_else(|_| SERVICE_FIXTURES[1].lock().unwrap());
     let (parent, _proof, root) = super::super::super::tests::create()?;
     let settings = parent.path().join("installation");
     std::fs::create_dir(&settings)?;
@@ -11,10 +21,23 @@ pub(in crate::workspace::catalog) fn with_services(
         Options {
             settings,
             installation: id()?,
-            backend: "android".into(),
-            frontend: "mobile".into(),
-            capabilities: vec![],
-            platform: None,
+            backend: if platform.is_some() {
+                "windows"
+            } else {
+                "android"
+            }
+            .into(),
+            frontend: if platform.is_some() {
+                "desktop"
+            } else {
+                "mobile"
+            }
+            .into(),
+            capabilities: platform
+                .iter()
+                .map(|_| "system.files.open".to_owned())
+                .collect(),
+            platform,
             force_safe: false,
         },
         builtin_packages()?,
@@ -27,8 +50,28 @@ pub(in crate::workspace::catalog) fn with_services(
             json!({"mount":"mobilePrimary","pluginKey":plugin,"viewKey":"main","dialogs":true}),
         )
     };
-    let notes = open("notes");
-    let tasks = open("tasks");
+    let notes = if host.options.platform.is_some() {
+        let state = call(&api, "platform.workspaces.read", json!({}));
+        let workspace = &state["workspaces"][0]["id"];
+        let panel = id()?;
+        call(
+            &api,
+            "platform.workspaces.change",
+            json!({"context":host.context(),"requestId":id()?,"action":"createPanel","workspaceId":workspace,"panelId":panel,"moduleKey":"notes","viewKey":"main","state":state["state"]}),
+        );
+        call(
+            &api,
+            "platform.views.open",
+            json!({"mount":"desktop","key":"notes","workspaceId":workspace,"panelId":panel,"viewKey":"main","dialogs":true}),
+        )
+    } else {
+        open("notes")
+    };
+    let tasks = if host.options.platform.is_some() {
+        Value::Null
+    } else {
+        open("tasks")
+    };
     let result = test(&host, &api, notes, tasks);
     host.close();
     result
@@ -163,6 +206,51 @@ fn installed_services_reopen() -> Result<()> {
     let first = Host::new(Arc::new(root), options(), builtin_packages()?)?;
     let notes = first.previous("notes").unwrap();
     let tasks = first.previous("tasks").unwrap();
+    let waiting = {
+        let api = first.api();
+        let surface = call(
+            &api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":"notes","viewKey":"main","dialogs":true}),
+        );
+        let note = id()?;
+        view_call(
+            &api,
+            &surface,
+            "notes/create",
+            json!({"noteId":note,"requestId":id()?,"title":"Test","body":"","tags":[]}),
+        )?;
+        let choice = view_call(&api, &surface, "notes/task-links", json!({"id":note}))?;
+        let send = |action: &str, request: &Value, mut input: Value| {
+            input["surfaceId"] = surface["surfaceId"].clone();
+            input["requestId"] = request.clone();
+            call(&api, &format!("platform.dialogs.{action}"), input)
+        };
+        let selection = &choice["requestId"];
+        let edit = |request: &Value, values: &str| {
+            send(
+                "edit",
+                request,
+                json!({"revision":1,"valuesBase64":STANDARD.encode(values)}),
+            )
+        };
+        assert_eq!(edit(selection, r#"{"selection":"new"}"#)["revision"], 2);
+        send("submit", selection, json!({"revision":2,"confirmed":true}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while send("read", selection, json!({}))["completed"] != true {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        send("ack", selection, json!({}));
+        let form = call(
+            &api,
+            "platform.views.describe",
+            json!({"surfaceId":surface["surfaceId"]}),
+        )["dialogRequestId"]
+            .clone();
+        assert_eq!(edit(&form, r#"{"title":"shore"}"#)["revision"], 2);
+        form
+    };
     first.close();
     drop(first);
     let root = Root::open(
@@ -175,6 +263,17 @@ fn installed_services_reopen() -> Result<()> {
     let reopened = Host::new(Arc::new(root), options(), builtin_packages()?)?;
     assert_eq!(reopened.previous("notes").unwrap(), notes);
     assert_eq!(reopened.previous("tasks").unwrap(), tasks);
+    let drafts = reopened.retained_dialogs("notes", &reopened.binding("notes")?.installation)?;
+    let draft = drafts
+        .iter()
+        .find(|draft| waiting == draft.request_id)
+        .ok_or(MISSING)?;
+    assert_eq!(draft.phase, "waiting");
+    assert_eq!(draft.revision, 2);
+    assert_eq!(
+        draft.raw_values.as_ref().unwrap().get(),
+        r#"{"title":"shore"}"#
+    );
     for key in ["notes", "tasks", "welcome"] {
         assert!(reopened.binding(key)?.current());
     }
@@ -368,15 +467,63 @@ fn documents_and_references() -> Result<()> {
 }
 
 #[test]
-fn attachment_chunks_and_reconciliation() -> Result<()> {
+fn first_rename_without_device_reference_history() -> Result<()> {
     with_services(|_, api, notes, _| {
+        let file = id()?;
+        let saved = view_call(
+            api,
+            &notes,
+            "notes/create",
+            json!({"noteId":file,"requestId":id()?,"title":"Before","body":"正文","tags":[]}),
+        )?;
+        let source = string(&saved, "source").replace("Before", "After");
+        let changed = view_call(
+            api,
+            &notes,
+            "notes/replace",
+            json!({"fileId":file,"requestId":id()?,"expectedRevision":1,"expectedVersionId":saved["versionId"],"source":source}),
+        )?;
+        assert_eq!(changed["status"], "committed");
+        assert_eq!(changed["revision"], 2);
+        let read = view_call(api, &notes, "notes/read", json!({"fileId":file}))?;
+        assert_eq!(read["text"], source);
+        Ok(())
+    })
+}
+
+struct AttachmentViewer(AtomicU64);
+impl Platform for AttachmentViewer {
+    fn supports(&self, operation: &str) -> bool {
+        operation == "system.files.open"
+    }
+    fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
+        Err(DENIED)
+    }
+    fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+        assert_eq!(size, 8193);
+        assert_eq!(path.file_name().unwrap(), "附件.txt");
+        assert_eq!(digest(std::fs::read(path)?), hash);
+        match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => Err(DENIED),
+            _ => Err(UNKNOWN),
+        }
+    }
+    fn dispatch(&self, _: &str, _: &str, _: &Value) -> Result<Value> {
+        Err(DENIED)
+    }
+}
+#[test]
+fn attachment_chunks_and_reconciliation() -> Result<()> {
+    let viewer = Arc::new(AttachmentViewer(AtomicU64::new(0)));
+    with_platform(Some(viewer.clone()), |host, api, notes, _| {
         let invoke =
             |key: &str, input: Value| view_call(api, &notes, &format!("notes/{key}"), input);
         let bytes = vec![42u8; 8193];
         let asset = id()?;
         let request = id()?;
         let hash = digest(&bytes);
-        let begin = json!({"assetId":asset,"requestId":request,"metadataId":id()?,"metadataRequestId":id()?,"hash":hash,"name":"附件.bin","extension":"bin","totalBytes":bytes.len()});
+        let begin = json!({"assetId":asset,"requestId":request,"metadataId":id()?,"metadataRequestId":id()?,"hash":hash,"name":"附件.txt","extension":"txt","totalBytes":bytes.len()});
         let first = invoke("asset-begin", begin.clone())?;
         let append = |version: &Value, offset: usize, part: &[u8]| {
             invoke(
@@ -407,6 +554,28 @@ fn attachment_chunks_and_reconciliation() -> Result<()> {
             json!({"assetId":asset,"revision":1,"offset":8192}),
         )?;
         assert_eq!(part["contentBase64"], STANDARD.encode([42]));
+        let open =
+            |revision: u64| invoke("asset-open", json!({"assetId":asset,"revision":revision}));
+        assert!(open(2).is_err());
+        assert_eq!(viewer.0.load(Ordering::SeqCst), 0);
+        let installation = host.binding("notes")?.installation.clone();
+        for state in ["accepted", "rejected", "unknown"] {
+            let result = open(1);
+            assert_eq!(result.is_ok(), state == "accepted", "{result:?}");
+            let rows = call(
+                api,
+                "platform.system.actions.list",
+                json!({"installationId":installation}),
+            );
+            let row = rows.as_array().unwrap().last().unwrap();
+            assert_eq!(row["state"], state);
+            call(
+                api,
+                "platform.system.actions.observe",
+                json!({"installationId":installation,"requestIds":[row["requestId"]],"allowUnknown":state=="unknown"}),
+            );
+        }
+        assert_eq!(viewer.0.load(Ordering::SeqCst), 3);
         Ok(())
     })
 }

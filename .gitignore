@@ -29,6 +29,7 @@ local.properties
 /apps/android/app/src/test/
 /apps/mobile/
 /apps/web/
+/apps/ui/generated-emoji/
 /fixtures/
 /kernel/
 /packages/*/test/

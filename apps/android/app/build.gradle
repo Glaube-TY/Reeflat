@@ -10,6 +10,9 @@ def generated = layout.buildDirectory.dir("generated/workbench")
 android {
     namespace = "app.reeflat.mobile"
     buildFeatures { buildConfig = true }
+    androidResources {
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

@@ -43,7 +43,7 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
   </View>
  </View>});
 }
-export interface Item {label:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean}
+export interface Item {label:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
 export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void){
  let selected=false;
  const policy=menuGroups(source,items.length);
@@ -81,6 +81,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
       if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
      }}>
      <Text style={{fontSize:14,color:item.danger?theme().danger:theme().text}}>{item.label}</Text>
+     {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={theme().accent}/>}</View>}
      {item.children&&<Icon name="reeflat-chevron-right" size={10}/>}
     </View></>)}
    </View>});

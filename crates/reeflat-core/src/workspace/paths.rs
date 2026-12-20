@@ -79,6 +79,30 @@ fn plain(m: &fs::Metadata) -> Result<()> {
     }
     require(m.is_dir() || m.is_file(), UNSAFE)
 }
+pub(super) fn device_parents_present(root: &Path, path: &Path) -> Result<bool> {
+    let mut parent = root.to_owned();
+    for part in path
+        .parent()
+        .ok_or(UNSAFE)?
+        .strip_prefix(root)
+        .map_err(|_| UNSAFE)?
+        .components()
+    {
+        let std::path::Component::Normal(name) = part else {
+            return Err(UNSAFE);
+        };
+        parent.push(name);
+        match parent.symlink_metadata() {
+            Ok(metadata) => {
+                plain(&metadata)?;
+                require(metadata.is_dir(), UNSAFE)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
 pub(super) fn ancestry(path: &Path) -> Result<()> {
     require(
         path.is_absolute()

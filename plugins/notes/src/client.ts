@@ -6,7 +6,7 @@ import {mergeNote} from './merge.ts';
 import {WriteAttemptError} from '../../../sdk/plugin/sync.js';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
 import {noteNameError,type NoteNameError} from './paths.ts';
-import {createAssetClient} from './assets.ts';
+import {createAssetClient,type AssetRuntime} from './assets.ts';
 export class NoteTitleError extends Error {constructor(readonly reason:NoteNameError){super(reason);this.name='NoteTitleError';}}
 export function titleErrorText(reason:NoteNameError,zh:boolean):string {
  const messages={empty:"notes.enterANoteName",invalid:"notes.theNoteNameContainsAForbiddenCharacterOr",reserved:"notes.thisNameIsReservedChooseAnotherName",long:"notes.theNoteNameIsTooLong",duplicate:"notes.aNoteOrFolderWithThisNameAlready",path:"notes.theNotePathIsTooLongShortenThe"} as const;
@@ -43,7 +43,8 @@ function validRow(row:NoteRow):boolean{return !!row&&isReeflatId(row.fileId)&&Nu
 const invalid=():never=>{throw new OperationError('capability_unavailable');};
 const maximumNoteBytes=4*1024*1024;
 
-export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authoritative'='local') {
+export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authoritative'='local',runtime?:AssetRuntime) {
+ const allocateId=runtime?.allocateId??newReeflatId;
  const call=<T>(operation:string,input:unknown):Promise<T>=>{if(new TextEncoder().encode(JSON.stringify(input)).length>12000)return Promise.reject(new OperationError('body_too_large'));return invoke(operation,input) as Promise<T>;};
  async function children(parentId:string|null,cursor?:string,onPreview?:(items:readonly NoteRow[])=>void,signal?:AbortSignal):Promise<NotePage> {
   const preview:NoteRow[]=[],seen=new Set<string>();
@@ -168,7 +169,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
  }
  async function setFavorite(fileId:string,state:FavoriteState){
   if(favoriteAttempts.has(fileId))throw new OperationError('plugin_outcome_unknown');
-  const input={fileId,favoriteId:state.favoriteId??newReeflatId(),requestId:newReeflatId(),expectedRevision:state.revision,favorite:!state.favorite};
+  const input={fileId,favoriteId:state.favoriteId??await allocateId(),requestId:await allocateId(),expectedRevision:state.revision,favorite:!state.favorite};
   favoriteAttempts.set(fileId,input);
   try{confirmFavorite(input,await call<FileWriteOutcome>('set-favorite',input));}
   catch(cause){
@@ -323,7 +324,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   if(result.status==='committed'&&result.deleted!==(operation==='delete'))throw new OperationError('plugin_outcome_unknown',result);
   return acknowledge(result);
  }
-  return {...createAssetClient(call),favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveRecovery,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
+  return {...createAssetClient(call,runtime),favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveRecovery,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
 }
 
 export type NotesClient=ReturnType<typeof createNotesClient>;

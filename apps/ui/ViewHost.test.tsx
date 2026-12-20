@@ -11,7 +11,7 @@ test("原生注册表拒绝缺失视图，导航回执区分面板与代次",()=
  expect(hasView({moduleKey:"welcome",viewKey:"main"})).toBe(true);
  for(const route of ["notes/main","notes/recent","notes/topic","notes/favorites","tasks/main","tasks/today"]){
   const [moduleKey,viewKey]=route.split("/");
-  expect(hasView({moduleKey,viewKey})).toBe(false);
+  expect(hasView({moduleKey,viewKey})).toBe(moduleKey==="notes");
  }
  expect(sameSurface(mounted,{...mounted,generation:2})).toBe(false);
  expect(navigationReceipt(mounted)).toEqual({targetSurfaceId:"a",targetGeneration:1});

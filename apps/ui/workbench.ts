@@ -1,4 +1,5 @@
 import {host} from "nsh";
+import {OperationError} from "../../packages/contracts/src/index";
 import type {Geometry,PanelLayout} from "./layout";
 
 export type Locale="zh"|"en";
@@ -24,7 +25,7 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  abort?.addEventListener("abort",cancel);
  try{
  const answer=JSON.parse(await host.call<string>("command",packet));
- if(!answer.ok)throw Error(answer.code);
+ if(!answer.ok)throw new OperationError(answer.code,answer.result);
  return answer.result;
  }finally{abort?.removeEventListener("abort",cancel);}
 }

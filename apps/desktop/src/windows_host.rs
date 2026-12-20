@@ -98,6 +98,13 @@ const SAFE: u32 = WM_APP + 9;
 const NORMAL: u32 = WM_APP + 10;
 const ZOOM: u32 = WM_APP + 13;
 const CHOOSE: u32 = WM_APP + 14;
+const EXIT: u32 = WM_APP + 15;
+const RETIRE_REPLY: u32 = WM_APP + 16;
+const INSTALL: u32 = WM_APP + 17;
+const INSTALL_RESULT: u32 = WM_APP + 18;
+const RESTORED: u32 = WM_APP + 19;
+mod retirement;
+use retirement::{Destination, Retirement};
 mod settings;
 static EXPLORER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRIMARY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -131,6 +138,11 @@ unsafe extern "system" fn window(
     let main = parent.0 as usize == PRIMARY.load(Ordering::Acquire);
     unsafe {
         match message {
+            WM_CLOSE if main => notify(EXIT),
+            WM_SIZE if main && wparam.0 == SIZE_RESTORED as usize => {
+                notify(RESTORED);
+                notify(RESIZE);
+            }
             DRAG_TITLE if main => {
                 let mut cursor = windows::Win32::Foundation::POINT::default();
                 if GetCursorPos(&mut cursor).is_ok()
@@ -308,6 +320,7 @@ fn edition(exe: &std::path::Path, dev: bool) -> &'static str {
     }
 }
 struct Window {
+    retirement: Arc<std::sync::Mutex<Retirement>>,
     edition: &'static str,
     logs: PathBuf,
     parent: HWND,
@@ -348,6 +361,8 @@ impl Window {
             )?;
             view.set_ui_scale(settings::scale(&self.settings));
             let channel = view.host();
+            self.retirement = Arc::default();
+            Retirement::register(&self.retirement, &channel);
             for &action in settings::ACTIONS {
                 let controls = self.controls.clone();
                 let parent = self.parent.0 as usize;
@@ -364,6 +379,9 @@ impl Window {
             let edition = self.edition;
             let logs = self.logs.clone();
             for &action in &crate::updates::ACTIONS {
+                if action == "update.install" {
+                    continue;
+                }
                 let sender = self.update_requests.clone();
                 let updater = self.updater.clone();
                 channel.handle(action, move |call| {
@@ -476,11 +494,7 @@ fn answer_update(updater: &crate::updates::Updates, action: &str, call: HostCall
         Ok(state) => serde_json::json!({"ok":true,"result":state}),
         Err(code) => serde_json::json!({"ok":false,"code":code}),
     };
-    let installing = action == "update.install" && result["result"]["phase"] == "handoff";
     call.resolve(result.to_string().into());
-    if installing {
-        notify(WM_CLOSE)
-    }
 }
 fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     if let Err(TrySendError::Full(call) | TrySendError::Disconnected(call)) = queue.try_send(call) {
@@ -664,6 +678,9 @@ fn pick_space(
                 GetClientRect(parent, &mut rect)?;
                 MoveWindow(view.0.hwnd(), 0, 0, rect.right, rect.bottom.max(1), true)?;
                 continue;
+            }
+            if message.hwnd == parent && message.message == EXIT {
+                break;
             }
             if message.hwnd == parent && message.message == SELECT {
                 let Ok(call) = requests.try_recv() else {
@@ -939,6 +956,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let transfer = std::thread::spawn(move || {
         for (action, call) in pending {
             answer_update(&controller, action, call);
+            if action == "update.install" {
+                notify(INSTALL_RESULT);
+            }
         }
     });
     let mut appearance = host
@@ -950,6 +970,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     appearance["spaceName"] =
         serde_json::json!(directory.file_name().unwrap_or_default().to_string_lossy());
     let mut window = Window {
+        retirement: Arc::default(),
         ready: appearance,
         controls: settings::Settings {
             host: host.clone(),
@@ -979,8 +1000,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     updater.enrich(&boot);
     crate::supervisor::report("ready");
-    if crate::supervisor::guarded() {
-        unsafe { SetTimer(Some(parent), 1, 1000, None) };
+    if unsafe { SetTimer(Some(parent), 1, 1000, None) } == 0 {
+        return Err("retirement timer unavailable".into());
     }
     let restart = unsafe {
         let mut message = MSG::default();
@@ -991,19 +1012,106 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
             if message.hwnd == parent {
-                match message.message {
-                    WM_TIMER if message.wParam.0 == 1 && crate::supervisor::guarded() => {
+                let mut action = message.message;
+                let mut supervised = false;
+                if action == WM_TIMER && message.wParam.0 == 1 {
+                    if crate::supervisor::guarded() {
                         crate::supervisor::report("pulse");
                         if let Ok(line) = commands.try_recv() {
-                            match line.as_str() {
-                                "safe" => break Some("--safe-mode"),
-                                "restart" => break Some("--normal-mode"),
-                                "close" => break None,
-                                _ => {}
-                            }
+                            supervised = true;
+                            action = match line.as_str() {
+                                "close" => EXIT,
+                                "safe" => SAFE,
+                                "restart" => NORMAL,
+                                _ => WM_TIMER,
+                            };
+                        }
+                    }
+                    if action == WM_TIMER {
+                        action = RETIRE_REPLY;
+                    }
+                }
+                if action == SHOW
+                    || action == RESTORED && window.retirement.lock().unwrap().hiding()
+                {
+                    window.complete_retirement(true);
+                    if action == RESTORED {
+                        continue;
+                    }
+                }
+                if action == INSTALL_RESULT {
+                    let mut gate = window.retirement.lock().unwrap();
+                    if !gate.installing {
+                        continue;
+                    }
+                    if updater.snapshot()["phase"] == "handoff" {
+                        break None;
+                    }
+                    gate.installing = false;
+                    drop(gate);
+                    window.resume(String::new());
+                    continue;
+                }
+                if action == HIDE
+                    && (tray.is_none()
+                        || !reeflat_core::workspace::ApplicationSettings::open(&profile)
+                            .and_then(|prefs| prefs.window(None))
+                            .is_ok_and(|prefs| prefs["minimizeToTray"] == true))
+                {
+                    continue;
+                }
+                if matches!(
+                    action,
+                    RETIRE_REPLY
+                        | EXIT
+                        | HIDE
+                        | EDIT
+                        | SETTINGS
+                        | OPEN_REMINDER
+                        | CHOOSE
+                        | SAFE
+                        | NORMAL
+                        | INSTALL
+                ) {
+                    let decision = if action == RETIRE_REPLY {
+                        window.complete_retirement(false)
+                    } else {
+                        let install = if action == INSTALL {
+                            let Some(call) = window.retirement.lock().unwrap().take_install()
+                            else {
+                                continue;
+                            };
+                            Some(call)
+                        } else {
+                            None
+                        };
+                        window.request_retirement(Destination {
+                            action,
+                            supervised,
+                            install,
+                        })
+                    };
+                    let Some(destination) = decision else {
+                        continue;
+                    };
+                    if let Some(call) = destination.install {
+                        if let Err(error) =
+                            window.update_requests.try_send(("update.install", call))
+                        {
+                            let (_, call) = match error {
+                                TrySendError::Full(pair) | TrySendError::Disconnected(pair) => pair,
+                            };
+                            call.reject("busy");
+                            window.resume(String::new());
+                        } else {
+                            window.retirement.lock().unwrap().installing = true;
                         }
                         continue;
                     }
+                    action = destination.action;
+                }
+                match action {
+                    EXIT => break None,
                     RESIZE => {
                         window.resize();
                         continue;
@@ -1018,16 +1126,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             if response["ok"] == true {
                                 window.view = None;
-                                window.restore(&response["result"].to_string())?
+                                host.suspend_views();
+                                window.restore(&response["result"].to_string())?;
+                                continue;
                             }
                         }
+                        window.resume(String::new());
                         continue;
                     }
                     SHOW | EDIT | SETTINGS => {
-                        if message.message != SHOW {
+                        if action != SHOW {
                             window.view = None;
+                            host.suspend_views();
                         }
-                        window.restore(match message.message {
+                        window.restore(match action {
                             EDIT => "edit",
                             SETTINGS => "settings",
                             _ => "restore",
@@ -1041,11 +1153,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    HIDE if tray.is_some()
-                        && reeflat_core::workspace::ApplicationSettings::open(&profile)
-                            .and_then(|prefs| prefs.window(None))
-                            .is_ok_and(|prefs| prefs["minimizeToTray"] == true) =>
-                    {
+                    HIDE => {
                         let _ = ShowWindow(parent, SW_HIDE);
                         window.view = None;
                         host.suspend_views();
@@ -1060,7 +1168,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     SAFE | NORMAL => {
-                        break Some(if message.message == SAFE {
+                        break Some(if action == SAFE {
                             "--safe-mode"
                         } else {
                             "--normal-mode"

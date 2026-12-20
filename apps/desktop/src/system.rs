@@ -25,6 +25,7 @@ pub const OPERATIONS: &[&str] = &[
     "system.programs.icon",
     "system.programs.open",
     "system.programs.menu",
+    "system.files.open",
     "system.files.open-outcome",
     "system.launch.outcome",
     "system.applications.list",

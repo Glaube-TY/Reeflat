@@ -712,6 +712,37 @@ fn typed_constraints_and_original_cells() -> Result<()> {
     Ok(())
 }
 #[test]
+fn device_read_distinguishes_missing_and_unsafe_parents() -> Result<()> {
+    let (parent, _key, root) = create()?;
+    let plugin = session(&root)?;
+    let read = |path: &str| {
+        call(
+            &plugin,
+            "files.scoped.read",
+            json!({"scope":"device","path":path}),
+        )
+    };
+    let path = parent.path().join("active/files/notes/.local");
+    let missing = "reference-locations/folder/2.json";
+    assert_eq!(read(missing)?, Value::Null);
+    assert!(!path.exists());
+    assert!(read("missing/../2.json").is_err());
+    backup::ensure_dir(&path)?;
+    assert_eq!(read(missing)?, Value::Null);
+    assert!(!path.join("reference-locations").exists());
+    fs::write(path.join("reference-locations"), "file")?;
+    assert_eq!(read(missing), Err(UNSAFE));
+    let outside = parent.path().join("outside");
+    fs::create_dir(&outside)?;
+    let alias = path.join("link");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside, &alias)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &alias)?;
+    assert_eq!(read("link/missing/2.json"), Err(UNSAFE));
+    Ok(())
+}
+#[test]
 fn object_lease_and_path_substitution() -> Result<()> {
     let (parent, _key, root) = create()?;
     let plugin = session(&root)?;

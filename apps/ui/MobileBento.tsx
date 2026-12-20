@@ -2,7 +2,7 @@ import {View,Text,signal,effect,cleanup} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {PluginView} from "./PluginView";
-import {sameSurface,type Reach,type Surface} from "./view-host";
+import {sameSurface,refreshCard,type Reach,type Surface} from "./view-host";
 import {Button} from "./ShellControls";
 import {invoke,type Plugin} from "./workbench";
 import {cardEntry,entries,openingQueue,mayRelease,releaseAfter,retryDelay,type HomeLayout,type Entry,type HomeCard} from "./mobile-home";
@@ -28,7 +28,7 @@ export function MobileBento(p:{layout:HomeLayout;records:Plugin[];locale:Languag
    current.dialogRequestId=next.dialogRequestId;
    return !next.dialogRequestId;
   }
-  const summary={visible,protected:()=>!!surface?.dialogRequestId,refresh};
+  const summary={visible,protected:()=>!!surface?.dialogRequestId,refresh:async()=>await refresh()&&!!surface&&visible()&&await refreshCard(surface)};
   if(entry)p.cards.set(card.id,summary);
   async function mount(){
    if(!entry||!alive||!visible()||opening)return;
@@ -59,7 +59,7 @@ export function MobileBento(p:{layout:HomeLayout;records:Plugin[];locale:Languag
   return <View onLayout={event=>top.set(event.bounds.origin.y)} style={{width:card.size==="W"||p.width<316?p.width:(p.width-12)/2,height,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],borderRadius:14,boxShadow:theme()["mobile-home-shadow"],overflow:"hidden"}}>
   {!entry?<Text role="status" style={{textAlign:"center",marginTop:14,fontSize:14,color:theme()["text-secondary"]}}>{translate(p.locale,"workbench.theComponentIsUnavailable")}</Text>:
   failed()?<Button variant="text" height={48} fontSize={12} color={theme()["text-secondary"]} label={translate(p.locale,"sdk.retry")} press={()=>enqueue(mount)}/>:
-  mounted()&&<PluginView initial={mounted()} locale={p.locale} components={p.components} reach={p.reach} options={card.options}/>}</View>;
+  mounted()&&<PluginView initial={mounted()} locale={p.locale} components={p.components} reach={p.reach} options={card.options} visible={visible()} active={p.active} app={entry.row} bentoSize={card.size}/>}</View>;
  }
  return <View class="flex-row flex-wrap" onLayout={event=>start.set(event.bounds.origin.y)} style={{gap:12,width:p.width}}>
  {p.layout.cards.map((card,index)=><Card card={card} index={index}/>)}

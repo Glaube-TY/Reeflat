@@ -1,4 +1,4 @@
-import {View,Text,Image,Scroll,signal,effect,cleanup,type ViewRef,type GestureResponderEvent} from "nsh";
+import {View,Text,Image,Scroll,signal,effect,cleanup,type ScrollRef,type ViewRef,type GestureResponderEvent} from "nsh";
 import type {JSX} from "nsh/jsx-runtime";
 import {icons} from "./icons";
 import {appearanceTokens as theme,semanticIcons} from "./native-appearance";
@@ -38,11 +38,13 @@ export function IconPicker(props:{label:string;value?:string;disabled?:boolean;o
  <Image src={semanticIcons()[name]} style={{width:24,height:24,tintColor:theme().text}}/></View>)}</View></Scroll>});}
  return <View ref={node=>anchor=node} role="button" focusable accessibilityLabel={props.label} disabled={props.disabled} onPress={()=>void open()}><Text>{props.label}</Text></View>;
 }
-export function VirtualList<Row>(props:{rows:readonly Row[];identify:(row:Row)=>string;render:(row:Row,index:number)=>JSX.Element}){
+export function VirtualList<Row>(props:{rows:readonly Row[];onEnd?:()=>void;bind?:(scroll:(index:number)=>void)=>void;identify:(row:Row)=>string;render:(row:Row,index:number)=>JSX.Element}){
  const viewport=signal({top:0,height:0}),revision=signal(0),sizes=new Map<string,number>();
  const range=()=>{revision();const box=viewport();return listWindow(props.rows.map(props.identify),sizes,box.top,box.height);};
- return <Scroll class="flex-1" onLayout={event=>{const old=viewport(),height=event.bounds.size.height;if(height!==old.height)viewport.set({...old,height});}}
-  onScroll={event=>{const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});}}>
+ let scroll:ScrollRef;
+ props.bind?.(index=>{const offsets=range().offsets,{height,top}=viewport();if(index>=0&&index+1<offsets.length&&(offsets[index]<top||offsets[index+1]>top+height))scroll?.scrollTo({y:Math.max(0,offsets[index]-height/2),animated:false});});
+ return <Scroll ref={node=>scroll=node} class="flex-1" onLayout={event=>{const old=viewport(),height=event.bounds.size.height;if(height!==old.height)viewport.set({...old,height});}}
+  onScroll={event=>{const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});if(event.offset.y+old.height>=range().offsets.at(-1)!-8)props.onEnd?.();}}>
  <View style={{height:range().top}}/>{props.rows.slice(range().first,range().end).map((row,offset)=><View onLayout={event=>{const key=props.identify(row),height=event.bounds.size.height;if(height>0&&sizes.get(key)!==height){sizes.set(key,height);revision.set(revision()+1);}}}>{props.render(row,range().first+offset)}</View>)}<View style={{height:range().bottom}}/>
  </Scroll>;
 }

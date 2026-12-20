@@ -71,7 +71,7 @@ export function Board(props:BoardProps){
  const panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
  const guides=signal<LayoutUpdate|null>(null),size=signal({width:1,height:1}),epoch=signal(0);
  const history=layoutJournal<Layouts>();
- const surfaces:string[]=[];
+ const surfaces:Surface[]=[];
  const pickerOpen=()=>layerOpen("panel-palette");
  effect(()=>{
   if(!props.edit){chosen.set("");return;}
@@ -79,7 +79,7 @@ export function Board(props:BoardProps){
  });
  let active=true,launcher:ViewRef;
  const close=(surfaceId:string)=>invoke("platform.views.close",{surfaceId}).catch(()=>{});
- cleanup(()=>{active=false;for(const surface of surfaces)void close(surface);});
+ cleanup(()=>{active=false;for(const surface of surfaces)void close(surface.surfaceId);});
  async function open(member:Member,index:number){
   const {moduleKey:key,panelId,viewKey}=member;
   const plugin=props.plugins.find(row=>row.key===key),view=plugin?.views.find(row=>row.key===viewKey);
@@ -89,7 +89,7 @@ export function Board(props:BoardProps){
    try{
     const mounted=await invoke<Surface>("platform.views.open",{key,viewKey,workspaceId,panelId,mount:"desktop",dialogs:true});
     if(!active)await close(mounted.surfaceId);
-    else{surfaces.push(mounted.surfaceId);surface=mounted;}
+    else{surfaces.push(mounted);surface=mounted;}
    }catch(reason){if(active)feedback.show(String(reason),{tone:"error"});}
   }
   return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
@@ -228,7 +228,7 @@ export function Board(props:BoardProps){
     {props.current.preferences.panelHeadersVisible&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
      <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.moduleKey}</Text>
     </View>}
-    <PluginView initial={panel.surface} locale={props.locale} components={picker} titlebar={props.top} reach={reach}/>
+    <PluginView initial={panel.surface} locale={props.locale} components={picker} titlebar={props.top} reach={reach} active={!props.edit} panelHeadersVisible={props.current.preferences.panelHeadersVisible} workspaceMenu={menu}/>
    </View>
    {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={()=>end()} onTouchCancel={()=>end(true)}>
     <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}

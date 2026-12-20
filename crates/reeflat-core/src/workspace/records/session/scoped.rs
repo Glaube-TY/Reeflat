@@ -133,12 +133,21 @@ impl Session<'_> {
         s.changed();
         Ok(())
     }
-    fn scoped_path(&self, s: &Stores, scope: &str, name: &str, write: bool) -> Result<PathBuf> {
+    fn scoped_path(
+        &self,
+        s: &Stores,
+        scope: &str,
+        name: &str,
+        write: bool,
+    ) -> Result<Option<PathBuf>> {
         self.check(write)?;
         let path = if scope == "device" {
             valid_path(name)?;
             let base = s.path.join("files").join(&self.module).join(".local");
             let path = base.join(name);
+            if !write && !device_parents_present(&s.path, &path)? {
+                return Ok(None);
+            }
             if write {
                 backup::ensure_dir(path.parent().ok_or(ARG)?)?;
                 let marker = base.join(".nosync");
@@ -185,7 +194,7 @@ impl Session<'_> {
             path.to_owned()
         };
         ancestry(&path)?;
-        Ok(path)
+        Ok(Some(path))
     }
     fn scoped_input(&self, db: &Connection, request: &str) -> Result<Option<Scoped>> {
         Ok(db.query_row("SELECT request_id,path,scope,expected_hash,total_bytes,deleting,body,revision,phase FROM plugin_scoped_file_requests WHERE request_id=? AND installation_id=? AND module_key=?",params![request,self.installation,self.module],|r|Ok(Scoped{request:r.get(0)?,path:r.get(1)?,scope:r.get(2)?,expected:r.get(3)?,total:r.get(4)?,deleting:r.get(5)?,bytes:r.get(6)?,revision:r.get(7)?,phase:r.get(8)?})).optional()?)
@@ -202,7 +211,9 @@ impl Session<'_> {
             "files.grants.list" => return Ok(json!(self.directories(s)?)),
             "files.scoped.read" => {
                 require(!runtime.prepare("SELECT 1 FROM plugin_scoped_file_requests WHERE installation_id=? AND module_key=? AND path=? AND scope=? AND phase='prepared'")?.exists(params![self.installation,self.module,name,scope])?,UNKNOWN)?;
-                let path = self.scoped_path(s, scope, name, false)?;
+                let Some(path) = self.scoped_path(s, scope, name, false)? else {
+                    return Ok(Value::Null);
+                };
                 if !present(&path)? {
                     return Ok(Value::Null);
                 }
@@ -232,7 +243,7 @@ impl Session<'_> {
                         && expected.is_none_or(valid_digest),
                     ARG,
                 )?;
-                self.scoped_path(s, scope, name, true)?;
+                self.scoped_path(s, scope, name, true)?.ok_or(UNSAFE)?;
                 if let Some(r) = self.scoped_input(runtime, request)? {
                     require(
                         r.path == name
@@ -284,7 +295,9 @@ impl Session<'_> {
                 return Ok(Value::Null);
             }
             "files.scoped.commit" | "files.scoped.reconcile" => {
-                let path = self.scoped_path(s, &r.scope, &r.path, true)?;
+                let path = self
+                    .scoped_path(s, &r.scope, &r.path, true)?
+                    .ok_or(UNSAFE)?;
                 let pin = Pin::new(path.parent().ok_or(ARG)?)?;
                 if r.phase == "committed" {
                     return Ok(r.progress());

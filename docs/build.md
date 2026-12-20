@@ -32,16 +32,23 @@ Android 使用发行版 `nsh-embed-android/nsh.aar`。
 ## 共享工作台
 
 从仓库根目录执行。
+首次构建前安装工作台和表情工具的锁定依赖。
+表情工具生成目录索引、许可和分片图像。
+目录索引、图像和整包摘要必须匹配。
 桌面编译前必须先生成原生包。
 每次修改 TSX 后都要重新生成。
 
 ```sh
+npm ci --ignore-scripts
+npm ci --prefix tools/emoji --ignore-scripts
+node tools/emoji/build.mjs
 cd apps/ui
 nsh build -o dist/native
 nsh check
 nsh test
 nsh package --target web -o dist/web
 cd ../..
+node tools/emoji/build.mjs apps/ui/dist/native apps/ui/dist/web/Reeflat
 cargo fmt --check
 cargo test --workspace --locked
 cargo check --workspace --locked
@@ -49,6 +56,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 两端使用同一份原生包。
+将原生包的 assets 目录随桌面程序分发。
+网页装配步骤同时登记 NSH 的资源映射。
 Windows 嵌入 `bundle.js` 和权限清单。
 Android 打包 `bundle.nshc` 和权限清单。
 主视图按权限清单调用宿主。

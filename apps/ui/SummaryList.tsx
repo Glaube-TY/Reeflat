@@ -1,52 +1,64 @@
 import type {JSX} from "nsh/jsx-runtime";
 import {View,Text,Scroll,signal,effect,cleanup,type ViewRef} from "nsh";
-import {Button,contextMenu,ring,run,type Item} from "./ShellControls";
+import {PluginAppIcon} from "./PluginAppIcon";
+import {DocumentIcon} from "./DocumentIcon";
+import {hoverPreview,type PreviewProtection} from "./HoverPreview";
+import {OperationError} from "../../packages/contracts/src/index";
+import type {ViewProps} from "./PluginView";
+import {Button,contextMenu,Icon,ring,run,type Item} from "./ShellControls";
 import {summaryList,type SummaryItem,type SummaryPage} from "./shared-controls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 
-export function SummaryList(p:{title:string;locale:Language;empty:string;visible:boolean;version:string;mobile:boolean;
- load:(abort:AbortSignal)=>Promise<SummaryPage>;onOpen:(id:string)=>Promise<void>;openPrimary?:()=>void;
- menu?:()=>Item[];renderPreview?:(row:SummaryItem)=>JSX.Element;controls?:()=>JSX.Element}){
- const state=signal(0),preview=signal<SummaryItem|undefined>(undefined);
- let revision=0,controller:AbortController|undefined,menu:ViewRef,hover:ReturnType<typeof setTimeout>;
- const list=summaryList(()=>state.set(++revision));
+export function SummaryList(p:{host:ViewProps;title:string;locale:Language;empty:string;visible:boolean;version:string;mobile:boolean;icon:string;
+ load:(abort:AbortSignal)=>Promise<SummaryPage>;onOpen:(id:string)=>Promise<void>;openPrimary?:()=>Promise<void>;
+ menu?:()=>Item[];renderPreview:(row:SummaryItem,protect:PreviewProtection)=>JSX.Element;controls?:()=>JSX.Element}){
+ const state=signal(0),hover=hoverPreview(p.host.session,p.renderPreview);
+ let revision=0,controller:AbortController|undefined,menu:ViewRef,origin:ViewRef;
+ const list=summaryList(()=>state.set(++revision),error=>error instanceof OperationError&&error.code==="conflict");
  const page=()=>{state();return list.state();};
- function reload(){
+ async function reload(){
   controller?.abort();controller=new AbortController();
   const abort=controller.signal;
-  leave();
-  void list.refresh(p.version,p.visible,()=>p.load(abort));
+  await list.refresh(p.version,p.visible,()=>p.load(abort));
+  return !abort.aborted&&list.state().phase==="ready";
  }
- function leave(){clearTimeout(hover);preview.set(undefined);}
- function enter(row:SummaryItem){
-  if(p.mobile||!p.renderPreview)return;
-  clearTimeout(hover);
-  hover=setTimeout(()=>preview.set(row),160);
- }
- effect(reload);
- cleanup(()=>{controller?.abort();clearTimeout(hover);list.dispose();});
+ effect(()=>{void reload();});
+ cleanup(p.host.session.summary(reload));
+ cleanup(()=>{controller?.abort();list.dispose();});
  async function options(){
   const bounds=await menu.measure();
-  if(bounds&&p.menu)contextMenu("button",{x:bounds.pagePosition.x,y:bounds.pagePosition.y+bounds.bounds.size.height},p.menu(),[],p.locale,menu);
+  if(bounds&&p.menu&&await hover.dismiss())contextMenu("button",{x:bounds.pagePosition.x,y:bounds.pagePosition.y+bounds.bounds.size.height},p.menu(),[],p.locale,menu);
  }
- return <View class="flex-1" onMouseLeave={leave}>
-  <View class="flex-row items-center" style={{minHeight:p.mobile?44:36}}>
-   <Text onPress={p.openPrimary} style={{flex:1,color:theme().text,fontWeight:600,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>
-   {p.controls?.()}
-   {p.menu&&<Button label={p.locale==="zh"?"更多":"More"} icon="reeflat-more" variant="icon" bind={node=>menu=node} press={options}/>}
-  </View>
-  <Scroll class="flex-1">
-   {page().rows.map(row=><View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={row.title}
-    onMouseEnter={()=>enter(row)} onMouseLeave={leave} onPress={()=>run(()=>p.onOpen(row.id))} hoverStyle={{backgroundColor:theme()["surface-hover"]}}
-    class="flex-row items-center" style={{minHeight:p.mobile?44:32,gap:8}}>
-    <Text style={{flex:1,color:theme().text,fontSize:14,numberOfLines:1,textOverflow:"ellipsis"}}>{row.title}</Text>
+ function rowButton(row:SummaryItem){
+  let node:ViewRef;
+  return <View role="button" ref={value=>node=value} focusable focusVisibleStyle={ring()} accessibilityLabel={row.title}
+    captureKeys={p.mobile?[]:["alt+ArrowDown"]} onKeyDown={event=>{if(!p.mobile&&!event.isComposing&&event.modifiers.alt&&event.key==="ArrowDown")hover.enter(row,node,true);}}
+    onMouseEnter={()=>{if(!p.mobile)hover.enter(row,node);}} onMouseLeave={hover.leave}
+    onPress={()=>run(async()=>{if(await hover.dismiss())await p.onOpen(row.id);})} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}
+    class="flex-row items-center" style={{minHeight:p.mobile?44:32,gap:8,paddingHorizontal:p.mobile?16:8}}>
+    {row.icon!==undefined&&<DocumentIcon value={row.icon}/>}
+    <View class={p.host.bentoSize==="S"?"flex-1":"flex-1 flex-row items-center"} style={{gap:p.host.bentoSize==="S"?0:8}}>
+    <Text style={{flexShrink:1,flexGrow:1,color:theme().text,fontSize:14,numberOfLines:1,textOverflow:"ellipsis"}}>{row.title}</Text>
     {row.detail&&<Text style={{color:row.due==="overdue"?theme().danger:theme()["text-secondary"],fontSize:12}}>{row.detail}</Text>}
-   </View>)}
+    </View>
+   </View>;
+ }
+ return <View class="flex-1" ref={node=>origin=node} style={{padding:p.mobile?0:8}}
+  onContextMenu={event=>{if(p.mobile||!p.menu)return;const point=event.pagePosition;run(async()=>{if(await hover.dismiss())contextMenu("panel",point,p.menu!(),p.host.workspaceMenu?.()??[],p.locale,origin);});}}>
+  {p.mobile?<View class="flex-row items-center" style={{minHeight:52,paddingLeft:16,paddingRight:6}}>
+   <View role="button" focusable accessibilityLabel={p.title} class="flex-1 flex-row items-center" style={{gap:6,height:44}} onPress={()=>run(()=>p.openPrimary?.())}>
+    {p.host.app?<PluginAppIcon row={p.host.app} size={18}/>:<Icon name={p.icon} size={18}/>}<Text style={{flexShrink:1,color:theme().text,fontWeight:600,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text><Icon name="reeflat-chevron-right" size={16}/>
+   </View>
+   {p.menu&&<Button label={translate(p.locale,"workbench.componentMenu")} icon="reeflat-more" variant="icon" width={44} height={44} bind={node=>menu=node} press={options}/>}
+  </View>:!p.host.panelHeadersVisible&&<Text style={{marginHorizontal:8,marginTop:4,marginBottom:8,fontWeight:600,color:theme().text}}>{p.title}</Text>}
+  <Scroll class="flex-1">
+   {p.controls?.()}
+   {page().rows.map(rowButton)}
    {page().phase==="ready"&&!page().rows.length&&<Text role="status" style={{color:theme()["text-secondary"]}}>{p.empty}</Text>}
    {page().phase==="failed"?<Button variant="text" label={translate(p.locale,"sdk.retry")} press={()=>page().more?list.more():reload()}/>:
     page().more&&<Button variant="text" disabled={page().paging} label={p.locale==="zh"?"加载更多":"Load more"} press={list.more}/>}
   </Scroll>
-  {preview()&&p.renderPreview?.(preview()!)}
+
  </View>;
 }

@@ -2,6 +2,34 @@ const sessionKey = "reeflat_session_token";
 const mobile = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width,screen.height)<=600;
 const viewMode=mobile?"mobile":"desktop";
 const searches=new Map();
+function protectDraft(event){
+  event.preventDefault();
+  event.returnValue=true;
+}
+let downloading=false;
+async function downloadAttachment(packet){
+  if(downloading)throw Error("busy");
+  if(typeof packet!=="string"||packet.length>1401000)throw Error("invalid_argument");
+  const {kind,name,contentBase64}=JSON.parse(packet);
+  if(kind!=="attachment"||typeof name!=="string"||!name||name.length>255||name.includes("..")||/[\\/:*?"<>|\x00-\x1f\x7f-\x9f]|[. ]$/.test(name)||
+    /^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(name)||
+    typeof contentBase64!=="string"||!contentBase64||contentBase64.length>1398104||contentBase64.length%4)throw Error("invalid_argument");
+  const binary=atob(contentBase64);
+  if(!binary.length||binary.length>1048576||btoa(binary)!==contentBase64)throw Error("invalid_argument");
+  const url=URL.createObjectURL(new Blob([Uint8Array.from(binary,c=>c.charCodeAt(0))],{type:"application/octet-stream"}));
+  downloading=true;
+  try{
+    const link=document.createElement("a");
+    link.download=name;
+    link.href=url;
+    link.click();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    return JSON.stringify("started");
+  }finally{
+    URL.revokeObjectURL(url);
+    downloading=false;
+  }
+}
 let client,opening,context,safe,theme;
 async function acquire(){
   const token=sessionStorage.getItem(sessionKey)||await (pending??=login().finally(()=>{pending=undefined;}));
@@ -381,6 +409,13 @@ export function createHost(player) {
     player.hostEvent("back");
   });
   return { async call(name, packet) {
+    if(name==="window.retire"){
+      if(packet===true)window.addEventListener("beforeunload",protectDraft);
+      else if(packet===false)window.removeEventListener("beforeunload",protectDraft);
+      else throw Error("invalid_argument");
+      return true;
+    }
+    if(name==="application.save")return downloadAttachment(packet);
     if(name==="navigation.guard"){
       guard=mobile&&packet===true;
       if(!unwinding){
@@ -407,7 +442,13 @@ const response=await fetch("/licenses/"+file,{redirect:"error",credentials:"omit
 if(!response.ok)throw Error("unavailable");
 return response.text();
 };
-const files=JSON.parse(await read("index.json"));
+let files;
+try{files=JSON.parse(await read("index.json"));}
+catch{
+const bundled=await fetch("/assets/_reeflat-licenses.json",{redirect:"error",credentials:"omit"});
+if(!bundled.ok)throw Error("unavailable");
+return bundled.text();
+}
 if(!Array.isArray(files)||files.length>64||!files.every(file=>typeof file==="string"&&/^[a-z0-9_-][a-z0-9._-]{0,127}$/i.test(file)))throw Error("unavailable");
 return JSON.stringify(await Promise.all(files.map(async file=>[file,await read(file)])));
 }

@@ -1,0 +1,10 @@
+{
+  "name": "reeflat-emoji",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@iconify-json/fluent-emoji": "1.2.7",
+    "emojibase-data": "18.0.0",
+    "sharp": "0.35.5"
+  }
+}

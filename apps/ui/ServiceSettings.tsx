@@ -1,5 +1,6 @@
 import {View,Text,signal,cleanup,type ViewRef} from "nsh";
 import {Progress} from "nsh/base";
+import emojiLicense from "./generated-emoji/license.json";
 import {Button,Icon,ring,confirmAction,run} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {invoke} from "./workbench";
@@ -145,6 +146,7 @@ let rows=info()?.licenses;
 if(scope.seed.browser){
 try{rows=await native<Info["licenses"]>("application.licenses");}catch{rows=[];}
 }
+rows=[...(rows??[]),["Fluent Emoji · Emojibase",emojiLicense]];
 dialog(scope,"licenses",t("settings.licenses"),680,()=> <>{rows?.length?rows.map(([name,text])=><View><Label bold text={name}/><Label small text={text}/></View>):<Label text={t("settings.licensesUnavailable")}/>}</>,undefined,undefined,licensesButton);
 }
 async function diagnostics(){

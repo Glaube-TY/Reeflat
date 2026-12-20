@@ -41,16 +41,22 @@ export function horizontalSwipe(report:(direction:"left"|"right")=>void,clock=Da
 }
 export interface SummaryItem {id:string;title:string;detail?:string;due?:"today"|"overdue";icon?:string|null}
 export interface SummaryPage {items:SummaryItem[];next?:()=>Promise<SummaryPage>}
-export function summaryList(notify:()=>void){
+export function summaryList(notify:()=>void,conflict?:(reason:unknown)=>boolean){
+ let first:()=>Promise<SummaryPage>;
  let epoch=0,scope="",rows:SummaryItem[]=[],next:SummaryPage["next"],phase:"idle"|"loading"|"ready"|"failed"="idle",paging=false;
  function state(){return {rows,more:!!next,phase,paging};}
- async function load(ticket:number,request:()=>Promise<SummaryPage>,append:boolean){
+ async function load(ticket:number,request:()=>Promise<SummaryPage>,append:boolean):Promise<void>{
   try{const page=await request();if(ticket!==epoch)return;
    const seen=new Set(append?rows.map(row=>row.id):[]);const incoming=page.items.filter(row=>{if(seen.has(row.id))return false;seen.add(row.id);return true;});
    rows=append?[...rows,...incoming]:incoming;next=page.next;phase="ready";
-  }catch{if(ticket===epoch)phase="failed";}finally{if(ticket===epoch){paging=false;notify();}}
+  }catch(reason){
+   if(ticket!==epoch)return;
+   if(append&&conflict?.(reason)){next=undefined;rows=[];return await load(++epoch,first,false);}
+   phase="failed";
+  }finally{if(ticket===epoch){paging=false;notify();}}
  }
  return {state,async refresh(key:string,available:boolean,request:()=>Promise<SummaryPage>){
+  first=request;
   const ticket=++epoch;if(scope!==key||!available){rows=[];next=undefined;}scope=key;paging=false;phase=available?"loading":"idle";notify();if(available)await load(ticket,request,false);
  },async more(){if(!next||paging)return;paging=true;notify();await load(epoch,next,true);},dispose(){epoch++;rows=[];next=undefined;}};
 }

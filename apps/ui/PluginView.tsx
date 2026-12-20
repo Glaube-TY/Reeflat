@@ -1,18 +1,25 @@
 import type {JSX} from "nsh/jsx-runtime";
 import {Text,signal,cleanup} from "nsh";
 import {Welcome} from "../../plugins/welcome/src/views/main";
+import {NotesView} from "../../plugins/notes/src/views/main";
+import {RecentNotes} from "../../plugins/notes/src/views/recent";
+import {FavoriteNotes} from "../../plugins/notes/src/views/favorites";
+import {TopicNotes} from "../../plugins/notes/src/views/topic";
+import type {Item} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {registerViewSession,type Surface,type Reach,type Destination,type ViewSession} from "./view-host";
 
-type ViewProps={locale:Language;surface:()=>Surface;session:ViewSession;components:()=>void;options?:Record<string,string>};
+type Context={locale:Language;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
+export type ViewProps=Context&{surface:()=>Surface;session:ViewSession;available:boolean;readOnly:boolean;contentRevision:number;openPrimary?:()=>Promise<void>;syncPolicy?:"local"|"hub-authoritative"};
 const registry=new Map<string,(props:ViewProps)=>JSX.Element>([
+ ["notes/main",NotesView],["notes/recent",RecentNotes],["notes/favorites",FavoriteNotes],["notes/topic",TopicNotes],
  ["welcome/main",p=><Welcome locale={p.locale} components={p.components} create={async moduleKey=>{await p.session.reach({moduleKey,viewKey:"main",create:true});}}/>]
 ]);
 export function hasView(target:Destination){
  return registry.has(target.moduleKey+"/"+target.viewKey);
 }
-export function PluginView(p:{initial?:Surface;locale:Language;reach:Reach;components:()=>void;titlebar?:number;options?:Record<string,string>}){
+export function PluginView(p:Context&{initial?:Surface;reach:Reach;titlebar?:number}){
  const initial=p.initial;
  function unavailable(){return <Text role="status" style={{marginTop:14,textAlign:"center",fontSize:14,color:theme()["text-secondary"]}}>{translate(p.locale,"workbench.theComponentIsUnavailable")}</Text>;}
  if(!initial||!initial.trustedBuiltin)return unavailable();
@@ -21,5 +28,9 @@ export function PluginView(p:{initial?:Surface;locale:Language;reach:Reach;compo
  cleanup(()=>session.close());
  const render=registry.get(initial.moduleKey+"/"+initial.viewKey);
  if(!render)return unavailable();
- return render({locale:p.locale,surface,session,components:p.components,options:p.options});
+ return render({surface,session,components:p.components,get options(){return p.options;},get locale(){return p.locale;},
+  get visible(){return p.visible??true;},get active(){return p.active??true;},get available(){return surface().trustedBuiltin;},
+  get readOnly(){return surface().readOnly;},get contentRevision(){return surface().contentRevision;},
+  get panelHeadersVisible(){return p.panelHeadersVisible;},get bentoSize(){return p.bentoSize;},app:p.app,workspaceMenu:p.workspaceMenu,
+  returnFromDetail:p.returnFromDetail,openPrimary:initial.mount==="mobileBento"?async()=>{await p.reach({moduleKey:initial.moduleKey,viewKey:"main"});}:undefined});
 }

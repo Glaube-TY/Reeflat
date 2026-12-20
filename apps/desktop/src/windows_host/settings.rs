@@ -16,6 +16,7 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.link",
     "application.open-logs",
     "application.save",
+    "attachment.digest",
     "difference.upload",
     "difference.progress",
     "application.info",
@@ -64,13 +65,22 @@ impl Settings {
         let input = call
             .data()
             .as_str()
-            .filter(|raw| raw.len() <= 24 * 1024 * 1024)
+            .filter(|raw| {
+                raw.len()
+                    <= if action == "attachment.digest" {
+                        1_398_124
+                    } else {
+                        24 * 1024 * 1024
+                    }
+            })
             .and_then(|raw| reeflat_contract::wire::decode_value(raw.as_bytes()).ok());
         if let Some(v) = input.as_ref()
             && (action == "difference.upload"
-                || action == "application.save" && v["kind"] == "difference")
+                || action == "application.save"
+                    && matches!(v["kind"].as_str(), Some("difference" | "attachment")))
         {
             let upload = action == "difference.upload";
+            let attachment = !upload && v["kind"] == "attachment";
             let key = v["id"].as_str().unwrap_or_default().to_owned();
             let mut state = self.transfer.lock().unwrap();
             if state.is_some() {
@@ -81,7 +91,11 @@ impl Settings {
             drop(state);
             let controls = self.clone();
             std::thread::spawn(move || {
-                let result = controls.transfer(parent, upload, &key);
+                let result = if attachment {
+                    save_attachment(parent, input.as_ref().unwrap())
+                } else {
+                    controls.transfer(parent, upload, &key)
+                };
                 *controls.transfer.lock().unwrap() = None;
                 match result {
                     Ok(v) => call.resolve(v.to_string().into()),
@@ -101,7 +115,7 @@ impl Settings {
         }
     }
     fn transfer(&self, parent: usize, upload: bool, key: &str) -> Result<Value, &'static str> {
-        let Some(path) = choose(parent, upload, false)? else {
+        let Some(path) = choose(parent, upload, false, None)? else {
             return Ok(json!(false));
         };
         let progress = |offset: u64, size: u64| {
@@ -229,12 +243,13 @@ impl Settings {
                 );
             }
             "difference.progress" => return Ok(json!(*self.transfer.lock().unwrap())),
+            "attachment.digest" => return attachment_digest(input),
             "application.save" if text("kind")? == "diagnostics" => {
                 let content = text("content")?;
                 if content.len() > 1 << 20 {
                     return Err(invalid);
                 }
-                let Some(path) = choose(parent, false, true)? else {
+                let Some(path) = choose(parent, false, true, None)? else {
                     return Ok(json!(false));
                 };
                 std::fs::write(path, content).map_err(|_| "storage_error")?;
@@ -244,15 +259,94 @@ impl Settings {
         Ok(json!(true))
     }
 }
-fn choose(parent: usize, upload: bool, diagnostics: bool) -> Result<Option<PathBuf>, &'static str> {
+fn attachment_bytes(input: &Value) -> Result<(&str, Vec<u8>), &'static str> {
+    let invalid = "invalid_argument";
+    let name = input["name"].as_str().ok_or(invalid)?;
+    let encoded = input["contentBase64"].as_str().ok_or(invalid)?;
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.is_empty()
+        || name.encode_utf16().count() > 255
+        || name.contains("..")
+        || name.ends_with([' ', '.'])
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || ["COM", "LPT"].into_iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix)
+            })
+        })
+    {
+        return Err(invalid);
+    }
+    Ok((name, attachment_content(encoded)?))
+}
+fn attachment_digest(input: &Value) -> Result<Value, &'static str> {
+    let fields = input
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .ok_or("invalid_argument")?;
+    let bytes = attachment_content(
+        fields
+            .get("contentBase64")
+            .and_then(Value::as_str)
+            .ok_or("invalid_argument")?,
+    )?;
+    reeflat_contract::sha256(bytes.as_slice())
+        .map(Value::String)
+        .map_err(|_| "invalid_argument")
+}
+fn attachment_content(encoded: &str) -> Result<Vec<u8>, &'static str> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let invalid = "invalid_argument";
+    if encoded.is_empty() || encoded.len() > 1_398_104 {
+        return Err(invalid);
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| invalid)?;
+    if bytes.is_empty() || bytes.len() > 1 << 20 {
+        return Err(invalid);
+    }
+    Ok(bytes)
+}
+fn save_attachment(parent: usize, input: &Value) -> Result<Value, &'static str> {
+    let (name, bytes) = attachment_bytes(input)?;
+    let Some(path) = choose(parent, false, false, Some(name))? else {
+        return Ok(json!(false));
+    };
+    std::fs::write(path, bytes).map_err(|_| "storage_error")?;
+    Ok(json!(true))
+}
+fn choose(
+    parent: usize,
+    upload: bool,
+    diagnostics: bool,
+    attachment: Option<&str>,
+) -> Result<Option<PathBuf>, &'static str> {
     use windows::Win32::UI::Controls::Dialogs::*;
     let invalid = "invalid_argument";
     let extension = if diagnostics { w!("txt") } else { w!("zip") };
     let mut file = [0u16; 32768];
+    if let Some(name) = attachment {
+        for (slot, unit) in file.iter_mut().zip(name.encode_utf16()) {
+            *slot = unit;
+        }
+    }
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: HWND(parent as *mut _),
-        lpstrDefExt: extension,
+        lpstrDefExt: if attachment.is_some() {
+            Default::default()
+        } else {
+            extension
+        },
         lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         Flags: (if upload {
@@ -262,7 +356,9 @@ fn choose(parent: usize, upload: bool, diagnostics: bool) -> Result<Option<PathB
         }) | OFN_NOCHANGEDIR
             | OFN_DONTADDTORECENT
             | OFN_PATHMUSTEXIST,
-        lpstrFilter: if diagnostics {
+        lpstrFilter: if attachment.is_some() {
+            w!("*\0*.*\0")
+        } else if diagnostics {
             w!("Text\0*.txt\0")
         } else {
             w!("ZIP\0*.zip\0")
@@ -288,15 +384,56 @@ fn choose(parent: usize, upload: bool, diagnostics: bool) -> Result<Option<PathB
         String::from_utf16(&file[..file.iter().position(|c| *c == 0).ok_or(invalid)?])
             .map_err(|_| invalid)?,
     );
-    if !path
-        .extension()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(if diagnostics { "txt" } else { "zip" }))
+    if attachment.is_none()
+        && !path.extension().is_some_and(|suffix| {
+            suffix.eq_ignore_ascii_case(if diagnostics { "txt" } else { "zip" })
+        })
     {
         return Err(invalid);
     }
     Ok(Some(path))
 }
 
+#[test]
+fn attachments_accept_only_bounded_canonical_bytes_and_leaf_names() {
+    assert_eq!(
+        attachment_digest(&json!({"contentBase64":"YWJj"})),
+        Ok(json!(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ))
+    );
+    assert!(attachment_digest(&json!({"contentBase64":"YQ==","path":"a"})).is_err());
+    for malformed in ["", "YQ", "YR==", "YQ==\n", "%%%="] {
+        assert!(attachment_digest(&json!({"contentBase64":malformed})).is_err());
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for name in [
+        "",
+        "../a",
+        "..",
+        "a\\b",
+        "a:b",
+        "com1.zip",
+        "CON",
+        "LPT².txt",
+        "a.",
+        "a ",
+        "a\nb",
+    ] {
+        assert!(attachment_bytes(&json!({"name":name,"contentBase64":"YQ=="})).is_err());
+    }
+    for invalid in ["", "YQ", "YQ===", "YR==", "a!bc"] {
+        assert!(attachment_bytes(&json!({"name":"a","contentBase64":invalid})).is_err());
+    }
+    for size in [1, 1048576, 1048577] {
+        let input = json!({"name":"文件.png","contentBase64":STANDARD.encode(vec![1u8;size])});
+        assert_eq!(attachment_bytes(&input).is_ok(), size <= 1048576);
+        assert_eq!(
+            attachment_digest(&json!({"contentBase64":input["contentBase64"]})).is_ok(),
+            size <= 1048576
+        );
+    }
+}
 #[test]
 fn bridge_keeps_local_credentials_native() {
     for action in ["platform.local-api.read", "platform.local-api.configure"] {

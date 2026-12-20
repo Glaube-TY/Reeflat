@@ -151,16 +151,19 @@ public final class MainActivity extends Activity {
                     JSONObject input = new JSONObject((String)request);
                     String kind = upload ? "upload" : input.getString("kind");
                     boolean report = kind.equals("diagnostics");
-                    if (!upload && !report && !kind.equals("difference")) throw new IOException();
+                    boolean attachment = kind.equals("attachment");
+                    if (!upload && !report && !attachment && !kind.equals("difference")) throw new IOException();
+                    String title = attachment ? input.getString("name") : report ? "diagnostics.txt" : "difference.zip";
+                    byte[] payload = attachment ? Attachment.decode(title,input.getString("contentBase64")) : null;
                     Intent picker = new Intent(upload ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE).setType(report ? "text/plain" : "application/zip");
-                    if (!upload) picker.putExtra(Intent.EXTRA_TITLE,report ? "diagnostics.txt" : "difference.zip");
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType(attachment ? "application/octet-stream" : report ? "text/plain" : "application/zip");
+                    if (!upload) picker.putExtra(Intent.EXTRA_TITLE,title);
                     document = uri -> {
                         if (uri == null) { reply.resolve("false");return; }
                         copying = true;
                         worker.execute(()->{
                             try {
-                                String response = transfer(uri, kind, input);
+                                String response = transfer(uri, kind, input, payload);
                                 runOnUiThread(()->{if (!isDestroyed()) reply.resolve(response);});
                             } catch (Exception failure) {
                                 runOnUiThread(()->{if (!isDestroyed()) reply.reject("document_unavailable");});
@@ -173,15 +176,18 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String transfer(Uri uri, String kind, JSONObject input) throws Exception {
+    private String transfer(Uri uri, String kind, JSONObject input, byte[] payload) throws Exception {
         if (isDestroyed() || preparing) throw new IOException();
         android.content.ContentResolver resolver = getContentResolver();
-        if (kind.equals("diagnostics")) {
-            String text = input.getString("content");
-            if (text.length() > 1048576) throw new IOException();
+        if (payload != null || kind.equals("diagnostics")) {
+            if (payload == null) {
+                String text = input.getString("content");
+                if (text.length() > 1048576) throw new IOException();
+                payload = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
             try (java.io.OutputStream output = resolver.openOutputStream(uri, "wt")) {
                 if (output == null) throw new IOException();
-                output.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                output.write(payload);
             }
             return "true";
         }

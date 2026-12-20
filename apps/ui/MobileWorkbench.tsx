@@ -1,6 +1,6 @@
 import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,type ViewRef} from "nsh";
 import {PluginView,hasView} from "./PluginView";
-import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
+import {deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
 import {layers,layersVisible} from "./LayerHost";
@@ -96,7 +96,10 @@ export function MobileWorkbench(p:Props){
  function back(){
   if(layers.escapeKey(false,false))return;
   if(opening)return;
-  if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected()))run(async()=>{if(await leaveViews([mounted.get(selected())!]))finish();});else finish();
+  if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected()))run(async()=>{
+   const route=selected(),surface=mounted.get(route)!;
+   if(!await backWithin(surface)&&await leaveViews([surface])&&selected()===route)finish();
+  });else finish();
  }
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
@@ -230,7 +233,7 @@ export function MobileWorkbench(p:Props){
  {secondary()&&selected()!=="settings"&&selected()!=="editor"&&selected()!=="search"&&<Header surface={selected()==="welcome/main"} locale={p.locale} title={selected()==="library"?t("workbench.mobileComponents"):find(selected())?.view.title[p.locale]??""} back={back}/>}
  {libraryMounted()&&<View style={{flex:1,display:hidden(selected()==="library")}}><MobileLibrary records={records()} locale={p.locale} open={open} extensions={extensions}/></View>}
  {visited().map(route=><View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
- <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents}/>
+ <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
  </View>)}
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}

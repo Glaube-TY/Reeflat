@@ -1,0 +1,229 @@
+import {platform,View,Text,signal,cleanup,effect,untracked,type ViewRef} from "nsh";
+import {Input} from "nsh/base";
+import type {JSX} from "nsh/jsx-runtime";
+import {translate} from "../../i18n/messages.mts";
+import {isReeflatId} from "../../../../packages/contracts/src/index";
+import {Button,contextMenu,type Item} from "../../../../apps/ui/ShellControls";
+import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
+import {DocumentIcon,DocumentIconPicker} from "../../../../apps/ui/DocumentIcon";
+import {hoverPreview,type PreviewProtection} from "../../../../apps/ui/HoverPreview";
+import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
+import {Editor,type MarkdownHandle} from "../../../../apps/ui/markdown/Editor";
+import {native} from "../../../../apps/ui/SettingsControls";
+import {assetDataURL} from "../assets";
+import {allocate,invoke,type Sidebar} from "../../../../apps/ui/workbench";
+import type {Point} from "../../../../apps/ui/layers";
+import type {ViewProps} from "../../../../apps/ui/PluginView";
+import {createNotesClient,type NoteRow,type OpenNote} from "../client";
+import {noteDraft} from "../draft";
+import {noteResources,NoteReferences} from "../Resources";
+import {NoteAction} from "../Actions";
+import {NotesSidebar} from "../Sidebar";
+import {noteMerge} from "../Merge.tsx";
+
+type Compact={id:string;protect:PreviewProtection;open:(id:string)=>Promise<void>};
+export function NotesView(p:ViewProps&{compact?:Compact}){
+ const compact=p.compact,zh=p.locale==="zh",t=(key:string,args?:string[])=>translate(p.locale,"notes."+key,args);
+ const api=createNotesClient(p.session.operation,p.syncPolicy??"local",{
+  allocateId:allocate,
+  sha256:platform.os==="windows"?bytes=>native<string>("attachment.digest",{contentBase64:assetDataURL(bytes,"application/octet-stream").split(",")[1]}):undefined
+ });
+ const width=signal(0),sidebar=signal(244),navigation=signal(false),documentWidth=signal(0),version=signal(0);
+ const action=signal<"move"|"delete"|null>(null),merging=signal(false),tagging=signal(false),tag=signal(""),tagError=signal("");
+ const tagHover=signal(false),modes=signal<(()=>JSX.Element)|undefined>(undefined),outline=signal<(()=>JSX.Element)|undefined>(undefined),query=signal("");
+ const refresh=()=>version.set(untracked(version)+1),writable=()=>p.available&&!p.readOnly;
+ const draft=noteDraft(api,writable,t,zh,refresh),current=draft.current;
+ const id=signal("");
+ effect(()=>id.set(current()?.file.fileId??""));
+ const title=()=>String(current()?.note.fields.title??""),icon=()=>current()?.note.fields.icon as string|null??null;
+ const tags=()=>current()?.note.fields.tags as string[]??[],single=()=>width()<=600,touch=()=>p.surface().mount!=="desktop"||single();
+ const visible=()=>p.visible!==false&&p.available;
+ const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||!!draft.attempt()||draft.merge();
+ const resources=noteResources(api,p.locale,id,source=>!!editor?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch);
+ let titleInput:ViewRef,tagField:ViewRef,editor:MarkdownHandle,tree:{showTag:(tag:string)=>void;reveal:()=>void};
+ let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false,saved:Sidebar|undefined;
+ const hover=compact?undefined:hoverPreview<string>(p.session,(fileId,protect)=><NotesView {...p} compact={{id:fileId,protect,open}}/>);
+ const key="notes-sidebar";
+ if(!compact)void invoke<Sidebar>("platform.ui.sidebars.read").then(value=>{saved=value;sidebar.set(Math.min(640,Math.max(160,value.widths[key]??244)));},()=>{});
+ async function resize(next:number){
+  if(!saved)return;
+  try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{key,state:saved.state,width:Math.round(next)});}
+  catch{saved=await invoke<Sidebar>("platform.ui.sidebars.read");sidebar.set(saved.widths[key]??244);}
+ }
+ cleanup(()=>{alive=false;menuTicket++;linkTicket++;});
+ effect(()=>{draft.blocked.set(!!action()||merging()||resources.busy()||!!tag().trim());});
+ let lastRevision=p.contentRevision;
+ effect(()=>{
+  if(visible()&&p.contentRevision!==lastRevision){
+   lastRevision=p.contentRevision;untracked(()=>void draft.refreshCurrent());
+  }
+ });
+ async function leave(){
+  if(resources.busy()||tagIME||action()||merging())return false;
+  if(tagging()&&!finishTag())return false;
+  return draft.leave();
+ }
+ async function ready(){return !resources.busy()&&!action()&&!merging()&&(!tagging()||finishTag())&&(!hover||await hover.dismiss());}
+ async function select(fileId:string,detail=false){
+  requested=true;menuTicket++;
+  if(!isReeflatId(fileId)||!await ready()||!await draft.select(fileId))return false;
+  if(detail)origin=fileId;else if(origin!==fileId)origin="";
+  navigation.set(false);return true;
+ }
+ async function open(fileId:string){
+  if(compact)return compact.open(fileId);
+  if(!await select(fileId))throw Error("note_unavailable");
+ }
+ async function create(parent:string|null=null,source?:OpenNote){
+  requested=true;menuTicket++;
+  if(!await ready())return false;
+  origin="";navigation.set(false);
+  const created=await draft.create(parent,source?String(source.note.fields.title):t("untitled"),source);
+  if(created&&alive)titleInput?.focus();
+  return created;
+ }
+ async function back(){
+  if(compact)return false;
+  if(tagging()){finishTag();return true;}
+  if(single()&&!navigation()&&id()){
+   if(!await ready()||!await draft.save())return true;
+   if(origin&&origin===id()&&p.returnFromDetail){origin="";await p.returnFromDetail();}
+   else navigation.set(true);
+   return true;
+  }
+  return false;
+ }
+ if(compact){compact.protect(leave);void draft.select(compact.id);}
+ else p.session.bind(async target=>{
+  if(target.detail){
+   if(target.detail.operationKey!=="open-source-note"||!await select(target.detail.entityId,true))throw Error("not_found");
+  }else if(target.create&&!await create())throw Error("create_failed");
+ },leave,back);
+ function first(row:NoteRow){
+  if(!requested&&!current()&&!draft.reading()&&!p.surface().navigation?.detail&&!p.surface().navigation?.create){
+   requested=true;void draft.select(row.fileId);
+  }
+ }
+ async function menu(row:NoteRow,point:Point,node:ViewRef){
+  const ticket=++menuTicket,fileId=row.fileId;
+  if(!await ready()||ticket!==menuTicket)return;
+  const valid=()=>alive&&ticket===menuTicket&&visible();
+  const disabled=()=>!valid()||controlsDisabled()||!!row.conflicted;
+  let state:Awaited<ReturnType<typeof api.favoriteState>>|undefined;
+  if(!row.conflicted)try{state=await api.favoriteState(fileId);}catch{}
+  if(!valid())return;
+  const favorite=state;
+  async function choose(){
+   if(!favorite||disabled())return;
+   menuTicket++;
+   try{await api.setFavorite(fileId,favorite);refresh();}
+   catch{draft.problem.set(t("unableToUpdateFavoritesTryAgain"));}
+  }
+  async function edit(kind:"rename"|"move"|"delete"){
+   if(disabled()||!await select(fileId)||!await draft.save()||current()?.conflict)return;
+   if(kind==="rename")titleInput?.focus();else action.set(kind);
+  }
+  const items:Item[]=favorite||row.conflicted?[{label:t(favorite?.favorite?"removeFromFavorites":"addToFavorites"),disabled:disabled(),press:choose}]:[
+   {label:zh?"收藏状态不可用":"Favorite status unavailable",disabled:true},
+   {label:t("retry"),press:()=>valid()&&menu(row,point,node)}];
+  items.push({label:t("rename"),disabled:disabled(),press:()=>edit("rename")},{label:t("newChildNote"),disabled:disabled(),press:()=>!disabled()&&create(fileId)},
+   {label:t("move"),disabled:disabled(),press:()=>edit("move")},{label:t("delete"),divider:true,danger:true,disabled:disabled(),press:()=>edit("delete")});
+  contextMenu(p.workspaceMenu?"panel":"button",point,items,p.workspaceMenu?.()??[],p.locale,node);
+ }
+ async function finished(){
+  const previous=action();action.set(null);draft.blocked.set(false);
+  if(previous==="delete"){draft.clear();requested=false;navigation.set(true);}else await draft.refreshCurrent();
+  refresh();
+ }
+ function addTag(){if(!controlsDisabled()){navigation.set(false);tagging.set(true);requestAnimationFrame(()=>tagField?.focus());}}
+ function finishTag(cancel=false){
+  if(tagIME)return false;
+  const value=tag().trim();
+  if(!cancel&&value&&!tags().includes(value)&&!draft.change({tags:[...tags(),value]})){tagError.set(t("notSavedYourInputIsKeptRetry"));return false;}
+  tagError.set("");tag.set("");tagging.set(false);draft.blocked.set(false);
+  if(draft.pending())void draft.save();return true;
+ }
+ function merge(){
+  if(merging()||!current())return;
+  merging.set(true);noteMerge(api,current()!,p.locale,()=>!writable(),draft.resolved,()=>{merging.set(false);draft.resume();});
+ }
+ function hoverLink(wiki:string,anchor:ViewRef,enter:boolean){
+  const ticket=++linkTicket,fileId=id();
+  if(!hover||touch())return;
+  if(!enter){hover.leave();return;}
+  void api.resolveReference(fileId,{wiki}).then(value=>{
+   if(ticket===linkTicket&&id()===fileId&&value.kind==="note")hover.enter(value.id,anchor);
+  },()=>{});
+ }
+ const inset=()=>documentWidth()>600?Math.max(65,(documentWidth()-780)/2):20;
+ function status(){
+  return <View class="flex-row items-center" style={{flexShrink:1}}>
+   <Text role="status" style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
+    {resources.error()||draft.problem()||(p.readOnly?t("readOnly"):draft.status())}
+   </Text>
+   {draft.deleted()?<Button variant="text" label={t("saveDraftAsNewNote")} press={()=>create(null,current()!)}/>:draft.merge()?<Button variant="text" label={t("mergeChanges")} press={merge}/>:
+    draft.failedCreation()?<Button variant="text" label={t("retryCreate")} press={()=>create(current()?.note.fields.parentId as string|null??null,current()!)}/>:
+    draft.problem()&&draft.pending()&&!draft.attempt()?<Button variant="text" label={t("retry")} press={draft.save}/>:null}
+   {draft.parked().size>0&&<Button variant="text" label={t("previousNoteUnsaved")} press={()=>select(draft.parked().keys().next().value!)}/>}
+  </View>;
+ }
+ function count(value:number){
+  return <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,paddingVertical:4,gap:12}}>
+   <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} hover={(target,node)=>{if(!touch())hover?.enter(target,node);}} leave={()=>hover?.leave()}/>
+   <View class="flex-1"/><Text style={{fontSize:12,color:theme()["text-muted"]}}>{value} {zh?"字符":"characters"}</Text>{status()}</View>;
+ }
+ const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={actions=>editor=actions}
+   options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
+   status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?4:inset()} count={compact?()=>null:count}
+   source={current()?.note.body??""} onChange={body=>draft.change({},body)} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
+   onLink={resources.link} onFiles={resources.files} onSave={draft.save} image={resources.image} onHoverLink={hoverLink} completions={resources.completions}/>;
+ if(compact)return <View class="flex-1" style={{padding:4,gap:4}}>
+  {id()?<><View class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text>
+   <Button variant="icon" icon="reeflat-expand" label={t("expand")} press={()=>compact.open(id())}/></View>
+   {content()}{(draft.problem()||draft.pending()||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
+ </View>;
+ const showTree=()=>!single()||navigation()||!id(),showDocument=()=>!single()||!!id()&&!navigation();
+ const sidebarWidth=()=>Math.min(width()*.55,sidebar());
+ let edge:{x:number;y:number;id:number}|undefined;
+ const titleRow=()=><View class="flex-1 flex-row items-center" style={{gap:12}}>
+   <DocumentIconPicker label={t("changeDocumentIcon")} locale={p.locale} touch={touch()} value={icon()} disabled={controlsDisabled()} onSelect={async value=>draft.change({icon:value})&&await draft.save()}/>
+   <Input ref={node=>titleInput=node} value={title()} disabled={controlsDisabled()} accessibilityLabel={t("noteTitle")}
+    onChange={event=>draft.change({title:event.value})} onCompositionChange={event=>event.composing?draft.composing.set(true):draft.resume()} onSubmit={()=>void draft.save()}
+    style={{flex:1,padding:0,borderWidth:0,height:40,fontSize:width()<=680?26:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
+  </View>;
+ return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
+  <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
+   <NotesSidebar api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
+    disabled={!writable()||!!action()||draft.creating()||merging()} bind={value=>tree=value} query={query.set} outline={()=>outline()?.()??<Text style={{color:theme()["text-muted"]}}>{t("selectANote")}</Text>}
+    fold={folded=>editor?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
+   {!single()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeNotesSidebar")} width={sidebarWidth()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}
+  </View>
+  <View class="flex-1" onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
+   onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
+   onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
+   {id()?<View class="flex-1" style={{flexDirection:"column"}}>
+    <View style={{paddingLeft:single()?12:documentWidth()>600?inset()-45:20,paddingRight:single()?12:20,paddingTop:single()?0:width()<=680?8:20,paddingBottom:4,gap:single()?0:4}}>
+     <View class="flex-row items-center" style={{gap:8}}>
+      {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={44} width={44} press={()=>void back()}/>}
+      {width()>680&&titleRow()}<View class="flex-1" style={{display:width()<=680?"flex":"none"}}/>{modes()?.()}
+     </View>
+     {width()<=680&&<View class="flex-row items-center">{titleRow()}</View>}
+    </View>
+    {!!draft.titleError()&&<Text role="alert" style={{paddingVertical:10,paddingHorizontal:20,color:theme().warning,backgroundColor:theme()["warning-soft"]}}>{draft.titleError()}</Text>}
+    <View class="flex-row flex-wrap items-center" onMouseEnter={()=>tagHover.set(true)} onMouseLeave={()=>tagHover.set(false)} style={{paddingHorizontal:single()?12:inset(),gap:4,paddingBottom:single()?4:8}}>
+     {tags().map((value,index)=><View class="flex-row items-center" style={{backgroundColor:theme()["surface-soft"],borderRadius:6}}>
+      <Button variant="ghost" label={value} width={touch()&&value.length<2?44:undefined} height={touch()?44:24} fontSize={12} press={()=>{tree.showTag(value);navigation.set(true);}}/>
+      <Button variant="icon" icon="reeflat-close" disabled={controlsDisabled()} size={12} label={t("removeTag",[value])} height={touch()?44:24} width={touch()?44:20} press={()=>draft.change({tags:tags().filter((_,i)=>i!==index)})}/>
+     </View>)}
+     {tagging()?<Input accessibilityLabel={t("documentTag")} ref={node=>tagField=node} value={tag()} placeholder={t("tagName")} onChange={event=>tag.set(event.value)} onCompositionChange={event=>tagIME=event.composing}
+      onSubmit={()=>finishTag()} onBlur={()=>finishTag()} style={{width:128,height:touch()?44:28,color:theme().text,backgroundColor:theme()["input-bg"]}}/>:
+      <View style={{opacity:touch()||tagHover()?1:0}}><Button variant="ghost" icon="reeflat-tag" label={t("addDocumentTag")} height={touch()?44:24} size={14} fontSize={12} disabled={controlsDisabled()} press={addTag}/></View>}
+     {!!tagError()&&<Text role="alert" style={{color:theme().danger}}>{tagError()}</Text>}
+    </View>
+    {action()&&<NoteAction kind={action()!} api={api} value={current()!} locale={p.locale} readOnly={!writable()} cancel={()=>{action.set(null);titleInput?.focus();}} done={finished}/>}
+    {content()}
+   </View>:<View class="flex-1 items-center justify-center">{(draft.problem()||draft.reading())&&<Text style={{color:theme()["text-muted"]}}>{draft.problem()||t("loading2")}</Text>}
+    <Button label={t("newNote")} disabled={!writable()} press={()=>create()}/></View>}
+  </View>
+ </View>;
+}
