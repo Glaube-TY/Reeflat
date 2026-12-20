@@ -7,6 +7,7 @@ import {Titlebar,type HostSeed} from "./Startup";
 import {SidebarSeparator} from "./SharedControls";
 import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
+import {badgeColors} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
 import {allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Workbench,type Sidebar} from "./workbench";
 
@@ -64,18 +65,17 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
   return change({action:"reorder",workspaceId:"",order});
  }
  function settings(){
-  const categories:[string,string,SymbolName][]=[["通用","General","reeflat-settings"],["AI 助理","AI assistant","reeflat-assistant"],["数据空间","Data spaces","reeflat-folder-open"],["扩展","Extensions","reeflat-puzzle"],["个人账号","Account","reeflat-account"],["账号与同步","Sync","reeflat-sync"],["网络服务","Network","reeflat-network"],["插件接口","Plugin API","reeflat-api"],["关于","About","reeflat-info"]];
-  let close:ViewRef;
-  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top(),initialFocus:()=>close?.focus(),returnFocus:()=>settingsButton?.focus(),
-   content:()=><View class="flex-row" style={{width:Math.min(1000,windowSize().width-48),height:Math.min(680,windowSize().height-top()-48),borderRadius:10,overflow:"hidden",backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
+  const categories:[string,string,SymbolName][]=[["通用","General","reeflat-settings"],["AI 助理","AI assistant","reeflat-assistant"],["数据空间","Data spaces","reeflat-database"],["扩展","Extensions","reeflat-component"],["个人账号","Account","reeflat-account"],["账号与同步","Sync","reeflat-sync"],["网络服务","Network","reeflat-network"],["插件接口","Plugin API","reeflat-api"],["关于","About","reeflat-info"]];
+  let category:ViewRef;
+  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top(),initialFocus:()=>category?.focus(),returnFocus:()=>settingsButton?.focus(),
+   content:()=><View class="flex-row" style={{width:Math.min(1000,windowSize().width-48),height:Math.min(680,windowSize().height-top()-48),borderRadius:10,overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border}}>
     <View style={{width:168,paddingHorizontal:12,paddingVertical:16,gap:4,backgroundColor:theme().canvas,borderRightWidth:1,borderColor:theme()["border-soft"]}}>
-     {categories.map(([label,en,icon],index)=><View class="flex-row items-center" style={{gap:8,height:36,paddingHorizontal:12,borderRadius:6,backgroundColor:index?"transparent":theme().surface}}>
-      <Icon name={icon} color={theme()["button-text"]}/><Text style={{color:theme().text,fontSize:14}}>{zh()?label:en}</Text>
+     {categories.map(([label,en,icon],index)=><View ref={node=>{if(!index)category=node;}} focusable={!index} focusVisibleStyle={ring()} class="flex-row items-center" style={{gap:8,height:36,paddingHorizontal:12,borderRadius:6,backgroundColor:index?"transparent":theme().surface}}>
+      <Icon name={icon} color={index?theme()["tab-text"]:theme().accent}/><Text style={{color:index?theme()["tab-text"]:theme().text,fontSize:14}}>{zh()?label:en}</Text>
      </View>)}
     </View>
     <View class="flex-1 flex-row justify-between" style={{paddingHorizontal:28,paddingTop:16}}>
      <Text style={{color:theme()["text-muted"],fontSize:13}}>{zh()?"设置内容将在 R10b-2 接入":"Settings pages · R10b-2"}</Text>
-     <Button variant="icon" icon="reeflat-close" label={zh()?"关闭":"Close"} bind={node=>close=node} press={()=>layers.dismiss("programmatic")}/>
     </View>
    </View>});
  }
@@ -95,7 +95,7 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
    style={{height:32,paddingHorizontal:11,borderWidth:1,borderColor:selected()?theme().border:"transparent",borderRadius:6,backgroundColor:selected()?theme()["sidebar-selected-bg"]:"transparent",boxShadow:selected()?theme()["card-shadow"]:undefined}}
    hoverStyle={{backgroundColor:selected()?theme()["sidebar-selected-bg"]:theme()["row-hover-bg"]}}
    onPress={()=>{if(!dragging)run(()=>select(row.id));}}
-   onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()},{label:t("rename"),press:()=>begin(row)},{label:t("removeWorkspace"),danger:true,press:remove}],global(),props.locale,origin)}
+   onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()},{label:t("rename"),press:()=>begin(row)},{label:t("removeWorkspace"),press:remove}],global(),props.locale,origin)}
    onKeyDown={event=>{if(event.modifiers.alt&&["ArrowUp","ArrowDown"].includes(event.key))run(()=>reorder(index,index+(event.key==="ArrowUp"?-1:1)));}}
    onTouchStart={event=>{start=event.pageY;dragging=false;}}
    onTouchMove={event=>{
@@ -114,7 +114,7 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
    if(!panel)throw Error("view_unavailable");
    await select(panel.workspaceId);await layers.dismiss("programmatic");
   }});
-  return <View style={{width:sidebarWidth(),height:floating?Math.min(windowSize().height*.7,67+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",padding:8,borderRadius:floating?10:0,borderWidth:floating?1:0,borderRightWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["sidebar-bg"]}}>
+  return <View style={{width:sidebarWidth(),height:floating?Math.min(windowSize().height*.7,66+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",padding:8,borderRadius:floating?10:0,borderWidth:floating?1:0,borderRightWidth:1,borderColor:theme()[floating?"popover-border":"border-soft"],backgroundColor:theme()["sidebar-bg"]}}>
    {props.seed.browser&&<View class="flex-row items-center justify-end" style={{paddingRight:8,height:40}}><Button icon="reeflat-assistant" variant="icon" label={zh()?"AI 助理":"AI assistant"} bind={node=>assistantButton=node} press={assistant}/></View>}
    <Scroll class="flex-1" onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()}],global(),props.locale)}>
     <View style={{gap:4,paddingTop:4,paddingBottom:8}}>
@@ -126,7 +126,7 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
     <Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={settings}/>
     <View>
      <Button variant="icon" label={t("notifications")} icon="reeflat-bell" bind={node=>bell=node} press={notices}/>
-     {props.unread>0&&<View class="absolute items-center" style={{top:0,right:0,minWidth:14,height:14,paddingHorizontal:3,borderRadius:7,backgroundColor:theme().danger,pointerEvents:"none"}}><Text style={{fontSize:11.2,color:theme().info}}>{props.unread>9?"9+":props.unread}</Text></View>}
+     {props.unread>0&&<View testID="unread-badge" class="absolute items-center" style={{top:-5,right:props.unread>9?-7:-5,paddingHorizontal:6,height:19,borderRadius:6,borderWidth:1,borderColor:theme()["tag-border"],backgroundColor:badgeColors(theme()).backgroundColor,pointerEvents:"none"}}><Text style={{fontSize:11.2,color:badgeColors(theme()).color}}>{props.unread>9?"9+":props.unread}</Text></View>}
     </View>
     <Button variant="icon" icon="reeflat-add" label={t("newWorkspace")} press={()=>begin()}/>
     <View class="flex-1"/>
@@ -144,10 +144,24 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
     <View class="absolute flex-row" style={{left:sidebarWidth()-4,width:8,top:0,bottom:0}}>
      <SidebarSeparator name={sidebarKey} width={sidebarWidth()} min={120} max={Math.min(480,Math.floor(windowSize().width*.55))} container={windowSize().width} onResize={width.set} onCommit={commitWidth}/>
     </View>}
-   {drawer()&&<View style={{width:Math.min(420,windowSize().width),backgroundColor:theme().surface,borderLeftWidth:1,borderColor:theme()["border-soft"],padding:14,gap:16}}>
-    <View class="flex-row items-center justify-between"><Text style={{fontSize:16,fontWeight:600,color:theme().text}}>{zh()?"AI 助理":"AI assistant"}</Text><Button icon="reeflat-close" variant="icon" label={zh()?"关闭":"Close"} press={()=>{drawer.set(false);assistantButton?.focus();}}/></View>
-    <Scroll class="flex-1"><Text style={{color:theme()["text-muted"],fontSize:14}}>{zh()?"助理服务将在 R14 接入":"Assistant service · R14"}</Text></Scroll>
-    <Input ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={zh()?"消息":"Message"} placeholder={zh()?"输入消息":"Message"} style={{height:44,borderRadius:8,borderWidth:1,borderColor:theme().border,paddingHorizontal:12,color:theme().text}}/>
+   {drawer()&&<View class="absolute" style={{right:0,top:0,bottom:0,width:Math.min(420,windowSize().width),backgroundColor:theme().surface,borderTopLeftRadius:10,boxShadow:theme()["dialog-shadow"],borderTopWidth:1,borderLeftWidth:1,borderColor:theme()["border-soft"]}}
+    onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing){drawer.set(false);assistantButton?.focus();}}}>
+    <View class="flex-row items-center" style={{paddingHorizontal:14,height:61,borderBottomWidth:1,borderColor:theme()["border-soft"],gap:4}}>
+     <Text class="flex-1" style={{fontSize:14,fontWeight:600,color:theme().text}}>{zh()?"AI 助理":"AI assistant"}</Text>
+     {(["reeflat-add","reeflat-messages","reeflat-component","reeflat-settings"] as const).map((icon,index)=><View role="button" disabled accessibilityLabel={(zh()?["新会话","切换会话","在新组件打开","助理设置"]:["New chat","History","Open in panel","Assistant settings"])[index]} class="items-center justify-center" style={{width:44,height:44}}>
+      <Icon name={icon} color={theme()["text-secondary"]}/>
+     </View>)}
+    </View>
+    <Scroll class="flex-1"><View style={{padding:16}}><Text style={{color:theme()["text-muted"],fontSize:14}}>{zh()?"助理服务将在 R14 接入":"Assistant service · R14"}</Text></View></Scroll>
+    <View style={{margin:16,padding:8,borderRadius:16,borderWidth:1,borderColor:theme()["border-soft"],gap:4}}>
+     <Input multiline ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={zh()?"消息":"Message"} placeholder={zh()?"尽管问，@ 引用条目，/ 使用指令":"Ask anything, @ for entries, / for commands"} style={{height:48,fontSize:14,paddingHorizontal:12,color:theme().text}}/>
+     <View class="flex-row items-center" style={{gap:4}}>
+      <View role="button" disabled accessibilityLabel={zh()?"添加附件":"Attach"} class="items-center justify-center" style={{width:28,height:28}}><Icon name="reeflat-add" size={16} color={theme()["text-muted"]}/></View>
+      <View class="flex-1"/>
+      <View role="button" disabled class="flex-row items-center" style={{gap:4,paddingHorizontal:6}}><Text style={{fontSize:14,color:theme()["text-muted"]}}>{zh()?"选择模型":"Select model"}</Text><Icon name="reeflat-chevron-down" size={14} color={theme()["text-muted"]}/></View>
+      <View role="button" disabled accessibilityLabel={zh()?"发送":"Send"} class="items-center justify-center" style={{width:32,height:32,borderRadius:16,backgroundColor:theme()["input-border"]}}><Text style={{color:theme()["text-muted"],fontSize:16}}>↑</Text></View>
+     </View>
+    </View>
    </View>}
   </View>
  </View>;

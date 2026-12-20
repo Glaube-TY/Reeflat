@@ -64,7 +64,7 @@ export function NotificationCenter(props:{locale:Language;navigate:(route:Notice
  function feedView(feed:Feed){
   epoch();const page=center.current(feed);let prior="";
   return <View role="group" style={{gap:4,marginTop:12}} accessibilityLabel={t(feedNames[feed])}><Text style={{fontSize:14,fontWeight:600,lineHeight:20,color:tokens().text}}>{t(feedNames[feed])}</Text>
-   {page&&feed==="upcoming"&&<Text style={{fontSize:12.13,lineHeight:17,color:tokens()["text-muted"]}}>{t("notificationCoverage",[clockLabel(props.locale,page.coverageUntil)])}</Text>}
+   {page&&feed==="upcoming"&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{t("notificationCoverage",[clockLabel(props.locale,page.coverageUntil)])}</Text>}
    {!page&&!fault()&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{t("loadingNotifications")}</Text>}{page&&!page.items.length&&!page.errors.length&&<Text style={{fontSize:12.13,lineHeight:17,color:tokens()["text-muted"]}}>{t(feed==="upcoming"?"notificationNoUpcoming":feed==="history"?"notificationNoHistory":"noUnreadNotifications")}</Text>}
    {page?.items.map(item=>{const next=feed==="upcoming"?groupAt(new Date(),item.fireAt):"",heading=next!==prior?next:"";prior=next;return <>{!!heading&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{t(heading)}</Text>}{row(item,feed)}</>;})}
    {page?.nextCursor&&button(t("moreNotifications"),()=>void act(()=>center.list(feed,true)),busy())}

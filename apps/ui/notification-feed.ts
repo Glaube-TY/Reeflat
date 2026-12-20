@@ -1,4 +1,5 @@
 import { host } from "nsh";
+export const badgeColors=(tokens:{info:string;"info-soft":string})=>({backgroundColor:tokens["info-soft"],color:tokens.info});
 export type Feed = "pending" | "upcoming" | "history";
 type Labels = Record<"zh" | "en",string>;
 export interface Notice {

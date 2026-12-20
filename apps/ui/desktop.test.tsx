@@ -1,6 +1,8 @@
 import {expect,open,test} from "nsh/test";
 import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
 import {moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
+import {light,dark} from "./kestrel";
+import {badgeColors} from "./notification-feed";
 import {placeLayer} from "./layers";
 
 test("几何拖动只预览，松手一次提交，撤销重做遇到失败仍保留原记录",async()=>{
@@ -66,6 +68,9 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
  try{
   await app.waitFor("text:sample");
   await app.waitFor("text:9+");
+  expect(app.viewStyle("id:unread-badge")?.backgroundColor).toBe("#ebeef2ff");
+  expect(badgeColors(light)).toEqual({backgroundColor:"#ebeef2",color:"#2c4f72"});
+  expect(badgeColors(dark)).toEqual({backgroundColor:"#293746",color:"#adcbea"});
   expect(calls).toContain("platform.plugins.list");
   expect(app.shows("id:mode")).toBe(false);
   expect(app.shows("text:Preview")).toBe(false);
@@ -74,6 +79,13 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   expect(app.viewStyle("id:layer-backdrop")?.backgroundColor??"#00000000").toBe("#00000000");
   await app.press("text:编辑工作台界面");
   await app.waitFor("id:清空工作台");
+  expect(app.shows("id:调整组件层级")).toBe(false);
+  await app.press("id:layout-mask");
+  await app.waitFor("id:调整组件层级");
+  await app.press("id:调整组件层级");
+  await app.waitFor("text:组件置顶");
+  expect(app.shows("text:更多")).toBe(true);
+  await app.keyboard.press("escape");
   await app.rightClick("text:sample");
   await app.waitFor("text:复制组件");
   expect(app.shows("text:更多")).toBe(true);
@@ -82,6 +94,7 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   await app.waitFor("id:confirmation");
   expect(app.viewStyle("id:layer-backdrop")?.backgroundColor).toBe("#0f172a47");
   await app.waitUntil(()=>app.layout("id:confirmation")?.x===430);
+  expect(app.layout("id:layer-backdrop")?.y).toBe(34);
   expect(app.layout("id:confirmation")?.y).toBe(358);
   await app.keyboard.press("escape");
   await app.waitFor("id:完成编辑");
@@ -118,6 +131,7 @@ test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",
  const guest=await open("./TextTools.tsx",{host:{handlers:{}}});
  try{
   await guest.waitFor("text:Preview");
+  await guest.waitFor("text:denied");
   expect(guest.shows("id:mode")).toBe(false);
   expect(guest.texts()).toContain("Preview");
  }finally{guest.dispose();}

@@ -15,11 +15,11 @@ export function Icon(props:{name:string;size?:number;color?:string;builtin?:bool
  const source=()=>props.builtin?icons:semanticIcons();
  return <Image src={source()[props.name as SymbolName]??icons["reeflat-component"]} style={{width:props.size??18,height:props.size??18,tintColor:props.color??theme().text}}/>;
 }
-type ButtonProps={label:string;press:Action;icon?:SymbolName;trailingIcon?:SymbolName;variant?:"primary"|"danger"|"ghost"|"text"|"icon";selected?:boolean;disabled?:boolean;size?:number;fontSize?:number;height?:number;width?:number;bind?:(node:ViewRef)=>void;focus?:()=>void};
+type ButtonProps={label:string;press:Action;icon?:SymbolName;trailingIcon?:SymbolName;variant?:"primary"|"danger"|"ghost"|"text"|"icon";selected?:boolean;disabled?:boolean;size?:number;fontSize?:number;medium?:boolean;color?:string;height?:number;width?:number;bind?:(node:ViewRef)=>void;focus?:()=>void};
 export function Button(props:ButtonProps){
  const small=()=>props.variant==="icon";
  const bare=()=>small()||props.variant==="ghost"||props.variant==="text";
- const color=()=>props.selected||props.variant==="text"?theme().accent:props.variant==="primary"?theme()["button-primary-text"]:props.variant==="danger"?theme()["button-danger-text"]:theme()["button-text"];
+ const color=()=>props.color??(props.selected||props.variant==="text"?theme().accent:props.variant==="primary"?theme()["button-primary-text"]:props.variant==="danger"?theme()["button-danger-text"]:theme()["button-text"]);
  const background=()=>props.selected?theme()["accent-soft"]:props.variant==="primary"?theme()["button-primary-bg"]:props.variant==="danger"?theme().danger:bare()?"transparent":theme()["button-bg"];
  return <View class="flex-row items-center justify-center" focusable role="button" testID={props.label} accessibilityLabel={props.label} disabled={props.disabled}
   ref={node=>props.bind?.(node)} onFocus={props.focus} onPress={()=>run(props.press)} focusVisibleStyle={ring()}
@@ -27,7 +27,7 @@ export function Button(props:ButtonProps){
   hoverStyle={{backgroundColor:props.variant==="primary"?theme()["button-primary-hover-bg"]:props.variant==="danger"?theme().danger:theme()["button-hover-bg"]}}
   activeStyle={{backgroundColor:theme()["button-active-bg"]}}>
    {props.icon&&<Icon name={props.icon} size={props.size} color={color()}/>}
-   {!small()&&<Text style={{fontSize:props.fontSize??14,fontWeight:props.variant==="primary"||props.selected?500:400,color:color()}}>{props.label}</Text>}
+   {!small()&&<Text style={{fontSize:props.fontSize??14,fontWeight:props.variant==="primary"||props.medium||props.selected?500:400,color:color()}}>{props.label}</Text>}
    {props.trailingIcon&&<Icon name={props.trailingIcon} size={props.size} color={color()}/>}
  </View>;
 }
@@ -69,7 +69,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
     {options.map((item,index)=><>
     {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
     <View role="menuitem" focusable disabled={item.disabled} accessibilityLabel={item.label} ref={node=>refs[index]=node} onFocus={()=>current.set(index)}
-     class="flex-row items-center justify-between" style={{height:36,paddingHorizontal:12,borderRadius:6,opacity:item.disabled?.5:1}}
+     class="flex-row items-center justify-between" style={{height:36.3,paddingHorizontal:12,borderRadius:6,opacity:item.disabled?.5:1}}
      hoverStyle={{backgroundColor:theme()["menu-hover-bg"]}} focusVisibleStyle={ring()} onPress={()=>run(()=>activate(item,index))}
      onMouseEnter={()=>{if(item.children)run(()=>activate(item,index));}}
      captureKeys={["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"]} onKeyDown={event=>{
@@ -78,7 +78,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
       if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
      }}>
      <Text style={{fontSize:14,color:item.danger?theme().danger:theme().text}}>{item.label}</Text>
-     {item.children&&<Icon name="reeflat-chevron-right" size={14}/>}
+     {item.children&&<Icon name="reeflat-chevron-right" size={10}/>}
     </View></>)}
    </View>});
  }

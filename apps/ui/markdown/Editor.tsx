@@ -15,7 +15,7 @@ import {toggleFormat,headingLevel,link,fence,insertBlock,listFormat,quoteFormat,
 import {changeTable,markdownTables,tableCellAt,type TableAction} from "./tables";
 import {footnote} from "./references";
 import {chooseWiki,wikiQuery} from "./completion";
-import {lineForOffset,offsetForLine,type SourceRange} from "./scroll";
+import {offsetForLine,type SourceRange} from "./scroll";
 
 const modeIcons={source:"reeflat-square-code",live:"reeflat-notes",preview:"reeflat-eye",split:"reeflat-split"} as const;
 const modeNames={source:"markdown.sourceMode",live:"markdown.livePreview",preview:"markdown.previewMode",split:"markdown.splitView"};
@@ -40,7 +40,17 @@ export function Editor(props:SharedEditorProps) {
   const editable=()=>!props.readOnly&&!composition()&&mode()!=="preview";
   let focusEditor:RichEditorRef|undefined, trigger:ViewRef|undefined, splitScroll:ScrollRef|undefined;
   const scrollRanges=new Map<number,SourceRange>();
-  let requestedPreview:number|undefined,requestedSource:number|undefined;
+  let scrollOwner:"source"|"preview"|undefined,scrollFrame=0,lastScroll=0;
+  cleanup(()=>cancelAnimationFrame(scrollFrame));
+  function synchronize(pane:"source"|"preview",transfer:()=>void){
+    const now=Date.now();
+    if(mode()!=="split"||composition()||(scrollOwner&&scrollOwner!==pane&&now-lastScroll<180))return;
+    scrollOwner=pane;lastScroll=now;
+    cancelAnimationFrame(scrollFrame);
+    scrollFrame=requestAnimationFrame(()=>{
+      if(mode()==="split"&&!composition()&&scrollOwner===pane){lastScroll=Date.now();transfer();}
+    });
+  }
   const measuredRanges=()=>markdownBlocks(source()).flatMap(block=>{
     const range=scrollRanges.get(block.from);
     return range&&range.to===block.to+1&&range.height>0?[range]:[];
@@ -95,45 +105,40 @@ export function Editor(props:SharedEditorProps) {
     if(composition()||!origin)return;
     const measured=await origin.measure();if(!measured)return;
     const key="markdown-menu-"+(++nextMenuNumber);
-    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{minWidth:180,backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:6}}>
-      {actions.map(action=><View role="menuitem" class="flex-row items-center" style={{height:36,paddingHorizontal:12,gap:8,borderRadius:6,opacity:action.disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["menu-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
-        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{fontSize:14,color:tokens().text}}>{action.label}</Text></View>)}</View>});
+    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{width:196,minWidth:180,backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:6}}>
+      {actions.map(action=><View role="menuitem" class="flex-row items-center" style={{height:36,flexShrink:0,paddingHorizontal:12,gap:8,borderRadius:6,opacity:action.disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["menu-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
+        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{numberOfLines:1,fontSize:14,color:tokens().text}}>{action.label}</Text></View>)}</View>});
   }
-  function button(icon:keyof typeof icons,label:string,action:(origin:ViewRef)=>void,disabled=false){
+  function button(icon:keyof typeof icons,label:string,action:(origin:ViewRef)=>void,disabled=false,dropdown=false){
     let origin:ViewRef;
-    return <View ref={node=>origin=node} class="items-center justify-center" style={{height:32,width:32,borderRadius:6,opacity:disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} role="button" focusable accessibilityLabel={label} disabled={disabled} onPress={()=>action(origin)}>
-      <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/></View>;
+    return <View ref={node=>origin=node} class="flex-row items-center justify-center" style={{height:32,gap:2,width:dropdown?(icon==="reeflat-list"?42:46):32,borderRadius:6,opacity:disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} role="button" focusable accessibilityLabel={label} disabled={disabled} onPress={()=>action(origin)}>
+      <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>{dropdown&&<Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:icon==="reeflat-list"?10:12,height:12,tintColor:tokens()["text-secondary"]}}/>}</View>;
   }
+  const divider=()=><View style={{width:1,height:20,marginHorizontal:2,backgroundColor:tokens()["border-soft"]}}/>;
   function movedSource(offset:number){
     if(mode()!=="split"||!splitScroll||composition())return;
-    if(requestedSource!==undefined){
-      const target=requestedSource;requestedSource=undefined;
-      if(Math.abs(target-offset)<=2)return;
-    }
     const position=content.posAtCoords({x:0,y:offset});
     if(position===null&&offset>0)return;
     const at=position===null?0:markdownSource(content.doc).offset(position);
     const target=offset<=0?0:offsetForLine(measuredRanges(),at);
-    if(target!==undefined){requestedPreview=target;splitScroll.scrollTo({y:target,animated:false});}
+    if(target!==undefined)splitScroll.scrollTo({y:target,animated:false});
   }
   function movedPreview(offset:number){
     if(!focusEditor||composition())return;
-    if(requestedPreview!==undefined){
-      const target=requestedPreview;requestedPreview=undefined;
-      if(Math.abs(target-offset)<=2)return;
-    }
-    const target=offset<=0?0:lineForOffset(measuredRanges(),offset);
-    if(target===undefined)return;
-    const position=treePosition(source(),Math.round(target));
-    const bounds=content.coordsAtPos(position) as {y:number}|null;
-    if(!bounds||!Number.isFinite(bounds.y))return;
-    requestedSource=offset<=0?0:Math.max(0,bounds.y);
-    focusEditor.setScrollOffset({x:0,y:requestedSource});
+    const ranges=measuredRanges();
+    const index=ranges.findIndex(range=>offset<range.top+range.height);
+    const block=ranges[index];
+    if(!block)return;
+    const sourceTop=(at:number)=>(content.coordsAtPos(treePosition(source(),at)) as {y:number}|null)?.y;
+    const top=sourceTop(block.from),bottom=sourceTop(ranges[index+1]?.from??source().length);
+    if(top===undefined||bottom===undefined||!Number.isFinite(top+bottom))return;
+    const progress=Math.max(0,(offset-block.top)/block.height);
+    focusEditor.setScrollOffset({x:0,y:offset<=0?0:Math.max(0,top+progress*(bottom-top))});
   }
   function sourceField(){
     return <RichEditor class="flex-1" ref={node=>focusEditor=node} editor={content} editable={!props.readOnly} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
       styles={{root:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"],fontSize:parseFloat(tokens()["editor-font-size"]),fontFamily:tokens()["type-font-family"]}}}
-      onChange={capture} onSelectionChange={syncSelection} onScroll={event=>movedSource(event.offset.y)} onFocus={()=>draft.focus(true)}
+      onChange={capture} onSelectionChange={syncSelection} onScroll={event=>synchronize("source",()=>movedSource(event.offset.y))} onFocus={()=>draft.focus(true)}
       onBlur={()=>{const next=draft.focus(false);if(next!==undefined)source.set(next);}}
       onCompositionChange={event=>{composition.set(event.composing);props.onCompositionChange?.(event.composing);if(!event.composing)capture();const next=draft.composition(event.composing);if(next!==undefined)source.set(next);}}/>;
   }
@@ -247,19 +252,23 @@ export function Editor(props:SharedEditorProps) {
       {props.options?.mode===undefined&&button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),icon:modeIcons[value],disabled:composition()||value!=="source"&&source().length>previewLimit,run:()=>requested.set(value)})),origin),composition())}
     </View>}
     {headings()&&<View>{markdownHeadings(source()).map(heading=><View role="button" onPress={()=>{active.set(heading.from);selection.set({anchor:heading.from,head:heading.from});if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),heading.from),{block:"start"});focusEditor?.focus();}}><Text>{heading.text}</Text></View>)}</View>}
-    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node}>
-      {mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()!=="preview"&&sourceField()}
+    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node} style={{marginHorizontal:mode()==="split"?6:0,overflow:"hidden"}}>
+      {mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()==="split"?<View class="flex-1" onTouchStartCapture={()=>scrollOwner="source"} style={{paddingTop:16,paddingHorizontal:12}}>{sourceField()}</View>:mode()!=="preview"&&sourceField()}
       {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
-      {mode()==="split"&&<Scroll class="flex-1" style={{padding:16,borderLeftWidth:1,borderColor:tokens()["border-soft"]}} accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onScroll={event=>movedPreview(event.offset.y)}>
-        <View>{markdownBlocks(source()).map(block=><View onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
+      {mode()==="split"&&<Scroll class="flex-1" style={{paddingTop:12,paddingHorizontal:18,borderLeftWidth:1,borderColor:tokens()["border-soft"]}} accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onTouchStartCapture={()=>scrollOwner="preview"} onScroll={event=>synchronize("preview",()=>movedPreview(event.offset.y))}>
+        <View style={{paddingBottom:24}}>{markdownBlocks(source()).map(block=><View style={{paddingBottom:12}} onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
       </Scroll>}
     </View>
-    {toolbar()&&<View class="flex-row flex-wrap items-center justify-center" style={{gap:4,minHeight:40,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>
-      {profile()==="full"&&button("reeflat-heading-1",text("markdown.paragraph"),origin=>void menu(Array.from({length:7},(_,level)=>({label:level?text("markdown.heading")+" "+level:text("markdown.paragraph"),run:()=>apply(headingLevel(source(),selection(),level))})),origin),!editable())}
-      {profile()==="full"&&button("reeflat-pilcrow",text("markdown.paragraphStyle"),origin=>void menu(paragraph(),origin),!editable())}
+    {toolbar()&&<View class="flex-row flex-wrap items-center justify-center" style={{gap:2,minHeight:41,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>
+      {profile()==="full"&&<>{button("reeflat-heading-1",text("markdown.paragraphStyle"),origin=>void menu(paragraph(),origin),!editable(),true)}{divider()}</>}
       {button("reeflat-bold",text("markdown.bold"),()=>apply(toggleFormat(source(),selection(),"bold")),!editable()||literal())}
       {button("reeflat-italic",text("markdown.italic"),()=>apply(toggleFormat(source(),selection(),"italic")),!editable())}
-      {profile()==="full"&&button("reeflat-list",text("markdown.lists"),origin=>void menu(lists(),origin),!editable()||literal())}
+      {profile()==="full"&&<>
+        {button("reeflat-strikethrough",text("markdown.strikethrough"),()=>apply(toggleFormat(source(),selection(),"strike")),!editable()||literal())}
+        {button("reeflat-code",text("markdown.inlineCode"),()=>apply(toggleFormat(source(),selection(),"code")),!editable()||literal())}
+        {divider()}
+      </>}
+      {profile()==="full"&&button("reeflat-list",text("markdown.lists"),origin=>void menu(lists(),origin),!editable()||literal(),true)}
       {profile()==="full"&&button("reeflat-quote",text("markdown.quote"),()=>apply(quoteFormat(source(),selection())),!editable()||literal())}
       {button("reeflat-link",text("markdown.link"),()=>apply(link(source(),selection(),"",false,text("markdown.linkText"))),!editable())}
       {profile()==="full"&&button("reeflat-add",text("markdown.insert"),origin=>void menu(insert(),origin),!editable())}

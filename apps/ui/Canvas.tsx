@@ -1,4 +1,5 @@
-import {Canvas,Text,computed,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
+import {Canvas,Text,computed,effect,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
+import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "nsh/base";
 import {Welcome} from "../../plugins/welcome/src/views/main";
@@ -15,7 +16,7 @@ interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plu
 type Layouts=Record<string,PanelLayout>;
 type Surface={surfaceId:string;dialogRequestId?:string};
 export type BoardProps={locale:Locale;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;change:(fields:object,after?:()=>Promise<void>)=>Promise<void>};
-function ResizeHandle(props:{direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void;move:(event:GestureResponderEvent)=>void;end:(cancel?:boolean)=>void}){
+function ResizeHandle(props:{offset:(side:"left"|"right"|"top"|"bottom")=>number;direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void;move:(event:GestureResponderEvent)=>void;end:(cancel?:boolean)=>void}){
  const progress=signal(0),d=props.direction.toLowerCase();
  let velocity=0,frame=0;
  function animate(target:number){
@@ -28,7 +29,7 @@ function ResizeHandle(props:{direction:ResizeDirection;start:(event:GestureRespo
   frame=requestAnimationFrame(step);
  }
  cleanup(()=>cancelAnimationFrame(frame));
- return <View class="absolute" style={{width:30,height:30,left:d.includes("left")?0:d.includes("right")?undefined:"50%",right:d.includes("right")?0:undefined,top:d.includes("top")?0:d.includes("bottom")?undefined:"50%",bottom:d.includes("bottom")?0:undefined,marginLeft:d==="top"||d==="bottom"?-15:0,marginTop:d==="left"||d==="right"?-15:0}}
+ return <View class="absolute" style={{width:30,height:30,left:d.includes("left")?props.offset("left"):d.includes("right")?undefined:"50%",right:d.includes("right")?props.offset("right"):undefined,top:d.includes("top")?props.offset("top"):d.includes("bottom")?undefined:"50%",bottom:d.includes("bottom")?props.offset("bottom"):undefined,marginLeft:d==="top"||d==="bottom"?-15:0,marginTop:d==="left"||d==="right"?-15:0}}
   onMouseEnter={()=>animate(1)} onMouseLeave={()=>animate(0)} onTouchStart={event=>props.start(event,props.direction)} onTouchMove={props.move} onTouchEnd={()=>props.end()} onTouchCancel={()=>props.end(true)}>
   <Canvas style={{width:30,height:30,pointerEvents:"none"}} draw={context=>{
    context.beginPath();
@@ -36,11 +37,11 @@ function ResizeHandle(props:{direction:ResizeDirection;start:(event:GestureRespo
     const [x,y]=point.split(",").map(Number);
     if(index===0)context.moveTo(x+15,y+15);else context.lineTo(x+15,y+15);
    });
-   context.closePath();context.fillStyle=theme()["layout-handle-bg"];context.fill();context.strokeStyle=theme()["layout-accent"];context.lineWidth=1;context.stroke();
+   context.closePath();context.fillStyle=theme()["layout-handle-bg"];context.fill();context.strokeStyle=theme()["layout-accent"];context.lineWidth=1;context.lineJoin="round";context.stroke();
   }}/>
  </View>;
 }
-function Dimension(props:{width:boolean;visible:boolean;activate:(start:()=>void)=>void;size:number;limit:number;label:string;save:(pixels:number)=>void}){
+function Dimension(props:{direction:string;box:PanelLayout;area:{width:number;height:number};width:boolean;visible:boolean;activate:(start:()=>void)=>void;size:number;limit:number;label:string;save:(pixels:number)=>void}){
  const editing=signal(false),value=signal("");
  function begin(){value.set(String(Math.round(props.size)));editing.set(true);}
  props.activate(begin);
@@ -49,7 +50,14 @@ function Dimension(props:{width:boolean;visible:boolean;activate:(start:()=>void
   editing.set(false);
   if(/^\d+$/.test(value())&&+value()>0)props.save(Math.min(+value(),props.limit));
  }
- return <View class="absolute items-center justify-center" onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing)editing.set(false);}} style={{opacity:editing()||props.visible?1:0,pointerEvents:editing()||props.visible?"auto":"none",left:props.width?31:undefined,top:props.width?undefined:31,height:18,borderRadius:99,paddingHorizontal:5,backgroundColor:editing()?theme().surface:theme()["layout-accent"],borderColor:theme()["layout-accent"],borderWidth:1}}>
+ function position(){
+  const {box,area,direction,width}=props;
+  const corner=/left|right/.test(direction)&&/top|bottom/.test(direction);
+  const x=width?(editing()||direction.includes("right")?box.width*area.width-32:32):editing()?box.width*area.width:corner?(direction.includes("left")?0:box.width*area.width):box.width*area.width/2;
+  const y=!width?(editing()||direction.includes("bottom")?box.height*area.height-25:25):editing()?box.height*area.height:corner?(direction.includes("top")?0:box.height*area.height):box.height*area.height/2;
+  return {left:Math.max(28-box.x*area.width,Math.min(x,(1-box.x)*area.width-28))-(editing()?25:17),top:Math.max(14-box.y*area.height,Math.min(y,(1-box.y)*area.height-14))-9};
+ }
+ return <View class="absolute items-center justify-center" onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing)editing.set(false);}} style={{opacity:editing()||props.visible?1:0,pointerEvents:editing()||props.visible?"auto":"none",...position(),minWidth:34,height:18,borderRadius:99,paddingHorizontal:5,backgroundColor:editing()?theme().surface:theme()["layout-accent"],borderColor:theme()["layout-accent"],borderWidth:1}}>
   {editing()?<Input ref={node=>requestAnimationFrame(()=>node?.focus())} value={value()} accessibilityLabel={props.label} onChange={event=>value.set(event.value)} onSubmit={submit} onBlur={submit}
    style={{width:38,height:16,fontSize:11,color:theme().text}}/>:
    <View focusable={props.visible} role="button" accessibilityLabel={props.label} onPress={begin}><Text style={{fontSize:12,fontWeight:600,color:theme()["accent-contrast"]}}>{Math.round(props.size)}</Text></View>}
@@ -64,6 +72,11 @@ export function Board(props:BoardProps){
  const guides=signal<LayoutUpdate|null>(null),size=signal({width:1,height:1}),epoch=signal(0);
  const history=layoutJournal<Layouts>();
  const surfaces:string[]=[];
+ const pickerOpen=()=>layerOpen("panel-palette");
+ effect(()=>{
+  if(!props.edit){chosen.set("");return;}
+  requestAnimationFrame(()=>{if(active&&props.edit&&!pickerOpen())launcher?.focus();});
+ });
  let active=true,launcher:ViewRef;
  const close=(surfaceId:string)=>invoke("platform.views.close",{surfaceId}).catch(()=>{});
  cleanup(()=>{active=false;for(const surface of surfaces)void close(surface);});
@@ -123,7 +136,7 @@ export function Board(props:BoardProps){
   });
  }
  function picker(){
-  props.setEdit(true);
+  if(!props.edit){chosen.set("");props.setEdit(true);}
   presentPicker(props.locale,props.top,members,add,launcher);
  }
  function tile(){
@@ -135,14 +148,20 @@ export function Board(props:BoardProps){
   return apply(boxes);
  }
  const clear=()=>confirmAction(props.locale,t("removeAllPanelsFromPluginsAndTheirData",[props.current.workspaces.find(row=>row.id===workspaceId)?.name??"",members.length]),t("clearWorkbench"),()=>props.change({workspaceId,action:"clearPanels"}));
- const menu=():Item[]=>[{label:props.edit?(zh()?"完成编辑":"Done"):t("editWorkbench"),press:()=>props.setEdit(!props.edit)},{label:zh()?"工作台设置":"Workbench settings",press:props.settings}];
+ const menu=():Item[]=>[{label:props.edit?(zh()?"完成编辑":"Done"):t("editWorkbench"),press:()=>{chosen.set("");props.setEdit(!props.edit);}},{label:zh()?"工作台设置":"Workbench settings",press:props.settings}];
  function panelView(panel:Panel){
   const box=panel.box,selected=()=>chosen()===panel.panelId;
   let editWidth:(()=>void)|undefined,editHeight:(()=>void)|undefined;
-  const unlocked=computed(()=>!box().locked),feedbackDirection=signal("");
+  const unlocked=computed(()=>!box().locked),pointerMask=signal(false),feedbackDirection=signal("");
   let hideTimer:ReturnType<typeof setTimeout>;
   cleanup(()=>clearTimeout(hideTimer));
   const flush=()=>members.length===1&&full(box());
+  const inset=()=>flush()?0:4;
+  const offset=(side:"left"|"right"|"top"|"bottom")=>{
+   const {x,y,width,height}=box();
+   const space={left:x*size().width,right:(1-x-width)*size().width,top:y*size().height,bottom:(1-y-height)*size().height};
+   return Math.max(-space[side],inset()-15);
+  };
   const width=()=>size().width*box().width,height=()=>size().height*box().height;
   const siblings=()=>panels().filter(row=>row!==panel).map(row=>row.box());
   let drag:{id:number;initial:PanelLayout;x:number;y:number;direction?:ResizeDirection}|undefined,origin:ViewRef,order:ViewRef;
@@ -183,10 +202,10 @@ export function Board(props:BoardProps){
   };
   const reorder=async()=>{
    const bounds=await order.measure();if(!bounds)return;
-   contextMenu("button",{x:bounds.pagePosition.x,y:bounds.pagePosition.y+32},actions().slice(1,3),[],props.locale,order);
+   contextMenu("panel",{x:bounds.pagePosition.x,y:bounds.pagePosition.y+36},actions().slice(1,3),menu(),props.locale,order);
   };
   return <View class="absolute" focusable ref={node=>{if(!props.edit)origin=node;}} style={{left:box().x*size().width,top:box().y*size().height,width:width(),height:height(),padding:flush()?0:4,zIndex:1+panels().filter(row=>row.box().zIndex<box().zIndex).length}}
-   onContextMenu={event=>{if(drag){end(true);return;}chosen.set(panel.panelId);contextMenu("panel",event.pagePosition,props.edit?actions():[],menu(),props.locale,origin);}}>
+   onContextMenu={event=>{if(drag){end(true);return;}if(props.edit)chosen.set(panel.panelId);contextMenu("panel",event.pagePosition,props.edit?actions():[],menu(),props.locale,origin);}}>
    <View class="flex-1" style={{borderRadius:flush()?0:8,borderWidth:flush()?0:1,borderColor:theme()["panel-border"],backgroundColor:theme()["panel-bg"],boxShadow:flush()?undefined:theme()["panel-shadow"],overflow:"hidden"}}>
     {props.current.preferences.panelHeadersVisible&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
      <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.moduleKey}</Text>
@@ -194,9 +213,10 @@ export function Board(props:BoardProps){
     {panel.plugin?.key==="welcome"&&panel.view?.key==="main"&&<Welcome locale={props.locale} components={picker}/>}
    </View>
    {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={()=>end()} onTouchCancel={()=>end(true)}>
-    <View class="absolute" style={{top:0,left:0,right:0,bottom:0,backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}
-     onFocus={()=>chosen.set(panel.panelId)} onTouchStart={event=>start(event)} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Escape","Enter"]}
+    <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}
+     onBlur={()=>pointerMask.set(false)} onFocus={()=>chosen.set(panel.panelId)} onPress={()=>chosen.set(panel.panelId)} onTouchStart={event=>{pointerMask.set(true);start(event);}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Escape","Enter"]}
      onKeyDown={event=>{
+      pointerMask.set(false);
       if(event.key==="Escape"){end(true);chosen.set("");return;}
       if(event.key==="Enter"&&!box().locked){chosen.set(panel.panelId);feedbackDirection.set("bottomright");requestAnimationFrame(()=>event.modifiers.shift?editHeight?.():editWidth?.());return;}
       if(box().locked||!selected()||!event.key.startsWith("Arrow"))return;
@@ -205,20 +225,18 @@ export function Board(props:BoardProps){
       run(()=>changeBox(panel,moveLayout(box(),dx/size().width,dy/size().height,[],false).layout));
      }}/>
     {selected()&&<>
-     <Canvas style={{position:"absolute",width:width(),height:height(),pointerEvents:"none"}} draw={(context,bounds)=>{
+     <Canvas style={{position:"absolute",left:inset(),top:inset(),width:width()-2*inset(),height:height()-2*inset(),pointerEvents:"none"}} draw={(context,bounds)=>{
       context.setLineDash([4,3]);context.strokeStyle=theme()["layout-accent"];context.lineWidth=1;context.strokeRect(.5,.5,bounds.width-1,bounds.height-1);
      }}/>
      <View class="flex-row" style={{gap:4,padding:4,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["menu-bg"],boxShadow:theme()["menu-shadow"]}}>
       <Button variant="icon" label={zh()?"调整组件层级":"Stacking order"} icon="reeflat-layers" bind={node=>order=node} press={reorder}/>
       <Button variant="icon" label={box().locked?(zh()?"解锁组件":"Unlock"):(zh()?"锁定组件":"Lock")} icon={box().locked?"reeflat-lock":"reeflat-unlock"} press={()=>save(()=>write(panel,{...box(),locked:!box().locked}))}/>
-      {panel.plugin&&panel.view&&permits(panel.plugin,panel.view,members)&&<Button variant="icon" label={zh()?"复制组件":"Duplicate"} icon="reeflat-copy" press={()=>add(panel.plugin!,panel.view!,undefined,box())}/>}
-      {!full(box())&&!box().locked&&<Button variant="icon" label={zh()?"满铺":"Fill"} icon="reeflat-expand" press={()=>changeBox(panel,{...box(),width:1,height:1,x:0,y:0})}/>}
       <Button variant="icon" label={zh()?"移除组件":"Remove"} icon="reeflat-delete" press={remove}/>
      </View>
      {unlocked()&&<>
-      {resizeDirections.map(direction=><ResizeHandle direction={direction} start={start} move={move} end={end}/>)}
-      <Dimension activate={begin=>editWidth=begin} visible={/left|right/.test(feedbackDirection())} width={true} size={width()} limit={size().width} label={zh()?"组件宽度":"Width"} save={pixels=>adjust(true,pixels)}/>
-      <Dimension activate={begin=>editHeight=begin} visible={/top|bottom/.test(feedbackDirection())} width={false} size={height()} limit={size().height} label={zh()?"组件高度":"Height"} save={pixels=>adjust(false,pixels)}/>
+      {resizeDirections.map(direction=><ResizeHandle direction={direction} offset={offset} start={start} move={move} end={end}/>)}
+      <Dimension direction={feedbackDirection()} box={box()} area={size()} activate={begin=>editWidth=begin} visible={/left|right/.test(feedbackDirection())} width={true} size={width()} limit={size().width} label={zh()?"组件宽度":"Width"} save={pixels=>adjust(true,pixels)}/>
+      <Dimension direction={feedbackDirection()} box={box()} area={size()} activate={begin=>editHeight=begin} visible={/top|bottom/.test(feedbackDirection())} width={false} size={height()} limit={size().height} label={zh()?"组件高度":"Height"} save={pixels=>adjust(false,pixels)}/>
      </>}
     </>}
    </View>}
@@ -236,8 +254,8 @@ export function Board(props:BoardProps){
    <View class="absolute flex-row items-center" style={{bottom:16,left:windowSize().width/2-props.offset-136,padding:4,gap:4,zIndex:10000,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["menu-bg"],boxShadow:theme()["menu-shadow"]}}>
     <Button variant="icon" icon="reeflat-undo" label={zh()?"撤销布局":"Undo"} disabled={(epoch(),!history.canUndo())||pending()} press={()=>replay(false)}/>
     <Button variant="icon" icon="reeflat-redo" label={zh()?"重做布局":"Redo"} disabled={(epoch(),!history.canRedo())||pending()} press={()=>replay(true)}/>
-    <Button height={40} label={zh()?"完成编辑":"Done"} press={()=>{chosen.set("");props.setEdit(false);}}/>
-    <Button variant="icon" icon="reeflat-grid-3x3" label={zh()?"智能布局":"Tile"} press={tile}/>
+    <Button medium height={40} label={zh()?"完成编辑":"Done"} press={()=>{chosen.set("");props.setEdit(false);}}/>
+    <Button variant="icon" icon="reeflat-grid-3x3" label={zh()?"智能布局":"Tile"} disabled={pending()||pickerOpen()||!panels().length} press={tile}/>
     <Button variant="icon" icon="reeflat-magnet" label={zh()?"磁吸":"Snap"} selected={snap()} press={()=>snap.set(!snap())}/>
     <Button variant="icon" icon="reeflat-delete" label={t("clearWorkbench")} disabled={!members.length} press={clear}/>
    </View>

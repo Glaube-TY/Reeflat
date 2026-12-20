@@ -89,13 +89,13 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
       <Text style={{fontSize:14,lineHeight:20,color:theme()["text-secondary"]}}>{pending()||t("chooseALocalFolderForYourNotesPlugin")}</Text>
       <View style={{gap:12,marginTop:16}}>
        <Button label={t("createWorkspace")} height={44} width={zh()?118:undefined} variant="primary" disabled={busy()} press={()=>choose(pending()?"confirm":"create")}/>
-       <Button label={pending()?(zh()?"取消":"Cancel"):t("openExistingWorkspace")} height={44} width={zh()?118:undefined} disabled={busy()} press={()=>choose(pending()?"cancel":"open")}/>
+       <Button label={pending()?(zh()?"取消":"Cancel"):t("openExistingWorkspace")} height={44} width={zh()?118:undefined} color={theme()["text-secondary"]} disabled={busy()} press={()=>choose(pending()?"cancel":"open")}/>
       </View>
      </View>
      {!pending()&&<View style={{flex:narrow()?undefined:1,gap:8}}>
       <Text style={{fontSize:14,lineHeight:18,fontWeight:500,color:theme()["text-secondary"]}}>{t("recentWorkspaces")}</Text>
       {!recent().length&&<Text style={{fontSize:14,color:theme()["text-muted"]}}>{t("yourOpenedWorkspacesWillAppearHere")}</Text>}
-      {recent().map(path=><View class="flex-row items-center" style={{borderWidth:1,borderColor:theme().border,backgroundColor:theme().surface,borderRadius:8,padding:8,gap:4}}>
+      {recent().map(path=><View class="flex-row items-center" style={{borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface,borderRadius:8,padding:8,gap:4}}>
        <View role="button" class="flex-1" focusable focusVisibleStyle={ring()} accessibilityLabel={path} style={{gap:4,paddingHorizontal:12,paddingVertical:8,borderRadius:6}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} onPress={()=>run(()=>choose(path))}>
         <Text style={{fontSize:14,lineHeight:20,fontWeight:600,color:theme().text}}>{name(path)}</Text><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:12.13,lineHeight:18,color:theme()["text-muted"]}}>{path}</Text>
        </View>

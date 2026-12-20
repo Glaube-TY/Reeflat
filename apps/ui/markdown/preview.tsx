@@ -34,7 +34,7 @@ export function Preview(props:{source:string;onLink?:(target:string,wiki?:boolea
       const content=props.image&&(isWebLink(shown.src)||isRelativeLink(shown.src))?props.image(shown):<Text>{shown.alt??""}</Text>;
       if(!tracked)return content;
       let origin:ViewRef;
-      return <View ref={node=>origin=node} style={{alignSelf:tracked.align==="right"?"flex-end":tracked.align==="center"?"center":"flex-start"}}
+      return <View ref={node=>origin=node} style={{marginBottom:8,alignSelf:tracked.align==="right"?"flex-end":tracked.align==="center"?"center":"flex-start"}}
         onContextMenu={()=>props.onImageContext?.(tracked,origin)}>{content}</View>;
     }} /></View>;
 }

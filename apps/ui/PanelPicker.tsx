@@ -54,9 +54,9 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
  content:()=><View ref={node=>palette=node} style={{width:width(),padding:16,gap:12,borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
   {active()?<Button variant="ghost" icon="reeflat-chevron-left" label={active()!.name[locale]} press={()=>active.set(null)}/>:<>
   <View class="flex-row" style={{gap:4}}>
-   {[false,true].map(external=><Button variant="ghost" width={(width()-38)/2} fontSize={13.07} height={32} label={external?(zh?"第三方":"Third-party"):(zh?"内置":"Built-in")} selected={external===third()} press={()=>third.set(external)}/>)}
+   {[false,true].map(external=><Button variant="ghost" width={(width()-38)/2} fontSize={13.07} height={32} label={external?(zh?"第三方":"Third-party"):(zh?"内置":"Built-in")} color={external!==third()?theme()["tab-text"]:undefined} selected={external===third()} press={()=>third.set(external)}/>)}
   </View>
-  <View class="flex-row items-center" style={{height:38,borderRadius:6,paddingHorizontal:12,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
+  <View class="flex-row items-center" style={{height:38,borderRadius:6,paddingHorizontal:10,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
    <Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>
    <Input ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text}}/>
   </View></>}
