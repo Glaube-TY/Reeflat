@@ -27,10 +27,10 @@ export function TextMergeReview(props:{base:string;local:string;remote:string;lo
      {button(phrase("next"),()=>index.set(index()+1),index()+1===conflicts().length)}
     </View>
     <View class="flex-row flex-wrap items-center" style={{gap:8}}>{(["local","remote"] as const).map(side=><View class="flex-1" style={{gap:6}}>
-     <Text style={{fontSize:14,color:theme().text}}>{props.sides?.[side]??phrase(side==="local"?"thisDevice":"otherDevices")}</Text>
+     <Text style={{fontSize:14,fontWeight:600,color:theme().text}}>{props.sides?.[side]??phrase(side==="local"?"thisDevice":"otherDevices")}</Text>
      <Text style={{padding:10,fontSize:14,backgroundColor:theme()["surface-soft"],borderRadius:6,color:theme().text}}>{conflicts()[index()]?.[side]||phrase("deletedHere")}</Text>
     </View>)}</View>
-    {button(phrase("beforeEditing"),()=>before.set(!before()))}{before()&&<Text style={{fontSize:14,color:theme().text}}>{conflicts()[index()]?.base||phrase("emptyHere")}</Text>}
+    <View class="flex-row"><Button variant="text" color={theme()["text-secondary"]} label={(before()?"▾ ":"▸ ")+phrase("beforeEditing")} press={()=>before.set(!before())}/></View>{before()&&<Text style={{fontSize:14,color:theme().text}}>{conflicts()[index()]?.base||phrase("emptyHere")}</Text>}
     <View class="flex-row flex-wrap items-center" style={{gap:8}}>{(["local","remote","both"] as const).map((choice,number)=>button(choice!=="both"&&props.sides?props.sides[choice]:phrase(["keepThisDevice","keepOtherDevices","keepBoth"][number]),()=>{const next=choices().slice();next[index()]=choice;choices.set(next);},false,choices()[index()]===choice))}</View>
     {props.children}{button(phrase("reviewMergedResult"),()=>draft.set(resolved()),resolved()===null||props.canApply===false)}
    </>:<><Text style={{fontSize:14,color:theme().text}}>{phrase("reviewAndEditTheFinalTextThenSave")}</Text>{props.children}

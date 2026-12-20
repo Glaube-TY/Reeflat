@@ -2,8 +2,9 @@ import {View,signal,type ViewRef} from "nsh";
 import {layers} from "./LayerHost";
 import {Button,confirmAction} from "./ShellControls";
 import {allocate,invoke} from "./workbench";
-import {Group,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
+import {Group,Pill,Warning,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
 import type {AccountState} from "./AccountSettings";
+import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
 import {TextMergeReview} from "./markdown/MergeReview";
 
@@ -32,12 +33,12 @@ async function maintenance(scope:SettingsScope){
  const blocked=(label:string)=><Button disabled label={label} press={()=>{}}/>;
  dialog("maintenance",t("sync.maintenance"),560,()=> <>
   <View class="flex-row justify-between items-center"><Label bold text={heading()}/><Button variant="text" label={t("workbench.refresh")} press={async()=>status.set(await read())}/></View>
-  {(["pending","unknown","conflicts","drafts"] as const).map(key=><View class="flex-row items-center justify-between" style={{minHeight:26}}><Label text={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}/><Label text={String(status()[key])}/></View>)}
-  {status().members?.map(member=><Row title={member.displayName||member.platform||member.deviceId} detail={member.state||member.status}>
+  {(["pending","unknown","conflicts","drafts"] as const).map(key=><View class="flex-row items-center justify-between" style={{minHeight:30,borderBottomWidth:1,borderColor:theme()["border-soft"]}}><Label text={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}/><Label text={String(status()[key])}/></View>)}
+  {status().members?.map(member=><Row inset title={member.displayName||member.platform||member.deviceId} detail={member.state||member.status}>
    {status().canManage&&member.state==="waiting"&&status().stage==="sealed"&&blocked(t("sync.retire"))}
   </Row>)}
   {status().imports?.map(item=><Label small text={item.id+" · "+item.count}/>)}
-  {status().role!=="none"&&<Label small text={scope.locale()==="zh"?"当前服务暂不支持签名差异包和设备退役。":"Signed difference archives and device retirement are unavailable."}/>}
+  {status().role!=="none"&&<Warning text={scope.locale()==="zh"?"当前服务暂不支持签名差异包和设备退役。":"Signed difference archives and device retirement are unavailable."}/>}
   <View class="flex-row flex-wrap justify-end" style={{gap:8}}>
    {status().canManage&&status().stage==="pending"&&blocked(t("sync.seal"))}
    {status().canManage&&status().stage==="sealed"&&blocked(t("sync.activate"))}
@@ -46,35 +47,49 @@ async function maintenance(scope:SettingsScope){
   </View>
  </>);
 }
-async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after:()=>Promise<void>){
- const call=client(scope),t=message(scope);
- async function read(transactionId?:string){
+export async function readConflictText(fileId:string,readChunk:(offset:number)=>Promise<Chunk>){
   let offset=0;
   const bytes:number[]=[];
   for(;;){
-   const chunk=await call<Chunk>("conflicts.version",{fingerprint:item.fingerprint,transactionId,offset});
+   const chunk=await readChunk(offset);
    const body=atob(chunk.contentBase64);
-   if(chunk.fileId!==item.fileId||chunk.offset!==offset||chunk.size>4*1024*1024||body.length>8192||offset+body.length>chunk.size)throw Error("invalid_version_chunk");
+   if(chunk.fileId!==fileId||chunk.offset!==offset||chunk.size>4*1024*1024||body.length>65536||offset+body.length>chunk.size)throw Error("invalid_version_chunk");
    for(let i=0;i<body.length;i++)bytes.push(body.charCodeAt(i));
    offset+=body.length;
    if(chunk.nextOffset===null&&offset===chunk.size)return new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(bytes));
    if(chunk.nextOffset!==offset||!body.length)throw Error("invalid_version_size");
   }
- }
+}
+async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after:()=>Promise<void>){
+ const call=client(scope),t=message(scope);
+ const read=(transactionId?:string)=>readConflictText(item.fileId,offset=>call<Chunk>("conflicts.version",{fingerprint:item.fingerprint,transactionId,offset}));
  const own=item.versions.find(version=>version.local);
  if(!own)throw Error("conflict");
  const [base,local,remote]=await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
  const receipt={requestId:await allocate(),fileId:item.fileId,conflictFingerprint:item.fingerprint,transactionId:candidate.transactionId};
- const unknown=signal(false);
- async function apply(body:string){
+ const unknown=signal(false),busy=signal(false);
+ async function apply(body?:string,transactionId=candidate.transactionId){
+  if(busy()||unknown())return;
+  receipt.transactionId=transactionId;
+  await resolve(body);
+ }
+ async function resolve(body?:string){
+  if(busy())return;
+  busy.set(true);
   try{
-   const result=await call<{requestId:string;status:string;published:boolean}>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(unknown()?{}:{sourceBase64:bytes64(new TextEncoder().encode(body))})});
+   const result=await call<{requestId:string;status:string;published:boolean}>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(body===undefined?{}:{sourceBase64:bytes64(new TextEncoder().encode(body))})});
    if(result.requestId!==receipt.requestId||result.status!=="confirmed"||!result.published)throw Error("unknown");
    await closeDialog();await after();
   }catch{unknown.set(true);throw Error(t("sync.recoveryIsUnconfirmedCheckTheOriginalRequest"));}
+  finally{busy.set(false);}
  }
- dialog("merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!unknown()}/>
- {unknown()&&<Button label={t("settings.checkState")} press={()=>apply("")}/>}</>);
+ dialog("merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!unknown()&&!busy()}>
+   <View class="flex-row flex-wrap" style={{gap:16}}>
+    <Button variant="text" label={t("sync.keepCurrentVersion")} disabled={busy()||unknown()} press={()=>apply(undefined,own.transactionId)}/>
+    <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted} press={()=>apply()}/>
+   </View>
+  </TextMergeReview>
+ {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
 }
 function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  const scope=props.scope;
@@ -115,7 +130,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
    items.set(await list());
   };
   dialog("sync-members",available?t("sync.chooseHubDevice"):(zh()?"同步成员":"Members"),560,()=> <>
-   {items().map(row=><Row title={row.displayName||row.id} detail={row.platform||row.status}>
+   {items().map(row=><Row inset title={row.displayName||row.id} detail={row.platform||row.status}>
     {available?<Button label={t("sync.bindDataHub")} disabled={!row.available} press={async()=>{await request("connection.write",{deviceId:row.id});if(!hub.disabled()&&layers.top()?.key==="sync-members")await closeDialog();}}/>:
      !row.current&&(!s3||relay.value().administrator)&&<Button label={row.status==="revoked"?(zh()?"重新批准":"Approve"):t("sync.revokeMember")} disabled={s3&&row.status==="revoked"} press={()=>{
       const approve=row.status==="revoked";
@@ -155,7 +170,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
   const seal=signal(false),working=signal(false);
   dialog("sync-review",t("sync.modePreflight"),520,()=> <>
    <Label text={[plan.address,plan.serverKey].filter(Boolean).join(" · ")}/>
-   {(["drafts","pending","unknown","conflicts"] as const).map(key=><Row title={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}><Label text={String(plan[key])}/></Row>)}
+   {(["drafts","pending","unknown","conflicts"] as const).map(key=><Row inset title={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}><Label text={String(plan[key])}/></Row>)}
    {!!plan.pending&&<Toggle title={t("sync.modeSealPending")} checked={seal()} change={seal.set}/>}
    <Button variant="primary" disabled={working()||!plan.planId||!!plan.occupied||!!plan.pending&&!seal()} label={zh()?"确认切换":"Apply switch"} press={async()=>{
     working.set(true);
@@ -172,7 +187,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  const modes=["none","hub","s3"];
  return <Group title={t("sync.settingsTitle")}>
   <Row first title={t("sync.modeLabel")}><Segments options={[t("sync.modeDisabled"),t("sync.dataHub"),t("sync.relayTitle")]} selected={modes.indexOf(target())} change={index=>selected.set(modes[index])}/></Row>
-  {target()==="none"&&<Row title={t("sync.syncStatus")}><Label small text={t("sync.modeLocalOnly")}/></Row>}
+  {target()==="none"&&<Row title={t("sync.syncStatus")}><Pill text={t("sync.modeLocalOnly")}/></Row>}
   {target()==="hub"&&<>
    <Row title={t("sync.syncStatus")} detail={hub.value().location?.address??hub.value().address}><Label text={hub.value().role}/></Row>
    {!!hub.value().serverKey&&<Row title={t("sync.hubFingerprint")} detail={hub.value().serverKey}/>}
@@ -238,7 +253,7 @@ export function Synchronization(props:Page){
  const conflicts=guarded<{items:Conflict[]}>(scope,"conflicts",()=>call("conflicts.list"),{items:[]});
  return <>
   <Group title={t("sync.overview")}>
-   <Row first title="Sync v1"><Button variant="text" label={t("sync.maintenance")} press={()=>maintenance(scope)}/></Row>
+   <Row first bold title="Sync v1"><Button variant="text" label={t("sync.maintenance")} press={()=>maintenance(scope)}/></Row>
    <View class="flex-row flex-wrap" style={{gap:8,paddingHorizontal:20,paddingVertical:12}}>
    {metrics.map(key=><View style={{width:"15%",minWidth:88,gap:4}}>
     <Label small text={t("sync."+key)}/><Label bold text={String(overview.value()[key]??"…")}/>

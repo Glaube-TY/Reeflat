@@ -1,6 +1,6 @@
 import {View,signal} from "nsh";
 import {Button,confirmAction} from "./ShellControls";
-import {Group,Label,Row,Segments,SettingSelect,Toggle,dialog,closeDialog,guarded,message,native,type Page} from "./SettingsControls";
+import {Group,Warning,localTime,Label,Row,Segments,SettingSelect,Toggle,dialog,closeDialog,guarded,message,native,type Page} from "./SettingsControls";
 import {invoke} from "./workbench";
 
 interface WindowPreferences {minimizeToTray:boolean;startupBehavior:string;state:string;login:{supported:boolean}}
@@ -37,7 +37,7 @@ export function General(props:Page){
  const preferences=guarded(scope,"display",async()=>{await scope.reload();return scope.current().preferences;},scope.current().preferences);
  const panels=()=>scope.current().panels.filter(panel=>panel.workspaceId===scope.current().activeWorkspaceId);
  const manage=()=>dialog("manage-panels",t("workbench.manageWorkspacePanels"),560,()=> <>{panels().map(panel=>
-  <Row title={panel.moduleKey+" · "+panel.viewKey}><Button variant="text" label={t("settings.remove")} press={()=>confirmAction(scope.locale(),t("workbench.removePanel")+" · "+panel.moduleKey,t("settings.remove"),()=>scope.change({action:"removePanel",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/></Row>)}</>);
+  <Row inset title={panel.moduleKey+" · "+panel.viewKey}><Button variant="text" label={t("settings.remove")} press={()=>confirmAction(scope.locale(),t("workbench.removePanel")+" · "+panel.moduleKey,t("settings.remove"),()=>scope.change({action:"removePanel",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/></Row>)}</>);
  return <>
  <Group title={t("workbench.appearanceAndLanguage")}>
   <SettingSelect first locale={scope.locale()} title={t("workbench.language")} options={[t("settings.languageFollowSystem"),"简体中文","English"]} selected={["system","zh","en"].indexOf(appearance.preference())} change={index=>appearance.writeLanguage((["system","zh","en"] as const)[index])}/>
@@ -64,7 +64,7 @@ export function DataSpace(props:Page){
  const scope=props.scope;
  const t=message(scope),context=scope.current().context;
  const snapshots=guarded<SnapshotList>(scope,"snapshots",()=>invoke("platform.backup.snapshots",{context}),{items:[],offline:false,lastFailure:0,snapshotsSupported:true});
- const description=(item:Snapshot)=>t(item.kind==="hot"?"settings.snapshotHot":"settings.snapshotCold")+" · "+new Date(item.createdAt*1000).toLocaleString(scope.locale()==="zh"?"zh-CN":"en-US");
+ const description=(item:Snapshot)=>t(item.kind==="hot"?"settings.snapshotHot":"settings.snapshotCold")+" · "+localTime(item.createdAt*1000,scope.locale(),true);
  function recover(item:Snapshot){
   const busy=signal(false),result=signal(""),failed=signal(false);
   async function restore(){
@@ -75,13 +75,13 @@ export function DataSpace(props:Page){
    finally{busy.set(false);}
   }
   dialog("recover-snapshot",t("settings.snapshotQuestion"),480,()=> <>
-   <Label text={description(item)}/><Label small text={t("settings.snapshotGap")}/><Label text={t("settings.snapshotSeparate")}/>
+   <Label bold text={description(item)}/><Warning text={t("settings.snapshotGap")}/><Label text={t("settings.snapshotSeparate")}/>
    {result()?<Label text={t("settings.snapshotDone")+" · "+result()}/>:failed()?<Label danger text={t("settings.snapshotFailure")}/>:<View class="flex-row justify-end" style={{gap:8}}><Button disabled={busy()} label={t("workbench.cancel")} press={closeDialog}/><Button variant="primary" label={t(busy()?"settings.snapshotRestoring":"settings.snapshotConfirm")} disabled={busy()} press={restore}/></View>}
   </>,()=>!busy());
  }
  return <>
   <Group title={t("workbench.dataWorkspace")}>
-   <Row first title={t("workbench.currentDataWorkspace")} detail={scope.seed.spacePath??scope.seed.spaceName}>
+   <Row bold first title={t("workbench.currentDataWorkspace")} detail={scope.seed.spacePath??scope.seed.spaceName}>
     {scope.seed.desktop&&<View class="flex-row flex-wrap" style={{gap:8}}>
      <Button label={t("workbench.showInFileManager")} press={()=>native("spaces.reveal")}/>
      <Button label={t("workbench.openAnotherWorkspace")} press={()=>native("spaces.manage")}/>
@@ -94,7 +94,7 @@ export function DataSpace(props:Page){
    </Row>
    {snapshots.value().offline&&<Row title={t("settings.snapshotOffline")}/>}
    {snapshots.value().lastFailure>0&&<Row title={t("settings.snapshotDelayed")}/>}
-   {snapshots.value().items.map(item=><Row title={description(item)}><Button label={t("settings.snapshotRestore")} press={()=>recover(item)}/></Row>)}
+   {snapshots.value().items.map(item=><Row bold title={description(item)}><Button label={t("settings.snapshotRestore")} press={()=>recover(item)}/></Row>)}
    {!snapshots.disabled()&&!snapshots.value().items.length&&<View style={{paddingHorizontal:20,paddingBottom:12}}><Label small text={t("settings.snapshotEmpty")}/></View>}
    {snapshots.feedback()}
   </Group>

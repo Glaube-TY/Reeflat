@@ -4,7 +4,7 @@ import {Icon,Button,ring,run,type SymbolName} from "./ShellControls";
 import {SidebarSeparator} from "./SharedControls";
 import {layers,presentLayer,focusRing} from "./LayerHost";
 import {invoke,type Sidebar} from "./workbench";
-import {compact,message,native,Label,type SettingsScope,type Page} from "./SettingsControls";
+import {compact,settingsWidth,message,native,Label,type SettingsScope,type Page} from "./SettingsControls";
 import {General,DataSpace} from "./GeneralSettings";
 import {Account} from "./AccountSettings";
 import {Synchronization} from "./SyncSettings";
@@ -24,7 +24,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  const nodes=new Map<string,ViewRef>();
  let strip:ScrollRef,saved:Sidebar,discard=false;
  const focus=()=>nodes.get(selected())?.focus();
- const size=()=>Math.min(1000,windowSize().width-48);
+ const size=settingsWidth;
  const keep=(tab:string)=>["network","sync","api","about"].includes(tab);
  const dirty=(all:boolean)=>[...scope.pending].some(([key,check])=>(all||key===selected()&&!keep(key))&&check());
  function protect(next:()=>void){
@@ -69,14 +69,14 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
   });
  }
  function navigation(){
-  return <View role="tablist" accessibilityLabel={t("settings.settingsCategories")} style={{flexDirection:compact()?"row":"column",gap:4,paddingHorizontal:12,paddingVertical:compact()?8:16}}>
+  return <View role="tablist" accessibilityLabel={t("settings.settingsCategories")} style={{flexDirection:compact()?"row":"column",gap:compact()?2:4,paddingHorizontal:compact()?8:12,paddingVertical:compact()?8:16}}>
    {tabs.map(([key,icon],index)=>{
     const label=()=>t(key==="account"?"account.title":"settings.section."+key);
     const active=()=>key===selected();
     return <View ref={node=>nodes.set(key,node)} role="tab" testID={"settings-tab-"+key} accessibilityLabel={label()} accessibilityState={{selected:active()}} focusable={active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"]} onKeyDown={event=>{
      const next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(/Right|Down/.test(event.key)?1:-1)+tabs.length)%tabs.length;
      select(tabs[next][0]);
-    }} class="flex-row items-center" style={{gap:8,height:36,paddingHorizontal:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
+    }} class="flex-row items-center" style={{gap:compact()?6:8,height:36,paddingHorizontal:compact()?8:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
     <Icon name={icon} color={active()?theme().accent:theme()["tab-text"]}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,color:active()?theme().text:theme()["tab-text"],fontSize:14}}>{label()}</Text>
     {key==="about"&&available()&&<View style={{width:7,height:7,borderRadius:4,backgroundColor:theme().accent}}/>}
@@ -87,12 +87,12 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  function Panel(props:{index:number}){
   const index=props.index,Component=pages[index],mounted=mountedTabs[index],key=tabs[index][0];
   return <View role="tabpanel" style={{display:selected()===key?"flex":"none",flex:1}}><Scroll>
-   <View style={{width:size()-2-(compact()?0:width()),paddingHorizontal:compact()?16:28,paddingVertical:16,gap:20}}>{mounted()&&<Component scope={scope}/>}</View>
+   <View style={{width:size()-2-(compact()?0:width()),paddingHorizontal:compact()?16:28,paddingVertical:compact()?12:16,gap:compact()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll></View>;
  }
  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>run(async()=>{try{await scope.reload();}finally{requestAnimationFrame(restore);}}),
  content:()=><View role="dialog" style={{flexDirection:compact()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:10,overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border}}>
-  {compact()?<Scroll horizontal ref={node=>strip=node} style={{height:52,flexGrow:0}}>{navigation()}</Scroll>:
+  {compact()?<Scroll horizontal ref={node=>strip=node} style={{height:53,flexGrow:0,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>{navigation()}</Scroll>:
   <View style={{width:width(),borderRightWidth:1,borderColor:theme()["border-soft"]}}>
    <Scroll>{navigation()}</Scroll>
    <View style={{position:"absolute",right:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name={sidebar} width={width()} min={120} max={360} container={size()} onResize={width.set} onCommit={save}/></View>

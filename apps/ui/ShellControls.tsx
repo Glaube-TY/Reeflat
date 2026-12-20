@@ -19,11 +19,11 @@ type ButtonProps={label:string;press:Action;icon?:SymbolName;trailingIcon?:Symbo
 export function Button(props:ButtonProps){
  const small=()=>props.variant==="icon";
  const bare=()=>small()||props.variant==="ghost"||props.variant==="text";
- const color=()=>props.color??(props.selected||props.variant==="text"?theme().accent:props.variant==="primary"?theme()["button-primary-text"]:props.variant==="danger"?theme()["button-danger-text"]:theme()["button-text"]);
- const background=()=>props.selected?theme()["accent-soft"]:props.variant==="primary"?theme()["button-primary-bg"]:props.variant==="danger"?theme().danger:bare()?"transparent":theme()["button-bg"];
+ const color=()=>props.disabled?theme()["button-disabled-text"]:props.color??(props.selected||props.variant==="text"?theme().accent:props.variant==="primary"?theme()["button-primary-text"]:props.variant==="danger"?theme()["button-danger-text"]:theme()["button-text"]);
+ const background=()=>props.disabled&&!bare()?theme()["button-disabled-bg"]:props.selected?theme()["accent-soft"]:props.variant==="primary"?theme()["button-primary-bg"]:props.variant==="danger"?theme().danger:bare()?"transparent":theme()["button-bg"];
  return <View class="flex-row items-center justify-center" focusable role="button" testID={props.label} accessibilityLabel={props.label} disabled={props.disabled}
   ref={node=>props.bind?.(node)} onFocus={props.focus} onPress={()=>run(props.press)} focusVisibleStyle={ring()}
-  style={{width:props.width??(small()?32:undefined),height:props.height??(small()?32:36),paddingHorizontal:small()?0:12,borderRadius:6,gap:8,flexShrink:0,backgroundColor:background(),borderWidth:bare()?0:1,borderColor:props.variant?"transparent":theme()["button-border"],opacity:props.disabled?.45:1}}
+  style={{width:props.width??(small()?32:undefined),height:props.height??(small()?32:36),paddingHorizontal:small()||props.variant==="text"?0:12,borderRadius:6,gap:8,flexShrink:0,backgroundColor:background(),borderWidth:bare()?0:1,borderColor:props.variant?"transparent":theme()["button-border"]}}
   hoverStyle={{backgroundColor:props.variant==="primary"?theme()["button-primary-hover-bg"]:props.variant==="danger"?theme().danger:theme()["button-hover-bg"]}}
   activeStyle={{backgroundColor:theme()["button-active-bg"]}}>
    {props.icon&&<Icon name={props.icon} size={props.size} color={color()}/>}

@@ -48,8 +48,8 @@ export function Network(props:Page){
  }
  return <>
   <Group title={t("settings.serviceAddress")}>
-   <Row first title={t("settings.servicePort")}><View class="flex-row items-center" style={{gap:8,width:port()===null?108:220}}>
-    <Field stretch label={t("settings.servicePort")} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} error={portError()} disabled={api.disabled()} submit={commitPort}/>
+   <Row first error={portError()} title={t("settings.servicePort")}><View class="flex-row items-center" style={{gap:8,width:port()===null?108:220}}>
+    <Field stretch label={t("settings.servicePort")} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} disabled={api.disabled()} submit={commitPort}/>
     {port()!==null&&<Button label={save()} disabled={api.disabled()} press={commitPort}/>}
    </View></Row>
    {!!origin("remote")&&<Row title={zh()?"局域网地址":"LAN address"} detail={origin("remote")}/>}
@@ -59,7 +59,7 @@ export function Network(props:Page){
    </View></Row>{remote.feedback()}
   </Group>
   <Group title={zh()?"HTTP / MCP 服务":"HTTP / MCP service"}>
-   <Toggle first title={t("settings.allowApplicationsOnThisDevice")} detail={api.value().enabled?local()??error("local"):t("settings.off")} disabled={api.disabled()} checked={api.value().enabled} change={enabled=>configure({enabled})}/>
+   <Toggle first title={t("settings.allowApplicationsOnThisDevice")} badge={api.value().enabled?undefined:t("settings.off")} detail={api.value().enabled?local()??error("local"):undefined} disabled={api.disabled()} checked={api.value().enabled} change={enabled=>configure({enabled})}/>
    <Toggle title={t("settings.remoteAgentAccess")} checked={api.value().remoteEnabled} disabled={api.disabled()} change={remoteEnabled=>configure({remoteEnabled})} detail={api.value().remoteEnabled?(bindings().remote?.api?origin("remote"):undefined)??error("remote"):undefined}/>
    {["/mcp","/api/broker"].map(path=><>{!!local()&&<Row title={path==="/mcp"?"MCP":"HTTP"} detail={local()+path}><Button label={zh()?"复制地址":"Copy address"} press={()=>copyText(scope.locale(),local()+path)}/></Row>}</>)}
    {(api.value().enabled||api.value().remoteEnabled)&&<Row title={zh()?"访问令牌":"Access token"}>
@@ -69,7 +69,6 @@ export function Network(props:Page){
    <Row title={zh()?"API 文档":"API documentation"}><Button variant="text" trailingIcon="reeflat-external-link" size={14} label={zh()?"打开 API 文档":"Open API documentation"} disabled={!local()} press={()=>native("api.docs")}/></Row>
    {api.feedback()}
   </Group>
-  <Label small text={zh()?"外部助理授权暂不可用":"External assistant access unavailable"}/>
  </>;
 }
 
@@ -113,14 +112,14 @@ export function About(props:Page){
  async function diagnostics(){
   const summary=await request<{version:string;edition:string;system:string}>("application.diagnostics");
   const edition=summary.edition==="development"?"Development":summary.edition==="portable"?"Portable":"Installed";
-  return [[t("settings.diagnosticPlatform"),"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.locale()]].map(row=>row.join(" — ")).join("\n");
+  return [[t("settings.diagnosticPlatform"),"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
  }
  const heading=(title:string)=><View style={{gap:12,paddingTop:20,borderTopWidth:1,borderColor:theme()["border-soft"]}}><Label bold text={title}/></View>;
  return <View style={{maxWidth:532,width:"100%",alignSelf:"center",gap:12}}>
   <View class="flex-row items-center" style={{gap:12}}><Icon name="reeflat-logo" size={36} builtin/><View style={{gap:4}}>
    <Text style={{fontWeight:600,fontSize:20,color:theme().text}}>Reeflat</Text>
   <Label small text={t("settings.aboutDescription")}/></View></View>
-  {!!info()&&<View class="flex-row"><Button variant="text" label={t("settings.softwareVersion")+" "+info()!.version} press={()=>dialog("build-info",t("settings.softwareVersion"),420,()=> <Label text={[info()?.version,info()?.system,info()?.arch,update()?.edition].join(" · ")}/>)}/></View>}
+  {!!info()&&<View class="flex-row"><Button variant="text" color={theme()["text-secondary"]} label={t("settings.softwareVersion")+" "+info()!.version} press={()=>dialog("build-info",t("settings.softwareVersion"),420,()=> <Label text={[info()?.version,info()?.system,info()?.arch,update()?.edition].join(" · ")}/>)}/></View>}
   {!!update()?.postUpdate&&<Label text={update()!.postUpdate!.targetVersion+" · "+update()!.postUpdate!.outcome}/>}
   {!!prefs()&&<>
    <View class="flex-row flex-wrap" style={{gap:16}}>
@@ -150,7 +149,7 @@ export function About(props:Page){
    {heading(t("settings.aboutSupport"))}
    <View class="flex-row flex-wrap" style={{gap:8}}>
     <Button label={t("settings.copyDiagnostics")} press={async()=>copyText(scope.locale(),await diagnostics())}/>
-    <Button label={t("settings.previewDiagnostics")} press={async()=>{const report=await diagnostics();dialog("diagnostics",t("settings.previewDiagnostics"),640,()=> <><Label text={report}/><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/><Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/></View></>);}}/>
+    <Button label={t("settings.previewDiagnostics")} press={async()=>{const report=await diagnostics();dialog("diagnostics",t("settings.previewDiagnostics"),480,()=> <><Text style={{fontFamily:"monospace",fontSize:13,lineHeight:20,color:theme().text}}>{report}</Text><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/><Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/></View></>);}}/>
     <Button label={t("settings.exportDiagnostics")} press={async()=>native("application.save",{kind:"diagnostics",content:await diagnostics()})}/>
     <Button variant="text" label={zh()?"打开日志目录":"Open logs"} press={()=>native("application.open-logs")}/>
    </View>

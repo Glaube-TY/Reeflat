@@ -2,6 +2,30 @@ import {test,expect,open} from "nsh/test";
 import {displayNameValid} from "./AccountSettings";
 import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
+import {readConflictText} from "./SyncSettings";
+import {localTime} from "./SettingsControls";
+
+test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错误",async()=>{
+ const prefix="a".repeat(65535),offsets:number[]=[];
+ const result=await readConflictText("file",async offset=>{
+  offsets.push(offset);
+  return {fileId:"file",offset,size:65538,nextOffset:offset?null:65536,contentBase64:btoa(offset?"\xB8\xAD":prefix+"\xE4")};
+ });
+ expect(result).toBe(prefix+"中");
+ expect(offsets).toEqual([0,65536]);
+ for(const [offset,size] of [[0,65537],[1,8193]]){
+  const error=await readConflictText("file",async()=>({fileId:"file",offset,size,nextOffset:null,contentBase64:btoa("x".repeat(size))})).catch(reason=>reason.message);
+  expect(error).toBe("invalid_version_chunk");
+ }
+});
+
+test("本地时间按界面语言确定格式",()=>{
+ const stamp=new Date(2026,11,20,8,1,2).getTime();
+ expect(localTime(stamp,"zh")).toBe("2026年12月20日 08:01");
+ expect(localTime(stamp,"en")).toBe("2026-12-20 08:01");
+ expect(localTime(stamp,"zh",true).startsWith("2026年12月20日 08:01:02 UTC")).toBe(true);
+ expect(localTime("invalid","zh")).toBe("—");
+});
 
 test("端口、HTTPS 地址与账号名边界",()=>{
  for(const port of ["1024","65535","0"])expect(validPort(port)).toBe(true);
@@ -44,6 +68,9 @@ async function settingsApp(width=1280){
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
     "platform.sync.maintenance.read":{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
     "platform.sync.relay.read":{},
+    "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
+    "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
+    "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
     "platform.account.status":{signedIn:false},
     "platform.local-api.read":{enabled:false,port:1024,state:"current"},
     "platform.local-api.remote-address.read":"",
@@ -54,7 +81,7 @@ async function settingsApp(width=1280){
     "identity.allocate":"request"
    };
    if(operationId==="platform.workspaces.preferences"){writes.push(input);Object.assign(preferences,input.preferences);}
-   if(operationId==="platform.sync.maintenance.change")writes.push(input);
+   if(operationId==="platform.sync.maintenance.change"||operationId==="platform.sync.conflicts.resolve")writes.push(input);
    if(operationId==="platform.local-api.read")device.push("read");
    if(operationId==="platform.local-api.configure")writes.push(input);
    return JSON.stringify({ok:true,result:results[operationId]??{items:[],unreadCount:0}});
@@ -93,6 +120,29 @@ test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>
   expect(writes.length).toBe(1);
  }finally{app.dispose();}
 });
+test("整文采用按版本提交，不覆盖为合并文本",async()=>{
+ for(const [choice,transactionId] of [["保留当前版本","local"],["采用来向版本","remote"]]){
+  const {app,writes}=await settingsApp();
+  try{
+   await app.press("id:settings-tab-sync");
+   await app.waitFor("id:查看版本");await app.press("id:查看版本");
+   await app.waitFor("id:"+choice);await app.press("id:"+choice);
+   await app.waitUntil(()=>writes.length===1);
+   expect(writes).toEqual([{context:"ctx",requestId:"request",fileId:"file",conflictFingerprint:"fingerprint",transactionId}]);
+  }finally{app.dispose();}
+ }
+});
+
+test("设置窗净宽 600 使用横向导航，601 使用侧栏",async()=>{
+ for(const width of [648,649]){
+  const {app}=await settingsApp(width);
+  try{
+   await app.waitUntil(()=>!!app.layout("id:settings-tab-agent"));
+   expect(app.layout("id:settings-tab-agent")?.y===app.layout("id:settings-tab-general")?.y).toBe(width===648);
+  }finally{app.dispose();}
+ }
+});
+
 test("600 宽度使用横向设置导航",async()=>{
  const {app}=await settingsApp(600);
  try{

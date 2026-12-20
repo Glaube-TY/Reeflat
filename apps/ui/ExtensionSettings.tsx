@@ -2,7 +2,7 @@ import {View,Image,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
-import {Group,Label,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,pickArchive,type Page,type SettingsScope} from "./SettingsControls";
+import {Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,pickArchive,type Page,type SettingsScope} from "./SettingsControls";
 import {allocate,invoke,type Names} from "./workbench";
 
 type AccessPlugin={key:string;name:Names;installationId:string;installationRevision:number;enabled:boolean;external:boolean};
@@ -11,6 +11,8 @@ type Operation={key:string;safety:string;description:string};
 export function PluginAPI(props:Page){
  const scope=props.scope;
  const t=message(scope),query=signal(""),filter=signal(0);
+ const gridWidth=signal(0);
+ const risk=(value:string)=>value==="read"?t("settings.apiRead"):value==="routine"?(scope.locale()==="zh"?"常规":t("settings.apiRoutine")):(scope.locale()==="zh"?"高影响":t("settings.apiHighImpact"));
  const api=guarded<Access>(scope,"api",()=>invoke("platform.plugins.api-access.read"),{context:"",state:"",enabled:false,disabledOperations:[],platformOperations:[],plugins:[]});
  const rows=()=>api.value().plugins.filter(row=>(!filter()||!row.enabled)&&(row.name[scope.locale()]+row.key).toLowerCase().includes(query().trim().toLowerCase()));
  function configure(enabled:boolean,plugin?:AccessPlugin,operation?:string){
@@ -32,20 +34,20 @@ export function PluginAPI(props:Page){
   const search=signal("");
   const allowed=(key:string)=>plugin?!api.value().disabledOperations.includes(plugin.installationId+"/"+key):api.value().platformOperations.includes(key);
   dialog("operation-access",plugin?.name[scope.locale()]??t("settings.softwareOperations"),540,()=> <>
-   <Field label={t("settings.searchOperations")} value={search()} set={search.set}/>
-   {operations.filter(op=>(op.key+op.description).toLowerCase().includes(search().trim().toLowerCase())).map((op,index)=><Toggle first={!index} title={op.key} detail={[op.description,op.safety].filter(Boolean).join(" · ")} checked={allowed(op.key)} disabled={api.disabled()||!api.value().enabled||plugin?.enabled===false} change={enabled=>configure(enabled,plugin,op.key)}/>)}
+   <Field search label={t("settings.searchOperations")} value={search()} set={search.set}/>
+   {operations.filter(op=>(op.key+op.description).toLowerCase().includes(search().trim().toLowerCase())).map((op,index)=><Toggle inset first={!index} title={op.key} warning={op.safety==="read"||op.safety==="routine"?undefined:risk(op.safety)} detail={op.safety==="read"||op.safety==="routine"?[risk(op.safety),op.description].filter(Boolean).join(" · "):op.description} checked={allowed(op.key)} disabled={api.disabled()||!api.value().enabled||plugin?.enabled===false} change={enabled=>configure(enabled,plugin,op.key)}/>)}
    {api.feedback()}
   </>);
  }
  return <Group title={t("settings.pluginApiAccess")}>
-  <Row first title={t("settings.softwareOperations")}><Button variant="text" label={t("settings.manageAccess")} trailingIcon="reeflat-chevron-right" disabled={api.disabled()} press={()=>operationAccess()}/></Row>
+  <Row first title={t("settings.softwareOperations")}><Button variant="text" label={t("settings.manageAccess")} trailingIcon="reeflat-chevron-right" press={()=>operationAccess()}/></Row>
   <Toggle title={t("settings.allowPluginApiCalls")} checked={api.value().enabled} disabled={api.disabled()} change={enabled=>configure(enabled)}/>
   {api.feedback()}
   {!!api.value().plugins.length&&<>
-   <Row><Field stretch label={t("settings.searchPlugins")} value={query()} set={query.set}/><Label small text={api.value().plugins.filter(row=>row.enabled).length+" / "+api.value().plugins.length}/><Segments selected={filter()} change={filter.set} options={[t("settings.all"),t("settings.off2")]}/></Row>
-   <View class="flex-row flex-wrap" style={{paddingHorizontal:12,paddingBottom:12}}>
-   {rows().map(row=><View class="flex-row items-center" style={{width:windowSize().width>740?"50%":"100%",gap:8,padding:8}}>
-    <View class="flex-1"><Label bold text={row.name[scope.locale()]}/><Label small text={row.key}/></View>
+   <Row><Field search stretch label={t("settings.searchPlugins")} value={query()} set={query.set}/><Label small text={t("settings.open",api.value().plugins.filter(row=>row.enabled).length,api.value().plugins.length)}/><Segments selected={filter()} change={filter.set} options={[t("settings.all"),t("settings.off2")]}/></Row>
+   <View class="flex-row flex-wrap" onLayout={event=>gridWidth.set(event.bounds.size.width)} style={{paddingHorizontal:12,paddingBottom:12,gap:12}}>
+   {rows().map((row,index)=><View class="flex-row items-center" style={{width:gridWidth()>520&&!(index%2===0&&index===rows().length-1)?(gridWidth()-36)/2:"100%",gap:8,padding:8}}>
+    <View class="flex-1"><Label medium text={row.name[scope.locale()]}/></View>
     <Button variant="icon" icon="reeflat-settings" label={t("settings.operationAccess")+" · "+row.name[scope.locale()]} disabled={api.disabled()} press={()=>operationAccess(row)}/>
     <SettingSwitch title={row.name[scope.locale()]} checked={row.enabled} disabled={!api.value().enabled||api.disabled()} change={enabled=>configure(enabled,row)}/>
    </View>)}
@@ -62,7 +64,7 @@ function PluginAppIcon(props:{row:Extension}){
  if(row.key!=="welcome"&&row.appIcon)void invoke<{base64:string;mime:string}>("platform.plugins.resources.read",{...target(row),path:row.appIcon}).then(icon=>{
   if(/^image\/(png|webp|jpeg|svg\+xml)$/.test(icon.mime))source.set("data:"+icon.mime+";base64,"+icon.base64);
  }).catch(()=>{});
- return <View style={{width:44,height:44,borderRadius:10,overflow:"hidden"}}>{source()?<Image src={source()} style={{width:44,height:44}}/>:<Icon name={row.key==="welcome"?"reeflat-logo":"reeflat-component"} color={theme().accent} size={32}/>}</View>;
+ return <View style={{width:40,height:40,alignItems:"center",justifyContent:"center",backgroundColor:theme()["surface-soft"],borderRadius:10,overflow:"hidden"}}>{source()?<Image src={source()} style={{width:32,height:32}}/>:<Icon name={row.key==="welcome"?"reeflat-logo":"reeflat-component"} color={theme().accent} size={32}/>}</View>;
 }
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
@@ -96,8 +98,8 @@ async function configure(scope:SettingsScope,row:Extension){
  }
  const discard=()=>{clearTimeout(timer);dirty.set(false);return closeDialog();};
  dialog("plugin-configuration",row.name[scope.locale()],560,()=> <>
-  {config.fields.map(field=>field.kind==="toggle"?<Toggle title={field.label[scope.locale()]} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>:
-  <Row title={field.label[scope.locale()]}><Field label={field.label[scope.locale()]} value={String(values()[field.key]??"")} set={value=>change(field.key,value)}/></Row>)}
+  {config.fields.map(field=>field.kind==="toggle"?<Toggle inset first title={field.label[scope.locale()]} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>:
+  <Row inset first stack title={field.label[scope.locale()]}><Field label={field.label[scope.locale()]} value={String(values()[field.key]??"")} set={value=>change(field.key,value)}/></Row>)}
   {blocked()&&<><Label danger text={t("settings.settingsDidNotSaveCheckTheFields")}/><Button label={t("settings.checkState")} press={async()=>checked.set(await read())}/>
    {!!checked()&&<Button label={t("settings.useCurrentState")} press={()=>{config=checked()!;values.set(config.snapshot.values);dirty.set(false);blocked.set(false);checked.set(null);}}/>}</>}
   {dirty()&&<Button variant="text" label={scope.locale()==="zh"?"放弃修改":"Discard changes"} disabled={busy()} press={discard}/>}
@@ -109,7 +111,7 @@ function ExternalFileAccess(props:Page&{row:Extension}){
  const grants=guarded<{id:string;directory:{path:string};write:boolean}[]>(scope,"grants",()=>invoke("platform.storage.invoke",{pluginKey,operationId:"files.grants.list",input:{}}),[]);
  const choose=(purpose:string,replace?:string)=>grants.write(()=>invoke("platform.storage.choose",{pluginKey,installationId:row.installationId,revision:row.revision,purpose,replace}));
  return <>
-  {grants.value().map(entry=><Row title={entry.directory.path}>
+  {grants.value().map(entry=><Row inset title={entry.directory.path}>
    <Button label={zh()?"更换目录":"Replace folder"} press={()=>choose(entry.write?"export":"import",entry.id)}/>
    <Button label={zh()?"断开":"Disconnect"} press={()=>grants.write(()=>invoke("platform.storage.revoke",{pluginKey,id:entry.id}))}/>
   </Row>)}
@@ -150,7 +152,7 @@ export function Extensions(props:Page){
    await trust.write(()=>invoke("platform.extensions.trust.set",{...trust.value(),value}));
    if(!trust.disabled()){await closeDialog();if(value==="trusted"){await list.refresh();await action();}}
   };
-  dialog("trust-extension",t("extension.trust"),480,()=> <>
+  dialog("trust-extension",t("extension.trustTitle"),480,()=> <>
    <Label text={t("extension.trustMessage")}/>
    <View class="flex-row justify-end" style={{gap:8}}>
     <Button label={t("extension.decline")} press={()=>decide("declined")}/>
@@ -198,29 +200,29 @@ export function Extensions(props:Page){
   ];
   const views=row.views?.filter(view=>view.kind==="component")??[];
   dialog("extension-detail",name(row),840,()=> <>
-   <View style={{flexDirection:windowSize().width<760?"column":"row",gap:24,paddingTop:12}}>
-    <View style={{width:264,gap:12}}>
+   <View style={{flexDirection:windowSize().width<760?"column":"row",gap:24}}>
+    <View style={{width:windowSize().width<760?"100%":288,gap:12}}>
      {facts.filter(([,value])=>value).map(([label,value])=><View class="flex-row" style={{gap:10}}>
-      <View style={{width:80}}><Label small text={label!}/></View><View class="flex-1"><Label text={value!}/></View>
+      <View style={{width:80}}><Label small text={label!}/></View><View class="flex-1 flex-row flex-wrap">{value!.split(" · ").map((part,index,parts)=><Label text={part+(index+1<parts.length?" · ":"")}/>)}</View>
      </View>)}
     </View>
     <View style={{flexShrink:1,gap:12}}>
      <Label text={row.description?.[scope.locale()]??row.key}/>
      {!!views.length&&<Label bold text={t("workbench.components")}/>}
-     {views.map(view=><Label text={"•  "+(view.title?.[scope.locale()]??view.key)}/>)}
+     {views.map(view=><View style={{paddingLeft:12}}><Label text={"•  "+(view.title?.[scope.locale()]??view.key)}/></View>)}
     </View>
    </View>
    {scope.seed.desktop&&row.key==="files"&&<ExternalFileAccess scope={scope} row={row}/>}
    {row.configurable&&<Button disabled={!row.enabled} label={zh()?"配置":"Configure"} press={()=>configure(scope,row)}/>}
-  </>);
+  </>,undefined,()=>row.kind==="theme"?swatch():<PluginAppIcon row={row}/>);
  }
  const builtIn=()=>list.value().rows.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
  const selected=(key:string)=>scope.appearance.theme()===key||key===builtIn()&&scope.appearance.theme()===defaultTheme;
- const useTheme=(key:string)=><Button height={24} fontSize={12} selected={selected(key)} label={selected(key)?t("settings.inUse"):(zh()?"使用":"Use")} variant="text" disabled={selected(key)||list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
- const swatch=()=> <View class="flex-row" style={{gap:2,padding:8,width:44,height:44,alignItems:"center",backgroundColor:theme()["surface-soft"],borderRadius:10}}>{[theme().surface,theme().text,theme().accent].map(color=><View style={{width:9,height:9,borderRadius:5,backgroundColor:color}}/>)}</View>;
- const card=()=>({width:rows().length>1&&windowSize().width>790?"48%" as const:"100%" as const,borderRadius:12,backgroundColor:theme().surface,borderWidth:1,borderColor:theme()["border-soft"]});
+ const useTheme=(key:string)=>selected(key)?<Pill accent text={t("settings.inUse")}/>:<Button height={24} fontSize={12} label={(zh()?"使用":"Use")} variant="text" disabled={list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
+ const swatch=()=> <View class="flex-row" style={{gap:2,padding:8,width:44,height:44,alignItems:"center",backgroundColor:theme()["surface-soft"],borderRadius:10}}>{[theme().surface,theme().text,theme().accent].map(color=><View style={{width:9,height:9,borderRadius:5,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:color}}/>)}</View>;
+ const card=()=>({width:rows().length+Number(!!kind()&&fits())>1&&windowSize().width>790?"48%" as const:"100%" as const,borderRadius:12,backgroundColor:theme().surface,borderWidth:1,borderColor:theme()["border-soft"]});
  const cardHeader=()=>({paddingHorizontal:20,paddingVertical:16,minHeight:106,gap:16});
- const footer=()=>({paddingHorizontal:20,minHeight:48,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]});
+ const footer=()=>({paddingHorizontal:20,height:48,alignItems:"center" as const,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]});
  const searchLabel=()=>kind()?(zh()?"搜索主题":"Search themes"):t("settings.searchPlugins");
  const fits=()=>!query().trim()||t("settings.reeflatDefaultSlate").includes(query().trim());
  const compatible=(version?:string)=>t("extension.compatible",version||"0.0.1");
@@ -232,24 +234,27 @@ export function Extensions(props:Page){
      if(index&&!safe()&&trust.value().value==="unset")trusted(()=>{});
     }}><Label bold={page()===index} text={label}/></View>)}
    </View>
-   {scope.seed.desktop&&<Button variant="ghost" fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} press={()=>native("lifecycle.startup",{safe:!safe()})}/>}
-   <Segments options={[t("settings.plugins"),t("settings.themes")]} selected={kind()} change={index=>{kind.set(index);query.set("");}}/>
+   {scope.seed.desktop&&<Button variant="ghost" color={theme()["text-secondary"]} fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} disabled={list.disabled()} press={()=>{
+    const next=!safe();
+    confirmAction(scope.locale(),t(next?"extension.confirmEnter":"extension.confirmExit"),t(next?"extension.enter":"extension.exit"),()=>native("lifecycle.startup",{safe:next}));
+   }}/>}
+   <Segments icons={["reeflat-puzzle","reeflat-theme"]} options={[t("settings.plugins"),t("settings.themes")]} selected={kind()} change={index=>{kind.set(index);query.set("");}}/>
   </View>
   {list.feedback()}{trust.feedback()}
   {page()?<>
-   <View class="flex-row items-center justify-between"><Label bold text={t(kind()?"settings.themes":"settings.plugins")}/>
+   <View class="flex-row items-center justify-between"><Label bold text={t("settings.marketplace")}/>
     {!safe()&&trust.value().value!=="trusted"&&<Button label={t("extension.trust")} press={()=>trusted(()=>{})}/>}
    </View>
    <Label small text={t("extension.marketEmpty",t(kind()?"settings.themes":"settings.plugins"))}/>
   </>:<>
    {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
    <View class="flex-row items-center" style={{gap:12,marginBottom:8}}>
-    <View class="flex-1"><Field label={searchLabel()} value={query()} set={query.set}/></View>
-    <Button label={t("settings.installFromFile")} disabled={safe()||list.disabled()} press={()=>trusted(install)}/>
+    <View class="flex-1"><Field search label={searchLabel()} value={query()} set={query.set}/></View>
+    <Button icon="reeflat-upload" label={t("settings.installFromFile")} disabled={safe()||list.disabled()} press={()=>trusted(install)}/>
    </View>
    <View class="flex-row flex-wrap" style={{gap:16}}>
     {!!kind()&&fits()&&<View style={card()}>
-     <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={zh()?"浅色、深色外观，配合系统与主题选择。":"Light and dark appearance."}/></View></View>
+     <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={t("settings.themeWithIcons")+(zh()?"，":", ")+t("settings.coolStonePaperWhiteAndSlateCobalt")}/></View></View>
      <View class="flex-row items-center justify-between" style={footer()}><Label small text={t("workbench.builtIn2")}/>{useTheme(builtIn())}</View>
     </View>}
     {rows().map(row=><View style={card()}>
@@ -260,7 +265,7 @@ export function Extensions(props:Page){
        {!!row.description&&<Label small text={row.description![scope.locale()]}/>}
       </View>
      </View>
-     <View class="flex-row flex-wrap items-center" style={footer()}>
+     <View class="flex-row items-center" style={footer()}>
       <View class="flex-1"><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
       {!!kind()&&row.enabled&&useTheme(row.key)}
       {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.enabled||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}

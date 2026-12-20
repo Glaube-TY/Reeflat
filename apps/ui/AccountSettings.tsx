@@ -1,7 +1,7 @@
 import {Text,View,signal,cleanup,type ViewRef} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
-import {Group,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
+import {Group,localTime,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
 import {invoke} from "./workbench";
 
 export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
@@ -129,9 +129,12 @@ export function Account(props:Page){
     <Text style={{fontSize:18,fontWeight:600,color:theme().text}}>{t("sync.signInToReeflat")}</Text><Label small text={t("sync.signInToUseSync")}/>
    </View>
    <View class="flex-row" role="tablist">
-    {channels().map(key=><View role="tab" focusable class="flex-row items-center justify-center flex-1" style={{height:38,gap:6,borderBottomWidth:2,borderColor:(qr()?"wechat":mobile()?"phone":"email")===key?theme().accent:theme()["border-soft"]}} onPress={()=>switchMode(tabMode(key))}>
-     <Icon name={key==="email"?"reeflat-mail":key==="phone"?"reeflat-phone":"reeflat-messages"} size={15}/><Label text={t("sync."+(key==="phone"?"mobileNumber":key))}/>
-    </View>)}
+    {channels().map(key=>{
+     const active=()=>(qr()?"wechat":mobile()?"phone":"email")===key;
+     const color=()=>active()?theme().accent:theme()["tab-text"];
+     return <View role="tab" focusable class="flex-row items-center justify-center flex-1" style={{height:38,gap:6,borderBottomWidth:2,borderColor:active()?theme().accent:theme()["border-soft"]}} onPress={()=>switchMode(tabMode(key))}>
+     <Icon color={color()} name={key==="email"?"reeflat-mail":key==="phone"?"reeflat-phone":"reeflat-messages"} size={15}/><Label color={color()} text={t("sync."+(key==="phone"?"mobileNumber":key))}/>
+    </View>;})}
    </View>
   </>}
   {qr()?<Button label={scan()?(zh()?"重新打开授权页":"Reopen browser"):t("sync.wechat")} disabled={busy()} press={()=>perform(scan()?open:startScan)}/>:<>
@@ -154,10 +157,10 @@ export function Account(props:Page){
  </View>;
  return <View style={{gap:12}}>
   {signed()&&<Group title={t("account.basics")}>
-   <Row first title={editName()?t("workbench.displayName"):name()||account()?.account?.emailLabel}>
-    {editName()?<><Field label={t("workbench.displayName")} value={name()} set={name.set} bind={bind("name")} error={problem("name")}/><Button label={zh()?"保存":"Save"} disabled={busy()||name()===saved()} press={()=>perform(saveName)}/><Button label={t("workbench.cancel")} press={()=>{name.set(saved());editName.set(false);}}/></>:<Button label={t("workbench.editDisplayName")} press={()=>editName.set(true)}/>}
+   <Row first avatar={!editName()} bold title={editName()?t("workbench.displayName"):name()||account()?.account?.emailLabel}>
+    {editName()?<><Field label={t("workbench.displayName")} value={name()} set={name.set} bind={bind("name")} error={problem("name")}/><Button label={zh()?"保存":"Save"} disabled={busy()||name()===saved()} press={()=>perform(saveName)}/><Button label={t("workbench.cancel")} press={()=>{name.set(saved());editName.set(false);}}/></>:<Button icon="reeflat-rename" label={t("workbench.editDisplayName")} press={()=>editName.set(true)}/>}
    </Row>
-   <Row title={t("account.publicId")+"  "+(account()?.account?.accountId??"")}><Button label={t("account.copy")} press={()=>copyText(scope.locale(),account()!.account!.accountId)}/></Row>
+   <Row title={t("account.publicId")} code={account()?.account?.accountId}><Button label={t("account.copy")} press={()=>copyText(scope.locale(),account()!.account!.accountId)}/></Row>
   </Group>}
   <Group title={t("account.security")}>
    {!!account()&&!signed()&&!limit()&&signIn()}
@@ -179,21 +182,21 @@ export function Account(props:Page){
   {!signed()?<>{["account.membership","account.devices","account.redemption"].map(key=><Group title={t(key)}><View style={{paddingVertical:14}}><Row first title={t("account.requires")}/></View></Group>)}
    <Button variant="text" label={t("account.local")} press={local}/></>:<>
    <Group title={t("account.membership")}>
-    <Row first title={t(account()?.account?.membershipState==="permanent"?"sync.membershipPermanent":account()?.account?.membershipState==="expired"?"sync.membershipExpired":account()?.account?.expiresAt?"sync.membershipTermUntil":"sync.membershipNone",account()?.account?.expiresAt??"")}><Button variant="text" label={t("settings.refreshAccess")} disabled={busy()} press={()=>perform(async()=>{await call("refresh");await refresh();})}/></Row>
-    {history()?.grants.map(grant=><Row title={t(grant.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={[grant.status,grant.endsAt].filter(Boolean).join(" · ")}/>)}
+    <Row first title={t(account()?.account?.membershipState==="permanent"?"sync.membershipPermanent":account()?.account?.membershipState==="expired"?"sync.membershipExpired":account()?.account?.expiresAt?"sync.membershipTermUntil":"sync.membershipNone",localTime(account()?.account?.expiresAt,scope.locale()))}><Button variant="text" label={t("settings.refreshAccess")} disabled={busy()} press={()=>perform(async()=>{await call("refresh");await refresh();})}/></Row>
+    {history()?.grants.map(grant=><Row title={t(grant.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={[grant.status,grant.endsAt&&localTime(grant.endsAt,scope.locale())].filter(Boolean).join(" · ")}/>)}
    </Group>
    <Group title={t("account.devices")}>
     {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform||t("account.unknown")}/></Row>)}
-    {devices()?.installations.map(device=><Row title={device.label||device.platform} detail={device.lastActiveAt}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.label,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>)}
+    {devices()?.installations.map(device=><Row title={device.label||device.platform} detail={[device.platform,localTime(device.lastActiveAt,scope.locale())].filter(Boolean).join(" · ")}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.label,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>)}
     <Row title={t("account.activeSessions",devices()?.sessions.length??0)}/>
     <Button label={t("sync.signOut")} press={()=>confirm(t("sync.signOut"),account()?.account?.emailLabel??"Reeflat",t("account.signOutConfirm"),"logout")}/>
-    {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):session.installationId} detail={session.lastActiveAt}/>)}
-    {devices()?.workspaceDevices.map(device=><Row title={device.label||device.platform} detail={device.lastActiveAt}>{!device.current&&<Button label={t("account.revokeBinding")} press={()=>confirm(t("account.revokeBinding"),device.label,t("account.revokeBindingConfirm"),"workspace-device.revoke",{deviceId:device.deviceId})}/>}</Row>)}
+    {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):session.installationId} detail={localTime(session.lastActiveAt,scope.locale())}/>)}
+    {devices()?.workspaceDevices.map(device=><Row title={device.label||device.platform} detail={[device.platform,localTime(device.lastActiveAt,scope.locale())].filter(Boolean).join(" · ")}>{!device.current&&<Button label={t("account.revokeBinding")} press={()=>confirm(t("account.revokeBinding"),device.label,t("account.revokeBindingConfirm"),"workspace-device.revoke",{deviceId:device.deviceId})}/>}</Row>)}
    </Group>
    {(account()?.redemptionAvailable||!!history()?.redemptions.length)&&<Group title={t("account.redemption")}>
     {account()?.redemptionAvailable&&<Row first><Field secret limit={64} label={t("sync.redemptionCode")} value={redemption()} set={redemption.set}/><Button label={redeemWait()?redeemWait()+" s":t("sync.redeemCode")} disabled={busy()||!redemption().trim()||!!redeemWait()} press={()=>perform(redeem)}/></Row>}
     {!!notice()&&<Row title={notice()}/>}
-    {history()?.redemptions.map(item=><Row title={t(item.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={item.redeemedAt}/>)}
+    {history()?.redemptions.map(item=><Row title={t(item.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={localTime(item.redeemedAt,scope.locale())}/>)}
    </Group>}
   </>}
  </View>;

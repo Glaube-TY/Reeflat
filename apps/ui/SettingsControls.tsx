@@ -25,12 +25,31 @@ export type SettingsScope={
 };
 export type Page={scope:SettingsScope};
 export type Content=JSX.Element;
-export const compact=()=>windowSize().width<=600;
+export const settingsWidth=()=>Math.min(1000,windowSize().width-48);
+export const compact=()=>settingsWidth()<=600;
+export function localTime(value:string|number|undefined,locale:Locale,seconds=false){
+ const date=new Date(value??"");
+ if(!Number.isFinite(date.getTime()))return "—";
+ const pad=(part:number)=>String(part).padStart(2,"0");
+ const year=date.getFullYear(),month=date.getMonth()+1,day=date.getDate();
+ const calendar=locale==="zh"?year+"年"+month+"月"+day+"日":year+"-"+pad(month)+"-"+pad(day);
+ const time=pad(date.getHours())+":"+pad(date.getMinutes())+(seconds?":"+pad(date.getSeconds()):"");
+ const offset=-date.getTimezoneOffset();
+ return calendar+" "+time+(seconds?" UTC"+(offset<0?"-":"+")+pad(Math.floor(Math.abs(offset)/60))+":"+pad(Math.abs(offset)%60):"");
+}
+export function Pill(p:{text:string;accent?:boolean;warning?:boolean;code?:boolean}){
+ return <View class="justify-center" style={{borderRadius:999,paddingHorizontal:10,height:22,backgroundColor:p.warning?theme()["warning-soft"]:p.accent?theme()["accent-soft"]:theme()["surface-soft"]}}>
+  <Text style={{fontSize:12.13,fontFamily:p.code?"monospace":undefined,color:p.warning?theme().warning:p.accent?theme().accent:theme()["text-secondary"]}}>{p.text}</Text>
+ </View>;
+}
+export function Warning(p:{text:string}){
+ return <View class="flex-row items-center" style={{gap:8,flexShrink:1}}><View style={{width:6,height:6,borderRadius:3,backgroundColor:theme().warning}}/><View style={{flexShrink:1}}><Label text={p.text} small color={theme().warning}/></View></View>;
+}
 export const message=(scope:SettingsScope)=>(key:string,...values:(string|number)[])=>translate(scope.locale(),key,values);
 export const native=async<T,>(action:string,input:object={})=>JSON.parse(await host.call<string>(action,JSON.stringify(input))) as T;
 export const closeDialog=()=>layers.dismiss("programmatic");
-export function Label(p:{text:string;small?:boolean;bold?:boolean;danger?:boolean;color?:string}){
- return <Text style={{fontVariant:"tabular-nums",fontWeight:p.bold?500:400,fontSize:p.small?12:14,lineHeight:p.small?18:20,color:p.color??(p.danger?theme().danger:p.small?theme()["text-muted"]:theme().text)}}>{p.text}</Text>;
+export function Label(p:{text:string;small?:boolean;medium?:boolean;bold?:boolean;danger?:boolean;color?:string}){
+ return <Text style={{fontVariant:"tabular-nums",fontWeight:p.bold?600:p.medium?500:400,fontSize:p.small?12:14,lineHeight:p.small?18:20,color:p.color??(p.danger?theme().danger:p.small?theme()["text-muted"]:theme().text)}}>{p.text}</Text>;
 }
 export function Group(p:{title:string;children?:Content}){
  return <View role="group" accessibilityLabel={p.title} style={{gap:8}}>
@@ -38,23 +57,30 @@ export function Group(p:{title:string;children?:Content}){
   <View style={{backgroundColor:theme().surface,borderRadius:12,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden"}}>{p.children}</View>
  </View>;
 }
-export function Row(p:{title?:string;detail?:string;first?:boolean;stack?:boolean;children?:Content}){
+export function Row(p:{title?:string;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;children?:Content}){
  const vertical=()=>p.stack||compact()&&!!p.detail;
- return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:compact()?12:20,paddingVertical:8,minHeight:p.first?52:53,borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
-  {!!p.title&&<View style={{flexShrink:1,gap:2}}><Label text={p.title!} bold/>{!!p.detail&&<Label text={p.detail!} small/>}</View>}
+ return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.inset?0:compact()?12:20,paddingVertical:compact()?6:8,minHeight:compact()?48:p.first?52:53,borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
+  {!!p.title&&<View style={{flexShrink:1,gap:2}}>
+   <View class="flex-row items-center flex-wrap" style={{gap:8}}>
+    {p.avatar&&<Icon name="reeflat-account" color={theme()["text-secondary"]} size={24}/>}
+    <Label text={p.title!} medium bold={p.bold}/>
+    {!!p.badge&&<Pill text={p.badge!}/>}{!!p.warning&&<Pill warning text={p.warning!}/>}{!!p.code&&<Pill code text={p.code!}/>}
+   </View>
+   {!!p.detail&&<Label text={p.detail!} small/>}{!!p.error&&<Label text={p.error!} small danger/>}
+  </View>}
   {p.children}
  </View>;
 }
-export function Toggle(p:{title:string;detail?:string;first?:boolean;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
- return <Row title={p.title} first={p.first} detail={p.detail}><SettingSwitch title={p.title} checked={p.checked} disabled={p.disabled} change={p.change}/></Row>;
+export function Toggle(p:{title:string;inset?:boolean;badge?:string;warning?:string;detail?:string;first?:boolean;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
+ return <Row inset={p.inset} badge={p.badge} warning={p.warning} title={p.title} first={p.first} detail={p.detail}><SettingSwitch title={p.title} checked={p.checked} disabled={p.disabled} change={p.change}/></Row>;
 }
 export function SettingSwitch(p:{title:string;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
- return <Switch accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme().accent:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/>;
+ return <View style={{opacity:p.disabled?0.45:1}}><Switch accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme()["button-primary-bg"]:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/></View>;
 }
-export function Segments(p:{options:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
+export function Segments(p:{options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
  return <View class="flex-row items-center" role="group" style={{backgroundColor:theme()["surface-soft"],borderRadius:10,padding:4,gap:2,alignSelf:"center"}}>
- {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>run(()=>p.change(index))} class="items-center justify-center" style={{paddingHorizontal:9,height:28,borderRadius:4,backgroundColor:p.selected===index?theme().surface:"transparent"}}>
- <Text style={{fontSize:12.5,fontWeight:500,color:p.selected===index?theme().text:theme()["text-muted"]}}>{label}</Text></View>)}
+ {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>run(()=>p.change(index))} class="flex-row items-center justify-center" style={{gap:5,paddingHorizontal:9,height:28,borderRadius:7,backgroundColor:p.selected===index?theme().surface:"transparent"}}>
+ {p.icons&&<Icon name={p.icons[index]} size={15} color={p.selected===index?theme().accent:theme()["text-muted"]}/>}<Text style={{fontSize:12.5,fontWeight:500,color:p.selected===index?theme().accent:theme()["text-muted"]}}>{label}</Text></View>)}
  </View>;
 }
 export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];selected:number;locale:Locale;disabled?:boolean;first?:boolean;change:(index:number)=>unknown}){
@@ -69,18 +95,19 @@ export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];
    </View>});
   }else contextMenu("button",{x:x+size.width-180,y:y+size.height+4},p.options.map((label,index)=>({label,press:()=>p.change(index)})),[],p.locale,trigger);
  }
- const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:182,height:36,paddingHorizontal:12,gap:12,borderColor:theme()["input-border"],borderWidth:1,backgroundColor:theme()["surface-soft"],borderRadius:6}} onPress={()=>run(open)}>
+ const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,height:36,paddingHorizontal:12,gap:12,borderColor:theme()["input-border"],borderWidth:1,backgroundColor:theme()["surface-soft"],borderRadius:6}} onPress={()=>run(open)}>
  <Label text={p.options[p.selected]??"…"} /><Icon name="reeflat-chevron-down" size={14}/></View>;
  return p.stacked?<View style={{gap:8,width:154}}><Label small text={p.title}/>{control}</View>:<Row title={p.title} first={p.first}>{control}</Row>;
 }
-export function Field(p:{label:string;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
+export function Field(p:{label:string;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
  return <View style={{gap:4,flexGrow:p.stretch?1:0,flexShrink:1,minWidth:90}}>
- <Input testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{height:p.multiline?92:36,paddingHorizontal:10,fontSize:14,color:theme().text,backgroundColor:theme()["input-bg"],borderColor:p.error?theme().danger:theme()["input-border"],borderWidth:1,borderRadius:6}}/>
+ <Input testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{height:p.multiline?92:36,paddingLeft:p.search?36:10,paddingRight:10,fontSize:14,color:theme().text,backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderColor:p.error?theme().danger:theme()[p.search?"border-soft":"input-border"],borderWidth:1,borderRadius:6}}/>
+ {p.search&&<View style={{position:"absolute",left:11,top:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
-export function dialog(key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean){
- presentLayer({key,kind:"modal",placement:"center",titlebar:34,beforeClose,content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:windowSize().height-82,padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
- <Text style={{fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text>
+export function dialog(key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean,icon?:()=>Content){
+ presentLayer({key,kind:"modal",placement:"center",titlebar:34,beforeClose,content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:Math.min(580,windowSize().height-120),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
+ <View class="flex-row items-center" style={{gap:12,borderBottomWidth:icon?1:0,borderColor:theme()["border-soft"],paddingBottom:icon?16:0}}>{icon?.()}<Text style={{fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text></View>
  <Scroll style={{flexShrink:1}}><View style={{width:Math.min(width,windowSize().width-48)-40,gap:12}}>{body()}</View></Scroll></View>});
 }
 export function draft(scope:SettingsScope,key:string,dirty:()=>boolean){
@@ -110,9 +137,9 @@ export function guarded<T>(scope:SettingsScope,key:string,read:()=>Promise<T>,in
   catch{phase.set("unknown");}
   finally{busy.set(false);scope.writing.delete(key);}
  }
- const feedback=()=> <>{["failed","unknown","checked"].includes(phase())&&<View class="flex-row items-center" style={{gap:8,padding:8}}>
- <Label danger text={message(scope)(phase()==="failed"?"settings.checkState":"settings.theChangeIsUnconfirmedYourOriginalChoiceIs")}/>
- <Button variant="text" label={message(scope)("settings.checkState")} press={refresh}/>
+ const feedback=()=> <>{["failed","unknown","checked"].includes(phase())&&<View class="flex-row items-center" style={{gap:8,paddingHorizontal:20,paddingVertical:10,flexWrap:"wrap"}}>
+ <Warning text={message(scope)(phase()==="failed"?"settings.checkState":"settings.theChangeIsUnconfirmedYourOriginalChoiceIs")}/>
+ <Button label={message(scope)("settings.checkState")} press={refresh}/>
  {phase()==="checked"&&<Button label={message(scope)("settings.useCurrentState")} press={()=>{value.set(checked);phase.set("ready");}}/>}</View>}</>;
  return {value,refresh,write,feedback,disabled:()=>busy()||phase()!=="ready"};
 }
