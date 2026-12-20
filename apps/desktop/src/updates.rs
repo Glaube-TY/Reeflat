@@ -49,15 +49,17 @@ fn task_id() -> Outcome<String> {
     Ok(format!("{value:?}").to_ascii_lowercase())
 }
 
-fn check(channel: &str) -> Outcome<(Value, Option<Update>)> {
+fn check(
+    channel: &str,
+    automatic: bool,
+    route: &mut &'static str,
+) -> Outcome<(Value, Option<Update>)> {
     if !matches!(channel, "stable" | "preview") {
         return Err("invalid_argument");
     }
     let url = format!("https://dl.reeflat.cn/updates/v1/{channel}/latest.json");
-    let mut response = issuer::transport()
-        .get(url)
-        .call()
-        .map_err(|_| "update_unavailable")?;
+    let mut response =
+        issuer::update_request(&url, automatic, route).map_err(|_| "update_unavailable")?;
     if response.status() != 200 {
         return Err("update_unavailable");
     }
@@ -94,6 +96,7 @@ pub struct Updates {
     edition: &'static str,
     root: Weak<Root>,
     state: Mutex<Value>,
+    boot: Mutex<Value>,
     pending: Mutex<Pending>,
     cancelled: AtomicBool,
 }
@@ -105,13 +108,30 @@ impl Updates {
             edition,
             root,
             state: Mutex::default(),
+            boot: Mutex::default(),
             pending: Mutex::default(),
             cancelled: AtomicBool::new(false),
         }
     }
 
+    pub fn enrich(&self, boot: &reeflat_core::update::handoff::Boot) {
+        let mut notice = json!({});
+        boot.enrich(&mut notice);
+        *self.boot.lock().unwrap() = notice;
+    }
+    fn automatic_proxy(&self) -> bool {
+        reeflat_core::workspace::ApplicationSettings::open(&self.profile)
+            .and_then(|prefs| prefs.network_proxy(None))
+            .is_ok_and(|mode| mode == "auto")
+    }
     pub fn snapshot(&self) -> Value {
-        self.state.lock().unwrap().clone()
+        let mut state = self.state.lock().unwrap().clone();
+        if let (Some(fields), Some(notice)) =
+            (state.as_object_mut(), self.boot.lock().unwrap().as_object())
+        {
+            fields.extend(notice.clone());
+        }
+        state
     }
     fn publish(&self, mut next: Value) -> Value {
         let mut current = self.state.lock().unwrap();
@@ -152,6 +172,7 @@ impl Updates {
         }
         state["preferences"] = prefs.clone();
         let started = Instant::now();
+        let mut route = "direct";
         let logs = self.profile.join("logs");
         let event = match action {
             "update.snapshot" | "update.configure" => return Ok(self.publish(state)),
@@ -168,7 +189,7 @@ impl Updates {
                 state["phase"] = json!("checking");
                 state["progress"] = Value::Null;
                 self.publish(state.clone());
-                let result = check(channel);
+                let result = check(channel, self.automatic_proxy(), &mut route);
                 let failed = result.is_err();
                 let index = usize::from(channel == "preview");
                 if !failed || automatic {
@@ -185,7 +206,7 @@ impl Updates {
                     }
                 }
                 let stage = if failed { "response" } else { "ok" };
-                state["diagnostic"] = json!({"purpose":"update","channel":channel,"source":"r2","route":"direct","stage":stage,"elapsedMs":started.elapsed().as_millis()});
+                state["diagnostic"] = json!({"purpose":"update","channel":channel,"source":"r2","route":route,"stage":stage,"elapsedMs":started.elapsed().as_millis()});
                 match result {
                     Ok((mut offer, update)) => {
                         if update.is_some() {
@@ -234,9 +255,19 @@ impl Updates {
                     state["progress"] =
                         json!({"receivedBytes":0,"totalBytes":state["offer"]["size"]});
                     self.publish(state.clone());
-                    match installer::download(offer, &logs, || {
-                        self.cancelled.load(Ordering::Acquire)
-                    }) {
+                    match installer::download(
+                        offer,
+                        &logs,
+                        self.automatic_proxy(),
+                        &mut route,
+                        |bytes| {
+                            let mut snapshot = self.state.lock().unwrap();
+                            snapshot["progress"]["receivedBytes"] = json!(bytes);
+                            snapshot["sequence"] =
+                                json!(snapshot["sequence"].as_u64().unwrap_or_default() + 1);
+                        },
+                        || self.cancelled.load(Ordering::Acquire),
+                    ) {
                         Ok(setup) => {
                             job.setup = Some(setup);
                             state["phase"] = json!("ready")
@@ -288,7 +319,7 @@ impl Updates {
             .as_str()
             .unwrap_or_default()
             .replace('-', "");
-        let record = json!({"ts":stamp,"attemptId":attempt.get(..12),"platform":"windows","edition":self.edition,"event":event,"channel":channel,"source":if event=="check"{"r2"}else{"github"},"route":"direct","stage":state["phase"],"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":bucket,"currentVersion":APP_VERSION});
+        let record = json!({"ts":stamp,"attemptId":attempt.get(..12),"platform":"windows","edition":self.edition,"event":event,"channel":channel,"source":if event=="check"{"r2"}else{"github"},"route":route,"stage":state["phase"],"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":bucket,"currentVersion":APP_VERSION});
         let _ = diagnostics::journal(&logs, stamp, Some(&record));
         Ok(self.publish(state))
     }

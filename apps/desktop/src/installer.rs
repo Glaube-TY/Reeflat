@@ -8,6 +8,9 @@ mod tests;
 pub fn download(
     update: &Update,
     folder: &Path,
+    automatic: bool,
+    route: &mut &'static str,
+    progress: impl Fn(u64),
     cancelled: impl Fn() -> bool,
 ) -> Result<VerifiedSetup, Fault> {
     let url = format!(
@@ -15,20 +18,24 @@ pub fn download(
         update.version(),
         update.filename()
     );
-    fetch(update, folder, &url, cancelled)
+    fetch(update, folder, &url, automatic, route, progress, cancelled)
 }
 
 fn fetch(
     update: &Update,
     folder: &Path,
     url: &str,
+    automatic: bool,
+    route: &mut &'static str,
+    progress: impl Fn(u64),
     cancelled: impl Fn() -> bool,
 ) -> Result<VerifiedSetup, Fault> {
     if cancelled() {
         return Err(Fault::Busy);
     }
-    let agent = crate::issuer::transport();
-    let mut response = agent.get(url).call().map_err(|_| Fault::Storage)?;
+
+    let mut response =
+        crate::issuer::update_request(url, automatic, route).map_err(|_| Fault::Storage)?;
     if response.status().is_redirection() {
         let location = response
             .headers()
@@ -41,12 +48,26 @@ fn fetch(
         if cancelled() {
             return Err(Fault::Busy);
         }
-        response = agent.get(location).call().map_err(|_| Fault::Storage)?;
+        response = crate::issuer::update_request(location, automatic, route)
+            .map_err(|_| Fault::Storage)?;
     }
     if response.status() != 200 {
         return Err(Fault::Integrity);
     }
-    update.stage(folder, response.body_mut().as_reader(), cancelled)
+    struct Stream<R, F>(R, F, u64);
+    impl<R: std::io::Read, F: Fn(u64)> std::io::Read for Stream<R, F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let size = self.0.read(buf)?;
+            self.2 += size as u64;
+            (self.1)(self.2);
+            Ok(size)
+        }
+    }
+    update.stage(
+        folder,
+        Stream(response.body_mut().as_reader(), progress, 0),
+        cancelled,
+    )
 }
 
 fn handoff(

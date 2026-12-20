@@ -3,7 +3,20 @@ use reeflat_contract::broker::Context;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+#[derive(Clone, Default)]
+pub struct BindingStatus(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, serde_json::Value>>>,
+);
+impl BindingStatus {
+    pub fn snapshot(&self) -> serde_json::Value {
+        json!(*self.0.lock().unwrap())
+    }
+    pub(crate) fn set(&self, key: &'static str, value: serde_json::Value) {
+        self.0.lock().unwrap().insert(key, value);
+    }
+}
 pub struct Listener {
+    pub bindings: BindingStatus,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -26,6 +39,8 @@ impl Drop for Listener {
 pub fn listen_local(host: Arc<Host>) -> Listener {
     let stop = Arc::new(AtomicBool::default());
     let shutdown = stop.clone();
+    let bindings = BindingStatus::default();
+    let status = bindings.clone();
     let worker = std::thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -36,7 +51,11 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
         };
         runtime.block_on(async move {
             #[cfg(windows)]
-            let remote = tokio::spawn(crate::remote::serve(host.clone(), shutdown.clone()));
+            let remote = tokio::spawn(crate::remote::serve(
+                host.clone(),
+                shutdown.clone(),
+                status.clone(),
+            ));
             let read = || {
                 crate::public::call(
                     &host.api(),
@@ -53,6 +72,10 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
                     && let Ok(socket) =
                         tokio::net::TcpListener::bind(("127.0.0.1", port as u16)).await
                 {
+                    status.set(
+                        "local",
+                        json!({"url":format!("http://127.0.0.1:{port}"),"port":port}),
+                    );
                     let stop = Context::default();
                     let gateway = Gateway {
                         host: Some(host.clone()),
@@ -64,6 +87,7 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
                         hub_enabled: false,
                     };
                     let changed = shutdown.clone();
+                    let closing = status.clone();
                     let current = host.clone();
                     let _ = axum::serve(socket, gateway.routes(stop.clone()))
                         .with_graceful_shutdown(async move {
@@ -80,10 +104,19 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
                                     break;
                                 }
                             }
+                            closing.set("local", json!(null));
                             stop.cancel();
                         })
                         .await;
                 } else {
+                    status.set(
+                        "local",
+                        if config["enabled"] == true {
+                            json!({"error":"port_unavailable","port":config["port"]})
+                        } else {
+                            json!(null)
+                        },
+                    );
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
@@ -93,6 +126,7 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
     });
     Listener {
         stop,
+        bindings,
         worker: Some(worker),
     }
 }

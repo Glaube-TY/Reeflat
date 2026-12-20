@@ -774,6 +774,17 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
     assert_eq!(settings.language(None)?, "system");
     assert_eq!(settings.language(Some(("zh", false)))?, "zh");
     assert_eq!(settings.language(Some(("en", true)))?, "zh");
+    let zoom = settings.ui_zoom(None)?;
+    assert_eq!(zoom["value"], 100);
+    let original = zoom["state"].as_str().unwrap();
+    assert!(settings.ui_zoom(Some((original, 79))).is_err());
+    assert_eq!(settings.ui_zoom(Some((original, 150)))?["value"], 150);
+    assert_eq!(settings.ui_zoom(Some((original, 80))), Err(CONFLICT));
+    assert_eq!(settings.network_proxy(None)?, "auto");
+    assert!(settings.network_proxy(Some("invalid")).is_err());
+    settings.network_proxy(Some("direct"))?;
+    assert_eq!(settings.network_proxy(None)?, "direct");
+    assert_eq!(settings.ui_zoom(None)?["value"], 150);
     let window = settings.window(None)?;
     let old = window["state"].as_str().unwrap();
     settings.window(Some((old, true, "choose-space")))?;

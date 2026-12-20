@@ -107,19 +107,44 @@ fn minisign_loopback_stream_cancel_tamper_and_explicit_handoff() {
     let url = format!("{}/setup", server.origin);
     let count = Cell::new(0);
     assert!(matches!(
-        fetch(&update, folder, &url, || {
-            count.set(count.get() + 1);
-            count.get() == 4
-        }),
+        fetch(
+            &update,
+            folder,
+            &url,
+            false,
+            &mut "direct",
+            |_| {},
+            || {
+                count.set(count.get() + 1);
+                count.get() == 4
+            }
+        ),
         Err(Fault::Busy)
     ));
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
     assert!(matches!(
-        fetch(&update, folder, &url, || false),
+        fetch(
+            &update,
+            folder,
+            &url,
+            false,
+            &mut "direct",
+            |_| {},
+            || false
+        ),
         Err(Fault::Integrity)
     ));
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
-    let setup = fetch(&update, folder, &url, || false).unwrap();
+    let setup = fetch(
+        &update,
+        folder,
+        &url,
+        false,
+        &mut "direct",
+        |_| {},
+        || false,
+    )
+    .unwrap();
     server.finish();
     assert!(handoff(&setup, folder, false, |_| unreachable!()).is_err());
     assert!(handoff(&setup, folder.parent().unwrap(), true, |_| unreachable!()).is_err());

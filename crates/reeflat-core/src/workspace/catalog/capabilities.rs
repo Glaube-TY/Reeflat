@@ -139,7 +139,9 @@ impl Host {
                 let safety = if d.domain_operation_key == "read" {
                     "read"
                 } else {
-                    d.agent.as_ref().map_or("highImpact", |a| a.safety.as_str())
+                    d.agent
+                        .as_ref()
+                        .map_or("high-impact", |a| a.safety.as_str())
                 };
                 list.push(json!({"key":if key.is_empty(){&d.operation_id}else{&d.operation_key},"description":d.description,"safety":safety}))
             }

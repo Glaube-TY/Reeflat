@@ -707,10 +707,10 @@ pub fn system_dark() -> bool {
     };
     result == 0 && value == 0
 }
-pub fn copy_text(owner: windows_sys::Win32::Foundation::HWND, text: &str) {
+pub fn copy_text(owner: windows_sys::Win32::Foundation::HWND, text: &str) -> bool {
     let text = wide(text);
     if unsafe { OpenClipboard(owner) } == 0 {
-        return;
+        return false;
     }
     let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) };
     let ok = if memory.is_null() {
@@ -733,6 +733,7 @@ pub fn copy_text(owner: windows_sys::Win32::Foundation::HWND, text: &str) {
         }
         CloseClipboard();
     }
+    ok
 }
 
 pub fn commands() -> mpsc::Receiver<String> {

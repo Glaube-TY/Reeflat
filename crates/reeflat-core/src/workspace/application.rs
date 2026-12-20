@@ -325,6 +325,47 @@ impl ApplicationSettings {
         tx.commit()?;
         Ok(result)
     }
+    pub fn ui_zoom(&self, update: Option<(&str, u16)>) -> Result<Value> {
+        self.change("ui-zoom", 128, |raw| {
+            let mut value: u16 = if raw.is_empty() {
+                100
+            } else {
+                serde_json::from_slice(raw).map_err(|_| BAD)?
+            };
+            let valid = |zoom| matches!(zoom, 80 | 90 | 100 | 110 | 125 | 150);
+            require(valid(value), BAD)?;
+            let mut state = digest(raw);
+            let mut next = None;
+            if let Some((expected, zoom)) = update {
+                require(expected == state, CONFLICT)?;
+                require(valid(zoom), INVALID)?;
+                if zoom != value {
+                    value = zoom;
+                    let bytes = encode(&value)?;
+                    state = digest(&bytes);
+                    next = Some(bytes);
+                }
+            }
+            Ok((json!({"value":value,"state":state}), next))
+        })
+    }
+    pub fn network_proxy(&self, update: Option<&str>) -> Result<String> {
+        self.change("network-proxy", 128, |raw| {
+            let current: String = if raw.is_empty() {
+                "auto".into()
+            } else {
+                serde_json::from_slice(raw).map_err(|_| BAD)?
+            };
+            let mode = update.unwrap_or(&current);
+            require(matches!(mode, "auto" | "direct"), INVALID)?;
+            let next = if current == mode {
+                None
+            } else {
+                Some(encode(&mode)?)
+            };
+            Ok((mode.to_string(), next))
+        })
+    }
     pub fn window(&self, update: Option<(&str, bool, &str)>) -> Result<Value> {
         self.change("window",512,|raw|{
  let valid=|s:&str|matches!(s,"restore-last"|"choose-space");

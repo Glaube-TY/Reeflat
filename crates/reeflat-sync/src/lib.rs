@@ -19,7 +19,7 @@ mod listener;
 mod remote;
 mod secure;
 pub use key::VolumeKey;
-pub use listener::{Listener, listen_local};
+pub use listener::{BindingStatus, Listener, listen_local};
 pub use secure::Secure;
 
 pub fn open_host(

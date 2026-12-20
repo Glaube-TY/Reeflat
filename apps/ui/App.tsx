@@ -7,7 +7,7 @@ import type {ThemePackage} from "./appearance";
 import {Desktop} from "./Desktop";
 import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
 import {Button} from "./ShellControls";
-import {readWorkbench,readPlugins,type Workbench,type Plugin} from "./workbench";
+import {readWorkbench,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
 
 type Reminder = {jobId:string, status:string, fireAt:number, payload:{title:{zh:string,en:string}}};
 
@@ -22,7 +22,12 @@ function StartupScreen() {
     safe:()=>seed().safe!==false,
     locales:()=>[seed().systemLanguage??"zh"],
     packages,
-    store:hostAppearanceStore(seed),
+    store:hostAppearanceStore(seed,async globalThemeKey=>{
+      const current=await readWorkbench();
+      const preferences={...current.preferences,id:current.preferences.id??await allocate(),globalThemeKey};
+      await transact(current,"preferences",{preferences},await allocate());
+      packages.set(await listThemes());
+    }),
   });
   const language=appearance.language;
   const notices = new Map<string,number>();
@@ -30,6 +35,18 @@ function StartupScreen() {
   const started = Date.now();
   let active = true;
   let initial = true;
+  async function signalReady(){
+    const {instance,attempt}=await command<{instance:string;attempt:string}>("platform.safety.read");
+    if(!active||!instance||!attempt)return;
+    const beat=(stage:string)=>command<{starting:boolean;activating:boolean}>("platform.safety.heartbeat",{instance,attempt,stage});
+    await beat("shell");
+    async function pulse(){
+      if(!active)return;
+      const result=await beat("interactive");
+      if(result.starting||result.activating)setTimeout(()=>void pulse().catch(()=>{}),2500);
+    }
+    await pulse();
+  }
   let refresh: ReturnType<typeof setTimeout>;
   cleanup(()=>{active=false;appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
@@ -78,6 +95,7 @@ function StartupScreen() {
       if(next.desktop||next.browser){
         const current=await readWorkbench(),plugins=await readPlugins();
         if(active)session.set({current,plugins});
+        if(active&&next.desktop)requestAnimationFrame(()=>void signalReady().catch(()=>{}));
       }
       if(active)void readPending();
     }catch(reason){
@@ -89,7 +107,7 @@ function StartupScreen() {
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
-    session()?<Desktop seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    session()?<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
     <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>

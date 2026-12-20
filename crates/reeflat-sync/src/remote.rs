@@ -40,9 +40,14 @@ fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: I
         _ => false,
     }
 }
-pub(super) async fn serve(host: Arc<Host>, shutdown: Arc<AtomicBool>) {
+pub(super) async fn serve(
+    host: Arc<Host>,
+    shutdown: Arc<AtomicBool>,
+    status: crate::BindingStatus,
+) {
     while !shutdown.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        status.set("remote", json!(null));
         let config = network(&host);
         let remote = config["remoteEnabled"] == true;
         let hub = host.authority().ok().flatten();
@@ -50,15 +55,18 @@ pub(super) async fn serve(host: Arc<Host>, shutdown: Arc<AtomicBool>) {
             continue;
         }
         let Some(address) = private_address() else {
+            status.set("remote", json!({"error":"network_unavailable"}));
             continue;
         };
         let Some(port) = config["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
             continue;
         };
         let Ok(socket) = TcpListener::bind((address, port)).await else {
+            status.set("remote", json!({"error":"port_unavailable","port":port}));
             continue;
         };
         let Ok(tls) = host.listener_config(address) else {
+            status.set("remote", json!({"error":"tls_unavailable","port":port}));
             continue;
         };
         let stop = Context::default();
@@ -72,6 +80,11 @@ pub(super) async fn serve(host: Arc<Host>, shutdown: Arc<AtomicBool>) {
             hub_enabled: hub.is_some(),
         }
         .routes(stop.clone());
+        status.set(
+            "remote",
+            json!({"url":format!("https://{address}:{port}"),"port":port,"api":remote}),
+        );
+        let closing = status.clone();
         let closed = shutdown.clone();
         let current = host.clone();
         let _ = axum::serve(Secure(socket, TlsAcceptor::from(Arc::new(tls))), router)
@@ -81,6 +94,7 @@ pub(super) async fn serve(host: Arc<Host>, shutdown: Arc<AtomicBool>) {
                 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
+                closing.set("remote", json!(null));
                 stop.cancel();
             })
             .await;

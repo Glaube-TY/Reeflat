@@ -1,0 +1,200 @@
+import {Text,View,signal,cleanup,type ViewRef} from "nsh";
+import {Button,Icon,confirmAction} from "./ShellControls";
+import {appearanceTokens as theme} from "./native-appearance";
+import {Group,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
+import {invoke} from "./workbench";
+
+export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
+type Device={installationId:string;deviceId:string;label:string;platform:string;current:boolean;lastActiveAt:string};
+type Devices={installations:Device[];workspaceDevices:Device[];sessions:Device[]};
+type Challenge={devices:{id:string;displayName:string;platform:string}[];pendingDeviceId?:string};
+type History={grants:{entitlementKey:string;endsAt:string;status:string}[];redemptions:{redeemedAt:string;entitlementKey:string}[]};
+type Methods={actions:Record<string,boolean>;identities:{identityId:string;provider:string;label:string;canUnbind:boolean}[]};
+type Scan={uri:string;code:string;expiresAt:string};
+const actions={email:"passwordSignIn","email-login":"emailCodeSignIn",register:"register",recover:"recover",phone:"phoneSignIn",wechat:"wechatSignIn","link-email":"bindEmail","link-phone":"bindPhone","link-wechat":"bindWechat"};
+type Mode=keyof typeof actions;
+export function displayNameValid(name:string){return [...name].length<=24&&/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _-]*$/u.test(name);}
+export function Account(props:Page){
+ const scope=props.scope;
+ const t=message(scope),zh=()=>scope.locale()==="zh",context=scope.current().context;
+ const account=signal<AccountState|null>(null),methods=signal<Methods|null>(null),devices=signal<Devices|null>(null),history=signal<History|null>(null),limit=signal<Challenge|null>(null);
+ const email=signal(""),phone=signal(""),password=signal(""),otp=signal(""),name=signal(""),saved=signal(""),redemption=signal(""),notice=signal("");
+ const mode=signal<Mode>("email"),busy=signal(false),error=signal(""),invalid=signal(""),retry=signal(0),redeemWait=signal(0),scan=signal<Scan|null>(null);
+ const inputs=new Map<string,ViewRef>();
+ const editName=signal(false);
+ const signed=()=>!!account()?.signedIn;
+ const linking=()=>mode().startsWith("link-");
+ const mobile=()=>mode()==="phone"||mode()==="link-phone";
+ const qr=()=>mode()==="wechat"||mode()==="link-wechat";
+ const recipient=()=>mobile()?phone:email;
+ const offered=(method:Mode)=>account()?.supported&&(!account()?.portal?method==="email":methods()?.actions[actions[method]]);
+ let active=true,polling=false;
+ function call<T>(op:string,fields:object={}){return invoke<T>("platform.account."+op,{context,...fields});}
+ async function refresh(){
+  const current=await call<AccountState>("status");
+  if(!active)return;
+  account.set(current);
+  if(!current.supported)return;
+  if(current.portal)void call<Methods>("methods").then(result=>{if(active)methods.set(result);}).catch(()=>error.set(t("account.unknown")));
+  if(!current.signedIn){
+   limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));return;
+  }
+  await Promise.all([
+   call<{displayName:string}>("profile.read").then(profile=>{if(name()===saved())name.set(profile.displayName);saved.set(profile.displayName);}),
+   call<Devices>("devices.read").then(devices.set),
+   call<History>("grants.read").then(history.set)
+  ].map(result=>result.catch(()=>{error.set(t("account.historyUnavailable"));})));
+ }
+ function switchMode(next:Mode){
+  scan.set(null);mode.set(next);otp.set("");password.set("");invalid.set("");error.set("");
+ }
+ async function complete(){
+  password.set("");email.set("");phone.set("");otp.set("");limit.set(null);redemption.set("");switchMode("email");
+  await refresh();
+ }
+ async function perform(task:()=>Promise<unknown>){
+  if(busy())return;
+  scope.writing.add("account");busy.set(true);error.set("");invalid.set("");
+  try{await task();}
+  catch(reason){
+   const code=reason instanceof Error?reason.message:"unknown";
+   if(code.includes("limit")&&!signed())limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));
+   error.set(code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):code.includes("password")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
+  }finally{busy.set(false);scope.writing.delete("account");}
+ }
+ const local=()=>closeDialog();
+ draft(scope,"account",()=>name()!==saved()||!!(email()||phone()||otp()||password()||redemption()));
+ const open=()=>native("account.wechat.open",{uri:scan()?.uri});
+ async function startScan(){
+  scan.set(await call<Scan>("wechat.start",{action:signed()?"manage":"signin",language:scope.locale()}));
+  if(active)await open();
+ }
+ async function poll(){
+  const ticket=scan();
+  if(!ticket||polling||!active||busy())return;
+  if(Date.now()>=Date.parse(ticket.expiresAt)){scan.set(null);error.set(t("sync.theCodeIsInvalidExpiredOrHasReached"));return;}
+  polling=true;
+  try{
+   const result=await call<{pending?:boolean}>("browser.poll",{code:ticket.code});
+   if(active&&scan()===ticket&&!result.pending)await complete();
+  }catch{if(ticket===scan()){scan.set(null);error.set(t("account.unknown"));}}
+  finally{polling=false;}
+ }
+ const timer=setInterval(()=>{if(retry())retry.set(retry()-1);if(redeemWait())redeemWait.set(redeemWait()-1);void poll();},1000);
+ cleanup(()=>{active=false;clearInterval(timer);scan.set(null);});
+ void perform(refresh);
+ function reject(key:string,text:string){invalid.set(key);error.set(text);inputs.get(key)?.focus();}
+ const bind=(key:string)=>(node:ViewRef)=>inputs.set(key,node);
+ const problem=(key:string)=>invalid()===key?error():"";
+ async function authenticate(send=false){
+  const address=recipient()().trim(),action=mode();
+  if(mobile()?!/^\+?[0-9]{6,18}$/.test(address):!/^\S+@[^\s@]+\.[^\s@]+$/.test(address))return reject("recipient",t("sync.checkTheEmailPhoneNumberAndPassword"));
+  if(send){
+   const result=await call<{retryAfter:number}>("code.send",{recipient:address,action});
+   retry.set(result.retryAfter);return;
+  }
+  if(action!=="email"&&!/^\d{6}$/.test(otp()))return reject("otp",t("sync.theCodeIsInvalidExpiredOrHasReached"));
+  const passwordless=mobile()||action==="email-login";
+  if(!passwordless&&(!password()||action!=="email"&&password().length<8))return reject("password",t("sync.checkTheEmailPhoneNumberAndPassword"));
+  if(action==="email")await call("login",{email:address,password:password()});
+  else await call("code.verify",{action,recipient:address,code:otp(),password:passwordless?"":password()});
+  await complete();
+ }
+ const saveName=async()=>{
+  const displayName=name().trim().normalize("NFC");
+  if(!displayNameValid(displayName))return reject("name",zh()?"请输入 1–24 个字母、数字或汉字，首位不能是符号。":"Use up to 24 letters or numbers.");
+  const profile=await call<{displayName:string}>("profile.update",{displayName,expectedDisplayName:saved()});
+  saved.set(profile.displayName);name.set(profile.displayName);editName.set(false);
+ };
+ function confirm(title:string,target:string,detail:string,operation:string,fields:object={}){
+  confirmAction(scope.locale(),target+" · "+detail,title,()=>perform(async()=>{await call(operation,fields);await complete();}));
+ }
+ async function redeem(){
+  try{
+   const result=await call<{status?:AccountState;redemption:{replayed:boolean};authorizationPending:boolean}>("entitlement.redeem",{accountId:account()?.account?.accountId,code:redemption().trim()});
+   notice.set(t(!result.status?"sync.redemptionRefreshPending":result.authorizationPending?"sync.redemptionAuthorizationPending":result.redemption.replayed?"sync.redemptionReplayed":"sync.redemptionConfirmed"));
+   redemption.set("");await refresh();
+  }catch(reason){
+   const code=String(reason);
+   if(code.includes("rate"))redeemWait.set(Number(code.match(/\d+$/)?.[0])||60);
+   notice.set(t(code.includes("rate")?"sync.redemptionRateLimited":"sync.redemptionRetrySameCode"));
+  }
+ }
+ const alternative=(key:Mode,label:string)=><>{offered(key)&&<Button variant="text" disabled={busy()} label={label} press={()=>switchMode(key)}/>}</>;
+ const channels=()=>["email","phone","wechat"].filter(key=>key==="email"||offered(key as Mode));
+ const tabMode=(channel:string):Mode=>channel==="email"&&!offered("email")?"email-login":channel as Mode;
+ const signIn=()=> <View style={{maxWidth:336,width:"100%",alignSelf:"center",paddingHorizontal:20,paddingVertical:24,gap:12}}>
+  {!linking()&&<>
+   <View class="items-center justify-center" style={{gap:8,height:102}}><Icon name="reeflat-logo" size={40} color={theme().accent}/>
+    <Text style={{fontSize:18,fontWeight:600,color:theme().text}}>{t("sync.signInToReeflat")}</Text><Label small text={t("sync.signInToUseSync")}/>
+   </View>
+   <View class="flex-row" role="tablist">
+    {channels().map(key=><View role="tab" focusable class="flex-row items-center justify-center flex-1" style={{height:38,gap:6,borderBottomWidth:2,borderColor:(qr()?"wechat":mobile()?"phone":"email")===key?theme().accent:theme()["border-soft"]}} onPress={()=>switchMode(tabMode(key))}>
+     <Icon name={key==="email"?"reeflat-mail":key==="phone"?"reeflat-phone":"reeflat-messages"} size={15}/><Label text={t("sync."+(key==="phone"?"mobileNumber":key))}/>
+    </View>)}
+   </View>
+  </>}
+  {qr()?<Button label={scan()?(zh()?"重新打开授权页":"Reopen browser"):t("sync.wechat")} disabled={busy()} press={()=>perform(scan()?open:startScan)}/>:<>
+   <View style={{gap:8}}><Label text={t(mobile()?"sync.mobileNumber":"sync.email")}/>
+    <Field placeholder="" label={t(mobile()?"sync.mobileNumber":"sync.email")} limit={254} value={recipient()()} set={recipient().set} bind={bind("recipient")} error={problem("recipient")}/>
+   </View>
+   {mode()!=="email"&&<View class="flex-row items-center" style={{gap:8}}>
+    <Field label={t("sync.verificationCode")} limit={6} value={otp()} set={otp.set} bind={bind("otp")} error={problem("otp")}/>
+    <Button label={retry()?retry()+" s":t("sync.sendCode")} disabled={!!retry()||busy()} press={()=>perform(()=>authenticate(true))}/>
+   </View>}
+   {!mobile()&&mode()!=="email-login"&&<View style={{gap:6}}>
+    <View class="flex-row items-center justify-between"><Label text={t("sync.password")}/>{mode()==="email"&&alternative("recover",t("sync.forgotPassword"))}</View>
+    <Field placeholder="" label={t("sync.password")} secret limit={512} value={password()} set={password.set} bind={bind("password")} error={problem("password")} submit={()=>perform(authenticate)}/>
+   </View>}
+   <Button variant="primary" height={44} disabled={busy()||!offered(mode())||!recipient()().trim()||mode()==="email"&&!password()} label={mode()==="register"?t("sync.createAnAccount"):linking()?(zh()?"绑定":"Link"):mode()==="recover"?t("sync.forgotPassword"):t("sync.signIn")} press={()=>perform(authenticate)}/>
+  </>}
+  <View class="flex-row justify-between">
+   {mode()==="email"?<>{alternative("email-login",t("sync.useAVerificationCode"))}{alternative("register",t("sync.createAnAccount"))}</>:<Button variant="text" label={t("account.cancelAction")} press={()=>switchMode("email")}/>}
+  </View>
+ </View>;
+ return <View style={{gap:12}}>
+  {signed()&&<Group title={t("account.basics")}>
+   <Row first title={editName()?t("workbench.displayName"):name()||account()?.account?.emailLabel}>
+    {editName()?<><Field label={t("workbench.displayName")} value={name()} set={name.set} bind={bind("name")} error={problem("name")}/><Button label={zh()?"保存":"Save"} disabled={busy()||name()===saved()} press={()=>perform(saveName)}/><Button label={t("workbench.cancel")} press={()=>{name.set(saved());editName.set(false);}}/></>:<Button label={t("workbench.editDisplayName")} press={()=>editName.set(true)}/>}
+   </Row>
+   <Row title={t("account.publicId")+"  "+(account()?.account?.accountId??"")}><Button label={t("account.copy")} press={()=>copyText(scope.locale(),account()!.account!.accountId)}/></Row>
+  </Group>}
+  <Group title={t("account.security")}>
+   {!!account()&&!signed()&&!limit()&&signIn()}
+   {!!limit()&&<>
+    <Row first title={t("sync.chooseDeviceToSignOut")}/>
+    {limit()!.devices.map(device=><Row title={device.displayName} detail={device.platform}><Button disabled={busy()||!!limit()?.pendingDeviceId&&limit()?.pendingDeviceId!==device.id} label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.displayName,t("account.releaseSeatConfirm"),"login.replace",{deviceId:device.id})}/></Row>)}
+    <Button label={t("account.cancelAction")} press={()=>perform(async()=>{await call("login.cancel");await complete();})}/>
+   </>}
+   {signed()&&<>
+    <Row first title={t("sync.signInMethods")}/>
+
+    {methods()?.identities.map(identity=><Row title={identity.label||identity.provider}><Button disabled={!identity.canUnbind||busy()} label={t("account.unlink")} press={()=>confirm(t("account.unlink"),identity.label||identity.provider,t("account.unlinkConfirm"),"identity.unlink",{identityId:identity.identityId})}/></Row>)}
+    <View class="flex-row">{alternative("link-email",t("sync.linkEmail"))}{alternative("link-phone",t("sync.linkPhone"))}{alternative("link-wechat",t("sync.linkWechat"))}</View>
+    {linking()&&signIn()}
+
+   </>}
+   {!!error()&&!invalid()&&<Row title={error()}><Button label={t("settings.checkState")} press={()=>perform(refresh)}/></Row>}
+  </Group>
+  {!signed()?<>{["account.membership","account.devices","account.redemption"].map(key=><Group title={t(key)}><View style={{paddingVertical:14}}><Row first title={t("account.requires")}/></View></Group>)}
+   <Button variant="text" label={t("account.local")} press={local}/></>:<>
+   <Group title={t("account.membership")}>
+    <Row first title={t(account()?.account?.membershipState==="permanent"?"sync.membershipPermanent":account()?.account?.membershipState==="expired"?"sync.membershipExpired":account()?.account?.expiresAt?"sync.membershipTermUntil":"sync.membershipNone",account()?.account?.expiresAt??"")}><Button variant="text" label={t("settings.refreshAccess")} disabled={busy()} press={()=>perform(async()=>{await call("refresh");await refresh();})}/></Row>
+    {history()?.grants.map(grant=><Row title={t(grant.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={[grant.status,grant.endsAt].filter(Boolean).join(" · ")}/>)}
+   </Group>
+   <Group title={t("account.devices")}>
+    {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform||t("account.unknown")}/></Row>)}
+    {devices()?.installations.map(device=><Row title={device.label||device.platform} detail={device.lastActiveAt}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.label,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>)}
+    <Row title={t("account.activeSessions",devices()?.sessions.length??0)}/>
+    <Button label={t("sync.signOut")} press={()=>confirm(t("sync.signOut"),account()?.account?.emailLabel??"Reeflat",t("account.signOutConfirm"),"logout")}/>
+    {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):session.installationId} detail={session.lastActiveAt}/>)}
+    {devices()?.workspaceDevices.map(device=><Row title={device.label||device.platform} detail={device.lastActiveAt}>{!device.current&&<Button label={t("account.revokeBinding")} press={()=>confirm(t("account.revokeBinding"),device.label,t("account.revokeBindingConfirm"),"workspace-device.revoke",{deviceId:device.deviceId})}/>}</Row>)}
+   </Group>
+   {(account()?.redemptionAvailable||!!history()?.redemptions.length)&&<Group title={t("account.redemption")}>
+    {account()?.redemptionAvailable&&<Row first><Field secret limit={64} label={t("sync.redemptionCode")} value={redemption()} set={redemption.set}/><Button label={redeemWait()?redeemWait()+" s":t("sync.redeemCode")} disabled={busy()||!redemption().trim()||!!redeemWait()} press={()=>perform(redeem)}/></Row>}
+    {!!notice()&&<Row title={notice()}/>}
+    {history()?.redemptions.map(item=><Row title={t(item.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={item.redeemedAt}/>)}
+   </Group>}
+  </>}
+ </View>;
+}

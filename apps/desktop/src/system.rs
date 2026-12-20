@@ -20,6 +20,7 @@ pub const OPERATIONS: &[&str] = &[
     "system.desktop.icon",
     "system.desktop.open",
     "system.desktop.menu",
+    "system.resources.select",
     "system.programs.select",
     "system.programs.icon",
     "system.programs.open",
@@ -38,7 +39,7 @@ const UNAVAILABLE: Error = Error("capability_unavailable");
 pub struct Windows {
     targets: Mutex<BTreeMap<(String, String, String), PathBuf>>,
 }
-fn launch(path: &std::ffi::OsStr) -> Result<()> {
+pub(crate) fn launch(path: &std::ffi::OsStr) -> Result<()> {
     let target = HSTRING::from(path);
     let result = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
     if result.0 as isize <= 32 {
@@ -183,7 +184,7 @@ impl Platform for Windows {
         OPERATIONS.contains(&op)
     }
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
-        Ok(pick())
+        crate::windows_host::choose_directory().map_err(|_| UNAVAILABLE)
     }
     fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
         let file = std::fs::File::open(path)?;

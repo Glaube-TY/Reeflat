@@ -4,6 +4,8 @@ import {appearanceTokens as theme} from "./native-appearance";
 import {translate} from "./language";
 import {Board} from "./Canvas";
 import {Titlebar,type HostSeed} from "./Startup";
+import {openSettings} from "./SettingsWindow";
+import type {SettingsScope} from "./SettingsControls";
 import {SidebarSeparator} from "./SharedControls";
 import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
@@ -13,7 +15,7 @@ import {allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Work
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
-export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
+export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const current=signal(props.initial),editing=signal(host.params.action==="edit"),drawer=signal(false),fullscreen=signal(false);
  const width=signal(192),draft=signal<Workspace|null>(null),name=signal(""),drop=signal(-1);
@@ -65,19 +67,15 @@ export function Desktop(props:{seed:HostSeed;locale:Locale;initial:Workbench;plu
   return change({action:"reorder",workspaceId:"",order});
  }
  function settings(){
-  const categories:[string,string,SymbolName][]=[["通用","General","reeflat-settings"],["AI 助理","AI assistant","reeflat-assistant"],["数据空间","Data spaces","reeflat-database"],["扩展","Extensions","reeflat-component"],["个人账号","Account","reeflat-account"],["账号与同步","Sync","reeflat-sync"],["网络服务","Network","reeflat-network"],["插件接口","Plugin API","reeflat-api"],["关于","About","reeflat-info"]];
-  let category:ViewRef;
-  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top(),initialFocus:()=>category?.focus(),returnFocus:()=>settingsButton?.focus(),
-   content:()=><View class="flex-row" style={{width:Math.min(1000,windowSize().width-48),height:Math.min(680,windowSize().height-top()-48),borderRadius:10,overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border}}>
-    <View style={{width:168,paddingHorizontal:12,paddingVertical:16,gap:4,backgroundColor:theme().canvas,borderRightWidth:1,borderColor:theme()["border-soft"]}}>
-     {categories.map(([label,en,icon],index)=><View ref={node=>{if(!index)category=node;}} focusable={!index} focusVisibleStyle={ring()} class="flex-row items-center" style={{gap:8,height:36,paddingHorizontal:12,borderRadius:6,backgroundColor:index?"transparent":theme().surface}}>
-      <Icon name={icon} color={index?theme()["tab-text"]:theme().accent}/><Text style={{color:index?theme()["tab-text"]:theme().text,fontSize:14}}>{zh()?label:en}</Text>
-     </View>)}
-    </View>
-    <View class="flex-1 flex-row justify-between" style={{paddingHorizontal:28,paddingTop:16}}>
-     <Text style={{color:theme()["text-muted"],fontSize:13}}>{zh()?"设置内容将在 R10b-2 接入":"Settings pages · R10b-2"}</Text>
-    </View>
-   </View>});
+  openSettings({seed:props.seed,locale:()=>props.locale,appearance:props.appearance,current,change,
+   reload:async()=>{current.set(await readWorkbench());saved=await invoke<Sidebar>("platform.ui.sidebars.read");},
+   preferences:async patch=>{
+    const previous=current().preferences;
+    const preferences={...previous,id:previous.id??await allocate(),...patch};
+    await transact(current(),"preferences",{preferences},await allocate());
+    current.set(await readWorkbench());
+   }
+  },top(),()=>settingsButton?.focus());
  }
  if(host.params.action==="settings")requestAnimationFrame(settings);
  const assistant=()=>drawer.set(!drawer());

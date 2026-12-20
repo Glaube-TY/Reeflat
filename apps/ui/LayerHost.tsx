@@ -19,7 +19,17 @@ interface NativeEntry extends LayerEntry {
   focusedIndex?:()=>number;
 }
 const revision=signal(0);
-export const layers=createLayerRegistry(()=>revision.set(revision()+1));
+const slots:ReturnType<typeof signal<NativeEntry|undefined>>[]=[];
+const visible=signal(false);
+export const layers=createLayerRegistry(()=>{
+  const current=layers.snapshot() as NativeEntry[];
+  for(let index=0;index<Math.max(current.length,slots.length);index++){
+    slots[index]??=signal<NativeEntry|undefined>(undefined);
+    if(slots[index]()!==current[index])slots[index].set(current[index]);
+  }
+  if(visible()!==!!current.length)visible.set(!!current.length);
+  revision.set(revision()+1);
+});
 export function presentLayer(entry:NativeEntry){layers.open(entry);}
 export function layerOpen(key:string){revision();return layers.snapshot().some(entry=>entry.key===key);}
 export function LayerHost(){
@@ -48,21 +58,20 @@ export function LayerHost(){
   }
   effect(()=>{
     const active=entries().at(-1);
-    if(active&&!removeEscape)removeEscape=keymap.bind("escape",()=>layers.escapeKey(false,false),{when:"always",repeat:false,overFocused:true});
-    else if(!active&&removeEscape){removeEscape();removeEscape=undefined;layers.composition(false);}
-    const trap=(active?.kind==="modal"||active?.kind==="confirm")&&!!active.focusables;
-    if(trap&&!removeTab)removeTab=keymap.bind({tab:()=>step(false),"shift+tab":()=>step(true)},{when:"always",repeat:false,overFocused:true});
-    else if(!trap&&removeTab){removeTab();removeTab=undefined;}
+    removeEscape?.();removeTab?.();
+    removeEscape=undefined;removeTab=undefined;
+    if(!active){layers.composition(false);return;}
+    removeEscape=keymap.bind("escape",()=>layers.escapeKey(false,false),{when:"always",repeat:false,overFocused:true});
+    if((active.kind==="modal"||active.kind==="confirm")&&active.focusables)removeTab=keymap.bind({tab:()=>step(false),"shift+tab":()=>step(true)},{when:"always",repeat:false,overFocused:true});
   });
   cleanup(()=>{removeEscape?.();removeTab?.();layers.cancelPointer();layers.composition(false);recorded.clear();});
-  return <>{!!entries().length&&<Overlay class="absolute inset-0">
-    <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
-      onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
-      onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
-      onTouchCancelCapture={()=>layers.cancelPointer()}
-      onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
-      {entries().map(entry=><View testID={entry.key} importantForAccessibility={layers.isInert(entry.key)?"no-hide-descendants":"auto"}
-        style={{pointerEvents:layers.isInert(entry.key)?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y-shadeTop(),maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:10,boxShadow:appearanceTokens()[entry.kind==="modal"||entry.kind==="confirm"?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
+
+
+  function Frame(props:{entry:NativeEntry}){
+    const entry=props.entry;
+    const inert=()=>{revision();return layers.isInert(entry.key);};
+    return <View testID={entry.key} importantForAccessibility={inert()?"no-hide-descendants":"auto"}
+        style={{pointerEvents:inert()?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y-shadeTop(),maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:10,boxShadow:appearanceTokens()[entry.kind==="modal"||entry.kind==="confirm"?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
         onLayout={event=>{
           const size=event.bounds.size,old=recorded.get(entry.key);
           if(size.width!==old?.width||size.height!==old.height){recorded.set(entry.key,size);layout.set(layout()+1);}
@@ -75,7 +84,24 @@ export function LayerHost(){
           });
         }}>
         {entry.content()}
-      </View>)}
+      </View>;
+  }
+  function Branch(props:{index:number}):JSX.Element{
+    const current=slots[props.index]??=signal<NativeEntry|undefined>(undefined);
+
+    return <>{props.index>0&&(current()?.kind==="modal"||current()?.kind==="confirm")&&<View class="absolute inset-0" style={{pointerEvents:"none",backgroundColor:appearanceTokens()["dialog-backdrop"]}}/>}
+     {!!current()&&<Frame entry={current()!}/>}{!!current()&&<Branch index={props.index+1}/>}</>;
+  }
+  function Backdrop(){
+   return <Overlay class="absolute inset-0">
+    <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
+      onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
+      onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
+      onTouchCancelCapture={()=>layers.cancelPointer()}
+      onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
+      <Branch index={0}/>
     </View>
-  </Overlay>}</>;
+   </Overlay>;
+  }
+  return <>{visible()&&<Backdrop/>}</>;
 }

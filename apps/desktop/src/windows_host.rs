@@ -96,6 +96,9 @@ const SETTINGS: u32 = WM_APP + 6;
 const TASKBAR: u32 = WM_APP + 8;
 const SAFE: u32 = WM_APP + 9;
 const NORMAL: u32 = WM_APP + 10;
+const ZOOM: u32 = WM_APP + 13;
+const CHOOSE: u32 = WM_APP + 14;
+mod settings;
 static EXPLORER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRIMARY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -173,7 +176,7 @@ unsafe extern "system" fn window(
     }
 }
 
-fn choose_directory() -> windows::core::Result<Option<PathBuf>> {
+pub(crate) fn choose_directory() -> windows::core::Result<Option<PathBuf>> {
     use windows::Win32::{System::Com::*, UI::Shell::*};
     unsafe {
         OleInitialize(None)?;
@@ -312,6 +315,7 @@ struct Window {
     requests: SyncSender<HostCall>,
     updater: Arc<crate::updates::Updates>,
     update_requests: SyncSender<(&'static str, HostCall)>,
+    controls: settings::Settings,
     ready: serde_json::Value,
     settings: PathBuf,
     directory: PathBuf,
@@ -342,7 +346,13 @@ impl Window {
                     ..Default::default()
                 },
             )?;
+            view.set_ui_scale(settings::scale(&self.settings));
             let channel = view.host();
+            for &action in settings::ACTIONS {
+                let controls = self.controls.clone();
+                let parent = self.parent.0 as usize;
+                channel.handle(action, move |call| controls.answer(action, parent, call));
+            }
             channel.set_params(serde_json::Map::from_iter([(
                 "action".to_string(),
                 action.into(),
@@ -619,6 +629,7 @@ fn pick_space(
             ..Default::default()
         },
     )?);
+    view.0.set_ui_scale(settings::scale(profile));
     let channel = view.0.host();
     let hwnd = parent.0 as usize;
     channel.handle("window.control", move |call| window_control(hwnd, call));
@@ -744,7 +755,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if choose
         || explicit.is_none()
             && std::env::var_os("REEFLAT_SPACE").is_none()
-            && (dev || !profile.join("workspaces.sqlite").is_file())
+            && (dev
+                || !profile.join("workspaces.sqlite").is_file()
+                || reeflat_core::workspace::ApplicationSettings::open(&profile)
+                    .and_then(|prefs| prefs.window(None))
+                    .is_ok_and(|prefs| prefs["startupBehavior"] == "choose-space"))
     {
         return pick_space(&profile, explicit.as_deref());
     }
@@ -893,13 +908,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tray = Tray::attach(parent).ok();
     let (sender, requests) = sync_channel::<HostCall>(8);
     let service = host.clone();
+    let scan = Arc::new(std::sync::Mutex::new(None));
+    let session = scan.clone();
     let worker = std::thread::spawn(move || {
         let ctx = Context::default();
 
         for request in requests {
             if let Some(packet) = request.data().as_str() {
                 let receipt = service.api().handle_frame(&ctx, packet.as_bytes());
-                request.resolve(serde_json::json!(receipt).to_string().into())
+                let mut reply = serde_json::json!(receipt);
+                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(packet) {
+                    settings::filter(
+                        frame["operationId"].as_str().unwrap_or_default(),
+                        &mut reply,
+                        &session,
+                    );
+                } else {
+                    request.reject("invalid_argument");
+                    continue;
+                }
+                request.resolve(reply.to_string().into())
             } else {
                 request.reject("invalid_argument")
             }
@@ -918,10 +946,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| serde_json::json!({"safe":true}));
     appearance["systemLanguage"] = serde_json::json!(crate::supervisor::system_language());
     appearance["desktop"] = true.into();
+    appearance["spacePath"] = serde_json::json!(directory);
     appearance["spaceName"] =
         serde_json::json!(directory.file_name().unwrap_or_default().to_string_lossy());
     let mut window = Window {
         ready: appearance,
+        controls: settings::Settings {
+            host: host.clone(),
+            profile: profile.clone(),
+            space: directory.clone(),
+            bindings: http.bindings.clone(),
+            scan,
+        },
         settings: profile.clone(),
         updater: updater.clone(),
         update_requests,
@@ -940,6 +976,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         reeflat_contract::now_ms(),
         edition,
     );
+    updater.enrich(&boot);
     crate::supervisor::report("ready");
     if crate::supervisor::guarded() {
         unsafe { SetTimer(Some(parent), 1, 1000, None) };
@@ -996,7 +1033,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         })?;
                         continue;
                     }
-                    HIDE if tray.is_some() => {
+                    CHOOSE => break Some("--choose-workspace"),
+                    ZOOM => {
+                        if let Some(view) = &window.view {
+                            view.0.set_ui_scale(settings::scale(&profile));
+                        }
+                        continue;
+                    }
+                    HIDE if tray.is_some()
+                        && reeflat_core::workspace::ApplicationSettings::open(&profile)
+                            .and_then(|prefs| prefs.window(None))
+                            .is_ok_and(|prefs| prefs["minimizeToTray"] == true) =>
+                    {
                         let _ = ShowWindow(parent, SW_HIDE);
                         window.view = None;
                         host.suspend_views();
@@ -1035,6 +1083,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     updater.finish()?;
     if crate::supervisor::guarded() {
         crate::supervisor::report(match restart {
+            Some("--choose-workspace") => "choose",
             Some("--safe-mode") => "safe",
             Some(_) => "restart",
             None => "close",

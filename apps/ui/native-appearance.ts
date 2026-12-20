@@ -68,6 +68,7 @@ export function attachAppearance(options:{
   return next;
  }
  return {
+  preference:()=>selection().preference,
   mode:()=>selection().mode,
   theme:()=>selection().theme,
   language:()=>preferredLanguage(selection().preference,options.locales()),
