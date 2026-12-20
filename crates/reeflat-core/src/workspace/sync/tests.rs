@@ -1,5 +1,6 @@
 use super::*;
 mod maintenance;
+mod mobile;
 #[test]
 fn limits() {
     assert_eq!(capabilities()["bytes"], 1048641)
@@ -177,6 +178,11 @@ fn edit(entity: &str, title: &str, blobs: Vec<Blob>) -> Change {
         blobs,
     }
 }
+fn hosted_test_pin() -> Result<String> {
+    let cert = rcgen::generate_simple_self_signed(vec!["test.invalid".into()]).map_err(|_| BAD)?;
+    assert!(endpoint_pin(cert.cert.der(), "wrong.invalid").is_err());
+    endpoint_pin(cert.cert.der(), "test.invalid")
+}
 #[test]
 fn three_devices() -> Result<()> {
     let (dir, proof, root) = create()?;
@@ -197,13 +203,21 @@ fn three_devices() -> Result<()> {
     let epoch = id()?;
     let account = id()?;
     let at = now() * 1000;
-    let hub = Arc::new(SyncHub::new(
+    a.prepare_sync_identity()?;
+    let pin = hosted_test_pin()?;
+    let device_key = server_fingerprint(a.signing_identity()?.verifying_key().as_bytes());
+    assert_ne!(pin, device_key);
+    let hub = Arc::new(SyncHub::with_server_key(
         a.clone(),
         epoch.clone(),
         account.clone(),
         ISSUER.into(),
         keys(),
+        pin.clone(),
     )?);
+    assert_eq!(hub.server_key(), pin);
+    let wrong = b.signed_probe(&device_key, None, &ticket(&b, &account, at)?, None)?;
+    assert!(hub.handshake(&wrong, true, true, at).is_err());
     let local = Loopback::start(Some(hub.clone()))?;
     let welcome = |r: &Root, ms: i64| -> Result<Value> {
         let probe = r.signed_probe(
@@ -248,7 +262,7 @@ fn three_devices() -> Result<()> {
         sha256: digest(sample),
         bytes: Sequence(sample.len() as i64),
     };
-    let query = encode(&json!({"epoch":epoch,"blobs":[object]}))?;
+    let query = client::missing_query(&epoch, &object)?;
     assert_eq!(
         post("blobs/missing", token, &query)?["missing"],
         json!([object])
@@ -398,6 +412,23 @@ fn three_devices() -> Result<()> {
     };
     assert!(c.install_cold(&cut, anchor(), &wire[..], 50).is_err());
     assert_eq!(before, c.generation());
+    let limit = (MAX_OBJECT * 4) as u64;
+    assert!(
+        c.install_cold(
+            &cut,
+            Anchor {
+                key: &[0; 32],
+                ..anchor()
+            },
+            &wire[..],
+            limit
+        )
+        .is_err()
+    );
+    let mut changed = wire.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(c.install_cold(&cut, anchor(), &changed[..], limit).is_err());
+    assert_eq!(before, c.generation());
     let events = c.install_cold(&cut, anchor(), &wire[..], (MAX_OBJECT * 4) as u64)?;
     assert_eq!(events.len(), 11);
     assert_ne!(before, c.generation());
@@ -437,6 +468,95 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
+#[test]
+fn pinned_blob_resume_and_download() -> Result<()> {
+    let (dir, proof, root) = create()?;
+    let root = Arc::new(root);
+    let space = root.generation().space_id;
+    let join = |path: &str| {
+        Root::open(
+            &dir.path().join(path),
+            Intent::Join {
+                space: &space,
+                device: &id()?,
+            },
+            proof.clone(),
+        )
+    };
+    let sender = join("sender")?;
+    let receiver = join("receiver")?;
+    let epoch = id()?;
+    let account = id()?;
+    let leaf = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).map_err(|_| BAD)?;
+    let pin = endpoint_pin(leaf.cert.der(), "127.0.0.1")?;
+    #[expect(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let hub = SyncHub::with_server_key(
+        root.clone(),
+        epoch.clone(),
+        account.clone(),
+        ISSUER.into(),
+        keys(),
+        pin.clone(),
+    )?;
+    let local = Loopback::listen(Some(Arc::new(hub)), Some(Arc::new(tls)))?;
+    let client = HubClient {
+        address: local.endpoint.clone(),
+        remote_address: String::new(),
+        server_key: pin,
+    };
+    let welcome = |peer: &Root| {
+        let probe = peer.signed_probe(
+            &client.server_key,
+            Some(&epoch),
+            &ticket(peer, &account, now() * 1000)?,
+            Some(json!({"platform":1,"content":1})),
+        )?;
+        client.handshake(peer, &probe, false)
+    };
+    let first = welcome(&sender)?;
+    let bytes = b"\0\xffbinary";
+    let blob = Blob {
+        sha256: digest(bytes),
+        bytes: Sequence(bytes.len() as i64),
+    };
+    sender.store_sync_object(&blob, &bytes[..])?;
+    sender.enqueue(
+        &epoch,
+        text(&first["maintenance"], "memberGeneration"),
+        &id()?,
+        vec![edit(&id()?, "attachment", vec![blob.clone()])],
+    )?;
+    assert_eq!(
+        client.replicate(&sender, &first, &epoch, || root.sync_object(&blob).is_err()),
+        Err(DENY)
+    );
+    root.sync_object(&blob)?;
+    assert_eq!(root.watermark(&epoch)?.0, 0);
+    assert_eq!(sender.pending_batches(&epoch)?.len(), 1);
+    for _ in 0..2 {
+        client.replicate(&sender, &welcome(&sender)?, &epoch, || true)?;
+    }
+    assert!(sender.pending_batches(&epoch)?.is_empty());
+    assert_eq!(root.watermark(&epoch)?.0, 1);
+    client.replicate(&receiver, &welcome(&receiver)?, &epoch, || true)?;
+    let mut fetched = Vec::new();
+    receiver.sync_object(&blob)?.read_to_end(&mut fetched)?;
+    assert_eq!(fetched, bytes);
+    assert_eq!(receiver.watermark(&epoch)?.2, 1);
+    Ok(())
+}
+trait TestStream: Read + Write {}
+impl<T: Read + Write> TestStream for T {}
 #[derive(Default)]
 struct Bucket {
     objects: BTreeMap<String, Vec<u8>>,
@@ -453,14 +573,18 @@ pub(in crate::workspace) struct Loopback {
 impl Drop for Loopback {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.endpoint.trim_start_matches("http://"));
+        let _ = TcpStream::connect(self.endpoint.split_once("://").unwrap().1);
         self.worker.take().unwrap().join().unwrap()
     }
 }
 impl Loopback {
     pub(in crate::workspace) fn start(hub: Option<Arc<SyncHub>>) -> Result<Self> {
+        Self::listen(hub, None)
+    }
+    fn listen(hub: Option<Arc<SyncHub>>, tls: Option<Arc<rustls::ServerConfig>>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let endpoint = format!("{scheme}://{}", listener.local_addr()?);
         let store = Arc::new(Mutex::new(Bucket::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = store.clone();
@@ -470,11 +594,18 @@ impl Loopback {
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                let mut socket = stream.unwrap();
+                let socket = stream.unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let mut input = BufReader::new(&socket);
+                let mut socket: Box<dyn TestStream> = match &tls {
+                    Some(config) => Box::new(rustls::StreamOwned::new(
+                        rustls::ServerConnection::new(config.clone()).unwrap(),
+                        socket,
+                    )),
+                    None => Box::new(socket),
+                };
+                let mut input = BufReader::new(&mut socket);
                 let mut first = String::new();
                 input.read_line(&mut first).unwrap();
                 let mut words = first.split_whitespace();
@@ -499,6 +630,15 @@ impl Loopback {
                 input.read_exact(&mut body).unwrap();
                 let mut media = "application/octet-stream";
                 let (status, reply) = if let Some(hub) = &hub {
+                    if tls.is_some() && target.starts_with("/api/sync/blobs/") {
+                        if target == "/api/sync/blobs/missing" {
+                            assert_eq!(method, "POST");
+                            assert_eq!(headers["content-type"], "application/json");
+                        } else {
+                            assert!(matches!(method, "GET" | "PUT"));
+                            assert_eq!(headers["content-type"], "application/octet-stream");
+                        }
+                    }
                     let r = hub.serve(
                         method,
                         target,
@@ -768,6 +908,52 @@ fn shared(root: Arc<Root>, path: &Path) -> Result<Arc<catalog::Host>> {
     )
 }
 #[test]
+fn baseline_rejects_missing_corrupt_and_retired_objects() -> Result<()> {
+    let (dir, _proof, root) = create()?;
+    let root = Arc::new(root);
+    let path = {
+        let s = root.inner.lock().unwrap();
+        let path: String =
+            s.db[1].query_row("SELECT relative_path FROM file_objects", [], |r| r.get(0))?;
+        s.path.join("files").join(path)
+    };
+    assert!(root.preflight_workbench_baseline()?);
+    let original = fs::read(&path)?;
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 1;
+    fs::write(&path, corrupt)?;
+    assert_eq!(root.preflight_workbench_baseline(), Err(CONFLICT));
+    fs::remove_file(&path)?;
+    assert_eq!(root.preflight_workbench_baseline(), Err(CONFLICT));
+    fs::write(&path, original)?;
+    assert!(root.preflight_workbench_baseline()?);
+    let host = shared(root.clone(), &dir.path().join("settings"))?;
+    let call = |op: &str, input: Value| -> Result<Value> {
+        let raw = serde_json::value::to_raw_value(&input)?;
+        let reply = host.api().invoke(
+            &reeflat_contract::broker::Context::default(),
+            op,
+            Some(&raw),
+        );
+        Ok(serde_json::from_str(reply.value.ok_or(BAD)?.get())?)
+    };
+    let home = call(
+        "platform.settings.shared.read",
+        json!({"key":"mobile-home","defaultValue":null}),
+    )?;
+    let mut value = home["value"].clone();
+    value["tabs"] = json!(["welcome/main"]);
+    call(
+        "platform.settings.shared.change",
+        json!({"key":"mobile-home","state":home["state"],"requestId":id()?,"value":value}),
+    )?;
+    assert_eq!(root.preflight_workbench_baseline(), Err(CONFLICT));
+    let s = root.inner.lock().unwrap();
+    assert!(s.sync_binding()?.is_null());
+    assert!(!s.db[1].prepare("SELECT 1 FROM sync_outbox")?.exists([])?);
+    Ok(())
+}
+#[test]
 fn managed_roundtrip() -> Result<()> {
     let (parent, proof, root) = create()?;
     let a = Arc::new(root);
@@ -917,6 +1103,13 @@ fn managed_roundtrip() -> Result<()> {
     };
     let left = modify(&sender, &a, &first, "amber")?;
     let right = modify(&peer, &b, &welcome, "green")?;
+    let remote = &right.units[0].changes[0].blobs[0];
+    a.store_sync_object(remote, b.sync_object(remote)?)?;
+    let wrong = mobile::invalid_version(right.clone(), &b, "previousVersionId", json!(id()?))?;
+    assert!(
+        hub.push(text(&handshake(&b)?, "lease"), &[&wrong], now() * 1000)
+            .is_err()
+    );
     for (root, batch, expected) in [(&a, &left, "accepted"), (&b, &right, "conflict")] {
         let object = &batch.units[0].changes[0].blobs[0];
         c.store_sync_object(object, root.sync_object(object)?)?;

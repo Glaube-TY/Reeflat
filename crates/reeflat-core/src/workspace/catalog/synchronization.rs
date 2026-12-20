@@ -302,6 +302,10 @@ impl Host {
                     let s = self.root.inner.lock().unwrap();
                     require(empty(&s)?, Error("space_not_empty"))?
                 }
+                let publish_baseline = op == "connection.write"
+                    && self.options.backend == "windows"
+                    && old.is_none()
+                    && self.root.preflight_workbench_baseline()?;
                 let already_bound = old.as_ref().is_some_and(|b| {
                     b["role"] == "client"
                         && b["epoch"] == next["epoch"]
@@ -344,6 +348,21 @@ impl Host {
                 } else {
                     old
                 };
+                if publish_baseline {
+                    require(
+                        welcome["latestSeq"] == "0"
+                            && welcome["floorSeq"] == "0"
+                            && welcome["maintenance"]["stage"] == "active",
+                        CONFLICT,
+                    )?;
+                    next["publishBaseline"] = json!(true);
+                } else if previous
+                    .as_ref()
+                    .is_some_and(|b| b["publishBaseline"] == true)
+                {
+                    require(already_bound, CONFLICT)?;
+                    next["publishBaseline"] = json!(true);
+                }
                 self.save(BINDING, previous.as_ref(), &next)?;
                 if !join && !already_bound {
                     self.root.accept_seal(
@@ -622,7 +641,17 @@ impl Host {
                 && current["paused"] != true,
             CONFLICT,
         )?;
-        let binding = current;
+        let mut binding = current;
+        if binding["publishBaseline"] == true
+            && !self.root.stage_workbench_baseline(&binding, &welcome)?
+        {
+            let previous = binding.clone();
+            binding
+                .as_object_mut()
+                .ok_or(BAD)?
+                .remove("publishBaseline");
+            self.save(BINDING, Some(&previous), &binding)?;
+        }
         let client = HubClient {
             address: string(&binding, "address").into(),
             remote_address: string(&binding, "remoteAddress").into(),
@@ -669,6 +698,29 @@ impl Host {
     }
 }
 impl Host {
+    pub fn configure_hosted_hub(&self, pin: String) -> Result<()> {
+        require(
+            self.options.backend == "docker" && valid_digest(&pin),
+            INVALID,
+        )?;
+        self.root.check_hosted_pin(&pin)?;
+        self.hosted_pin.set(pin).map_err(|_| CONFLICT)
+    }
+    pub fn activate_hosted_hub(&self) -> Result<String> {
+        let pin = self.hosted_pin.get().ok_or(DENIED)?;
+        self.root.check_hosted_pin(pin)?;
+        if self.setting(BINDING)?.is_none() {
+            self.sync_credentials(&Context::default(), false)?;
+            let plan = match self.setting("sync-mode-switch")? {
+                Some(p) if p["target"] == "hub" && p["stage"] != "" => p["id"].clone(),
+                _ => self.mode("mode-preflight", &json!({"mode":"hub"}))?["planId"].clone(),
+            };
+            self.mode("mode-apply", &json!({"planId":plan}))?;
+        }
+        let server = self.authority()?.ok_or(DENIED)?;
+        server.local_publication(timestamp_ms())?;
+        Ok(string(&self.setting(BINDING)?.ok_or(CONFLICT)?, "epoch").into())
+    }
     pub fn authority(&self) -> Result<Option<Arc<sync::SyncHub>>> {
         let binding = self.setting(BINDING)?.unwrap_or_default();
         if binding["role"] != "hub"
@@ -683,6 +735,13 @@ impl Host {
         }
         let access = self.sync_access().map_err(|_| DENIED)?;
         require(access.account_id == binding["accountId"], DENIED)?;
+        if let Some(pin) = self.hosted_pin.get() {
+            require(
+                binding["serverKey"] == *pin
+                    && binding["issuer"] == reeflat_contract::account::ISSUER,
+                CONFLICT,
+            )?;
+        }
         let history = self.accounts.signing_history()?;
         let stamp = digest(encode(&(binding.clone(), &history))?);
         let mut slot = self.authority.lock().unwrap();
@@ -691,13 +750,21 @@ impl Host {
         {
             return Ok(Some(server.clone()));
         }
-        let server = Arc::new(sync::SyncHub::new(
-            self.root.clone(),
-            string(&binding, "epoch").into(),
-            access.account_id,
-            reeflat_contract::account::ISSUER.into(),
-            history,
-        )?);
+        let epoch = string(&binding, "epoch").into();
+        let issuer = reeflat_contract::account::ISSUER.into();
+        let server = Arc::new(match self.hosted_pin.get() {
+            Some(pin) => sync::SyncHub::with_server_key(
+                self.root.clone(),
+                epoch,
+                access.account_id,
+                issuer,
+                history,
+                pin.clone(),
+            )?,
+            None => {
+                sync::SyncHub::new(self.root.clone(), epoch, access.account_id, issuer, history)?
+            }
+        });
         require(server.server_key() == binding["serverKey"], DENIED)?;
         *slot = Some((stamp, server.clone()));
         Ok(Some(server))

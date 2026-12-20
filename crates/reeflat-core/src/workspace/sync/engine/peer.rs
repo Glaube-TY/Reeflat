@@ -650,8 +650,7 @@ impl RelayStream<'_> {
         let mut events = vec![];
         for u in &batch.units {
             require(transaction(&tx, &u.transaction.id)?.is_none(), FORK)?;
-            project_unit(&tx, u)?;
-            managed::materialize(&tx, &path, u)?;
+            project_unit(&tx, &path, u, None)?;
             for c in &u.changes {
                 events
                     .push(json!({"type":"entity.changed","domain":c.domain,"entityId":c.entity_id}))

@@ -19,6 +19,23 @@ pub(super) struct Stored {
     pub revision: String,
     serial: i64,
 }
+fn publish_installation(directory: &Pin, stage: &Path, path: &Path) -> Result<()> {
+    directory.verify()?;
+    #[cfg(target_os = "android")]
+    let published = crate::workspace::rename_noreplace(stage, path);
+    #[cfg(not(target_os = "android"))]
+    let published = fs::hard_link(stage, path);
+    directory.verify()?;
+    if cfg!(not(target_os = "android")) || published.is_err() {
+        fs::remove_file(stage)?;
+    }
+    directory.sync()?;
+    match published {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
 impl Vault {
     pub fn new(root: &Arc<Root>, options: &Options) -> Result<Self> {
         require(options.settings.is_absolute(), UNSAFE)?;
@@ -44,15 +61,7 @@ impl Vault {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&stage, fs::Permissions::from_mode(0o600))?;
             }
-            directory.verify()?;
-            let published = fs::hard_link(&stage, &path);
-            fs::remove_file(stage)?;
-            if let Err(e) = published
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e.into());
-            }
-            directory.sync()?;
+            publish_installation(&directory, &stage, &path)?;
         }
         directory.verify()?;
         #[cfg(unix)]
@@ -299,6 +308,60 @@ impl Vault {
                 now()
             ],
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod publication {
+    use super::*;
+
+    #[test]
+    fn existing_installation_survives() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let directory = Pin::new(folder.path())?;
+        let target = folder.path().join("key");
+        let stage = folder.path().join("stage");
+        write_new(&target, b"original")?;
+        write_new(&stage, b"replacement")?;
+        publish_installation(&directory, &stage, &target)?;
+        assert_eq!(fs::read(target)?, b"original");
+        assert!(!stage.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_removes_stage() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let directory = Pin::new(folder.path())?;
+        let target = folder.path().join("absent/key");
+        let stage = folder.path().join("stage");
+        write_new(&stage, b"sealed")?;
+        assert!(publish_installation(&directory, &stage, &target).is_err());
+        assert!(!stage.try_exists()? && !target.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_publications_keep_one_key() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let directory = Pin::new(folder.path())?;
+        let target = folder.path().join("key");
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let publish = |name: &str| {
+                let stage = folder.path().join(name);
+                write_new(&stage, name.as_bytes()).unwrap();
+                ready.wait();
+                publish_installation(&directory, &stage, &target).unwrap();
+                assert!(!stage.try_exists().unwrap());
+                fs::read_to_string(&target).unwrap()
+            };
+            let first = scope.spawn(move || publish("first"));
+            let second = publish("second");
+            assert!(matches!(second.as_str(), "first" | "second"));
+            assert_eq!(first.join().unwrap(), second);
+        });
         Ok(())
     }
 }

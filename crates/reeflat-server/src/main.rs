@@ -112,14 +112,26 @@ async fn serve(args: Vec<String>) -> Result<()> {
         return Err("https origin required".into());
     }
     let proxy = env::var("REEFLAT_REVERSE_PROXY").as_deref() == Ok("1");
+    if proxy && !bind.ip().is_loopback() {
+        return Err("proxy listener must be loopback".into());
+    }
+    let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
+    let mut certs = Vec::new();
+    let pin = if !proxy || hub_enabled {
+        certs = CertificateDer::pem_file_iter(env::var("REEFLAT_TLS_CERT")?)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let hostname = match parsed.host().ok_or("missing_host")? {
+            url::Host::Ipv6(ip) => ip.to_string(),
+            host => host.to_string(),
+        };
+        reeflat_core::workspace::sync::endpoint_pin(certs.first().ok_or("missing_leaf")?, &hostname)
+            .map_err(|_| "invalid_leaf_or_san")?
+    } else {
+        String::new()
+    };
     let tls = if proxy {
-        if !bind.ip().is_loopback() {
-            return Err("proxy listener must be loopback".into());
-        }
         None
     } else {
-        let certs = CertificateDer::pem_file_iter(env::var("REEFLAT_TLS_CERT")?)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(env::var("REEFLAT_TLS_KEY")?)?;
         #[expect(deprecated)]
         let provider = tokio_rustls::rustls::crypto::ring::default_provider();
@@ -133,7 +145,7 @@ async fn serve(args: Vec<String>) -> Result<()> {
     let key = VolumeKey::read(&directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?)
         .map_err(|e| e.0)?;
     let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
-    let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
+
     let (bearer, password) = if api_enabled {
         (
             read_secret("REEFLAT_TOKEN_FILE")?,
@@ -142,7 +154,7 @@ async fn serve(args: Vec<String>) -> Result<()> {
     } else {
         Default::default()
     };
-    let keys = if hub_enabled {
+    let keys = if !workbench {
         let mut keys = KeyHistory::default();
         let ring =
             reeflat_contract::wire::decode(&std::fs::read(env::var("REEFLAT_ACCOUNT_KEYS")?)?)?;
@@ -158,26 +170,42 @@ async fn serve(args: Vec<String>) -> Result<()> {
     let socket = TcpListener::bind(bind).await?;
     let health_bind = health_address()?;
     let health = TcpListener::bind(health_bind).await?;
-    let root = Arc::new(
-        Root::open(
-            &root_dir,
-            if create {
-                Intent::Create
-            } else {
-                Intent::Resume { expected: "" }
-            },
-            Arc::new(key),
-        )
-        .map_err(|e| e.0)?,
-    );
+    let expected = env::var("REEFLAT_SPACE_ID").ok();
+    let device;
+    let intent = match (create, expected.as_deref()) {
+        (true, Some(space)) => {
+            if !workbench
+                || !hub_enabled
+                || !reeflat_contract::identity::is_id(space)
+                || root_dir.try_exists()? && root_dir.read_dir()?.next().is_some()
+            {
+                return Err("empty_workbench_required".into());
+            }
+            device = reeflat_contract::ordered_id().map_err(|_| "device_id")?;
+            Intent::Join {
+                space,
+                device: &device,
+            }
+        }
+        (true, None) => Intent::Create,
+        (false, _) => Intent::Resume { expected: "" },
+    };
+    let root = Arc::new(Root::open(&root_dir, intent, Arc::new(key)).map_err(|e| e.0)?);
+    if expected.is_some_and(|space| root.generation().space_id != space) {
+        return Err("space_mismatch".into());
+    }
+    if hub_enabled {
+        root.check_hosted_pin(&pin).map_err(|e| e.0)?;
+    }
     let hub = keys
         .map(|(epoch, account, keys)| {
-            SyncHub::new(
+            SyncHub::with_server_key(
                 root.clone(),
                 epoch,
                 account,
                 reeflat_contract::account::ISSUER.to_string(),
                 keys,
+                pin.clone(),
             )
             .map(Arc::new)
         })
@@ -188,7 +216,13 @@ async fn serve(args: Vec<String>) -> Result<()> {
         std::fs::create_dir_all(&settings)?;
         let host = reeflat_sync::open_host(root.clone(), &settings, "docker", "browser-desktop")
             .map_err(|e| e.0)?;
-        let _ = host.start_replication();
+        if hub_enabled {
+            host.configure_hosted_hub(pin).map_err(|e| e.0)?;
+            if host.sync_access().is_ok() {
+                host.activate_hosted_hub().map_err(|e| e.0)?;
+            }
+        }
+        host.start_replication().map_err(|e| e.0)?;
         Some(host)
     } else {
         None
@@ -213,9 +247,22 @@ async fn serve(args: Vec<String>) -> Result<()> {
             return Err("invalid_web_assets".into());
         }
         routes = routes
-            .route_service(
+            .route(
                 "/",
-                tower_http::services::ServeFile::new(assets.join("index.html")),
+                axum::routing::get_service(tower_http::services::ServeFile::new(
+                    assets.join("index.html"),
+                ))
+                .layer::<_, std::convert::Infallible>(
+                    axum::middleware::map_response(
+                        |mut response: axum::response::Response| async move {
+                            response.headers_mut().insert(
+                                axum::http::header::CACHE_CONTROL,
+                                axum::http::HeaderValue::from_static("no-store"),
+                            );
+                            response
+                        },
+                    ),
+                ),
             )
             .nest_service("/assets", ServeDir::new(assets.join("assets")));
         for file in std::fs::read_dir(assets)? {

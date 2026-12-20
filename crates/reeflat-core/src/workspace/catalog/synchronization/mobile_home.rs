@@ -46,6 +46,12 @@ impl Host {
         }
     }
     pub(super) fn mobile_layout(&self, value: &Value, placement: bool) -> Result<()> {
+        Self::validate_mobile_layout(placement.then_some(self), value)
+    }
+    pub(in crate::workspace) fn validate_mobile_layout(
+        host: Option<&Self>,
+        value: &Value,
+    ) -> Result<()> {
         require(
             shape(value, "schema icons tabs cards", "")
                 && value["schema"] == 1
@@ -57,8 +63,8 @@ impl Host {
             require(entries.len() <= limit, INVALID)?;
             for (index, route) in entries.iter().enumerate() {
                 require(!entries[..index].contains(route), INVALID)?;
-                if placement {
-                    self.placement(route, None)?
+                if let Some(host) = host {
+                    host.placement(route, None)?
                 } else {
                     valid_route(route)?
                 }
@@ -90,8 +96,8 @@ impl Host {
             }
             let count = counts.entry(string(card, "view")).or_insert(0);
             *count += 1;
-            if placement {
-                self.placement(&card["view"], Some((card, *count)))?
+            if let Some(host) = host {
+                host.placement(&card["view"], Some((card, *count)))?
             } else {
                 valid_route(&card["view"])?
             }
@@ -141,7 +147,7 @@ impl Host {
         self.root.store_sync_object(&blob, &bytes[..])?;
         self.root
             .queue_choice(&epoch, &generation, request, choice)?;
-        Err(Error("outcome_unknown"))
+        Err(UNKNOWN)
     }
 }
 fn valid_route(route: &Value) -> Result<()> {

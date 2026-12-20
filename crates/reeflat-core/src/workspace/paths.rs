@@ -244,6 +244,27 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     require(bytes.len() as u64 <= limit, BAD)?;
     Ok(bytes)
 }
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let destination = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            existing.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let pin = Pin::new(path.parent().ok_or(UNSAFE)?)?;
     let mut file = File::create_new(path)?;

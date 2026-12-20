@@ -15,7 +15,7 @@ import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
 import {MobileSearch} from "./MobileSearch";
 import type {SearchRoute} from "./mobile-search";
 
-type Props={appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
+type Props={refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
 function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>void;extensions:()=>void}){
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
@@ -152,6 +152,9 @@ export function MobileWorkbench(p:Props){
   onPanResponderTerminate:reset,onPanResponderRelease:()=>{if(!blocked&&distance()>=56)refresh();else reset();}
  });
  const unsubscribe=host.on("back",back);
+ effect(()=>{
+  if(p.refreshSequence>0&&onHome()&&!refreshing()&&!protectedCards())void snapshot();
+ });
  async function updateBadge(automatic=false){
   if(!p.seed.android)return;
   const reply=await native<{result?:{phase:string}}>(automatic?"update.auto":"update.snapshot");

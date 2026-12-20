@@ -10,6 +10,14 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
 };
 const DOWN: Error = Error("peer_unreachable");
+pub fn endpoint_pin(leaf: &CertificateDer<'_>, hostname: &str) -> Result<String> {
+    let name = ServerName::try_from(hostname).map_err(|_| INVALID)?;
+    let parsed = webpki::EndEntityCert::try_from(leaf).map_err(|_| INVALID)?;
+    parsed
+        .verify_is_valid_for_subject_name(&name)
+        .map_err(|_| INVALID)?;
+    Ok(digest(parsed.subject_public_key_info().as_ref()))
+}
 #[derive(Debug)]
 struct Pinned {
     fingerprint: String,
@@ -82,6 +90,14 @@ pub fn service_origin(address: &str) -> Result<url::Url> {
     )?;
     Ok(u)
 }
+fn blob_path(target: &str) -> bool {
+    target
+        .strip_prefix("/api/sync/blobs/")
+        .is_some_and(hash_valid)
+}
+pub(super) fn missing_query(epoch: &str, blob: &Blob) -> Result<Vec<u8>> {
+    encode(&json!({"epoch":epoch,"blobs":[blob]}))
+}
 pub struct HubClient {
     pub server_key: String,
     pub address: String,
@@ -93,6 +109,9 @@ impl HubClient {
     }
     fn exchange(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
         let (status, bytes) = self.response(target, bearer, body)?;
+        Self::decode_response(status, bytes)
+    }
+    fn decode_response(status: u16, bytes: Vec<u8>) -> Result<Vec<u8>> {
         match status {
             200 | 201 | 204 | 410 => Ok(bytes),
             426 => Err(VERSION),
@@ -102,7 +121,10 @@ impl HubClient {
             }
             401 | 403 => Err(DENY),
             423 => Err(Error("sync_switch_pending")),
-            _ => Err(DOWN),
+            400 => Err(INVALID),
+            404 => Err(Error("not_found")),
+            413 => Err(LIMIT),
+            _ => Err(Error("unexpected_response")),
         }
     }
     pub(in crate::workspace) fn handshake(
@@ -205,7 +227,7 @@ impl HubClient {
         )
         .map_err(|_| DOWN)?;
         let mut stream = rustls::StreamOwned::new(connection, socket);
-        let object = target.starts_with("/api/sync/blobs/");
+        let object = blob_path(target);
         let maximum = if object { MAX_OBJECT } else { MAX_PULL };
         let method = if object && body.is_some() {
             "PUT"
@@ -330,7 +352,7 @@ impl HubClient {
                         let check = self.request(
                             "/api/sync/blobs/missing",
                             bearer,
-                            Some(&encode(&json!({"blobs":[blob]}))?),
+                            Some(&missing_query(epoch, blob)?),
                         )?;
                         if !check["missing"].as_array().ok_or(INVALID)?.is_empty() {
                             let mut bytes = Vec::new();
@@ -395,5 +417,20 @@ impl HubClient {
             }
             require(root.watermark(epoch)?.2 > after, MISSING)?;
         }
+    }
+}
+#[test]
+fn blob_query_and_http_errors() {
+    assert!(!blob_path("/api/sync/blobs/missing"));
+    assert!(!blob_path("/api/sync/blobs/bad"));
+    assert!(blob_path(&format!("/api/sync/blobs/{}", digest(b"object"))));
+    for (status, error) in [
+        (400, INVALID),
+        (404, Error("not_found")),
+        (409, CONFLICT),
+        (413, LIMIT),
+        (503, Error("unexpected_response")),
+    ] {
+        assert_eq!(HubClient::decode_response(status, vec![]), Err(error));
     }
 }

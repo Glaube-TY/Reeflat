@@ -14,6 +14,15 @@ fn dual_mode_health_and_drain() -> Result<()> {
     )?;
     std::fs::create_dir(path.join("web"))?;
     std::fs::write(path.join("web/index.html"), "workbench")?;
+    let pair = rcgen::generate_simple_self_signed(vec!["test.invalid".into()])?;
+    let certificate = path.join("leaf.pem");
+    std::fs::write(
+        &certificate,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pair.cert.der())
+        ),
+    )?;
     for mode in ["--workbench", "--hub"] {
         let service = Probe::bind("127.0.0.1:0")?;
         let health = Probe::bind("127.0.0.1:0")?;
@@ -41,6 +50,13 @@ fn dual_mode_health_and_drain() -> Result<()> {
             child.env("REEFLAT_SPACE", path.join("workspace"));
         }
         drop((health, service));
+        child
+            .env_remove("REEFLAT_TLS_CERT")
+            .env("TEST_MISSING_CERT", "1");
+        assert!(child.status()?.success());
+        child
+            .env_remove("TEST_MISSING_CERT")
+            .env("REEFLAT_TLS_CERT", &certificate);
         assert!(child.status()?.success());
         assert!(
             path.join(if mode == "--workbench" {
@@ -61,6 +77,13 @@ fn isolated_service() -> Result<()> {
     };
     let workbench = mode == "--workbench";
     let runtime = tokio::runtime::Runtime::new()?;
+    if env::var_os("TEST_MISSING_CERT").is_some() {
+        let error = runtime
+            .block_on(serve(vec![mode, "--create".into()]))
+            .unwrap_err();
+        assert!(error.is::<env::VarError>());
+        return Ok(());
+    }
     let job = runtime.spawn(async move {
         serve(vec![mode, "--create".into()])
             .await
@@ -87,7 +110,15 @@ fn isolated_service() -> Result<()> {
         stream.read_to_string(&mut response)?;
         Ok(response)
     };
-    assert_eq!(request("/")?.contains("workbench"), workbench);
+    let entry = request("/")?;
+    assert_eq!(entry.contains("workbench"), workbench);
+    if workbench {
+        assert!(
+            entry
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
+    }
     assert!(request("/api/catalog")?.starts_with(if workbench {
         "HTTP/1.1 401"
     } else {

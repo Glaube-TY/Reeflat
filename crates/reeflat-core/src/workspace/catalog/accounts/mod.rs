@@ -291,23 +291,22 @@ struct Flow<'a> {
     state: &'a mut State,
     stored: Stored,
 }
+fn decode_session(mut raw: Value) -> AccountResult<Value> {
+    if raw.is_null() {
+        return Ok(raw);
+    }
+    let profile = raw["account"].as_object_mut().ok_or(PROTOCOL)?;
+    let id = profile.remove("id").ok_or(PROTOCOL)?;
+    let email = profile.remove("email").ok_or(PROTOCOL)?;
+    profile.insert("accountId".into(), id);
+    profile.insert("emailLabel".into(), email);
+    session(raw, None)
+}
 impl Client {
     fn session(&self) -> AccountResult<Stored> {
-        let mut s = self.vault.load(SESSION, "").map_err(|_| OFFLINE)?;
-        if !s.value.is_null() {
-            validate(s.value["account"].is_object())?;
-            let mut profile = s.value["account"].take();
-            let id = profile["id"].take();
-            let email = profile["email"].take();
-            let map = profile.as_object_mut().ok_or(PROTOCOL)?;
-            map.remove("id");
-            map.remove("email");
-            profile["accountId"] = id;
-            profile["emailLabel"] = email;
-            s.value["account"] = profile;
-            s.value = session(s.value, None)?;
-        }
-        Ok(s)
+        let mut stored = self.vault.load(SESSION, "").map_err(|_| OFFLINE)?;
+        stored.value = decode_session(stored.value)?;
+        Ok(stored)
     }
 }
 impl Flow<'_> {
@@ -607,7 +606,8 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     drop(s);
     let vault = Vault::new(root, options)?;
     let session = vault.load(SESSION, "")?;
-    if session.value.is_null() || session.value["account"]["id"] != binding["accountId"] {
+    let decoded = decode_session(session.value.clone()).map_err(|_| DENIED)?;
+    if decoded.is_null() || decoded["account"]["accountId"] != binding["accountId"] {
         fs::remove_file(journal)?;
         return Ok(());
     }

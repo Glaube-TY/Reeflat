@@ -370,7 +370,13 @@ fn store_entity(db: &Connection, v: &Value) -> Result<()> {
     )?;
     Ok(())
 }
-fn project_unit(db: &Connection, unit: &Unit) -> Result<(Committed, Value)> {
+fn project_unit(
+    db: &Connection,
+    path: &Path,
+    unit: &Unit,
+    committed: Option<&Committed>,
+) -> Result<(Committed, Value)> {
+    let mobile = managed::mobile::candidate(db, path, unit)?;
     let mut conflict = validate_dependencies(db, unit)?;
     if let Some(choice) = &unit.file_resolution {
         require(!conflict, CONFLICT)?;
@@ -382,12 +388,16 @@ fn project_unit(db: &Connection, unit: &Unit) -> Result<(Committed, Value)> {
     for c in &unit.changes {
         let mut v = read_entity(db, &c.domain, &c.kind, &c.entity_id)?;
         let prior: Sequence = serde_json::from_value(v["revision"].clone())?;
-        let divergent = v["deleted"] == true && c.op != "restore"
-            || conflict
-                && c.fields
-                    .iter()
-                    .any(|(name, field)| v["fields"][name]["clock"] != json!(field.base))
-            || c.base_revision.is_some_and(|n| n != prior) && c.op != "upsert";
+        let divergent = if let Some(projection) = &mobile {
+            projection.conflict && c.kind == "managed-file"
+        } else {
+            v["deleted"] == true && c.op != "restore"
+                || conflict
+                    && c.fields
+                        .iter()
+                        .any(|(name, field)| v["fields"][name]["clock"] != json!(field.base))
+                || c.base_revision.is_some_and(|n| n != prior) && c.op != "upsert"
+        };
         let mut clocks = json!({});
         if divergent {
             conflict = true;
@@ -403,7 +413,7 @@ fn project_unit(db: &Connection, unit: &Unit) -> Result<(Committed, Value)> {
             ids.push(branch);
         } else {
             if !conflict
-                && (unit.file_resolution.is_some() || c.kind != "managed-file")
+                && (unit.file_resolution.is_some() || c.kind != "managed-file" || mobile.is_some())
                 && c.base_revision == Some(prior)
                 && !c.fields.is_empty()
                 && unit.transaction.dependencies.iter().any(|d| {
@@ -451,14 +461,28 @@ fn project_unit(db: &Connection, unit: &Unit) -> Result<(Committed, Value)> {
         changes.push(v)
     }
     graph(db, unit, !ids.is_empty())?;
+    let projected = Committed {
+        original: unit.clone(),
+        kind: unit.kind.clone(),
+        rule: unit.rule.clone(),
+        changes,
+    };
+    if let Some(expected) = committed {
+        require(encode(&projected)? == encode(expected)?, INTEGRITY)?;
+    }
+    let state = if let Some(projection) = mobile {
+        projection.apply(db, path, unit)?
+    } else {
+        managed::materialize(db, path, unit, false)?;
+        if ids.is_empty() {
+            "accepted"
+        } else {
+            "conflict"
+        }
+    };
     Ok((
-        Committed {
-            original: unit.clone(),
-            kind: unit.kind.clone(),
-            rule: unit.rule.clone(),
-            changes,
-        },
-        json!({"state":if ids.is_empty(){"accepted"}else{"conflict"},"entities":versions,"conflictIds":ids}),
+        projected,
+        json!({"state":state,"entities":versions,"conflictIds":ids}),
     ))
 }
 impl Root {
@@ -495,9 +519,14 @@ impl Root {
     }
 }
 impl Stores {
-    pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {
+    fn publication_binding(&self) -> Result<Option<Value>> {
         let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
-        let binding: Value = serde_json::from_str(&raw)?;
+        Ok(Some(serde_json::from_str(&raw)?))
+    }
+    pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {
+        let Some(binding) = self.publication_binding()? else {
+            return Ok(None);
+        };
         let epoch = text(&binding, "epoch");
         self.check_sync_write(epoch)?;
         let generation = if binding["role"] == "hub" {
@@ -707,9 +736,7 @@ fn replay(
         for blob in u.changes.iter().flat_map(|c| &c.blobs) {
             verify_object(path, blob)?
         }
-        let (expected, _) = project_unit(db, u)?;
-        require(encode(&expected)? == encode(unit)?, INTEGRITY)?;
-        managed::materialize(db, path, u)?;
+        project_unit(db, path, u, Some(unit))?;
         for c in &u.changes {
             events.push(json!({"type":"entity.changed","domain":c.domain,"entityId":c.entity_id}))
         }

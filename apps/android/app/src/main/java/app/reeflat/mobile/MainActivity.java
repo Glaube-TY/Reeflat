@@ -27,7 +27,7 @@ public final class MainActivity extends Activity {
     private ReeflatUpdates updates;
     private volatile boolean preparing;
     private volatile boolean foreground;
-    private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
+    private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, String joinSpace, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
     private static native void close(String path);
     private static native String exchange(String path, String request);
     private static native String importDocument(int descriptor);
@@ -43,6 +43,10 @@ public final class MainActivity extends Activity {
     private void guard(boolean enabled) {
         if (guarded == enabled) return;
         guarded = enabled;
+        if (!enabled) {
+            androidx.core.view.WindowCompat.getInsetsController(getWindow(), view)
+                .hide(androidx.core.view.WindowInsetsCompat.Type.ime());
+        }
         if (removeBack != null) {
             removeBack.run();
             removeBack = null;
@@ -316,11 +320,20 @@ public final class MainActivity extends Activity {
     }
 
     private void acquire(){
-        String path = new File(getFilesDir(), "reeflat-root").getAbsolutePath();
-
         lease = hosts.acquire(() -> {
+            File files = getFilesDir();
+            File app = files.getParentFile();
+            File storage = new File(app.getParentFile().getCanonicalFile(), app.getName());
+            String path = new File(new File(storage, files.getName()), "reeflat-root").getAbsolutePath();
             AndroidSecrets secrets = new AndroidSecrets(path);
-            if (!open(path, secrets, secrets.initialize, notifications, new AndroidNetworkProxy(getApplicationContext()))) throw new IOException("workspace_open_failed");
+            File pending = new File(files, "join-space");
+            String joinSpace = "";
+            if (secrets.initialize && pending.isFile()) {
+                if (pending.length() < 36 || pending.length() > 38) throw new IOException("invalid_space_id");
+                joinSpace = new String(java.nio.file.Files.readAllBytes(pending.toPath()), java.nio.charset.StandardCharsets.US_ASCII).trim();
+            }
+            if (!open(path, secrets, secrets.initialize, joinSpace, notifications, new AndroidNetworkProxy(getApplicationContext()))) throw new IOException("workspace_open_failed");
+            if (!joinSpace.isEmpty()) java.nio.file.Files.deleteIfExists(pending.toPath());
             ReeflatAlarmScheduler.rearm(getApplicationContext());
             return path;
         }, MainActivity::close);

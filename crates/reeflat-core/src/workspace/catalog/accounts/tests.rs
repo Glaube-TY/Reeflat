@@ -428,6 +428,42 @@ fn broker_account_lifecycle() -> Result<()> {
     Ok(())
 }
 #[test]
+fn sync_join_rejects_changed_account() -> Result<()> {
+    let (parent, proof, original) = create()?;
+    drop(original);
+    let path = parent.path().join("joining");
+    let old = id()?;
+    let blank = Root::open(
+        &path,
+        Intent::Join {
+            space: &old,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let before = blank.generation();
+    let service = Arc::new(Service::default());
+    let settings = parent.path().join("settings");
+    let host = start(blank, &settings, service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    service.ok("devices", json!({"bound":true}));
+    host.adopt_empty(&Context::default(), &id()?, json!({"role":"client","address":"https://example.org","serverKey":digest(b"pin"),"epoch":id()?,"accountId":SPACE}))?;
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    let stored = vault.load(SESSION, "")?;
+    let mut changed = stored.value.clone();
+    changed["account"]["id"] = json!(id()?);
+    vault.save(SESSION, "", &stored, changed, None)?;
+    host.close();
+    drop(host);
+    let reopened = Root::open(&path, Intent::Resume { expected: &old }, proof)?;
+    let host = start(reopened, &settings, service)?;
+    assert_eq!(host.root.generation(), before);
+    assert!(host.setting("sync-v1-binding")?.is_none());
+    assert!(!present(&path.join(JOURNAL))?);
+    Ok(())
+}
+#[test]
 fn sync_empty_join_reopen() -> Result<()> {
     let (parent, proof, root) = create()?;
     drop(root);
@@ -451,6 +487,7 @@ fn sync_empty_join_reopen() -> Result<()> {
     let binding = json!({"role":"client","address":"https://example.org","serverKey":digest(b"pin"),"epoch":id()?,"accountId":SPACE});
     service.ok("devices", json!({"bound":true}));
     h.adopt_empty(&Context::default(), &next, binding.clone())?;
+    let pending = read(&path.join(JOURNAL), 16384)?;
     let old_device = h.device.clone();
     h.close();
     drop(h);
@@ -461,6 +498,20 @@ fn sync_empty_join_reopen() -> Result<()> {
     assert_eq!(h.setting("sidebar-widths")?.unwrap()["left"], 210);
     assert_eq!(h.sync_access().unwrap().account_id, SPACE);
     assert_eq!(h.setting("sync-v1-binding")?, Some(binding.clone()));
+    let joined = h.root.generation();
+    assert_eq!(joined.join_receipt, digest(&pending));
+    let vault = &h.accounts.client.as_ref().unwrap().vault;
+    let stored = vault.load(SESSION, "")?;
+    assert_eq!(stored.value["account"]["id"], SPACE);
+    assert!(stored.value["account"].get("accountId").is_none());
+    h.close();
+    drop(h);
+    write_new(&path.join(JOURNAL), &pending)?;
+    let reopened = Root::open(&path, Intent::Resume { expected: &next }, proof.clone())?;
+    let h = start(reopened, &settings, service.clone())?;
+    assert_eq!(h.root.generation(), joined);
+    assert!(!present(&path.join(JOURNAL))?);
+    assert_eq!(h.sync_access().unwrap().account_id, SPACE);
     service.ok("devices", json!({"bound":true}));
     h.adopt_empty(&Context::default(), &old, binding)?;
     h.root.inner.lock().unwrap().db[3].execute(

@@ -397,24 +397,13 @@ fn move_verified(pin: &Pin, from: &Path, to: &Path, expected: &str) -> Result<()
         )?;
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let existing = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| ARG)?;
-        let destination = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| ARG)?;
-        require(
-            unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    existing.as_ptr(),
-                    libc::AT_FDCWD,
-                    destination.as_ptr(),
-                    1,
-                )
-            } == 0,
-            UNKNOWN,
-        )?;
-    }
+    crate::workspace::rename_noreplace(from, to).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            ARG
+        } else {
+            UNKNOWN
+        }
+    })?;
     #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         fs::hard_link(from, to).map_err(|_| UNKNOWN)?;

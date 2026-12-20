@@ -44,7 +44,7 @@ function StartupScreen() {
     finally{checking=false;}
     if(active)await refreshTheme();
   }
-  const unread=signal(0);
+  const unread=signal(0),homeRefresh=signal(0);
   const packages=signal<ThemePackage[]>([]);
   const appearance=attachAppearance({
     source:()=>seed().systemLanguage??"system",
@@ -89,6 +89,7 @@ function StartupScreen() {
     return reply.result;
   }
   async function readPending() {
+    if(!initial&&seed().mobile&&lifecycle()==="active")homeRefresh.set(homeRefresh()+1);
     void updates().catch(()=>{});
     try {
       const page = await invoke("list",{feed:"pending",limit:10});
@@ -142,7 +143,7 @@ function StartupScreen() {
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
-    session()?seed().mobile?<MobileWorkbench appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    session()?seed().mobile?<MobileWorkbench refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
     <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>

@@ -21,6 +21,7 @@ pub struct SyncHub {
     issuer: String,
     keys: KeyHistory,
     pub(super) signing: SigningKey,
+    server_key: String,
     secret: hmac::Key,
     nonces: Mutex<BTreeMap<String, i64>>,
     pub(super) writer: Mutex<[GroupControl; 2]>,
@@ -64,6 +65,19 @@ impl SyncHub {
         issuer: String,
         keys: KeyHistory,
     ) -> Result<Self> {
+        root.prepare_sync_identity()?;
+        let key = server_fingerprint(root.signing_identity()?.verifying_key().as_bytes());
+        Self::with_server_key(root, epoch, account, issuer, keys, key)
+    }
+    pub fn with_server_key(
+        root: Arc<Root>,
+        epoch: String,
+        account: String,
+        issuer: String,
+        keys: KeyHistory,
+        server_key: String,
+    ) -> Result<Self> {
+        require(hash_valid(&server_key), INVALID)?;
         require(
             is_id(&epoch) && !account.is_empty() && !issuer.is_empty(),
             INVALID,
@@ -87,6 +101,7 @@ impl SyncHub {
             issuer,
             keys,
             signing,
+            server_key,
             secret: hmac::Key::new(hmac::HMAC_SHA256, &secret),
             nonces: Mutex::default(),
             writer: Mutex::default(),
@@ -94,7 +109,7 @@ impl SyncHub {
         })
     }
     pub fn server_key(&self) -> String {
-        server_fingerprint(self.signing.verifying_key().as_bytes())
+        self.server_key.clone()
     }
     pub fn approve(&self, device: &str, key: &str) -> Result<String> {
         let _order = self.writer.lock().unwrap();
@@ -586,8 +601,7 @@ fn commit(
                 MISSING,
             )?
         }
-        let (unit, result) = project_unit(db, u)?;
-        managed::materialize(db, path, u)?;
+        let (unit, result) = project_unit(db, path, u, None)?;
         results.push(result);
         units.push(unit)
     }
@@ -624,6 +638,18 @@ fn answer(status: u16, v: Value) -> Result<Response> {
         media: "application/json",
         body: encode(&v)?,
     })
+}
+impl Root {
+    pub fn check_hosted_pin(&self, pin: &str) -> Result<()> {
+        require(hash_valid(pin), INVALID)?;
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        let binding = s.sync_binding()?;
+        require(
+            binding.is_null() || binding["role"] == "hub" && binding["serverKey"] == pin,
+            CONFLICT,
+        )
+    }
 }
 pub fn server_fingerprint(key: &[u8]) -> String {
     digest(

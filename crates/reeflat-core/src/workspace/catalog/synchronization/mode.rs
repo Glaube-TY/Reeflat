@@ -125,8 +125,13 @@ impl Host {
                     old.as_ref().is_none_or(|plan| plan["stage"] == ""),
                     Error("sync_switch_pending"),
                 )?;
-                let plan =
+                let mut plan =
                     json!({"id":id()?,"target":target,"stage":"","review":r,"expires":now()+600});
+                if target == "hub"
+                    && let Some(pin) = self.hosted_pin.get()
+                {
+                    plan["serverKey"] = json!(pin);
+                }
                 self.save(SWITCH, old.as_ref(), &plan)?;
                 r["planId"] = plan["id"].clone();
                 r["target"] = plan["target"].clone()
@@ -146,6 +151,10 @@ impl Host {
             Some(self.sync_access().map_err(|_| DENIED)?)
         };
         let public = if target == "hub" {
+            require(
+                plan["serverKey"].as_str() == self.hosted_pin.get().map(String::as_str),
+                CONFLICT,
+            )?;
             self.root.prepare_sync_identity()?
         } else {
             String::new()
@@ -238,7 +247,11 @@ impl Host {
         }
         let db = s.db[0].transaction()?;
         let binding = if target == "hub" {
-            let binding = json!({"role":"hub","epoch":epoch,"serverKey":sync::server_fingerprint(&B64.decode(&public).map_err(|_|BAD)?),"issuer":reeflat_contract::account::ISSUER,"accountId":account.ok_or(DENIED)?.account_id});
+            let pin = match self.hosted_pin.get() {
+                Some(pin) => pin.clone(),
+                None => sync::server_fingerprint(&B64.decode(&public).map_err(|_| BAD)?),
+            };
+            let binding = json!({"role":"hub","epoch":epoch,"serverKey":pin,"issuer":reeflat_contract::account::ISSUER,"accountId":account.ok_or(DENIED)?.account_id});
             put(
                 &db,
                 &format!("sync-v1-members:{epoch}"),

@@ -635,6 +635,24 @@ impl Session<'_> {
     }
 }
 impl Session<'_> {
+    fn reconcile_mobile_projection(&self, s: &Stores, current: &Control) -> Result<()> {
+        let Some((descriptor,hash))=s.db[3].query_row("SELECT descriptor,descriptor_hash FROM plugin_file_projections WHERE module_key='platform' AND file_id=? AND phase='ready'",[&current.file],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(())};
+        require(digest(&descriptor) == hash, BAD)?;
+        let saved: Value = serde_json::from_str(&descriptor)?;
+        let baseline = &saved["baseline"];
+        require(saved["location"] == current.relative_path, BAD)?;
+        if baseline["versionId"] == current.version {
+            return Ok(());
+        }
+        let revision = baseline["expectedRevision"]
+            .as_i64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(BAD)?;
+        require(revision < current.revision(), CONFLICT)?;
+        let previous = self.file_version(s, &current.file, Some(revision))?;
+        require(previous.value() == *baseline, BAD)?;
+        self.materialize(s, current, Some(&previous), &current.bytes(s)?, false)
+    }
     pub(in crate::workspace) fn shared_setting(
         &self,
         key: &str,
@@ -663,7 +681,12 @@ impl Session<'_> {
                 v.get("value").is_some() && valid_digest(string(&v, "priorState")),
                 BAD,
             )?;
-            Ok(json!({"value":v["value"],"state":state(&c.version)}))
+            let basis = if key == "mobile-home" {
+                s.mobile_basis(&c.file, &c.version)?
+            } else {
+                None
+            };
+            Ok(json!({"value":v["value"],"state":basis.unwrap_or_else(||state(&c.version))}))
         };
         let file:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path=? AND deleted_at IS NULL",[&name],|r|r.get(0)).optional()?;
         let prior = file
@@ -681,13 +704,22 @@ impl Session<'_> {
             return snapshot(&c);
         }
         require(
-            expected == state(prior.as_ref().map_or("", |c| &c.version)),
+            expected
+                == current.as_ref().map_or_else(
+                    || state(""),
+                    |snapshot| snapshot["state"].as_str().unwrap_or_default().to_owned(),
+                ),
             CONFLICT,
         )?;
         if let Some(previous) = current
             && previous["value"] == *value
         {
             return Ok(previous);
+        }
+        if key == "mobile-home"
+            && let Some(current) = &prior
+        {
+            self.reconcile_mobile_projection(&s, current)?;
         }
         let mut c=self.new_control(&s,&json!({"requestId":request,"fileId":file.unwrap_or(id()?),"expectedRevision":prior.as_ref().map_or(0,Control::revision),"fileExtension":"json","path":name,"totalBytes":bytes.len()}))?;
         c.content_hash = digest(&bytes);

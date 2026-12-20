@@ -35,4 +35,5 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 libc = "0.2"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tempfile.workspace = true

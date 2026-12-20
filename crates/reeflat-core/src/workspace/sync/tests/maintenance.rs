@@ -14,12 +14,13 @@ impl Pair {
         let root = Arc::new(root);
         let epoch = id()?;
         let account = id()?;
-        let hub = SyncHub::new(
+        let hub = SyncHub::with_server_key(
             root.clone(),
             epoch.clone(),
             account.clone(),
             ISSUER.into(),
             keys(),
+            hosted_test_pin()?,
         )?;
         let client = Arc::new(Root::open(
             &dir.path().join("peer"),

@@ -168,7 +168,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         return reject(403);
     }
     let sync = path.starts_with("/api/sync/");
-    if sync && (!cfg.hub_enabled || cfg.hub.is_none())
+    if sync && (!cfg.hub_enabled || cfg.hub.is_none() && cfg.host.is_none())
         || !sync && (!cfg.api_enabled || cfg.host.is_none())
     {
         return reject(404);
@@ -302,11 +302,17 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         Err(_) => return reject(408),
     };
     if sync {
-        let hub = cfg.hub.clone().unwrap();
+        let host = cfg.host.clone();
+        let standalone = cfg.hub.clone();
         let auth = field("authorization").to_owned();
         let method = parts.method;
         let uri = parts.uri;
         return tokio::task::spawn_blocking(move || {
+            let hub = match host {
+                Some(host) => host.authority().ok().flatten(),
+                None => standalone,
+            };
+            let Some(hub) = hub else { return reject(401) };
             let response = hub.serve(
                 method.as_str(),
                 uri.path_and_query().unwrap().as_str(),
