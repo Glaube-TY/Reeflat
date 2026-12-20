@@ -1,15 +1,21 @@
 import { cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
-import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore,type AppearanceSeed} from "./native-appearance";
+import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore} from "./native-appearance";
 import {listThemes} from "./theme-resources";
 import type {ThemePackage} from "./appearance";
+import {Desktop} from "./Desktop";
+import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
+import {Button} from "./ShellControls";
+import {readWorkbench,readPlugins,type Workbench,type Plugin} from "./workbench";
 
 type Reminder = {jobId:string, status:string, fireAt:number, payload:{title:{zh:string,en:string}}};
 
 function StartupScreen() {
   const state = signal("");
-  const seed=signal<AppearanceSeed>({safe:true});
+  const seed=signal<HostSeed>({safe:true});
+  const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
+  const unread=signal(0);
   const packages=signal<ThemePackage[]>([]);
   const appearance=attachAppearance({
     source:()=>seed().systemLanguage??"system",
@@ -38,6 +44,7 @@ function StartupScreen() {
       const page = await invoke("list",{feed:"pending",limit:10});
       const pending = page.items as Reminder[];
       if (!active) return;
+      unread.set(page.unreadCount);
       for(const [jobId,toast] of notices)if(!pending.some(item=>item.jobId===jobId)){feedback.close(toast);notices.delete(jobId);}
       for (const item of pending) {
         if (!active || seen.has(item.jobId) || item.status==="dispatching") continue;
@@ -56,25 +63,39 @@ function StartupScreen() {
       if (active) refresh=setTimeout(readPending,3000);
     }
   }
-  const packet = JSON.stringify({format:1,id:"startup",operationId:"system.status",input:{}});
-  host.call<string>("command", packet).then(reply => {
-    const receipt = JSON.parse(reply);
-    if (!receipt.ok) state.set(receipt.code);
-    else host.call<unknown>("ready",true).then(value=>{
+  async function start(){
+    state.set("");
+    try{
+      const value=await host.call<unknown>("ready",true);
       if(!active)return;
-      if(value==="zh"||value==="en")seed.set({language:value,safe:true});
-      else if(typeof value==="string"){
-       const next=JSON.parse(value) as ReturnType<typeof seed>;
-       seed.set(next);
-       if(next.safe===false)void listThemes().then(rows=>{if(active)packages.set(rows);}).catch(()=>{});
+      const next:HostSeed=value==="zh"||value==="en"?{language:value,safe:true}:typeof value==="string"?JSON.parse(value):{safe:true};
+      seed.set(next);
+      if(next.picker)return;
+      const packet=JSON.stringify({format:1,id:"startup",operationId:"system.status",input:{}});
+      const receipt=JSON.parse(await host.call<string>("command",packet));
+      if(!receipt.ok)throw Error(receipt.code);
+      if(next.safe===false)void listThemes().then(rows=>{if(active)packages.set(rows);}).catch(()=>{});
+      if(next.desktop||next.browser){
+        const current=await readWorkbench(),plugins=await readPlugins();
+        if(active)session.set({current,plugins});
       }
-      void readPending();
-    });
-  }).catch(() => state.set("capability_unavailable"));
-  return <View class="flex-1 items-center justify-center" style={{ backgroundColor:tokens().canvas, padding:24, gap:16 }}>
-    <Text class="font-semibold" style={{ color:tokens().text, fontSize:parseFloat(tokens()["type-size-title"]),fontFamily:tokens()["type-font-family"] }}>Reeflat</Text>
-    {state() !== "" && <Text style={{color:tokens().danger}}>{state()}</Text>}
-    <LayerHost/><FeedbackHost locale={language()}/>
+      if(active)void readPending();
+    }catch(reason){
+      if(!active)return;
+      state.set(reason instanceof Error?reason.message:"capability_unavailable");
+      if(seed().desktop||seed().browser)serviceRecovery(language(),start,!!seed().desktop);
+    }
+  }
+  void start();
+  return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
+    {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
+    session()?<Desktop seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
+    <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
+      <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>
+      {!!state()&&<><Text role="alert" style={{color:tokens().danger}}>{state()}</Text><Button label={language()==="zh"?"重试":"Retry"} variant="primary" press={start}/></>}
+    </View></>}
+    <LayerHost/><FeedbackHost locale={language()} titlebar={seed().desktop?34:0}/>
   </View>;
 }
 mount(StartupScreen);

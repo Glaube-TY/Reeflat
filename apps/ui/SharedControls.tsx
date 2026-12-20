@@ -91,5 +91,5 @@ export function SidebarSeparator(props:{name:string;width:number;container:numbe
   const next=limits().key(props.width,event.key,event.modifiers.shift);if(next!==undefined){props.onResize(next);props.onCommit(next);}
  }} onTouchStart={event=>{drag={width:props.width,x:event.pageX,id:event.identifier};}} onTouchMove={event=>{if(drag&&event.identifier===drag.id)props.onResize(limits().drag(drag.width,event.pageX-drag.x));}}
  onTouchEnd={event=>{if(!drag||event.identifier!==drag.id)return;const width=limits().drag(drag.width,event.pageX-drag.x);drag=undefined;props.onCommit(width);}}
- onTouchCancel={()=>{if(drag){props.onResize(drag.width);drag=undefined;}}} style={{width:6,alignSelf:"stretch"}}/>;
+ onTouchCancel={()=>{if(drag){props.onResize(drag.width);drag=undefined;}}} style={{width:8,alignSelf:"stretch"}}/>;
 }

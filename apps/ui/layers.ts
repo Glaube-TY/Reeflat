@@ -2,7 +2,7 @@ export interface Point { x: number; y: number }
 export interface Extent { width: number; height: number }
 export interface Anchor extends Point, Extent {}
 export type LayerKind = "modal" | "nonmodal" | "drawer" | "menu" | "submenu" | "popover" | "confirm";
-export type Placement = "center" | "bottom" | "anchor" | "anchor-side" | "cursor";
+export type Placement = "center" | "bottom" | "anchor" | "anchor-side" | "cursor" | "sidebar" | "palette";
 export type DismissReason = "outside" | "escape" | "programmatic";
 
 export function placeLayer(placement: Placement, viewport: Extent, content: Extent, titlebar: number, anchor?: Anchor, cursor?: Point, offset: Point = { x: 0, y: 0 }) {
@@ -11,7 +11,9 @@ export function placeLayer(placement: Placement, viewport: Extent, content: Exte
   const top = titlebar + pad, bottom = height - pad;
   let x = (width - content.width) / 2, y = placement === "bottom" ? height - content.height : top + (bottom - top - content.height) / 2;
   let availableHeight = Math.max(0, bottom - top);
-  if (placement === "anchor-side" && cursor) {
+  if (placement === "sidebar") { x=8; y=(height-content.height)/2; }
+  else if (placement === "palette") {y=titlebar+56;}
+  else if (placement === "anchor-side" && cursor) {
     if (cursor.x + pad + content.width <= width - pad) { x = cursor.x + pad; y = cursor.y; }
     else if (cursor.x - pad - content.width >= pad) { x = cursor.x - pad - content.width; y = cursor.y; }
     else {

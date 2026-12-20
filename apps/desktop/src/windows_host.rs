@@ -25,6 +25,7 @@ use windows::{
 
 const APP_CLASS: windows::core::PCWSTR = w!("ReeflatWorkbench");
 const TRAY_EVENT: u32 = WM_APP + 1;
+const DRAG_TITLE: u32 = WM_APP + 36;
 
 struct Tray(NOTIFYICONDATAW);
 static CLICK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -127,6 +128,20 @@ unsafe extern "system" fn window(
     let main = parent.0 as usize == PRIMARY.load(Ordering::Acquire);
     unsafe {
         match message {
+            DRAG_TITLE if main => {
+                let mut cursor = windows::Win32::Foundation::POINT::default();
+                if GetCursorPos(&mut cursor).is_ok()
+                    && windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0
+                {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    return DefWindowProcW(
+                        parent,
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION as usize),
+                        LPARAM(((cursor.y as u16 as u32) << 16 | cursor.x as u16 as u32) as isize),
+                    );
+                }
+            }
             TRAY_EVENT if lparam.0 as u32 == windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
                 notify(OPEN_REMINDER)
             }
@@ -203,7 +218,12 @@ fn create_workbench() -> windows::core::Result<HWND> {
             Default::default(),
             APP_CLASS,
             w!("Reeflat"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            WS_POPUP
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_SYSMENU
+                | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             920,
@@ -328,6 +348,8 @@ impl Window {
                 action.into(),
             )]));
             let queue = self.requests.clone();
+            let parent = self.parent.0 as usize;
+            channel.handle("window.control", move |call| window_control(parent, call));
             channel.handle("command", move |call| enqueue(&queue, call));
             let edition = self.edition;
             let logs = self.logs.clone();
@@ -494,6 +516,50 @@ fn tray_menu(parent: HWND) -> windows::core::Result<()> {
         result
     }
 }
+fn window_control(parent: usize, call: HostCall) {
+    unsafe {
+        let hwnd = HWND(parent as *mut _);
+        let maximized = IsZoomed(hwnd).as_bool();
+        let command = match call.data().as_str() {
+            Some("state") => 0,
+            Some("minimize") => SC_MINIMIZE,
+            Some("toggle-maximize") => {
+                if maximized {
+                    SC_RESTORE
+                } else {
+                    SC_MAXIMIZE
+                }
+            }
+            Some("close") => SC_CLOSE,
+            Some("drag") => {
+                if PostMessageW(Some(hwnd), DRAG_TITLE, WPARAM(0), LPARAM(0)).is_err() {
+                    return call.reject("capability_unavailable");
+                }
+                0
+            }
+            _ => return call.reject("invalid_argument"),
+        };
+        if command != 0
+            && PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            )
+            .is_err()
+        {
+            return call.reject("capability_unavailable");
+        }
+        let mut rect = RECT::default();
+        let fullscreen = !maximized
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.left == 0
+            && rect.top == 0
+            && rect.right == GetSystemMetrics(SM_CXSCREEN)
+            && rect.bottom == GetSystemMetrics(SM_CYSCREEN);
+        call.resolve(serde_json::json!({"maximized":maximized,"fullscreen":fullscreen,"focused":GetForegroundWindow()==hwnd}).to_string().into());
+    }
+}
 fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
     if !path.is_absolute() || path.join("manifest.json").try_exists()? {
         return Err(Error("incompatible_root"));
@@ -510,6 +576,150 @@ fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
     Ok(())
 }
 
+fn pick_space(
+    profile: &std::path::Path,
+    selected: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?;
+    }
+    std::fs::create_dir_all(profile)?;
+    let index = WorkspaceIndex::open(profile).map_err(|e| e.0)?;
+    let settings = reeflat_core::workspace::ApplicationSettings::open(profile).map_err(|e| e.0)?;
+    let recent = index
+        .list()
+        .map_err(|e| e.0)?
+        .into_iter()
+        .filter(|location| !location.recovery)
+        .map(|location| location.path)
+        .collect::<Vec<_>>();
+    let mut pending = selected
+        .filter(|p| {
+            p.is_absolute()
+                && p.is_dir()
+                && p.read_dir()
+                    .is_ok_and(|mut entries| entries.next().is_none())
+        })
+        .map(|p| p.to_path_buf());
+    let first = serde_json::json!({"picker":recent,"pending":pending,"desktop":true,"safe":true,"mode":settings.appearance_mode(None).map_err(|e|e.0)?,"language":settings.language(None).map_err(|e|e.0)?,"spaceName":selected.and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy(),"systemLanguage":crate::supervisor::system_language()});
+    set_ui_sets(vec![nsh_base::registry()]);
+    let parent = create_workbench()?;
+    PRIMARY.store(parent.0 as usize, Ordering::Release);
+    let exe = std::env::current_exe()?;
+    let view = Surface(AppView::new(
+        Some(parent),
+        AppOptions {
+            app_id: "app.reeflat.workbench".into(),
+            title: "Reeflat".into(),
+            asset_base: Some(AssetBase::Directory(
+                exe.parent().ok_or("directory")?.join("assets"),
+            )),
+            data_dir: Some(profile.to_path_buf()),
+            ..Default::default()
+        },
+    )?);
+    let channel = view.0.host();
+    let hwnd = parent.0 as usize;
+    channel.handle("window.control", move |call| window_control(hwnd, call));
+    channel.handle("ready", move |call| call.resolve(first.to_string().into()));
+    let location = profile.to_path_buf();
+    channel.handle("appearance.preference", move |call| {
+        answer_appearance(&location, call)
+    });
+    let (sender, requests) = sync_channel::<HostCall>(1);
+    const SELECT: u32 = WM_APP + 35;
+    channel.handle("window.space", move |call| {
+        if let Err(TrySendError::Full(call) | TrySendError::Disconnected(call)) =
+            sender.try_send(call)
+        {
+            return call.reject("busy");
+        }
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), SELECT, WPARAM(0), LPARAM(0));
+        }
+    });
+    let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
+        .with_capabilities_json(Some(include_str!("../../ui/dist/native/capabilities.json")))?;
+    view.0.load(bundle.into());
+    unsafe {
+        let _ = ShowWindow(parent, SW_SHOW);
+        let _ = ShowWindow(view.0.hwnd(), SW_SHOW);
+        notify(RESIZE);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.hwnd == parent && message.message == RESIZE {
+                let mut rect = RECT::default();
+                GetClientRect(parent, &mut rect)?;
+                MoveWindow(view.0.hwnd(), 0, 0, rect.right, rect.bottom.max(1), true)?;
+                continue;
+            }
+            if message.hwnd == parent && message.message == SELECT {
+                let Ok(call) = requests.try_recv() else {
+                    continue;
+                };
+                let action = call.data().as_str().unwrap_or_default();
+                if let Some(entry) = action.strip_prefix("forget:") {
+                    if let Some(path) = recent.iter().find(|p| p.to_string_lossy() == entry)
+                        && index.forget(path).is_ok()
+                    {
+                        call.resolve("".into());
+                    } else {
+                        call.reject("workspace_identity_lost");
+                    }
+                    continue;
+                }
+                let choice = match action {
+                    "create" | "open" => choose_directory()?,
+                    "confirm" => pending.take(),
+                    "cancel" => {
+                        pending = None;
+                        None
+                    }
+                    _ => recent
+                        .iter()
+                        .find(|p| p.to_string_lossy() == action)
+                        .cloned(),
+                };
+                let Some(path) = choice else {
+                    call.resolve("".into());
+                    continue;
+                };
+                let empty = path.is_absolute()
+                    && path.is_dir()
+                    && path
+                        .read_dir()
+                        .is_ok_and(|mut entries| entries.next().is_none());
+                if empty && action != "confirm" {
+                    call.resolve(path.to_string_lossy().to_string().into());
+                    pending = Some(path);
+                    continue;
+                }
+                if action == "confirm" {
+                    if !empty
+                        || !matches!(index.expected_id(&path), Ok(None))
+                        || Root::open(&path, Intent::Create, Arc::new(WindowsCredentials)).is_err()
+                    {
+                        call.reject("workspace_identity_lost");
+                        continue;
+                    }
+                } else if action == "create" || admission(&path).is_err() {
+                    call.reject("incompatible_root");
+                    continue;
+                }
+                std::process::Command::new(&exe)
+                    .arg("--workspace")
+                    .arg(path)
+                    .spawn()?;
+                call.resolve("".into());
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let dev = exe
@@ -531,10 +741,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             choose = true
         }
     }
+    if choose
+        || explicit.is_none()
+            && std::env::var_os("REEFLAT_SPACE").is_none()
+            && (dev || !profile.join("workspaces.sqlite").is_file())
+    {
+        return pick_space(&profile, explicit.as_deref());
+    }
     let selected = if dev {
         explicit.or_else(|| std::env::var_os("REEFLAT_SPACE").map(PathBuf::from))
-    } else if choose {
-        choose_directory()?
     } else {
         let selected = explicit
             .or_else(|| std::env::var_os("REEFLAT_SPACE").map(PathBuf::from))
@@ -560,6 +775,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("admission directory_confirmation_required");
         return Ok(());
     };
+    if directory.is_absolute() && directory.is_dir() && directory.read_dir()?.next().is_none() {
+        return pick_space(&profile, Some(&directory));
+    }
     if let Err(reason) = admission(&directory) {
         println!("admission {} {}", reason.0, reason.workspace_code());
         return Ok(());
@@ -699,6 +917,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .appearance_seed()
         .unwrap_or_else(|_| serde_json::json!({"safe":true}));
     appearance["systemLanguage"] = serde_json::json!(crate::supervisor::system_language());
+    appearance["desktop"] = true.into();
+    appearance["spaceName"] =
+        serde_json::json!(directory.file_name().unwrap_or_default().to_string_lossy());
     let mut window = Window {
         ready: appearance,
         settings: profile.clone(),

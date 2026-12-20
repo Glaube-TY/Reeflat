@@ -1,0 +1,130 @@
+import {expect,open,test} from "nsh/test";
+import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
+import {moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
+import {placeLayer} from "./layers";
+
+test("几何拖动只预览，松手一次提交，撤销重做遇到失败仍保留原记录",async()=>{
+ const history=layoutJournal<number>(),saved:number[]=[];
+ const write=async(value:number)=>{saved.push(value);};
+ const session=dragSession<number>(next=>history.apply(0,next,write));
+ session.preview(1);session.cancel();await session.release();
+ session.preview(2);session.preview(3);
+ expect(saved).toEqual([]);
+ await session.release();await session.release();
+ expect(saved).toEqual([3]);
+ let conflict=false;
+ try{await history.replay(3,false,async()=>{throw Error("conflict");});}catch{conflict=true;}
+ expect(conflict).toBe(true);
+ await history.replay(3,false,write);await history.replay(0,true,write);
+ expect(saved).toEqual([3,0,3]);
+});
+test("八向缩放边界、磁吸阈值、等比缩放、平铺与菜单权限分流",()=>{
+ const panel=initialLayout(0,.5,.25);
+ const copy=duplicateLayout({...panel,locked:true},4);
+ expect(copy).toEqual({...panel,x:panel.x+.03,y:panel.y+.03,zIndex:5});
+ expect(placedLayout(panel,{x:1,y:-1})).toEqual({...panel,x:.5,y:0});
+ for(const direction of resizeDirections){
+  for(const distance of [-2,2]){
+   const next=resizeLayout(panel,direction,distance,distance,[],false).layout;
+   expect(next.x>=0&&next.y>=0&&next.width>=.119999&&next.height>=.119999&&next.x+next.width<=1&&next.y+next.height<=1).toBe(true);
+  }
+ }
+ const next=resizeLayout(panel,"bottomRight",.04,.01,[],false,true).layout;
+ expect(Math.abs(next.width/next.height-2)<.00001).toBe(true);
+ expect(moveLayout(panel,-.053,0).layout.x).toBe(0);
+ expect(moveLayout(panel,-.051,0).layout.x>0).toBe(true);
+ expect(tilePanels([{panelId:"p",geometry:panel}],{width:1088,height:766})?.[0].geometry).toEqual({x:0,y:0,width:1,height:1});
+ for(const source of ["sidebar","panel","canvas"] as const)expect(menuGroups(source,1)).toEqual({workbench:true,more:true});
+ expect(menuGroups("button",1)).toEqual({workbench:false,more:false});
+});
+test("组件选择器按游标读取插件，过滤不可用和非桌面组件并限制实例数",async()=>{
+ const names={zh:"组件",en:"Component"};
+ const plugin:Plugin={key:"example",name:names,installed:true,bundled:true,enabled:true,trustedBuiltin:true,registered:true,views:[
+  {key:"one",hosts:["desktopCanvas"],title:names,maxInstances:1},{key:"two",hosts:["mobilePage"],title:names}]};
+ const calls:object[]=[];
+ const result=await readPlugins(async<T,>(name:string,input:object={})=>{
+  calls.push({name,input});
+  return (calls.length===1?{items:[{...plugin,enabled:false}],nextCursor:"two"}:{items:[plugin]}) as T;
+ });
+ expect(calls).toEqual([{name:"platform.plugins.list",input:{kind:"plugin",limit:16}},{name:"platform.plugins.list",input:{kind:"plugin",limit:16,cursor:"two"}}]);
+ expect(result.length).toBe(1);expect(result[0].views.length).toBe(1);
+ expect(permits(result[0],result[0].views[0],[{moduleKey:"example",viewKey:"one",panelId:"a",workspaceId:"w"}])).toBe(false);
+});
+test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何居中",async()=>{
+ const calls:string[]=[];
+ const app=await open("./App.tsx",{width:1280,height:800,colorScheme:"light",platform:"windows",host:{handlers:{
+  ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:true,language:"zh",mode:"light"}),
+  "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  command:(packet:unknown)=>{
+   const operation=JSON.parse(String(packet)).operationId;
+   calls.push(operation);
+   const result=operation==="platform.workspaces.read"?{context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{workspaceSidebarVisible:true,panelHeadersVisible:true},panels:[{workspaceId:"w",panelId:"p",viewKey:"one",moduleKey:"sample"}]}:
+    operation==="platform.ui.sidebars.read"?{widths:{}}:operation==="platform.workspaces.layout.read"?{layout:initialLayout(0,1,1)}:{items:[],unreadCount:12};
+   return JSON.stringify({ok:true,result});
+  },
+ }}});
+ try{
+  await app.waitFor("text:sample");
+  await app.waitFor("text:9+");
+  expect(calls).toContain("platform.plugins.list");
+  expect(app.shows("id:mode")).toBe(false);
+  expect(app.shows("text:Preview")).toBe(false);
+  await app.rightClick("text:sample");
+  await app.waitFor("id:workbench-menu");
+  expect(app.viewStyle("id:layer-backdrop")?.backgroundColor??"#00000000").toBe("#00000000");
+  await app.press("text:编辑工作台界面");
+  await app.waitFor("id:清空工作台");
+  await app.rightClick("text:sample");
+  await app.waitFor("text:复制组件");
+  expect(app.shows("text:更多")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.press("id:清空工作台");
+  await app.waitFor("id:confirmation");
+  expect(app.viewStyle("id:layer-backdrop")?.backgroundColor).toBe("#0f172a47");
+  await app.waitUntil(()=>app.layout("id:confirmation")?.x===430);
+  expect(app.layout("id:confirmation")?.y).toBe(358);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:完成编辑");
+  await app.press("id:完成编辑");
+  expect(app.shows("id:confirmation")).toBe(false);
+ }finally{app.dispose();}
+ expect(placeLayer("palette",{width:1280,height:800},{width:280,height:180},34).y).toBe(90);
+});
+test("空目录须经确认，取消和确认只调用各自的宿主动作",async()=>{
+ const actions:string[]=[];
+ const app=await open("./App.tsx",{width:1280,height:800,platform:"windows",host:{handlers:{
+  ready:()=>JSON.stringify({desktop:true,picker:[],language:"zh",safe:true}),
+  "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  "window.space":(action:unknown)=>{actions.push(String(action));return action==="open"?"empty":"";},
+ }}});
+ try{
+  await app.waitFor("id:打开数据空间");
+  await app.press("id:简体中文");
+  await app.waitFor("text:English");
+  await app.keyboard.press("escape");
+  await app.press("id:打开数据空间");
+  await app.waitFor("id:取消");
+  expect(actions).toEqual(["open"]);
+  await app.press("id:取消");
+  await app.waitFor("id:打开数据空间");
+  await app.press("id:打开数据空间");
+  await app.waitFor("id:取消");
+  await app.press("id:新建数据空间");
+  await app.waitFor("id:打开数据空间");
+  expect(actions).toEqual(["open","cancel","open","confirm"]);
+ }finally{app.dispose();}
+});
+test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",async()=>{
+ const guest=await open("./TextTools.tsx",{host:{handlers:{}}});
+ try{
+  await guest.waitFor("text:Preview");
+  expect(guest.shows("id:mode")).toBe(false);
+  expect(guest.texts()).toContain("Preview");
+ }finally{guest.dispose();}
+ const proof=await open("./Proof.tsx",{width:800,height:640,host:{handlers:{ready:true}}});
+ try{
+  await proof.waitFor("id:mode");
+  expect(proof.layout("id:mode")?.width).toBe(32);
+  expect(proof.shows("text:Preview")).toBe(false);
+ }finally{proof.dispose();}
+});

@@ -59,13 +59,13 @@ export function instantFeedback(changed:()=>void, clock=Date.now, schedule=setTi
     if(entry.started!==undefined) entry.remaining=Math.max(0,entry.remaining-(clock()-entry.started));
     entry.started=undefined;
   }
-  function render() {
+  function render(notify=true) {
     entries.forEach((entry,index)=>{
       if(index>=3||entry.hover||entry.focused){pause(entry);return;}
       if(entry.started!==undefined||entry.remaining<=0)return;
       entry.started=clock();entry.alarm=schedule(()=>close(entry.id),entry.remaining);
     });
-    changed();
+    if(notify)changed();
   }
   function close(id:number) {
     const position=entries.findIndex(entry=>entry.id===id);if(position<0)return;
@@ -86,7 +86,7 @@ export function instantFeedback(changed:()=>void, clock=Date.now, schedule=setTi
     },
     close,
     pause(id:number,source:"hover"|"focused",active:boolean) {
-      const item=entries.find(entry=>entry.id===id);if(item){item[source]=active;render();}
+      const item=entries.find(entry=>entry.id===id);if(item){item[source]=active;render(false);}
     },
     visible:()=>entries.slice(0,3).map(entry=>({id:entry.id,text:entry.text,tone:entry.options.tone??"info",remaining:entry.remaining,action:entry.options.action})),
     dispose(){for(const entry of entries)pause(entry);entries.length=0;}

@@ -1,0 +1,101 @@
+import {host} from "nsh";
+import type {Geometry,PanelLayout} from "./layout";
+
+export type Locale="zh"|"en";
+export type Names=Record<Locale,string>;
+export interface Member {workspaceId:string;panelId:string;moduleKey:string;viewKey:string}
+export interface Selection {activeWorkspaceId:string|null;selectionState:string}
+export interface Preferences {id:string|null;revision:number;globalThemeKey:string;workspaceSidebarVisible:boolean;panelHeadersVisible:boolean}
+export interface Workbench extends Selection {
+ context:string;state:string;preferences:Preferences;
+ workspaces:{id:string;name:string}[];panels:Member[];
+}
+export interface Declaration {key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
+export interface Plugin {key:string;name:Names;installed:boolean;bundled:boolean;enabled:boolean;trustedBuiltin:boolean;registered:boolean;available?:boolean;views:Declaration[];maxInstances?:number|null}
+export interface Snapshot {layoutState:string;layout:PanelLayout|null}
+export interface Sidebar {widths:Record<string,number>;state:string}
+let sequence=0;
+export async function invoke<T>(operationId:string,input:object={}):Promise<T>{
+ const packet=JSON.stringify({format:1,id:"shell"+ ++sequence,operationId,input});
+ const answer=JSON.parse(await host.call<string>("command",packet));
+ if(!answer.ok)throw Error(answer.code);
+ return answer.result;
+}
+export const allocate=()=>invoke<string>("identity.allocate");
+export async function readWorkbench(){
+ const current=await invoke<Workbench>("platform.workspaces.read");
+ if(!current.activeWorkspaceId&&current.workspaces.length)current.activeWorkspaceId=current.workspaces[0].id;
+ return current;
+}
+export async function readPlugins(request=invoke){
+ let cursor="";
+ const rows:Plugin[]=[];
+ do{
+  const next=await request<{items:Plugin[];nextCursor?:string}>("platform.plugins.list",{kind:"plugin",limit:16,...(cursor?{cursor}:{})});
+  rows.push(...next.items);
+  cursor=next.nextCursor??"";
+  if(rows.length>=128&&cursor)throw Error("invalid_catalog");
+ }while(cursor);
+ return rows.filter(row=>row.installed&&row.enabled&&row.registered&&row.available!==false)
+ .map(row=>({...row,views:row.views.filter(view=>view.available!==false&&view.hosts.includes("desktopCanvas"))})).filter(row=>row.views.length);
+}
+export function permits(plugin:Plugin,view:Declaration,panels:Member[]){
+ const local=panels.filter(p=>p.moduleKey===plugin.key);
+ return (plugin.maxInstances==null||local.length<plugin.maxInstances)&&(view.maxInstances==null||local.filter(p=>p.viewKey===view.key).length<view.maxInstances);
+}
+export async function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string){
+ const fields=operation==="change"?{state:current.state,...payload}:payload;
+ const input={requestId,context:current.context,...fields};
+ const receipt={context:current.context,requestId};
+ let result:unknown;
+ try{result=await invoke("platform.workspaces."+operation,input);}
+ catch(reason){
+  const status=await invoke<{outcome:string;result:unknown}|null>("platform.workspaces.outcome",receipt).catch(()=>null);
+  if(!status||status.outcome==="unknown")throw reason;
+  if(status.outcome==="rejected"){
+   await invoke("platform.workspaces.forget",receipt).catch(()=>{});
+   throw reason;
+  }
+  result=status.result;
+ }
+ await invoke("platform.workspaces.forget",receipt).catch(()=>{});
+ return result;
+}
+export const fallbackLayout=(index:number):PanelLayout=>({x:index%2===0?.06:.52,y:.08+(Math.floor(index/2)%3)*.28,width:.42,height:.24,zIndex:index,locked:false,viewConfigJson:"{}"});
+export function initialLayout(index:number,width=.42,height=.24):PanelLayout{
+ const base=fallbackLayout(index);
+ return {...base,width,height,x:Math.min(base.x,1-width),y:Math.min(base.y,1-height)};
+}
+export function placedLayout(base:PanelLayout,point:{x:number;y:number}):PanelLayout{
+ return {...base,x:Math.min(1-base.width,Math.max(0,point.x)),y:Math.min(1-base.height,Math.max(0,point.y))};
+}
+export function duplicateLayout(box:PanelLayout,highest:number){
+ if(highest>=Number.MAX_SAFE_INTEGER)throw Error("layer_limit");
+ return placedLayout({...box,locked:false,zIndex:Math.max(0,highest)+1},{x:box.x+.03,y:box.y+.03});
+}
+export function full(box:Geometry){return box.x===0&&box.y===0&&box.width===1&&box.height===1;}
+export function menuGroups(source:"button"|"panel"|"canvas"|"sidebar",specific:number){
+ return {workbench:source!=="button",more:source!=="button"&&specific>0};
+}
+export function layoutJournal<T>(){
+ const past:T[]=[],future:T[]=[];
+ return {
+  canUndo:()=>past.length>0,canRedo:()=>future.length>0,
+  async apply(before:T,next:T,save:(value:T)=>Promise<void>){
+   await save(next);past.push(before);if(past.length>100)past.shift();future.length=0;
+  },
+  async replay(current:T,redo:boolean,save:(value:T)=>Promise<void>){
+   const from=redo?future:past,to=redo?past:future;
+   if(!from.length)return;
+   await save(from[from.length-1]);from.pop();to.push(current);
+  },
+ };
+}
+export function dragSession<T>(save:(next:T)=>Promise<void>){
+ let draft:T|undefined;
+ return {
+  preview(next:T){draft=next;return next;},
+  cancel(){draft=undefined;},
+  async release(){const final=draft;draft=undefined;if(final!==undefined)await save(final);}
+ };
+}

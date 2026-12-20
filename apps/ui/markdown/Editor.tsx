@@ -95,13 +95,13 @@ export function Editor(props:SharedEditorProps) {
     if(composition()||!origin)return;
     const measured=await origin.measure();if(!measured)return;
     const key="markdown-menu-"+(++nextMenuNumber);
-    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:parseFloat(tokens().space)}}>
-      {actions.map(action=><View role="menuitem" focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
-        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{color:tokens().text}}>{action.label}</Text></View>)}</View>});
+    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{minWidth:180,backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:6}}>
+      {actions.map(action=><View role="menuitem" class="flex-row items-center" style={{height:36,paddingHorizontal:12,gap:8,borderRadius:6,opacity:action.disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["menu-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
+        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{fontSize:14,color:tokens().text}}>{action.label}</Text></View>)}</View>});
   }
   function button(icon:keyof typeof icons,label:string,action:(origin:ViewRef)=>void,disabled=false){
     let origin:ViewRef;
-    return <View ref={node=>origin=node} role="button" focusable accessibilityLabel={label} disabled={disabled} onPress={()=>action(origin)}>
+    return <View ref={node=>origin=node} class="items-center justify-center" style={{height:32,width:32,borderRadius:6,opacity:disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} role="button" focusable accessibilityLabel={label} disabled={disabled} onPress={()=>action(origin)}>
       <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/></View>;
   }
   function movedSource(offset:number){
@@ -214,15 +214,15 @@ export function Editor(props:SharedEditorProps) {
     changeImage(original,patch,true);
    }
    presentLayer({key:"markdown-image-size-"+(++nextMenuNumber),kind:"popover",placement:"anchor",
-     anchor:{...area.pagePosition,...area.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="group" accessibilityLabel={text("markdown.imageSize")}>
-      <Text>{text("markdown.imageSize")}</Text>
+     anchor:{...area.pagePosition,...area.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="group" style={{width:264,padding:16,gap:12,borderRadius:10,borderWidth:1,borderColor:tokens().border,backgroundColor:tokens().surface}} accessibilityLabel={text("markdown.imageSize")}>
+      <Text style={{fontWeight:600,fontSize:14,color:tokens().text}}>{text("markdown.imageSize")}</Text>
       {(["width","height"] as const).map(dimension=>{
        const title=text(dimension==="width"?"markdown.imageWidthPixels":"markdown.imageHeightPixels");
-       return <View><Text>{title}</Text><Input readonly={!allowed()} accessibilityLabel={title} placeholder={text("markdown.auto")}
+       return <View style={{gap:4}}><Text style={{fontSize:14,color:tokens().text}}>{title}</Text><Input style={{height:36,paddingHorizontal:12,borderRadius:6,borderWidth:1,borderColor:tokens().border,color:tokens().text}} readonly={!allowed()} accessibilityLabel={title} placeholder={text("markdown.auto")}
          value={String(entry()?.[dimension]??"")} onChange={event=>size(dimension,event.value)}/></View>;
       })}
-      <View class="flex-row"><Switch disabled={!ratio} checked={proportional()} onChange={event=>proportional.set(event.checked)}/><Text>{text("markdown.keepProportions")}</Text></View>
-      <View role="button" focusable disabled={!allowed()} onPress={()=>changeImage(original,{width:undefined,height:undefined},true)}><Text>{text("markdown.resetSize")}</Text></View>
+      <View class="flex-row items-center" style={{gap:8}}><Switch disabled={!ratio} checked={proportional()} onChange={event=>proportional.set(event.checked)}/><Text style={{fontSize:14,color:tokens().text}}>{text("markdown.keepProportions")}</Text></View>
+      <View role="button" focusable disabled={!allowed()} onPress={()=>changeImage(original,{width:undefined,height:undefined},true)}><Text style={{fontSize:14,color:tokens().accent}}>{text("markdown.resetSize")}</Text></View>
      </View>});
   }
   async function openImage(image:MarkdownImage,origin:ViewRef){
@@ -239,8 +239,22 @@ export function Editor(props:SharedEditorProps) {
     if(snapshot!==source()||composition())return;
     await menu(found.map(item=>({label:item.label,run:()=>apply(chooseWiki(snapshot,cursor,item.target))})),origin);
   }
-  return <View class="flex-1" style={{backgroundColor:tokens()["editor-bg"]}}>
-    {toolbar()&&<View class="flex-row flex-wrap items-center" style={{gap:parseFloat(tokens().space),padding:parseFloat(tokens().space),borderBottomWidth:parseFloat(tokens()["border-width"]),borderColor:tokens().border}}>
+  return <View class="flex-1" style={{backgroundColor:tokens()["editor-bg"],borderWidth:1,borderColor:tokens().border,borderRadius:8,overflow:"hidden"}}>
+    {toolbar()&&<View class="flex-row items-center justify-end" style={{gap:4,paddingHorizontal:12,height:40}}>
+      {profile()==="full"&&button("reeflat-outline",text("markdown.documentOutline"),()=>headings.set(!headings()))}
+      {button("reeflat-undo",text("markdown.undo"),()=>{content.run(undo());focusEditor?.focus();},!editable())}
+      {button("reeflat-redo",text("markdown.redo"),()=>{content.run(redo());focusEditor?.focus();},!editable())}
+      {props.options?.mode===undefined&&button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),icon:modeIcons[value],disabled:composition()||value!=="source"&&source().length>previewLimit,run:()=>requested.set(value)})),origin),composition())}
+    </View>}
+    {headings()&&<View>{markdownHeadings(source()).map(heading=><View role="button" onPress={()=>{active.set(heading.from);selection.set({anchor:heading.from,head:heading.from});if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),heading.from),{block:"start"});focusEditor?.focus();}}><Text>{heading.text}</Text></View>)}</View>}
+    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node}>
+      {mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()!=="preview"&&sourceField()}
+      {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
+      {mode()==="split"&&<Scroll class="flex-1" style={{padding:16,borderLeftWidth:1,borderColor:tokens()["border-soft"]}} accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onScroll={event=>movedPreview(event.offset.y)}>
+        <View>{markdownBlocks(source()).map(block=><View onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
+      </Scroll>}
+    </View>
+    {toolbar()&&<View class="flex-row flex-wrap items-center justify-center" style={{gap:4,minHeight:40,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>
       {profile()==="full"&&button("reeflat-heading-1",text("markdown.paragraph"),origin=>void menu(Array.from({length:7},(_,level)=>({label:level?text("markdown.heading")+" "+level:text("markdown.paragraph"),run:()=>apply(headingLevel(source(),selection(),level))})),origin),!editable())}
       {profile()==="full"&&button("reeflat-pilcrow",text("markdown.paragraphStyle"),origin=>void menu(paragraph(),origin),!editable())}
       {button("reeflat-bold",text("markdown.bold"),()=>apply(toggleFormat(source(),selection(),"bold")),!editable()||literal())}
@@ -251,19 +265,7 @@ export function Editor(props:SharedEditorProps) {
       {profile()==="full"&&button("reeflat-add",text("markdown.insert"),origin=>void menu(insert(),origin),!editable())}
       {profile()==="full"&&cell()&&button("reeflat-table",text("markdown.tableActions"),tableMenu,!editable())}
       {profile()==="full"&&cell()&&button("reeflat-rename",text("markdown.editCell"),origin=>void tableCellEditor(origin),!editable())}
-      {button("reeflat-undo",text("markdown.undo"),()=>{content.run(undo());focusEditor?.focus();},!editable())}
-      {button("reeflat-redo",text("markdown.redo"),()=>{content.run(redo());focusEditor?.focus();},!editable())}
-      {props.options?.mode===undefined&&button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),icon:modeIcons[value],disabled:composition()||value!=="source"&&source().length>previewLimit,run:()=>requested.set(value)})),origin),composition())}
-      {profile()==="full"&&button("reeflat-outline",text("markdown.documentOutline"),()=>headings.set(!headings()))}
     </View>}
-    {headings()&&<View>{markdownHeadings(source()).map(heading=><View role="button" onPress={()=>{active.set(heading.from);selection.set({anchor:heading.from,head:heading.from});if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),heading.from),{block:"start"});focusEditor?.focus();}}><Text>{heading.text}</Text></View>)}</View>}
-    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node}>
-      {mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()!=="preview"&&sourceField()}
-      {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
-      {mode()==="split"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onScroll={event=>movedPreview(event.offset.y)}>
-        <View>{markdownBlocks(source()).map(block=><View onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
-      </Scroll>}
-    </View>
-    {profile()==="full"&&<Text>{Array.from(source()).length}{text("markdown.characters")}</Text>}
+    {profile()==="full"&&<Text style={{textAlign:"right",height:22,paddingRight:12,fontSize:12,color:tokens()["text-muted"]}}>{Array.from(source()).length} {text("markdown.characters")}</Text>}
   </View>;
 }

@@ -3,7 +3,7 @@
   "id": "app.reeflat.workbench",
   "version": "0.0.1",
   "build": 1,
-  "capabilities": { "host": ["command", "ready", "attachment", "application.diagnostics", "update.logs", "update.snapshot", "update.configure", "update.auto", "update.check", "update.download", "update.cancel", "update.install", "application.update", "claimToast", "appearance.preference"] },
+  "capabilities": { "host": ["command", "ready", "attachment", "application.diagnostics", "update.logs", "update.snapshot", "update.configure", "update.auto", "update.check", "update.download", "update.cancel", "update.install", "application.update", "claimToast", "appearance.preference", "window.control", "window.space"] },
   "web": { "host": "web-host.js" },
   "theme": {
     "cssVars": {

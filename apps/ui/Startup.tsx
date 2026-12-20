@@ -1,0 +1,109 @@
+import {View,Text,Scroll,cleanup,host,signal,windowSize,type ViewRef} from "nsh";
+import {appearanceTokens as theme,type AppearanceSeed} from "./native-appearance";
+import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./ShellControls";
+import {presentLayer,layers,focusRing} from "./LayerHost";
+import {translate} from "./language";
+import type {Locale} from "./workbench";
+export type HostSeed=AppearanceSeed&{picker?:string[];pending?:string;spaceName?:string;desktop?:boolean;browser?:boolean};
+export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>void;fullscreen:(value:boolean)=>void}){
+ const zh=()=>props.locale==="zh",max=signal(false),focused=signal(true),hoverClose=signal(false);
+ const color=()=>theme()[focused()?"titlebar-text":"titlebar-inactive-text"];
+ let last=0,drag:{x:number;y:number}|undefined,live=true;
+ const control=async(action:string)=>{
+  const reply=JSON.parse(await host.call<string>("window.control",action));
+  if(!live)return;
+  max.set(reply.maximized);focused.set(reply.focused);props.fullscreen(reply.fullscreen);
+ };
+ const poll=setInterval(()=>void control("state").catch(()=>{}),400);
+ cleanup(()=>{live=false;clearInterval(poll);});
+ function key(label:string,icon:SymbolName,action:string){
+  const close=action==="close";
+  return <View role="button" focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
+   hoverStyle={{backgroundColor:theme()[close?"titlebar-close-bg":"titlebar-hover-bg"]}} activeStyle={{backgroundColor:theme()["titlebar-active-bg"]}}
+   onMouseEnter={()=>{if(close)hoverClose.set(true);}} onMouseLeave={()=>{if(close)hoverClose.set(false);}}
+   onPress={()=>run(()=>action==="assistant"?props.assistant?.():control(action))}>
+   <Icon name={icon} color={close&&hoverClose()?theme()["titlebar-close-text"]:color()} size={14}/>
+  </View>;
+ }
+ return <View class="flex-row items-center" style={{height:34,flexShrink:0,backgroundColor:theme()["titlebar-bg"],borderBottomWidth:1,borderColor:theme()["titlebar-border"]}}>
+  <View class="flex-1 flex-row items-center" style={{paddingLeft:12,gap:8,height:33}}
+   onTouchStart={event=>{drag={x:event.pageX,y:event.pageY};}}
+   onTouchMove={event=>{if(drag&&Math.hypot(event.pageX-drag.x,event.pageY-drag.y)>4){drag=undefined;last=0;run(()=>control("drag"));}}}
+   onTouchCancel={()=>drag=undefined}
+   onTouchEnd={()=>{if(drag){const stamp=Date.now();if(stamp-last<450){run(()=>control("toggle-maximize"));last=0;}else last=stamp;drag=undefined;}}}>
+   <Icon name="reeflat-logo" size={18} builtin color={color()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:parseFloat(theme()["titlebar-font-size"]),color:color()}}>{props.name}</Text>
+  </View>
+  {props.assistant&&<View style={{marginRight:8}}>{key(zh()?"AI 助理":"AI assistant","reeflat-assistant","assistant")}</View>}
+  {key(zh()?"最小化":"Minimize","reeflat-minus","minimize")}
+  {key(max()?(zh()?"还原":"Restore"):(zh()?"最大化":"Maximize"),max()?"reeflat-window-restore":"reeflat-window-maximize","toggle-maximize")}
+  {key(zh()?"关闭窗口":"Close","reeflat-close","close")}
+ </View>;
+}
+export function serviceRecovery(locale:Locale,retry:()=>Promise<void>,desktop:boolean){
+ if(layers.top())return;
+ const t=(key:string)=>translate(locale,"workbench."+key);
+ const focus=focusRing();
+ presentLayer({key:"service-recovery",kind:"modal",placement:"center",titlebar:desktop?34:0,focusables:focus.items,focusedIndex:focus.index,
+  content:()=><View role="dialog" style={{width:Math.min(windowSize().width*.92,392),padding:18,gap:8,borderRadius:12,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"]}}>
+   <Text role="alert" style={{fontSize:14,lineHeight:21,color:theme().text}}>{t("unableToLoadTheInterfacePleaseRetry")}</Text>
+   <Button bind={node=>focus.register("retry",node)} focus={()=>focus.focus("retry")} label={t("retry")} press={async()=>{if(await layers.dismiss("programmatic"))await retry();}}/>
+   <Button bind={node=>focus.register("cancel",node)} focus={()=>focus.focus("cancel")} variant="text" label={t("cancel")} press={()=>layers.dismiss("programmatic")}/>
+  </View>});
+}
+export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(value:Locale)=>Promise<void>}){
+ const recent=signal(props.seed.picker??[]),pending=signal(props.seed.pending??""),busy=signal(false),fullscreen=signal(false);
+ const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
+ const narrow=()=>windowSize().width<=720;
+ let languageButton:ViewRef;
+ async function languages(){
+  const anchor=await languageButton.measure();
+  if(!anchor)return;
+  const {pagePosition:{x,y},bounds:{size}}=anchor;
+  contextMenu("button",{x:x+size.width-180,y:y+size.height+4},[
+   {label:"简体中文",press:()=>props.language("zh")},
+   {label:"English",press:()=>props.language("en")},
+  ],[],props.locale,languageButton);
+ }
+ const choose=async(action:string)=>{
+  if(busy())return;
+  busy.set(true);
+  try{
+   pending.set(await host.call<string>("window.space",action));
+   if(action.startsWith("forget:"))recent.set(recent().filter(path=>path!==action.slice(7)));
+  }finally{busy.set(false);}
+ };
+ const name=(path:string)=>path.split(/[\\/]/).pop()||path;
+ return <View class="flex-1" style={{backgroundColor:theme().canvas}}>
+  <Titlebar name={props.seed.spaceName||"Reeflat"} locale={props.locale} fullscreen={fullscreen.set}/>
+  <Scroll class="flex-1">
+   <View style={{width:Math.min(1080,windowSize().width),alignSelf:"center",paddingVertical:32,paddingHorizontal:narrow()?20:40}}>
+    <View class="flex-row items-center" style={{height:36,gap:8}}>
+     <Icon name="reeflat-logo" builtin size={24} color={theme().text}/>
+     <Text class="flex-1" style={{fontSize:20.53,fontWeight:600,color:theme().text}}>Reeflat</Text>
+     <Button width={104} bind={node=>languageButton=node} trailingIcon="reeflat-chevron-down" size={12} label={zh()?"简体中文":"English"} press={languages}/>
+    </View>
+    <View style={{flexDirection:narrow()?"column":"row",marginTop:narrow()?32:80,gap:narrow()?32:64}}>
+     <View style={{flex:narrow()?undefined:1,alignItems:"flex-start",gap:16}}>
+      <Icon name="reeflat-folder-open" size={24} color={theme().accent}/>
+      <Text style={{fontSize:26.13,fontWeight:600,lineHeight:37,color:theme().text}}>{pending()?(zh()?"在空文件夹中新建数据空间？":"Create a space in this empty folder?"):t("openYourWorkspace")}</Text>
+      <Text style={{fontSize:14,lineHeight:20,color:theme()["text-secondary"]}}>{pending()||t("chooseALocalFolderForYourNotesPlugin")}</Text>
+      <View style={{gap:12,marginTop:16}}>
+       <Button label={t("createWorkspace")} height={44} width={zh()?118:undefined} variant="primary" disabled={busy()} press={()=>choose(pending()?"confirm":"create")}/>
+       <Button label={pending()?(zh()?"取消":"Cancel"):t("openExistingWorkspace")} height={44} width={zh()?118:undefined} disabled={busy()} press={()=>choose(pending()?"cancel":"open")}/>
+      </View>
+     </View>
+     {!pending()&&<View style={{flex:narrow()?undefined:1,gap:8}}>
+      <Text style={{fontSize:14,lineHeight:18,fontWeight:500,color:theme()["text-secondary"]}}>{t("recentWorkspaces")}</Text>
+      {!recent().length&&<Text style={{fontSize:14,color:theme()["text-muted"]}}>{t("yourOpenedWorkspacesWillAppearHere")}</Text>}
+      {recent().map(path=><View class="flex-row items-center" style={{borderWidth:1,borderColor:theme().border,backgroundColor:theme().surface,borderRadius:8,padding:8,gap:4}}>
+       <View role="button" class="flex-1" focusable focusVisibleStyle={ring()} accessibilityLabel={path} style={{gap:4,paddingHorizontal:12,paddingVertical:8,borderRadius:6}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} onPress={()=>run(()=>choose(path))}>
+        <Text style={{fontSize:14,lineHeight:20,fontWeight:600,color:theme().text}}>{name(path)}</Text><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:12.13,lineHeight:18,color:theme()["text-muted"]}}>{path}</Text>
+       </View>
+       <Button label={t("removeFromList")+name(path)} variant="icon" width={44} height={44} icon="reeflat-close" press={()=>confirmAction(props.locale,t("removeFromList")+name(path),t("removeFromListOnly"),()=>choose("forget:"+path))}/>
+      </View>)}
+     </View>}
+    </View>
+   </View>
+  </Scroll>
+ </View>;
+}

@@ -276,9 +276,9 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
 [data-rf-ui=card][data-rf-part=extension-card] > footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:calc(var(--rf-space) * 2); padding-top:0; border:0; }
 [data-rf-ui=card] > header { border-bottom:var(--rf-border-width) var(--rf-border-style) var(--rf-border); font-weight:var(--rf-type-weight-strong); }
 [data-rf-ui=card] > footer { border-top:var(--rf-border-width) var(--rf-border-style) var(--rf-border); }
-[data-rf-part=brand] { display:inline-flex; align-items:center; gap:calc(var(--rf-space) * 2); }
+[data-rf-part=brand] { font-size:calc(var(--rf-type-font-size) * 1.866667); font-weight:600; line-height:1.4; display:inline-flex; align-items:center; gap:calc(var(--rf-space) * 2); }
 [data-rf-part=browser-access] { min-block-size:100dvh; display:grid; place-items:center; padding:calc(var(--rf-space) * 4); background:var(--rf-canvas); }
-[data-rf-part=browser-access] > form { display:grid; gap:calc(var(--rf-space) * 4); inline-size:min(100%,24rem); padding:calc(var(--rf-space) * 6); background:var(--rf-dialog-bg); border-radius:var(--rf-dialog-radius); box-shadow:var(--rf-dialog-shadow); }
+[data-rf-part=browser-access] > form { display:grid; gap:calc(var(--rf-space) * 4); inline-size:min(100%,calc(var(--rf-type-font-size) * 24)); padding:calc(var(--rf-space) * 6); background:var(--rf-dialog-bg); border-radius:var(--rf-dialog-radius); box-shadow:var(--rf-dialog-shadow); }
 [data-rf-part=browser-access] :is(h1,p) { margin:0; }
 [data-rf-part=browser-access] > form > button { min-block-size:var(--rf-control-height-lg); }
 </style><main data-rf-part="browser-access">
@@ -334,7 +334,7 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
 function retire() {
   const token = sessionStorage.getItem(sessionKey);
   if (client && token) void fetch("/api/views/client",{method:"DELETE",credentials:"omit",redirect:"error",keepalive:true,
-    headers:{Authorization:"Bearer "+token,"X-Reeflat-View-Client":client}}).catch(()=>{});
+    headers:{Authorization:"Bearer "+token,"X-Reeflat-View-Client":client,...(mobile?{}:{"X-Reeflat-View-Mode":"desktop"})}}).catch(()=>{});
   client = undefined;
 }
 let active = true;
@@ -358,7 +358,7 @@ export function createHost() {
   return { async call(name, packet) {
     if (name === "ready") {
       const language = localStorage.getItem("reeflat.language");
-      return JSON.stringify({language:language==="zh"||language==="en"?language:"system",
+      return JSON.stringify({browser:!mobile,language:language==="zh"||language==="en"?language:"system",
         systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe:true});
     }
     if (name === "appearance.preference") {
@@ -376,11 +376,14 @@ export function createHost() {
     if (name !== "command" || typeof packet !== "string") throw new Error("forbidden");
     const token = sessionStorage.getItem(sessionKey) || await (pending ??= login().finally(()=>{pending=undefined;}));
     const headers = {Authorization:"Bearer "+token,"Content-Type":"application/json"};
-    if (mobile && !client) {
+    if (!client) {
+      if (!mobile) headers["X-Reeflat-View-Mode"] = "desktop";
       const lease = await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error"});
       if (lease.status === 401) sessionStorage.removeItem(sessionKey);
       if (!lease.ok) throw new Error("view_unavailable");
       client = lease.headers.get("X-Reeflat-View-Client");
+      delete headers["X-Reeflat-View-Mode"];
+      if (!client) throw new Error("view_unavailable");
     }
     if (client) headers["X-Reeflat-View-Client"] = client;
     const response = await fetch("/api/broker", {method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body:packet});

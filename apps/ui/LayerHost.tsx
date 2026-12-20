@@ -1,5 +1,6 @@
 import {Overlay, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent} from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
+import {appearanceTokens} from "./native-appearance";
 import {createLayerRegistry, placeLayer, type Anchor, type LayerEntry, type Placement, type Point} from "./layers";
 
 export type FocusTarget={focus:()=>void};
@@ -27,6 +28,7 @@ export function LayerHost(){
   const layout=signal(0);
   const bounds=(entry:NativeEntry)=>{layout();return recorded.get(entry.key)??{width:0,height:0};};
   const placement=(entry:NativeEntry)=>placeLayer(entry.placement,windowSize(),bounds(entry),entry.titlebar??0,entry.anchor,entry.point);
+  const shaded=()=>entries().some(entry=>entry.kind==="modal"||entry.kind==="confirm");
   function inside(event:GestureResponderEvent){
     const top=layers.top() as NativeEntry|undefined;if(!top)return false;
     const at=placement(top),size=bounds(top);
@@ -52,13 +54,13 @@ export function LayerHost(){
   });
   cleanup(()=>{removeEscape?.();removeTab?.();layers.cancelPointer();layers.composition(false);recorded.clear();});
   return <>{!!entries().length&&<Overlay class="absolute inset-0">
-    <View class="absolute inset-0" captureKeys={["Escape"]} accessible={false}
+    <View testID="layer-backdrop" class="absolute inset-0" style={{backgroundColor:shaded()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
       onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchCancelCapture={()=>layers.cancelPointer()}
       onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
       {entries().map(entry=><View testID={entry.key} importantForAccessibility={layers.isInert(entry.key)?"no-hide-descendants":"auto"}
-        style={{pointerEvents:layers.isInert(entry.key)?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y,maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight}}
+        style={{pointerEvents:layers.isInert(entry.key)?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y,maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:10,boxShadow:appearanceTokens()[entry.kind==="modal"||entry.kind==="confirm"?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
         onLayout={event=>{
           const size=event.bounds.size,old=recorded.get(entry.key);
           if(size.width!==old?.width||size.height!==old.height){recorded.set(entry.key,size);layout.set(layout()+1);}
