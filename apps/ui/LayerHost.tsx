@@ -1,4 +1,4 @@
-import {Overlay, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent} from "nsh";
+import {keyboardFrame,safeAreaInsets,Overlay, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent} from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
 import {appearanceTokens} from "./native-appearance";
 import {createLayerRegistry, placeLayer, type Anchor, type LayerEntry, type Placement, type Point} from "./layers";
@@ -7,9 +7,10 @@ export type FocusTarget={focus:()=>void};
 export function focusRing(){
   const targets=new Map<string,FocusTarget>();let focused="";
   return {register(key:string,node?:FocusTarget){if(node)targets.set(key,node);else targets.delete(key);},
-    focus(key:string){focused=key;},items:()=>[...targets.values()],index:()=>[...targets.keys()].indexOf(focused)};
+    target:(key:string)=>targets.get(key),focus(key:string){focused=key;},items:()=>[...targets.values()],index:()=>[...targets.keys()].indexOf(focused)};
 }
 interface NativeEntry extends LayerEntry {
+  keyboard?:boolean;
   content:()=>JSX.Element;
   placement:Placement;
   titlebar?:number;
@@ -39,7 +40,12 @@ export function LayerHost(){
   const initialized=new WeakSet<NativeEntry>();
   const layout=signal(0);
   const bounds=(entry:NativeEntry)=>{layout();return recorded.get(entry.key)??{width:0,height:0};};
-  const placement=(entry:NativeEntry)=>placeLayer(entry.placement,windowSize(),bounds(entry),entry.titlebar??0,entry.anchor,entry.point);
+  const safe=safeAreaInsets();
+  const placement=(entry:NativeEntry)=>{
+    const size=windowSize();
+    const viewport=entry.keyboard?{...size,height:size.height-Math.max(safe().bottom,keyboardFrame().height)}:size;
+    return placeLayer(entry.placement,viewport,bounds(entry),Math.max(entry.titlebar??0,entry.keyboard?safe().top:0),entry.anchor,entry.point);
+  };
   const shade=()=>entries().find(entry=>entry.kind==="modal"||entry.kind==="confirm");
   const shadeTop=()=>shade()?.titlebar??0;
   function inside(event:GestureResponderEvent){

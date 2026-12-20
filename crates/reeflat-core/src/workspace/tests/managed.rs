@@ -329,6 +329,139 @@ fn batch_patch_filter_permissions() -> Result<()> {
     Ok(())
 }
 #[test]
+fn cold_index_windows() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let write_note = |n: i32, mime: &str| {
+        call(
+            &plugin,
+            "files.write",
+            json!({"fileId":uid(n),"requestId":uid(1000+n),"expectedRevision":0,"path":format!("docs/{n}.md"),"fileExtension":"md","mime":mime,"text":if n==1{"target"}else{"other"}}),
+        )
+    };
+    let mut projections = vec![];
+    for n in 1..=11 {
+        let ack = write_note(n, "text/markdown")?;
+        projections.push(json!({"fileId":uid(n),"versionId":ack["versionId"],"contentHash":ack["contentHash"],"title":match n{1=>"z",2=>"Alpha",3=>"alpha",_=>"Same"},"icon":null,"tags":["t"],"branch":{"parentId":if n==11{uid(1)}else{String::new()},"updated":"2026-01-01T00:00:00.000Z"}}));
+    }
+    write_note(12, "text/plain")?;
+    let branch =
+        json!({"parentId":"","fileExtension":"md","mime":"text/markdown","limit":2,"offset":1});
+    let tree = |input| call(&plugin, "files.index.branch", input);
+    let cache = |items| call(&plugin, "files.index.displays", json!({"items":items}));
+    let filtered = |input| call(&plugin, "files.index.filtered", input);
+    let cold = tree(branch.clone())?;
+    assert_eq!(cold["missing"].as_array().unwrap().len(), 5);
+    assert_eq!(cold["items"], json!([]));
+    assert_eq!(cold["totalCount"], 0);
+    assert_eq!(
+        cache(json!(projections[..6])),
+        Err(Error("invalid_argument"))
+    );
+    for n in [12, 11] {
+        root.inner.lock().unwrap().db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![uid(n),encode(&json!([{"id":uid(901)}]))?])?;
+        let result = tree(branch.clone())?;
+        assert_eq!(result["conflicted"], n == 11);
+        assert_eq!(
+            result["missing"].as_array().unwrap().len(),
+            if n == 11 { 0 } else { 5 }
+        );
+    }
+    {
+        let db = &root.inner.lock().unwrap().db[1];
+        db.execute(
+            "DELETE FROM sync_entity_clock WHERE entity_id IN (?,?)",
+            params![uid(11), uid(12)],
+        )?;
+    }
+    let mut req = json!({"pathPrefix":"docs","fileExtension":"md","limit":3,"filter":{"mime":"text/markdown","tag":""}});
+    let without = filtered(req.clone())?;
+    assert_eq!(without["missing"], json!([]));
+    assert_eq!(without["items"][0]["fileId"], uid(11));
+    req["filter"]["tag"] = json!("t");
+    req["offset"] = json!(2);
+    let gap = filtered(req.clone())?;
+    assert_eq!(gap["items"], json!([]));
+    assert_eq!(gap["missing"].as_array().unwrap().len(), 3);
+    req["filter"]["scanAfter"] = json!({});
+    assert_eq!(filtered(req.clone()), Err(Error("invalid_argument")));
+    req["offset"] = json!(0);
+    for (sort, key) in [("created", "createdAt"), ("updated", "updatedAt")] {
+        req["sortBy"] = json!(sort);
+        req["filter"]["scanAfter"] = json!({});
+        let mut seen = vec![];
+        for _ in 0..4 {
+            let page = filtered(req.clone())?;
+            assert_eq!(page["items"], page["missing"]);
+            let items = page["items"].as_array().unwrap();
+            for row in items {
+                seen.push(row["fileId"].clone());
+            }
+            let last = items.last().unwrap();
+            req["filter"]["scanAfter"] = json!({"at":last[key],"fileId":last["fileId"]});
+        }
+        assert_eq!(
+            seen,
+            (1..=11).rev().map(|n| json!(uid(n))).collect::<Vec<_>>()
+        );
+    }
+    req["filter"]["scanAfter"]["at"] = json!("2026-01-01T00:00:00.000Z");
+    assert_eq!(filtered(req.clone()), Err(Error("invalid_argument")));
+    let mut no_tags = projections[10].clone();
+    no_tags.as_object_mut().unwrap().remove("tags");
+    no_tags.as_object_mut().unwrap().remove("branch");
+    cache(json!([no_tags]))?;
+    req["filter"]["scanAfter"] = json!({});
+    assert_eq!(filtered(req.clone())?["missing"][0]["fileId"], uid(11));
+    for group in projections.chunks(5) {
+        cache(json!(group))?;
+    }
+    let warm = tree(branch.clone())?;
+    assert_eq!(warm["totalCount"], 10);
+    assert_eq!(warm["items"][0]["fileId"], uid(3));
+    assert_eq!(warm["items"][1]["fileId"], uid(4));
+    req["filter"]["scanAfter"] = Value::Null;
+    req["ascendingWindow"] = json!(5);
+    req["offset"] = json!(1);
+    assert_eq!(filtered(req)?["items"][0]["fileId"], uid(8));
+    let mut wrong_parent = branch.clone();
+    wrong_parent["parentId"] = json!(uid(1));
+    wrong_parent["state"] = warm["state"].clone();
+    assert_eq!(tree(wrong_parent), Err(Error("conflict")));
+    for (key, value) in [("limit", 0), ("limit", 6), ("offset", -1)] {
+        let mut invalid = branch.clone();
+        invalid[key] = json!(value);
+        assert_eq!(tree(invalid), Err(Error("invalid_argument")));
+    }
+    let mut stale = branch;
+    stale["state"] = warm["state"].clone();
+    write_note(13, "text/markdown")?;
+    assert_eq!(tree(stale), Err(Error("conflict")));
+    Ok(())
+}
+#[test]
+fn cold_index_probe_continuation() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    for n in 1..=41 {
+        call(
+            &plugin,
+            "files.write",
+            json!({"fileId":uid(n),"requestId":uid(1000+n),"expectedRevision":0,"path":format!("docs/{n}.md"),"fileExtension":"md","mime":"text/markdown","text":if n==1{"target"}else{"other"}}),
+        )?;
+    }
+    let mut req = json!({"pathPrefix":"","fileExtension":"md","limit":5,"filter":{"mime":"text/markdown","title":"target","scanAfter":{}}});
+    let page = call(&plugin, "files.index.filtered", req.clone())?;
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["nextAfter"]["fileId"], uid(2));
+    req["filter"]["scanAfter"] = page["nextAfter"].clone();
+    let last = call(&plugin, "files.index.filtered", req)?;
+    assert_eq!(last["items"][0]["fileId"], uid(1));
+    assert_eq!(last["items"], last["missing"]);
+    assert!(last.get("nextAfter").is_none());
+    Ok(())
+}
+#[test]
 fn files_upload_edit_index_and_fence() -> Result<()> {
     let (parent, secrets, root) = create()?;
     let plugin = session(&root)?;

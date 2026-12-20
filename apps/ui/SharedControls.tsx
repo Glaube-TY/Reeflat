@@ -1,4 +1,6 @@
 import {View,Text,Image,Scroll,signal,effect,cleanup,type ScrollRef,type ViewRef,type GestureResponderEvent} from "nsh";
+import {Input} from "nsh/base";
+import {Button,ring} from "./ShellControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {icons} from "./icons";
 import {appearanceTokens as theme,semanticIcons} from "./native-appearance";
@@ -23,13 +25,30 @@ export function SummaryCard(props:{title:string;locale:Language;available:boolea
  {state().more&&<LoadMore label={t("sdk.loadMore")} busy={state().paging} disabled={!props.available} onPress={()=>void page.more()}/>}
  </View>;
 }
-export function ColorPicker(props:{label:string;value:string;locale:Language;disabled?:boolean;palette?:string;onChange:(value:string)=>void}){
- let trigger:ViewRef;const open=async()=>{if(props.disabled)return;const measured=await trigger.measure();if(!measured)return;
-  presentLayer({key:"color-"+props.label,kind:"popover",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>trigger.focus(),
-  content:()=><View role="radiogroup" accessibilityLabel={translate(props.locale,"sdk.color")} class="flex-row flex-wrap" style={{width:280,backgroundColor:theme().surface}}>
-   {paletteColors(props.palette??theme()["color-palette"]).map(color=><View role="radio" focusable accessibilityLabel={translate(props.locale,"sdk.color2")+color} accessibilityState={{checked:props.value.toLowerCase()===color}} disabled={props.disabled} style={{backgroundColor:color,width:24,height:24}} onPress={()=>props.onChange(color)}/>)}
-  </View>});};
- return <View ref={node=>trigger=node} role="button" focusable disabled={props.disabled} accessibilityLabel={props.label} onPress={()=>void open()}><View style={{width:16,height:16,backgroundColor:props.value||theme()["input-border"]}}/></View>;
+export function ColorPicker(props:{label:string;value:string;locale:Language;disabled?:boolean;touch?:boolean;palette?:string;onChange:(value:string)=>void}){
+ let trigger:ViewRef;
+ const size=()=>props.touch?44:32,t=(key:string)=>translate(props.locale,"sdk."+key);
+ const open=async()=>{
+  if(props.disabled)return;
+  const measured=await trigger.measure();if(!measured)return;
+  const colors=()=>paletteColors(props.palette??theme()["color-palette"]),draft=signal(props.value||colors()[0]||"");
+  const choose=(color:string)=>{if(!props.disabled&&(!color||/^#[a-f0-9]{6}$/i.test(color)))props.onChange(color.toLowerCase());};
+  presentLayer({key:"color-"+props.label,kind:"popover",keyboard:true,placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>trigger.focus(),
+   content:()=><View style={{width:280,padding:12,gap:8,backgroundColor:theme().surface,borderWidth:1,borderColor:theme().border,borderRadius:8}}>
+    <View role="radiogroup" accessibilityLabel={t("color")} class="flex-row flex-wrap">
+     {colors().map(color=><View role="radio" focusable focusVisibleStyle={ring()} class="items-center justify-center" accessibilityLabel={t("color2")+color}
+       accessibilityState={{checked:props.value.toLowerCase()===color}} disabled={props.disabled} style={{width:size(),height:size()}} onPress={()=>{draft.set(color);choose(color);}}>
+       <View style={{backgroundColor:color,width:22,height:22,borderRadius:11,outlineWidth:props.value.toLowerCase()===color?2:0,outlineColor:theme().accent,outlineOffset:2}}/>
+     </View>)}
+    </View>
+    <View class="flex-row items-center" style={{gap:10}}><Text style={{color:theme().text}}>{t("customColor")}</Text>
+     <Input accessibilityLabel={t("customColor")} readonly={props.disabled} value={draft()} maxLength={7} onChange={event=>{draft.set(event.value);if(event.value)choose(event.value);}} focusStyle={{borderColor:theme().accent}}
+      style={{flex:1,height:size(),color:theme().text,borderWidth:1,borderColor:theme()["input-border"],paddingHorizontal:8,borderRadius:6}}/>
+    </View>
+    <Button variant="text" height={size()} label={t("noColor")} disabled={props.disabled||!props.value} press={()=>choose("")}/>
+   </View>});
+ };
+ return <View ref={node=>trigger=node} role="button" focusable focusVisibleStyle={ring()} class="items-center justify-center" style={{width:size(),height:size(),opacity:props.disabled?0.5:1}} disabled={props.disabled} accessibilityLabel={props.label} onPress={()=>void open()}><View style={{width:16,height:16,borderRadius:8,backgroundColor:props.value||theme()["input-border"]}}/></View>;
 }
 export function IconPicker(props:{label:string;value?:string;disabled?:boolean;onSelect:(icon:keyof typeof icons)=>void;names?:readonly(keyof typeof icons)[]}){
  let anchor:ViewRef;async function open(){if(props.disabled)return;const measured=await anchor.measure();if(!measured)return;
@@ -38,14 +57,22 @@ export function IconPicker(props:{label:string;value?:string;disabled?:boolean;o
  <Image src={semanticIcons()[name]} style={{width:24,height:24,tintColor:theme().text}}/></View>)}</View></Scroll>});}
  return <View ref={node=>anchor=node} role="button" focusable accessibilityLabel={props.label} disabled={props.disabled} onPress={()=>void open()}><Text>{props.label}</Text></View>;
 }
-export function VirtualList<Row>(props:{rows:readonly Row[];onEnd?:()=>void;bind?:(scroll:(index:number)=>void)=>void;identify:(row:Row)=>string;render:(row:Row,index:number)=>JSX.Element}){
+export function VirtualList<Row>(props:{rows:readonly Row[];footer?:()=>JSX.Element;onEnd?:()=>void;bind?:(scroll:(index:number)=>void)=>void;identify:(row:Row)=>string;render:(row:Row,index:number)=>JSX.Element}){
  const viewport=signal({top:0,height:0}),revision=signal(0),sizes=new Map<string,number>();
  const range=()=>{revision();const box=viewport();return listWindow(props.rows.map(props.identify),sizes,box.top,box.height);};
  let scroll:ScrollRef;
+ effect(()=>{
+  if(!props.footer)return;
+  const {top,height}=viewport();
+  if(height&&top+height+80>=range().offsets.at(-1)!){
+   const frame=requestAnimationFrame(()=>props.onEnd?.());
+   return ()=>cancelAnimationFrame(frame);
+  }
+ });
  props.bind?.(index=>{const offsets=range().offsets,{height,top}=viewport();if(index>=0&&index+1<offsets.length&&(offsets[index]<top||offsets[index+1]>top+height))scroll?.scrollTo({y:Math.max(0,offsets[index]-height/2),animated:false});});
  return <Scroll ref={node=>scroll=node} class="flex-1" onLayout={event=>{const old=viewport(),height=event.bounds.size.height;if(height!==old.height)viewport.set({...old,height});}}
-  onScroll={event=>{const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});if(event.offset.y+old.height>=range().offsets.at(-1)!-8)props.onEnd?.();}}>
- <View style={{height:range().top}}/>{props.rows.slice(range().first,range().end).map((row,offset)=><View onLayout={event=>{const key=props.identify(row),height=event.bounds.size.height;if(height>0&&sizes.get(key)!==height){sizes.set(key,height);revision.set(revision()+1);}}}>{props.render(row,range().first+offset)}</View>)}<View style={{height:range().bottom}}/>
+  onScroll={event=>{const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});if(!props.footer&&event.offset.y+old.height>=range().offsets.at(-1)!-8)props.onEnd?.();}}>
+ <View style={{height:range().top}}/>{props.rows.slice(range().first,range().end).map((row,offset)=><View onLayout={event=>{const key=props.identify(row),height=event.bounds.size.height;if(height>0&&sizes.get(key)!==height){sizes.set(key,height);revision.set(revision()+1);}}}>{props.render(row,range().first+offset)}</View>)}<View style={{height:range().bottom}}/>{props.footer?.()}
  </Scroll>;
 }
 export function ResourcePreview(props:{label:string;rows:readonly {id:string;name:string;icon?:keyof typeof icons}[];locale:Language;

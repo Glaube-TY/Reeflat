@@ -8,8 +8,19 @@ export type Destination={moduleKey:string;viewKey:string;detail?:{operationKey:s
 export type Surface={surfaceId:string;sessionId:string;generation:number;moduleKey:string;viewKey:string;trustedBuiltin:boolean;mount:"desktop"|"mobilePrimary"|"mobileBento";cardId?:string;workspaceId?:string;panelId?:string;dialogRequestId?:string;contentRevision:number;navigation?:Destination&{id:string};readOnly:boolean};
 type Deliver=(target:Destination)=>Promise<void>;
 type Retire=()=>Promise<boolean>;
-export type Reach=(target:Destination)=>Promise<Surface>;
+export type Handoff={source:Surface;stage:(show:()=>void)=>void};
+export type Reach=(target:Destination,handoff?:Handoff)=>Promise<Surface>;
 const live=new Map<string,ViewSession>();
+const waiting:(()=>void)[]=[];
+let running=0;
+async function dispatchView<T>(send:()=>Promise<T>){
+ if(running===4)await new Promise<void>(resume=>waiting.push(resume));else running++;
+ try{return await send();}
+ finally{
+  const resume=waiting.shift();
+  if(resume)resume();else running--;
+ }
+}
 const dirtyEditors=new Set<symbol>();
 let browser=false;
 export function editorProtection(){
@@ -42,7 +53,15 @@ export function retirementChannel(web:boolean){
  return ()=>{active=false;stop();resume();};
 }
 const current=(s:Surface)=>live.get(s.surfaceId);
-export function refreshViews(){
+let polling=false;
+export async function pollViews(){
+ if(polling)return;
+ polling=true;
+ try{
+  for(const session of [...live.values()])await session.refresh().catch(()=>{});
+ }finally{polling=false;}
+}
+function refreshViews(){
  for(const session of live.values())void session.refresh().catch(()=>{});
 }
 export async function leaveViews(surfaces:Iterable<Surface>){
@@ -70,32 +89,44 @@ export async function deliverTo(target:Destination,workspaceId?:string){
  throw Error("view_unavailable");
 }
 type Menu={id:string;items:{key:string;title:Names;disabled:boolean;group?:string}[]};
-export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:Reach,update:(s:Surface)=>void,command=invoke){
+export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:Reach,update:(s:Surface)=>void,command=invoke,showDialog=presentViewDialog){
  const {moduleKey}=initial;
  let {surfaceId,generation}=initial;
  const protections=new Set<Retire>();
  let refreshSummary:(()=>Promise<boolean>)|undefined;
+ let submitting="",answered="",showTarget:(()=>void)|undefined;
  let active=true,surface=initial,refreshing=false,dirty=false,claimed="",retire:Retire|undefined,deliver:Deliver|undefined;
  async function request<T>(action:string,fields:object={}){
   if(!active)throw Error("view_unavailable");
-  const issued=surfaceId;
-  const result=await command<T>("platform.views."+action,{surfaceId,...fields}).catch(error=>{
-   if(!active||issued!==surfaceId)throw Error("plugin_outcome_unknown");
-   throw error;
-  });
-  if(!active||issued!==surfaceId)throw Error("plugin_outcome_unknown");
-  return result;
+  const issued=surface;
+  const send=async()=>{
+   if(!active||!sameSurface(issued,surface))throw Error("view_unavailable");
+   const result=await command<T>("platform.views."+action,{surfaceId,...fields}).catch(error=>{
+    if(!active||!sameSurface(issued,surface))throw Error("plugin_outcome_unknown");
+    throw error;
+   });
+   if(!active||!sameSurface(issued,surface))throw Error("plugin_outcome_unknown");
+   return result;
+  };
+  return action==="invoke"||action==="interact"?dispatchView(send):send();
  }
  async function navigate(target:NonNullable<Surface["navigation"]>){
   const requestId=target.id;
-  if(claimed===requestId)return;
+  const source=surface,head=source.dialogRequestId;
+  if(claimed||answered===requestId||head&&head!==submitting)return;
   claimed=requestId;
   try{
    await request("navigation.claim",{requestId});
-   let result;
-   try{result=navigationReceipt(await reach({...target,focus:!!target.detail}));}
+   answered=requestId;
+   let result,reveal:(()=>void)|undefined;
+   try{
+    const handoff:Handoff|undefined=head&&source.mount==="mobilePrimary"?{source,stage:show=>{reveal=show;}}:undefined;
+    if(handoff&&(!await canRetire()||!active||source!==surface||submitting!==head))throw Error("cancelled");
+    result=navigationReceipt(await reach({...target,focus:!!target.detail},handoff));
+   }
    catch{result={failed:true};}
    await request("navigation.complete",{requestId,...result});
+   if(head&&head===submitting&&active&&source===surface&&!("failed" in result))showTarget=reveal;
   }finally{claimed="";}
  }
  async function refresh():Promise<void>{
@@ -119,10 +150,25 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     Object.assign(initial,next);surface=next;update(next);
    }
    if(!sameSurface(initial,next))throw Error("view_unavailable");
-   if(surface.contentRevision!==next.contentRevision||surface.dialogRequestId!==next.dialogRequestId||surface.readOnly!==next.readOnly)update(next);
+   const previous=surface;
+   if(next.contentRevision!==previous.contentRevision&&(next.dialogRequestId||[...live.values()].some(session=>{
+    const sibling=session.surface();
+    return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
+   })))next={...next,contentRevision:previous.contentRevision};
    surface=next;
+   if(previous.contentRevision!==next.contentRevision||previous.dialogRequestId!==next.dialogRequestId||previous.readOnly!==next.readOnly)update(next);
    if(next.navigation)await navigate(next.navigation);
-   if(active&&next.dialogRequestId)presentViewDialog(next,locale,undefined,titlebar);
+   const head=next.dialogRequestId;
+   if(active&&head)showDialog(next,locale,undefined,titlebar,{
+    submitting(){if(active&&sameSurface(next,surface)&&surface.dialogRequestId===head){submitting=head;void refresh().catch(()=>{});}},
+    closed(ok){
+     if(!active||!sameSurface(next,surface)||surface.dialogRequestId!==head)return;
+     submitting="";
+     const reveal=showTarget;showTarget=undefined;
+     if(ok)reveal?.();
+     void refresh().then(refreshViews,refreshViews);
+    }
+   });
   }finally{refreshing=false;if(dirty){dirty=false;void refresh().catch(()=>{});}}
  }
  async function operation<T>(key:string,input:unknown={},interaction=false){
@@ -137,7 +183,9 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   contextMenu("button",point,choices,[],locale,origin,()=>void request("menu.close",{id}).catch(()=>{}));
  }
  async function leave():Promise<boolean>{
-  if(surface.dialogRequestId)return false;
+  return !surface.dialogRequestId&&await canRetire();
+ }
+ async function canRetire(){
   for(const protect of [...protections])if(!await protect())return false;
   return !retire||await retire();
  }

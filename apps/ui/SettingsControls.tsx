@@ -74,8 +74,8 @@ export function Row(p:{title?:string;bold?:boolean;inset?:boolean;badge?:string;
 export function Toggle(p:{title:string;inset?:boolean;badge?:string;warning?:string;detail?:string;first?:boolean;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
  return <Row inset={p.inset} badge={p.badge} warning={p.warning} title={p.title} first={p.first} detail={p.detail}><SettingSwitch title={p.title} checked={p.checked} disabled={p.disabled} change={p.change}/></Row>;
 }
-export function SettingSwitch(p:{title:string;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
- return <View style={{opacity:p.disabled?0.45:1}}><Switch accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme()["button-primary-bg"]:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/></View>;
+export function SettingSwitch(p:{title:string;touch?:boolean;bind?:(node?:{focus:()=>void})=>void;focus?:()=>void;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
+ return <View style={{opacity:p.disabled?0.45:1}}><Switch ref={node=>p.bind?.(node)} onFocusIn={()=>p.focus?.()} style={p.touch?{width:44,height:44,alignItems:"center",justifyContent:"center"}:undefined} accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme()["button-primary-bg"]:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/></View>;
 }
 export function Segments(p:{options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
  return <View class="flex-row items-center" role="group" style={{backgroundColor:theme()["surface-soft"],borderRadius:10,padding:4,gap:2,alignSelf:"center"}}>

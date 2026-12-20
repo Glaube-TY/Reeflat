@@ -57,6 +57,12 @@ export class DialogSession {
   this.saved=input;
  }
  submit(confirmed:boolean){return DialogSession.invoke(this.call,'submit',{revision:this.revision,confirmed});}
- status(){return DialogSession.invoke(this.call,'read') as Promise<Metadata>;}
+ async status(){
+  try{return await DialogSession.invoke(this.call,'read') as Metadata;}
+  catch(reason){
+   if(!(reason instanceof DialogError)&&(reason==="Busy"||reason instanceof Error&&reason.message==="Busy"))return;
+   throw reason;
+  }
+ }
  ack(){return DialogSession.invoke(this.call,'ack');}
 }

@@ -1,6 +1,6 @@
 import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,type ViewRef} from "nsh";
-import {PluginView,hasView} from "./PluginView";
-import {deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
+import {PluginView,hasView,viewSequence} from "./PluginView";
+import {sameSurface,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
 import {layers,layersVisible} from "./LayerHost";
@@ -37,7 +37,7 @@ export function MobileWorkbench(p:Props){
  const t=(key:string)=>translate(p.locale,key),safe=safeAreaInsets();
  const available=signal(false),current=signal(p.initial),records=signal(p.plugins),home=signal<HomeSnapshot>({state:"",value:mobileHome});
  const searchMounted=signal(false),libraryMounted=signal(false);
- const trail=signal<string[]>([]),visited=signal<string[]>([]),target=signal(""),sync=signal(""),issue=signal("");
+ const trail=signal<string[]>([]),visited=viewSequence<string>(pageView),target=signal(""),sync=signal(""),issue=signal("");
  const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!layersVisible();
  const cards=new Map<string,Summary>(),mounted=new Map<string,Surface>();
  const primary=()=>entries(records()),find=(route:string)=>primary().find(entry=>entry.route===route);
@@ -81,6 +81,11 @@ export function MobileWorkbench(p:Props){
    const previous=current().preferences;
    await transact(current(),"preferences",{preferences:{...previous,id:previous.id??await allocate(),...patch}},await allocate());await reload();
   }};
+ function pageView(route:string){
+  return <View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
+ <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
+ </View>;
+ }
  function navigate(path:string[]){
   trail.set(path);
   if(searchMounted()!==path.includes("search"))searchMounted.set(!searchMounted());
@@ -104,26 +109,28 @@ export function MobileWorkbench(p:Props){
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
  const extensions=()=>settings("extensions");
- async function visitRoute(route:string,root=false){
+ async function visitRoute(route:string,root=false,handoff?:Handoff){
   if(opening||!alive)throw Error("view_unavailable");
   opening=true;
   try{
-   const previous=mounted.get(selected());
-   if(previous&&route!==selected()&&!await leaveViews([previous]))throw Error("cancelled");
+   const origin=trail(),previous=mounted.get(selected());
+   if(handoff&&(!previous||!sameSurface(previous,handoff.source)))throw Error("cancelled");
+   if(!handoff&&previous&&route!==selected()&&!await leaveViews([previous]))throw Error("cancelled");
    if(route.includes("/")&&!mounted.has(route)){
     const entry=find(route);
     if(!entry)throw Error("not_found");
     const surface=await openSurface(entry);
     if(!alive){await closeSurface(surface);throw Error("cancelled");}
     mounted.set(route,surface);
-    visited.set([...visited(),route]);
+    visited.append(route);
    }
-   navigate(root?(route?[route]:[]):visit(trail(),route));
+   const show=()=>{if(alive&&origin===trail())navigate(root?(route?[route]:[]):visit(origin,route));};
+   if(handoff)handoff.stage(show);else show();
   }finally{opening=false;}
  }
- const reach:Reach=async target=>{
+ const reach:Reach=async(target,handoff)=>{
   if(!hasView(target))throw Error("view_unavailable");
-  await visitRoute(target.moduleKey+"/"+target.viewKey);
+  await visitRoute(target.moduleKey+"/"+target.viewKey,false,handoff);
   return deliverTo(target);
  };
  function open(route:string,result?:SearchRoute,root=false){
@@ -232,9 +239,7 @@ export function MobileWorkbench(p:Props){
  </View></Scroll></View>
  {secondary()&&selected()!=="settings"&&selected()!=="editor"&&selected()!=="search"&&<Header surface={selected()==="welcome/main"} locale={p.locale} title={selected()==="library"?t("workbench.mobileComponents"):find(selected())?.view.title[p.locale]??""} back={back}/>}
  {libraryMounted()&&<View style={{flex:1,display:hidden(selected()==="library")}}><MobileLibrary records={records()} locale={p.locale} open={open} extensions={extensions}/></View>}
- {visited().map(route=><View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
- <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
- </View>)}
+ {visited.render()}
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}
  {selected()==="editor"&&<MobileHomeEditor initial={home()} locale={p.locale} records={records()} back={finish} register={register} done={next=>{request++;home.set(next);issue.set("");finish();}}/>}

@@ -49,12 +49,18 @@ export function createLayerRegistry(changed: () => void = () => {}, clock: () =>
   let gesture: { entry: LayerEntry; pointer: number; point: Point } | undefined;
   let swallowed: { pointer: number; time: number } | undefined;
   const top = () => entries.at(-1);
+  let popup: LayerEntry | undefined;
+  function childPopup(open: boolean) {
+    gesture = undefined;
+    popup = open ? top() : undefined;
+  }
   async function dismiss(reason: DismissReason) {
     const current = top();
     if (!current || closing.has(current)) return false;
     closing.add(current);
     try {
       if (await current.beforeClose?.(reason) === false || top() !== current) return false;
+      if (popup === current) childPopup(false);
       let removed = entries.pop()!;
       if (reason === "outside" && current.group) {
         while (entries.length && top()?.group === current.group) removed = entries.pop()!;
@@ -65,7 +71,7 @@ export function createLayerRegistry(changed: () => void = () => {}, clock: () =>
     } catch (cause) { current.onFailure?.(cause); return false; } finally { closing.delete(current); }
   }
   return {
-    top, dismiss,
+    top, dismiss, childPopup,
     snapshot: () => entries.slice(),
     open(entry: LayerEntry) {
       if (entries.some(prior => prior.key === entry.key)) throw new Error("layer_already_registered");
@@ -79,13 +85,14 @@ export function createLayerRegistry(changed: () => void = () => {}, clock: () =>
     escapeKey(repeat: boolean, eventComposing: boolean, keyCode?: number) {
       const current = top();
       if (!current) return false;
+      if (popup === current) return true;
       if (!repeat && !composing && !eventComposing && keyCode !== 229 && current.escape !== false) void dismiss("escape");
       return true;
     },
     press(pointer: number, point: Point, inside: boolean) {
       gesture = undefined; swallowed = undefined;
       const entry = top();
-      if (!entry || inside) return false;
+      if (!entry || inside || entry === popup) return false;
       gesture = { entry, point, pointer }; return true;
     },
     release(pointer: number, point: Point, inside: boolean) {

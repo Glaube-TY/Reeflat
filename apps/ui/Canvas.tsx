@@ -2,7 +2,7 @@ import {Canvas,Text,computed,effect,type Signal,View,cleanup,signal,windowSize,t
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "nsh/base";
-import {PluginView,hasView} from "./PluginView";
+import {PluginView,hasView,viewSequence} from "./PluginView";
 import {feedback} from "./Notifications";
 import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {Button,confirmAction,contextMenu,ring,run,type Item} from "./ShellControls";
@@ -63,12 +63,13 @@ function Dimension(props:{direction:string;box:PanelLayout;area:{width:number;he
    <View focusable={props.visible} role="button" accessibilityLabel={props.label} onPress={begin}><Text style={{fontSize:12,fontWeight:600,color:theme()["accent-contrast"]}}>{Math.round(props.size)}</Text></View>}
  </View>;
 }
+let closingPanels=Promise.resolve();
 export function Board(props:BoardProps){
  const zh=()=>props.locale==="zh";
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
  const workspaceId=props.current.activeWorkspaceId!,context=props.current.context;
  const members=props.current.panels.filter(member=>member.workspaceId===workspaceId);
- const panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
+ const views=viewSequence<Panel>(panelView),panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
  const guides=signal<LayoutUpdate|null>(null),size=signal({width:1,height:1}),epoch=signal(0);
  const history=layoutJournal<Layouts>();
  const surfaces:Surface[]=[];
@@ -79,7 +80,10 @@ export function Board(props:BoardProps){
  });
  let active=true,launcher:ViewRef;
  const close=(surfaceId:string)=>invoke("platform.views.close",{surfaceId}).catch(()=>{});
- cleanup(()=>{active=false;for(const surface of surfaces)void close(surface.surfaceId);});
+ cleanup(()=>{
+  active=false;
+  closingPanels=closingPanels.then(async()=>{for(const surface of surfaces)await close(surface.surfaceId);});
+ });
  async function open(member:Member,index:number){
   const {moduleKey:key,panelId,viewKey}=member;
   const plugin=props.plugins.find(row=>row.key===key),view=plugin?.views.find(row=>row.key===viewKey);
@@ -94,7 +98,15 @@ export function Board(props:BoardProps){
   }
   return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
  }
- run(async()=>{const list=await Promise.all(members.map(open));if(active)panels.set(list);});
+ run(async()=>{
+  await closingPanels;
+  const list:Panel[]=[];
+  for(const member of members){
+   if(!active)return;
+   list.push(await open(member,list.length));
+  }
+  if(active){panels.set(list);list.forEach(views.append);}
+ });
  const snapshot=():Layouts=>Object.fromEntries(panels().map(panel=>[panel.panelId,panel.box()]));
  async function persist(next:Layouts){
   const changed=panels().filter(panel=>next[panel.panelId]&&!sameGeometry(next[panel.panelId],panel.box()));
@@ -138,7 +150,7 @@ export function Board(props:BoardProps){
    if(!active)return;
    const panel=await open(member,members.length);
    if(!active)return;
-   members.push(member);panels.set([...panels(),panel]);
+   members.push(member);panels.set([...panels(),panel]);views.append(panel);
   }:undefined);
  }
  const reach:Reach=async target=>{
@@ -262,7 +274,7 @@ export function Board(props:BoardProps){
  }
  return <View class="flex-1" style={{backgroundColor:theme().canvas}} onLayout={event=>size.set(event.bounds.size)}>
   <View class="absolute" style={{left:0,top:0,bottom:0,right:0}} onPress={()=>chosen.set("")} onContextMenu={event=>contextMenu("canvas",event.pagePosition,[],menu(),props.locale)}/>
-  {panels().map(panelView)}
+  {views.render()}
   {guides()?.verticalGuide!==undefined&&<View class="absolute" style={{left:guides()!.verticalGuide!*size().width,width:1,top:0,bottom:0,backgroundColor:theme().accent}}/>}
   {guides()?.horizontalGuide!==undefined&&<View class="absolute" style={{top:guides()!.horizontalGuide!*size().height,height:1,left:0,right:0,backgroundColor:theme().accent}}/>}
   {props.edit&&<>

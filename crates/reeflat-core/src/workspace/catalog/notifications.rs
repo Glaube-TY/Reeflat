@@ -676,23 +676,35 @@ mod tests {
             let owner = id()?;
             host.accounts.test_account(&owner);
             let target = id()?;
+            let reminder = id()?;
+            let due = (time::OffsetDateTime::now_utc() + time::Duration::minutes(30))
+                .replace_nanosecond(0)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+                .replace('Z', ".000Z");
             view_call(
                 api,
                 &tasks,
                 "tasks/create",
-                json!({"taskId":target,"requestId":id()?,"values":{"title":"通知","priorityKey":null,"startAt":null,"dueAt":null,"sortKey":1,"statusKey":"open"}}),
+                json!({"taskId":target,"requestId":id()?,"values":{"title":"计划","priorityKey":null,"startAt":null,"dueAt":due,"sortKey":0,"statusKey":"open"}}),
             )?;
-            let binding = host.binding("tasks")?;
-            let item = json!({"id":id()?,"occurrenceKey":"once","fireAt":"2026-01-01T00:00:00.000Z","title":{"zh":"提醒","en":"Reminder"},"body":{"zh":"","en":""},"target":{"sourceKey":"task","entityId":target}});
-            let at = fire_at(&item)?;
-            reconcile(
-                &host.root.inner.lock().unwrap().db[3],
-                &binding.installation,
-                "tasks",
-                &[("ordinary".into(), item)],
-                at,
+            view_call(
+                api,
+                &tasks,
+                "tasks/write-reminder",
+                json!({"ownerKind":"task","ownerId":target,"reminderId":reminder,"requestId":id()?,"action":"create","expectedRevision":0,"values":{"anchorKind":"due","offsetSecondsBefore":600,"enabled":true}}),
             )?;
-            let job = host.jobs_for(&binding)?.pop().ok_or(MISSING)?;
+            host.notification_tick()?;
+            let list = host.notifications(
+                &Context::default(),
+                "platform.notifications.list",
+                &json!({"feed":"upcoming","limit":10}),
+            )?;
+            assert_eq!(list["totalCount"], 1);
+            let job = &list["items"][0];
+            assert_eq!(job["notificationId"], reminder);
+            assert_eq!(job["target"]["entityId"], target);
             let open =
                 |v| host.notifications(&Context::default(), "platform.notifications.open", &v);
             let route = open(json!({"jobId":job["jobId"]}))?;
@@ -706,8 +718,8 @@ mod tests {
                     token.clone(),
                     (
                         Instant::now() - Duration::from_secs(elapsed),
-                        string(&job, "jobId").into(),
-                        string(&job, "state").into(),
+                        string(job, "jobId").into(),
+                        string(job, "state").into(),
                         account.into(),
                     ),
                 );

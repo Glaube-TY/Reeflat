@@ -27,7 +27,250 @@ pub(super) fn page(mut entries: Vec<Value>, v: &Value, state: &str, limit: usize
     entries.drain(..offset.min(end));
     Ok(json!({"items":entries,"totalCount":total,"nextCursor":next}))
 }
+fn index_offset(v: &Value, key: &str) -> Result<usize> {
+    v.get(key).map_or(Ok(0), |n| {
+        usize::try_from(n.as_u64().ok_or(ARG)?).map_err(|_| ARG)
+    })
+}
+fn index_window(v: &Value) -> Result<(usize, usize)> {
+    let limit = index_offset(v, "limit")?;
+    let ext = string(v, "fileExtension");
+    let filter = if v.get("filter").is_some() {
+        &v["filter"]
+    } else {
+        v
+    };
+    require(
+        (1..=5).contains(&limit)
+            && (1..=16).contains(&ext.len())
+            && ext
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && (1..=128).contains(&string(filter, "mime").len()),
+        ARG,
+    )?;
+    Ok((limit, index_offset(v, "offset")?))
+}
+fn simple_note(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_ascii() || ('\u{3400}'..='\u{9fff}').contains(&ch))
+}
+fn index_stamp(seconds: i64) -> Result<String> {
+    Ok(stamp(seconds)?.replace(".000Z", "Z"))
+}
 impl Session<'_> {
+    fn branch_page(&self, s: &Stores, v: &Value, state: &str) -> Result<Value> {
+        let (limit, offset) = index_window(v)?;
+        let parent = string(v, "parentId");
+        require(
+            v["parentId"].is_string() && (parent.is_empty() || is_id(parent)),
+            ARG,
+        )?;
+        let state = hash(&(state, string(v, "fileExtension"), string(v, "mime"), parent))?;
+        require(
+            v.get("state")
+                .is_none_or(|token| token == "" || token == &state),
+            CONFLICT,
+        )?;
+        let mut rows=s.db[1].prepare("SELECT f.file_id, EXISTS(SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file' AND c.entity_id=f.file_id AND json_array_length(CAST(c.conflicts AS TEXT))>0) FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o ON o.object_id=v.object_id WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND o.mime=?")?;
+        let mut files = vec![];
+        for row in rows.query_map(
+            params![self.module, string(v, "fileExtension"), string(v, "mime")],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )? {
+            let (file, conflicted) = row?;
+            if conflicted {
+                return Ok(
+                    json!({"items":[],"state":state,"missing":[],"conflicted":true,"totalCount":0}),
+                );
+            }
+            files.push(file);
+        }
+        let mut missing = vec![];
+        let mut items = vec![];
+        for file in files {
+            let c = self.current_file(s, &file)?.ok_or(BAD)?;
+            if let Some(d) = self.display(s, &c, true)? {
+                if d["parentId"] == parent && missing.is_empty() {
+                    items.push(json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"title":d["title"],"icon":d["icon"],"tags":d["tags"],"updated":d["updated"]}));
+                }
+            } else {
+                items.clear();
+                missing.push(json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash}));
+                if missing.len() == 5 {
+                    break;
+                }
+            }
+        }
+        items.sort_by_cached_key(|item| {
+            (
+                string(item, "title").to_ascii_lowercase(),
+                string(item, "fileId").to_owned(),
+            )
+        });
+        let total = items.len();
+        let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+        Ok(
+            json!({"items":items,"state":state,"missing":missing,"conflicted":false,"totalCount":total}),
+        )
+    }
+    fn filtered_page(&self, s: &Stores, v: &Value, state: &str) -> Result<Value> {
+        let filter = &v["filter"];
+        let (limit, offset) = index_window(v)?;
+        let window = index_offset(v, "ascendingWindow")?;
+        let title = string(filter, "title");
+        let tag = string(filter, "tag");
+        let prefix = v["pathPrefix"].as_str().ok_or(ARG)?;
+        let cursor = &filter["scanAfter"];
+        let scanning = !cursor.is_null();
+        let all_notes = scanning
+            && self.module == "notes"
+            && v["fileExtension"] == "md"
+            && filter["mime"] == "text/markdown"
+            && prefix.is_empty();
+        if !all_notes {
+            valid_path(prefix)?;
+        }
+        require(
+            offset <= 50 - limit
+                && (window == 0 || (offset + limit..=50).contains(&window))
+                && (!scanning || offset == 0 && window == 0)
+                && filter.get("title").is_none_or(Value::is_string)
+                && filter.get("tag").is_none_or(Value::is_string)
+                && title.len() <= 640
+                && tag.len() <= 256,
+            ARG,
+        )?;
+        require(v.get("sortBy").is_none_or(Value::is_string), ARG)?;
+        let column = match string(v, "sortBy") {
+            "" | "updated" => "updated_at",
+            "created" => "created_at",
+            _ => return Err(ARG),
+        };
+        let after = if scanning && cursor != &json!({}) {
+            let at = string(cursor, "at");
+            let file = string(cursor, "fileId");
+            require(
+                cursor.as_object().is_some_and(|o| o.len() == 2) && is_id(file) && at.len() == 20,
+                ARG,
+            )?;
+            let whole = at.strip_suffix('Z').ok_or(ARG)?;
+            let seconds = reeflat_contract::wire::parse_utc_time(&format!("{whole}.000Z"))
+                .map_err(|_| ARG)?
+                / 1_000_000;
+            require(index_stamp(seconds)? == at, ARG)?;
+            Some((seconds, file))
+        } else {
+            None
+        };
+        let match_display = !title.is_empty() || !tag.is_empty();
+        let probe = all_notes
+            && !title.is_empty()
+            && simple_note(title)
+            && !title.contains([' ', '\t', '\r', '\n', '\'']);
+        let budget = if probe {
+            40
+        } else if window != 0 {
+            window
+        } else {
+            offset + limit
+        };
+        let mut stmt=s.db[1].prepare(&format!("SELECT f.file_id,f.created_at,f.updated_at FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o ON o.object_id=v.object_id WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND o.mime=? ORDER BY f.{column} DESC,f.file_id DESC"))?;
+        let mut rows = stmt.query(params![
+            self.module,
+            string(v, "fileExtension"),
+            string(filter, "mime")
+        ])?;
+        let mut candidates = vec![];
+        let mut next = None;
+        let mut examined = 0;
+        let path = format!("{prefix}/").to_ascii_lowercase();
+        let needle = title.to_ascii_lowercase();
+        while let Some(row) = rows.next()? {
+            let file: String = row.get(0)?;
+            let created: i64 = row.get(1)?;
+            let updated: i64 = row.get(2)?;
+            let sort = if column == "created_at" {
+                created
+            } else {
+                updated
+            };
+            if after.is_some_and(|key| (sort, file.as_str()) >= key) {
+                continue;
+            }
+            let c = self.current_file(s, &file)?.ok_or(BAD)?;
+            if !all_notes && !c.path().to_ascii_lowercase().starts_with(&path) {
+                continue;
+            }
+            let display = self.display(s, &c, false)?;
+            let needs = match_display
+                && display
+                    .as_ref()
+                    .is_none_or(|d| !tag.is_empty() && !d["tags"].is_array());
+            if let Some(d) = &display
+                && match_display
+                && !needs
+            {
+                let name = string(d, "title");
+                let broad = all_notes && (!simple_note(title) || !simple_note(name));
+                if !broad && !name.to_ascii_lowercase().contains(&needle)
+                    || !tag.is_empty()
+                        && !d["tags"]
+                            .as_array()
+                            .is_some_and(|tags| tags.contains(&filter["tag"]))
+                {
+                    continue;
+                }
+            }
+            examined += 1;
+            if probe && examined == budget {
+                next = Some(json!({"at":index_stamp(updated)?,"fileId":file}));
+            }
+            let skipped = if probe && needs && c.size <= 65536 {
+                let bytes = c.bytes(s)?;
+                let text = String::from_utf8_lossy(&bytes);
+                !text.contains('\\')
+                    && simple_note(&text)
+                    && !text.to_ascii_lowercase().contains(&needle)
+            } else {
+                false
+            };
+            if !skipped {
+                let mut source = json!({"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash});
+                if let Some(d) = display {
+                    source["display"] = json!({"title":d["title"],"icon":d["icon"]});
+                }
+                candidates.push((json!({"fileId":file,"path":c.path(),"createdAt":index_stamp(created)?,"updatedAt":index_stamp(updated)?,"source":source}),needs));
+            }
+            if examined == budget || probe && candidates.len() == limit {
+                break;
+            }
+        }
+        if window != 0 {
+            candidates.reverse();
+        }
+        let missing: Vec<_> = candidates
+            .iter()
+            .filter(|(_, needs)| *needs)
+            .take(limit)
+            .map(|(entry, _)| entry)
+            .collect();
+        let items: Vec<_> = candidates
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .filter(|_| scanning || missing.is_empty())
+            .map(|(entry, _)| entry)
+            .collect();
+        let mut result = json!({"items":items,"missing":missing,"state":state});
+        if let Some(cursor) = next
+            && items.len() < limit
+        {
+            result["nextAfter"] = cursor;
+        }
+        Ok(result)
+    }
+
     pub(super) fn file_state(&self, s: &Stores) -> Result<String> {
         let db = &s.db[1];
         let mut stmt=db.prepare("SELECT f.file_id,f.revision,v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision WHERE f.module_key=? ORDER BY f.file_id")?;
@@ -171,12 +414,10 @@ impl Session<'_> {
     pub(super) fn file_index(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
         let state = self.file_state(s)?;
         let limit = v["limit"].as_u64().unwrap_or(20) as usize;
-        let branch = op == "files.index.branch";
-        let recent = matches!(op, "files.recent" | "files.index.filtered");
+        let recent = op == "files.recent";
         let prefix = string(v, "pathPrefix");
         let ext = string(v, "fileExtension");
         let mut items = vec![];
-        let mut missing = vec![];
         let mut conflicts = 0;
         match op {
             "files.index.rebuild" => return self.rebuild(s, &state),
@@ -241,7 +482,9 @@ impl Session<'_> {
                     && (v["newestUpdated"] != true || v["deleted"] != true),
                 ARG,
             )?,
-            "files.recent" | "files.index.filtered" => {
+            "files.index.filtered" => return self.filtered_page(s, v, &state),
+            "files.index.branch" => return self.branch_page(s, v, &state),
+            "files.recent" => {
                 require(
                     limit <= 5
                         && number(v, "offset") <= 50 - limit as i64
@@ -249,26 +492,7 @@ impl Session<'_> {
                         && matches!(string(v, "sortBy"), "" | "created" | "updated"),
                     ARG,
                 )?;
-                if !prefix.is_empty() || v["filter"]["scanAfter"].is_null() {
-                    valid_path(prefix)?
-                }
-            }
-            "files.index.branch" => {
-                require(
-                    limit <= 5
-                        && !ext.is_empty()
-                        && ext.len() <= 16
-                        && ext
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                        && (1..=128).contains(&string(v, "mime").len())
-                        && (string(v, "parentId").is_empty() || is_id(string(v, "parentId"))),
-                    ARG,
-                )?;
-                require(
-                    v["state"].as_str().is_none_or(|token| token == state),
-                    CONFLICT,
-                )?
+                valid_path(prefix)?
             }
             "files.lookup" => (),
             "files.index.references" => return self.references(s, v, &state),
@@ -341,46 +565,12 @@ impl Session<'_> {
             if self.has_conflict(s, &file)? {
                 conflicts += 1
             }
-            if branch {
-                if v["mime"] != json!(c.mime) {
-                    continue;
-                }
-                let mut head = json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash});
-                if let Some(d) = self.display(s, &c, true)? {
-                    if d["parentId"] != v["parentId"] {
-                        continue;
-                    }
-                    for k in ["title", "icon", "tags", "updated"] {
-                        head[k] = d[k].clone()
-                    }
-                    items.push(head)
-                } else {
-                    missing.push(head)
-                }
-            } else if recent {
+            if recent {
                 let mut entry = json!({"fileId":file,"path":c.path(),"createdAt":at,"updatedAt":stamp(updated)?});
-                if op == "files.index.filtered" || v["includeDisplay"] == true {
-                    let filter = &v["filter"];
-                    if !filter.is_null() && filter["mime"] != json!(c.mime) {
-                        continue;
-                    }
+                if v["includeDisplay"] == true {
                     let mut source = json!({"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash});
                     if let Some(d) = self.display(s, &c, false)? {
-                        if !string(&d, "title")
-                            .to_lowercase()
-                            .contains(&string(filter, "title").to_lowercase())
-                            || filter["tag"].is_string()
-                                && !d["tags"]
-                                    .as_array()
-                                    .is_some_and(|a| a.contains(&filter["tag"]))
-                        {
-                            continue;
-                        }
                         source["display"] = json!({"title":d["title"],"icon":d["icon"]})
-                    } else if !filter.is_null() {
-                        entry["source"] = source;
-                        missing.push(entry);
-                        continue;
                     }
                     entry["source"] = source
                 }
@@ -400,13 +590,6 @@ impl Session<'_> {
         let mut result = page(items, v, &state, limit)?;
         match op {
             "files.recent" => Ok(result["items"].take()),
-            "files.index.filtered" => {
-                Ok(json!({"items":result["items"],"state":state,"missing":missing}))
-            }
-            "files.index.branch" => Ok(
-                json!({"items":result["items"],"state":state,"missing":missing,"conflicted":conflicts!=0,"totalCount":result["totalCount"]}),
-            ),
-
             _ => {
                 result["state"] = json!(state);
                 if conflicts != 0 {

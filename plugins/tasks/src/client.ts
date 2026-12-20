@@ -1,7 +1,7 @@
 import {newReeflatId,OperationError,type Invoke} from '@reeflat/contracts';
 import {taskRecord,validateTaskValues} from './model.ts';
 import type {TaskQuery,TaskCollection} from './collections.ts';
-import {createAssetClient} from '../../../sdk/plugin/assets-client';
+import {createAssetClient,type AssetRuntime} from '../../../sdk/plugin/assets-client';
 import {organizationDefaults} from './validation.ts';
 import type {NotificationConflicts} from '../../../sdk/plugin';
 export type TaskRow=ReturnType<typeof taskRecord>;
@@ -23,7 +23,8 @@ export function decodeTaskPage(value:unknown):TaskPage {
  return {items:rows,nextCursor:value.nextCursor as string|null,totalCount:Number(value.totalCount)};
 }
 type Pending={requestId:string;verify:(result:unknown)=>void;finish:()=>Promise<unknown>};
-export function createTasksClient(invoke:Invoke){
+export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
+ const allocateId=runtime?.allocateId??newReeflatId;
  let calls:Promise<unknown>=Promise.resolve();
  const call=<T>(operation:string,input:unknown={}):Promise<T>=>{const next=calls.then(()=>invoke(operation,input) as Promise<T>);calls=next.catch(()=>{});return next;};
  let pending:Pending|null=null,flight:Promise<unknown>|null=null;
@@ -59,9 +60,9 @@ export function createTasksClient(invoke:Invoke){
   if(state.status==='superseded'){bodyPending=null;return {...await body(original.taskId),superseded:true};}
   if(state.status!=='committed'||state.fileId!==original.fileId)failure();bodyPending=null;return body(original.taskId);
  }
- const assets=createAssetClient(call);
+ const assets=createAssetClient(call,runtime);
  async function save(row:TaskRow,patch:Partial<ReturnType<typeof taskValues>>){
-  const values=validateTaskValues({...taskValues(row),...patch}),requestId=newReeflatId();
+  const values=validateTaskValues({...taskValues(row),...patch}),requestId=await allocateId();
   return write('update',{taskId:row.taskId,requestId,expectedRevision:row.revision,values},ack('taskId',row.taskId,row.revision+1),()=>read(row.taskId));
  }
  return {
@@ -74,33 +75,35 @@ export function createTasksClient(invoke:Invoke){
     return {fileId:state.fileId as string,revision:state.expectedRevision as number,text};
    }return null;
   },
-  async saveBody(taskId:string,previous:{revision:number;fileId:string|null},text:string){if(pending||flight||bodyPending||bodyFlight)throw new OperationError('conflict');const bytes=new TextEncoder().encode(text);if(bytes.length>1048576)throw new OperationError('body_too_large');const original={taskId,fileId:previous.fileId??newReeflatId(),requestId:newReeflatId(),revision:previous.revision,text,commitSent:false};bodyPending=original;const work=(async()=>{try{await call('body-begin',{taskId,fileId:original.fileId,requestId:original.requestId,expectedRevision:previous.revision,totalBytes:bytes.length});return await continueBody();}catch(error){if(known(error)){const state=await call<any>('body-state',{requestId:original.requestId}).catch(()=>null);if(state?.status==='superseded'){bodyPending=null;return {...await body(taskId),superseded:true};}if(!original.commitSent&&(!state||state.status==='unknown'&&!state.fileId))bodyPending=null;}throw error;}})();bodyFlight=work;try{return await work;}finally{bodyFlight=null;}},
+  async saveBody(taskId:string,previous:{revision:number;fileId:string|null},text:string){if(pending||flight||bodyPending||bodyFlight)throw new OperationError('conflict');const bytes=new TextEncoder().encode(text);if(bytes.length>1048576)throw new OperationError('body_too_large');const work=(async()=>{
+   const original={taskId,fileId:previous.fileId??await allocateId(),requestId:await allocateId(),revision:previous.revision,text,commitSent:false};bodyPending=original;
+   try{await call('body-begin',{taskId,fileId:original.fileId,requestId:original.requestId,expectedRevision:previous.revision,totalBytes:bytes.length});return await continueBody();}catch(error){if(known(error)){const state=await call<any>('body-state',{requestId:original.requestId}).catch(()=>null);if(state?.status==='superseded'){bodyPending=null;return {...await body(taskId),superseded:true};}if(!original.commitSent&&(!state||state.status==='unknown'&&!state.fileId))bodyPending=null;}throw error;}})();bodyFlight=work;try{return await work;}finally{bodyFlight=null;}},
   async writeOrganization(kind:OrganizationKind,row:Organization|null,values:Record<string,unknown>,action='update'){
-   const entityId=row?.[kind==='saved-view'?'viewId':kind==='section'?'sectionId':kind==='tag'?'tagId':'projectId']??newReeflatId(),requestId=newReeflatId();
+   const entityId=row?.[kind==='saved-view'?'viewId':kind==='section'?'sectionId':kind==='tag'?'tagId':'projectId']??await allocateId(),requestId=await allocateId();
    return write('write-organization',{kind,entityId,requestId,expectedRevision:row?.revision??0,action:row?action:'create',values},value=>{if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||!value.records.some(a=>object(a)&&Object.values(a).includes(entityId)))failure();},async()=>entityId);
   },
   async batch(rows:TaskRow[],values:Partial<ReturnType<typeof taskValues>>,action='update'){
-   const requestId=newReeflatId(),items=rows.map(row=>({taskId:row.taskId,expectedRevision:row.revision,action,...(action==='delete'?{}:{values})}));
+   const requestId=await allocateId(),items=rows.map(row=>({taskId:row.taskId,expectedRevision:row.revision,action,...(action==='delete'?{}:{values})}));
    return write('batch',{requestId,items},value=>{if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||rows.some(row=>!(value.records as unknown[]).some(a=>object(a)&&a.taskId===row.taskId&&a.revision===row.revision+1)))failure();},async()=>Promise.all(rows.map(row=>read(row.taskId,true))));
   },
   async reorder(first:TaskRow,second:TaskRow){
 
    if(first.sortKey===second.sortKey)throw new OperationError('task_order_conflict');
-   const requestId=newReeflatId(),left=second.sortKey,right=first.sortKey;return write('batch',{requestId,items:[{taskId:first.taskId,expectedRevision:first.revision,action:'update',values:{sortKey:left}},{taskId:second.taskId,expectedRevision:second.revision,action:'update',values:{sortKey:right}}]},value=>{if(!object(value)||value.requestId!==requestId)failure();},async()=>read(first.taskId));},
+   const requestId=await allocateId(),left=second.sortKey,right=first.sortKey;return write('batch',{requestId,items:[{taskId:first.taskId,expectedRevision:first.revision,action:'update',values:{sortKey:left}},{taskId:second.taskId,expectedRevision:second.revision,action:'update',values:{sortKey:right}}]},value=>{if(!object(value)||value.requestId!==requestId)failure();},async()=>read(first.taskId));},
   subtasks:async(taskId:string,cursor?:string,completed=false)=>decodeTaskPage(await call('subtasks',{taskId,completed,...(cursor?{cursor}:{})})),
-  async undo(event:Activity){const requestId=newReeflatId();return write('undo',{activityId:event.activityId,requestId},value=>{if(!object(value)||value.requestId!==requestId)failure();},()=>read(event.taskId,true));},
+  async undo(event:Activity){const requestId=await allocateId();return write('undo',{activityId:event.activityId,requestId},value=>{if(!object(value)||value.requestId!==requestId)failure();},()=>read(event.taskId,true));},
   preferences:()=>call<TaskPreferences>('preferences'),
   setPreferences:(value:TaskPreferences['value'],state:string)=>call<TaskPreferences>('set-preferences',{value,state}),
   command:(operation:string,id?:string)=>call(operation,id===undefined?{}:{id}),
   async create(title:string,startAt:string|null=null,organization:Partial<Pick<TaskRow,'projectId'|'sectionId'|'parentId'|'tagIds'|'planDay'|'deferUntil'|'someday'|'priorityKey'|'statusKey'>>={}){
-   const taskId=newReeflatId(),requestId=newReeflatId(),values=validateTaskValues({title,statusKey:'open',priorityKey:null,startAt,dueAt:null,sortKey:Date.now(),...organizationDefaults,...organization});
+   const taskId=await allocateId(),requestId=await allocateId(),values=validateTaskValues({title,statusKey:'open',priorityKey:null,startAt,dueAt:null,sortKey:Date.now(),...organizationDefaults,...organization});
    return write('create',{taskId,requestId,values},ack('taskId',taskId,1),()=>read(taskId));
   },
   async complete(row:TaskRow){
    if(!row.seriesId)return save(row,{statusKey:row.statusKey==='completed'?'open':'completed'});
    if(row.statusKey!=='open')throw new OperationError('conflict');
    const series=await call<{revision:number}>('read-series',{seriesId:row.seriesId});
-   const requestId=newReeflatId(),nextTaskId=newReeflatId(),nextPhaseId=newReeflatId();
+   const requestId=await allocateId(),nextTaskId=await allocateId(),nextPhaseId=await allocateId();
    return write('advance-series',{taskId:row.taskId,expectedRevision:row.revision,expectedSeriesRevision:series.revision,requestId,nextTaskId,nextPhaseId,statusKey:'completed'},value=>{
     if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||!value.records.some(a=>object(a)&&a.taskId===row.taskId&&a.revision===row.revision+1)||!value.records.some(a=>object(a)&&a.taskId===nextTaskId&&a.revision===1))failure();
    },()=>read(row.taskId));
@@ -112,7 +115,7 @@ export function createTasksClient(invoke:Invoke){
    return page;
   },
   async saveReminder(owner:ReminderOwner,row:Reminder|null,values:{anchorKind:'start'|'due';offsetSecondsBefore:number;enabled:boolean}|null){
-   const reminderId=row?.reminderId??newReeflatId(),requestId=newReeflatId(),revision=row?.revision??0;
+   const reminderId=row?.reminderId??await allocateId(),requestId=await allocateId(),revision=row?.revision??0;
    const action=values===null?'delete':row?'update':'create';
    values=values===null?null:{anchorKind:values.anchorKind,offsetSecondsBefore:values.offsetSecondsBefore,enabled:values.enabled};
    return write('write-reminder',{...owner,reminderId,requestId,expectedRevision:revision,action,...(values===null?{}:{values})},ack('reminderId',reminderId,revision+1),()=>call<Reminder>('read-reminder',{ownerKind:owner.ownerKind,reminderId,includeDeleted:true}));

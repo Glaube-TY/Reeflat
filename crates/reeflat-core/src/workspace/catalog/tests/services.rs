@@ -95,6 +95,73 @@ pub(in crate::workspace::catalog) fn view_call(
     result
 }
 #[test]
+fn cold_index_builtin_notes() -> Result<()> {
+    with_services(|_host, api, notes, _tasks| {
+        let invoke = |key: &str, input| view_call(api, &notes, &format!("notes/{key}"), input);
+        let parent = id()?;
+        for n in 0..9 {
+            let mut request = json!({"noteId":if n==0{parent.clone()}else{id()?},"requestId":id()?,"title":format!("Coast {n}"),"body":"Wave","tags":["shore"]});
+            if n == 8 {
+                request["parentId"] = json!(parent);
+            }
+            assert_eq!(invoke("create", request)?["published"], true);
+        }
+        let mut request = json!({"limit":5});
+        let mut roots = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let page = invoke("list-children", request.clone())?;
+            if let Some(cursor) = page["loading"]["cursor"].as_str() {
+                request["continuation"] = json!(cursor);
+                continue;
+            }
+            assert_eq!(page["totalCount"], 8);
+            for row in page["items"].as_array().unwrap() {
+                assert!(roots.insert(string(row, "fileId").to_owned()));
+            }
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                break;
+            };
+            request = json!({"cursor":cursor,"limit":5});
+        }
+        assert_eq!(roots.len(), 8);
+        assert_eq!(
+            invoke("list-children", json!({"parentId":parent,"limit":5}))?["totalCount"],
+            1
+        );
+        let mut topic = json!({"keyword":"Coast","tag":"shore","count":10,"offset":0});
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let page = invoke("topic-page", topic.clone())?;
+            topic["state"] = page["state"].clone();
+            if page["pending"] == true {
+                continue;
+            }
+            let rows = page["items"].as_array().unwrap();
+            for item in rows {
+                assert!(ids.insert(string(item, "fileId").to_owned()));
+            }
+            if rows.len() < 5 {
+                break;
+            }
+            topic["offset"] = json!(5);
+        }
+        assert_eq!(ids.len(), 9);
+        let mut query = json!({"query":"Coast","limit":5,"locale":"zh"});
+        for _ in 0..24 {
+            let page = invoke("search", query.clone())?;
+            for row in page["items"].as_array().unwrap() {
+                assert!(ids.remove(string(row, "id")));
+            }
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                assert!(ids.is_empty());
+                return Ok(());
+            };
+            query["cursor"] = json!(cursor);
+        }
+        panic!("search did not terminate")
+    })
+}
+#[test]
 fn builtin_service_round_trip() -> Result<()> {
     with_services(|host, api, notes, tasks| {
         let invoke = |view: &Value, operation: &str, input: Value| {

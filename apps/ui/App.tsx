@@ -1,6 +1,6 @@
 import {translate} from "./language";
 import type {NoticeRoute} from "./notification-feed";
-import {refreshViews,retirementChannel} from "./view-host";
+import {pollViews,retirementChannel} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
@@ -32,7 +32,7 @@ function StartupScreen() {
     if(ticket===request)applyWorkbench(current);
   }
   async function updates(){
-    refreshViews();
+    void pollViews();
     if(checking||!context||!active)return;
     checking=true;
     try{

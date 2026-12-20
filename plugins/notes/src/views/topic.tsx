@@ -38,7 +38,7 @@ export function TopicFilters(p:{locale:"zh"|"en";settings:()=>Filters;disabled:b
      <Text style={{color:theme().text,fontSize:14}}>{t(caption)}</Text>
      <Input ref={node=>{if(key==="folder")firstField=node;}} accessibilityLabel={t(caption)} value={input()[key]} maxLength={limit} placeholder={t(hint)} onChange={event=>{dirty=true;failed.set(false);input.set({...input(),[key]:event.value});}}
       onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} onBlur={()=>void save()} onSubmit={()=>void save()}
-      style={{height:36,paddingHorizontal:10,color:theme().text,backgroundColor:theme()["input-bg"],placeholderColor:theme()["text-secondary"],borderColor:theme()["input-border"],borderWidth:1,borderRadius:6}}/>
+      focusStyle={{borderColor:theme().accent}} style={{height:36,paddingHorizontal:10,color:theme().text,backgroundColor:theme()["input-bg"],placeholderColor:theme()["text-secondary"],borderColor:theme()["input-border"],borderWidth:1,borderRadius:6}}/>
     </View>)}
     {failed()&&<Text role="alert" style={{color:theme().danger}}>{t("filtersWereNotSavedCheckTheValues")}</Text>}
    </View>});

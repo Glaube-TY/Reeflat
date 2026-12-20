@@ -404,7 +404,7 @@ export function createHost(player) {
   const mark=()=>history.pushState({reeflatMobile:true},"");
   if(mobile)window.addEventListener("popstate",()=>{
     if(unwinding){unwinding=false;if(guard)mark();return;}
-    if(!guard)return;
+    if(!guard||history.state?.reeflatMobile)return;
     mark();
     player.hostEvent("back");
   });
