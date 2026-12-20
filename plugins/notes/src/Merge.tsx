@@ -81,7 +81,7 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
   }finally{busy.set(false);}
  }
  const close=noteDialog(t("mergeChanges"),800,()=><>
-  {comparison()?<Scroll style={{height:Math.min(352,windowSize().height-240)}}>
+  {comparison()?<Scroll style={{height:Math.min(366,windowSize().height-240)}}>
    <Text style={{color:theme().text,paddingBottom:8}}>{message(locale,"markdown.reviewAndEditTheFinalTextThenSave")}</Text>
    {conflicts().map(key=><View style={{gap:8,padding:12,marginBottom:8,borderWidth:1,borderRadius:6,borderColor:theme().border}}>
     <Text style={{color:theme().text,fontWeight:600}}>{t(names[key as keyof typeof names])}</Text>
@@ -92,7 +92,7 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
      <Text style={{fontFamily:"monospace",color:theme().text}}>{"local" in part?part[side]:""}</Text></View>)}
     <Button label={zh?"保留两者":"Keep both"} selected={parts()[index]==="both"} disabled={locked()||!!request} press={()=>choose(index,"both")}/>
    </View>)}
-   {body()!==null&&<Input multiline accessibilityLabel={t("mergeChanges")} value={body()!} onChange={event=>body.set(event.value)} style={{height:240,padding:16,color:theme().text,backgroundColor:theme()["input-bg"],borderRadius:6,borderWidth:1,borderColor:theme().border}} disabled={locked()||!!request}/>}
+   {body()!==null&&<Input multiline accessibilityLabel={t("mergeChanges")} value={body()!} onChange={event=>body.set(event.value)} style={{height:240,marginBottom:6,padding:16,color:theme().text,backgroundColor:theme()["input-bg"],borderRadius:6,borderWidth:1,borderColor:theme().border}} disabled={locked()||!!request}/>}
   </Scroll>:busy()&&<Text style={{color:theme().text}}>{t("readingBothVersions")}</Text>}
   {!!error()&&<Text role="alert" style={{color:theme().danger}}>{error()}</Text>}
   {stale()?<Button label={t("compareAgain")} disabled={busy()} press={compare}/>:<Button variant="primary" label={message(locale,"markdown.mergeAndSave")} disabled={locked()||!comparison()||body()===null||conflicts().some(key=>!fields()[key])} press={confirm}/>}

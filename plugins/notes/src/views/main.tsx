@@ -36,11 +36,12 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const id=signal("");
  effect(()=>id.set(current()?.file.fileId??""));
  const title=()=>String(current()?.note.fields.title??""),icon=()=>current()?.note.fields.icon as string|null??null;
- const tags=()=>current()?.note.fields.tags as string[]??[],single=()=>width()<=600,touch=()=>p.surface().mount!=="desktop"||single();
+ const tags=()=>current()?.note.fields.tags as string[]??[],single=()=>width()<=600,touch=()=>p.surface().mount!=="desktop";
  const visible=()=>p.visible!==false&&p.available;
  const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||!!draft.attempt()||draft.merge();
- const resources=noteResources(api,p.locale,id,source=>!!editor?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch);
- let titleInput:ViewRef,tagField:ViewRef,editor:MarkdownHandle,tree:{showTag:(tag:string)=>void;reveal:()=>void};
+ const editor=signal<MarkdownHandle|null>(null);
+ const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch);
+ let titleInput:ViewRef,tagField:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
  let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false,saved:Sidebar|undefined;
  const hover=compact?undefined:hoverPreview<string>(p.session,(fileId,protect)=><NotesView {...p} compact={{id:fileId,protect,open}}/>);
  const key="notes-sidebar";
@@ -155,9 +156,10 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    if(ticket===linkTicket&&id()===fileId&&value.kind==="note")hover.enter(value.id,anchor);
   },()=>{});
  }
- const inset=()=>documentWidth()>600?Math.max(65,(documentWidth()-780)/2):20;
+ const reading=()=>documentWidth()>600&&editor()?.mode()!=="split";
+ const inset=()=>width()<=680?12:reading()?Math.max(65,(documentWidth()-780)/2):20;
  function status(){
-  return <View class="flex-row items-center" style={{flexShrink:1}}>
+  return <View class="flex-row items-center" style={{flexShrink:1,gap:8}}>
    <Text role="status" style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
     {resources.error()||draft.problem()||(p.readOnly?t("readOnly"):draft.status())}
    </Text>
@@ -172,14 +174,13 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} hover={(target,node)=>{if(!touch())hover?.enter(target,node);}} leave={()=>hover?.leave()}/>
    <View class="flex-1"/><Text style={{fontSize:12,color:theme()["text-muted"]}}>{value} {zh?"字符":"characters"}</Text>{status()}</View>;
  }
- const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={actions=>editor=actions}
+ const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
    options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
-   status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?4:inset()} count={compact?()=>null:count}
+   status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} count={compact?()=>null:count}
    source={current()?.note.body??""} onChange={body=>draft.change({},body)} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
    onLink={resources.link} onFiles={resources.files} onSave={draft.save} image={resources.image} onHoverLink={hoverLink} completions={resources.completions}/>;
- if(compact)return <View class="flex-1" style={{padding:4,gap:4}}>
-  {id()?<><View class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text>
-   <Button variant="icon" icon="reeflat-expand" label={t("expand")} press={()=>compact.open(id())}/></View>
+ if(compact)return <View class="flex-1" style={{padding:16,gap:8}}>
+  {id()?<><View role="button" focusable accessibilityLabel={title()} onPress={()=>compact.open(id())} class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text></View>
    {content()}{(draft.problem()||draft.pending()||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
  </View>;
  const showTree=()=>!single()||navigation()||!id(),showDocument=()=>!single()||!!id()&&!navigation();
@@ -195,29 +196,30 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
    <NotesSidebar api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
     disabled={!writable()||!!action()||draft.creating()||merging()} bind={value=>tree=value} query={query.set} outline={()=>outline()?.()??<Text style={{color:theme()["text-muted"]}}>{t("selectANote")}</Text>}
-    fold={folded=>editor?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
+    fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
    {!single()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeNotesSidebar")} width={sidebarWidth()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}
   </View>
   <View class="flex-1" onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
    onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
    onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
    {id()?<View class="flex-1" style={{flexDirection:"column"}}>
-    <View style={{paddingLeft:single()?12:documentWidth()>600?inset()-45:20,paddingRight:single()?12:20,paddingTop:single()?0:width()<=680?8:20,paddingBottom:4,gap:single()?0:4}}>
-     <View class="flex-row items-center" style={{gap:8}}>
-      {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={44} width={44} press={()=>void back()}/>}
-      {width()>680&&titleRow()}<View class="flex-1" style={{display:width()<=680?"flex":"none"}}/>{modes()?.()}
+    <View style={{paddingLeft:reading()?inset()-45:inset(),paddingRight:width()<=680?12:20,paddingTop:single()?0:width()<=680?16:20,paddingBottom:single()?0:width()<=680?8:4,gap:single()?0:4}}>
+     <View class="flex-row items-center" style={{gap:8,minHeight:single()?44:0}}>
+      {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={touch()?44:32} width={touch()?44:32} press={()=>void back()}/>}
+      {single()?<View class="flex-1"/>:titleRow()}{modes()?.()}
      </View>
-     {width()<=680&&<View class="flex-row items-center">{titleRow()}</View>}
+     {single()&&<View class="flex-row items-center">{titleRow()}</View>}
     </View>
     {!!draft.titleError()&&<Text role="alert" style={{paddingVertical:10,paddingHorizontal:20,color:theme().warning,backgroundColor:theme()["warning-soft"]}}>{draft.titleError()}</Text>}
-    <View class="flex-row flex-wrap items-center" onMouseEnter={()=>tagHover.set(true)} onMouseLeave={()=>tagHover.set(false)} style={{paddingHorizontal:single()?12:inset(),gap:4,paddingBottom:single()?4:8}}>
-     {tags().map((value,index)=><View class="flex-row items-center" style={{backgroundColor:theme()["surface-soft"],borderRadius:6}}>
+    <View class="flex-row flex-wrap items-center" onMouseEnter={()=>tagHover.set(true)} onMouseLeave={()=>tagHover.set(false)} style={{paddingHorizontal:inset(),gap:4,paddingBottom:single()?4:8}}>
+     {tags().map((value,index)=><View class="flex-row items-center">
+      <View class="absolute" style={{pointerEvents:"none",top:touch()?10:0,left:0,right:0,height:24,backgroundColor:theme()["surface-soft"],borderRadius:6}}/>
       <Button variant="ghost" label={value} width={touch()&&value.length<2?44:undefined} height={touch()?44:24} fontSize={12} press={()=>{tree.showTag(value);navigation.set(true);}}/>
       <Button variant="icon" icon="reeflat-close" disabled={controlsDisabled()} size={12} label={t("removeTag",[value])} height={touch()?44:24} width={touch()?44:20} press={()=>draft.change({tags:tags().filter((_,i)=>i!==index)})}/>
      </View>)}
      {tagging()?<Input accessibilityLabel={t("documentTag")} ref={node=>tagField=node} value={tag()} placeholder={t("tagName")} onChange={event=>tag.set(event.value)} onCompositionChange={event=>tagIME=event.composing}
       onSubmit={()=>finishTag()} onBlur={()=>finishTag()} style={{width:128,height:touch()?44:28,color:theme().text,backgroundColor:theme()["input-bg"]}}/>:
-      <View style={{opacity:touch()||tagHover()?1:0}}><Button variant="ghost" icon="reeflat-tag" label={t("addDocumentTag")} height={touch()?44:24} size={14} fontSize={12} disabled={controlsDisabled()} press={addTag}/></View>}
+      <View style={{opacity:touch()||tagHover()?1:0}}><Button variant="ghost" icon="reeflat-tag" color={theme()["text-muted"]} label={t("addDocumentTag")} height={touch()?44:24} size={14} fontSize={12} disabled={controlsDisabled()} press={addTag}/></View>}
      {!!tagError()&&<Text role="alert" style={{color:theme().danger}}>{tagError()}</Text>}
     </View>
     {action()&&<NoteAction kind={action()!} api={api} value={current()!} locale={p.locale} readOnly={!writable()} cancel={()=>{action.set(null);titleInput?.focus();}} done={finished}/>}

@@ -22,7 +22,7 @@ const modeNames={source:"markdown.sourceMode",live:"markdown.livePreview",previe
 type Action={label:string;checked?:boolean;icon?:keyof typeof icons;disabled?:boolean;run:()=>void};
 let nextMenuNumber=0;
 
-export type MarkdownHandle={insert:(text:string)=>boolean;foldOutline:(folded:boolean)=>void;navigate:(from:number)=>void};
+export type MarkdownHandle={mode:()=>EditorMode;insert:(text:string)=>boolean;foldOutline:(folded:boolean)=>void;navigate:(from:number)=>void};
 export type EditorTools={resetToken?:string|number;embedded?:boolean;touch?:boolean;readingInset?:number;bind?:(actions:MarkdownHandle)=>void;
  headerControls?:()=>JSX.Element;tools?:()=>JSX.Element;status?:()=>JSX.Element;
  count?:(value:number)=>JSX.Element;modeTarget?:(render:()=>JSX.Element)=>void;outlineTarget?:(render:()=>JSX.Element)=>void;
@@ -297,17 +297,19 @@ function EditorDocument(props:SharedEditorProps) {
     activate(from);selection.set({anchor:from,head:from});props.onOutlineNavigate?.();
     requestAnimationFrame(()=>{if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),from),{block:"start"});focusEditor?.focus();});
   }
-  props.bind?.({navigate,insert(text){
+  props.bind?.({mode,navigate,insert(text){
     if(!editable()||content.composing)return false;
     const {anchor,head}=selection();
     apply(replaceSource(source(),Math.min(anchor,head),Math.max(anchor,head),text));return true;
   },foldOutline:fold=>folded.set(fold?markdownHeadings(source()).map(heading=>heading.from):[])});
   function outline(){
     const all=()=>markdownHeadings(source()),query=()=>props.outlineQuery?.trim().toLowerCase()??"";
+    const current=()=>all().filter(heading=>heading.from<=selection().head).at(-1)?.from;
+    const target=()=>props.touch?44:32;
     return <View>{all().filter(heading=>query()?heading.text.toLowerCase().includes(query()):!all().some(parent=>parent.from<heading.from&&parent.to>heading.from&&folded().includes(parent.from))).map(heading=>
-     <View class="flex-row items-center" style={{paddingLeft:(heading.level-1)*12,minHeight:32}}>
-      {all().some(child=>child.from>heading.from&&child.from<heading.to)&&button(folded().includes(heading.from)?"reeflat-chevron-right":"reeflat-chevron-down",heading.text,()=>folded.set(folded().includes(heading.from)?folded().filter(value=>value!==heading.from):[...folded(),heading.from]))}
-      <View class="flex-1 justify-center" style={{minHeight:32}} role="button" focusable onPress={()=>navigate(heading.from)}><Text style={{color:tokens().text,numberOfLines:1,textOverflow:"ellipsis"}}>{heading.text}</Text></View>
+     <View class="flex-row items-center" style={{paddingLeft:(heading.level-1)*12,minHeight:target(),borderRadius:6,backgroundColor:current()===heading.from?tokens()["accent-soft"]:"transparent"}}>
+      {all().some(child=>child.from>heading.from&&child.from<heading.to)?button(folded().includes(heading.from)?"reeflat-chevron-right":"reeflat-chevron-down",heading.text,()=>folded.set(folded().includes(heading.from)?folded().filter(value=>value!==heading.from):[...folded(),heading.from])):<View style={{width:target()}}/>}
+      <View class="flex-1 justify-center" style={{minHeight:target()}} role="button" focusable onPress={()=>navigate(heading.from)}><Text style={{color:current()===heading.from?tokens().accent:tokens().text,numberOfLines:1,textOverflow:"ellipsis"}}>{heading.text}</Text></View>
      </View>)}</View>;
   }
   const modeButton=()=>button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),checked:value===mode(),icon:modeIcons[value],disabled:composition()||value!=="source"&&source().length>previewLimit,run:()=>requested.set(value)})),origin),composition());
@@ -368,7 +370,7 @@ function EditorDocument(props:SharedEditorProps) {
     </View>}
     {headings()&&outline()}
     <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node} style={{marginHorizontal:mode()==="split"?6:props.readingInset??0,overflow:"hidden"}}>
-      {props.embedded&&mode()==="live"?liveBlocks():mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()==="split"?<View class="flex-1" onTouchStartCapture={()=>scrollOwner="source"} style={{paddingTop:16,paddingHorizontal:12}}>{sourceField()}</View>:mode()!=="preview"&&sourceField()}
+      {props.embedded&&mode()==="live"?liveBlocks():mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()==="split"?<View class="flex-1" onTouchStartCapture={()=>scrollOwner="source"} style={{paddingTop:16,paddingHorizontal:14}}>{sourceField()}</View>:mode()!=="preview"&&sourceField()}
       {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
       {mode()==="split"&&<Scroll class="flex-1" style={{paddingTop:12,paddingHorizontal:18,borderLeftWidth:1,borderColor:tokens()["border-soft"]}} accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onTouchStartCapture={()=>scrollOwner="preview"} onScroll={event=>synchronize("preview",()=>movedPreview(event.offset.y))}>
         <View style={{paddingBottom:24}}>{markdownBlocks(source()).map(block=><View style={{paddingBottom:12}} onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>

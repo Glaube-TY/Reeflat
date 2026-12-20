@@ -48,14 +48,14 @@ export function SummaryList(p:{host:ViewProps;title:string;locale:Language;empty
   onContextMenu={event=>{if(p.mobile||!p.menu)return;const point=event.pagePosition;run(async()=>{if(await hover.dismiss())contextMenu("panel",point,p.menu!(),p.host.workspaceMenu?.()??[],p.locale,origin);});}}>
   {p.mobile?<View class="flex-row items-center" style={{minHeight:52,paddingLeft:16,paddingRight:6}}>
    <View role="button" focusable accessibilityLabel={p.title} class="flex-1 flex-row items-center" style={{gap:6,height:44}} onPress={()=>run(()=>p.openPrimary?.())}>
-    {p.host.app?<PluginAppIcon row={p.host.app} size={18}/>:<Icon name={p.icon} size={18}/>}<Text style={{flexShrink:1,color:theme().text,fontWeight:600,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text><Icon name="reeflat-chevron-right" size={16}/>
+    {p.host.app?<PluginAppIcon row={p.host.app} size={18}/>:<Icon name={p.icon} size={18}/>}<Text style={{flexShrink:1,color:theme().text,fontWeight:600,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>{!(p.host.bentoSize==="S"&&p.menu)&&<Icon name="reeflat-chevron-right" size={16}/>}
    </View>
-   {p.menu&&<Button label={translate(p.locale,"workbench.componentMenu")} icon="reeflat-more" variant="icon" width={44} height={44} bind={node=>menu=node} press={options}/>}
-  </View>:!p.host.panelHeadersVisible&&<Text style={{marginHorizontal:8,marginTop:4,marginBottom:8,fontWeight:600,color:theme().text}}>{p.title}</Text>}
+   {p.menu&&<View role="button" focusable accessibilityLabel={translate(p.locale,"workbench.componentMenu")} ref={node=>menu=node} class="items-center justify-center" style={{width:44,height:44,borderRadius:6}} activeStyle={{backgroundColor:theme()["button-active-bg"]}} focusVisibleStyle={ring()} onPress={()=>run(options)}><Icon name="reeflat-more" color={theme()["text-secondary"]}/></View>}
+  </View>:!p.host.panelHeadersVisible&&<Text style={{marginHorizontal:8,marginTop:4,marginBottom:8,fontSize:20,lineHeight:28,fontWeight:600,color:theme().text}}>{p.title}</Text>}
   <Scroll class="flex-1">
    {p.controls?.()}
    {page().rows.map(rowButton)}
-   {page().phase==="ready"&&!page().rows.length&&<Text role="status" style={{color:theme()["text-secondary"]}}>{p.empty}</Text>}
+   {page().phase==="ready"&&!page().rows.length&&<Text role="status" style={{marginHorizontal:8,marginVertical:6,color:theme()["text-muted"]}}>{p.empty}</Text>}
    {page().phase==="failed"?<Button variant="text" label={translate(p.locale,"sdk.retry")} press={()=>page().more?list.more():reload()}/>:
     page().more&&<Button variant="text" disabled={page().paging} label={p.locale==="zh"?"加载更多":"Load more"} press={list.more}/>}
   </Scroll>

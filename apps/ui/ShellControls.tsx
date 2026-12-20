@@ -81,7 +81,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
       if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
      }}>
      <Text style={{fontSize:14,color:item.danger?theme().danger:theme().text}}>{item.label}</Text>
-     {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={theme().accent}/>}</View>}
+     {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={theme()["text-secondary"]}/>}</View>}
      {item.children&&<Icon name="reeflat-chevron-right" size={10}/>}
     </View></>)}
    </View>});

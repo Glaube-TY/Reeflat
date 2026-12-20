@@ -37,7 +37,7 @@ export function DocumentIconPicker(p:{label:string;locale:Language;value:string|
   if(!bounds)return;
   const emoji=signal(true),group=signal(""),query=signal(""),limit=signal(96),busy=signal(false),error=signal(false);
   const options=()=>iconOptions(emoji(),group(),query());
-  const width=()=>Math.min(360,windowSize().width-64);
+  const width=()=>p.touch?Math.min(384,windowSize().width-24):Math.min(360,windowSize().width-64);
   const cell=()=>p.touch?44:36;
   const columns=()=>Math.max(1,Math.floor((width()-20)/(cell()+4)));
   let search:ViewRef;
@@ -50,10 +50,10 @@ export function DocumentIconPicker(p:{label:string;locale:Language;value:string|
     if(layers.top()?.key===key)await layers.dismiss("programmatic");
    }catch{error.set(true);}finally{busy.set(false);}
   }
-  presentLayer({key,kind:"popover",placement:"anchor",titlebar:shellTitlebar(),anchor:{...bounds.pagePosition,...bounds.bounds.size},
+  presentLayer({key,kind:"popover",placement:"anchor",titlebar:shellTitlebar(),anchor:{...bounds.pagePosition,...bounds.bounds.size,x:p.touch?(windowSize().width-width())/2:bounds.pagePosition.x},
    initialFocus:()=>search?.focus(),returnFocus:()=>trigger.focus(),beforeClose:()=>!busy(),content:()=>(
    <View style={{width:width(),padding:12,gap:8,backgroundColor:theme().surface,borderRadius:10}}>
-    <View class="flex-row" style={{gap:12}}>{[true,false].map(mode=><Button label={t(mode?"emoji":"icons")} variant="ghost" height={p.touch?44:36} disabled={busy()} selected={emoji()===mode} color={emoji()===mode?theme().accent:theme().text} press={()=>{emoji.set(mode);limit.set(96);}}/>)}</View>
+    <View class="flex-row" style={{gap:12}}>{[true,false].map(mode=><Button label={t(mode?"emoji":"icons")} variant="ghost" height={p.touch?44:36} disabled={busy()} medium={emoji()===mode} color={emoji()===mode?theme().accent:theme()["text-muted"]} press={()=>{emoji.set(mode);limit.set(96);}}/>)}</View>
     <Field bind={node=>search=node} label={t("searchEmojiOrIcons")} value={query()} disabled={busy()} set={value=>{query.set(value);limit.set(96);}}/>
     {emoji()&&<Select trigger={<View class="flex-row items-center" style={{height:34,paddingHorizontal:10}}><Text style={{flex:1,color:theme().text}}>{t("emojiCategory."+groups[group()===""?0:Number(group())+1])}</Text><Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:14,height:14,tintColor:theme().text}}/></View>} popupStyle={{backgroundColor:theme().surface,padding:6,borderRadius:8}} itemStyle={{color:theme().text,padding:6}} style={{height:36,width:width()-24,backgroundColor:theme()["input-bg"],borderRadius:6,borderColor:theme()["input-border"],borderWidth:1}} accessibilityLabel={t("emojiCategory")} items={groups.map((name,index)=>({title:t("emojiCategory."+name),value:index?String(index-1):""}))} value={group()} disabled={busy()} onChange={event=>{group.set(event.value??"");limit.set(96);}}/>}
     <Scroll style={{height:Math.min(288,Math.max(72,windowSize().height-shellTitlebar()-250))}}>
@@ -66,8 +66,8 @@ export function DocumentIconPicker(p:{label:string;locale:Language;value:string|
      </View>
     </Scroll>
     <View class="flex-row" style={{gap:12,justifyContent:"space-between"}}>
-     {options().length>limit()&&<Button label={t("loadMore")} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>limit.set(limit()+96)}/>}
-     <Button label={t("useDefault")} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>choose(null)}/>
+     {options().length>limit()&&<Button label={t("loadMore")} color={theme()["text-muted"]} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>limit.set(limit()+96)}/>}
+     <Button label={t("useDefault")} color={theme()["text-muted"]} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>choose(null)}/>
     </View>
     {error()&&<Text role="alert" style={{color:theme().danger}}>{t("changeUnconfirmedCheckTheSaveStatus")}</Text>}
    </View>)});

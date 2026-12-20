@@ -176,7 +176,7 @@ export function NoteReferences(p:{api:NotesClient;fileId:string;locale:"zh"|"en"
  effect(()=>{if(expanded())void read();});
  const height=()=>p.touch?44:24;
  return <View style={{flexShrink:1}}>
-  <Button variant="ghost" height={height()} fontSize={12} icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} label={t("noteLinks")} press={()=>expanded.set(!expanded())}/>
+  <Button variant="ghost" height={height()} fontSize={12} color={theme()["text-muted"]} icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} label={t("noteLinks")} press={()=>expanded.set(!expanded())}/>
   {expanded()&&<><View class="flex-row">{[false,true].map(value=><Button variant="ghost" height={height()} selected={value===outgoing()} label={t(value?"outgoingLinks":"backlinks")} press={()=>outgoing.set(value)}/>)}</View>
    <Scroll style={{height:90}}>
     {rows().map(row=>{let origin:ViewRef;return <View role="link" focusable ref={node=>origin=node} onMouseEnter={()=>p.hover(row.fileId,origin)} onMouseLeave={p.leave} onPress={()=>void p.open(row.fileId)} style={{minHeight:height(),justifyContent:"center"}}><Text style={{color:theme().accent}}>{row.title}</Text></View>;})}
