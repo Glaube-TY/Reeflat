@@ -276,17 +276,78 @@ pub(super) fn receipt(source: &str) -> Result<Value> {
     }
     Ok(v)
 }
-fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
-    let domains = rows(db, "SELECT * FROM domain_query_states")?;
-    require(
-        domains.len() == 1
-            && domains[0]["domain_key"] == "platform"
-            && domains[0]["context_epoch"].as_str().is_some_and(is_id)
-            && domains[0]["revision"]
-                .as_i64()
-                .is_some_and(|n| (0..=wire::SAFE).contains(&n)),
-        BAD,
+fn validate_domains(db: &Connection) -> Result<()> {
+    let mut expected = BTreeSet::from(["platform".to_owned()]);
+    let mut declarations =
+        db.prepare("SELECT plugin_key,type_key,declaration FROM record_collections")?;
+    let mut records = declarations.query([])?;
+    while let Some(record) = records.next()? {
+        let module: String = record.get(0)?;
+        if Root::typed_declaration(
+            &module,
+            &record.get::<_, String>(1)?,
+            &record.get::<_, String>(2)?,
+        )? {
+            expected.insert(module);
+        }
+    }
+    let mut states =
+        db.prepare("SELECT domain_key,context_epoch,revision FROM domain_query_states")?;
+    let mut domains = states.query([])?;
+    while let Some(domain) = domains.next()? {
+        require(
+            expected.remove(&domain.get::<_, String>(0)?)
+                && is_id(&domain.get::<_, String>(1)?)
+                && (0..=wire::SAFE).contains(&domain.get::<_, i64>(2)?),
+            BAD,
+        )?;
+    }
+    require(expected.is_empty(), BAD)
+}
+
+#[test]
+fn query_domains_match_typed_declarations() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE record_collections(plugin_key,type_key,declaration);
+        CREATE TABLE domain_query_states(domain_key,context_epoch,revision);",
     )?;
+    let epoch = id()?;
+    db.execute(
+        "INSERT INTO domain_query_states VALUES('platform',?1,0),('organizer',?1,?2)",
+        params![epoch, wire::SAFE],
+    )?;
+    let declaration = json!({"key":"item","idKey":"itemId","fields":{"title":{"type":"text","nullable":false,"minLength":1,"maxLength":64}}});
+    db.execute(
+        "INSERT INTO record_collections VALUES('organizer','item',?1),('extra','item',?2)",
+        params![
+            declaration.to_string(),
+            json!({"key":"item","open":true}).to_string()
+        ],
+    )?;
+    validate_domains(&db)?;
+    for change in [
+        "DELETE FROM domain_query_states WHERE domain_key='platform'",
+        "DELETE FROM domain_query_states WHERE domain_key='organizer'",
+        "INSERT INTO domain_query_states SELECT 'unknown',context_epoch,0 FROM domain_query_states WHERE domain_key='platform'",
+        "INSERT INTO domain_query_states SELECT 'extra',context_epoch,0 FROM domain_query_states WHERE domain_key='platform'",
+        "UPDATE domain_query_states SET context_epoch='bad' WHERE domain_key='organizer'",
+        "UPDATE domain_query_states SET revision=9007199254740992",
+        "UPDATE domain_query_states SET revision=-1",
+        "UPDATE record_collections SET declaration='{}' WHERE plugin_key='organizer'",
+        "UPDATE record_collections SET plugin_key='replication'; UPDATE domain_query_states SET domain_key='replication' WHERE domain_key='organizer'",
+        "UPDATE record_collections SET plugin_key='!'; UPDATE domain_query_states SET domain_key='!' WHERE domain_key='organizer'",
+    ] {
+        let transaction = db.unchecked_transaction()?;
+        transaction.execute_batch(change)?;
+        assert_eq!(validate_domains(&transaction), Err(BAD), "{change}");
+        transaction.rollback()?;
+    }
+    validate_domains(&db)
+}
+
+fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
+    validate_domains(db)?;
     for query in [
         "SELECT 1 FROM managed_files f WHERE f.revision<1 OR NOT EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision=f.revision AND v.created_at=f.updated_at AND f.deleted_at IS CASE WHEN v.content_deleted THEN v.created_at ELSE NULL END) OR EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision>f.revision)",
         "SELECT 1 FROM managed_file_versions v LEFT JOIN managed_file_versions p ON v.previous_version_id=p.version_id WHERE (v.revision=1 AND v.previous_version_id IS NOT NULL) OR (v.revision>1 AND ((p.version_id IS NULL AND NOT EXISTS(SELECT 1 FROM entity_ownerships WHERE entity_id=v.previous_version_id AND entity_type_key='managed-file-version' AND purged_at IS NOT NULL)) OR (p.version_id IS NOT NULL AND (p.file_id!=v.file_id OR p.revision!=v.revision-1 OR p.created_at>v.created_at))))",

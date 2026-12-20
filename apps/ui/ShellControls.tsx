@@ -44,7 +44,8 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
  </View>});
 }
 export interface Item {label:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean}
-export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef){
+export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void){
+ let selected=false;
  const policy=menuGroups(source,items.length);
  const rows=policy.more?[...items,{label:locale==="zh"?"更多":"More",children:global,divider:true}]:policy.workbench?global:items;
  function show(options:Item[],position:Point,child=false){
@@ -59,13 +60,14 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
     const box=await refs[index]?.measure();if(!box)return;
     show(item.children,{x:box.pagePosition.x+box.bounds.size.width,y:box.pagePosition.y},true);return;
    }
+   selected=true;
    if(await layers.dismiss("programmatic")){
     if(child)await layers.dismiss("programmatic");
     if(item.press)run(item.press);
    }
   };
   presentLayer({key:child?"workbench-submenu":"workbench-menu",group:"commands",kind:child?"submenu":"menu",placement:child?"anchor-side":"cursor",point:position,
-   returnFocus:()=>origin?.focus(),initialFocus:()=>move(1),
+   returnFocus:()=>{if(!child&&!selected)onCancel?.();origin?.focus();},initialFocus:()=>move(1),
    content:()=><View role="menu" style={{minWidth:180,padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:10}}>
     {options.map((item,index)=><>
     {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}

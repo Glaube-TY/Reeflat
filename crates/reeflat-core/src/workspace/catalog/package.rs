@@ -211,7 +211,7 @@ impl Package {
             .map(|o| o.descriptor.clone())
             .collect()
     }
-    pub(super) fn service(&self) -> Result<Option<reeflat_runner::Service>> {
+    pub(super) fn service(&self, builtin: bool) -> Result<Option<reeflat_runner::Service>> {
         if self.manifest["runtime"] != "ecmascript" {
             return Ok(None);
         }
@@ -230,8 +230,12 @@ impl Package {
         let spec = json!({"operations":names,"views":keys("views"),"intervals":keys("intervals"),"entitySources":keys("entitySources"),"configuration":!keys("configuration").is_empty()});
         let source = std::str::from_utf8(&self.files[string(&self.manifest, "entry")])
             .map_err(|_| PACKAGE)?;
-        reeflat_runner::Service::new(&spec, source)
-            .map(Some)
-            .map_err(|_| UNAVAILABLE)
+        if builtin && matches!(self.key(), "notes" | "tasks") {
+            reeflat_runner::Service::bundled(&spec, self.key(), source)
+        } else {
+            reeflat_runner::Service::new(&spec, source)
+        }
+        .map(Some)
+        .map_err(|_| UNAVAILABLE)
     }
 }

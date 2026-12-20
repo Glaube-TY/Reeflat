@@ -426,7 +426,7 @@ impl Host {
         if !builtin {
             self.safety.lock().unwrap().mark(Some(&p))?
         }
-        let service = p.service();
+        let service = p.service(builtin);
         if !builtin {
             self.safety.lock().unwrap().mark(None)?
         }

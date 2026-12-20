@@ -152,14 +152,34 @@ pub(super) fn schema(db: &Connection, module: &str, key: &str) -> Result<Option<
     }
     Ok(Some(normalize(v)?))
 }
+fn valid_module(module: &str) -> bool {
+    reeflat_contract::schema::plugin_key(module)
+        && !matches!(module, "platform" | "replication" | "knowledge")
+}
 impl Root {
-    pub(in crate::workspace) fn compile_records(module: &str, raw: &[u8]) -> Result<Map<Value>> {
+    pub(in crate::workspace) fn typed_declaration(
+        module: &str,
+        key: &str,
+        raw: &str,
+    ) -> Result<bool> {
+        let declaration = wire::decode_value(raw.as_bytes()).map_err(|_| BAD)?;
+        require(declaration["key"] == key, BAD)?;
+        if declaration["open"] == true {
+            require(declaration == json!({"key":key,"open":true}), BAD)?;
+            return Ok(false);
+        }
         require(
-            reeflat_contract::schema::plugin_key(module)
-                && !matches!(module, "platform" | "replication" | "knowledge")
-                && raw.len() <= 65536,
-            INVALID_SCHEMA,
+            valid_module(module)
+                && reeflat_contract::schema::plugin_key(key)
+                && key.len() + module.len() < 128
+                && key != ASSETS,
+            BAD,
         )?;
+        normalize(declaration).map_err(|_| BAD)?;
+        Ok(true)
+    }
+    pub(in crate::workspace) fn compile_records(module: &str, raw: &[u8]) -> Result<Map<Value>> {
+        require(valid_module(module) && raw.len() <= 65536, INVALID_SCHEMA)?;
         let schema = wire::decode_value(raw).map_err(|_| INVALID_SCHEMA)?;
         let types = schema["types"].as_array().ok_or(INVALID_SCHEMA)?;
         require(

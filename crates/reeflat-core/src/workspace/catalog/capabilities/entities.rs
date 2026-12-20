@@ -6,6 +6,63 @@ fn admits(consumer: &Binding, source: &Value, intent: &str) -> bool {
     })
 }
 impl Host {
+    pub(in crate::workspace::catalog) fn check_entity(
+        &self,
+        p: &Binding,
+        source: &Value,
+        entity: &str,
+    ) -> Result<()> {
+        require(
+            p.current() && is_id(entity) && !source["open"].is_null(),
+            MISSING,
+        )?;
+        require(
+            self.entity_row(p, source, entity)?.1 == "available",
+            MISSING,
+        )
+    }
+    fn entity_row(
+        &self,
+        p: &Binding,
+        source: &Value,
+        entity: &str,
+    ) -> Result<(Value, &'static str)> {
+        let file = source["binding"]["kind"] == "files";
+        let kind = if file {
+            "managed-file"
+        } else {
+            string(&source["binding"], "typeKey")
+        };
+        let session = self
+            .root
+            .record_session(p.key(), &p.installation, true, false, p)?;
+        let row = if file {
+            session.execute(
+                "files.index.summaries",
+                &encode(&json!({"fileIds":[entity]}))?,
+            )?[0]
+                .clone()
+        } else {
+            session.execute(
+                "data.get",
+                &encode(&json!({"entityId":entity,"typeKey":kind,"includeDeleted":true}))?,
+            )?
+        };
+        if file && !row.is_null() {
+            require(
+                array(&source["binding"], "extensions").contains(&row["fileExtension"]),
+                DENIED,
+            )?
+        }
+        let status = if row.is_null() {
+            "missing"
+        } else if !row["deletedAt"].is_null() || row["deleted"] == true {
+            "deleted"
+        } else {
+            "available"
+        };
+        Ok((row, status))
+    }
     pub(in crate::workspace::catalog) fn reference(
         &self,
         b: &Binding,
@@ -154,39 +211,12 @@ impl Host {
             .iter()
             .find(|s| s["key"] == v["sourceKey"] && admits(b, s, ""))
             .ok_or(UNAVAILABLE)?;
+        let (row, status) = self.entity_row(&p, source, entity)?;
         let file = source["binding"]["kind"] == "files";
         let kind = if file {
             "managed-file"
         } else {
             string(&source["binding"], "typeKey")
-        };
-        let session =
-            self.root
-                .record_session(p.key(), &p.installation, true, false, p.as_ref())?;
-        let row = if file {
-            session.execute(
-                "files.index.summaries",
-                &encode(&json!({"fileIds":[entity]}))?,
-            )?[0]
-                .clone()
-        } else {
-            session.execute(
-                "data.get",
-                &encode(&json!({"entityId":entity,"typeKey":kind,"includeDeleted":true}))?,
-            )?
-        };
-        if file && !row.is_null() {
-            require(
-                array(&source["binding"], "extensions").contains(&row["fileExtension"]),
-                DENIED,
-            )?
-        }
-        let status = if row.is_null() {
-            "missing"
-        } else if !row["deletedAt"].is_null() || row["deleted"] == true {
-            "deleted"
-        } else {
-            "available"
         };
         let address = json!({"dataClass":if file{"platform"}else{"module"},"ownerDomainKey":if file{"platform"}else{p.key()},"entityTypeKey":kind,"entityId":entity});
         let mut result = json!({"provider":p.key(),"sourceKey":v["sourceKey"],"kind":"entity","sourceName":source["name"],"address":address,"status":status,"canOpen":status=="available"&&!source["open"].is_null()});
@@ -195,12 +225,7 @@ impl Host {
         }
         if op == "entities.open" {
             require(status == "available" && !source["open"].is_null(), CONFLICT)?;
-            return self.navigate(
-                actor,
-                p.key(),
-                string(&source["open"], "viewKey"),
-                Some(json!({"operationKey":source["open"]["operationKey"],"entityId":entity})),
-            );
+            return self.navigate(ctx, actor, &p, source, entity);
         }
         if op == "entities.describe"
             && status == "available"

@@ -1,0 +1,6 @@
+{
+  "configuration": [
+    {"key":"auto_reveal","kind":"toggle","label":{"zh":"自动定位当前文档","en":"Reveal the current note automatically"},"initial":false},
+    {"key":"show_tag_counts","kind":"toggle","label":{"zh":"显示标签文档数量","en":"Show note counts beside tags"},"initial":true}
+  ]
+}

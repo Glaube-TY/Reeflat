@@ -2,9 +2,9 @@ import {Canvas,Text,computed,effect,type Signal,View,cleanup,signal,windowSize,t
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "nsh/base";
-import {Welcome} from "../../plugins/welcome/src/views/main";
+import {PluginView,hasView} from "./PluginView";
 import {feedback} from "./Notifications";
-import {presentViewDialog} from "./Dialog";
+import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {Button,confirmAction,contextMenu,ring,run,type Item} from "./ShellControls";
 import {presentPicker} from "./PanelPicker";
 import {translate} from "./language";
@@ -12,10 +12,10 @@ import {resizePoints,resizeSpring} from "./resize-motion";
 import {geometry,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
 import {allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
 
-interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plugin;view?:Declaration}
+interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plugin;view?:Declaration;surface?:Surface}
 type Layouts=Record<string,PanelLayout>;
-type Surface={surfaceId:string;dialogRequestId?:string};
-export type BoardProps={locale:Locale;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;change:(fields:object,after?:()=>Promise<void>)=>Promise<void>};
+export type BoardActions={reach:Reach;leave:()=>Promise<boolean>};
+export type BoardProps={locale:Locale;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>)=>Promise<void>};
 function ResizeHandle(props:{offset:(side:"left"|"right"|"top"|"bottom")=>number;direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void;move:(event:GestureResponderEvent)=>void;end:(cancel?:boolean)=>void}){
  const progress=signal(0),d=props.direction.toLowerCase();
  let velocity=0,frame=0;
@@ -84,14 +84,15 @@ export function Board(props:BoardProps){
   const {moduleKey:key,panelId,viewKey}=member;
   const plugin=props.plugins.find(row=>row.key===key),view=plugin?.views.find(row=>row.key===viewKey);
   const snapshot=await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId});
+  let surface:Surface|undefined;
   if(view&&active){
    try{
     const mounted=await invoke<Surface>("platform.views.open",{key,viewKey,workspaceId,panelId,mount:"desktop",dialogs:true});
     if(!active)await close(mounted.surfaceId);
-    else{surfaces.push(mounted.surfaceId);presentViewDialog(mounted,props.locale,undefined,props.top);}
+    else{surfaces.push(mounted.surfaceId);surface=mounted;}
    }catch(reason){if(active)feedback.show(String(reason),{tone:"error"});}
   }
-  return {...member,plugin,view,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
+  return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
  }
  run(async()=>{const list=await Promise.all(members.map(open));if(active)panels.set(list);});
  const snapshot=():Layouts=>Object.fromEntries(panels().map(panel=>[panel.panelId,panel.box()]));
@@ -123,7 +124,7 @@ export function Board(props:BoardProps){
   const updated=await invoke<Snapshot>("platform.workspaces.layout.write",{context,workspaceId,panelId:panel.panelId,layoutState:panel.state,layout});
   panel.state=updated.layoutState;panel.box.set(layout);
  }
- async function add(plugin:Plugin,view:Declaration,drop?:{x:number;y:number},copy?:PanelLayout){
+ async function add(plugin:Plugin,view:Declaration,drop?:{x:number;y:number},copy?:PanelLayout,navigating=false){
   if(!permits(plugin,view,members))return;
   const point=drop?{x:(drop.x-props.offset)/size().width,y:(drop.y-props.top)/size().height}:null;
   if(point&&(point.x<0||point.y<0||point.x>1||point.y>1))return;
@@ -133,8 +134,25 @@ export function Board(props:BoardProps){
   await props.change({workspaceId,panelId,action:"createPanel",moduleKey:plugin.key,viewKey:view.key},async()=>{
   const status=await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId});
   if(!status.layout)await invoke("platform.workspaces.layout.write",{workspaceId,panelId,context,layoutState:status.layoutState,layout});
-  });
+  },navigating?async member=>{
+   if(!active)return;
+   const panel=await open(member,members.length);
+   if(!active)return;
+   members.push(member);panels.set([...panels(),panel]);
+  }:undefined);
  }
+ const reach:Reach=async target=>{
+  if(!active||!hasView(target))throw Error("view_unavailable");
+  const plugin=props.plugins.find(row=>row.key===target.moduleKey&&row.trustedBuiltin&&row.enabled);
+  const view=plugin?.views.find(row=>row.key===target.viewKey&&row.hosts.includes("desktopCanvas"));
+  if(!plugin||!view)throw Error("view_unavailable");
+  if(!members.some(row=>row.moduleKey===plugin.key&&row.viewKey===view.key)){
+   if(!permits(plugin,view,members))throw Error("view_unavailable");
+   await add(plugin,view,undefined,undefined,true);
+  }
+  return deliverTo(target,workspaceId);
+ };
+ props.attach({reach,leave:()=>leaveViews(panels().flatMap(panel=>panel.surface?[panel.surface]:[]))});
  function picker(){
   if(!props.edit){chosen.set("");props.setEdit(true);}
   presentPicker(props.locale,props.top,members,add,launcher);
@@ -210,7 +228,7 @@ export function Board(props:BoardProps){
     {props.current.preferences.panelHeadersVisible&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
      <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.moduleKey}</Text>
     </View>}
-    {panel.plugin?.key==="welcome"&&panel.view?.key==="main"&&<Welcome locale={props.locale} components={picker}/>}
+    <PluginView initial={panel.surface} locale={props.locale} components={picker} titlebar={props.top} reach={reach}/>
    </View>
    {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={()=>end()} onTouchCancel={()=>end(true)}>
     <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}

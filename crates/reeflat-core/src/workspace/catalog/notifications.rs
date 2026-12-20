@@ -497,7 +497,27 @@ impl Host {
                 if op.ends_with(".open") {
                     require(job["scheduleState"] == "planned", MISSING)?;
                     if !job["target"].is_null() {
-                        return Err(MISSING);
+                        let target = &job["target"];
+                        let binding = sources
+                            .iter()
+                            .find(|b| {
+                                job["installationId"] == b.installation
+                                    && job["provider"] == b.key()
+                            })
+                            .ok_or(MISSING)?;
+                        let source = array(&binding.package.manifest, "entitySources")
+                            .iter()
+                            .find(|s| s["key"] == target["sourceKey"])
+                            .ok_or(MISSING)?;
+                        self.check_entity(binding, source, string(target, "entityId"))?;
+                        require(
+                            binding.current() && self.accounts.notification_account() == account,
+                            MISSING,
+                        )?;
+                        let open = &source["open"];
+                        return Ok(
+                            json!({"jobId":key,"moduleKey":binding.key(),"viewKey":open["viewKey"],"detail":{"operationKey":open["operationKey"],"entityId":target["entityId"]}}),
+                        );
                     }
                     return Ok(json!({"center":true,"jobId":key}));
                 }
@@ -649,6 +669,67 @@ fn alarm_window_and_slot_limits() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_opens_only_current_target() -> Result<()> {
+        use super::super::tests::services::{view_call, with_services};
+        with_services(|host, api, _, tasks| {
+            let owner = id()?;
+            host.accounts.test_account(&owner);
+            let target = id()?;
+            view_call(
+                api,
+                &tasks,
+                "tasks/create",
+                json!({"taskId":target,"requestId":id()?,"values":{"title":"通知","priorityKey":null,"startAt":null,"dueAt":null,"sortKey":1,"statusKey":"open"}}),
+            )?;
+            let binding = host.binding("tasks")?;
+            let item = json!({"id":id()?,"occurrenceKey":"once","fireAt":"2026-01-01T00:00:00.000Z","title":{"zh":"提醒","en":"Reminder"},"body":{"zh":"","en":""},"target":{"sourceKey":"task","entityId":target}});
+            let at = fire_at(&item)?;
+            reconcile(
+                &host.root.inner.lock().unwrap().db[3],
+                &binding.installation,
+                "tasks",
+                &[("ordinary".into(), item)],
+                at,
+            )?;
+            let job = host.jobs_for(&binding)?.pop().ok_or(MISSING)?;
+            let open =
+                |v| host.notifications(&Context::default(), "platform.notifications.open", &v);
+            let route = open(json!({"jobId":job["jobId"]}))?;
+            assert_eq!(
+                route,
+                json!({"jobId":job["jobId"],"moduleKey":"tasks","viewKey":"main","detail":{"operationKey":"open-task","entityId":target}})
+            );
+            let ticket = |elapsed: u64, account: &str| -> Result<Value> {
+                let token = id()?;
+                host.reminders.lock().unwrap().clicks.insert(
+                    token.clone(),
+                    (
+                        Instant::now() - Duration::from_secs(elapsed),
+                        string(&job, "jobId").into(),
+                        string(&job, "state").into(),
+                        account.into(),
+                    ),
+                );
+                Ok(json!({"token":token}))
+            };
+            assert_eq!(open(ticket(601, &owner)?), Err(MISSING));
+            assert_eq!(open(ticket(0, &id()?)?), Err(MISSING));
+            let current = ticket(0, &owner)?;
+            assert_eq!(open(current.clone())?, route);
+            assert_eq!(open(current), Err(MISSING));
+            view_call(
+                api,
+                &tasks,
+                "tasks/delete",
+                json!({"taskId":target,"expectedRevision":1,"requestId":id()?}),
+            )?;
+            assert!(open(json!({"jobId":job["jobId"]})).is_err());
+            host.accounts.invalidate();
+            assert_eq!(open(json!({"jobId":job["jobId"]})), Err(DENIED));
+            Ok(())
+        })
+    }
     #[test]
     fn notification_generation_limits_and_unknown_recovery() -> Result<()> {
         let (parent, _proof, root) = super::super::super::tests::create()?;

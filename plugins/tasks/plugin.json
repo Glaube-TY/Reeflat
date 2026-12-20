@@ -1,0 +1,37 @@
+{
+  "environments": {
+    "backends": [
+      "windows",
+      "linux",
+      "darwin",
+      "android",
+      "ios",
+      "harmony",
+      "docker"
+    ],
+    "frontends": [
+      "desktop",
+      "mobile",
+      "browser-desktop",
+      "browser-mobile",
+      "service"
+    ]
+  },
+  "format": 1,
+  "minAppVersion": "0.0.1",
+  "dataSchemaVersion": 1,
+  "requiredFeatures": ["sparse-records@1"],
+  "key": "tasks",
+  "appIcon": "assets/app-icon.webp",
+  "description": {
+    "zh": "收集待办、安排日期并跟进任务。支持清单、标签、子任务、重复安排与提醒，可在今日计划和近期视图中查看进度。",
+    "en": "Capture tasks, schedule dates and track progress with lists, tags, subtasks, recurrence and reminders. Review your work in Today’s plan and upcoming views."
+  },
+  "name": {
+    "en": "Tasks",
+    "zh": "任务"
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "dependencies": []
+}

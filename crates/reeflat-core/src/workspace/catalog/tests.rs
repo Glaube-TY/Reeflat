@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod services;
 use std::io::{Cursor, Write};
 const PROVIDER: &str = r#"let value=1;
 reeflat.registerOperation('read',()=>value);
@@ -528,7 +529,28 @@ fn independent_services_and_revocation() -> Result<()> {
     );
     let mut mounted = actor(&provider);
     mounted.view = Some(view.clone());
-    h.navigate(&mounted, "provider", "main", None)?;
+    let pending = h.clone();
+    let origin = pending
+        .views
+        .lock()
+        .unwrap()
+        .surface(string(&view, "surfaceId"))
+        .unwrap();
+    let request =
+        json!({"id":id()?,"moduleKey":"provider","viewKey":"main","workspaceId":workspace});
+    let navigation =
+        std::thread::spawn(move || pending.navigation_reply(&Context::default(), &origin, request));
+    let until = Instant::now() + Duration::from_secs(3);
+    while call(
+        &api,
+        "platform.views.describe",
+        json!({"surfaceId":view["surfaceId"]}),
+    )["navigation"]
+        .is_null()
+    {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let view_api = h.scoped(mounted);
     let lease = json!({"surfaceId":view["surfaceId"]});
     let available = call(&api, "platform.views.discover", lease.clone());
@@ -572,6 +594,7 @@ fn independent_services_and_revocation() -> Result<()> {
         call(&api, "platform.views.navigation.complete", ticket),
         true
     );
+    assert_eq!(navigation.join().unwrap()?.description["panelId"], panel);
     assert!(
         call(&api, "platform.views.describe", lease)
             .get("navigation")
@@ -1314,14 +1337,20 @@ fn desktop_workbench() -> Result<()> {
         .is_some()
     );
     let list = call(&api, "platform.plugins.list", json!({"kind":"plugin"}));
-    assert_eq!(list["items"][0]["key"], "welcome");
+    assert_eq!(
+        array(&list, "items")
+            .iter()
+            .map(|item| string(item, "key"))
+            .collect::<Vec<_>>(),
+        ["notes", "tasks", "welcome"]
+    );
     assert_eq!(
         array(
             &call(&api, "platform.plugins.compatibility", json!({})),
             "builtins"
         )
         .len(),
-        2
+        4
     );
     let view = call(
         &api,

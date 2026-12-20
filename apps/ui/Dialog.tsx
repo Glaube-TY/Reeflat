@@ -42,7 +42,7 @@ export function Dialog(props:{call:DialogCall;locale:Language;close:()=>Promise<
  async function choose(confirmed:boolean){
   if(composing||choosing||busy()&&!completed()&&!fault())return false;
   const active=session();choosing=true;let accepted=false;
-  try{if(!active||fault()&&!completed()){if(fault())await DialogSession.invoke(props.call,"abandon");return false;}
+  try{if(!active||fault()&&!completed())return false;
    if(completed()){await acknowledge(active);return false;}
    busy.set(true);await saving!.choose(confirmed);accepted=true;return false;
   }catch(cause){fail(cause);return false;}finally{choosing=false;if(!accepted&&mounted)busy.set(false);}
@@ -66,6 +66,6 @@ export function Dialog(props:{call:DialogCall;locale:Language;close:()=>Promise<
    <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value===null)error.set("invalid_argument");else setField(field.key,value);}}/>}
   </View>)}
   {!!error()&&<Text role="alert">{message(error())}</Text>}
-  <View class="flex-row justify-end" style={{paddingTop:16,borderTopWidth:1,borderColor:theme()["border-soft"],marginTop:4,gap:8}}>{!!fault()?button(t("closeAndKeepInput"),false):<>{prompt()?.kind!=="alert"&&button(t("cancel"),false,!session()||busy())}{button(t("ok"),true,!session()||busy())}</>}</View>
+  <View class="flex-row justify-end" style={{paddingTop:16,borderTopWidth:1,borderColor:theme()["border-soft"],marginTop:4,gap:8}}>{!!fault()?button(t("closeAndKeepInput"),false,!completed()):<>{prompt()?.kind!=="alert"&&button(t("cancel"),false,!session()||busy())}{button(t("ok"),true,!session()||busy())}</>}</View>
  </View>;
 }

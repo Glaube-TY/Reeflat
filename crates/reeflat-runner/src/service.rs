@@ -60,17 +60,25 @@ impl InstanceState {
         }
     }
     fn eval(&mut self, source: &str) -> Outcome<i64> {
-        let script = self.vm.put(source)?;
+        self.evaluate(source, None)
+    }
+    fn evaluate(&mut self, source: &str, image: Option<&[u8]>) -> Outcome<i64> {
+        let (script, code, size) = match image {
+            Some(bytes) => (0, self.vm.put_bytes(bytes)?, bytes.len() as i32),
+            None => (self.vm.put(source)?, 0, 0),
+        };
         let name = self.vm.put("plugin.js")?;
         let options: i32 = self
             .vm
-            .call("QJS_CreateEvalOption", (script, 0, 0, name, 8))?;
+            .call("QJS_CreateEvalOption", (script, code, size, name, 8))?;
         if options == 0 {
             return Err(Failure::Execution);
         }
         let result: i64 = self.vm.call("QJS_Eval", (self.context, options))?;
-        for pointer in [script, name, options] {
-            self.free(pointer)?;
+        for pointer in [script, code, name, options] {
+            if pointer != 0 {
+                self.free(pointer)?;
+            }
         }
         self.checked(result)
     }
@@ -250,6 +258,21 @@ impl InstanceState {
 }
 impl Service {
     pub fn new(declaration: &Value, source: &str) -> Outcome<Self> {
+        Self::load(declaration, source, None)
+    }
+    pub fn bundled(declaration: &Value, key: &str, source: &str) -> Outcome<Self> {
+        let service = match key {
+            "notes" => &NOTES,
+            "tasks" => &TASKS,
+            _ => return Err(Failure::Source),
+        };
+        Self::load(declaration, source, Some(service))
+    }
+    fn load(
+        declaration: &Value,
+        source: &str,
+        builtin: Option<&bundled::Builtin>,
+    ) -> Outcome<Self> {
         if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
             return Err(Failure::Source);
         }
@@ -282,7 +305,11 @@ impl Service {
         };
         state.controller =
             state.eval(&format!("({})({declaration})", include_str!("service.js")))?;
-        let result = state.eval(&format!("{source}\n;true"))?;
+        let result = if let Some(service) = builtin {
+            state.evaluate("", Some(&service.decode(source)?))?
+        } else {
+            state.eval(&format!("{source}\n;true"))?
+        };
         state.release(result)?;
         state.run("seal", &[])?;
         Ok(Self {

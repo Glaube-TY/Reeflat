@@ -1,3 +1,6 @@
+import {translate} from "./language";
+import type {NoticeRoute} from "./notification-feed";
+import {refreshViews} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
@@ -29,6 +32,7 @@ function StartupScreen() {
     if(ticket===request)applyWorkbench(current);
   }
   async function updates(){
+    refreshViews();
     if(checking||!context||!active)return;
     checking=true;
     try{
@@ -65,6 +69,12 @@ function StartupScreen() {
   const started = Date.now();
   let active = true;
   let initial = true;
+  let notice:((route:NoticeRoute)=>Promise<void>)|undefined;
+  const registerNotice=(open:(route:NoticeRoute)=>Promise<void>)=>{notice=open;};
+  async function showReminder(jobId:string){
+   const route=await invoke("open",{jobId});
+   if(active&&notice)await notice(route);
+  }
   async function signalReady(){
     const {instance,attempt}=await command<{instance:string;attempt:string}>("platform.safety.read");
     if(!active||!instance||!attempt)return;
@@ -103,7 +113,7 @@ function StartupScreen() {
         if (initial || item.fireAt<started-1500 || !["unavailable","permission-denied","failed"].includes(item.status)) continue;
         if (feedback.visible().length>=3 || !await host.call<boolean>("claimToast",item.jobId) || !active) continue;
         const toast=feedback.show(item.payload.title[language()],{key:"reminder-"+item.jobId,tone:"warning",duration:9000,
-          action:{label:language()==="zh"?"查看":"View",run:()=>void invoke("open",{jobId:item.jobId}).catch(()=>{})}});
+          action:{label:language()==="zh"?"查看":"View",run:()=>void showReminder(item.jobId).catch(()=>feedback.show(translate(language(),"workbench.theComponentIsUnavailable"),{tone:"error"}))}});
         notices.set(item.jobId,toast);
       }
       initial=false;
@@ -143,7 +153,7 @@ function StartupScreen() {
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
-    session()?seed().mobile?<MobileWorkbench refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    session()?seed().mobile?<MobileWorkbench registerNotice={registerNotice} refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop registerNotice={registerNotice} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
     <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>

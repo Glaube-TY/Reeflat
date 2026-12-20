@@ -6,6 +6,14 @@ export function rejectOperation(code) { return globalThis.reeflat.rejectOperatio
 export function registerOperation(key, handler) {
   return globalThis.reeflat.registerOperation(key, handler);
 }
+export function openDialog(prompt, resultOperation, context, completionOperation) {
+  return globalThis.reeflat.openDialog(prompt, resultOperation, context, completionOperation);
+}
+export function registerNotificationSource(operationKey, handler) {
+  registerOperation(operationKey, handler);
+}
+export function notificationStatus() { return globalThis.reeflat.notificationStatus(); }
+export function notificationConflicts(input) { return globalThis.reeflat.notificationConflicts(input); }
 export function registerView(key) {
   return globalThis.reeflat.registerView(key);
 }

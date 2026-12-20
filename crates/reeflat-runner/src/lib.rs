@@ -1,4 +1,6 @@
+mod bundled;
 mod service;
+pub use bundled::{NOTES, TASKS};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 pub use service::{Rejection, Reply, Service};
@@ -164,6 +166,10 @@ impl Vm {
     fn put(&mut self, value: &str) -> Result<i32, Failure> {
         let bytes = std::ffi::CString::new(value).map_err(|_| Failure::Source)?;
         let bytes = bytes.as_bytes_with_nul();
+        self.put_bytes(bytes)
+    }
+
+    fn put_bytes(&mut self, bytes: &[u8]) -> Result<i32, Failure> {
         let pointer: i32 = self.call("malloc", bytes.len() as i32)?;
         if pointer <= 0 {
             return Err(Failure::Execution);

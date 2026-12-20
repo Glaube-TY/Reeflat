@@ -58,7 +58,7 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
   </View>
   <View class="flex-row items-center" style={{height:38,borderRadius:6,paddingHorizontal:10,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
    <Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>
-   <Input ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text}}/>
+   <Input ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"]}}/>
   </View></>}
   <Scroll style={{maxHeight:Math.max(44,windowSize().height-top-220)}}><View class="flex-row" style={{padding:4,gap:8,flexWrap:"wrap"}}>{cards()}</View></Scroll>
  </View>});

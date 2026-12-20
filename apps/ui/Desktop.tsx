@@ -2,20 +2,20 @@ import {View,Text,Scroll,host,signal,windowSize,type ViewRef} from "nsh";
 import {Input} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate} from "./language";
-import {Board} from "./Canvas";
+import {Board,type BoardActions} from "./Canvas";
 import {Titlebar,type HostSeed} from "./Startup";
 import {openSettings} from "./SettingsWindow";
 import type {SettingsScope} from "./SettingsControls";
 import {SidebarSeparator} from "./SharedControls";
 import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
-import {badgeColors} from "./notification-feed";
+import {badgeColors,type NoticeRoute} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
-import {allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Workbench,type Sidebar} from "./workbench";
+import {allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
-export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
+export function Desktop(props:{registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const current=signal(props.initial),editing=signal(host.params.action==="edit"),drawer=signal(false),fullscreen=signal(false);
  const width=signal(192),draft=signal<Workspace|null>(null),name=signal(""),drop=signal(-1);
@@ -23,6 +23,7 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
  const sidebarWidth=()=>Math.min(Math.max(120,width()),480,Math.floor(windowSize().width*.55));
  const top=()=>props.seed.desktop&&!fullscreen()?34:0;
  const rows=()=>current().workspaces;
+ let board:BoardActions|undefined;
  let saved:Sidebar,composing=false,settingsButton:ViewRef,assistantButton:ViewRef;
  run(async()=>{saved=await invoke<Sidebar>("platform.ui.sidebars.read");width.set(saved.widths[sidebarKey]??192);});
  const commitWidth=(next:number)=>run(async()=>{
@@ -31,6 +32,7 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
   finally{width.set(saved.widths[sidebarKey]??192);}
  });
  async function toggle(){
+  if(board&&!await board.leave())return;
   const preferences=current().preferences;
   await transact(current(),"preferences",{preferences:{...preferences,id:preferences.id??await allocate(),workspaceSidebarVisible:!preferences.workspaceSidebarVisible}},await allocate());
   current.set(await readWorkbench());
@@ -39,14 +41,22 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
  async function select(workspaceId:string){
   const {context,selectionState,activeWorkspaceId}=current();
   if(workspaceId!==activeWorkspaceId){
+   if(board&&!await board.leave())return;
    await invoke("platform.workspaces.select",{workspaceId,selectionState,context});
    editing.set(false);current.set(await readWorkbench());
   }
   if(layers.top()?.key==="workspace-popover")await layers.dismiss("programmatic");
  }
- async function change(fields:object,after?:()=>Promise<void>){
+ async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>){
+  if(!append&&board&&!await board.leave())return;
   await transact(current(),"change",fields,await allocate());
-  try{await after?.();}finally{current.set(await readWorkbench());}
+  try{await after?.();}finally{
+   const next=await readWorkbench();
+   const member=next.panels.find(panel=>panel.panelId===("panelId" in fields?fields.panelId:""));
+   if(append&&member&&next.activeWorkspaceId===current().activeWorkspaceId){
+    Object.assign(current(),next);await append(member);
+   }else current.set(next);
+  }
  }
  function begin(workspace?:Workspace){
   composing=false;name.set(workspace?.name??"");draft.set(workspace??{id:"",name:""});
@@ -78,6 +88,13 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
   },top(),()=>settingsButton?.focus());
  }
  if(host.params.action==="settings")requestAnimationFrame(settings);
+ if(typeof host.params.action==="string"&&host.params.action.startsWith("{")){
+  const route=JSON.parse(host.params.action) as NoticeRoute;
+  requestAnimationFrame(()=>run(async()=>{
+   if(!route.moduleKey||!route.viewKey||!board)throw Error("view_unavailable");
+   await board.reach({moduleKey:route.moduleKey,viewKey:route.viewKey,detail:route.detail});
+  }));
+ }
  const assistant=()=>drawer.set(!drawer());
  const global=()=>[{label:editing()?(zh()?"完成编辑":"Done"):t("editWorkbench"),press:()=>editing.set(!editing())},{label:zh()?"工作台设置":"Workbench settings",press:settings}];
  function editor(){
@@ -107,11 +124,15 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
  }
  function sidebar(floating:boolean){
   let bell:ViewRef;
-  const notices=()=>presentNotificationCenter({locale:props.locale,trigger:bell,navigate:async route=>{
-   const panel=current().panels.find(item=>item.moduleKey===route.moduleKey&&item.viewKey===route.viewKey);
-   if(!panel)throw Error("view_unavailable");
-   await select(panel.workspaceId);await layers.dismiss("programmatic");
-  }});
+  const notices=(highlight?:string)=>presentNotificationCenter({locale:props.locale,trigger:bell,navigate:openNotice,highlight});
+  async function openNotice(route:NoticeRoute){
+   if(route.center){await notices(route.jobId);return;}
+   const {moduleKey,viewKey,detail}=route;
+   if(!board||!moduleKey||!viewKey)throw Error("view_unavailable");
+   await board.reach({moduleKey,viewKey,detail});
+   if(layers.top()?.key==="notification-center")await layers.dismiss("programmatic");
+  }
+  props.registerNotice(openNotice);
   return <View style={{width:sidebarWidth(),height:floating?Math.min(windowSize().height*.7,66+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",padding:8,borderRadius:floating?10:0,borderWidth:floating?1:0,borderRightWidth:1,borderColor:theme()[floating?"popover-border":"border-soft"],backgroundColor:theme()["sidebar-bg"]}}>
    {props.seed.browser&&<View class="flex-row items-center justify-end" style={{paddingRight:8,height:40}}><Button icon="reeflat-assistant" variant="icon" label={zh()?"AI 助理":"AI assistant"} bind={node=>assistantButton=node} press={assistant}/></View>}
    <Scroll class="flex-1" onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()}],global(),props.locale)}>
@@ -123,7 +144,7 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
    <View class="flex-row items-center" style={{paddingTop:8,gap:4,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
     <Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={settings}/>
     <View>
-     <Button variant="icon" label={t("notifications")} icon="reeflat-bell" bind={node=>bell=node} press={notices}/>
+     <Button variant="icon" label={t("notifications")} icon="reeflat-bell" bind={node=>bell=node} press={()=>notices()}/>
      {props.unread>0&&<View testID="unread-badge" class="absolute items-center" style={{top:-5,right:props.unread>9?-7:-5,paddingHorizontal:6,height:19,borderRadius:6,borderWidth:1,borderColor:theme()["tag-border"],backgroundColor:badgeColors(theme()).backgroundColor,pointerEvents:"none"}}><Text style={{fontSize:11.2,color:badgeColors(theme()).color}}>{props.unread>9?"9+":props.unread}</Text></View>}
     </View>
     <Button variant="icon" icon="reeflat-add" label={t("newWorkspace")} press={()=>begin()}/>
@@ -137,7 +158,7 @@ export function Desktop(props:{appearance:SettingsScope["appearance"];seed:HostS
   {props.seed.desktop&&<Titlebar name={props.seed.spaceName||"Reeflat"} locale={props.locale} assistant={assistant} fullscreen={fullscreen.set}/>}
   <View class="flex-1 flex-row">
    {!hidden()&&sidebar(false)}
-   {current().activeWorkspaceId?<Board current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={settings} edit={editing()} setEdit={editing.set} change={change}/>:<View class="flex-1 items-center justify-center"><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
+   {current().activeWorkspaceId?<Board attach={actions=>board=actions} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={settings} edit={editing()} setEdit={editing.set} change={change}/>:<View class="flex-1 items-center justify-center"><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
    {hidden()?<View class="absolute" style={{width:8,top:0,bottom:0,left:0}} onPress={popup} onMouseEnter={popup}/>:
     <View class="absolute flex-row" style={{left:sidebarWidth()-4,width:8,top:0,bottom:0}}>
      <SidebarSeparator name={sidebarKey} width={sidebarWidth()} min={120} max={Math.min(480,Math.floor(windowSize().width*.55))} container={windowSize().width} onResize={width.set} onCommit={commitWidth}/>

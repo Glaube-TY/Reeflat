@@ -1,0 +1,628 @@
+use super::*;
+
+pub(in crate::workspace::catalog) fn with_services(
+    test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
+) -> Result<()> {
+    let (parent, _proof, root) = super::super::super::tests::create()?;
+    let settings = parent.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "android".into(),
+            frontend: "mobile".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        builtin_packages()?,
+    )?;
+    let api = host.api();
+    let open = |plugin: &str| {
+        call(
+            &api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":plugin,"viewKey":"main","dialogs":true}),
+        )
+    };
+    let notes = open("notes");
+    let tasks = open("tasks");
+    let result = test(&host, &api, notes, tasks);
+    host.close();
+    result
+}
+pub(in crate::workspace::catalog) fn view_call(
+    api: &Broker,
+    view: &Value,
+    operation: &str,
+    input: Value,
+) -> Result<Value> {
+    let result = unpack(api.invoke(
+        &Context::default(),
+        "platform.views.invoke",
+        Some(&raw(
+            &json!({"surfaceId":view["surfaceId"],"operationId":operation,"input":input}),
+        )?),
+    ));
+    if let Err(error) = &result {
+        eprintln!("{operation}: {error:?}");
+    }
+    result
+}
+#[test]
+fn builtin_service_round_trip() -> Result<()> {
+    with_services(|host, api, notes, tasks| {
+        let invoke = |view: &Value, operation: &str, input: Value| {
+            call(
+                api,
+                "platform.views.invoke",
+                json!({"surfaceId":view["surfaceId"],"operationId":operation,"input":input}),
+            )
+        };
+        let note = id()?;
+        let create =
+            json!({"noteId":note,"requestId":id()?,"title":"Test","body":"正文","tags":[]});
+        let saved = invoke(&notes, "notes/create", create);
+        assert_eq!(saved["published"], true);
+        let page = invoke(&notes, "notes/read", json!({"fileId":note}));
+        assert_eq!(page["text"], saved["source"]);
+        invoke(&tasks, "tasks/new-task", json!({}));
+        let surface = &tasks["surfaceId"];
+        let state = call(api, "platform.views.describe", json!({"surfaceId":surface}));
+        assert!(is_id(string(&state, "dialogRequestId")));
+        let descriptors = ["notes", "tasks"]
+            .into_iter()
+            .flat_map(|key| {
+                host.scoped(actor(&host.binding(key).unwrap()))
+                    .discover(&Context::default())
+            })
+            .filter(|d| !d.provider.is_empty())
+            .map(|d| (d.operation_id.clone(), d))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(descriptors.len(), 165);
+        println!(
+            "SERVICE_DESCRIPTORS {}",
+            serde_json::to_string(&descriptors)?
+        );
+        let transport = |action: &str, mut input: Value| {
+            input["surfaceId"] = surface.clone();
+            input["requestId"] = state["dialogRequestId"].clone();
+            unpack(api.invoke(
+                &Context::default(),
+                &format!("platform.dialogs.{action}"),
+                Some(&raw(&input)?),
+            ))
+        };
+        assert_eq!(transport("read", json!({}))?["revision"], 1);
+        let values =
+            json!({"title":"新任务","completed":false,"priority":"none","start":"","due":""});
+        assert_eq!(
+            transport(
+                "edit",
+                json!({"revision":1,"valuesBase64":STANDARD.encode(encode(&values)?)})
+            )?["revision"],
+            2
+        );
+        assert_eq!(
+            transport("submit", json!({"revision":1,"confirmed":true})),
+            Err(CONFLICT)
+        );
+        transport("submit", json!({"revision":2,"confirmed":true}))?;
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = transport("read", json!({}))?;
+            if result["completed"] == true {
+                assert_eq!(result["code"], "");
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        transport("ack", json!({}))?;
+        let page = invoke(&tasks, "tasks/browse", json!({}));
+        assert_eq!(page["items"][0]["title"], "新任务");
+        let menu = call(
+            api,
+            "platform.views.menu.open",
+            json!({"surfaceId":surface,"keys":["delete-task"],"input":{"id":page["items"][0]["id"]}}),
+        );
+        let token = json!({"surfaceId":surface,"id":menu["id"],"key":"delete-task"});
+        let result = call(api, "platform.views.menu.invoke", token.clone());
+        assert!(is_id(string(&result["result"], "requestId")));
+        assert!(
+            api.invoke(
+                &Context::default(),
+                "platform.views.menu.invoke",
+                Some(&raw(&token)?)
+            )
+            .error
+            .is_some()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn installed_services_reopen() -> Result<()> {
+    let (parent, proof, root) = super::super::super::tests::create()?;
+    let generation = root.generation();
+    let settings = parent.path().join("installation");
+    std::fs::create_dir(&settings)?;
+    let installation = id()?;
+    let options = || Options {
+        settings: settings.clone(),
+        installation: installation.clone(),
+        backend: "android".into(),
+        frontend: "mobile".into(),
+        capabilities: vec![],
+        platform: None,
+        force_safe: false,
+    };
+    let first = Host::new(Arc::new(root), options(), builtin_packages()?)?;
+    let notes = first.previous("notes").unwrap();
+    let tasks = first.previous("tasks").unwrap();
+    first.close();
+    drop(first);
+    let root = Root::open(
+        &parent.path().join("active"),
+        crate::workspace::Intent::Resume {
+            expected: &generation.space_id,
+        },
+        proof,
+    )?;
+    let reopened = Host::new(Arc::new(root), options(), builtin_packages()?)?;
+    assert_eq!(reopened.previous("notes").unwrap(), notes);
+    assert_eq!(reopened.previous("tasks").unwrap(), tasks);
+    for key in ["notes", "tasks", "welcome"] {
+        assert!(reopened.binding(key)?.current());
+    }
+    reopened.close();
+    Ok(())
+}
+
+fn recurrence(month: u32, day: u32, hour: u32) -> Value {
+    json!({"rule":{"frequencyKey":"daily","interval":1,"weekdays":[]},"schedule":{"timezoneId":"America/New_York","anchorKind":"start","anchorLocal":{"year":2026,"month":month,"day":day,"hour":hour,"minute":30},"dueOffsetMinutes":null}})
+}
+
+#[test]
+fn recurring_notifications_and_calendar() -> Result<()> {
+    with_services(|host, api, _, tasks| {
+        let invoke =
+            |key: &str, input: Value| view_call(api, &tasks, &format!("tasks/{key}"), input);
+        let binding = host.binding("tasks")?;
+        let source = |key: &str, input: Value| {
+            let mut context = Context::default();
+            context.read_only = true;
+            unpack(
+                host.operation(&context, &binding, key, Some(&raw(&input).unwrap()))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for (rule, after, resolution) in [
+            (recurrence(3, 7, 2), "2026-03-07T07:30:00Z", "gap-forward"),
+            (
+                recurrence(10, 31, 1),
+                "2026-10-31T05:30:00Z",
+                "fold-earlier",
+            ),
+        ] {
+            let next = invoke("preview-next", json!({"recurrence":rule,"afterUtc":after}))?;
+            assert_eq!(next["startResolution"], resolution);
+        }
+        for boundary in ["2019-12-31T23:59:59Z", "2038-01-01T00:00:00Z"] {
+            assert_eq!(
+                invoke(
+                    "preview-next",
+                    json!({"recurrence":recurrence(3,7,2),"afterUtc":boundary})
+                ),
+                Err(INVALID)
+            );
+        }
+        let kind = id()?;
+        let instance = id()?;
+        invoke(
+            "create-series",
+            json!({"seriesId":kind,"phaseId":id()?,"taskId":instance,"title":"周期","priorityKey":null,"requestId":id()?,"recurrence":recurrence(3,7,2)}),
+        )?;
+        let mut task = String::new();
+        for i in 0..4 {
+            task = id()?;
+            invoke(
+                "create",
+                json!({"taskId":task,"requestId":id()?,"values":{"title":format!("计划{i}"),"priorityKey":null,"startAt":"2026-03-08T07:30:00.000Z","dueAt":null,"sortKey":i,"statusKey":"open"}}),
+            )?;
+        }
+        for (owner, owner_id, op, target) in [
+            ("task", &task, "ordinary-notifications", &task),
+            ("series", &kind, "series-notifications", &instance),
+        ] {
+            let reminder = id()?;
+            invoke(
+                "write-reminder",
+                json!({"ownerKind":owner,"ownerId":owner_id,"reminderId":reminder,"requestId":id()?,"action":"create","expectedRevision":0,"values":{"anchorKind":"start","offsetSecondsBefore":60,"enabled":true}}),
+            )?;
+            let plan = source(op, json!({}));
+            assert_eq!(plan["items"][0]["id"], reminder);
+            assert_eq!(plan["items"][0]["target"]["entityId"], *target);
+        }
+        let mut query = json!({"from":"2026-03-01T00:00:00.000Z","until":"2026-04-01T00:00:00.000Z","fromDay":"2026-03-01","untilDay":"2026-04-01","locale":"zh"});
+        let first = source("calendar-items", query.clone());
+        assert_eq!(array(&first, "items").len(), 4);
+        query["cursor"] = first["nextCursor"].clone();
+        let second = source("calendar-items", query);
+        assert_eq!(array(&second, "items").len(), 1);
+        assert!(second["nextCursor"].is_null());
+        let next = id()?;
+        let skip = json!({"taskId":instance,"expectedRevision":1,"expectedSeriesRevision":1,"requestId":id()?,"nextTaskId":next,"statusKey":"skipped"});
+        invoke("advance-series", skip.clone())?;
+        assert_eq!(
+            source("series-notifications", json!({}))["items"][0]["target"]["entityId"],
+            next
+        );
+        assert_eq!(
+            invoke("advance-series", skip.clone()),
+            Err(Error("plugin_outcome_unknown"))
+        );
+        let outcome = invoke("outcome", json!({"requestId":skip["requestId"]}))?;
+        assert_eq!(outcome["requestId"], skip["requestId"]);
+        let reminders = source("series-notifications", json!({}));
+        assert_eq!(array(&reminders, "items").len(), 1);
+        assert_eq!(reminders["items"][0]["target"]["entityId"], next);
+        assert_eq!(
+            array(
+                &invoke("query", json!({"query":"计划","limit":5,"locale":"zh"}))?,
+                "items"
+            )
+            .len(),
+            4
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn documents_and_references() -> Result<()> {
+    with_services(|host, api, notes, tasks| {
+        let note = |key: &str, input: Value| view_call(api, &notes, &format!("notes/{key}"), input);
+        let task = |key: &str, input: Value| view_call(api, &tasks, &format!("tasks/{key}"), input);
+        let file = id()?;
+        let request = id()?;
+        let saved = note(
+            "create",
+            json!({"noteId":file,"requestId":request,"title":"记录","body":"中文检索".repeat(550),"tags":[]}),
+        )?;
+        assert_eq!(saved["published"], true);
+        assert_eq!(
+            note("outcome", json!({"requestId":request}))?["status"],
+            "committed"
+        );
+        assert_eq!(
+            note(
+                "search",
+                json!({"query":"中文检索","locale":"zh","limit":5})
+            )?["items"][0]["id"],
+            file
+        );
+        let target = id()?;
+        let relation = id()?;
+        let source = json!({"provider":"notes","sourceKey":"note","entityId":file});
+        let mut link = source.clone();
+        link["relationId"] = json!(relation);
+        task(
+            "create",
+            json!({"taskId":target,"requestId":id()?,"source":link,"values":{"title":"关联","statusKey":"open","sortKey":1,"priorityKey":null,"startAt":null,"dueAt":null}}),
+        )?;
+        let by_task = task("list-source-references", json!({"taskId":target}))?;
+        assert_eq!(by_task["items"][0]["sourceStatus"], "available");
+        let by_note = |status: &str| -> Result<()> {
+            let refs = task("list-source-references", json!({"source":source,"limit":5}))?;
+            assert_eq!(refs["items"][0]["targetId"], target);
+            assert_eq!(refs["items"][0]["targetStatus"], status);
+            Ok(())
+        };
+        by_note("available")?;
+        task(
+            "delete",
+            json!({"taskId":target,"requestId":id()?,"expectedRevision":1}),
+        )?;
+        by_note("deleted")?;
+        task(
+            "restore",
+            json!({"taskId":target,"requestId":id()?,"expectedRevision":2}),
+        )?;
+        by_note("available")?;
+        let revision = host.binding("tasks")?.revision;
+        let inactive = call(
+            api,
+            "platform.plugins.enable",
+            json!({"key":"tasks","revision":revision,"enabled":false}),
+        );
+        assert!(task("read", json!({"taskId":target})).is_err());
+        assert!(note("task-links", json!({"id":file})).is_err());
+        assert_eq!(note("read", json!({"fileId":file}))?["revision"], 1);
+        call(
+            api,
+            "platform.plugins.enable",
+            json!({"key":"tasks","revision":inactive["revision"],"enabled":true}),
+        );
+        let reopened = call(
+            api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":"tasks","viewKey":"main","dialogs":true}),
+        );
+        assert_eq!(
+            view_call(
+                api,
+                &reopened,
+                "tasks/list-source-references",
+                json!({"taskId":target})
+            )?["items"][0]["sourceStatus"],
+            "available"
+        );
+        note("task-links", json!({"id":file}))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn attachment_chunks_and_reconciliation() -> Result<()> {
+    with_services(|_, api, notes, _| {
+        let invoke =
+            |key: &str, input: Value| view_call(api, &notes, &format!("notes/{key}"), input);
+        let bytes = vec![42u8; 8193];
+        let asset = id()?;
+        let request = id()?;
+        let hash = digest(&bytes);
+        let begin = json!({"assetId":asset,"requestId":request,"metadataId":id()?,"metadataRequestId":id()?,"hash":hash,"name":"附件.bin","extension":"bin","totalBytes":bytes.len()});
+        let first = invoke("asset-begin", begin.clone())?;
+        let append = |version: &Value, offset: usize, part: &[u8]| {
+            invoke(
+                "asset-append",
+                json!({"assetId":asset,"requestId":request,"hash":hash,"revision":version,"offset":offset,"contentBase64":STANDARD.encode(part)}),
+            )
+        };
+        let revision = &first["progress"]["revision"];
+        assert!(append(revision, 0, &bytes).is_err());
+        let next = append(revision, 0, &bytes[..8192])?;
+        assert_eq!(next["receivedBytes"], 8192);
+        assert!(append(revision, 0, &bytes[..1]).is_err());
+        let state = invoke(
+            "asset-state",
+            json!({"assetId":asset,"hash":hash,"requestId":request}),
+        )?;
+        assert_eq!(state["revision"], next["revision"]);
+        let end = append(&state["revision"], 8192, &bytes[8192..])?;
+        assert_eq!(end["ready"], true);
+        let commit =
+            json!({"assetId":asset,"hash":hash,"requestId":request,"revision":end["revision"]});
+        let saved = invoke("asset-commit", commit.clone())?;
+        assert_eq!(saved["status"], "ready");
+        assert_eq!(invoke("asset-commit", commit)?, saved);
+        assert_eq!(invoke("asset-begin", begin)?["status"], "reused");
+        let part = invoke(
+            "asset-read",
+            json!({"assetId":asset,"revision":1,"offset":8192}),
+        )?;
+        assert_eq!(part["contentBase64"], STANDARD.encode([42]));
+        Ok(())
+    })
+}
+
+#[test]
+fn concurrent_summaries_and_three_way_merge() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let invoke =
+            |key: &str, input: Value| view_call(api, &notes, &format!("notes/{key}"), input);
+        host.root.prepare_sync_identity()?;
+        let epoch = id()?;
+        let generation = id()?;
+        {
+            let stores = host.root.inner.lock().unwrap();
+            let binding = json!({"role":"client","epoch":epoch,"serverKey":digest("server"),"address":"https://example.invalid","accountId":id()?,"memberGeneration":generation});
+            stores.db[0].execute(
+                "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+                params![
+                    format!("device:{}", stores.g.device_id),
+                    canonical(&binding)?,
+                    reeflat_contract::now_ms() as i64
+                ],
+            )?;
+        }
+        host.root.accept_seal(&epoch,&digest("server"),&json!({"stage":"active","memberGeneration":generation,"decisionId":id()?,"sealHash":digest("seal"),"sealSeq":"0"}),&Value::Null,false)?;
+        let file = id()?;
+        let original = invoke(
+            "create",
+            json!({"noteId":file,"requestId":id()?,"title":"合并","body":"first\nsecond\nthird\n","tags":[]}),
+        )?;
+        let base = string(&original, "source");
+        let version = &original["versionId"];
+        let change = |text: &str| json!({"fileId":file,"baseRevision":1,"baseVersionId":version,"source":text});
+        invoke(
+            "replace",
+            json!({"fileId":file,"expectedRevision":1,"requestId":id()?,"source":base.replace("first","remote")}),
+        )?;
+        assert_eq!(
+            invoke("read-chunk", json!({"fileId":file,"revision":1}))?["versionId"],
+            *version
+        );
+        assert_eq!(
+            invoke("rebase", change(&base.replace("first", "local")))?["status"],
+            "conflict"
+        );
+        let merged = invoke("rebase", change(&base.replace("third", "local")))?;
+        assert_eq!(merged["status"], "ready");
+        assert!(string(&merged, "source").contains("remote\nsecond\nlocal"));
+        let mounts=["recent","favorites"].map(|key|call(api,"platform.views.open",json!({"mount":"mobileBento","pluginKey":"notes","viewKey":key,"cardId":id().unwrap()})));
+        std::thread::scope(|scope| -> Result<()> {
+            let recent = scope.spawn(|| {
+                view_call(
+                    api,
+                    &mounts[0],
+                    "notes/recent-page",
+                    json!({"offset":0,"count":5}),
+                )
+            });
+            let favorites = scope.spawn(|| {
+                view_call(
+                    api,
+                    &mounts[1],
+                    "notes/favorites-page",
+                    json!({"sortBy":"favorited","sortOrder":"desc"}),
+                )
+            });
+            assert_eq!(recent.join().unwrap()?["items"][0]["fileId"], file);
+            assert_eq!(favorites.join().unwrap()?["items"], json!([]));
+            Ok(())
+        })
+    })
+}
+
+fn pending_navigation(api: &Broker, source: &Value) -> Value {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state = call(
+            api,
+            "platform.views.describe",
+            json!({"surfaceId":source["surfaceId"]}),
+        );
+        if let Some(ticket) = state.get("navigation") {
+            return ticket.clone();
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn parallel_entity_navigation_requires_claim_and_target_receipts() -> Result<()> {
+    with_services(|host, api, notes, tasks| {
+        let file = id()?;
+        let task = id()?;
+        view_call(
+            api,
+            &notes,
+            "notes/create",
+            json!({"noteId":file,"requestId":id()?,"title":"定位","body":"正文","tags":[]}),
+        )?;
+        view_call(
+            api,
+            &tasks,
+            "tasks/create",
+            json!({"taskId":task,"requestId":id()?,"values":{"title":"打开","statusKey":"open","startAt":null,"dueAt":null,"sortKey":1,"priorityKey":null}}),
+        )?;
+        let navigate = |from: &Value, to: &Value, entity: &str| -> Result<Value> {
+            let mut mounted = actor(&host.binding(string(from, "moduleKey"))?);
+            mounted.view = Some(from.clone());
+            let target = host.binding(string(to, "moduleKey"))?;
+            let source = &target.package.manifest["entitySources"][0];
+            host.navigate(&Context::default(), &mounted, &target, source, entity)
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let to_note = scope.spawn(|| navigate(&tasks, &notes, &file));
+            let to_task = scope.spawn(|| navigate(&notes, &tasks, &task));
+            for (source, target) in [(&tasks, &notes), (&notes, &tasks)] {
+                let request = pending_navigation(api, source);
+                if target == &notes {
+                    assert_eq!(
+                        request["detail"],
+                        json!({"operationKey":"open-source-note","entityId":file})
+                    );
+                } else {
+                    assert!(request.get("detail").is_none());
+                }
+                let mut receipt =
+                    json!({"surfaceId":source["surfaceId"],"requestId":request["id"]});
+                call(api, "platform.views.navigation.claim", receipt.clone());
+                receipt["targetSurfaceId"] = target["surfaceId"].clone();
+                receipt["targetGeneration"] = json!(number(target, "generation") + 1);
+                let finish = || {
+                    api.invoke(
+                        &Context::default(),
+                        "platform.views.navigation.complete",
+                        Some(&raw(&receipt).unwrap()),
+                    )
+                };
+                assert!(finish().error.is_some());
+                receipt["targetGeneration"] = target["generation"].clone();
+                call(api, "platform.views.navigation.complete", receipt.clone());
+                assert!(
+                    api.invoke(
+                        &Context::default(),
+                        "platform.views.navigation.complete",
+                        Some(&raw(&receipt)?)
+                    )
+                    .error
+                    .is_some()
+                );
+            }
+            assert_eq!(
+                to_note.join().unwrap()?,
+                json!({"surfaceId":notes["surfaceId"],"generation":notes["generation"]})
+            );
+            assert_eq!(
+                to_task.join().unwrap()?,
+                json!({"surfaceId":tasks["surfaceId"],"generation":tasks["generation"]})
+            );
+            Ok(())
+        })?;
+        let active = host
+            .views
+            .lock()
+            .unwrap()
+            .surface(string(&tasks, "surfaceId"))
+            .unwrap();
+        assert_eq!(active.dialogs.lock().unwrap().len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn navigation_timeout_failure_and_release() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let source = host
+            .views
+            .lock()
+            .unwrap()
+            .surface(string(&notes, "surfaceId"))
+            .unwrap();
+        let start = |focus: bool| {
+            let mut request = json!({"id":id().unwrap(),"moduleKey":"tasks","viewKey":"main"});
+            if focus {
+                request["detail"] =
+                    json!({"entityId":id().unwrap(),"operationKey":"open-source-note"});
+            }
+            host.navigation_reply(&Context::default(), &source, request)
+                .err()
+                .unwrap()
+        };
+        let unavailable = Error("plugin_ui_unavailable");
+        assert_eq!(start(false), unavailable);
+        for (focus, close, expected) in [
+            (true, false, unavailable),
+            (false, false, UNKNOWN),
+            (false, true, UNKNOWN),
+        ] {
+            std::thread::scope(|scope| {
+                let wait = scope.spawn(|| start(focus));
+                let request = pending_navigation(api, &notes);
+                let mut receipt = json!({"surfaceId":notes["surfaceId"],"requestId":request["id"]});
+                call(api, "platform.views.navigation.claim", receipt.clone());
+                if close {
+                    call(
+                        api,
+                        "platform.views.close",
+                        json!({"surfaceId":notes["surfaceId"]}),
+                    );
+                } else {
+                    receipt["failed"] = json!(true);
+                    call(api, "platform.views.navigation.complete", receipt);
+                }
+                assert_eq!(wait.join().unwrap(), expected);
+            });
+        }
+        Ok(())
+    })
+}

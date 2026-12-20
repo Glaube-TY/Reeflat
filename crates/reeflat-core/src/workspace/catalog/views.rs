@@ -1,4 +1,9 @@
 use super::*;
+struct Navigation {
+    request: Value,
+    claimed: bool,
+    reply: std::sync::mpsc::Sender<Option<Arc<Surface>>>,
+}
 pub(super) struct Surface {
     pub(super) client: Option<String>,
     pub(super) binding: Arc<Binding>,
@@ -8,7 +13,7 @@ pub(super) struct Surface {
     pub(super) dialogs_enabled: bool,
     pub(super) dialogs: Mutex<Vec<dialogs::DialogPresentation>>,
     menu: Mutex<Option<(String, Vec<Value>, Value)>>,
-    navigation: Mutex<Option<(Value, bool)>>,
+    navigation: Mutex<Option<Navigation>>,
 }
 impl Drop for Surface {
     fn drop(&mut self) {
@@ -45,8 +50,8 @@ impl Surface {
     fn describe(&self, h: &Host) -> Value {
         let mut d = self.description.clone();
         d["contentRevision"] = json!(h.revision.load(Ordering::Acquire));
-        if let Some((v, _)) = &*self.navigation.lock().unwrap() {
-            d["navigation"] = v.clone()
+        if let Some(ticket) = &*self.navigation.lock().unwrap() {
+            d["navigation"] = ticket.request.clone()
         }
         if let Some(dialog) = self.dialogs.lock().unwrap().first() {
             d["dialogRequestId"] = json!(dialog.id());
@@ -258,32 +263,122 @@ impl Host {
     }
     pub(super) fn navigate(
         &self,
+        ctx: &Context,
         actor: &Caller,
-        target: &str,
-        view: &str,
-        detail: Option<Value>,
+        target: &Binding,
+        source: &Value,
+        entity: &str,
     ) -> Result<Value> {
         let origin = actor.view.as_ref().ok_or(DENIED)?;
-        let views = self.views.lock().unwrap();
-        let surface = views
-            .mounted
-            .get(string(origin, "surfaceId"))
-            .ok_or(DENIED)?;
-        require(
-            surface.alive.load(Ordering::Acquire) && Arc::ptr_eq(&surface.binding, &actor.binding),
-            DENIED,
-        )?;
-        let mut request = json!({"id":id()?,"moduleKey":target,"viewKey":view});
-        if let Some(w) = origin.get("workspaceId") {
-            request["workspaceId"] = w.clone()
+        let open = &source["open"];
+        let focus = open["focus"] == true;
+        let desktop = origin["mount"] == "desktop";
+        let (surface, existing) = {
+            let views = self.views.lock().unwrap();
+            let surface = views.surface(string(origin, "surfaceId")).ok_or(DENIED)?;
+            require(
+                surface.client == ctx.view_client
+                    && surface.alive.load(Ordering::Acquire)
+                    && Arc::ptr_eq(&surface.binding, &actor.binding),
+                DENIED,
+            )?;
+            let existing = views
+                .mounted
+                .values()
+                .find(|candidate| {
+                    desktop
+                        && !focus
+                        && candidate.client == surface.client
+                        && candidate.description["workspaceId"] == origin["workspaceId"]
+                        && candidate.description["moduleKey"] == target.key()
+                        && candidate.description["viewKey"] == open["viewKey"]
+                        && candidate.description["mount"] == "desktop"
+                        && candidate.description["readOnly"] != true
+                        && candidate.alive.load(Ordering::Acquire)
+                })
+                .cloned();
+            (surface, existing)
+        };
+        let navigated = existing.is_none();
+        let destination = if let Some(existing) = existing {
+            existing
+        } else {
+            let mut request =
+                json!({"id":id()?,"moduleKey":target.key(),"viewKey":open["viewKey"]});
+            if desktop {
+                request["workspaceId"] = origin["workspaceId"].clone();
+            }
+            if focus {
+                request["detail"] = json!({"operationKey":open["operationKey"],"entityId":entity});
+            }
+            self.navigation_reply(ctx, &surface, request)?
+        };
+        let current = || {
+            surface.alive.load(Ordering::Acquire)
+                && destination.alive.load(Ordering::Acquire)
+                && std::ptr::eq(destination.binding.as_ref(), target)
+                && target.current()
+                && ctx.check_current().is_ok()
+        };
+        let description = &destination.description;
+        let complete = || -> Result<Value> {
+            require(current(), DENIED)?;
+            self.check_entity(target, source, entity)?;
+            if !focus {
+                let input = json!({"surfaceId":description["surfaceId"],"operationId":format!("{}/{}",target.key(),string(open,"operationKey")),"input":{"id":entity}});
+                unpack(self.view(ctx, "platform.views.invoke", &input)?)?;
+            }
+            require(current(), UNKNOWN)?;
+            Ok(if desktop {
+                json!({"panelId":description["panelId"]})
+            } else {
+                json!({"surfaceId":description["surfaceId"],"generation":description["generation"]})
+            })
+        };
+        complete().map_err(|err| if navigated { UNKNOWN } else { err })
+    }
+    pub(super) fn navigation_reply(
+        &self,
+        ctx: &Context,
+        surface: &Surface,
+        request: Value,
+    ) -> Result<Arc<Surface>> {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        let focus = request.get("detail").is_some();
+        let request_id = request["id"].clone();
+        {
+            let mut ticket = surface.navigation.lock().unwrap();
+            require(ticket.is_none(), CONFLICT)?;
+            *ticket = Some(Navigation {
+                request,
+                claimed: false,
+                reply,
+            });
         }
-        if let Some(v) = detail {
-            request["detail"] = v
+        self.changed();
+        let until = Instant::now() + Duration::from_secs(5);
+        let unavailable = Error("plugin_ui_unavailable");
+        while Instant::now() < until
+            && surface.alive.load(Ordering::Acquire)
+            && ctx.check_current().is_ok()
+        {
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(Some(target)) => return Ok(target),
+                Ok(None) => return Err(if focus { unavailable } else { UNKNOWN }),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
-        let mut ticket = surface.navigation.lock().unwrap();
-        require(ticket.is_none(), BUSY)?;
-        *ticket = Some((request, false));
-        Ok(Value::Null)
+        let ticket = surface
+            .navigation
+            .lock()
+            .unwrap()
+            .take_if(|t| t.request["id"] == request_id);
+        Err(if ticket.is_none_or(|t| t.claimed) {
+            UNKNOWN
+        } else {
+            unavailable
+        })
     }
     pub(super) fn view(&self, ctx: &Context, op: &str, v: &Value) -> Result<CallEffect> {
         if op == "platform.views.open" {
@@ -308,6 +403,8 @@ impl Host {
         let mut ctx = ctx.clone().with_current(guard.clone());
         ctx.check_current().map_err(|_| DENIED)?;
         ctx.read_only |= lease.description["readOnly"] == true;
+        ctx.transport.clear();
+        let bento = lease.description["mount"] == "mobileBento";
         let menu = op.starts_with("platform.views.menu.");
         let api = lease.broker(self, menu);
         let mut response = match op {
@@ -320,7 +417,10 @@ impl Host {
             "platform.views.describe" | "platform.views.discover" => {
                 require(shape(v, "surfaceId", ""), INVALID)?;
                 if op.ends_with("discover") {
-                    CallEffect::result(&api.discover(&ctx.with_view_query()))
+                    if bento {
+                        ctx = ctx.with_view_query();
+                    }
+                    CallEffect::result(&api.discover(&ctx))
                 } else {
                     CallEffect::result(&lease.describe(self))
                 }
@@ -374,7 +474,9 @@ impl Host {
                     )?
                 } else {
                     require(shape(v, "surfaceId operationId input", ""), INVALID)?;
-                    ctx = ctx.with_view_query()
+                    if bento {
+                        ctx = ctx.with_view_query()
+                    }
                 }
                 api.invoke(&ctx, operation, Some(&raw(&v["input"])?))
             }
@@ -456,33 +558,61 @@ impl Host {
                 )?;
                 let views = self.views.lock().unwrap();
                 let mut ticket = lease.navigation.lock().unwrap();
-                let (request, claimed) = ticket.as_mut().ok_or(MISSING)?;
+                let active = ticket.as_mut().ok_or(MISSING)?;
+                let request = &active.request;
                 require(
-                    request["id"] == v["requestId"] && *claimed != claim,
+                    request["id"] == v["requestId"] && active.claimed != claim,
                     CONFLICT,
                 )?;
                 if claim {
-                    *claimed = true
+                    active.claimed = true;
                 } else {
-                    if v["failed"] != true {
+                    let desktop = lease.description["mount"] == "desktop";
+                    let destination = if v["failed"] == true {
+                        require(shape(v, "surfaceId requestId failed", ""), INVALID)?;
+                        None
+                    } else {
+                        require(
+                            v.get("failed").is_none_or(|f| f == false)
+                                && if desktop {
+                                    shape(v, "surfaceId requestId panelId", "failed")
+                                        && is_id(string(v, "panelId"))
+                                } else {
+                                    shape(
+                                        v,
+                                        "surfaceId requestId targetSurfaceId targetGeneration",
+                                        "failed",
+                                    ) && is_id(string(v, "targetSurfaceId"))
+                                },
+                            INVALID,
+                        )?;
                         let target = views
                             .mounted
                             .values()
                             .find(|s| {
-                                s.description["moduleKey"] == request["moduleKey"]
+                                s.client == lease.client
+                                    && s.description["moduleKey"] == request["moduleKey"]
                                     && s.description["viewKey"] == request["viewKey"]
-                                    && ((is_id(string(v, "panelId"))
-                                        && s.description["panelId"] == v["panelId"]
-                                        && s.description["workspaceId"] == request["workspaceId"])
-                                        || (s.description["surfaceId"] == v["targetSurfaceId"]
-                                            && s.description["generation"]
-                                                == v["targetGeneration"]
-                                            && s.description["mount"] == "mobilePrimary"))
+                                    && if desktop {
+                                        s.description["mount"] == "desktop"
+                                            && s.description["panelId"] == v["panelId"]
+                                            && s.description["workspaceId"]
+                                                == request["workspaceId"]
+                                    } else {
+                                        s.description["mount"] == "mobilePrimary"
+                                            && s.description["surfaceId"] == v["targetSurfaceId"]
+                                            && s.description["generation"] == v["targetGeneration"]
+                                    }
                             })
                             .ok_or(DENIED)?;
-                        require(target.binding.live(), DENIED)?
-                    }
-                    *ticket = None
+                        require(
+                            target.binding.live() && target.alive.load(Ordering::Acquire),
+                            DENIED,
+                        )?;
+                        Some(target.clone())
+                    };
+                    active.reply.send(destination).map_err(|_| MISSING)?;
+                    *ticket = None;
                 }
                 CallEffect::result(&true)
             }

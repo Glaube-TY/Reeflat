@@ -17,3 +17,18 @@ tempfile = "3"
 
 [patch.crates-io]
 nsh-updater = { path = "compat/disabled-updater" }
+
+[profile.dev.package.wasmi]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.reeflat-runner]
+opt-level = 3

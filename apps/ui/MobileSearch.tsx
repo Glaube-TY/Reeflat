@@ -70,7 +70,7 @@ export function MobileSearch(p:{locale:Language;records:Plugin[];favorites:strin
  <Tool icon="reeflat-chevron-left" label={t("workbench.mobileBack")} disabled={busy()} press={p.back}/>
  <View class="flex-row items-center" style={{flex:1,height:48,paddingLeft:12,borderRadius:14,borderWidth:1,borderColor:focused()?theme().accent:"transparent",backgroundColor:theme().surface}}>
  <Icon name="reeflat-search" color={theme()["text-secondary"]} size={20}/>
- <Input ref={node=>field=node} accessibilityLabel={t("workbench.mobileSearch")} placeholder={t("workbench.mobileSearch")} value={input()} disabled={busy()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>input.set(event.value)} onCompositionChange={event=>composing.set(event.composing)} onSubmit={()=>{if(!composing())batch?.start();}} style={{flex:1,height:46,paddingHorizontal:8,fontSize:16,color:theme().text,backgroundColor:"transparent",borderWidth:0}}/>
+ <Input ref={node=>field=node} accessibilityLabel={t("workbench.mobileSearch")} placeholder={t("workbench.mobileSearch")} value={input()} disabled={busy()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>input.set(event.value)} onCompositionChange={event=>composing.set(event.composing)} onSubmit={()=>{if(!composing())batch?.start();}} style={{flex:1,height:46,paddingHorizontal:8,placeholderColor:theme()["text-secondary"],fontSize:16,color:theme().text,backgroundColor:"transparent",borderWidth:0}}/>
  {!!input()&&<Tool icon="reeflat-close" label={t("search.clear")} press={()=>{input.set("");field.focus();}}/>}
  </View></View>
  <Scroll class="flex-1" ref={node=>scroll=node}><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingBottom:16}}>

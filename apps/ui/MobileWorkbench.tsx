@@ -1,5 +1,6 @@
 import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,type ViewRef} from "nsh";
-import {Welcome} from "../../plugins/welcome/src/views/main";
+import {PluginView,hasView} from "./PluginView";
+import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
 import {layers,layersVisible} from "./LayerHost";
@@ -9,13 +10,14 @@ import {PluginAppIcon} from "./PluginAppIcon";
 import {readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
 import {native,type SettingsScope} from "./SettingsControls";
 import {entries,readHome,mobileHome,visit,homeWidth,columns,pullDistance,eligiblePull,refreshCards,type HomeSnapshot} from "./mobile-home";
-import {MobileBento,openSurface,closeSurface,type Summary,type Surface} from "./MobileBento";
+import {MobileBento,openSurface,closeSurface,type Summary} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
 import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
 import {MobileSearch} from "./MobileSearch";
+import type {NoticeRoute} from "./notification-feed";
 import type {SearchRoute} from "./mobile-search";
 
-type Props={refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
+type Props={registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
 function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>void;extensions:()=>void}){
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
@@ -28,7 +30,7 @@ function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>
  {route?<Icon name="reeflat-chevron-right" color={theme()["text-muted"]}/>:<Text style={{fontSize:12,color:theme()["text-muted"]}}>{translate(p.locale,"workbench.unavailableOnThisDevice3")}</Text>}
  </View>)}
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={translate(p.locale,"workbench.mobileExtensions")} onPress={p.extensions} class="flex-row items-center" style={style()}>
- {rows().length>0&&<Divider left={60}/>}<Icon name="reeflat-puzzle" size={20}/><Text style={{flex:1,fontSize:14,color:theme().text}}>{translate(p.locale,"workbench.mobileExtensions")}</Text><Icon name="reeflat-chevron-right"/>
+ {rows().length>0&&<Divider left={60}/>}<Icon name="reeflat-puzzle" size={20}/><Text style={{flex:1,fontSize:14,color:theme().text}}>{translate(p.locale,"workbench.mobileExtensions")}</Text><Icon name="reeflat-chevron-right" color={theme()["text-muted"]}/>
  </View></View></View></Scroll>;
 }
 export function MobileWorkbench(p:Props){
@@ -37,7 +39,7 @@ export function MobileWorkbench(p:Props){
  const searchMounted=signal(false),libraryMounted=signal(false);
  const trail=signal<string[]>([]),visited=signal<string[]>([]),target=signal(""),sync=signal(""),issue=signal("");
  const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!layersVisible();
- const cards=new Map<string,Summary>(),mounted=new Map<string,Surface>(),details=new Map<string,SearchRoute>();
+ const cards=new Map<string,Summary>(),mounted=new Map<string,Surface>();
  const primary=()=>entries(records()),find=(route:string)=>primary().find(entry=>entry.route===route);
  const tabs=()=>home().value.tabs.flatMap(route=>find(route)??[]);
  const secondary=()=>!!selected()&&(!tabs().some(entry=>entry.route===selected())||trail().length>1);
@@ -94,30 +96,35 @@ export function MobileWorkbench(p:Props){
  function back(){
   if(layers.escapeKey(false,false))return;
   if(opening)return;
-  if(selected()==="settings"||selected()==="editor")tabBack?.();else finish();
+  if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected()))run(async()=>{if(await leaveViews([mounted.get(selected())!]))finish();});else finish();
  }
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
  const extensions=()=>settings("extensions");
- function open(route:string,result?:SearchRoute,root=false){
-  if(opening)return;
-  run(async()=>{
-   if(route.includes("/")){
+ async function visitRoute(route:string,root=false){
+  if(opening||!alive)throw Error("view_unavailable");
+  opening=true;
+  try{
+   const previous=mounted.get(selected());
+   if(previous&&route!==selected()&&!await leaveViews([previous]))throw Error("cancelled");
+   if(route.includes("/")&&!mounted.has(route)){
     const entry=find(route);
     if(!entry)throw Error("not_found");
-    if(!mounted.has(route)){
-     opening=true;
-     try{
-      const surface=await openSurface(entry);
-      if(!alive){await closeSurface(surface);return;}
-      mounted.set(route,surface);
-      visited.set([...visited(),route]);
-     }finally{opening=false;}
-    }
-    if(result)details.set(route,result);else details.delete(route);
+    const surface=await openSurface(entry);
+    if(!alive){await closeSurface(surface);throw Error("cancelled");}
+    mounted.set(route,surface);
+    visited.set([...visited(),route]);
    }
    navigate(root?(route?[route]:[]):visit(trail(),route));
-  });
+  }finally{opening=false;}
+ }
+ const reach:Reach=async target=>{
+  if(!hasView(target))throw Error("view_unavailable");
+  await visitRoute(target.moduleKey+"/"+target.viewKey);
+  return deliverTo(target);
+ };
+ function open(route:string,result?:SearchRoute,root=false){
+  if(!opening)run(async()=>{if(result)await reach(result);else await visitRoute(route,root);});
  }
  const showComponents=()=>open("library");
  function edit(){
@@ -125,7 +132,14 @@ export function MobileWorkbench(p:Props){
   if(!home().state||issue()==="loadFailed"){void snapshot();return;}
   open("editor");
  }
- const notices=()=>run(()=>presentNotificationCenter({locale:p.locale,trigger:bell,compact:true,navigate:async route=>{if(route.moduleKey&&route.viewKey)open(route.moduleKey+"/"+route.viewKey);}}));
+ const notices=()=>run(()=>presentNotificationCenter({locale:p.locale,trigger:bell,compact:true,navigate:openNotice}));
+ async function openNotice({moduleKey,viewKey,detail,center}:NoticeRoute){
+  if(center){notices();return;}
+  if(!moduleKey||!viewKey)throw Error("view_unavailable");
+  await reach({moduleKey,viewKey,detail});
+  if(layers.top()?.key==="notification-center")await layers.dismiss("programmatic");
+ }
+ p.registerNotice(openNotice);
  function refresh(){
   if(refreshing()||!onHome()||layers.top())return;
   const ticket=++round,started=Date.now();
@@ -181,12 +195,17 @@ export function MobileWorkbench(p:Props){
  return <View class="flex-1" captureKeys={["Escape"]} onKeyDown={event=>{if(event.key==="Escape")back();}} style={{backgroundColor:theme().canvas,paddingTop:safe().top,paddingBottom:Math.max(safe().bottom,keyboardFrame().height)}}>
  <View style={{flex:1,display:hidden(!selected())}} {...pan.panHandlers}>
  <View class="absolute" style={{top:-safe().top,left:0,right:0,height:280+safe().top,backgroundImage:"linear-gradient(180deg, "+theme()["mobile-home-mist"]+", transparent)"}}/>
+ <View role="status" class="absolute flex-row items-center justify-center" style={{left:0,width:windowSize().width,top:8,zIndex:2,height:36,gap:4,pointerEvents:"none",opacity:pull()?1:0}}>
+ <View style={{width:16,height:16}}>
+ <View class="absolute inset-0" style={{opacity:!refreshing()&&distance()<56?1:0}}><Icon name="reeflat-chevron-down" size={16} color={theme()["text-muted"]}/></View>
+ <View class="absolute inset-0" style={{opacity:!refreshing()&&distance()>=56?1:0}}><Icon name="reeflat-chevron-up" size={16} color={theme().accent}/></View>
+ <View class="absolute inset-0" style={{opacity:refreshing()?1:0}}><Icon name="reeflat-refresh" size={16} color={theme().accent}/></View>
+ </View>
+ <Text style={{fontSize:12,color:refreshing()||distance()>=56?theme().accent:theme()["text-muted"]}}>{pull()?t("mobileHome."+(refreshing()?"refreshing":distance()>=56?"release":"pull")):""}</Text></View>
  <Scroll class="flex-1" onLayout={event=>height.set(event.bounds.size.height)} onScroll={event=>offset.set(event.offset.y)}>
  <View style={{width:windowSize().width,paddingHorizontal:(windowSize().width-width())/2,paddingTop:8+(reduceMotion()?0:distance()),paddingBottom:20}}>
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.refresh")} onFocus={()=>keyboard.set(true)} onBlur={()=>keyboard.set(false)} onPress={refresh} class="items-center justify-center" style={{position:"absolute",top:8,left:(windowSize().width-82)/2,height:36,width:82,zIndex:2,borderRadius:6,pointerEvents:focus()?"auto":"none",opacity:focus()?1:0}}>
  <Text style={{fontSize:13,color:theme().accent}}>{t("mobileHome.refresh")}</Text></View>
- {pull()&&<View class="absolute flex-row items-center justify-center" style={{left:0,right:0,top:8,height:36,gap:4,pointerEvents:"none"}}>
- <Icon name={refreshing()?"reeflat-refresh":distance()>=56?"reeflat-chevron-up":"reeflat-chevron-down"} color={theme().accent}/><Text style={{fontSize:12,color:theme().accent}}>{t("mobileHome."+(refreshing()?"refreshing":distance()>=56?"release":"pull"))}</Text></View>}
  <View class="flex-row items-center" style={{height:48,marginHorizontal:-8}}>
  <Tool icon="reeflat-settings" dot={available()} label={t("workbench.settings")+(available()?" · "+t("settings.updateBadge"):"")} press={()=>settings()}/>
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("workbench.mobileSearch")} onPress={()=>open("search")} class="flex-row items-center" style={{flex:1,height:40,marginHorizontal:count()===5?8:4,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,opacity:focus()||reduceMotion()&&pull()?0:1,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
@@ -205,13 +224,13 @@ export function MobileWorkbench(p:Props){
   </View>;
  })}
  </View>
- {!!primary().length&&<MobileBento layout={home().value} records={records()} locale={p.locale} active={onHome()} width={width()} height={height()} offset={offset()} open={open} cards={cards}/>}
+ {!!primary().length&&<MobileBento layout={home().value} records={records()} locale={p.locale} active={onHome()} width={width()} height={height()} offset={offset()} reach={reach} components={showComponents} cards={cards}/>}
  {!attention()&&<Edit/>}
  </View></Scroll></View>
  {secondary()&&selected()!=="settings"&&selected()!=="editor"&&selected()!=="search"&&<Header surface={selected()==="welcome/main"} locale={p.locale} title={selected()==="library"?t("workbench.mobileComponents"):find(selected())?.view.title[p.locale]??""} back={back}/>}
  {libraryMounted()&&<View style={{flex:1,display:hidden(selected()==="library")}}><MobileLibrary records={records()} locale={p.locale} open={open} extensions={extensions}/></View>}
  {visited().map(route=><View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
- {route==="welcome/main"?<Welcome locale={p.locale} components={showComponents}/>:<Text style={{color:theme()["text-secondary"]}}>{t("workbench.theComponentIsUnavailable")}</Text>}
+ <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents}/>
  </View>)}
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}

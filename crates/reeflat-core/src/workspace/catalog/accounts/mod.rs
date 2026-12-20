@@ -178,6 +178,10 @@ impl Accounts {
         }
         accounts
     }
+    #[cfg(test)]
+    pub(super) fn test_account(&self, account: &str) {
+        self.update(&json!({"account":{"accountId":account}}));
+    }
     pub(super) fn invalidate(&self) {
         self.update(&Value::Null)
     }

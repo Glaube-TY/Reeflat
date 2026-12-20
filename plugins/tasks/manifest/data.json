@@ -1,0 +1,404 @@
+{
+  "storage": {
+    "format": 1,
+    "types": [
+      {
+        "key": "task",
+        "idKey": "taskId",
+        "fields": {
+          "title": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "statusKey": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "priorityKey": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "startAt": {
+            "type": "timestamp",
+            "nullable": true
+          },
+          "dueAt": {
+            "type": "timestamp",
+            "nullable": true
+          },
+          "sortKey": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "seriesId": {
+            "type": "reference",
+            "nullable": true,
+            "targetType": "series"
+          },
+          "recurrencePhaseId": {
+            "type": "reference",
+            "nullable": true,
+            "targetType": "phase"
+          },
+          "occurrenceKey": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 16,
+            "maxLength": 16
+          },
+          "projectId": {
+            "type": "reference",
+            "nullable": true,
+            "targetType": "project"
+          },
+          "sectionId": {
+            "type": "reference",
+            "nullable": true,
+            "targetType": "section"
+          },
+          "parentId": {
+            "type": "reference",
+            "nullable": true,
+            "targetType": "task"
+          },
+          "tagIds": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 0,
+            "maxLength": 625
+          },
+          "planDay": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 10,
+            "maxLength": 10
+          },
+          "deferUntil": {
+            "type": "timestamp",
+            "nullable": true
+          },
+          "someday": {
+            "type": "boolean",
+            "nullable": false
+          },
+          "completedAt": {
+            "type": "timestamp",
+            "nullable": true
+          },
+          "priorityOrder": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "uniqueKeys": [
+          [
+            "seriesId",
+            "recurrencePhaseId",
+            "occurrenceKey"
+          ]
+        ]
+      },
+      {
+        "key": "series",
+        "idKey": "seriesId",
+        "fields": {
+          "title": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "priorityKey": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "activeRecurrencePhaseId": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 36,
+            "maxLength": 36
+          },
+          "pendingRecurrence": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "pendingAfterOccurrenceKey": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 16,
+            "maxLength": 16
+          }
+        }
+      },
+      {
+        "key": "phase",
+        "idKey": "phaseId",
+        "fields": {
+          "seriesId": {
+            "type": "reference",
+            "nullable": false,
+            "targetType": "series"
+          },
+          "ordinal": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "recurrence": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "firstOccurrenceKey": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 16,
+            "maxLength": 16
+          }
+        },
+        "uniqueKeys": [
+          [
+            "seriesId",
+            "ordinal"
+          ]
+        ]
+      },
+      {
+        "key": "source-reference",
+        "reference": {
+          "sourceIntent": "task-source",
+          "targetType": "task",
+          "targetKind": "task",
+          "relationType": "task-reference"
+        }
+      },
+      {
+        "key": "reminder",
+        "idKey": "reminderId",
+        "fields": {
+          "taskId": {
+            "type": "reference",
+            "nullable": false,
+            "targetType": "task"
+          },
+          "anchorKind": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 5
+          },
+          "offsetSecondsBefore": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 31536000
+          },
+          "enabled": {
+            "type": "boolean",
+            "nullable": false
+          }
+        },
+        "activeUniqueKeys": [
+          [
+            "taskId",
+            "anchorKind",
+            "offsetSecondsBefore"
+          ]
+        ]
+      },
+      {
+        "key": "series-reminder",
+        "idKey": "reminderId",
+        "fields": {
+          "seriesId": {
+            "type": "reference",
+            "nullable": false,
+            "targetType": "series"
+          },
+          "anchorKind": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 5
+          },
+          "offsetSecondsBefore": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 31536000
+          },
+          "enabled": {
+            "type": "boolean",
+            "nullable": false
+          }
+        },
+        "activeUniqueKeys": [
+          [
+            "seriesId",
+            "anchorKind",
+            "offsetSecondsBefore"
+          ]
+        ]
+      },
+      {
+        "key": "project",
+        "idKey": "projectId",
+        "fields": {
+          "name": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "color": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 0,
+            "maxLength": 24
+          },
+          "sortKey": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "favorite": {
+            "type": "boolean",
+            "nullable": false
+          },
+          "archived": {
+            "type": "boolean",
+            "nullable": false
+          }
+        }
+      },
+      {
+        "key": "section",
+        "idKey": "sectionId",
+        "fields": {
+          "name": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "projectId": {
+            "type": "reference",
+            "nullable": false,
+            "targetType": "project"
+          },
+          "sortKey": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      {
+        "key": "tag",
+        "idKey": "tagId",
+        "fields": {
+          "name": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "color": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 0,
+            "maxLength": 24
+          },
+          "sortKey": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      {
+        "key": "saved-view",
+        "idKey": "viewId",
+        "fields": {
+          "name": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "query": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 2,
+            "maxLength": 2048
+          },
+          "sortKey": {
+            "type": "integer",
+            "nullable": false,
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      {
+        "key": "activity",
+        "idKey": "activityId",
+        "fields": {
+          "taskId": {
+            "type": "reference",
+            "nullable": false,
+            "targetType": "task"
+          },
+          "kind": {
+            "type": "text",
+            "nullable": false,
+            "minLength": 1,
+            "maxLength": 24
+          },
+          "before": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "after": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "undoOf": {
+            "type": "text",
+            "nullable": true,
+            "minLength": 36,
+            "maxLength": 36
+          }
+        },
+        "uniqueKeys": [
+          [
+            "undoOf"
+          ]
+        ]
+      }
+    ]
+  }
+}
