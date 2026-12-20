@@ -4,7 +4,7 @@ import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./
 import {presentLayer,layers,focusRing} from "./LayerHost";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
-export type HostSeed=AppearanceSeed&{picker?:string[];pending?:string;spaceName?:string;spacePath?:string;desktop?:boolean;browser?:boolean};
+export type HostSeed=AppearanceSeed&{picker?:string[];pending?:string;spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
 export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>void;fullscreen:(value:boolean)=>void}){
  const zh=()=>props.locale==="zh",max=signal(false),focused=signal(true),hoverClose=signal(false);
  const color=()=>theme()[focused()?"titlebar-text":"titlebar-inactive-text"];

@@ -11,12 +11,13 @@ use std::{
 pub(crate) const HEADER: &str = "x-reeflat-view-client";
 pub(crate) struct Lease {
     pub owner: String,
+    mobile: bool,
     pub id: String,
     touched: Instant,
 }
 const LIFETIME: Duration = Duration::from_secs(300);
 impl Server {
-    pub(crate) fn client(self: &Arc<Self>, owner: &str) -> Response {
+    pub(crate) fn client(self: &Arc<Self>, owner: &str, mobile: bool) -> Response {
         let mut leases = self.clients.lock().unwrap();
         if leases.len() >= 128 {
             return super::gateway::busy("1");
@@ -33,6 +34,7 @@ impl Server {
             token.clone(),
             Lease {
                 owner: owner.into(),
+                mobile,
                 id,
                 touched: Instant::now(),
             },
@@ -76,14 +78,14 @@ impl Server {
             }
         })
     }
-    pub(crate) fn bind_client(&self, owner: &str, key: &str) -> Option<String> {
+    pub(crate) fn bind_client(&self, owner: &str, key: &str) -> Option<(String, bool)> {
         let mut active = self.clients.lock().unwrap();
         let lease = active.get_mut(key)?;
         if lease.owner != owner || lease.touched.elapsed() >= LIFETIME {
             return None;
         }
         lease.touched = Instant::now();
-        Some(lease.id.clone())
+        Some((lease.id.clone(), lease.mobile))
     }
 }
 pub(crate) struct Active(pub Arc<Server>, pub String, pub String);

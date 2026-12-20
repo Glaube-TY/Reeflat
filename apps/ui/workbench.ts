@@ -10,24 +10,34 @@ export interface Workbench extends Selection {
  context:string;state:string;preferences:Preferences;
  workspaces:{id:string;name:string}[];panels:Member[];
 }
-export interface Declaration {key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
-export interface Plugin {key:string;name:Names;installed:boolean;bundled:boolean;enabled:boolean;trustedBuiltin:boolean;registered:boolean;available?:boolean;views:Declaration[];maxInstances?:number|null}
+export type SearchSourceInfo={key:string;state:string;fields:string[];enabled:boolean;defaultEnabled:boolean};
+export interface Declaration {role?:string;targetViewKey?:string;bento?:{defaultSize?:"W"|"S";sizes:string[];options?:{key:string;maxLength?:number;label?:Names}[];primaryViewKey?:string};key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
+export interface Plugin {installationId?:string;revision?:number;context?:string;issue?:string;appIcon?:string;defaultViewKey?:string;searchSources?:SearchSourceInfo[];key:string;name:Names;installed:boolean;bundled:boolean;enabled:boolean;trustedBuiltin:boolean;registered:boolean;available?:boolean;views:Declaration[];maxInstances?:number|null}
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
 let sequence=0;
-export async function invoke<T>(operationId:string,input:object={}):Promise<T>{
- const packet=JSON.stringify({format:1,id:"shell"+ ++sequence,operationId,input});
+export async function invoke<T>(operationId:string,input:object={},abort?:AbortSignal):Promise<T>{
+ const id=abort?await invoke<string>("identity.allocate"):"shell"+ ++sequence;
+ const packet=JSON.stringify({format:1,id,operationId,input});
+ const cancel=()=>void host.call("cancel",id).catch(()=>{});
+ if(abort?.aborted)throw Error("cancelled");
+ abort?.addEventListener("abort",cancel);
+ try{
  const answer=JSON.parse(await host.call<string>("command",packet));
  if(!answer.ok)throw Error(answer.code);
  return answer.result;
+ }finally{abort?.removeEventListener("abort",cancel);}
 }
 export const allocate=()=>invoke<string>("identity.allocate");
+export function acceptsTheme(context:string,revision:number,current:Pick<Workbench,"context"|"preferences">){
+ return current.context===context&&current.preferences.revision>=revision;
+}
 export async function readWorkbench(){
  const current=await invoke<Workbench>("platform.workspaces.read");
  if(!current.activeWorkspaceId&&current.workspaces.length)current.activeWorkspaceId=current.workspaces[0].id;
  return current;
 }
-export async function readPlugins(request=invoke){
+export async function readCatalog(request=invoke){
  let cursor="";
  const rows:Plugin[]=[];
  do{
@@ -36,6 +46,10 @@ export async function readPlugins(request=invoke){
   cursor=next.nextCursor??"";
   if(rows.length>=128&&cursor)throw Error("invalid_catalog");
  }while(cursor);
+ return rows;
+}
+export async function readPlugins(request=invoke){
+ const rows=await readCatalog(request);
  return rows.filter(row=>row.installed&&row.enabled&&row.registered&&row.available!==false)
  .map(row=>({...row,views:row.views.filter(view=>view.available!==false&&view.hosts.includes("desktopCanvas"))})).filter(row=>row.views.length);
 }

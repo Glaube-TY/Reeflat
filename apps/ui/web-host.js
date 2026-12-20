@@ -1,6 +1,23 @@
 const sessionKey = "reeflat_session_token";
-const mobile = typeof navigator !== "undefined" && (navigator.userAgent.toLowerCase().includes("mobile") || navigator.userAgentData?.mobile);
-let client;
+const mobile = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width,screen.height)<=600;
+const viewMode=mobile?"mobile":"desktop";
+const searches=new Map();
+let client,opening,context,safe,theme;
+async function acquire(){
+  const token=sessionStorage.getItem(sessionKey)||await (pending??=login().finally(()=>{pending=undefined;}));
+  const headers={Authorization:"Bearer "+token,"X-Reeflat-View-Mode":viewMode};
+  const lease=await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error"});
+  if(lease.status===401)sessionStorage.removeItem(sessionKey);
+  if(!lease.ok)throw new Error("view_unavailable");
+  context=lease.headers.get("X-Reeflat-Context");
+  safe=lease.headers.get("X-Reeflat-Safe")!=="0";
+  theme=lease.headers.get("X-Reeflat-Theme");
+  client=lease.headers.get("X-Reeflat-View-Client");
+  if(!client||!context)throw new Error("view_unavailable");
+}
+async function ensureClient(){
+  if(!client)await (opening??=acquire().finally(()=>{opening=undefined;}));
+}
 let pending;
 
 function login() {
@@ -334,7 +351,7 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
 function retire() {
   const token = sessionStorage.getItem(sessionKey);
   if (client && token) void fetch("/api/views/client",{method:"DELETE",credentials:"omit",redirect:"error",keepalive:true,
-    headers:{Authorization:"Bearer "+token,"X-Reeflat-View-Client":client,...(mobile?{}:{"X-Reeflat-View-Mode":"desktop"})}}).catch(()=>{});
+    headers:{Authorization:"Bearer "+token,"X-Reeflat-View-Client":client,"X-Reeflat-View-Mode":viewMode}}).catch(()=>{});
   client = undefined;
 }
 let active = true;
@@ -354,12 +371,57 @@ async function claimToast(jobId) {
   });
 }
 
-export function createHost() {
+export function createHost(player) {
+  let guard=false,unwinding=false;
+  const mark=()=>history.pushState({reeflatMobile:true},"");
+  if(mobile)window.addEventListener("popstate",()=>{
+    if(unwinding){unwinding=false;if(guard)mark();return;}
+    if(!guard)return;
+    mark();
+    player.hostEvent("back");
+  });
   return { async call(name, packet) {
+    if(name==="navigation.guard"){
+      guard=mobile&&packet===true;
+      if(!unwinding){
+        if(guard&&!history.state?.reeflatMobile)mark();
+        if(!guard&&history.state?.reeflatMobile){unwinding=true;history.back();}
+      }
+      return true;
+    }
+    if(name==="cancel"){searches.get(packet)?.abort();return true;}
+    if(name==="api.docs"){
+      if(!navigator.userActivation?.isActive)throw Error("forbidden");
+      window.open("/api/docs/","_blank","noopener,noreferrer");
+      return "true";
+    }
+    if(name==="application.diagnostics"){
+const ua=navigator.userAgent;
+const browser=ua.match(/(Edg|Firefox|Chrome|Version)\/(\d{1,6}(?:\.\d{1,8}){0,3})\b/);
+const system=["Android","Windows","iPhone","iPad","Macintosh","Linux"].find(label=>ua.includes(label));
+return JSON.stringify({system,runtime:browser?browser[1]+" "+browser[2]:undefined});
+}
+if(name==="application.licenses"){
+const read=async file=>{
+const response=await fetch("/licenses/"+file,{redirect:"error",credentials:"omit"});
+if(!response.ok)throw Error("unavailable");
+return response.text();
+};
+const files=JSON.parse(await read("index.json"));
+if(!Array.isArray(files)||files.length>64||!files.every(file=>typeof file==="string"&&/^[a-z0-9_-][a-z0-9._-]{0,127}$/i.test(file)))throw Error("unavailable");
+return JSON.stringify(await Promise.all(files.map(async file=>[file,await read(file)])));
+}
+if(name==="application.link"){
+      const key=JSON.parse(packet).key;
+      if(!["issues","repository","releases"].includes(key)||!navigator.userActivation?.isActive)throw Error("forbidden");
+      window.open("https://github.com/Glaube-TY/Reeflat"+(key==="repository"?"":"/"+key),"_blank","noopener,noreferrer");
+      return "true";
+    }
     if (name === "ready") {
+      await ensureClient();
       const language = localStorage.getItem("reeflat.language");
-      return JSON.stringify({browser:!mobile,language:language==="zh"||language==="en"?language:"system",
-        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe:true});
+      return JSON.stringify({browser:true,mobile,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
+        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe});
     }
     if (name === "appearance.preference") {
       if (typeof packet !== "string" || packet.length > 128) throw new Error("invalid_argument");
@@ -374,19 +436,14 @@ export function createHost() {
     }
     if (name === "claimToast") return claimToast(packet);
     if (name !== "command" || typeof packet !== "string") throw new Error("forbidden");
-    const token = sessionStorage.getItem(sessionKey) || await (pending ??= login().finally(()=>{pending=undefined;}));
-    const headers = {Authorization:"Bearer "+token,"Content-Type":"application/json"};
-    if (!client) {
-      if (!mobile) headers["X-Reeflat-View-Mode"] = "desktop";
-      const lease = await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error"});
-      if (lease.status === 401) sessionStorage.removeItem(sessionKey);
-      if (!lease.ok) throw new Error("view_unavailable");
-      client = lease.headers.get("X-Reeflat-View-Client");
-      delete headers["X-Reeflat-View-Mode"];
-      if (!client) throw new Error("view_unavailable");
-    }
-    if (client) headers["X-Reeflat-View-Client"] = client;
-    const response = await fetch("/api/broker", {method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body:packet});
+    await ensureClient();
+    const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":"application/json","X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
+    const {operationId,id}=JSON.parse(packet);
+    const abort=operationId==="platform.search.query"?new AbortController():undefined;
+    if(abort)searches.set(id,abort);
+    let response;
+    try{response=await fetch("/api/broker",{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body:packet,signal:abort?.signal});}
+    finally{if(abort)searches.delete(id);}
     if (response.status === 401) {
       client = undefined;
       sessionStorage.removeItem(sessionKey);

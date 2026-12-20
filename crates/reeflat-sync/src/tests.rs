@@ -193,7 +193,74 @@ async fn same_principal_distinct_entries_and_revocation() {
             assert_eq!(body["result"]["role"], "none");
         }
     }
+    let shared = |lease: &str, context: &str, operation: &str, input: Value| {
+        run(Request::post("/api/broker")
+        .header("host","localhost").header("user-agent","desktop")
+        .header("authorization",format!("Bearer {token}"))
+        .header("x-reeflat-view-client",lease).header("x-reeflat-context",context)
+        .header("content-type","application/json")
+        .body(Body::from(json!({"format":1,"id":"mobile","operationId":format!("platform.settings.shared.{operation}"),"input":input}).to_string())).unwrap())
+    };
+    let layout = json!({"schema":1,"icons":[],"cards":[],"tabs":[]});
+    let read = json!({"key":"mobile-home","defaultValue":layout});
+    assert_eq!(
+        shared(second, "stale", "read", read.clone())
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let mut state = Value::Null;
+    for (lease, key, allowed) in [
+        (second, "mobile-home", true),
+        (second, "other", false),
+        ("", "mobile-home", false),
+    ] {
+        let response = shared(
+            lease,
+            host.context(),
+            "read",
+            json!({"key":key,"defaultValue":layout}),
+        )
+        .await
+        .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+        if allowed {
+            state = body["result"]["state"].clone();
+        }
+    }
+    for (key, allowed) in [("other", false), ("mobile-home", true)] {
+        let response=shared(second,host.context(),"change",json!({"key":key,"requestId":reeflat_contract::ordered_id().unwrap(),"state":state,"value":layout})).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+    }
+    let subscribe = |lease: &str| {
+        run(Request::post("/api/broker")
+        .header("host","localhost").header("user-agent","desktop")
+        .header("authorization",format!("Bearer {token}"))
+        .header("x-reeflat-view-client",lease)
+        .header("content-type","application/json")
+        .body(Body::from(json!({"format":1,"id":"watch","operationId":"platform.events.subscribe","input":{"operationId":"platform.events.entities","input":{}}}).to_string())).unwrap())
+    };
+    for _ in 0..8 {
+        let response = subscribe(second).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+    }
     assert_eq!(run(desktop("DELETE", second)).await.unwrap().status(), 204);
+    let response = subscribe(lease.headers()["x-reeflat-view-client"].to_str().unwrap())
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
     assert_eq!(lease.status(), 204);
     let key = lease.headers()["x-reeflat-view-client"].to_str().unwrap();
     let broker = |token: &str| {

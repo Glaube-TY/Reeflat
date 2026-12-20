@@ -239,8 +239,14 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     if path == "/api/events" && headers.contains_key("last-event-id") {
         return reject(409);
     }
-    let mobile = field("sec-ch-ua-mobile") == "?1"
-        || field("user-agent").to_ascii_lowercase().contains("mobile");
+    let mobile = match field("x-reeflat-view-mode") {
+        "desktop" => false,
+        "mobile" => true,
+        _ => {
+            field("sec-ch-ua-mobile") == "?1"
+                || field("user-agent").to_ascii_lowercase().contains("mobile")
+        }
+    };
     let client_key = field(crate::clients::HEADER);
     if client_path {
         if !browser
@@ -251,7 +257,26 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             return reject(403);
         }
         return match parts.method.as_str() {
-            "POST" => server.client(bearer),
+            "POST" => {
+                let host = cfg.host.as_ref().unwrap();
+                let Ok(seed) = host.appearance_seed() else {
+                    return reject(503);
+                };
+                let mut response = server.client(bearer, mobile);
+                for (name, value) in [
+                    ("x-reeflat-context", host.context()),
+                    (
+                        "x-reeflat-safe",
+                        if seed["safe"] == false { "0" } else { "1" },
+                    ),
+                    ("x-reeflat-theme", seed["theme"].as_str().unwrap_or("")),
+                ] {
+                    if let Ok(header) = value.parse() {
+                        response.headers_mut().insert(name, header);
+                    }
+                }
+                response
+            }
             "DELETE" => {
                 server.retire(bearer, Some(client_key));
                 reject(204)
@@ -356,7 +381,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         if !browser || path != "/api/broker" {
             return reject(403);
         }
-        let Some(id) = server.bind_client(bearer, client_key) else {
+        let Some((id, mobile)) = server.bind_client(bearer, client_key) else {
             return reject(410);
         };
         active = Some(crate::clients::Active(
@@ -366,6 +391,13 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         ));
         ctx.view_client = Some(id);
         ctx.browser_desktop = !mobile;
+        if matches!(
+            input["operationId"].as_str(),
+            Some("platform.settings.shared.read" | "platform.settings.shared.change")
+        ) && field("x-reeflat-context") != cfg.host.as_ref().unwrap().context()
+        {
+            return reject(409);
+        }
     }
     let scope = path.strip_prefix("/mcp/plugins/").unwrap_or_default();
     let Ok(scope) = percent_encoding::percent_decode_str(scope).decode_utf8() else {

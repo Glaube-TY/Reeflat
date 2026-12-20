@@ -1,6 +1,6 @@
 import {View,Scroll,windowSize,Picker,signal,type ViewRef} from "nsh";
 import {layers,presentLayer} from "./LayerHost";
-import {Button,confirmAction} from "./ShellControls";
+import {shellTitlebar,Button,confirmAction} from "./ShellControls";
 import {allocate,invoke} from "./workbench";
 import {Group,native,Pill,Warning,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
 import type {AccountState} from "./AccountSettings";
@@ -63,7 +63,7 @@ async function maintenance(scope:SettingsScope){
  };
  const upload=()=>run("upload",async()=>{
   let selected:Upload|false;
-  if(scope.seed.desktop)selected=await transfer<Upload|false>("difference.upload");
+  if(scope.seed.desktop||scope.seed.android)selected=await transfer<Upload|false>("difference.upload");
   else{
    const [picked]=await Picker.pickFiles({filters:[{name:"ZIP",extensions:["zip"]}],maxSize:limit});
    if(!picked)return;
@@ -86,7 +86,7 @@ async function maintenance(scope:SettingsScope){
  const save=()=>run("save",async()=>{
   const item=archive();
   if(!item||!item.size||item.size>limit)throw Error("invalid_argument");
-  if(scope.seed.desktop){await transfer("application.save",{kind:"difference",id:item.id});return;}
+  if(scope.seed.desktop||scope.seed.android){await transfer("application.save",{kind:"difference",id:item.id});return;}
   const parts:Uint8Array<ArrayBuffer>[]=[];
   for(let offset=0;offset<item.size;){
    const result=await call<{chunk:string;size:number}>("maintenance.read",{id:item.id,offset});
@@ -105,7 +105,7 @@ async function maintenance(scope:SettingsScope){
  const admin=()=>status().role==="hub"&&status().canManage;
  const blocked=()=>!!(status().members?.some(member=>member.state==="waiting")||status().pending||status().unknown||status().conflicts);
  await refresh();
- presentLayer({key:"maintenance",kind:"modal",placement:"center",titlebar:34,beforeClose:()=>!busy(),content:()=> <View role="dialog" accessibilityLabel={t("sync.maintenance")} style={{width:Math.min(560,windowSize().width-48),maxHeight:windowSize().height-120,paddingHorizontal:20,paddingVertical:16,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["dialog-bg"]}}>
+ presentLayer({key:"maintenance",kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose:()=>!busy(),content:()=> <View role="dialog" accessibilityLabel={t("sync.maintenance")} style={{width:Math.min(560,windowSize().width-48),maxHeight:windowSize().height-120,paddingHorizontal:20,paddingVertical:16,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["dialog-bg"]}}>
   <Scroll style={{flexShrink:1}}><View style={{gap:16,width:Math.min(518,windowSize().width-90)}}>
   <View style={{alignItems:"flex-start",paddingVertical:8,gap:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <Label bold text={status().stage?heading():""}/>

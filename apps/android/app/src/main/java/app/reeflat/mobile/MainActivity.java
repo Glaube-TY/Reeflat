@@ -33,12 +33,201 @@ public final class MainActivity extends Activity {
     private static native String importDocument(int descriptor);
     private ReeflatNotifications notifications;
     private NshView view;
+    private static final int REQUEST_DOCUMENT = 42;
+    private final MobileAccess access = new MobileAccess();
+    private java.util.function.Consumer<Uri> document;
+    private volatile boolean copying;
+    private boolean guarded;
+    private Runnable removeBack;
+
+    private void guard(boolean enabled) {
+        if (guarded == enabled) return;
+        guarded = enabled;
+        if (removeBack != null) {
+            removeBack.run();
+            removeBack = null;
+        }
+        if (enabled && android.os.Build.VERSION.SDK_INT >= 33) {
+            android.window.OnBackInvokedCallback callback = this::back;
+            android.window.OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            removeBack = () -> dispatcher.unregisterOnBackInvokedCallback(callback);
+        }
+    }
+
+    private void back() {
+        if (!view.handleBack() && guarded) view.send("back", null);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_BACK && guarded && !event.isCanceled()) {
+            back();
+            return true;
+        }
+        return super.onKeyUp(keyCode,event);
+    }
+
+    private void registerMobile() {
+        view.handle("navigation.guard", (request, reply) -> {
+            guard(Boolean.TRUE.equals(request));
+            reply.resolve(true);
+        });
+        view.handle("surface.appearance", (request, reply) -> {
+            try {
+                JSONObject surface = new JSONObject((String)request);
+                int color = android.graphics.Color.parseColor(surface.getString("color"));
+                boolean light = !surface.getBoolean("dark");
+                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(color));
+                getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+                getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+                androidx.core.view.WindowInsetsControllerCompat controller = androidx.core.view.WindowCompat.getInsetsController(getWindow(), view);
+                controller.setAppearanceLightStatusBars(light);
+                controller.setAppearanceLightNavigationBars(light);
+                reply.resolve(true);
+            } catch (Exception failure) { reply.reject("invalid_argument"); }
+        });
+        view.handle("claimToast", (request, reply) -> reply.resolve(updateForeground() && request instanceof String id && access.claim(id)));
+        view.handle("cancel", (request, reply) -> reply.resolve(request instanceof String id && "true".equals(updateControl("cancel",id))));
+        view.handle("notification.permission", (request, reply) -> {
+            try {
+                boolean granted = android.os.Build.VERSION.SDK_INT < 33 || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                reply.resolve(new JSONObject(notifications.alarmStatus()).put("granted",granted && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()).toString());
+            } catch (Exception failure) { reply.reject("capability_unavailable"); }
+        });
+        for (String channel : new String[]{"notification.settings","alarm.settings","application.link","account.wechat.open"}) {
+            view.handle(channel,(request,reply)->{
+                try {
+                    if (!updateForeground()) throw new IOException();
+                    Intent intent;
+                    if (channel.equals("notification.settings")) {
+                        intent = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
+                    } else if (channel.equals("alarm.settings")) {
+                        if (android.os.Build.VERSION.SDK_INT < 31) throw new IOException();
+                        intent = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:"+getPackageName()));
+                    } else {
+                        JSONObject input = new JSONObject((String)request);
+                        String link = channel.equals("application.link") ? MobileAccess.link(input.getString("key")) : access.authorize(input.getString("uri"));
+                        intent = new Intent(Intent.ACTION_VIEW,Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE);
+                    }
+                    startActivity(intent);
+                    reply.resolve("true");
+                } catch (Exception failure) { reply.reject("capability_unavailable"); }
+            });
+        }
+        for (String channel : new String[]{"application.info","lifecycle.startup","network.proxy.read","network.proxy.write"}) {
+            view.handle(channel,(request,reply)->worker.execute(()->{
+                try {
+                    lease.ready.get(30, TimeUnit.SECONDS);
+                    if (isDestroyed() || preparing || copying) throw new IOException();
+                    JSONObject input = new JSONObject((String)request);
+                    String response = switch (channel) {
+                        case "application.info" -> updateControl("info","");
+                        case "lifecycle.startup" -> updateControl("startup",String.valueOf(input.getBoolean("safe")));
+                        default -> {
+                            String mode = updateControl("proxy",channel.endsWith("write") ? input.getString("mode") : "");
+                            if (mode == null) throw new IOException();
+                            yield JSONObject.quote(mode);
+                        }
+                    };
+                    if (response == null) throw new IOException();
+                    runOnUiThread(()->{
+                        if (isDestroyed()) return;
+                        reply.resolve(response);
+                        if (channel.equals("lifecycle.startup")) recreate();
+                    });
+                } catch (Exception failure) { runOnUiThread(()->reply.reject("capability_unavailable")); }
+            }));
+        }
+        view.handle("difference.progress",(request,reply)->reply.resolve(copying ? updateControl("progress","") : "null"));
+        for (String channel : new String[]{"difference.upload","application.save"}) {
+            view.handle(channel,(request,reply)->{
+                if (!updateForeground() || preparing || document != null || copying || completeImport != null) { reply.reject("busy");return; }
+                try {
+                    boolean upload = channel.equals("difference.upload");
+                    JSONObject input = new JSONObject((String)request);
+                    String kind = upload ? "upload" : input.getString("kind");
+                    boolean report = kind.equals("diagnostics");
+                    if (!upload && !report && !kind.equals("difference")) throw new IOException();
+                    Intent picker = new Intent(upload ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType(report ? "text/plain" : "application/zip");
+                    if (!upload) picker.putExtra(Intent.EXTRA_TITLE,report ? "diagnostics.txt" : "difference.zip");
+                    document = uri -> {
+                        if (uri == null) { reply.resolve("false");return; }
+                        copying = true;
+                        worker.execute(()->{
+                            try {
+                                String response = transfer(uri, kind, input);
+                                runOnUiThread(()->{if (!isDestroyed()) reply.resolve(response);});
+                            } catch (Exception failure) {
+                                runOnUiThread(()->{if (!isDestroyed()) reply.reject("document_unavailable");});
+                            } finally { copying = false; }
+                        });
+                    };
+                    startActivityForResult(picker, REQUEST_DOCUMENT);
+                } catch (Exception failure) { document=null;reply.reject("document_unavailable"); }
+            });
+        }
+    }
+
+    private String transfer(Uri uri, String kind, JSONObject input) throws Exception {
+        if (isDestroyed() || preparing) throw new IOException();
+        android.content.ContentResolver resolver = getContentResolver();
+        if (kind.equals("diagnostics")) {
+            String text = input.getString("content");
+            if (text.length() > 1048576) throw new IOException();
+            try (java.io.OutputStream output = resolver.openOutputStream(uri, "wt")) {
+                if (output == null) throw new IOException();
+                output.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return "true";
+        }
+        File file = File.createTempFile("difference-", ".zip", getCacheDir());
+        try {
+            JSONObject bridge = new JSONObject().put("file",file.getAbsolutePath());
+            if (kind.equals("upload")) {
+                String name;
+                long size;
+                String[] columns = {android.provider.OpenableColumns.DISPLAY_NAME,android.provider.OpenableColumns.SIZE};
+                try (android.database.Cursor cursor = resolver.query(uri,columns,null,null,null)) {
+                    if (cursor == null || !cursor.moveToFirst()) throw new IOException();
+                    name = cursor.getString(0);
+                    size = cursor.isNull(1) ? -1 : cursor.getLong(1);
+                }
+                if (!MobileAccess.archive(name)) throw new IOException();
+                try (java.io.InputStream source = resolver.openInputStream(uri); java.io.FileOutputStream target = new java.io.FileOutputStream(file)) {
+                    if (source == null) throw new IOException();
+                    MobileAccess.copy(source,target,size,()->!isDestroyed());
+                }
+                if (isDestroyed()) throw new IOException();
+                String response = updateControl("import",bridge.toString());
+                if (response == null) throw new IOException();
+                return new JSONObject(response).put("name",name).toString();
+            }
+            bridge.put("id",input.getString("id"));
+            if (!"true".equals(updateControl("export",bridge.toString())) || isDestroyed()) throw new IOException();
+            try (java.io.InputStream source = new java.io.FileInputStream(file); java.io.OutputStream target = resolver.openOutputStream(uri, "wt")) {
+                if (target == null) throw new IOException();
+                MobileAccess.copy(source,target,file.length(),()->!isDestroyed());
+            }
+            return "true";
+        } finally {
+            if (!file.delete()) Log.w("ReeflatDocument","Cache cleanup failed");
+        }
+    }
+
     private static final int PICK_DOCUMENT = 41;
     private java.util.function.Consumer<String> completeImport;
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == REQUEST_DOCUMENT && document != null) {
+            java.util.function.Consumer<Uri> complete = document;
+            document = null;
+            Uri selection = resultCode == RESULT_OK && result != null ? result.getData() : null;
+            complete.accept(selection != null && "content".equals(selection.getScheme()) ? selection : null);
+            return;
+        }
         if (requestCode != PICK_DOCUMENT || completeImport == null) return;
         java.util.function.Consumer<String> finishImport = completeImport;
         completeImport = null;
@@ -143,7 +332,9 @@ public final class MainActivity extends Activity {
         notifications = new ReeflatNotifications(getApplicationContext(), () -> ReeflatAlarmScheduler.rearm(getApplicationContext()));
         acquire();
         view = new NshView(this);
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(getWindow(),false);
         setContentView(view);
+        registerMobile();
         view.handle("update.logs",(request,reply)->updates.worker.execute(()->{
             try {
                 String text=updates.journal.access(null,System.currentTimeMillis());
@@ -153,18 +344,20 @@ public final class MainActivity extends Activity {
                 runOnUiThread(()->reply.reject("diagnostics_unavailable"));
             }
         }));
-        view.handle("application.update",(request,reply)->{
+        for (String channel : new String[]{"application.update","update.snapshot","update.configure","update.auto","update.check","update.download","update.cancel","update.install"}) view.handle(channel,(request,reply)->{
             try {
                 if (!(request instanceof String raw) || raw.length()>4096) throw new IOException();
                 JSONObject packet=new JSONObject(raw);
-                String action=packet.getString("action");
+                boolean legacy=channel.equals("application.update");
+                String action=legacy ? packet.getString("action") : channel.substring(7);
+                java.util.function.Consumer<JSONObject> resolve = result -> reply.resolve(legacy ? result.toString() : "{\"ok\":true,\"result\":"+result+"}");
                 if ("cancel".equals(action)) {
                     if (!updates.cancel(packet.getString("taskId"))) reply.reject("busy");
-                    else reply.resolve(updates.snapshot().toString());
+                    else resolve.accept(updates.snapshot());
                     return;
                 }
                 if ("snapshot".equals(action)) {
-                    reply.resolve(updates.snapshot().toString());
+                    resolve.accept(updates.snapshot());
                     return;
                 }
                 if (!updates.busy.compareAndSet(false,true)) {reply.reject("busy");return;}
@@ -172,9 +365,9 @@ public final class MainActivity extends Activity {
                     try {
                         lease.ready.get(30,TimeUnit.SECONDS);
                         if (isDestroyed() || preparing) throw new IOException();
-                        JSONObject result="configure".equals(action) ? updates.configure(packet.getJSONObject("preferences")) :
+                        JSONObject result="configure".equals(action) ? updates.configure(legacy ? packet.getJSONObject("preferences") : packet) :
                             updates.run(action,packet.optString("taskId"),packet.optString("version"),this);
-                        runOnUiThread(()->reply.resolve(result.toString()));
+                        runOnUiThread(()->resolve.accept(result));
                     } catch(Exception failure) {
                         runOnUiThread(()->reply.reject("update_unavailable"));
                     } finally {
@@ -190,6 +383,7 @@ public final class MainActivity extends Activity {
             if (!system.matches("[0-9]{1,6}(?:\\.[0-9]{1,8}){0,3}")) system = "";
             try {
                 org.json.JSONObject fields = new org.json.JSONObject()
+                    .put("edition",BuildConfig.DEBUG ? "development" : "installed")
                     .put("system", system)
                     .put("network",updates.diagnostic())
                     .put("kernelVersion", BuildConfig.VERSION_NAME)
@@ -199,19 +393,21 @@ public final class MainActivity extends Activity {
                 reply.reject("diagnostics_unavailable");
             }
         });
-        view.handle("ready", (request, reply) -> {
+        view.handle("ready",(request,reply)->worker.execute(()->{
             try {
-                android.content.SharedPreferences appearance = getSharedPreferences("reeflat.appearance", MODE_PRIVATE);
+                lease.ready.get(30,TimeUnit.SECONDS);
+                JSONObject seed = new JSONObject(updateControl("appearance",""));
+                android.content.SharedPreferences appearance = getSharedPreferences("reeflat.appearance",MODE_PRIVATE);
+                android.content.SharedPreferences.Editor imported = appearance.edit();
+                if (!appearance.contains("language")) imported.putString("language",seed.optString("language","system"));
+                if (!appearance.contains("reeflat.appearanceMode")) imported.putString("reeflat.appearanceMode",seed.optString("mode","system"));
+                if (!imported.commit()) throw new IOException();
                 String locale = getResources().getConfiguration().getLocales().get(0).toLanguageTag();
-                reply.resolve(new org.json.JSONObject()
-                    .put("language", appearance.getString("language", "system"))
-                    .put("systemLanguage", locale)
-                    .put("mode", appearance.getString("reeflat.appearanceMode", "system"))
-                    .put("safe", true).toString());
-            } catch (org.json.JSONException failure) {
-                reply.reject("appearance_unavailable");
-            }
-        });
+                String result = seed.put("language",appearance.getString("language","system")).put("systemLanguage",locale)
+                    .put("mode",appearance.getString("reeflat.appearanceMode","system")).put("android",true).put("mobile",true).toString();
+                runOnUiThread(()->reply.resolve(result));
+            } catch (Exception failure) { runOnUiThread(()->reply.reject("appearance_unavailable")); }
+        }));
         view.handle("appearance.preference", (request, reply) -> {
             if (!(request instanceof String preference) || preference.length() > 128) {
                 reply.reject("invalid_argument");
@@ -242,7 +438,7 @@ public final class MainActivity extends Activity {
             }
         });
         view.handle("attachment", (request, reply) -> {
-            if (preparing || completeImport != null || !"pick".equals(request)) {
+            if (preparing || document != null || copying || completeImport != null || !"pick".equals(request)) {
                 reply.reject("Busy");
                 return;
             }
@@ -260,6 +456,15 @@ public final class MainActivity extends Activity {
             }
             lease.ready.thenAcceptAsync(root -> {
                 String response = exchange(root, packet);
+                try {
+                    String operation = new JSONObject(packet).optString("operationId");
+                    if (operation.startsWith("platform.account.")) {
+                        JSONObject envelope = new JSONObject(response);
+                        JSONObject result = envelope.optJSONObject("result");
+                        if (operation.endsWith(".wechat.start")) access.remember(envelope.optBoolean("ok") && result != null ? result.optString("uri") : null);
+                        else if (operation.endsWith(".logout") || operation.endsWith(".browser.start") || operation.endsWith(".browser.poll") && (result == null || !result.optBoolean("pending"))) access.remember(null);
+                    }
+                } catch (Exception invalid) { access.remember(null); }
                 runOnUiThread(() -> {
                     if (isDestroyed() || response == null) reply.reject("capability_unavailable");
                     else reply.resolve(response);
@@ -297,6 +502,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        guard(false);
+        document = null;
+        if (copying) updateControl("abort","");
         lease.retire();
         view.destroy();
         super.onDestroy();

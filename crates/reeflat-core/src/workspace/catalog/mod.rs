@@ -411,7 +411,7 @@ impl Host {
                 && !name.starts_with("platform.account.");
             let browser_workbench = self.options.backend == "docker"
                 && (workbench::handles(&name)
-                    || synchronization::maintenance_operation(&name)
+                    || synchronization::browser_operation(&name)
                     || matches!(
                         name.as_str(),
                         "platform.workspaces.forget"
@@ -423,6 +423,10 @@ impl Host {
                             | "platform.views.close"
                             | "platform.views.resource"
                             | "platform.views.describe"
+                            | "platform.dialogs.read"
+                            | "platform.dialogs.edit"
+                            | "platform.dialogs.submit"
+                            | "platform.dialogs.ack"
                     ));
             let browser_center = self.options.backend == "docker"
                 && name.starts_with("platform.notifications.")

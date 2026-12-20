@@ -11,12 +11,23 @@ import {Synchronization} from "./SyncSettings";
 import {Extensions,PluginAPI} from "./ExtensionSettings";
 import {Network,About} from "./ServiceSettings";
 
-const tabs:[string,SymbolName][]=[["general","reeflat-settings"],["agent","reeflat-assistant"],["data","reeflat-database"],["extensions","reeflat-component"],["account","reeflat-account"],["sync","reeflat-sync"],["network","reeflat-network"],["api","reeflat-api"],["about","reeflat-info"]];
-const pages=[General,AgentBoundary,DataSpace,Extensions,Account,Synchronization,Network,PluginAPI,About];
+export const tabs:[string,SymbolName][]=[["general","reeflat-settings"],["agent","reeflat-assistant"],["data","reeflat-database"],["extensions","reeflat-component"],["account","reeflat-account"],["sync","reeflat-sync"],["network","reeflat-network"],["api","reeflat-api"],["about","reeflat-info"]];
+export const pages=[General,AgentBoundary,DataSpace,Extensions,Account,Synchronization,Network,PluginAPI,About];
 function AgentBoundary(props:Page){
  const scope=props.scope;
  return <Label small text={scope.locale()==="zh"?"AI 助理暂不可用":"AI assistant unavailable"}/>;
 }
+ export function discardChanges(zh:()=>boolean,top:number,focus:()=>void,next:()=>void){
+  const buttons=focusRing();
+  presentLayer({key:"discard-settings",kind:"confirm",placement:"center",titlebar:top,focusables:buttons.items,focusedIndex:buttons.index,returnFocus:focus,content:()=>
+   <View style={{padding:20,gap:20,width:Math.min(420,settingsWidth()),borderRadius:10,backgroundColor:theme().surface}}>
+    <Label text={zh()?"放弃尚未保存的修改？":"Discard unsaved changes?"}/>
+    <View class="flex-row justify-end" style={{gap:8}}>
+     <Button label={zh()?"继续编辑":"Keep editing"} bind={node=>buttons.register("edit",node)} focus={()=>buttons.focus("edit")} press={()=>layers.dismiss("programmatic")}/>
+     <Button variant="danger" label={zh()?"放弃修改":"Discard changes"} bind={node=>buttons.register("discard",node)} focus={()=>buttons.focus("discard")} press={async()=>{if(await layers.dismiss("programmatic"))next();}}/>
+    </View>
+   </View>});
+ }
 export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pending"|"writing"|"update">,top:number,restore:()=>void){
  const selected=signal("general"),mountedTabs=tabs.map((_,index)=>signal(index===0)),width=signal(168),available=signal(false);
  const scope:SettingsScope={...options,active:selected,select,pending:new Map(),writing:new Set(),update:available.set};
@@ -27,17 +38,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  const size=settingsWidth;
  const keep=(tab:string)=>["network","sync","api","about"].includes(tab);
  const dirty=(all:boolean)=>[...scope.pending].some(([key,check])=>(all||key===selected()&&!keep(key))&&check());
- function protect(next:()=>void){
-  const buttons=focusRing();
-  presentLayer({key:"discard-settings",kind:"confirm",placement:"center",titlebar:top,focusables:buttons.items,focusedIndex:buttons.index,returnFocus:focus,content:()=>
-   <View style={{padding:20,gap:20,width:Math.min(420,size()),borderRadius:10,backgroundColor:theme().surface}}>
-    <Label text={zh()?"放弃尚未保存的修改？":"Discard unsaved changes?"}/>
-    <View class="flex-row justify-end" style={{gap:8}}>
-     <Button label={zh()?"继续编辑":"Keep editing"} bind={node=>buttons.register("edit",node)} focus={()=>buttons.focus("edit")} press={()=>layers.dismiss("programmatic")}/>
-     <Button variant="danger" label={zh()?"放弃修改":"Discard changes"} bind={node=>buttons.register("discard",node)} focus={()=>buttons.focus("discard")} press={async()=>{if(await layers.dismiss("programmatic"))next();}}/>
-    </View>
-   </View>});
- }
+ const protect=(next:()=>void)=>discardChanges(zh,top,focus,next);
  function select(key:string){
   if(key===selected()){focus();return;}
   const switchPage=()=>{

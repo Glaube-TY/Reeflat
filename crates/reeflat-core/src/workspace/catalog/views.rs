@@ -102,6 +102,8 @@ impl Host {
         self.api().invoke(ctx, op, Some(input))
     }
     pub fn close_view_client(&self, client: &str) {
+        self.hub.lock().unwrap().release_client(client);
+        self.wake.notify_all();
         self.views.lock().unwrap().mounted.retain(|_, view| {
             if view.client.as_deref() == Some(client) {
                 view.alive.store(false, Ordering::Release);

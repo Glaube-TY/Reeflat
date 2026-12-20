@@ -9,7 +9,15 @@ use jni::{
     JavaVM,
     objects::{GlobalRef, JByteArray, JObject, JValue},
 };
-use reeflat_contract::broker::Context;
+use reeflat_contract::broker::{Context, SearchCalls};
+use reeflat_core::workspace::ApplicationSettings;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+static SEARCH: LazyLock<SearchCalls> = LazyLock::new(SearchCalls::default);
+static TRANSFERRING: AtomicBool = AtomicBool::new(false);
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
 use reeflat_core::workspace::{Error, Intent, Result, Root, SecretProtector, catalog::Host};
 use std::{
     os::fd::FromRawFd,
@@ -187,10 +195,48 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
     let execute = || -> Option<String> {
         let operation: String = env.get_string(&action).ok()?.into();
         let payload: String = env.get_string(&input).ok()?.into();
+        match operation.as_str() {
+            "cancel" => return Some(SEARCH.cancel(&payload).to_string()),
+            "progress" => return Some(PROGRESS.load(Ordering::Acquire).to_string()),
+            "abort" => {
+                TRANSFERRING.store(false, Ordering::Release);
+                return Some("true".into());
+            }
+            _ => {}
+        }
         let active = ACTIVE.lock().ok()?;
         let mobile = active.as_ref()?;
         let root = &mobile.root;
         match operation.as_str() {
+            "appearance"=>Some(mobile.host.appearance_seed().ok()?.to_string()),
+            "startup"=>{
+                mobile.host.request_safe_mode(serde_json::from_str(&payload).ok()?).ok()?;
+                Some("true".into())
+            }
+            "proxy"=>{
+                let setting=ApplicationSettings::open(Path::new(&mobile.path).parent()?).ok()?;
+                setting.network_proxy((!payload.is_empty()).then_some(payload.as_str())).ok()
+            }
+            "info"=>Some(json!({"version":reeflat_contract::APP_VERSION,"arch":std::env::consts::ARCH,"system":"android",
+                "licenses":[["QuickJS",include_str!("../../../crates/reeflat-runner/LICENSE.quickjs")],["fastSchema",include_str!("../../../crates/reeflat-runner/LICENSE.fastSchema")],["Emoji",include_str!("../../ui/messages/EMOJI_LICENSES.txt")]]}).to_string()),
+            "import"|"export"=>{
+                let request:Value=serde_json::from_str(&payload).ok()?;
+                let path=Path::new(request["file"].as_str()?);
+                let host=mobile.host.clone();
+                drop(active);
+                PROGRESS.store(0,Ordering::Release);
+                TRANSFERRING.store(true,Ordering::Release);
+                let progress=|offset:u64,size:u64|{
+                    PROGRESS.store(offset.saturating_mul(100)/size.max(1),Ordering::Release);
+                    TRANSFERRING.load(Ordering::Acquire)
+                };
+                if operation=="import"{
+                    Some(host.upload_difference(path,progress).ok()?.to_string())
+                }else{
+                    host.save_difference(request["id"].as_str()?,path,progress).ok()?;
+                    Some("true".into())
+                }
+            }
             "read" | "configure" | "record" => {
                 let settings = Path::new(&mobile.path).parent()?;
                 let result = reeflat_core::workspace::installation_updates(
@@ -285,10 +331,11 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_exchange(
         let packet: String = env.get_string(&request).ok()?.into();
         let active = ACTIVE.lock().ok()?;
         let owner = active.as_ref().filter(|a| a.path == path)?;
+        let search = SEARCH.begin(&Context::default(), packet.as_bytes()).ok()?;
         let reply = owner
             .host
             .api()
-            .handle_frame(&Context::default(), packet.as_bytes());
+            .handle_frame(&search.context, packet.as_bytes());
         let command = reeflat_contract::wire::decode_value(packet.as_bytes()).ok()?;
         if command["operationId"] == "system.environment" {
             for (object, method) in [

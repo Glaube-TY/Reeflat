@@ -2,7 +2,7 @@ import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard,P
 import {feedback} from "./Notifications";
 import {Input,Switch} from "nsh/base";
 import type {JSX} from "nsh/jsx-runtime";
-import {Button,Icon,ring,run,contextMenu} from "./ShellControls";
+import {shellTitlebar,Button,Icon,ring,run,contextMenu} from "./ShellControls";
 import {appearanceTokens as theme,type attachAppearance} from "./native-appearance";
 import {layers,presentLayer} from "./LayerHost";
 import {translate} from "./language";
@@ -90,7 +90,7 @@ export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];
   if(!anchor)return;
   const {pagePosition:{x,y},bounds:{size}}=anchor;
   if(compact()){
-   presentLayer({key:"setting-choice",kind:"modal",placement:"bottom",titlebar:34,returnFocus:()=>trigger.focus(),content:()=><View style={{width:windowSize().width,padding:16,backgroundColor:theme().surface}}>
+   presentLayer({key:"setting-choice",kind:"modal",placement:"bottom",titlebar:shellTitlebar(),returnFocus:()=>trigger.focus(),content:()=><View style={{width:windowSize().width,padding:16,backgroundColor:theme().surface}}>
     {p.options.map((label,index)=><Button height={44} label={label} selected={index===p.selected} variant="ghost" press={async()=>{if(await closeDialog())await p.change(index);}}/>)}
    </View>});
   }else contextMenu("button",{x:x+size.width-180,y:y+size.height+4},p.options.map((label,index)=>({label,press:()=>p.change(index)})),[],p.locale,trigger);
@@ -106,7 +106,7 @@ export function Field(p:{label:string;search?:boolean;stretch?:boolean;value:str
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
 export function dialog(key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean,icon?:()=>Content){
- presentLayer({key,kind:"modal",placement:"center",titlebar:34,beforeClose,content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:Math.min(580,windowSize().height-120),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
+ presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose,content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:Math.min(580,windowSize().height-120),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
  <View class="flex-row items-center" style={{gap:12,borderBottomWidth:icon?1:0,borderColor:theme()["border-soft"],paddingBottom:icon?16:0}}>{icon?.()}<Text style={{fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text></View>
  <Scroll style={{flexShrink:1}}><View style={{width:Math.min(width,windowSize().width-48)-40,gap:12}}>{body()}</View></Scroll></View>});
 }

@@ -31,6 +31,7 @@ export const layers=createLayerRegistry(()=>{
   revision.set(revision()+1);
 });
 export function presentLayer(entry:NativeEntry){layers.open(entry);}
+export const layersVisible=()=>visible();
 export function layerOpen(key:string){revision();return layers.snapshot().some(entry=>entry.key===key);}
 export function LayerHost(){
   const entries=()=>{revision();return layers.snapshot() as NativeEntry[];};

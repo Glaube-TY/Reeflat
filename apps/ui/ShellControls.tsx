@@ -5,6 +5,7 @@ import {feedback} from "./Notifications";
 import {layers,presentLayer,focusRing} from "./LayerHost";
 import {menuGroups,type Locale} from "./workbench";
 import type {Point} from "./layers";
+export const shellTitlebar=signal(0);
 export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
 export const ring=()=>({outlineWidth:1,outlineOffset:-1,outlineColor:theme().accent});
@@ -33,7 +34,7 @@ export function Button(props:ButtonProps){
 }
 export function confirmAction(locale:Locale,message:string,label:string,submit:Action,origin?:ViewRef){
  const focus=focusRing(),cancel=()=>layers.dismiss("programmatic");
- presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:34,focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>origin?.focus(),
+ presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:shellTitlebar(),focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>origin?.focus(),
  content:()=><View style={{width:Math.min(420,windowSize().width-48),borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],padding:20,gap:20}}>
   <Text style={{fontSize:14,lineHeight:20,color:theme().text}}>{message}</Text>
   <View class="flex-row justify-end" style={{gap:8}}>

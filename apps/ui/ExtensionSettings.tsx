@@ -1,4 +1,5 @@
-import {View,Image,signal,windowSize} from "nsh";
+import {PluginAppIcon} from "./PluginAppIcon";
+import {View,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
@@ -58,14 +59,6 @@ export function PluginAPI(props:Page){
 
 interface Extension {environments?:{backends?:string[];frontends?:string[]};views?:{title?:Names;kind:string;key:string}[];key:string;name:Names;description?:Names;appIcon?:string;version:string;minAppVersion:string;kind:string;context:string;installationId:string;revision:number;rescueVersion?:string;enabled:boolean;installed:boolean;available?:boolean;issue?:string;syncError?:string;bundled:boolean;configurable?:boolean}
 const target=(row:Extension)=>({key:row.key,context:row.context,installationId:row.installationId,installationRevision:row.revision});
-function PluginAppIcon(props:{row:Extension}){
- const row=props.row;
- const source=signal("");
- if(row.key!=="welcome"&&row.appIcon)void invoke<{base64:string;mime:string}>("platform.plugins.resources.read",{...target(row),path:row.appIcon}).then(icon=>{
-  if(/^image\/(png|webp|jpeg|svg\+xml)$/.test(icon.mime))source.set("data:"+icon.mime+";base64,"+icon.base64);
- }).catch(()=>{});
- return <View style={{width:40,height:40,alignItems:"center",justifyContent:"center",backgroundColor:theme()["surface-soft"],borderRadius:10,overflow:"hidden"}}>{source()?<Image src={source()} style={{width:32,height:32}}/>:<Icon name={row.key==="welcome"?"reeflat-logo":"reeflat-component"} color={theme().accent} size={32}/>}</View>;
-}
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
 type Configuration={fields:{key:string;kind:string;label:Names}[];snapshot:Snapshot};
@@ -227,14 +220,14 @@ export function Extensions(props:Page){
  const fits=()=>!query().trim()||t("settings.reeflatDefaultSlate").includes(query().trim());
  const compatible=(version?:string)=>t("extension.compatible",version||"0.0.1");
  return <View style={{gap:16}}>
-  <View class="flex-row flex-wrap items-center justify-between" style={{borderBottomWidth:1,borderColor:theme()["border-soft"],paddingBottom:8,gap:4}}>
+  <View class="flex-wrap" style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",justifyContent:"space-between",borderBottomWidth:1,borderColor:theme()["border-soft"],paddingBottom:8,gap:4}}>
    <View class="flex-row" role="tablist">
     {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{height:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
      page.set(index);
      if(index&&!safe()&&trust.value().value==="unset")trusted(()=>{});
     }}><Label bold={page()===index} text={label}/></View>)}
    </View>
-   {scope.seed.desktop&&<Button variant="ghost" color={theme()["text-secondary"]} fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} disabled={list.disabled()} press={()=>{
+   {(scope.seed.desktop||scope.seed.android)&&<Button variant="ghost" color={theme()["text-secondary"]} fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} disabled={list.disabled()} press={()=>{
     const next=!safe();
     confirmAction(scope.locale(),t(next?"extension.confirmEnter":"extension.confirmExit"),t(next?"extension.enter":"extension.exit"),()=>native("lifecycle.startup",{safe:next}));
    }}/>}
@@ -248,8 +241,8 @@ export function Extensions(props:Page){
    <Label small text={t("extension.marketEmpty",t(kind()?"settings.themes":"settings.plugins"))}/>
   </>:<>
    {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
-   <View class="flex-row items-center" style={{gap:12,marginBottom:8}}>
-    <View class="flex-1"><Field search label={searchLabel()} value={query()} set={query.set}/></View>
+   <View style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",gap:12,marginBottom:8}}>
+    <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>
     <Button icon="reeflat-upload" label={t("settings.installFromFile")} disabled={safe()||list.disabled()} press={()=>trusted(install)}/>
    </View>
    <View class="flex-row flex-wrap" style={{gap:16}}>

@@ -1,13 +1,14 @@
-import { cleanup, host, mount, signal, Text, View } from "nsh";
+import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
 import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore} from "./native-appearance";
 import {listThemes} from "./theme-resources";
 import type {ThemePackage} from "./appearance";
+import {MobileWorkbench} from "./MobileWorkbench";
 import {Desktop} from "./Desktop";
 import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
-import {Button} from "./ShellControls";
-import {readWorkbench,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
+import {Button,shellTitlebar} from "./ShellControls";
+import {acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
 
 type Reminder = {jobId:string, status:string, fireAt:number, payload:{title:{zh:string,en:string}}};
 
@@ -15,10 +16,39 @@ function StartupScreen() {
   const state = signal("");
   const seed=signal<HostSeed>({safe:true});
   const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
+  const shared=signal<Workbench["preferences"]|undefined>(undefined);
+  let context="",request=0,subscription="",afterSequence=0,checking=false;
+  function applyWorkbench(current:Workbench){
+    if(!active||!acceptsTheme(context,shared()?.revision??-1,current))return;
+    if(shared()?.globalThemeKey!==current.preferences.globalThemeKey&&!seed().safe)void listThemes().then(rows=>{if(active&&context===current.context&&shared()?.globalThemeKey===current.preferences.globalThemeKey)packages.set(rows);}).catch(()=>{});
+    shared.set(current.preferences);
+  }
+  async function refreshTheme(){
+    const ticket=++request;
+    const current=await readWorkbench();
+    if(ticket===request)applyWorkbench(current);
+  }
+  async function updates(){
+    if(checking||!context||!active)return;
+    checking=true;
+    try{
+      const result=subscription?await command<{sequence:number;kind:string}>("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0}):await command<{sequence:number;kind:string;subscriptionId:string}>("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
+      if("subscriptionId" in result)subscription=String(result.subscriptionId);
+      afterSequence=result.sequence;
+      if(!active&&subscription)await command("platform.events.close",{subscriptionId:subscription});
+    }catch(error){
+      if(error instanceof Error&&["not_found","forbidden","invalid_argument","cancelled"].includes(error.message)){
+        subscription="";afterSequence=0;
+      }
+    }
+    finally{checking=false;}
+    if(active)await refreshTheme();
+  }
   const unread=signal(0);
   const packages=signal<ThemePackage[]>([]);
   const appearance=attachAppearance({
     source:()=>seed().systemLanguage??"system",
+    sharedTheme:()=>shared()?.globalThemeKey,
     safe:()=>seed().safe!==false,
     locales:()=>[seed().systemLanguage??"zh"],
     packages,
@@ -26,7 +56,7 @@ function StartupScreen() {
       const current=await readWorkbench();
       const preferences={...current.preferences,id:current.preferences.id??await allocate(),globalThemeKey};
       await transact(current,"preferences",{preferences},await allocate());
-      packages.set(await listThemes());
+      await refreshTheme();
     }),
   });
   const language=appearance.language;
@@ -48,7 +78,9 @@ function StartupScreen() {
     await pulse();
   }
   let refresh: ReturnType<typeof setTimeout>;
-  cleanup(()=>{active=false;appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
+  effect(()=>{if(lifecycle()==="active"&&context)void Promise.resolve().then(refreshTheme).catch(()=>{});});
+  effect(()=>{if(seed().android)void host.call("surface.appearance",JSON.stringify({color:tokens().canvas,dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
+  cleanup(()=>{active=false;if(subscription&&!checking)void command("platform.events.close",{subscriptionId:subscription}).catch(()=>{});appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
   async function invoke(operation:string,input:object) {
     const body = JSON.stringify({format:1,id:"reminder",operationId:"platform.notifications."+operation,input});
@@ -57,6 +89,7 @@ function StartupScreen() {
     return reply.result;
   }
   async function readPending() {
+    void updates().catch(()=>{});
     try {
       const page = await invoke("list",{feed:"pending",limit:10});
       const pending = page.items as Reminder[];
@@ -86,16 +119,18 @@ function StartupScreen() {
       const value=await host.call<unknown>("ready",true);
       if(!active)return;
       const next:HostSeed=value==="zh"||value==="en"?{language:value,safe:true}:typeof value==="string"?JSON.parse(value):{safe:true};
+      shellTitlebar.set(next.desktop?34:0);
       seed.set(next);
       if(next.picker)return;
       const packet=JSON.stringify({format:1,id:"startup",operationId:"system.status",input:{}});
       const receipt=JSON.parse(await host.call<string>("command",packet));
       if(!receipt.ok)throw Error(receipt.code);
-      if(next.safe===false)void listThemes().then(rows=>{if(active)packages.set(rows);}).catch(()=>{});
-      if(next.desktop||next.browser){
-        const current=await readWorkbench(),plugins=await readPlugins();
+      if(next.desktop||next.browser||next.mobile){
+        const current=await readWorkbench(),plugins=next.mobile?await readCatalog():await readPlugins();
+        context=current.context;
+        applyWorkbench(current);
         if(active)session.set({current,plugins});
-        if(active&&next.desktop)requestAnimationFrame(()=>void signalReady().catch(()=>{}));
+        if(active&&(next.desktop||next.android))requestAnimationFrame(()=>void signalReady().catch(()=>{}));
       }
       if(active)void readPending();
     }catch(reason){
@@ -107,7 +142,7 @@ function StartupScreen() {
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
-    session()?<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    session()?seed().mobile?<MobileWorkbench appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
     <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>

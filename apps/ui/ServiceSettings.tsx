@@ -10,10 +10,40 @@ type Binding={port:number;url?:string;error?:string;api?:boolean};
 type Status={local?:Binding;remote?:Binding};
 export function validPort(value:string){return /^\d{1,5}$/.test(value)&&(+value===0||+value>=1024&&+value<=65535);}
 export function secureAddress(value:string){return /^https:\/\/(?:[\w.-]+|\[[\da-f:]+\])(?::\d{1,5})?(?:\/[^\s?#]*)?$/i.test(value);}
+function ServiceAddress(props:Page){
+ const scope=props.scope,t=message(scope),context=scope.current().context;
+ if(scope.seed.android){
+  const hub=guarded<{address?:string;remoteAddress?:string}>(scope,"hub",()=>invoke("platform.sync.connection.read",{context}),{});
+  return <Group title={t("sync.currentHubDevice")}>
+   <Row first title={hub.value().address??t("sync.dataHubIsNotConfigured")}/>
+   {!!hub.value().remoteAddress&&<Row title={t("settings.serviceRemoteAddress")} detail={hub.value().remoteAddress}/>}
+   {hub.feedback()}
+  </Group>;
+ }
+ const remote=guarded<string>(scope,"remote",()=>invoke("platform.local-api.remote-address.read",{context}),"");
+ const address=signal<string|null>(null),dirty=()=>address()!==null&&address()!==remote.value();
+ draft(scope,"network",dirty);
+ const save=async()=>{
+  const next=address()?.trim();
+  if(next===undefined||next&&!secureAddress(next))return;
+  await remote.write(()=>invoke("platform.local-api.remote-address.write",{context,expected:remote.value(),address:next}));
+  if(!remote.disabled())address.set(null);
+ };
+ return <Group title={t("settings.serviceAddress")}>
+ <Row first title={t("settings.servicePort")}><Label text={scope.seed.port??"—"}/></Row>
+ <Row title={t("settings.dockerServiceAddress")}><Label text={scope.seed.origin??"—"}/></Row>
+ <Row title={t("settings.serviceRemoteAddress")}><View style={{width:210,gap:6}}>
+ <Field stretch label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} disabled={remote.disabled()} value={address()??remote.value()} set={address.set} submit={save}/>
+ {dirty()&&<Button label={scope.locale()==="zh"?"保存":"Save"} disabled={remote.disabled()||!!address()&&!secureAddress(address()!)} press={save}/>}
+ </View></Row>
+ {remote.feedback()}
+ <Row title={t("settings.apiDocumentation")}><Button variant="text" label={t("settings.openApiDocs")} trailingIcon="reeflat-external-link" press={()=>native("api.docs")}/></Row>
+ </Group>;
+}
 export function Network(props:Page){
  const scope=props.scope;
  const t=message(scope),zh=()=>scope.locale()==="zh",context=scope.current().context;
- if(!scope.seed.desktop)return <Label text={t("settings.serviceAddress")+" · "+(scope.seed.spaceName??"Reeflat")}/>;
+ if(scope.seed.mobile||scope.seed.browser)return <ServiceAddress scope={scope}/>;
  const bindings=signal<Status>({}),port=signal<string|null>(null),address=signal<string|null>(null);
  let portInput:ViewRef,addressInput:ViewRef,alive=true;
  const api=guarded<API>(scope,"service",()=>invoke("platform.local-api.read"),{state:"",port:53880,enabled:false,remoteEnabled:false});
@@ -84,7 +114,7 @@ async function request<T>(channel:string,input:object={}){
 export function About(props:Page){
  const scope=props.scope;
  const t=message(scope),zh=()=>scope.locale()==="zh",info=signal<Info|null>(null),update=signal<Update|null>(null),busy=signal(false);
- const desktop=scope.seed.desktop;
+ const desktop=scope.seed.desktop||scope.seed.android;
  const frequencies=["startup","daily","weekly","manual"];
  const result=(value:Update)=>{update.set(value);scope.update(value.phase==="available"||value.phase==="ready");};
  const refresh=async()=>result(await request<Update>("update.snapshot"));
@@ -109,10 +139,21 @@ export function About(props:Page){
  const offer=()=>update()?.offer;
  const downloading=()=>update()?.phase==="downloading";
  const ready=()=>update()?.phase==="ready";
- async function diagnostics(){
+ async function licenses(){
+let rows=info()?.licenses;
+if(scope.seed.browser){
+try{rows=await native<Info["licenses"]>("application.licenses");}catch{rows=[];}
+}
+dialog("licenses",t("settings.licenses"),680,()=> <>{rows?.length?rows.map(([name,text])=><View><Label bold text={name}/><Label small text={text}/></View>):<Label text={t("settings.licensesUnavailable")}/>}</>);
+}
+async function diagnostics(){
+if(scope.seed.browser){
+const summary=await native<{system?:string;runtime?:string}>("application.diagnostics");
+return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersion"),summary.system],[t("settings.browserRuntime"),summary.runtime],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].filter(row=>row[1]).map(row=>row.join(" — ")).join("\n");
+}
   const summary=await request<{version:string;edition:string;system:string}>("application.diagnostics");
   const edition=summary.edition==="development"?"Development":summary.edition==="portable"?"Portable":"Installed";
-  return [[t("settings.diagnosticPlatform"),"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
+  return [[t("settings.diagnosticPlatform"),scope.seed.android?"Android":"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
  }
  const heading=(title:string)=><View style={{gap:12,paddingTop:20,borderTopWidth:1,borderColor:theme()["border-soft"]}}><Label bold text={title}/></View>;
  return <View style={{maxWidth:532,width:"100%",alignSelf:"center",gap:12}}>
@@ -126,11 +167,11 @@ export function About(props:Page){
    <SettingSelect stacked title={t("settings.updateFrequency")} locale={scope.locale()} selected={frequencies.indexOf(prefs()!.frequency)} options={["Startup","Daily","Weekly","Manual"].map(value=>t("settings.update"+value))} change={index=>configure({frequency:frequencies[index]})} disabled={busy()}/>
    <SettingSelect stacked title={t("settings.updateChannel")} locale={scope.locale()} selected={Number(prefs()?.channel==="preview")} options={zh()?["稳定版","预览版"]:["Stable","Preview"]} change={switchChannel} disabled={busy()}/>
    </View>
-   {update()?.edition!=="installed"&&<Label small text={t(update()?.edition==="portable"?"settings.updatePortable":"settings.updateDevelopment")}/>}
+   {!scope.seed.android&&update()?.edition!=="installed"&&<Label small text={t(update()?.edition==="portable"?"settings.updatePortable":"settings.updateDevelopment")}/>}
    <View class="flex-row items-center" style={{gap:8}}>
     <Button variant="primary" height={44} label={t("settings.checkUpdates")} disabled={busy()} press={()=>action("check")}/>
     {!!offer()&&<><Label text={offer()!.version}/><Button disabled={busy()} variant="text" label={t(prefs()?.skippedVersion===offer()?.version?"settings.updateUnskip":"settings.updateSkip")} press={()=>configure({skippedVersion:prefs()?.skippedVersion===offer()?.version?"":offer()!.version})}/></>}
-    {update()?.edition==="installed"&&!!offer()&&<Button label={downloading()?t("settings.cancelDownload"):ready()?(zh()?"安装":"Install"):(zh()?"下载":"Download")} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
+    {(update()?.edition==="installed"||scope.seed.android)&&!!offer()&&<Button label={downloading()?t("settings.cancelDownload"):ready()?(zh()?"安装":"Install"):(zh()?"下载":"Download")} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
    </View>
    {["unavailable","failed"].includes(update()?.phase??"")&&<Label danger text={zh()?"无法检查更新":"Update unavailable"}/>}
    {update()?.phase==="current"&&<Label text={zh()?"已是最新版本":"Up to date"}/>}
@@ -140,18 +181,18 @@ export function About(props:Page){
    {!desktop&&<Label small text={t("settings.updateNAS")}/>}
   {heading(t("settings.aboutResources"))}
   <View>
-   {["releases","repository","issues"].map((key,index)=><View role="button" focusable disabled={!desktop} focusVisibleStyle={ring()} onPress={()=>run(()=>native("application.link",{key}))} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
+   {["releases","repository","issues"].map((key,index)=><View role="button" focusable disabled={!desktop&&!scope.seed.browser} focusVisibleStyle={ring()} onPress={()=>run(()=>native("application.link",{key}))} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
     <Label text={t(["settings.releasePage","settings.projectRepository","settings.issueTracker"][index])}/><Icon name="reeflat-external-link" size={16}/>
    </View>)}
-   <View role="button" focusable disabled={!info()} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10}} onPress={()=>dialog("licenses",t("settings.licenses"),680,()=> <>{info()?.licenses.map(([name,text])=><View><Label bold text={name}/><Label small text={text}/></View>)}</>)}><Label text={t("settings.licenses")}/><Icon name="reeflat-chevron-right" size={16}/></View>
+   <View role="button" focusable disabled={!info()&&!scope.seed.browser} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{height:44,paddingHorizontal:10}} onPress={()=>run(licenses)}><Label text={t("settings.licenses")}/><Icon name="reeflat-chevron-right" size={16}/></View>
   </View>
-  {desktop&&<>
+  {(desktop||scope.seed.browser)&&<>
    {heading(t("settings.aboutSupport"))}
    <View class="flex-row flex-wrap" style={{gap:8}}>
     <Button label={t("settings.copyDiagnostics")} press={async()=>copyText(scope.locale(),await diagnostics())}/>
-    <Button label={t("settings.previewDiagnostics")} press={async()=>{const report=await diagnostics();dialog("diagnostics",t("settings.previewDiagnostics"),480,()=> <><Text style={{fontFamily:"monospace",fontSize:13,lineHeight:20,color:theme().text}}>{report}</Text><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/><Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/></View></>);}}/>
-    <Button label={t("settings.exportDiagnostics")} press={async()=>native("application.save",{kind:"diagnostics",content:await diagnostics()})}/>
-    <Button variant="text" label={zh()?"打开日志目录":"Open logs"} press={()=>native("application.open-logs")}/>
+    <Button label={t("settings.previewDiagnostics")} press={async()=>{const report=await diagnostics();dialog("diagnostics",t("settings.previewDiagnostics"),480,()=> <><Text style={{fontFamily:"monospace",fontSize:13,lineHeight:20,color:theme().text}}>{report}</Text><View class="flex-row justify-end" style={{gap:8}}><Button label={t("settings.copyDiagnostics")} press={()=>copyText(scope.locale(),report)}/>{desktop&&<Button label={t("settings.exportDiagnostics")} press={()=>native("application.save",{kind:"diagnostics",content:report})}/>}</View></>);}}/>
+    {desktop&&<Button label={t("settings.exportDiagnostics")} press={async()=>native("application.save",{kind:"diagnostics",content:await diagnostics()})}/>}
+    {scope.seed.desktop&&<Button variant="text" label={zh()?"打开日志目录":"Open logs"} press={()=>native("application.open-logs")}/>}
    </View>
   </>}
  </View>;

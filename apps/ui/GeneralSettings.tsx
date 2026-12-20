@@ -1,4 +1,4 @@
-import {View,signal} from "nsh";
+import {View,signal,effect,lifecycle} from "nsh";
 import {Button,confirmAction} from "./ShellControls";
 import {Group,Warning,localTime,Label,Row,Segments,SettingSelect,Toggle,dialog,closeDialog,guarded,message,native,type Page} from "./SettingsControls";
 import {invoke} from "./workbench";
@@ -26,6 +26,19 @@ function ProxySettings(props:Page){
   {proxy.feedback()}
  </Group>;
 }
+function ReminderPermissions(props:Page){
+ const t=message(props.scope);
+ const status=signal<{granted:boolean;exactAlarmState:string}|undefined>(undefined);
+ effect(()=>{
+  if(lifecycle()==="active")void native<{granted:boolean;exactAlarmState:string}>("notification.permission").then(status.set).catch(()=>status.set(undefined));
+ });
+ return <View style={{gap:8,padding:12}}>
+ <Label small text={t(status()?.granted?"workbench.notificationGranted":"workbench.notificationChannelDisabled")}/>
+ <Button variant="text" label={t("workbench.notificationSystemSettings")} press={()=>native("notification.settings")}/>
+ <Label small text={t(status()?.exactAlarmState==="granted"?"workbench.notificationExactAlarmGranted":"workbench.notificationExactAlarmDenied")}/>
+ {status()?.exactAlarmState==="denied"&&<Button variant="text" label={t("workbench.notificationExactAlarmSettings")} press={()=>native("alarm.settings")}/>}
+ </View>;
+}
 export function General(props:Page){
  const scope=props.scope;
  const t=message(scope),appearance=scope.appearance;
@@ -41,21 +54,22 @@ export function General(props:Page){
  return <>
  <Group title={t("workbench.appearanceAndLanguage")}>
   <SettingSelect first locale={scope.locale()} title={t("workbench.language")} options={[t("settings.languageFollowSystem"),"简体中文","English"]} selected={["system","zh","en"].indexOf(appearance.preference())} change={index=>appearance.writeLanguage((["system","zh","en"] as const)[index])}/>
-  <Row title={t("workbench.appearance")}><Segments options={[t("settings.languageFollowSystem"),t("workbench.light"),t("workbench.dark")]} selected={["system","light","dark"].indexOf(appearance.mode())} change={index=>appearance.writeMode((["system","light","dark"] as const)[index])}/></Row>
+  {scope.seed.mobile?<SettingSelect locale={scope.locale()} title={t("workbench.appearance")} options={[t("settings.languageFollowSystem"),t("workbench.light"),t("workbench.dark")]} selected={["system","light","dark"].indexOf(appearance.mode())} change={index=>appearance.writeMode((["system","light","dark"] as const)[index])}/>:<Row title={t("workbench.appearance")}><Segments options={[t("settings.languageFollowSystem"),t("workbench.light"),t("workbench.dark")]} selected={["system","light","dark"].indexOf(appearance.mode())} change={index=>appearance.writeMode((["system","light","dark"] as const)[index])}/></Row>}
  </Group>
  {scope.seed.desktop&&<WindowSettings scope={scope}/>}
  <Group title={t("workbench.notifications")}>
   <Toggle first title={t("workbench.reminders")} checked={notifications.value().enabled} disabled={notifications.disabled()} change={value=>notify("enabled",value)}/>
   <Toggle title={t("workbench.notificationPreview")} checked={notifications.value().showPreview} disabled={notifications.disabled()||!notifications.value().enabled} change={value=>notify("showPreview",value)}/>
   {notifications.feedback()}
+  {scope.seed.android&&<ReminderPermissions scope={scope}/>}
  </Group>
- <Group title={t("workbench.workbenchDisplay")}>
+ {!scope.seed.mobile&&<Group title={t("workbench.workbenchDisplay")}>
   <Toggle first title={t("workbench.showWorkspaceSidebar")} disabled={preferences.disabled()} checked={preferences.value().workspaceSidebarVisible} change={workspaceSidebarVisible=>preferences.write(()=>scope.preferences({workspaceSidebarVisible}))}/>
   <Toggle title={t("workbench.showPanelHeaders")} disabled={preferences.disabled()} checked={preferences.value().panelHeadersVisible} change={panelHeadersVisible=>preferences.write(()=>scope.preferences({panelHeadersVisible}))}/>
   {!preferences.value().panelHeadersVisible&&<Row title={t("workbench.panelsInThisWorkspace")}><Button variant="text" label={t("workbench.manageWorkspacePanels")} press={manage}/></Row>}
   {preferences.feedback()}
- </Group>
- {scope.seed.desktop&&<ProxySettings scope={scope}/>}
+ </Group>}
+ {(scope.seed.desktop||scope.seed.android)&&<ProxySettings scope={scope}/>}
  </>;
 }
 interface Snapshot {id:string;kind:string;createdAt:number}

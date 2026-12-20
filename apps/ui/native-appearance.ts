@@ -34,6 +34,7 @@ export function attachAppearance(options:{
  source:()=>string;
  packages:()=>readonly ThemePackage[];
  safe:()=>boolean;
+ sharedTheme?:()=>string|undefined;
  locales:()=>readonly string[];
 }) {
  const selection=signal({theme:defaultTheme,mode:"system" as Mode,preference:"system" as LanguagePreference});
@@ -52,7 +53,8 @@ export function attachAppearance(options:{
  });
  effect(()=>{
   const {theme,mode}=selection();
-  if(current())void apply(theme,options.packages(),mode,colorScheme()==="dark"?"dark":"light",options.safe());
+  const key=options.sharedTheme?.()||theme;
+  if(current())void apply(key,options.packages(),mode,colorScheme()==="dark"?"dark":"light",options.safe());
  });
  function persist(key:"theme"|"mode"|"preference",value:string){
   const source=options.source();
@@ -70,7 +72,7 @@ export function attachAppearance(options:{
  return {
   preference:()=>selection().preference,
   mode:()=>selection().mode,
-  theme:()=>selection().theme,
+  theme:()=>options.sharedTheme?.()||selection().theme,
   language:()=>preferredLanguage(selection().preference,options.locales()),
   writeMode:(next:Mode)=>persist("mode",next),
   writeLanguage:(next:LanguagePreference)=>persist("preference",next),

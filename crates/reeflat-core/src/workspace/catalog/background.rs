@@ -20,6 +20,7 @@ struct Subscription {
     entities: VecDeque<Value>,
     waiting: Arc<Mutex<()>>,
     transport: String,
+    client: Option<String>,
     request: Value,
     last: Instant,
     sequence: i64,
@@ -35,6 +36,10 @@ pub(super) struct Hub {
     jobs: BTreeMap<String, i64>,
 }
 impl Hub {
+    pub fn release_client(&mut self, client: &str) {
+        self.subscriptions
+            .retain(|_, s| s.client.as_deref() != Some(client))
+    }
     pub fn revoke_external(&mut self) {
         self.subscriptions.retain(|_, s| s.transport.is_empty())
     }
@@ -373,6 +378,7 @@ impl Host {
                     entities: VecDeque::new(),
                     waiting: Arc::default(),
                     transport: ctx.transport.clone(),
+                    client: ctx.view_client.clone(),
                     request: v.clone(),
                     last: Instant::now(),
                     sequence: 0,
@@ -390,7 +396,7 @@ impl Host {
             require(
                 h.subscriptions
                     .get(id)
-                    .is_none_or(|s| s.transport == ctx.transport),
+                    .is_none_or(|s| s.transport == ctx.transport && s.client == ctx.view_client),
                 DENIED,
             )?;
             h.subscriptions.remove(id);
@@ -421,7 +427,9 @@ impl Host {
             h.expire(Instant::now());
             let s = h.subscriptions.get_mut(id).ok_or(MISSING)?;
             require(
-                s.transport == ctx.transport && s.binding.as_ref().is_none_or(|b| b.live()),
+                s.transport == ctx.transport
+                    && s.client == ctx.view_client
+                    && s.binding.as_ref().is_none_or(|b| b.live()),
                 DENIED,
             )?;
             require(
@@ -550,6 +558,7 @@ impl Host {
                     entities: VecDeque::new(),
                     waiting: Arc::default(),
                     transport: String::new(),
+                    client: None,
                     request: Value::Null,
                     last: clock - Duration::from_secs(age),
                     sequence: 0,

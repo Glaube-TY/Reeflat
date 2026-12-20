@@ -1,0 +1,6 @@
+<resources>
+    <style name="ReeflatTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#f1f2f4</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

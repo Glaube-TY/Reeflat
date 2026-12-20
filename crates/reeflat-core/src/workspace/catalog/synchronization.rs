@@ -10,10 +10,13 @@ mod relay;
 use mode::*;
 const BINDING: &str = "sync-v1-binding";
 const RELAY: &str = "s3-relay";
-pub(super) fn maintenance_operation(name: &str) -> bool {
+pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
         name,
-        "platform.sync.maintenance.read" | "platform.sync.maintenance.change"
+        "platform.sync.maintenance.read"
+            | "platform.sync.maintenance.change"
+            | "platform.settings.shared.read"
+            | "platform.settings.shared.change"
     )
 }
 fn device_bytes(v: &Value) -> Result<Vec<u8>> {
@@ -49,7 +52,7 @@ impl Host {
             (bytes.len() <= 24000
                 || name == "platform.sync.conflicts.resolve" && bytes.len() <= 6 << 20)
                 && (ctx.transport.is_empty()
-                    || maintenance_operation(name)
+                    || browser_operation(name)
                         && self.options.backend == "docker"
                         && ctx.transport == "http"
                         && ctx.browser_session
@@ -74,7 +77,11 @@ impl Host {
         if let Some(kind) = op.strip_prefix("settings.shared.") {
             let change = kind == "change";
             let key = string(&v, "key");
-            require(!key.starts_with("agent-memory-"), DENIED)?;
+            require(
+                !key.starts_with("agent-memory-")
+                    && (ctx.transport.is_empty() || key == "mobile-home"),
+                DENIED,
+            )?;
             require(
                 if change {
                     shape(&v, "key value requestId state", "resolution")

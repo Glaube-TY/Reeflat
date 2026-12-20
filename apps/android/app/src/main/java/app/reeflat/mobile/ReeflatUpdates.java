@@ -146,13 +146,17 @@ final class ReeflatUpdates {
         return publish(state.optString("phase"), prefs, state.optString("code"));
     }
 
+    private String updateProxy(String url) {
+        return "auto".equals(MainActivity.updateControl("proxy","")) ? network.resolveProxy(url) : "";
+    }
+
     private String check(String channel) throws Exception {
         if (!"stable".equals(channel) && !"preview".equals(channel)) throw new IOException();
         String mirror = "https://dl.reeflat.cn/updates/v1/" + channel + "/latest.json";
         String[] feeds = "stable".equals(channel) ? new String[]{mirror, ReleaseUpdate.RELEASES + "/latest/download/latest.json"} : new String[]{mirror};
         long started = android.os.SystemClock.elapsedRealtime();
         for (String feed : feeds) {
-            String proxy = network.resolveProxy(feed);
+            String proxy = updateProxy(feed);
             for (String route : proxy.isEmpty() ? new String[]{""} : new String[]{proxy, ""}) {
                 JSONObject attempt = new JSONObject().put("purpose","update").put("channel",channel)
                     .put("source",feed.equals(mirror) ? "r2" : "github").put("route",route.isEmpty() ? "direct" : "proxy");
@@ -308,7 +312,7 @@ final class ReeflatUpdates {
         };
         observer.progress(offer.source(), 0);
         verified = current.download(directory, offer,
-            (address, preferProxy) -> preferProxy ? network.resolveProxy(address) : "", observer);
+            (address, preferProxy) -> preferProxy ? updateProxy(address) : "", observer);
     }
 
     Intent installation(Activity activity, String channel, String version) throws Exception {
