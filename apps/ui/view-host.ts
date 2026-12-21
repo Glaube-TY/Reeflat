@@ -93,6 +93,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  const {moduleKey}=initial;
  let {surfaceId,generation}=initial;
  const protections=new Set<Retire>();
+ let dialogResult:{requestId:string;done:(confirmed:boolean)=>void}|undefined;
  let refreshSummary:(()=>Promise<boolean>)|undefined;
  let submitting="",answered="",showTarget:(()=>void)|undefined;
  let active=true,surface=initial,refreshing=false,dirty=false,claimed="",retire:Retire|undefined,deliver:Deliver|undefined;
@@ -147,6 +148,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     live.delete(surfaceId);
     surfaceId=next.surfaceId;generation=next.generation;
     live.set(surfaceId,session);
+    dialogResult=undefined;
     Object.assign(initial,next);surface=next;update(next);
    }
    if(!sameSurface(initial,next))throw Error("view_unavailable");
@@ -161,11 +163,15 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    const head=next.dialogRequestId;
    if(active&&head)showDialog(next,locale,undefined,titlebar,{
     submitting(){if(active&&sameSurface(next,surface)&&surface.dialogRequestId===head){submitting=head;void refresh().catch(()=>{});}},
-    closed(ok){
+    closed(ok,confirmed){
      if(!active||!sameSurface(next,surface)||surface.dialogRequestId!==head)return;
      submitting="";
      const reveal=showTarget;showTarget=undefined;
      if(ok)reveal?.();
+     if(dialogResult?.requestId===head){
+      const {done}=dialogResult;dialogResult=undefined;
+      done(ok&&confirmed===true);
+     }
      void refresh().then(refreshViews,refreshViews);
     }
    });
@@ -201,6 +207,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   return !retire||await retire();
  }
  const session={surface:()=>surface,refresh,operation,menu,reach,leave,
+  afterDialog(requestId:string,done:(confirmed:boolean)=>void){dialogResult={requestId,done};},
   protect(guard:Retire){protections.add(guard);return ()=>{protections.delete(guard);};},
   summary(reload:()=>Promise<boolean>){refreshSummary=reload;return ()=>{if(refreshSummary===reload)refreshSummary=undefined;};},
   reloadSummary:()=>refreshSummary?.()??Promise.resolve(true),
@@ -212,7 +219,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    await deliver(target);
    if(!active)throw Error("plugin_outcome_unknown");
   },
-  close(){active=false;live.delete(surfaceId);}
+  close(){active=false;dialogResult=undefined;live.delete(surfaceId);}
  };
  return session;
 }

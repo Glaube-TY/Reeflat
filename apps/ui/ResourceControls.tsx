@@ -41,14 +41,16 @@ export function ResourceTool(p:{label:string;icon:string;touch:boolean;selected?
   <Icon name={p.icon} size={18} color={p.selected?theme().accent:theme()["text-muted"]}/>
  </View>;
 }
-export function resourceGeometry(width:number,height:number,display:ResourceDisplay,tree:boolean,touch:boolean){
+export function resourceGeometry(width:number,height:number,display:ResourceDisplay,tree:boolean,touch:boolean,fitItems?:number){
  const size=tree?18:display.iconSize==="large"?64:display.iconSize==="small"?32:48;
  const tile=resourceTile(size,4,12.133);
- const column=!tree&&display.flow==="column",gap=tree?0:8;
- const count=tree?1:Math.max(1,Math.floor(((column?height:width)-gap)/((column?tile.height:tile.width)+gap)));
+ const fit=fitItems!==undefined,column=!tree&&display.flow==="column"&&(!fit||width>320),gap=tree?0:8;
+ const horizontal=column&&!fit;
+ const columns=Math.max(1,Math.floor((width-gap)/(tile.width+gap)));
+ const count=tree?1:column?Math.max(1,Math.floor((height-gap)/(tile.height+gap)),Math.ceil((fitItems??0)/columns)):columns;
  const cellWidth=tree?width:column?tile.width:Math.max(1,(width-gap)/count-gap);
  const cellHeight=tree?(touch?44:30):tile.height;
- return {size,column,count,gap,cellWidth,cellHeight,step:column?cellWidth+gap:cellHeight+gap,extent:column?width:height};
+ return {size,column,horizontal,count,gap,cellWidth,cellHeight,step:horizontal?cellWidth+gap:cellHeight+gap,extent:horizontal?width:height};
 }
 export function adjacent(key:string,index:number,length:number,count:number,column:boolean){
  const cross=column?["ArrowUp","ArrowDown"]:["ArrowLeft","ArrowRight"];
@@ -61,10 +63,20 @@ export function adjacent(key:string,index:number,length:number,count:number,colu
  return next<0?index:Math.min(next,length-1);
 }
 export type ResourceCursor={focus:(id:string)=>void;reset:()=>void};
-export function ResourceList(p:{items:ResourceRow[];tree:boolean;touch:boolean;display:ResourceDisplay;scope:string;label:string;busy:boolean;selected:string;
+export function opensOnPress(row:ResourceRow,clicks:number,touch:boolean,browser:boolean){
+ if(clicks===0||touch)return true;
+ if(browser&&row.uri&&!/[\s\u0000-\u001f\u007f]/.test(row.uri)){
+  try{
+   const url=new URL(row.uri);
+   if(["http:","https:"].includes(url.protocol)&&url.hostname&&!url.username&&!url.password)return clicks===1;
+  }catch{}
+ }
+ return clicks===2;
+}
+export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:boolean;tree:boolean;touch:boolean;display:ResourceDisplay;scope:string;label:string;busy:boolean;selected:string;
  select:(id:string)=>void;activate:(item:ResourceRow,toggle?:boolean)=>void;expandLabel:(open:boolean)=>string;menu:(item:ResourceRow,node:ViewRef,point?:Point)=>void;icon:(id:string,pixels:number)=>Promise<unknown>;bind:(cursor:ResourceCursor)=>void}){
  const bounds=signal({width:0,height:0}),offset=signal(0);
- const geometry=computed(()=>resourceGeometry(bounds().width,bounds().height,p.display,p.tree,p.touch));
+ const geometry=computed(()=>resourceGeometry(bounds().width,bounds().height,p.display,p.tree,p.tree&&p.touch,p.fitWidth?p.items.length:undefined));
  let scroll:ScrollRef;
  const nodes=new Map<string,ViewRef>(),images=new Map<string,Promise<string|null>>();
  let tail=Promise.resolve();
@@ -84,25 +96,35 @@ export function ResourceList(p:{items:ResourceRow[];tree:boolean;touch:boolean;d
  effect(()=>{void p.scope;images.clear();});
  function move(index:number){
   const row=p.items[index];if(!row)return;
-  const g=geometry(),start=Math.floor(index/g.count)*g.step,end=start+g.step+g.gap;
+  const g=geometry(),start=(g.column&&!g.horizontal?index%g.count:Math.floor(index/g.count))*g.step,end=start+g.step+g.gap;
   const position=Math.max(0,start<offset()?start:end>offset()+g.extent?end-g.extent:offset());
-  scroll.scrollTo(g.column?{x:position,animated:false}:{y:position,animated:false});
+  scroll.scrollTo(g.horizontal?{x:position,animated:false}:{y:position,animated:false});
   offset.set(position);p.select(row.id);
   requestAnimationFrame(()=>nodes.get(row.id)?.focus());
  }
  p.bind({focus:id=>nodes.get(id)?.focus(),reset:()=>{offset.set(0);scroll?.scrollTo({x:0,y:0,animated:false});}});
- const first=computed(()=>Math.max(0,Math.floor(offset()/geometry().step)-2)*geometry().count);
- const span=computed(()=>(Math.ceil(geometry().extent/geometry().step)+5)*geometry().count);
- const length=computed(()=>Math.ceil(p.items.length/geometry().count)*geometry().step+geometry().gap);
+ const first=computed(()=>Math.max(0,Math.floor(offset()/geometry().step)-2));
+ const visible=computed(()=>{
+  const g=geometry(),start=first(),end=start+Math.ceil(g.extent/g.step)+5,items=p.items;
+  if(!g.column||g.horizontal)return items.slice(start*g.count,end*g.count).map((row,i)=>({row,index:start*g.count+i}));
+  const rows=[];
+  for(let base=0;base<items.length;base+=g.count){
+   for(let i=start;i<Math.min(end,g.count)&&base+i<items.length;i++)rows.push({row:items[base+i],index:base+i});
+  }
+  return rows;
+ });
+ const length=computed(()=>(geometry().column&&!geometry().horizontal?Math.min(p.items.length,geometry().count):Math.ceil(p.items.length/geometry().count))*geometry().step+geometry().gap);
  function Entry({row,index}:{row:ResourceRow;index:number}){
   const image=signal<string|null>(null),selected=()=>p.selected===row.id;
   let node:ViewRef;
   cleanup(()=>{if(nodes.get(row.id)===node)nodes.delete(row.id);});
   effect(()=>{
    const scope=p.scope,size=geometry().size;
+   if(p.busy)return;
    image.set(null);
-   if(!p.busy)void readIcon(row.id,size).then(source=>{if(scope===p.scope&&size===geometry().size)image.set(source);});
+   void readIcon(row.id,size).then(source=>{if(scope===p.scope&&size===geometry().size)image.set(source);});
   });
+  let held=false;
   const activate=()=>{if(!p.busy)p.activate(row);};
   const menu=(point?:Point)=>{if(!p.busy){p.select(row.id);p.menu(row,node,point);}};
   const indent=()=>Math.min((row.depth??0)*16,Math.max(0,bounds().width-96));
@@ -116,8 +138,10 @@ export function ResourceList(p:{items:ResourceRow[];tree:boolean;touch:boolean;d
    </View>}
    <View ref={ref=>{node=ref;nodes.set(row.id,ref);}} role="button" accessibilityLabel={row.title} focusable onFocus={()=>p.select(row.id)} focusVisibleStyle={{...ring(),outlineOffset:p.tree?-2:2}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}
     style={{flex:1,flexDirection:p.tree?"row":"column",alignItems:"center",padding:p.tree?0:4,paddingHorizontal:4,gap:p.tree?4:6,borderWidth:p.tree?0:1,borderColor:selected()?theme().accent:"transparent",borderRadius:p.tree?0:6}}
-    onPress={event=>{node.focus();p.select(row.id);if(event.clickCount===2||event.clickCount===0)activate();}}
-    onContextMenu={event=>menu(event.pagePosition)} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Enter","shift+f10"]}
+    onTouchStartCapture={()=>held=false}
+    onLongPress={event=>{if(p.touch){held=true;menu(event.pagePosition);}}}
+    onPress={event=>{if(held||p.busy)return;node.focus();p.select(row.id);if(opensOnPress(row,event.clickCount,p.touch&&!p.tree,!!p.browser))activate();}}
+    onContextMenu={event=>{if(!held)menu(event.pagePosition);}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Enter","shift+f10"]}
     onKeyDown={event=>{
      const key=event.key;
      if(key==="F10"||key==="ContextMenu"){if(key==="ContextMenu"||event.modifiers.shift)menu();return;}
@@ -136,9 +160,9 @@ export function ResourceList(p:{items:ResourceRow[];tree:boolean;touch:boolean;d
    </View>
   </View>;
  }
- return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().column} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>offset.set(geometry().column?event.offset.x:event.offset.y)}>
-  <View style={{width:geometry().column?length():bounds().width,height:geometry().column?bounds().height:length()}}>
-   {p.items.slice(first(),first()+span()).map((row,index)=><Entry row={row} index={first()+index}/>)}
+ return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>offset.set(geometry().horizontal?event.offset.x:event.offset.y)}>
+  <View style={{width:geometry().horizontal?length():bounds().width,height:geometry().horizontal?bounds().height:length()}}>
+   {visible().map(entry=><Entry row={entry.row} index={entry.index}/>)}
   </View>
  </Scroll>;
 }

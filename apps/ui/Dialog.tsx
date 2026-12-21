@@ -10,11 +10,11 @@ import {Editor} from "./markdown/Editor";
 import {invoke} from "./workbench";
 import {clockLabel} from "./Notifications";
 import {translate,type Language} from "./language";
-type Progress={submitting:()=>void;closed:(ok:boolean)=>void};
+type Progress={submitting:()=>void;closed:(ok:boolean,confirmed?:boolean)=>void};
 export function presentDialog(key:string,call:DialogCall,locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress,touch=false,sheet=false){
  let release=()=>false as boolean|Promise<boolean>;
  const ring=focusRing();
- presentLayer({key,kind:"modal",placement:sheet?"bottom":"center",titlebar,keyboard:true,returnFocus,beforeClose:()=>release(),focusables:ring.items,focusedIndex:ring.index,content:()=><Dialog sheet={sheet} touch={touch} call={call} locale={locale} focus={ring} titlebar={titlebar} submitting={progress?.submitting} close={async ok=>{release=()=>true;while(layers.snapshot().some(entry=>entry.key===key)){if(layers.top()?.key===key&&await layers.dismiss("programmatic"))break;await new Promise(resolve=>setTimeout(resolve,50));}progress?.closed(ok);}} protect={next=>{release=next;}}/>});
+ presentLayer({key,kind:"modal",placement:sheet?"bottom":"center",titlebar,keyboard:true,returnFocus,beforeClose:()=>release(),focusables:ring.items,focusedIndex:ring.index,content:()=><Dialog sheet={sheet} touch={touch} call={call} locale={locale} focus={ring} titlebar={titlebar} submitting={progress?.submitting} close={async (ok,confirmed)=>{release=()=>true;while(layers.snapshot().some(entry=>entry.key===key)){if(layers.top()?.key===key&&await layers.dismiss("programmatic"))break;await new Promise(resolve=>setTimeout(resolve,50));}progress?.closed(ok,confirmed);}} protect={next=>{release=next;}}/>});
 }
 export function presentViewDialog(view:{surfaceId:string;mount?:string;moduleKey?:string;dialogRequestId?:string},locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress){
  const requestId=view.dialogRequestId;if(!requestId)return;
@@ -58,19 +58,19 @@ function ReminderPreview(p:{fireAt:string;locale:Language;reminder:Reminder;regi
   {!!conflict()?.count&&hint(translate(p.locale,"workbench.notificationCollision",[conflict()!.count,conflict()!.items[0]?.payload.title[p.locale]??""]))}
  </>;
 }
-export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;locale:Language;titlebar?:number;submitting?:()=>void;close:(ok:boolean)=>Promise<void>;protect:(request:()=>boolean|Promise<boolean>)=>void;focus?:ReturnType<typeof focusRing>}){
+export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;locale:Language;titlebar?:number;submitting?:()=>void;close:(ok:boolean,confirmed:boolean)=>Promise<void>;protect:(request:()=>boolean|Promise<boolean>)=>void;focus?:ReturnType<typeof focusRing>}){
  const session=signal<DialogSession|undefined>(undefined),input=signal<Inputs>({text:"",values:{}}),busy=signal(false),completed=signal(false),fault=signal(""),error=signal("");
  const choice=signal("");
  const dates=signal<Record<string,string>>({}),safe=safeAreaInsets();
  const invalid=()=>Object.values(dates()).some(value=>utcDate(value)===null);
  const height=()=>Math.max(0,windowSize().height-Math.max(props.titlebar??0,safe().top)-Math.max(safe().bottom,keyboardFrame().height)-48);
- let ack:Promise<void>|undefined,success=false;
+ let ack:Promise<void>|undefined,success=false,acceptedChoice=false;
  let mounted=true,choosing=false,composing=false,saving:ReturnType<typeof protectedDraft>|undefined,timer:ReturnType<typeof setTimeout>|undefined;
  const t=(key:string)=>translate(props.locale,"workbench."+key);
  const message=(code:string)=>t(code==="body_too_large"?"theInputIsTooLongShortenItAnd":code==="invalid_argument"?"checkTheInput":code==="conflict"?"theInputVersionChangedYourInputIsKept":"theOutcomeIsUnconfirmedYourInputIsKept");
  function fail(cause:unknown){if(!mounted)return;const code=cause instanceof DialogError?cause.code:"unknown";if(code!=="invalid_argument"&&code!=="body_too_large")fault.set(code);error.set(code);}
  function acknowledge(active:DialogSession){
-  return ack??=active.ack().then(async()=>{if(mounted)await props.close(success);}).catch(cause=>{ack=undefined;throw cause;});
+  return ack??=active.ack().then(async()=>{if(mounted)await props.close(success,acceptedChoice);}).catch(cause=>{ack=undefined;throw cause;});
  }
  async function check(active:DialogSession){
   if(!mounted)return;try{const next=await active.status();if(!mounted)return;
@@ -86,8 +86,8 @@ export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;loca
   const active=session();choosing=true;let accepted=false;
   try{if(!active||fault()&&!completed())return false;
    if(completed()){void acknowledge(active).catch(fail);return false;}
-   busy.set(true);await saving!.choose(confirmed);accepted=true;return false;
-  }catch(cause){fail(cause);return false;}finally{choosing=false;if(!accepted&&mounted)busy.set(false);}
+   busy.set(true);acceptedChoice=confirmed;await saving!.choose(confirmed);accepted=true;return false;
+  }catch(cause){fail(cause);return false;}finally{choosing=false;if(!accepted&&mounted){acceptedChoice=false;busy.set(false);}}
  }
  props.protect(()=>choose(false));
  const prompt=()=>session()?.metadata.prompt;
