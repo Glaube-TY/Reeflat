@@ -1350,19 +1350,27 @@ fn desktop_workbench() -> Result<()> {
             "accounting",
             "calendar",
             "capsules",
+            "files",
             "journal",
+            "launcher",
             "notes",
             "tasks",
             "welcome"
         ]
     );
+    let files = array(&list, "items")
+        .iter()
+        .find(|item| item["key"] == "files")
+        .unwrap();
+    assert_eq!(files["available"], false);
+    assert_eq!(files["registered"], false);
     assert_eq!(
         array(
             &call(&api, "platform.plugins.compatibility", json!({})),
             "builtins"
         )
         .len(),
-        8
+        10
     );
     let view = call(
         &api,

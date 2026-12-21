@@ -67,7 +67,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const wasm=await readFile(join(root,'crates/reeflat-runner/quickjs.wasm.gz'));
   const compiler=new WebAssembly.Module(gunzipSync(wasm));
   const sha256=bytes=>createHash('sha256').update(bytes).digest();
-  for(const key of ['notes','tasks','accounting','calendar','capsules','journal']){
+  for(const key of ['notes','tasks','accounting','calendar','capsules','journal','files','launcher']){
     const output=join(process.argv[2],key);
     const manifest=await readPluginManifest(join(root,'plugins',key));
     if(manifest.key!==key||manifest.minAppVersion!=='0.0.1')throw Error('Incompatible service');

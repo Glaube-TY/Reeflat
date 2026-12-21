@@ -3,6 +3,7 @@ mod accounting;
 mod calendar;
 mod capsules;
 mod journal;
+mod resources;
 
 pub(super) const PLUGINS: [&str; 4] = ["accounting", "calendar", "capsules", "journal"];
 

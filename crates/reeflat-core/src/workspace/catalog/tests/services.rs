@@ -56,11 +56,21 @@ fn with_platform(
             .into(),
             capabilities: platform
                 .iter()
-                .flat_map(|_| {
+                .flat_map(|native| {
                     [
-                        "system.files.open".to_owned(),
-                        "system.links.open".to_owned(),
+                        "system.files.open",
+                        "system.links.open",
+                        "system.resources.read",
+                        "system.resources.open",
+                        "system.resources.select",
+                        "system.resources.context-menu",
+                        "system.desktop.context-menu",
+                        "system.programs.select",
+                        "system.launch.outcome",
                     ]
+                    .into_iter()
+                    .filter(|name| native.supports(name))
+                    .map(str::to_owned)
                 })
                 .collect(),
             platform,

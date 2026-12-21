@@ -22,6 +22,8 @@ pub static ACCOUNTING: Builtin = builtin!("accounting");
 pub static CALENDAR: Builtin = builtin!("calendar");
 pub static CAPSULES: Builtin = builtin!("capsules");
 pub static JOURNAL: Builtin = builtin!("journal");
+pub static FILES: Builtin = builtin!("files");
+pub static LAUNCHER: Builtin = builtin!("launcher");
 
 impl Builtin {
     pub(super) fn decode(&self, source: &str) -> Result<Vec<u8>, Failure> {
@@ -50,7 +52,16 @@ impl Builtin {
 
 #[test]
 fn fixed_images_match_only_their_own_sources_and_runtime() {
-    let services = [&NOTES, &TASKS, &ACCOUNTING, &CALENDAR, &CAPSULES, &JOURNAL];
+    let services = [
+        &NOTES,
+        &TASKS,
+        &ACCOUNTING,
+        &CALENDAR,
+        &CAPSULES,
+        &JOURNAL,
+        &FILES,
+        &LAUNCHER,
+    ];
     for service in services {
         for other in services {
             if !std::ptr::eq(service, other) {

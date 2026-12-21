@@ -268,6 +268,8 @@ impl Service {
             "calendar" => &CALENDAR,
             "capsules" => &CAPSULES,
             "journal" => &JOURNAL,
+            "files" => &FILES,
+            "launcher" => &LAUNCHER,
             _ => return Err(Failure::Source),
         };
         Self::load(declaration, source, Some(service))

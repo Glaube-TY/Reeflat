@@ -76,6 +76,8 @@ pub fn builtin_packages() -> Result<Vec<Package>> {
         service!("calendar", reeflat_runner::CALENDAR),
         service!("capsules", reeflat_runner::CAPSULES),
         service!("journal", reeflat_runner::JOURNAL),
+        service!("files", reeflat_runner::FILES),
+        service!("launcher", reeflat_runner::LAUNCHER),
     ])
 }
 

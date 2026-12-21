@@ -1,0 +1,327 @@
+{
+  "operations": [
+    {
+      "key": "browse",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "parent": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "List immediate children of an authorized folder. parent is a relative entry key; cursor continues that level. Headless callers pass a panel returned by platform.workspaces.panels for files/browse. Does not create a grant or scan descendants."
+    },
+    {
+      "key": "icon",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          },
+          "pixelSize": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read PNG icon for id at optional pixelSize: 16,24,32,48,64,96,128,192,256 physical pixels. Output is bounded to 8 KiB and may use a smaller native size."
+    },
+    {
+      "key": "choose",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open",
+      "domainOperationKey": "write",
+      "description": "Open a granted folder entry with the default application. Direct headless calls pass panel from platform.workspaces.panels, id and state from browse, and a UUIDv7 requestId. Query open-outcome with the same requestId.",
+      "environments": {"capabilities":["system.resources.open"]},
+      "agent": {"safety":"high-impact","outcome":"open-outcome"},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},
+            "required": ["workspaceId","panelId","viewKey"],
+            "additionalProperties": false
+          },
+          "state": {"type":"string"},
+          "requestId": {"type":"string"}
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-outcome",
+      "domainOperationKey": "write",
+      "description": "Check and acknowledge the retained receipt for the original file-open request.",
+      "inputSchema": {"type":"object","properties":{"requestId":{"type":"string"}},"required":["requestId"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "system-menu",
+      "domainOperationKey": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "disconnect",
+      "domainOperationKey": "write",
+      "description": "Disconnect a folder binding. Headless calls pass the panel and the current state returned by browse.",
+      "agent": {"safety":"high-impact","useResult":true},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "panel": {"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false},
+          "state": {"type":"string"}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "options",
+      "domainOperationKey": "write",
+      "agent": {"safety":"routine","useResult":true},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "hideWindowsShortcutFiles": {
+            "type": "boolean"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "state",
+          "hideWindowsShortcutFiles"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Update shortcut visibility using the current binding state returned by browse. Headless calls require the owned panel. Never removes files."
+    },
+    {
+      "key": "preferences",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Read device-local preferences and CAS state. Headless callers pass a panel returned by platform.workspaces.panels for files/preferences."
+    },
+    {
+      "key": "set-preferences",
+      "domainOperationKey": "write",
+      "agent": {"safety":"routine","useResult":true},
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "object",
+            "properties": {
+              "view": {
+                "type": "string"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "string"
+              },
+              "descending": {
+                "type": "boolean"
+              },
+              "iconSize": {
+                "type": "string"
+              },
+              "flow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "view",
+              "parent"
+            ],
+            "additionalProperties": false
+          },
+          "state": {
+            "type": "string"
+          },
+          "panel": {
+            "type": "object",
+            "properties": {
+              "workspaceId": {
+                "type": "string"
+              },
+              "panelId": {
+                "type": "string"
+              },
+              "viewKey": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "panelId",
+              "viewKey"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "value",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {},
+      "description": "Save source/navigation and icon display (sort, descending, iconSize, flow) for the owned panel using preferences.state. Options apply immediately; reread on conflict, never blindly retry. sort=default/name/type; descending=boolean; iconSize=small/medium/large; flow=row/column."
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "files.directory",
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ],
+      "operations": [
+        "browse",
+        "icon",
+        "open",
+        "open-outcome",
+        "disconnect",
+        "options",
+        "preferences",
+        "set-preferences"
+      ]
+    }
+  ]
+}

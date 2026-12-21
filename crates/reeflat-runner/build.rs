@@ -9,6 +9,8 @@ fn main() {
         "plugins/calendar",
         "plugins/capsules",
         "plugins/journal",
+        "plugins/files",
+        "plugins/launcher",
         "sdk/plugin",
         "packages/contracts",
         "packages/markdown/src",

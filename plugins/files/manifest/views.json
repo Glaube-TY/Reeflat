@@ -1,0 +1,31 @@
+{
+  "views": [
+    {
+      "environments": {"frontends":["desktop","mobile","browser-desktop","browser-mobile"]},
+      "key": "main",
+      "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas"],
+      "iconKey": "reeflat-files",
+      "title": {
+        "en": "Folders",
+        "zh": "文件夹"
+      },
+      "preferredWidth": 0.36,
+      "preferredHeight": 0.4,
+      "maxInstances": null,
+      "operations": [
+        "browse",
+        "icon",
+        "choose",
+        "open",
+        "system-menu",
+        "disconnect",
+        "options",
+        "preferences",
+        "set-preferences"
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

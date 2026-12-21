@@ -233,7 +233,14 @@ impl Package {
         if builtin
             && matches!(
                 self.key(),
-                "notes" | "tasks" | "accounting" | "calendar" | "capsules" | "journal"
+                "notes"
+                    | "tasks"
+                    | "accounting"
+                    | "calendar"
+                    | "capsules"
+                    | "journal"
+                    | "files"
+                    | "launcher"
             )
         {
             reeflat_runner::Service::bundled(&spec, self.key(), source)
