@@ -77,8 +77,6 @@ fn proxy_for(host: &str, servers: &str, bypass: &str) -> Option<ureq::Proxy> {
 }
 
 fn system_proxy(url: &str) -> Option<ureq::Proxy> {
-    use std::ptr::null;
-    use windows_sys::Win32::{Foundation::GlobalFree, Networking::WinHttp::*};
     let host = url.strip_prefix("https://")?.split('/').next()?;
     if !matches!(
         host,
@@ -86,6 +84,17 @@ fn system_proxy(url: &str) -> Option<ureq::Proxy> {
     ) {
         return None;
     }
+    resolve_system_proxy(url, host)
+}
+
+pub fn provider_proxy(url: &str) -> Option<String> {
+    let host = url.strip_prefix("https://")?.split('/').next()?;
+    resolve_system_proxy(url, host).map(|proxy| proxy.uri().to_string())
+}
+
+fn resolve_system_proxy(url: &str, host: &str) -> Option<ureq::Proxy> {
+    use std::ptr::null;
+    use windows_sys::Win32::{Foundation::GlobalFree, Networking::WinHttp::*};
     let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
     unsafe {
         let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();

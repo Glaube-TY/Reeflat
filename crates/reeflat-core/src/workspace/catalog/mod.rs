@@ -18,6 +18,7 @@ pub use builtins::builtin_packages;
 pub use package::Package;
 use package::*;
 mod accounts;
+mod agent;
 mod synchronization;
 pub use accounts::{
     AccountHttp, AccountRequest, AccountResponse, AccountTransport, SyncAccess,
@@ -155,6 +156,7 @@ pub struct Host {
     difference_export: Mutex<Option<DifferenceExport>>,
     options: Options,
     accounts: accounts::Accounts,
+    providers: agent::Providers,
     directory: Directory,
     controls: Mutex<Vec<Registration>>,
     bindings: Mutex<BTreeMap<String, Arc<Binding>>>,
@@ -304,6 +306,7 @@ impl Host {
         let host = Arc::new(Self {
             search_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &search_secret),
             accounts,
+            providers: agent::Providers::default(),
             root,
             device,
             space,
@@ -411,8 +414,10 @@ impl Host {
             let external = name.starts_with("platform.")
                 && !name.starts_with("platform.events.")
                 && !name.starts_with("platform.account.");
+            let assistant = name.starts_with("platform.agent.");
             let browser_workbench = self.options.backend == "docker"
-                && (workbench::handles(&name)
+                && (assistant
+                    || workbench::handles(&name)
                     || synchronization::browser_operation(&name)
                     || matches!(
                         name.as_str(),
@@ -443,6 +448,12 @@ impl Host {
                 && !name.ends_with(".configure");
             let d = Descriptor {
                 available: Some(Arc::new(move |ctx| {
+                    if assistant
+                        && (ctx.session().is_some()
+                            || !matches!(ctx.transport.as_str(), "" | "http"))
+                    {
+                        return false;
+                    }
                     !external
                         || ctx.transport.is_empty()
                         || browser_workbench
@@ -529,6 +540,12 @@ impl Host {
         Ok(())
     }
     fn route(self: &Arc<Self>, ctx: &Context, op: &str, bytes: &[u8]) -> Result<CallEffect> {
+        if let Some(operation) = op.strip_prefix("platform.agent.") {
+            return self
+                .providers
+                .invoke(self, ctx, operation, bytes)
+                .map(|value| CallEffect::result(&value));
+        }
         if op.starts_with("platform.search.") {
             return self
                 .search(ctx, op, bytes)

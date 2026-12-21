@@ -228,6 +228,9 @@ fn render_icon(name: windows::core::PCWSTR, flags: SHGFI_FLAGS, size: i32) -> Re
     Ok(json!({"pngBase64":STANDARD.encode(out.into_inner())}))
 }
 impl Platform for Windows {
+    fn provider_proxy(&self, target: &str) -> Result<Option<String>> {
+        Ok(reeflat_desktop::issuer::provider_proxy(target))
+    }
     fn forget_directory(&self, state: &str) {
         self.entries.forget(state);
     }

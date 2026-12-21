@@ -9,6 +9,107 @@ use reeflat_contract::broker::{Context, Descriptor};
 use reeflat_core::workspace;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+#[cfg(windows)]
+#[test]
+fn provider_dpapi_reopen_and_integrity() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use workspace::Intent;
+    let parent = tempfile::tempdir()?;
+    let settings = parent.path().join("settings");
+    std::fs::create_dir(&settings)?;
+    let path = parent.path().join("space");
+    let root = Root::open(&path, Intent::Create, Arc::new(WindowsCredentials))?;
+    let identity = root.generation();
+    let serve = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let base = format!("http://{}", serve.local_addr()?);
+    let secret = reeflat_contract::ordered_id().unwrap();
+    let open = |root| {
+        Host::new(
+            Arc::new(root),
+            Options {
+                settings: settings.clone(),
+                installation: reeflat_contract::ordered_id().unwrap(),
+                backend: "windows".into(),
+                frontend: "desktop".into(),
+                capabilities: vec![],
+                platform: None,
+                force_safe: false,
+            },
+            vec![],
+        )
+    };
+    let invoke = |host: &Host, op: &str, body: Value| {
+        let input = serde_json::value::to_raw_value(&body).unwrap();
+        let effect = host.api().invoke(&Context::default(), op, Some(&input));
+        assert!(effect.error.is_none(), "{op}");
+        serde_json::from_str::<Value>(effect.value.unwrap().get()).unwrap()
+    };
+    let provider = {
+        let host = open(root)?;
+        let row = invoke(
+            &host,
+            "platform.agent.models.save",
+            json!({"name":"Example","baseUrl":base,"proxyMode":"direct","apiKey":secret}),
+        );
+        assert!(!row.to_string().contains(&secret));
+        host.close();
+        row["id"].as_str().unwrap().to_owned()
+    };
+    let scope = format!(
+        "agent:{}:{}:model:{}",
+        identity.core_id, identity.device_id, provider
+    );
+    let mut sealed = WindowsCredentials.protect(&scope, secret.as_bytes())?;
+    assert!(
+        WindowsCredentials
+            .unprotect(&format!("{scope}-other"), &sealed)
+            .is_err()
+    );
+    assert!(WindowsCredentials.unprotect(&scope, &sealed)? == secret.as_bytes());
+    sealed[0] ^= 1;
+    assert!(WindowsCredentials.unprotect(&scope, &sealed).is_err());
+    let host = open(Root::open(
+        &path,
+        Intent::Resume {
+            expected: &identity.space_id,
+        },
+        Arc::new(WindowsCredentials),
+    )?)?;
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = serve.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+            .unwrap();
+        let mut matched = false;
+        for line in BufReader::new(&socket).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+            {
+                matched = value.trim() == format!("Bearer {secret}");
+            }
+        }
+        assert!(matched);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"data\":[]}}"
+        )
+        .unwrap();
+    });
+    let response = invoke(
+        &host,
+        "platform.agent.models.refresh",
+        json!({"id":provider,"revision":1}),
+    );
+    assert_eq!(response["revision"], 1);
+    peer.join().unwrap();
+    host.close();
+    Ok(())
+}
+
 fn reference() -> Value {
     serde_json::from_str(include_str!("api.json")).unwrap()
 }

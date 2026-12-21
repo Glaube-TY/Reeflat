@@ -12,6 +12,12 @@ serde.workspace = true
 sha2 = "0.11"
 ring = "0.17.14"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider","rustls-webpki-roots"] }
+hyper = { version = "1", features = ["client","http1"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy","client-proxy","tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1","tls12","ring"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt","time","net","macros"] }
+webpki-roots = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 roxmltree = "0.21"

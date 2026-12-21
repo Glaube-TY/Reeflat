@@ -38,6 +38,10 @@ final class ReeflatNotifications {
         return context.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("zh");
     }
 
+    public String providerProxy(String request) throws org.json.JSONException {
+        return new AndroidNetworkProxy(context).resolveProxy(new JSONObject(request).getString("target"));
+    }
+
     synchronized void pause(boolean value) { paused = value; }
 
     synchronized void apply(JSONObject policy) throws java.io.IOException, org.json.JSONException {

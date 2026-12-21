@@ -92,6 +92,10 @@ impl NotificationBridge {
     }
 }
 impl reeflat_core::workspace::catalog::Platform for NotificationBridge {
+    fn provider_proxy(&self, target: &str) -> Result<Option<String>> {
+        let reply = self.invoke("providerProxy", &json!({"target":target}))?;
+        Ok((!reply.is_empty()).then_some(reply))
+    }
     fn notify(&self, payload: &Value) -> Result<String> {
         self.invoke("notify", payload)
     }
