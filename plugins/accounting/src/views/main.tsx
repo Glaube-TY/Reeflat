@@ -86,7 +86,7 @@ export function AccountingView(p:ViewProps){
  function filters(){
   const label=()=>from()||until()?(from()||"…")+" – "+(until()||"…"):t("dateRange");
   const size=(limit:number)=>({flexBasis:limit,flexShrink:1,minWidth:0});
-  return <View class="flex-row" style={{padding:12,gap:8,flexWrap:compact()?"wrap":"nowrap"}}>
+  return <View class="flex-row" style={{padding:12,gap:8,maxWidth:failed()&&width()>=1024?width()-384:undefined,paddingTop:failed()&&width()<1024?46:12,flexWrap:compact()?"wrap":"nowrap"}}>
    <View style={tab()==="report"?{width:160}:compact()?{flexDirection:"row",width:"100%",gap:8}:{flexDirection:"row",...size(376),gap:8}}>
     <View style={tab()==="report"?{}:compact()?{flex:1}:size(160)}>
      <MonthInput soft locale={ctx.locale} touch={touch} label={t("month")} value={month()} change={value=>{month.set(value);clear();}}/>
@@ -101,16 +101,14 @@ export function AccountingView(p:ViewProps){
     </View>
     <View style={compact()?{flex:1}:size(240)}>
      <View role="button" accessibilityLabel={label()} focusable focusVisibleStyle={ring()} class="flex-row items-center" onPress={()=>range.set(!range())}
-      style={{borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["surface-soft"],height:touch?44:36,paddingHorizontal:10,borderRadius:6,gap:8}}>
+      style={{borderWidth:1,borderColor:theme()[range()?"input-focus-border":"border-soft"],backgroundColor:theme()[range()?"input-bg":"surface-soft"],height:touch?44:36,paddingHorizontal:10,borderRadius:6,gap:8}}>
       <Icon name="reeflat-calendar" size={16} color={theme()["text-secondary"]}/>
       <Text style={{fontSize:14,flex:1,numberOfLines:1,textOverflow:"ellipsis",color:theme()["text-secondary"]}}>{label()}</Text>
       <Icon name={range()?"reeflat-chevron-up":"reeflat-chevron-down"} size={14} color={theme()["text-secondary"]}/>
      </View>
-     {range()&&<View style={{marginTop:8,gap:8}}>
-      <View style={{flexDirection:!touch&&width()>=800?"row":"column",gap:8}}>
-      <View style={{flexGrow:1}}><Field small label={t("fromDate")}><DateInput label={t("fromDate")} locale={ctx.locale} touch={touch} allowEmpty max={until()} value={from()} change={from.set}/></Field></View>
-      <View style={{flexGrow:1}}><Field small label={t("throughDate")}><DateInput label={t("throughDate")} locale={ctx.locale} touch={touch} allowEmpty min={from()} value={until()} change={until.set}/></Field></View>
-      </View>
+     {range()&&<View class="flex-row items-end" style={{marginTop:8,columnGap:8,rowGap:touch?4:8,flexWrap:"wrap"}}>
+      <View style={{flexGrow:1,flexBasis:touch?114:112}}><Field small label={t("fromDate")}><DateInput label={t("fromDate")} locale={ctx.locale} touch={touch} allowEmpty max={until()} value={from()} change={from.set}/></Field></View>
+      <View style={{flexGrow:1,flexBasis:touch?114:112}}><Field small label={t("throughDate")}><DateInput label={t("throughDate")} locale={ctx.locale} touch={touch} allowEmpty min={from()} value={until()} change={until.set}/></Field></View>
       {!!(from()||until())&&<Action ctx={ctx} label={t("showMonth")} press={clear}/>}
      </View>}
     </View>
@@ -147,7 +145,7 @@ export function AccountingView(p:ViewProps){
   return <>
    <View style={{gap:12,paddingVertical:12}}>
     {[...balances(ready().map(a=>({currency:a.currency,minor:balance(a)})))].map(([currency,total])=><View>
-     <Text style={{fontSize:16.38,lineHeight:25,fontWeight:600,color:theme().text}}>{currency}</Text>
+     <Text style={{...secondary(),fontWeight:600}}>{currency}</Text>
      <Totals values={[[t("assets"),decimal(total.assets,currency)],[t("liabilities"),decimal(total.liabilities,currency)],
       [t("netWorth"),decimal(total.assets-total.liabilities,currency),total.assets<total.liabilities?theme().danger:theme().text]]}/>
     </View>)}
@@ -170,8 +168,8 @@ export function AccountingView(p:ViewProps){
   </View>
   {(tab()==="transactions"||tab()==="report")&&filters()}
   <Scroll style={{flex:1}} contentStyle={{flexGrow:1,paddingHorizontal:12,justifyContent:center()?"center":"flex-start"}}>
-   {negative()>0&&(tab()==="transactions"||tab()==="accounts3")&&<View class="flex-row items-center" style={{marginTop:12,paddingVertical:8,paddingHorizontal:12,gap:8,borderRadius:6,backgroundColor:theme()["danger-soft"]}}>
-    <View class="items-center" style={{flex:1}}><Icon name="reeflat-warning" size={16} color={theme().danger}/></View>
+   {negative()>0&&(tab()==="transactions"||tab()==="accounts3")&&<View class="flex-row items-center" style={{marginTop:touch&&compact()&&range()&&tab()==="transactions"?4:12,marginBottom:failed()&&tab()==="transactions"?12:0,paddingVertical:8,paddingHorizontal:12,gap:8,borderRadius:6,backgroundColor:theme()["danger-soft"]}}>
+    <Icon name="reeflat-warning" size={16} color={theme().danger}/>
     <Text role="status" style={{flex:1,fontSize:14,color:theme().danger}}>{t("negativeBalance",negative())}</Text>
     {tab()==="transactions"&&<Action ctx={ctx} label={t("reviewAccounts")} press={()=>tab.set("accounts3")}/>}
    </View>}

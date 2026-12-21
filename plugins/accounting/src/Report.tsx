@@ -29,7 +29,7 @@ export function Report(p:{ctx:Ledger;month:string}){
     if(!expanded.has(currency))expanded.set(currency,signal(false));
     const days=page.days.get(currency)??new Map(),net=total.income-total.expense;
     const values:[string,string,string?][]=[[t("income"),decimal(total.income,currency),theme().success],[t("expenses"),decimal(total.expense,currency),theme().danger],
-     [t("netIncome"),decimal(net,currency),net<0n?theme().danger:theme().text],[t("transfers2"),String(total.transfers)]];
+     [t("netIncome"),decimal(net,currency),theme().text],[t("transfers2"),String(total.transfers)]];
     if(month===today.slice(0,7))values.push([t("todaySSpending"),decimal(days.get(today)?.expense??0n,currency)]);
     return <View>
      <Text style={{fontSize:16.38,fontWeight:600,lineHeight:25,color:theme().text}}>{currency}</Text>

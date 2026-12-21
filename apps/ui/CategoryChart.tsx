@@ -52,7 +52,6 @@ export function CategoryChart(props:Props){
      line(context,boundary,zero,boundary,zero+5);
      context.fillText(tick.label,tick.position,bottom+8);
     }
-    if(categoryTicks.length)line(context,right,zero,right,zero+5);
    }
    const point=hover();
    if(!point||point.x<left||point.x>=right||point.y<top||point.y>=bottom||!band)return;
@@ -63,7 +62,7 @@ export function CategoryChart(props:Props){
    context.strokeStyle=colors.guide;
    const coordinate=category?bottom-(index+.5)*band:left+(index+.5)*band;
    if(category)line(context,left,coordinate,right,coordinate);else line(context,coordinate,top,coordinate,bottom);
-   const {x,y,width,height,texts}=tooltipBox(size,point,[labels[index],...lines],measure);
+   const {x,y,width,height,texts}=tooltipBox(size,point,[labels[index],...lines],measure,category?undefined:bottom);
    context.fillStyle=colors.background;context.fillRect(x,y,width,height);
    context.strokeStyle=colors.outline;context.strokeRect(x,y,width,height);
    context.save();context.beginPath();context.rect(x,y,width,height);context.clip();

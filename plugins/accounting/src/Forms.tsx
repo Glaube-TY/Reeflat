@@ -93,7 +93,7 @@ export function ledgerForms(ctx:Ledger,reconcile:(account:Account,done:()=>void)
   function remove(){
    const row=d().record;
    if(!row||locked())return;
-   confirm(ctx,t("deleteThisEntryAndUpdateTheAccountBalances"),async()=>{
+   confirm(ctx,t("deleteThisEntryAndUpdateTheAccountBalances"),"danger",async()=>{
     if(await writes.submit("remove-entry",{entryId:row.entryId,...version(row)}))finishEntry(row.accountId);else failed.set(true);
    });
   }
@@ -104,7 +104,7 @@ export function ledgerForms(ctx:Ledger,reconcile:(account:Account,done:()=>void)
     <Edit ctx={ctx} label={t("amount")} large focus decimal={d().kind!=="adjustment"} value={d().amount} placeholder={currency()&&currencyScale[currency()!]===0?"0":"0.00"}
      change={amount=>update({amount})} limit={26} disabled={locked()} submit={save}/>
    </Field>
-   {d().kind!=="refund"&&<View class="flex-row" style={{gap:4,flexWrap:"wrap"}}>
+   {d().kind!=="refund"&&<View class="flex-row" style={{gap:4,flexWrap:"wrap",opacity:locked()?Number(theme()["disabled-opacity"]):1}}>
     {entryKinds.map(kind=><Button label={t(kindLabels[kind])} variant="ghost" selected={d().kind===kind} color={theme().text} height={ctx.touch?44:36} disabled={locked()} press={()=>update({kind})}/>)}
    </View>}
    <View style={{gap:8}}>
@@ -122,12 +122,12 @@ export function ledgerForms(ctx:Ledger,reconcile:(account:Account,done:()=>void)
       <View style={{flex:1}}><Edit ctx={ctx} label={t("splitAmount")+" "+(i+1)} value={d().parts[i]?.amount??""} limit={26} decimal disabled={locked()} change={amount=>editPart(i,{amount})}/></View>
       {count()>2&&<View role="button" focusable accessibilityLabel={t("removeSplit")+" "+(i+1)} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} disabled={locked()}
        class="items-center justify-center" style={{width:ctx.touch?44:22,height:ctx.touch?44:36}} onPress={()=>update({parts:d().parts.filter((_,index)=>index!==i)})}>
-       <Text style={{fontSize:16,color:theme().accent}}>×</Text></View>}
+       <Text style={{fontSize:16,color:theme()["text-secondary"]}}>×</Text></View>}
      </View>)}
      <View class="flex-row items-center" style={{gap:8,flexWrap:"wrap"}}>
       {count()<16&&<Action ctx={ctx} label={t("addCategory")} disabled={locked()} press={()=>update({parts:[...d().parts,{category:"",amount:""}]})}/>}
       <Action ctx={ctx} label={t("useOneCategory")} disabled={locked()} press={()=>update({parts:[],category:d().parts[0]?.category??""})}/>
-      {currency()&&state().remaining!==0&&<Text role="status" style={{...secondary(),fontVariant:"tabular-nums"}}>{t("unallocated")+" "+decimal(state().remaining,currency()!)}</Text>}
+      {currency()&&state().remaining!==0&&<Text role="status" style={{...secondary(),color:theme().text,fontVariant:"tabular-nums"}}>{t("unallocated")+" "+decimal(state().remaining,currency()!)}</Text>}
      </View>
     </View>:<>
      <Field label={t("category")}><Edit ctx={ctx} label={t("category")} value={d().category} options={options()} disabled={locked()} change={category=>update({category})}/></Field>

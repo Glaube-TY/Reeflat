@@ -2,8 +2,8 @@ import {View,Scroll,Text,signal,windowSize,keyboardFrame,type Signal,type ViewRe
 import {Input} from "nsh/base";
 import type {JSX} from "nsh/jsx-runtime";
 import {anchored} from "../../../apps/ui/DateControls";
-import {layers,presentLayer} from "../../../apps/ui/LayerHost";
-import {Button,Icon,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
+import {layers,layerOpen,presentLayer} from "../../../apps/ui/LayerHost";
+import {Button,Icon,ring,run,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import type {TextKey,Writes,Invoke} from "./client";
 import type {Account} from "./model";
@@ -18,19 +18,19 @@ export function sheet(ctx:Ledger,key:string,body:(close:()=>void)=>Content,onClo
  const bottom=ctx.compact(),close=()=>{if(layers.top()?.key===key)void layers.dismiss("programmatic");};
  presentLayer({key,kind:"modal",placement:bottom?"bottom":"center",titlebar:shellTitlebar(),keyboard:true,
   beforeClose:()=>!ctx.writes.hasFlight(),returnFocus:onClose,content:()=>
-   <View style={{width:bottom?windowSize().width:Math.min(480,windowSize().width-48),maxHeight:windowSize().height-keyboardFrame().height-shellTitlebar()-(bottom?16:48),
+   <View style={{width:Math.min(480,windowSize().width-(bottom?0:48)),maxHeight:Math.round((windowSize().height-keyboardFrame().height-shellTitlebar())*(bottom?.78:1))-(bottom?0:48),
     borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
     {bottom&&<View style={{width:36,height:4,marginTop:8,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
     <Scroll style={{flexShrink:1}}><View style={{padding:bottom?27:35,gap:12}}>{body(close)}</View></Scroll>
    </View>});
 }
-export function confirm(ctx:Ledger,message:string,accept:()=>unknown,label?:string){
+export function confirm(ctx:Ledger,message:string,variant:"primary"|"danger",accept:()=>unknown,label?:string){
  const close=()=>layers.dismiss("programmatic");
  presentLayer({key:"accounting-confirm",kind:"confirm",placement:"center",titlebar:shellTitlebar(),keyboard:true,beforeClose:()=>!ctx.writes.hasFlight(),
- content:()=><View style={{width:Math.min(windowSize().width-48,420),padding:20,gap:20,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
+ content:()=><View style={{width:Math.min(windowSize().width-48,420),padding:20,gap:20,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"]}}>
   <Text style={{fontSize:14,color:theme().text}}>{message}</Text>
   <Footer><Button height={ctx.touch?44:36} label={ctx.locale==="zh"?"取消":"Cancel"} press={close}/>
-   <Button height={ctx.touch?44:36} variant={label?"primary":"danger"} label={label??(ctx.locale==="zh"?"确定":"Confirm")} press={async()=>{if(await close())await accept();}}/></Footer>
+   <Button height={ctx.touch?44:36} variant={variant} label={label??(ctx.locale==="zh"?"确定":"Confirm")} press={async()=>{if(await close())await accept();}}/></Footer>
  </View>});
 }
 export function Title(p:{text:string}){return <Text style={{fontSize:15.87,lineHeight:24,fontWeight:600,color:theme().text}}>{p.text}</Text>;}
@@ -40,9 +40,12 @@ export function Field(p:{label:string;children?:Content;small?:boolean}){
 }
 type Common={ctx:Ledger;label:string;disabled?:boolean;soft?:boolean};
 export function Action(p:Common&{press:()=>unknown;primary?:boolean;row?:boolean}){
- return <View style={{alignItems:"flex-start",paddingHorizontal:p.primary?0:4}}>
-  <Button label={p.label} alignStart={!p.primary} variant={p.primary?"primary":"text"} height={p.ctx.touch?p.row?48:44:p.primary?36:24} fontSize={p.primary?14:12.13} color={p.primary?undefined:theme()["text-button-text"]}
-   width={p.ctx.touch&&!p.primary&&p.label.length<=3?44:undefined} disabled={p.disabled} press={p.press}/>
+ return <View style={{alignItems:"flex-start",paddingHorizontal:p.primary?0:p.row?8:4,opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}>
+  {p.row?<View focusable role="button" accessibilityLabel={p.label} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>run(p.press)}
+   class="justify-center" style={{minWidth:p.ctx.touch?44:0,height:p.ctx.touch?48:24,alignItems:"flex-end"}}>
+   <Text style={{fontSize:12.13,color:theme()["text-button-text"]}}>{p.label}</Text>
+  </View>:<Button label={p.label} alignStart={!p.primary} variant={p.primary?"primary":"text"} height={p.ctx.touch?44:p.primary?36:24} fontSize={p.primary?14:12.13} color={p.primary?undefined:theme()["text-button-text"]}
+   width={p.ctx.touch&&!p.primary&&p.label.length<=3?44:undefined} disabled={p.disabled} press={p.press}/>}
  </View>;
 }
 export function Select(p:Common&{value:string;options:readonly (readonly [string,string])[];change:(value:string)=>void}){
@@ -52,32 +55,33 @@ export function Select(p:Common&{value:string;options:readonly (readonly [string
    <Button alignStart variant="ghost" label={label} selected={value===p.value} height={p.ctx.touch?44:36} press={()=>{close();p.change(value);}}/>)}</>);
  }
  return <View ref={node=>anchor=node} focusable role="button" accessibilityLabel={p.label} disabled={p.disabled} focusVisibleStyle={ring()} onPress={open}
-  class="flex-row items-center" style={{height:p.ctx.touch?44:36,paddingHorizontal:10,borderRadius:6,borderWidth:1,borderColor:theme()[p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.soft||p.disabled?"surface-soft":"input-bg"]}}>
+  class="flex-row items-center" style={{height:p.ctx.touch?44:36,paddingHorizontal:10,borderRadius:6,borderWidth:1,borderColor:theme()[p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}>
   <Text style={{flex:1,fontSize:14,color:p.disabled?theme()["text-muted"]:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.options.find(pair=>pair[0]===p.value)?.[1]??""}</Text>
-  <Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/>
+  <View style={{opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>
  </View>;
 }
 export function Edit(p:Common&{value:string;change:(value:string)=>void;limit?:number;decimal?:boolean;large?:boolean;placeholder?:string;focus?:boolean;options?:string[];submit?:()=>unknown}){
- const focused=signal(false);
- let anchor:ViewRef;
+ const focused=signal(false),key="ledger-categories-"+p.label;
+ const active=()=>!p.disabled&&(focused()||!!p.options&&layerOpen(key));
+ let anchor:ViewRef,group:ViewRef;
  const height=()=>p.large?52:p.ctx.touch?44:36;
  function suggest(){
   if(!p.options)return;
-  void anchored(anchor,"ledger-categories",224,close=><>{p.options?.filter(name=>name.toLowerCase().includes(p.value.trim().toLowerCase())).map(name=>
-   <Button alignStart height={p.ctx.touch?44:36} variant="ghost" label={name} press={()=>{p.change(name);close();}}/>)}</>);
+  void anchored(anchor,key,"anchor",close=><>{p.options?.filter(name=>name.toLowerCase().includes(p.value.trim().toLowerCase())).map(name=>
+   <Button alignStart height={p.ctx.touch?44:36} variant="ghost" label={name} press={()=>{p.change(name);close();}}/>)}</>,group);
  }
- return <View class="flex-row items-center" style={{height:height(),borderRadius:6,borderWidth:1,borderColor:theme()[focused()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled||p.soft&&!focused()?"surface-soft":"input-bg"]}}>
+ return <View ref={node=>group=node} class="flex-row items-center" style={{height:height(),borderRadius:6,borderWidth:1,borderColor:theme()[active()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft&&!active()?"surface-soft":"input-bg"]}}>
   <Input ref={node=>{anchor=node;if(node&&p.focus)requestAnimationFrame(()=>node.focus());}} value={p.value} accessibilityLabel={p.label} disabled={p.disabled}
    keyboardType={p.decimal?"decimal-pad":"default"} placeholder={p.placeholder} maxLength={p.limit??64} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
    onChange={event=>p.change(event.value)} onSubmit={()=>p.submit?.()} onCompositionChange={event=>layers.composition(event.composing)}
    style={{flex:1,height:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,placeholderColor:theme()["text-muted"],fontVariant:"tabular-nums"}}/>
-  {p.options&&<Button variant="icon" size={14} icon="reeflat-chevron-down" height={height()} width={p.ctx.touch?44:28} disabled={p.disabled} label={p.label} press={suggest}/>}
+  {p.options&&<Button variant="icon" size={14} icon="reeflat-chevron-down" height={height()} width={p.ctx.touch?44:28} disabledColor={theme()["text-muted"]} disabled={p.disabled} label={p.label} press={suggest}/>}
  </View>;
 }
 export function Check(p:Common&{value:boolean;change:(value:boolean)=>void}){
  return <View role="checkbox" focusable accessibilityLabel={p.label} accessibilityState={{checked:p.value}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>p.change(!p.value)}
   class="flex-row items-center" style={{minHeight:p.ctx.touch?44:22,gap:8}}>
-  <View class="items-center justify-center" style={{width:16,height:16,borderRadius:4,borderWidth:1,borderColor:p.value?theme().accent:theme()["input-border"],backgroundColor:p.value?theme().accent:theme()["input-bg"]}}>
+  <View class="items-center justify-center" style={{width:16,height:16,borderRadius:4,borderWidth:1,borderColor:p.value?theme().accent:theme()["text-muted"],backgroundColor:p.value?theme().accent:theme()["input-bg"]}}>
    {p.value&&<Icon name="reeflat-check" size={14} color={theme()["button-primary-text"]}/>}
   </View><Text style={{fontSize:14,color:theme().text}}>{p.label}</Text>
  </View>;
@@ -110,7 +114,7 @@ export function Totals(p:{values:[string,string,string?][]}){
  </View>;
 }
 export function Empty(p:{label:string;account?:boolean}){
- return <View class="items-center justify-center" style={{gap:8,paddingVertical:16}}>
+ return <View class="items-center justify-center" style={{gap:8,paddingVertical:40}}>
   <Icon name={p.account?"reeflat-account":"reeflat-inbox"} size={28} color={theme()["text-muted"]}/>
   <Text style={{fontSize:14,color:theme()["text-secondary"]}}>{p.label}</Text>
  </View>;

@@ -9,12 +9,12 @@ import {dayLabel,dayNumber,monthStart,monthWeeks,months,moveMonth,weekdays,parse
 type Format={locale:"zh"|"en";touch:boolean};
 type Grid=Format&{allowed?:(day:number)=>boolean;month:number;day:number;today:number;overview?:boolean;narrow?:boolean;select:(day:number)=>void;change:(month:number)=>void;
  marks?:(day:number)=>JSX.Element;previews?:(day:number)=>JSX.Element;add?:(day:number)=>void;empty?:(day:number)=>boolean;writeLabel?:(day:number)=>string};
-export async function anchored(origin:ViewRef,key:string,width:number,render:(close:()=>void)=>JSX.Element,anchor=origin){
+export async function anchored(origin:ViewRef,key:string,width:number|"anchor",render:(close:()=>void)=>JSX.Element,anchor=origin){
  const measured=await anchor.measure();
  if(!measured)return;
  const close=()=>{if(layers.top()?.key===key)void layers.dismiss("programmatic");};
  presentLayer({key,kind:"popover",keyboard:true,titlebar:shellTitlebar(),placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),
- content:()=><View role="dialog" style={{backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border,borderRadius:10,width:Math.min(width,windowSize().width-16),maxHeight:Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-32)}}>
+ content:()=><View role="dialog" style={{backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border,borderRadius:10,width:Math.min(width==="anchor"?measured.bounds.size.width:width,windowSize().width-16),maxHeight:Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-32)}}>
   <Scroll style={{flexShrink:1}}><View style={{padding:key==="month-jump"?8:10,gap:key==="month-jump"?2:4}}>{render(close)}</View></Scroll>
  </View>});
 }
@@ -92,7 +92,7 @@ type InputProps=Format&Limits&{soft?:boolean;value:string;label:string;change:(v
 function TemporalInput(p:InputProps,date:boolean,monthly=false){
  const accepts=(value:string)=>monthly?validMonth(value):date?allowedDate(value,p):parseTime(value)!==null;
  const raw=signal(untracked(()=>p.value)),height=()=>p.touch?44:36;
- const narrow=()=>p.allowEmpty&&!p.touch;
+ const narrow=()=>p.allowEmpty,focused=signal(false);
  let composing=false,origin:ViewRef,group:ViewRef;
  effect(()=>{const value=p.value;if(!composing&&value!==untracked(raw))raw.set(value);});
  function edit(text:string){
@@ -127,9 +127,9 @@ function TemporalInput(p:InputProps,date:boolean,monthly=false){
    </View>;
   },date?origin:group);
  }
- return <View ref={node=>group=node} class="flex-row items-center" style={{minWidth:monthly?108:narrow()?110:date?132:92,height:height(),borderRadius:6,borderWidth:1,borderColor:!accepts(raw())?theme().danger:p.soft?theme()["border-soft"]:theme().border,backgroundColor:p.soft?theme()["surface-soft"]:theme()["input-bg"]}}>
-  <Input accessibilityLabel={p.label} value={raw()} readonly={p.disabled} onChange={event=>edit(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing)edit(raw());}} style={{flex:1,height:height(),fontSize:narrow()?12.13:14,paddingLeft:narrow()?4:7,color:p.disabled?theme()["text-muted"]:theme().text}}/>
-  <Button bind={node=>origin=node} variant="icon" icon={date?"reeflat-calendar":"reeflat-chevron-down"} label={p.label} disabled={p.disabled} press={open} width={narrow()?28:height()} height={height()}/>
+ return <View ref={node=>group=node} class="flex-row items-center" style={{minWidth:monthly?108:narrow()?p.touch?114:110:date?132:92,height:height(),borderRadius:6,borderWidth:1,borderColor:!accepts(raw())?theme().danger:focused()&&!p.disabled?theme()["input-focus-border"]:p.soft?theme()["border-soft"]:theme().border,backgroundColor:p.disabled?theme()["input-disabled-bg"]:p.soft&&!focused()?theme()["surface-soft"]:theme()["input-bg"]}}>
+  <Input accessibilityLabel={p.label} value={raw()} disabled={p.disabled} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>edit(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing)edit(raw());}} style={{flex:1,height:height(),fontSize:narrow()?12.13:14,paddingLeft:narrow()?4:7,color:p.disabled?theme()["text-muted"]:theme().text}}/>
+  <View style={{opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}><Button bind={node=>origin=node} variant="icon" icon={date?"reeflat-calendar":"reeflat-chevron-down"} label={p.label} disabled={p.disabled} press={open} width={narrow()&&!p.touch?28:height()} height={height()} disabledColor={theme()["text-muted"]}/></View>
  </View>;
 }
 export function MonthInput(p:InputProps){return TemporalInput(p,true,true);}

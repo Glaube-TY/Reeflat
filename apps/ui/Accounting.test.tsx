@@ -46,6 +46,13 @@ test("CategoryChart 调色板、右缘翻转、长分类和极限金额",()=>{
  for(const [month,count] of [["2023-02",28],["2024-02",29],["2024-04",30],["2024-12",31]] as const)
   expect(trendStatistics(month,new Map(),"CNY").length).toBe(count);
 });
+test("趋势浮层在日期轴前向上翻转，顶部空间不足时夹紧",()=>{
+ const box=(y:number)=>tooltipBox({width:360,height:160},{x:341,y},["31","收入 0","支出 0"],line=>line.length*8,132);
+ expect(box(48).y).toBe(60);
+ expect(box(104).y+box(104).height).toBe(92);
+ expect(box(49).y).toBe(4);
+ expect(box(131).y+box(131).height<=132).toBe(true);
+});
 test("十一币种、小数精度、退款分流和超安全整数合计",()=>{
  expect(Object.keys(currencyScale).length).toBe(11);
  for(const code of Object.keys(currencyScale) as Currency[]){

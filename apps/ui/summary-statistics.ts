@@ -25,13 +25,14 @@ export function chartCategoryLabel(label:string,measure:Measure,limit=100){
  do{characters.pop();}while(characters.length&&measure(characters.join("")+"...")>limit);
  return characters.join("")+"...";
 }
-export function tooltipBox(size:{width:number;height:number},point:{x:number;y:number},lines:string[],measure:Measure){
+export function tooltipBox(size:{width:number;height:number},point:{x:number;y:number},lines:string[],measure:Measure,bottom=size.height-4){
  const maxTipWidth=Math.max(48,size.width-8);
  const texts=lines.map(line=>chartCategoryLabel(line,measure,maxTipWidth-24));
  const width=Math.min(maxTipWidth,Math.max(...texts.map(measure))+24),height=texts.length*20+12;
  const left=point.x+12+width>size.width-4?point.x-width-12:point.x+12;
+ const top=point.y+12+height>bottom?point.y-height-12:point.y+12;
  const clamp=(position:number,limit:number)=>Math.max(4,Math.min(position,limit-4));
- return {texts,width,height,x:clamp(left,size.width-width),y:clamp(point.y+12,size.height-height)};
+ return {texts,width,height,x:clamp(left,size.width-width),y:clamp(top,bottom+4-height)};
 }
 type ChartInput={width:number;height:number;categories:boolean;labels:readonly string[];series:readonly(readonly number[])[];measure:Measure};
 export function chartLayout({width,height,categories,labels,series,measure}:ChartInput){

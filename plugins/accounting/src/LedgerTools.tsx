@@ -35,7 +35,7 @@ export function reconciliation(ctx:Ledger,account:Account,done:()=>void){
     [[t("ledgerBalance"),decimal(ledger()!.minor,currency)],[t("difference"),decimal(difference()!,currency)]]}/>}
    {error()&&<Text role="status" style={secondary()}>{t("unableToCalculateTheBalance")}</Text>}
    <Footer>
-    {statement&&<Action ctx={ctx} label={t("undoReconciliation")} disabled={locked()} press={()=>confirm(ctx,t("undoTheReconciliationToEditEntriesInThis"),()=>submit(true))}/>}
+    {statement&&<Action ctx={ctx} label={t("undoReconciliation")} disabled={locked()} press={()=>confirm(ctx,t("undoTheReconciliationToEditEntriesInThis"),"primary",()=>submit(true))}/>}
     <Action ctx={ctx} primary label={t("reconcile")} disabled={locked()||difference()!==0n} press={()=>submit()}/>
    </Footer>
   </>;
@@ -60,7 +60,7 @@ function billForm(ctx:Ledger,row?:DueBill){
     accountId:accountId(),...(kind()==="transfer"?{targetId:targetId()}:{category:category().trim()})},{field:"scheduleId",id}))close();
   }
   function remove(){
-   if(row&&!row.hasHistory)confirm(ctx,t("removeThisRecurringBill"),async()=>{
+   if(row&&!row.hasHistory)confirm(ctx,t("removeThisRecurringBill"),"danger",async()=>{
     if(await writes.submit("save-schedule",{scheduleId:row.scheduleId,...version(row),remove:true}))close();
    });
   }
@@ -98,7 +98,7 @@ export function Bills(p:{ctx:Ledger}){
  function record(bill:DueBill){
   const {nextDay,scheduleId}=bill;
   if(!nextDay||nextDay>today||writes.locked())return;
-  confirm(ctx,bill.name+" · "+nextDay+" · "+decimal(bill.amountMinor,bill.currency)+" "+bill.currency,()=>
+  confirm(ctx,bill.name+" · "+nextDay+" · "+decimal(bill.amountMinor,bill.currency)+" "+bill.currency,"primary",()=>
    writes.submit("post-schedule",{scheduleId,...version(bill),day:nextDay,postingDay:today},
     {field:"entryId",id:writes.identity("",scheduleId+":"+nextDay)}),t("postBill"));
  }
@@ -121,7 +121,7 @@ function budgetForm(ctx:Ledger,month:string,row?:Budget){
    if(await writes.submit("save-budget",{...version(row),month,currency:currency(),amountMinor:minor(),...(category().trim()?{category:category().trim()}:{})},{field:"budgetId",id}))close();
   }
   function remove(){
-   if(row)confirm(ctx,t("removeThisBudget"),async()=>{
+   if(row)confirm(ctx,t("removeThisBudget"),"danger",async()=>{
     if(await writes.submit("save-budget",{budgetId:row.budgetId,...version(row),remove:true}))close();
    });
   }
