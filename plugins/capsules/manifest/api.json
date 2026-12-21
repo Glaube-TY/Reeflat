@@ -1,0 +1,468 @@
+{
+  "operations": [
+    {
+      "key": "open-source-capsule",
+      "domainOperationKey": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "capture",
+      "agent": {"safety":"routine","outcome":"capture-outcome","allocate":["capsuleId","materialId"]},
+      "domainOperationKey": "write",
+      "description": "保存一条原始素材与其摘要。source 必填，使用 1–80 个字符的单行文字注明录入渠道，例如浏览器剪藏或研究助手。sourceUrl 单独填写原网页地址。使用原 requestId 核对提交。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {"type": "string"},
+          "capsuleId": {"type": "string"},
+          "materialId": {"type": "string"},
+          "body": {"type": "string"},
+          "source": {"type": "string"},
+          "sourceUrl": {"type": "string"},
+          "sourceTitle": {"type": "string"},
+          "assetIds": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "required": [
+          "requestId",
+          "capsuleId",
+          "materialId",
+          "body",
+          "source",
+          "sourceUrl",
+          "assetIds"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "capture-outcome",
+      "domainOperationKey": "write",
+      "description": "查询原收录请求的提交结果。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {"type": "string"},
+          "capsuleId": {"type": "string"}
+        },
+        "required": [
+          "requestId",
+          "capsuleId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "list",
+      "domainOperationKey": "read",
+      "description": "按归档状态分页读取素材摘要。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "archived": {"type": "boolean"},
+          "cursor": {"type": "string"}
+        },
+        "required": [
+          "archived"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "recent",
+      "domainOperationKey": "read",
+      "description": "按收录时间倒序返回最近三条素材摘要，含已归档素材。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "capsuleId": {"type": "string"},
+            "preview": {"type": "string"},
+            "createdAt": {"type": "string"}
+          },
+          "required": ["capsuleId", "preview", "createdAt"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "key": "read",
+      "domainOperationKey": "read",
+      "description": "按身份读取原始素材与附件。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "capsuleId": {"type": "string"}
+        },
+        "required": [
+          "capsuleId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-link",
+      "domainOperationKey": "read",
+      "description": "从当前交互视图打开原网页。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "uri": {"type": "string"}
+        },
+        "required": [
+          "uri"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "open-note",
+      "domainOperationKey": "write",
+      "description": "在已放置的笔记组件中定位胶囊归档关联的文档。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "capsuleId": {"type": "string"}
+        },
+        "required": [
+          "capsuleId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "note-targets",
+      "domainOperationKey": "read",
+      "description": "通过笔记的公开接口查找文档或归档目录。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string"},
+          "cursor": {"type": "string"},
+          "continuation": {"type": "string"}
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "note-target",
+      "domainOperationKey": "read",
+      "description": "读取目标笔记的当前版本身份，用于确认追加。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fileId": {"type": "string"}
+        },
+        "required": [
+          "fileId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "archive",
+      "agent": {"safety":"high-impact","outcome":"archive-outcome","allocate":["reviewId"]},
+      "domainOperationKey": "write",
+      "description": "归档选中素材。mode=only 时仅归档，title 和 body 可为空。mode=new 时提供 title 和 body。mode=append 时提供 body、目标笔记的 fileId、revision 和 versionId。写入笔记成功后归档。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reviewId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "previousReviewId": {"type": "string"},
+          "mode": {"type": "string", "enum": ["only", "new", "append"]},
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "capsuleId": {"type": "string"},
+                "revision": {"type": "integer", "minimum": 1}
+              },
+              "required": [
+                "capsuleId",
+                "revision"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "title": {"type": "string"},
+          "body": {"type": "string"},
+          "parentId": {"type": "string"},
+          "fileId": {"type": "string"},
+          "revision": {"type": "integer", "minimum": 1},
+          "versionId": {"type": "string"}
+        },
+        "required": [
+          "reviewId",
+          "mode",
+          "items",
+          "title",
+          "body"
+        ],
+        "additionalProperties": false,
+        "oneOf": [
+          {"properties": {"mode": {"type": "string", "enum": ["only"]}}},
+          {"properties": {"mode": {"type": "string", "enum": ["new"]}, "title": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}}},
+          {
+            "properties": {
+              "mode": {"type": "string", "enum": ["append"]},
+              "body": {"type": "string", "minLength": 1},
+              "fileId": {"type": "string", "minLength": 1},
+              "revision": {"type": "integer", "minimum": 1},
+              "versionId": {"type": "string", "minLength": 1}
+            },
+            "required": ["fileId", "revision", "versionId"]
+          }
+        ]
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "archive-outcome",
+      "domainOperationKey": "read",
+      "description": "Check the original archive request and confirm whether the capsules were archived.",
+      "inputSchema": {"type":"object","properties":{"reviewId":{"type":"string"},"requestId":{"type":"string"}},"required":["reviewId","requestId"],"additionalProperties":false},
+      "outputSchema": {}
+    },
+    {
+      "key": "review",
+      "domainOperationKey": "read",
+      "description": "读取已提交的整理稿和当前归档状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reviewId": {"type": "string"}
+        },
+        "required": [
+          "reviewId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "review-reconcile",
+      "agent": {"safety":"high-impact","useResult":true},
+      "domainOperationKey": "write",
+      "description": "核对指定整理稿的原笔记请求并补齐已确认的归档。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reviewId": {"type": "string"}
+        },
+        "required": [
+          "reviewId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-begin",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "导入或按 SHA-256 复用资源。单文件 1 MiB；图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "metadataRequestId": {"type": "string"},
+          "hash": {"type": "string"},
+          "name": {"type": "string"},
+          "extension": {"type": "string"},
+          "totalBytes": {"type": "integer"},
+          "width": {"type": "integer"},
+          "height": {"type": "integer"},
+          "metadataId": {"type": "string"}
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "metadataRequestId",
+          "hash",
+          "name",
+          "extension",
+          "totalBytes",
+          "metadataId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-append",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "追加最多 8192 解码字节。使用 asset-begin/state 返回的原 requestId、revision、receivedBytes；不确定时先检查原状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "revision": {"type": "integer"},
+          "offset": {"type": "integer"},
+          "contentBase64": {"type": "string"},
+          "hash": {"type": "string"}
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "offset",
+          "contentBase64",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-state",
+      "agent": {"safety":"routine","useResult":true,"staging":true},
+      "domainOperationKey": "write",
+      "description": "核对资源原上传/提交状态，不重新发送不确定写入。assetId 必填，requestId 可用于额外核对。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "hash": {"type": "string"}
+        },
+        "required": [
+          "assetId",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-commit",
+      "agent": {"safety":"routine","useResult":true},
+      "domainOperationKey": "write",
+      "description": "核对完整摘要、图片类型和原上传 revision 后提交，并发布可迁移的共享资源文件。未知结果继续核对原请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {"type": "string"},
+          "requestId": {"type": "string"},
+          "revision": {"type": "integer"},
+          "hash": {"type": "string"}
+        },
+        "required": [
+          "assetId",
+          "requestId",
+          "revision",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "asset-read",
+      "domainOperationKey": "read",
+      "description": "按原 revision 读取已授权资源，返回最多 8192 解码字节；继续使用 nextOffset。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assetId": {"type": "string"},
+          "revision": {"type": "integer"},
+          "offset": {"type": "integer"}
+        },
+        "required": [
+          "assetId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "capsules",
+      "operations": [
+        "capture",
+        "capture-outcome",
+        "list",
+        "recent",
+        "read",
+        "note-targets",
+        "note-target",
+        "archive",
+        "archive-outcome",
+        "review",
+        "review-reconcile",
+        "asset-begin",
+        "asset-append",
+        "asset-state",
+        "asset-commit",
+        "asset-read"
+      ],
+      "transports": [
+        "http",
+        "cli",
+        "mcp"
+      ]
+    }
+  ],
+  "apiDependencies": [
+    {
+      "provider": "notes",
+      "apiContractKey": "notes",
+      "operationKey": "read",
+      "required": false
+    },
+    {
+      "provider": "notes",
+      "apiContractKey": "notes",
+      "operationKey": "write",
+      "required": false
+    }
+  ]
+}

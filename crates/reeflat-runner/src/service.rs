@@ -264,6 +264,10 @@ impl Service {
         let service = match key {
             "notes" => &NOTES,
             "tasks" => &TASKS,
+            "accounting" => &ACCOUNTING,
+            "calendar" => &CALENDAR,
+            "capsules" => &CAPSULES,
+            "journal" => &JOURNAL,
             _ => return Err(Failure::Source),
         };
         Self::load(declaration, source, Some(service))

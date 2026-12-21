@@ -1,8 +1,9 @@
+import {referenceTitle} from './reference-title.ts';
 import {structureParser} from './structure.ts';
 import type {ImageSpan} from './image-format.ts';
 import type {WikiSpan} from './wikilinks.ts';
 export type MarkdownReference={kind:'asset';id:string;href:string;from:number;to:number}|{kind:'note';href:string;from:number;to:number};
-export const referenceTitle=(value:string)=>/^rf-(asset):([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.exec(value);
+export {referenceTitle};
 export const escapeCaption=(value:string)=>value.replace(/[\\[\]]/g,'\\$&').replace(/[\r\n]/g,' ');
 export const referenceMarkdown=(id:string,label:string,href:string,image=false)=>(image?'!':'')+'['+escapeCaption(label)+']('+href+' "rf-asset:'+id+'")';
 export function relativeReference(from:string,to:string):string{

@@ -1392,6 +1392,9 @@ fn parallel_windows() -> Result<()> {
 #[test]
 fn workbench_replication() -> Result<()> {
     use crate::workspace::catalog::{Host, Options, builtin_packages};
+    let _fixtures = crate::workspace::tests::SERVICE_FIXTURES
+        .each_ref()
+        .map(|slot| slot.lock().unwrap_or_else(|error| error.into_inner()));
     let (dir, proof, root) = create()?;
     let a = Arc::new(root);
     let g = a.generation();

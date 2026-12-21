@@ -86,6 +86,7 @@ fn actor(b: &Arc<Binding>) -> Caller {
 }
 #[test]
 fn r9_dialog_directory_transport_and_recovery() -> Result<()> {
+    let _fixture = services::service_fixture();
     let (parent, _proof, root) = super::super::tests::create()?;
     let root = Arc::new(root);
     let settings = parent.path().join("settings");
@@ -334,6 +335,7 @@ reeflat.registerOperation('complete', async prepared => reeflat.commitFileWrite(
 
 #[test]
 fn independent_services_and_revocation() -> Result<()> {
+    let _fixture = services::service_fixture();
     let (parent, _proof, root) = super::super::tests::create()?;
     let settings = parent.path().join("settings");
     std::fs::create_dir(&settings)?;
@@ -1178,6 +1180,7 @@ fn native_directory_matches_controls() -> Result<()> {
 
 #[test]
 fn mobile_workbench_search() -> Result<()> {
+    let _fixture = services::service_fixture();
     let (parent, _proof, root) = super::super::tests::create()?;
     let settings = parent.path().join("installation");
     std::fs::create_dir(&settings)?;
@@ -1260,6 +1263,7 @@ reeflat.registerOperation('read',async input=>{
 }
 #[test]
 fn desktop_workbench() -> Result<()> {
+    let _fixture = services::service_fixture();
     let (parent, _proof, root) = super::super::tests::create()?;
     let settings = parent.path().join("installation");
     std::fs::create_dir(&settings)?;
@@ -1342,7 +1346,15 @@ fn desktop_workbench() -> Result<()> {
             .iter()
             .map(|item| string(item, "key"))
             .collect::<Vec<_>>(),
-        ["notes", "tasks", "welcome"]
+        [
+            "accounting",
+            "calendar",
+            "capsules",
+            "journal",
+            "notes",
+            "tasks",
+            "welcome"
+        ]
     );
     assert_eq!(
         array(
@@ -1350,7 +1362,7 @@ fn desktop_workbench() -> Result<()> {
             "builtins"
         )
         .len(),
-        4
+        8
     );
     let view = call(
         &api,

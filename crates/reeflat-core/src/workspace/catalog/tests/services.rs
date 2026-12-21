@@ -1,18 +1,39 @@
 use super::*;
+mod contracts;
+
+pub(in crate::workspace::catalog) fn service_fixture() -> std::sync::MutexGuard<'static, ()> {
+    use crate::workspace::tests::SERVICE_FIXTURES;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    SERVICE_FIXTURES[NEXT.fetch_add(1, Ordering::Relaxed) as usize % SERVICE_FIXTURES.len()]
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 pub(in crate::workspace::catalog) fn with_services(
     test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
 ) -> Result<()> {
     with_platform(None, test)
 }
+fn desktop_view(host: &Host, api: &Broker, key: &str) -> Result<Value> {
+    let state = call(api, "platform.workspaces.read", json!({}));
+    let workspace = &state["workspaces"][0]["id"];
+    let panel = id()?;
+    call(
+        api,
+        "platform.workspaces.change",
+        json!({"context":host.context(),"requestId":id()?,"action":"createPanel","workspaceId":workspace,"panelId":panel,"moduleKey":key,"viewKey":"main","state":state["state"]}),
+    );
+    Ok(call(
+        api,
+        "platform.views.open",
+        json!({"mount":"desktop","key":key,"workspaceId":workspace,"panelId":panel,"viewKey":"main","dialogs":true}),
+    ))
+}
 fn with_platform(
     platform: Option<Arc<dyn Platform>>,
     test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
 ) -> Result<()> {
-    static SERVICE_FIXTURES: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
-    let _fixture = SERVICE_FIXTURES[0]
-        .try_lock()
-        .unwrap_or_else(|_| SERVICE_FIXTURES[1].lock().unwrap());
+    let _fixture = service_fixture();
     let (parent, _proof, root) = super::super::super::tests::create()?;
     let settings = parent.path().join("installation");
     std::fs::create_dir(&settings)?;
@@ -35,7 +56,12 @@ fn with_platform(
             .into(),
             capabilities: platform
                 .iter()
-                .map(|_| "system.files.open".to_owned())
+                .flat_map(|_| {
+                    [
+                        "system.files.open".to_owned(),
+                        "system.links.open".to_owned(),
+                    ]
+                })
                 .collect(),
             platform,
             force_safe: false,
@@ -51,19 +77,7 @@ fn with_platform(
         )
     };
     let notes = if host.options.platform.is_some() {
-        let state = call(&api, "platform.workspaces.read", json!({}));
-        let workspace = &state["workspaces"][0]["id"];
-        let panel = id()?;
-        call(
-            &api,
-            "platform.workspaces.change",
-            json!({"context":host.context(),"requestId":id()?,"action":"createPanel","workspaceId":workspace,"panelId":panel,"moduleKey":"notes","viewKey":"main","state":state["state"]}),
-        );
-        call(
-            &api,
-            "platform.views.open",
-            json!({"mount":"desktop","key":"notes","workspaceId":workspace,"panelId":panel,"viewKey":"main","dialogs":true}),
-        )
+        desktop_view(&host, &api, "notes")?
     } else {
         open("notes")
     };
@@ -256,6 +270,7 @@ fn builtin_service_round_trip() -> Result<()> {
 
 #[test]
 fn installed_services_reopen() -> Result<()> {
+    let _fixture = service_fixture();
     let (parent, proof, root) = super::super::super::tests::create()?;
     let generation = root.generation();
     let settings = parent.path().join("installation");
@@ -270,7 +285,9 @@ fn installed_services_reopen() -> Result<()> {
         platform: None,
         force_safe: false,
     };
-    let first = Host::new(Arc::new(root), options(), builtin_packages()?)?;
+    let mut initial = builtin_packages()?;
+    initial.retain(|p| !contracts::PLUGINS.contains(&p.key()));
+    let first = Host::new(Arc::new(root), options(), initial)?;
     let notes = first.previous("notes").unwrap();
     let tasks = first.previous("tasks").unwrap();
     let waiting = {
@@ -341,7 +358,10 @@ fn installed_services_reopen() -> Result<()> {
         draft.raw_values.as_ref().unwrap().get(),
         r#"{"title":"shore"}"#
     );
-    for key in ["notes", "tasks", "welcome"] {
+    for key in ["notes", "tasks", "welcome"]
+        .into_iter()
+        .chain(contracts::PLUGINS)
+    {
         assert!(reopened.binding(key)?.current());
     }
     reopened.close();
@@ -465,13 +485,18 @@ fn documents_and_references() -> Result<()> {
             note("outcome", json!({"requestId":request}))?["status"],
             "committed"
         );
-        assert_eq!(
-            note(
-                "search",
-                json!({"query":"中文检索","locale":"zh","limit":5})
-            )?["items"][0]["id"],
-            file
-        );
+        let mut query = json!({"query":"中文检索","locale":"zh","limit":5});
+        let mut page = note("search", query.clone())?;
+        for _ in 0..24 {
+            if page["preparing"] != true || !array(&page, "items").is_empty() {
+                break;
+            }
+            let cursor = page["nextCursor"].as_str().unwrap();
+            assert_ne!(query["cursor"], cursor);
+            query["cursor"] = json!(cursor);
+            page = note("search", query.clone())?;
+        }
+        assert_eq!(page["items"][0]["id"], file);
         let target = id()?;
         let relation = id()?;
         let source = json!({"provider":"notes","sourceKey":"note","entityId":file});
@@ -561,7 +586,7 @@ fn first_rename_without_device_reference_history() -> Result<()> {
 struct AttachmentViewer(AtomicU64);
 impl Platform for AttachmentViewer {
     fn supports(&self, operation: &str) -> bool {
-        operation == "system.files.open"
+        matches!(operation, "system.files.open" | "system.links.open")
     }
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         Err(DENIED)
@@ -576,7 +601,10 @@ impl Platform for AttachmentViewer {
             _ => Err(UNKNOWN),
         }
     }
-    fn dispatch(&self, _: &str, _: &str, _: &Value) -> Result<Value> {
+    fn dispatch(&self, _: &str, operation: &str, _: &Value) -> Result<Value> {
+        if operation == "system.links.open" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
         Err(DENIED)
     }
 }

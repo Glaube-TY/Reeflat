@@ -38,7 +38,7 @@ pub fn builtin_packages() -> Result<Vec<Package>> {
         ),
     ];
     macro_rules! service {
-        ($key:literal, $service:expr) => {
+        ($key:literal, $service:expr $(, $notice:literal)?) => {
             bundle(
                 serde_json::from_str($service.manifest)?,
                 &[
@@ -51,14 +51,10 @@ pub fn builtin_packages() -> Result<Vec<Package>> {
                             "/assets/app-icon.webp"
                         )),
                     ),
-                    (
-                        "THIRD_PARTY_NOTICES.txt",
-                        include_bytes!(concat!(
-                            "../../../../../plugins/",
-                            $key,
-                            "/THIRD_PARTY_NOTICES.txt"
-                        )),
-                    ),
+                    $((
+                        $notice,
+                        include_bytes!(concat!("../../../../../plugins/", $key, "/", $notice)),
+                    ),)?
                     (
                         "i18n/zh.json",
                         include_bytes!(concat!("../../../../../plugins/", $key, "/i18n/zh.json")),
@@ -74,18 +70,27 @@ pub fn builtin_packages() -> Result<Vec<Package>> {
     Ok(vec![
         bundle(theme, resources)?,
         bundle(welcome, files)?,
-        service!("notes", reeflat_runner::NOTES),
-        service!("tasks", reeflat_runner::TASKS),
+        service!("notes", reeflat_runner::NOTES, "THIRD_PARTY_NOTICES.txt"),
+        service!("tasks", reeflat_runner::TASKS, "THIRD_PARTY_NOTICES.txt"),
+        service!("accounting", reeflat_runner::ACCOUNTING),
+        service!("calendar", reeflat_runner::CALENDAR),
+        service!("capsules", reeflat_runner::CAPSULES),
+        service!("journal", reeflat_runner::JOURNAL),
     ])
 }
 
 #[test]
 fn admitted_packages() {
-    let packages = builtin_packages().unwrap();
+    let _fixture = super::tests::services::service_fixture();
+    let mut packages = builtin_packages().unwrap();
     for package in &packages {
         compatible(&package.manifest).unwrap();
     }
-    for bundle in &packages[2..] {
+    for bundle in &mut packages[2..] {
+        assert!(bundle.service(true).unwrap().is_some());
+        assert!(bundle.service(false).unwrap().is_some());
+        bundle.files.get_mut("main.js").unwrap().push(b'\n');
+        assert!(matches!(bundle.service(true), Err(UNAVAILABLE)));
         assert!(bundle.service(false).unwrap().is_some());
     }
     assert_eq!(packages[1].manifest["views"][0]["maxInstances"], 1);

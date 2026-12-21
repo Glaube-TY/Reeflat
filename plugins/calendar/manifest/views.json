@@ -1,0 +1,26 @@
+{
+  "views": [
+    {
+      "key": "main",
+      "kind": "component",
+      "role": "primary",
+      "hosts": ["desktopCanvas", "mobilePage"],
+      "iconKey": "reeflat-calendar",
+      "title": {
+        "en": "Calendar",
+        "zh": "日历"
+      },
+      "preferredWidth": 0.82,
+      "preferredHeight": 0.86,
+      "maxInstances": 1,
+      "operations": [
+        "events",
+        "open-event",
+        "confirm-delete",
+        "sources",
+        "source-items"
+      ]
+    }
+  ],
+  "defaultViewKey": "main"
+}

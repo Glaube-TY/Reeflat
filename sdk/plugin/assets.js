@@ -1,5 +1,5 @@
 import {openFile,fileOpenOutcome,rejectOperation,beginFileWrite,appendFileWrite,fileWriteState,readFileWriteChunk,commitFileWrite,readFileChunk,readTextFile,writeTextFile,materializeFile,listFiles,loadData} from '@reeflat/plugin';
-import {referenceTitle} from '../../packages/markdown/src/references.ts';
+import {referenceTitle} from '../../packages/markdown/src/reference-title.ts';
 export function createAssetService(metadataMime){
 const maximum=1048576,imageMimes={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
 const assetMetadataPath=hash=>'metadata/assets/'+hash.slice(0,2)+'/'+hash+'.json';

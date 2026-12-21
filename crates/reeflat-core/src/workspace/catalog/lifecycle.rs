@@ -548,6 +548,30 @@ impl Host {
         self.refresh();
         Ok(())
     }
+    fn can_resume_builtin(&self, key: &str, record: &Value) -> bool {
+        if record["source"] != "bundled"
+            || record["installed"] != true
+            || record["enabled"] != false
+            || record["descriptor"]["key"] != key
+            || self.hub.lock().unwrap().issues.contains_key(key)
+        {
+            return false;
+        }
+        let Ok(package) = self.package(record) else {
+            return false;
+        };
+        {
+            let safety = self.safety.lock().unwrap();
+            let suspect = safety.suspect();
+            if suspect["key"] == key && suspect["digest"] == package.digest {
+                return false;
+            }
+        }
+        compatible(&package.manifest).is_ok()
+            && self
+                .environment(EnvironmentSupport::decode(&package.manifest["environments"]).as_ref())
+            && self.providers(&package).is_ok()
+    }
     fn list(&self, v: &Value) -> Result<Value> {
         require(
             shape(v, "", "kind limit cursor")
@@ -587,11 +611,13 @@ impl Host {
                 continue;
             }
             let active = self.binding(&k).is_ok();
+            let bundled = r["source"] == "bundled";
+            let available = active || self.can_resume_builtin(&k, &r);
             let mut views = array(m, "views").to_vec();
             for view in &mut views {
                 view["available"] = json!(active)
             }
-            let mut item = json!({"key":k,"kind":kind,"context":self.context,"installationId":r["installationId"],"revision":r["revision"],"format":1,"name":m["name"],"version":m["version"],"minAppVersion":m["minAppVersion"],"storedDataSchemaVersion":number(m,"dataSchemaVersion"),"installed":r["installed"],"enabled":r["enabled"],"bundled":r["source"]=="bundled","trustedBuiltin":r["source"]=="bundled","registered":active,"available":active,"views":views,"appearance":m["appearance"],"maxInstances":m["maxInstances"],"configurable":!array(m,"configuration").is_empty()});
+            let mut item = json!({"key":k,"kind":kind,"context":self.context,"installationId":r["installationId"],"revision":r["revision"],"format":1,"name":m["name"],"version":m["version"],"minAppVersion":m["minAppVersion"],"storedDataSchemaVersion":number(m,"dataSchemaVersion"),"installed":r["installed"],"enabled":r["enabled"],"bundled":bundled,"trustedBuiltin":bundled && available,"registered":active,"available":available,"views":views,"appearance":m["appearance"],"maxInstances":m["maxInstances"],"configurable":(!bundled || active) && !array(m,"configuration").is_empty()});
             if active && m.get("searchSources").is_some() {
                 let binding = self.binding(&k)?;
                 let mut sources = vec![];

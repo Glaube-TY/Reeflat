@@ -1,5 +1,6 @@
 use super::*;
 use reeflat_contract::broker::{Context, UpdateGate as Admission};
+pub(super) static SERVICE_FIXTURES: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 #[derive(Default)]
 pub(super) struct Proof(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
 impl SecretProtector for Proof {

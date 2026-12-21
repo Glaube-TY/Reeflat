@@ -639,6 +639,20 @@ impl Host {
         )
     }
 }
+#[cfg(test)]
+pub(super) fn test_click(host: &Host, job: &Value, elapsed: u64, account: &str) -> Result<Value> {
+    let token = id()?;
+    host.reminders.lock().unwrap().clicks.insert(
+        token.clone(),
+        (
+            Instant::now() - Duration::from_secs(elapsed),
+            string(job, "jobId").into(),
+            string(job, "state").into(),
+            account.into(),
+        ),
+    );
+    Ok(json!({"token":token}))
+}
 #[test]
 fn alarm_window_and_slot_limits() {
     let cases = [15001, 29999, 30000]
@@ -712,19 +726,7 @@ mod tests {
                 route,
                 json!({"jobId":job["jobId"],"moduleKey":"tasks","viewKey":"main","detail":{"operationKey":"open-task","entityId":target}})
             );
-            let ticket = |elapsed: u64, account: &str| -> Result<Value> {
-                let token = id()?;
-                host.reminders.lock().unwrap().clicks.insert(
-                    token.clone(),
-                    (
-                        Instant::now() - Duration::from_secs(elapsed),
-                        string(job, "jobId").into(),
-                        string(job, "state").into(),
-                        account.into(),
-                    ),
-                );
-                Ok(json!({"token":token}))
-            };
+            let ticket = |elapsed, account: &str| test_click(host, job, elapsed, account);
             assert_eq!(open(ticket(601, &owner)?), Err(MISSING));
             assert_eq!(open(ticket(0, &id()?)?), Err(MISSING));
             let current = ticket(0, &owner)?;

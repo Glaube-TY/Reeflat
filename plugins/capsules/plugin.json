@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "minAppVersion": "0.0.1",
+  "dataSchemaVersion": 1,
+  "requiredFeatures": ["sparse-records@1"],
+  "key": "capsules",
+  "appIcon": "assets/app-icon.webp",
+  "name": {
+    "zh": "灵感胶囊",
+    "en": "Inspiration Capsule"
+  },
+  "description": {
+    "zh": "收录灵感与剪藏，确认后归档或写入笔记。",
+    "en": "Collect ideas and clippings, then file them or turn them into notes."
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "dependencies": []
+}

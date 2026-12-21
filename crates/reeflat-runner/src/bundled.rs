@@ -18,6 +18,10 @@ macro_rules! builtin {
 }
 pub static NOTES: Builtin = builtin!("notes");
 pub static TASKS: Builtin = builtin!("tasks");
+pub static ACCOUNTING: Builtin = builtin!("accounting");
+pub static CALENDAR: Builtin = builtin!("calendar");
+pub static CAPSULES: Builtin = builtin!("capsules");
+pub static JOURNAL: Builtin = builtin!("journal");
 
 impl Builtin {
     pub(super) fn decode(&self, source: &str) -> Result<Vec<u8>, Failure> {
@@ -46,7 +50,17 @@ impl Builtin {
 
 #[test]
 fn fixed_images_match_only_their_own_sources_and_runtime() {
-    for service in [&NOTES, &TASKS] {
+    let services = [&NOTES, &TASKS, &ACCOUNTING, &CALENDAR, &CAPSULES, &JOURNAL];
+    for service in services {
+        for other in services {
+            if !std::ptr::eq(service, other) {
+                assert_eq!(service.decode(other.source), Err(Failure::Source));
+                assert_eq!(
+                    service.verify(service.source, other.image),
+                    Err(Failure::Source)
+                );
+            }
+        }
         assert!(service.decode(service.source).is_ok());
         assert_eq!(service.decode("true"), Err(Failure::Source));
         for index in [0, 32] {

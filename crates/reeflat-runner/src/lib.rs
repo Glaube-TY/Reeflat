@@ -1,6 +1,6 @@
 mod bundled;
 mod service;
-pub use bundled::{NOTES, TASKS};
+pub use bundled::{ACCOUNTING, CALENDAR, CAPSULES, JOURNAL, NOTES, TASKS};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 pub use service::{Rejection, Reply, Service};

@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "minAppVersion": "0.0.1",
+  "dataSchemaVersion": 1,
+  "requiredFeatures": ["sparse-records@1"],
+  "key": "calendar",
+  "appIcon": "assets/app-icon.webp",
+  "name": {
+    "en": "Calendar",
+    "zh": "日历"
+  },
+  "description": {
+    "en": "Browse days, weeks, months and years with events from enabled calendar sources.",
+    "zh": "按日、周、月、年查看本地日程和已启用的日历来源。"
+  },
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "dependencies": []
+}

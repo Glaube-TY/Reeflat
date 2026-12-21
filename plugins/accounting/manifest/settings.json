@@ -1,0 +1,13 @@
+{
+  "configuration": [
+    {
+      "key": "calendar_summary",
+      "kind": "toggle",
+      "label": {
+        "zh": "在日历显示每日记账笔数",
+        "en": "Show daily entry counts in Calendar"
+      },
+      "initial": false
+    }
+  ]
+}

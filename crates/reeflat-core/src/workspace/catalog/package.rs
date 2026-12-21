@@ -230,7 +230,12 @@ impl Package {
         let spec = json!({"operations":names,"views":keys("views"),"intervals":keys("intervals"),"entitySources":keys("entitySources"),"configuration":!keys("configuration").is_empty()});
         let source = std::str::from_utf8(&self.files[string(&self.manifest, "entry")])
             .map_err(|_| PACKAGE)?;
-        if builtin && matches!(self.key(), "notes" | "tasks") {
+        if builtin
+            && matches!(
+                self.key(),
+                "notes" | "tasks" | "accounting" | "calendar" | "capsules" | "journal"
+            )
+        {
             reeflat_runner::Service::bundled(&spec, self.key(), source)
         } else {
             reeflat_runner::Service::new(&spec, source)
