@@ -44,14 +44,14 @@ export function MoodDot(p:{mood:Mood|null;size?:number}){
 export function MoodButton(p:{value:Mood|null;label:string;count?:number;active:boolean;touch:boolean;disabled?:boolean;menu?:boolean;change:()=>void}){
  const color=()=>p.value?moodColor(p.value):theme().accent;
  return <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={p.label} accessibilityState={{selected:p.active}} disabled={p.disabled} onPress={p.change}
-  class="flex-row items-center" style={{height:p.touch?44:p.menu?36:28,paddingHorizontal:p.menu?10:p.touch?6:8,gap:4,borderRadius:p.menu?6:16,backgroundColor:p.active?blend(color(),theme().surface,.11):"transparent"}}
+  class="flex-row items-center" style={{width:p.menu?"100%":undefined,height:p.touch?44:p.menu?36:28,paddingHorizontal:p.menu?10:p.touch?6:8,gap:4,borderRadius:p.menu?6:16,backgroundColor:p.active?p.menu?theme()["accent-soft"]:blend(color(),theme().surface,.11):"transparent"}}
   hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
-  {p.value&&<MoodDot mood={p.value}/>}<Text style={{fontSize:p.menu?14:13,color:p.active?blend(color(),theme().text,.74):theme().text}}>{p.label}</Text>
+  {p.value&&<MoodDot mood={p.value}/>}<Text style={{fontSize:p.menu?14:13,color:p.active?p.menu?theme().accent:blend(color(),theme().text,.74):theme()["text-secondary"]}}>{p.label}</Text>
   {!!p.count&&<Text style={{fontWeight:500,fontSize:13,color:theme()["text-secondary"]}}>{p.count}</Text>}
  </View>;
 }
 export function MoodPicker(p:{value:Mood|null;t:Translate;touch:boolean;filter?:boolean;disabled?:boolean;change:(value:Mood|null)=>void}){
- return <View style={{flexDirection:p.filter?"column":"row",flexWrap:"wrap",gap:p.filter?4:2}}>
+ return <View style={{flexDirection:p.filter?"column":"row",flexWrap:p.filter?"nowrap":"wrap",gap:p.filter?4:2}}>
   {p.filter&&<MoodButton menu value={null} label={p.t("journal.allMoods")} active={!p.value} touch={p.touch} change={()=>p.change(null)}/>}
   {moodOptions.map(mood=><MoodButton value={mood} label={moodLabel(mood,p.t)} active={p.value===mood} touch={p.touch} menu={p.filter} disabled={p.disabled} change={()=>p.change(p.value===mood?null:mood)}/>)}
  </View>;

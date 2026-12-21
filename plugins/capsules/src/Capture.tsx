@@ -19,7 +19,7 @@ export function captureSource(text:string,url:string){
  return {body:isSourceUrl(sourceUrl)&&text.trim()===sourceUrl?"":text,sourceUrl};
 }
 export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSaved:()=>void){
- const {client,t}=ctx,body=signal(""),url=signal(""),focused=signal(false),showUrl=signal(false),files=signal<Attachment[]>([]);
+ const {client,t}=ctx,body=signal(""),url=signal(""),focused=signal(false),urlFocused=signal(false),showUrl=signal(false),files=signal<Attachment[]>([]);
  const busy=signal(false),attempt=signal<CaptureInput|null>(null),composing=signal(false),error=signal("");
  const source=()=>captureSource(body(),url()),hasInput=()=>!!(body().trim()||url().trim()||files().length);
  const valid=()=>fitsBody(body())&&(!source().sourceUrl||isSourceUrl(source().sourceUrl));
@@ -75,7 +75,7 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
   finally{busy.set(false);}
  }
  function render(){
-  return <View style={{...card(),width:"100%",gap:4,paddingHorizontal:8,paddingVertical:4,borderColor:focused()?theme()["input-focus-border"]:theme()["border-soft"]}}
+  return <View style={{...card(),width:"100%",gap:4,paddingHorizontal:8,paddingVertical:4,borderColor:focused()||urlFocused()?theme().accent:theme()["border-soft"]}}
    captureKeys={composing()?[]:["mod+Enter"]} onKeyDown={event=>{if(event.key==="Enter"&&!event.repeat&&!event.isComposing&&(event.modifiers.control||event.modifiers.platform))void save();}}
    onFileDrop={event=>{
     const list=event.files.flatMap(item=>item.status==="read"&&item.file&&(!item.size||item.size===item.file.size)?[item.file]:[]);
@@ -92,7 +92,7 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
     }}
     style={{color:theme().text,placeholderColor:theme()["text-secondary"],padding:4,width:"100%",height:expanded()?72:size(),fontSize:14}}/>
    {expanded()&&<>
-    {showUrl()&&<Input value={url()} readonly={disabled()} accessibilityLabel={t("sourceUrl")} placeholder={t("sourceUrl")} onChange={e=>{url.set(e.value);error.set("");}} onCompositionChange={e=>composing.set(e.composing)} style={field(size())}/>}
+    {showUrl()&&<Input value={url()} onFocus={()=>urlFocused.set(true)} onBlur={()=>urlFocused.set(false)} readonly={disabled()} accessibilityLabel={t("sourceUrl")} placeholder={t("sourceUrl")} onChange={e=>{url.set(e.value);error.set("");}} onCompositionChange={e=>composing.set(e.composing)} style={{...field(size()),borderColor:urlFocused()?theme().accent:theme()["input-border"]}}/>}
     {files().map(({file},i)=><View class="flex-row items-center"><Text style={{flex:1,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{file.name}</Text>
      <Button label={t("remove")+file.name} variant="icon" icon="reeflat-close" width={size()} height={size()} disabled={disabled()} press={()=>files.set(files().filter((_,index)=>i!==index))}/>
     </View>)}

@@ -28,12 +28,12 @@ export function CapsulesView(p:ViewProps){
  const width=signal(0),sidebar=sideWidth("capsules-sidebar",400,340,560,.52,width),query=signal(""),archived=signal(false),selecting=signal(false);
  const marked=signal<Capsule[]>([]),detail=signal<Material|undefined>(undefined),review=signal<ReturnType<typeof reviewSession>|undefined>(undefined);
  const page=signal<Awaited<ReturnType<typeof client.list>>|undefined>(undefined),reading=signal(false),paging=signal(false),saving=signal(false);
- const error=signal(""),notice=signal(""),protect=editorProtection(),inspecting=()=>!!detail()||!!review(),wide=()=>width()>688;
+ const error=signal(""),notice=signal(""),failed=signal(false),protect=editorProtection(),inspecting=()=>!!detail()||!!review(),wide=()=>width()>688;
  const rows=()=>page()?.items,selectable=()=>!archived()&&(selecting()||rows()?.some(row=>!row.reviewId));
  const source=(value?:string)=>value==="component"?t("componentCapture"):value;
  const matches=()=>rows()?.filter(row=>[row.preview,row.source,source(row.source),domain(row.sourceUrl),row.sourceTitle].some(s=>s?.toLowerCase().includes(query().trim().toLowerCase())));
  let sequence=0,request=0,origin="",filter:ViewRef,timer:ReturnType<typeof setTimeout>;
- const message=(text:string)=>{clearTimeout(timer);notice.set(text);timer=setTimeout(()=>notice.set(""),3000);};
+ const message=(text:string,failure=false)=>{clearTimeout(timer);failed.set(failure);notice.set(text);timer=setTimeout(()=>notice.set(""),3000);};
  async function load(more=false){
   if(!ctx.active||more&&(paging()||!page()?.nextCursor))return;
   const ticket=++sequence,prior=more?page():undefined;
@@ -140,12 +140,12 @@ export function CapsulesView(p:ViewProps){
     {!!error()&&<Text role="alert" style={{color:theme().danger}}>{error()}</Text>}
     <Text style={small()}>{stamp(item.createdAt,p.locale==="zh")+"  "+(source(item.source)??"")}</Text>
     {!!item.sourceUrl&&<View class="flex-row items-center" role="link" focusable focusVisibleStyle={ring()} accessibilityLabel={item.sourceUrl!} style={{gap:5,minHeight:touch?44:24}}
-     onPress={()=>void client.openLink(item.sourceUrl!).catch(()=>message(t("unableToOpenTheSourcePage")))}>
-     <Icon name="reeflat-link" size={16}/><Text style={{color:theme().text,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis"}}>{item.sourceTitle||item.sourceUrl}</Text>
+     onPress={()=>void client.openLink(item.sourceUrl!).catch(()=>message(t("unableToOpenTheSourcePage"),true))}>
+     <Icon name="reeflat-link" size={14} color={theme()["text-secondary"]}/><Text style={{color:theme()["text-secondary"],fontSize:12.13,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis"}}>{item.sourceTitle||item.sourceUrl}</Text>
     </View>}
     {!!item.body&&<Text style={{color:theme().text,fontSize:14,lineHeight:24.5}}>{item.body}</Text>}
     <View>{item.attachments.map(asset=><View class="flex-row items-center" style={{gap:5,minHeight:touch?44:26}} role="button" accessibilityLabel={asset.name} focusable focusVisibleStyle={ring()} disabled={saving()} onPress={()=>void download(asset)}>
-     <Icon name="reeflat-files" size={16}/><Text style={{color:theme().text,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis"}}>{asset.name}</Text>
+     <Icon name="reeflat-files" size={14} color={theme()["text-secondary"]}/><Text style={{color:theme()["text-secondary"],fontSize:12.13,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis"}}>{asset.name}</Text>
     </View>)}</View>
    </View></Scroll>
   </View>;
@@ -175,7 +175,7 @@ export function CapsulesView(p:ViewProps){
    </View>
    <View class="flex-row items-center justify-between" style={{paddingHorizontal:12,gap:4,borderTopWidth:1,borderColor:theme()["border-soft"],minHeight:touch?44:28}}>
     <Text style={small()}>{stamp(item.archivedAt??item.createdAt,p.locale==="zh")}</Text>
-    {!selecting()&&(!archived()||!!item.noteId)&&<Button variant="text" height={touch?44:28} width={touch?68:undefined} fontSize={13} color={item.reviewId&&!archived()?theme().accent:theme()["text-secondary"]}
+    {!selecting()&&(!archived()||!!item.noteId)&&<Button variant="text" height={touch?44:28} width={touch?68:undefined} fontSize={13} color={item.reviewId&&!archived()?theme().accent:theme()["text-secondary"]} disabledColor={item.reviewId&&!archived()&&review()?blend(theme().accent,theme().surface,.64):undefined}
      label={t(archived()?"openNote":item.reviewId?"resume":"organize")} disabled={!!review()||ctx.readOnly||reading()}
      press={()=>{if(archived())return openNote(item);detail.set(undefined);return organize([item]);}}/>}
    </View>
@@ -217,6 +217,9 @@ export function CapsulesView(p:ViewProps){
    {review()?review()!.render():detail()&&detailBody(detail()!)}
    {wide()&&<View class="absolute" style={{left:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name="capsules-sidebar" edge="start" container={width()} width={sidebar.width()} min={340} max={560} onResize={sidebar.resize} onCommit={sidebar.commit}/></View>}
   </View>}
-  {!!notice()&&<View role="status" class="absolute" style={{top:62,right:16,padding:12,maxWidth:300,...card(),borderColor:theme().border}}><Text style={{color:theme().text}}>{notice()}</Text></View>}
+  {!!notice()&&<View role={failed()?"alert":"status"} class="absolute flex-row items-center" style={{top:62,right:16,paddingHorizontal:12,paddingVertical:failed()?4:12,gap:8,maxWidth:300,...card(),backgroundColor:failed()?theme()["danger-soft"]:theme().surface,borderColor:failed()?theme().danger:theme().border}}>
+   <Text style={{flexShrink:1,color:failed()?theme().danger:theme().text}}>{notice()}</Text>
+   {failed()&&<Button variant="icon" icon="reeflat-close" size={14} height={bar} width={bar} color={theme().danger} label={p.locale==="zh"?"关闭":"Close"} press={()=>notice.set("")}/>}
+  </View>}
  </View>;
 }

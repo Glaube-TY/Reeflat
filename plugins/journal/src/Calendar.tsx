@@ -25,10 +25,10 @@ export function JournalCalendar(p:{ctx:JournalContext;overview?:boolean;today:nu
     const preview=entryPreview(entry.body);
     const label=preview.text.split("\n",1)[0]||t(preview.images.length||preview.attachments?"journal.attachment":"journal.journalEntry");
     return <View class="flex-row items-center" style={{gap:4,minHeight:ctx.touch?44:20,paddingHorizontal:4}} focusable focusVisibleStyle={ring()} role="button" accessibilityLabel={label} onPress={()=>p.open(entry)}>
-     <MoodDot mood={entry.mood} size={6}/><Text style={{color:theme().text,numberOfLines:1,textOverflow:"ellipsis",flex:1,fontSize:12}}>{label}</Text>
+     <MoodDot mood={entry.mood} size={6}/><Text style={{color:day===p.today?theme().accent:theme().text,numberOfLines:1,textOverflow:"ellipsis",flex:1,fontSize:12}}>{label}</Text>
     </View>;
    })}
-   {entries.length>2&&<Text style={{paddingLeft:4,color:theme()["text-muted"],fontSize:12}}>{"+"+(entries.length-2)}</Text>}
+   {entries.length>2&&<Text style={{paddingLeft:4,color:day===p.today?theme().accent:theme()["text-muted"],fontSize:12}}>{"+"+(entries.length-2)}</Text>}
   </View>;
  }
  return <MonthGrid month={monthStart(p.day)} day={p.day} today={p.today} overview={p.overview} narrow={ctx.narrow} select={p.select} change={p.change}

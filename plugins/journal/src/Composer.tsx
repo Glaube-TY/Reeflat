@@ -297,17 +297,17 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
   </View>}</>;
  }
  function jot(inline:boolean){
-  return <View style={{paddingHorizontal:8,paddingVertical:4,gap:4,borderRadius:8,borderWidth:inline?0:1,borderColor:theme()["border-soft"],backgroundColor:inline?"transparent":theme()["surface-soft"]}}
+  return <View style={{paddingHorizontal:inline&&!p.narrow?16:8,paddingVertical:4,gap:4,borderRadius:8,borderWidth:inline?0:1,borderColor:theme()["border-soft"],backgroundColor:inline?"transparent":theme()["surface-soft"]}}
    captureKeys={composing()?[]:["mod+Enter"]} onKeyDown={e=>{if(e.key==="Enter"&&(e.modifiers.control||e.modifiers.platform)&&!e.isComposing&&!e.repeat&&substantive(item()))void submitJot();}}>
    <View class="flex-row items-center">
     <Input accessibilityLabel={t("journal.quickJotBody")} placeholder={t("journal.jotDownThisMoment")} value={item().body} readonly={blocked()} multiline
      onFocus={()=>{if(!p.readOnly)expanded.set(true);}} onBlur={()=>setTimeout(()=>{if(!pending()&&!composing())expanded.set(false);},180)}
      onCompositionChange={e=>composition(e.composing)} onChange={e=>change({body:e.value})}
-     style={{flex:1,fontSize:14,color:theme().text,padding:6,height:expanded()?80:bar,placeholderColor:theme()["text-muted"]}}/>
+     style={{flex:1,fontSize:14,color:theme().text,paddingVertical:expanded()?12:6,paddingHorizontal:0,height:expanded()?74:bar,placeholderColor:theme()["text-muted"]}}/>
     {!expanded()&&expandButton()}
    </View>
    {expanded()&&<View class="flex-row items-center" style={{flexWrap:"wrap",gap:4}}>
-    <View style={{width:p.narrow?"100%":undefined}}>{picker()}</View><View style={{flex:1}}/>{addButton()}{expandButton()}
+    <View style={{width:p.narrow?"100%":undefined}}>{picker()}</View>{addButton()}{expandButton()}<View style={{flex:1}}/>
     <Button label={t("journal.saveJot")} variant="primary" height={bar} disabled={blocked()||composing()||state()==="failed"||!substantive(item())} press={submitJot}/>
    </View>}
    {(p.showDate||jotDay()!==p.targetDay)&&<View class="flex-row items-center" style={{gap:6}}>
@@ -322,11 +322,11 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
  }
  function full(){
   return <View class="flex-1" style={{maxWidth:720,width:"100%",alignSelf:"center"}}>
-   <View class="flex-row items-center" style={{borderBottomWidth:1,borderColor:theme()["border-soft"],paddingVertical:6,flexWrap:"wrap"}}>
+   <View class="flex-row items-center" style={{borderBottomWidth:1,borderColor:theme()["border-soft"],paddingVertical:8,flexWrap:"wrap"}}>
     <Button variant="icon" height={bar} width={bar} label={t("journal.backToEntries")} icon="reeflat-chevron-left" press={p.onClose}/>
     <View role="button" focusable focusVisibleStyle={ring()} ref={node=>dateButton=node} accessibilityLabel={t("journal.changeEntryDateAndTime")} disabled={blocked()} onPress={datePicker}
      class="flex-row items-center" style={{minHeight:bar,gap:6}}>
-     <Text style={{color:theme().text}}>{p.locale==="zh"?Math.floor(item().day/10000)+"年"+Math.floor(item().day/100)%100+"月"+item().day%100+"日":dateInput(item().day)}</Text>
+     <Text style={{color:theme()["text-secondary"],fontSize:12.13}}>{p.locale==="zh"?Math.floor(item().day/10000)+"年"+Math.floor(item().day/100)%100+"月"+item().day%100+"日":dateInput(item().day)}</Text>
      <Text style={{color:theme()["text-muted"],fontSize:12}}>{timeLabel(item().minutes)}</Text>
     </View>
     <View class="flex-row items-center" style={{marginLeft:"auto"}}>
@@ -346,7 +346,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
     options={{mode:p.readOnly?"preview":"live",toolbar:toolbar(),placeholder:t("journal.captureThisMoment")}}
     onFiles={(files,uri,large)=>{if(large||uri)message.set(t("journal.chooseAttachmentsUpTo1Mb"));else void importFiles(files);}}
     onLink={resources.link} image={resources.image}/>
-   <View class="flex-row items-center" style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingVertical:6,flexWrap:"wrap",gap:6}}>
+   <View class="flex-row items-center" style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:6,paddingBottom:12,flexWrap:"wrap",gap:6}}>
     {picker()}<Text role="status" style={{marginLeft:"auto",fontSize:12,color:theme()["text-muted"]}}>{Array.from(item().body).length+t("journal.chars")+"  "+(saving()?t("journal.saving"):state()==="saved"&&!dirty()?t("journal.savedLocally"):"")}</Text>
    </View>
    {problem()}

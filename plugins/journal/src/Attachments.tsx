@@ -38,7 +38,7 @@ export function journalImage(client: JournalClient, id: string) {
 
 
 export function AttachmentIcon(p:{size?:number}){
- return <Image src={clip} style={{width:p.size??18,height:p.size??18,tintColor:theme().text}}/>;
+ return <Image src={clip} style={{width:p.size??18,height:p.size??18,tintColor:theme()["text-secondary"]}}/>;
 }
 type AssetLink={id:string;href:string;label:string;image:boolean};
 export function entryPreview(body:string){
@@ -96,7 +96,7 @@ export function journalResources(client:JournalClient,t:Translate,touch:boolean,
     try{saved.set(await saveAttachment(original.name,original.bytes)===true);}
     catch{error.set(t("journal.attachmentCouldNotBeSaved"));}finally{saving.set(false);}
    }
-   return <View role="dialog" style={{width:Math.min(476,windowSize().width-32),maxHeight:windowSize().height-84,padding:16,gap:12,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
+   return <View role="dialog" style={{width:Math.min(476,windowSize().width-32),maxHeight:windowSize().height-84,padding:16,gap:12,borderWidth:1,borderColor:theme().border,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
     <View class="flex-row items-center"><Text style={{flex:1,fontSize:18,fontWeight:600,color:theme().text}}>{t("journal.viewAttachments")}</Text>
      <Button label={t("journal.cancel")} variant="icon" icon="reeflat-close" height={size} width={size} press={()=>layers.dismiss("programmatic")}/></View>
     <Scroll style={{flexShrink:1}}><View style={{gap:8}}>

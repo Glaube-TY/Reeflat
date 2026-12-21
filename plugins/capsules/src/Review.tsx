@@ -36,7 +36,7 @@ function TargetPicker(p:{ctx:Context;chosen?:NoteOption;choose:(option?:NoteOpti
   <Button variant="text" height={size} width={ctx.touch?52:42} label={t("change")} disabled={p.disabled} press={()=>p.choose()}/></View>:
   <View style={{gap:4}}>
    <Input value={query()} placeholder={t("findANote")} accessibilityLabel={t("findANote")} maxLength={160} disabled={p.disabled} style={field(size)} onChange={e=>query.set(e.value)}/>
-   {error()?<Button variant="text" height={size} label={t("retryLoadingNotes")} press={()=>load()}/>:!page()?.items.length?
+   {error()?<Button alignStart fontSize={12.13} color={theme()["text-secondary"]} variant="text" height={size} label={t("retryLoadingNotes")} press={()=>load()}/>:!page()?.items.length?
     <Text role="status" style={small()}>{t(page()?"noMatchingNotes":"loadingNotes")}</Text>:
     page()!.items.map(item=><View role="button" accessibilityLabel={item.path} disabled={p.disabled} focusable focusVisibleStyle={ring()} onPress={()=>p.choose(item)} class="justify-center" style={{minHeight:ctx.touch?44:28}}>
      <Text style={{color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{item.path}</Text></View>)}
@@ -120,16 +120,16 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
     <View class="flex-row"><Segments plain touch={ctx.touch} options={[t("newNote"),t("appendToNote"),t("archiveOnly")]} selected={modes.indexOf(mode())} disabled={disabled()||composing()}
      change={i=>{mode.set(modes[i]);error.set("");void choose();}}/></View>
     {mode()==="only"?<><Text style={small()}>{t("archiveOnlyDescription")}</Text><View>{items().map(original)}</View></>:<>
-     <View><Button variant="text" icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} height={ctx.touch?44:24} label={t("viewOriginals",items().length)} color={theme().text} press={()=>{expanded.set(!expanded());if(expanded()&&!originals())void read();}}/>
+     <View><Button alignStart fontSize={12.13} size={14} variant="text" icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} height={ctx.touch?44:24} label={t("viewOriginals",items().length)} color={theme()["text-secondary"]} press={()=>{expanded.set(!expanded());if(expanded()&&!originals())void read();}}/>
       {expanded()&&<>
        {!originals()&&<Text style={small()}>{t(originals()===null?"unableToReadTheOriginalMaterial":"loading")}</Text>}
-       {originals()===null&&<Button label={t("retry")} height={height} variant="text" press={read}/>}
+       {originals()===null&&<Button alignStart fontSize={12.13} color={theme()["text-secondary"]} label={t("retry")} height={height} variant="text" press={read}/>}
        {(originals()??items()).map(original)}
       </>}</View>
      {mode()==="new"&&<Input value={title()} accessibilityLabel={t("noteTitle")} placeholder={t("noteTitle")} style={field(height)} maxLength={160} readonly={disabled()} onChange={e=>title.set(e.value)} onCompositionChange={e=>composing.set(e.composing)}/>}
      {!pending()&&mode()==="new"&&<View class="flex-row items-center" style={{gap:6,minHeight:ctx.touch?44:22}} role="checkbox" accessibilityLabel={t("chooseAParentNote")} accessibilityState={{checked:parent()}} focusable focusVisibleStyle={ring()} disabled={disabled()}
       onPress={()=>{parent.set(!parent());if(!parent())void choose();}}>
-      <View class="items-center justify-center" style={{width:15,height:15,borderWidth:1,borderColor:theme()["text-muted"],borderRadius:3}}>{parent()&&<Icon name="reeflat-check" size={13}/>}</View>
+      <View class="items-center justify-center" style={{width:15,height:15,borderWidth:1,borderColor:parent()?theme().accent:theme()["text-muted"],backgroundColor:parent()?theme().accent:"transparent",borderRadius:3}}>{parent()&&<Icon name="reeflat-check" color={theme()["on-accent"]} size={13}/>}</View>
       <Text style={{color:theme().text}}>{t("chooseAParentNote")}</Text></View>}
      {!pending()&&(mode()==="append"||parent())&&<TargetPicker ctx={ctx} disabled={disabled()} chosen={target()} choose={choose}/>}
      <View style={{height:206}}><Editor source={body()} onChange={body.set} locale={ctx.locale} touch={ctx.touch} profile="compact" options={{mode:"live",toolbar:false}}

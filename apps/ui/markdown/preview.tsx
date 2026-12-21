@@ -39,7 +39,7 @@ export function Preview(props:{source:string;onTask?:(offset:number,checked:bool
       return {type:"custom",name:"wiki",attributes:{target:anchors[+match[1]]},text:TextView.plainText({blocks:[{type:"paragraph",content:value.content}]})};
     }));
   }
-  return <View class="flex-1"><TextView styles={{root:{fontSize:15,lineHeight:27,color:appearanceTokens()["editor-text"]},heading1:{fontSize:24,lineHeight:36,fontWeight:600},heading2:{fontSize:16,lineHeight:30,fontWeight:600}}} document={rendered()} renderCustom={node=>{
+  return <View class="flex-1"><TextView styles={{root:{fontSize:15,lineHeight:27,color:appearanceTokens()["editor-text"]},link:{color:appearanceTokens().accent},heading1:{fontSize:24,lineHeight:36,fontWeight:600},heading2:{fontSize:16,lineHeight:30,fontWeight:600}}} document={rendered()} renderCustom={node=>{
     const target=node.attributes?.target;
     let anchor:ViewRef;
     if(node.name!=="wiki"||!target)return <Text>{node.text??""}</Text>;
@@ -51,7 +51,7 @@ export function Preview(props:{source:string;onTask?:(offset:number,checked:bool
       const content=props.image&&(isWebLink(shown.src)||isRelativeLink(shown.src))?props.image(shown):<Text>{shown.alt??""}</Text>;
       if(!tracked)return content;
       let origin:ViewRef;
-      return <View ref={node=>origin=node} style={{marginBottom:8,alignSelf:tracked.align==="right"?"flex-end":tracked.align==="center"?"center":"flex-start"}}
+      return <View ref={node=>origin=node} style={{paddingHorizontal:4,marginBottom:8,alignSelf:tracked.align==="right"?"flex-end":tracked.align==="center"?"center":"flex-start"}}
         onContextMenu={()=>props.onImageContext?.(tracked,origin)}>{content}</View>;
     }} /></View>;
 }

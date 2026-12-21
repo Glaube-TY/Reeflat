@@ -368,15 +368,16 @@ function EditorDocument(props:SharedEditorProps) {
       {undoButtons()}
       {props.options?.mode===undefined&&!props.modeTarget&&modeButton()}
     </View>}
+    {toolbar()&&props.embedded&&profile()==="compact"&&mode()!=="preview"&&<View class="flex-row items-center" style={{gap:2,marginTop:4}}>{toolbarButtons()}</View>}
     {headings()&&outline()}
-    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node} style={{marginHorizontal:mode()==="split"?6:props.readingInset??0,overflow:"hidden"}}>
+    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node} style={{padding:profile()==="compact"&&!props.embedded?12:0,marginHorizontal:mode()==="split"?6:props.readingInset??0,overflow:"hidden"}}>
       {props.embedded&&mode()==="live"?liveBlocks():mode()==="live"&&markdownBlocks(source()).length>0?markdownBlocks(source()).map(group=>group.from===activeSpan()?.from?sourceField():<View role="button" onPress={()=>{if(!composition()){active.set(group.from);selection.set({anchor:group.from,head:group.from});}}}>{preview(group.source,group.from)}</View>):mode()==="split"?<View class="flex-1" onTouchStartCapture={()=>scrollOwner="source"} style={{paddingTop:16,paddingHorizontal:14}}>{sourceField()}</View>:mode()!=="preview"&&sourceField()}
       {mode()==="preview"&&<Scroll class="flex-1" accessibilityLabel={text("markdown.markdownPreview")}>{preview(source())}</Scroll>}
       {mode()==="split"&&<Scroll class="flex-1" style={{paddingTop:12,paddingHorizontal:18,borderLeftWidth:1,borderColor:tokens()["border-soft"]}} accessibilityLabel={text("markdown.markdownPreview")} ref={node=>splitScroll=node} onTouchStartCapture={()=>scrollOwner="preview"} onScroll={event=>synchronize("preview",()=>movedPreview(event.offset.y))}>
         <View style={{paddingBottom:24}}>{markdownBlocks(source()).map(block=><View style={{paddingBottom:12}} onLayout={event=>{const bounds=event.bounds;scrollRanges.set(block.from,{from:block.from,to:block.to+1,top:bounds.origin.y,height:bounds.size.height});}}>{preview(block.source,block.from)}</View>)}</View>
       </Scroll>}
     </View>
-    {toolbar()&&(!props.embedded||mode()!=="preview")&&(props.touch?
+    {toolbar()&&(!props.embedded||profile()!=="compact"&&mode()!=="preview")&&(props.touch?
       <Scroll horizontal style={{height:45,flexShrink:0,borderTopWidth:1,borderColor:tokens()["border-soft"]}}><View class="flex-row items-center">{toolbarButtons()}</View></Scroll>:
       <View class="flex-row flex-wrap items-center justify-center" style={{gap:2,minHeight:41,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>{toolbarButtons()}</View>)}
     {props.count?props.count(Array.from(source()).length):profile()==="full"&&<Text style={{textAlign:"right",height:22,paddingRight:12,fontSize:12,color:tokens()["text-muted"]}}>{Array.from(source()).length} {text("markdown.characters")}</Text>}

@@ -9,21 +9,24 @@ import {dayLabel,dayNumber,monthStart,monthWeeks,months,moveMonth,weekdays,parse
 type Format={locale:"zh"|"en";touch:boolean};
 type Grid=Format&{month:number;day:number;today:number;overview?:boolean;narrow?:boolean;select:(day:number)=>void;change:(month:number)=>void;
  marks?:(day:number)=>JSX.Element;previews?:(day:number)=>JSX.Element;add?:(day:number)=>void;empty?:(day:number)=>boolean;writeLabel?:(day:number)=>string};
-export async function anchored(origin:ViewRef,key:string,width:number,render:(close:()=>void)=>JSX.Element){
- const measured=await origin.measure();
+export async function anchored(origin:ViewRef,key:string,width:number,render:(close:()=>void)=>JSX.Element,anchor=origin){
+ const measured=await anchor.measure();
  if(!measured)return;
  const close=()=>{if(layers.top()?.key===key)void layers.dismiss("programmatic");};
  presentLayer({key,kind:"popover",keyboard:true,titlebar:shellTitlebar(),placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),
  content:()=><View role="dialog" style={{backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border,borderRadius:10,width:Math.min(width,windowSize().width-16),maxHeight:Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-32)}}>
-  <Scroll style={{flexShrink:1}}><View style={{padding:10,gap:4}}>{render(close)}</View></Scroll>
+  <Scroll style={{flexShrink:1}}><View style={{padding:key==="month-jump"?8:10,gap:key==="month-jump"?2:4}}>{render(close)}</View></Scroll>
  </View>});
 }
 function MonthJump(p:Grid,close:()=>void){
  const year=signal(String(Math.floor(p.month/10000))),valid=()=>/^\d{1,4}$/.test(year())&&+year()>0;
- const zh=p.locale==="zh",height=p.touch?44:36;
+ const zh=p.locale==="zh",height=p.touch?44:36,focused=signal(false);
  return <>
-  <Input accessibilityLabel={zh?"年份":"Year"} value={year()} onChange={e=>year.set(e.value)} onCompositionChange={e=>layers.composition(e.composing)}
-   style={{color:theme().text,height,borderWidth:1,borderColor:valid()?theme().border:theme().danger,borderRadius:6,paddingHorizontal:10}}/>
+  <View class="flex-row items-center" style={{gap:8,paddingHorizontal:4}}>
+   <Text style={{fontSize:14,color:theme()["text-secondary"]}}>{zh?"年份":"Year"}</Text>
+   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} accessibilityLabel={zh?"年份":"Year"} value={year()} onChange={e=>year.set(e.value)} onCompositionChange={e=>layers.composition(e.composing)}
+   style={{width:96,color:theme().text,fontSize:14,height,borderWidth:1,borderColor:!valid()?theme().danger:focused()?theme().accent:theme().border,borderRadius:6,paddingHorizontal:10}}/>
+  </View>
   {[0,1,2,3].map(row=><View class="flex-row" style={{gap:4}}>
    {[1,2,3].map(col=>{const month=row*3+col;return <View style={{flex:1}}>
     <Button label={zh?month+"月":months[month-1].slice(0,3)} height={height} variant="ghost" disabled={!valid()} selected={+year()*100+month===Math.floor(p.month/100)}
@@ -37,10 +40,10 @@ function DayCell(p:{grid:Grid;day:number|null;weekend:boolean}){
  const size=g.touch?44:wide?28:36,hover=signal(false),focus=signal(false);
  const selected=()=>inside&&day===g.day,today=()=>inside&&day===g.today;
  return <View onMouseEnter={()=>hover.set(true)} onMouseLeave={()=>hover.set(false)}
-  style={{flex:1,minHeight:wide?84:size,padding:wide?4:0,alignItems:wide?"stretch":"center",borderRightWidth:wide?1:0,borderBottomWidth:wide?1:0,borderColor:theme()["border-soft"],backgroundColor:!wide?"transparent":!inside?theme().canvas:p.weekend?blend(theme().canvas,theme().surface,.65):theme().surface}}>
+  style={{flex:1,minHeight:wide?84:size,padding:wide?6:0,alignItems:wide?"stretch":"center",borderRightWidth:wide?1:0,borderBottomWidth:wide?1:0,borderColor:theme()["border-soft"],backgroundColor:!wide?"transparent":inside&&p.weekend?blend(theme().canvas,theme().surface,.65):theme().canvas}}>
   {inside&&day!==null&&<>
    <View role="button" focusable accessibilityLabel={dayLabel(day,g.locale)} accessibilityState={{selected:selected()}} focusVisibleStyle={ring()} onFocus={()=>focus.set(true)} onBlur={()=>focus.set(false)}
-    onPress={()=>g.select(day)} class="items-center justify-center" style={{width:size,height:size,borderRadius:size/2,borderWidth:today()?1:0,borderColor:theme().accent,backgroundColor:selected()||wide&&today()?theme()["accent-soft"]:"transparent"}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
+    onPress={()=>g.select(day)} class="items-center justify-center" style={{width:size,height:size,borderRadius:size/2,borderWidth:today()||wide&&(selected()||!g.touch&&hover())?1:0,borderColor:theme().accent,backgroundColor:selected()||wide&&today()?theme()["accent-soft"]:"transparent"}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
     <Text style={{fontSize:14,fontWeight:selected()?600:400,color:selected()||today()?theme().accent:theme().text}}>{String(day%100)}</Text>
     {!wide&&<View class="absolute flex-row" style={{bottom:3,gap:2}}>{g.marks?.(day)}</View>}
    </View>
@@ -63,7 +66,7 @@ export function MonthGrid(p:Grid){
   </View>);
  }
  return <View>
-  <View class="flex-row items-center" style={{marginBottom:p.narrow?0:8}}>
+  <View class="flex-row items-center" style={{marginBottom:p.narrow?0:large()?14:8}}>
    <View role="button" focusable ref={node=>origin=node} accessibilityLabel={zh()?"选择年月":"Choose month"} focusVisibleStyle={ring()} class="flex-row items-center" style={{gap:4,minHeight:height(),paddingHorizontal:6}} onPress={()=>void anchored(origin,"month-jump",264,close=>MonthJump(p,close))}>
     <Text style={{color:theme().text,fontSize:p.overview?18:14,fontWeight:600}}>{title()}</Text><Icon name="reeflat-chevron-down" size={14} color={theme()["text-muted"]}/>
    </View><View style={{flex:1}}/>
@@ -72,7 +75,7 @@ export function MonthGrid(p:Grid){
     press={()=>{const target=moveMonth(p.month,step);if(target)p.change(monthStart(target));}}/>)}
   </View>
   <View class="flex-row" style={{borderLeftWidth:large()?1:0,borderColor:theme()["border-soft"]}}>
-   {weekdays.map((name,i)=><View class="items-center justify-center" style={{flex:1,height:p.narrow?24:32,borderWidth:large()?1:0,borderLeftWidth:0,borderColor:theme()["border-soft"]}}>
+   {weekdays.map((name,i)=><View class="items-center justify-center" style={{flex:1,height:p.narrow?24:large()?36:32,borderWidth:large()?1:0,borderLeftWidth:0,borderColor:theme()["border-soft"]}}>
     <Text style={{color:theme()["text-muted"],fontSize:12}}>{zh()?"周"+"一二三四五六日"[i]:name.slice(0,3)}</Text>
    </View>)}
   </View>
@@ -82,7 +85,7 @@ export function MonthGrid(p:Grid){
 type InputProps=Format&{value:string;label:string;change:(value:string)=>void;disabled?:boolean;validity?:(ok:boolean)=>void};
 function TemporalInput(p:InputProps,date:boolean){
  const parse=date?parseDay:parseTime,raw=signal(p.value),height=()=>p.touch?44:36;
- let composing=false,origin:ViewRef;
+ let composing=false,origin:ViewRef,group:ViewRef;
  effect(()=>{const value=p.value;if(!composing&&value!==untracked(raw))raw.set(value);});
  function edit(text:string){
   raw.set(text);
@@ -95,16 +98,22 @@ function TemporalInput(p:InputProps,date:boolean){
   void anchored(origin,date?"choose-day":"choose-time",date?(p.touch?334:284):228,close=>{
    const today=dayNumber(new Date()),month=signal(monthStart(parseDay(raw())??today));
    if(date)return <MonthGrid month={month()} day={parseDay(raw())??today} today={today} locale={p.locale} touch={p.touch} select={day=>{edit(dateInput(day));close();}} change={month.set}/>;
-   const hour=signal(Math.floor((parseTime(raw())??0)/60));
-   return <View class="flex-row" style={{height:244,gap:8}}>
-    {[24,60].map(limit=><Scroll style={{flex:1}}>
+   const minutes=parseTime(raw())??0,hour=signal(Math.floor(minutes/60)),rowHeight=height();
+   return <View class="flex-row" style={{height:rowHeight*5+24,gap:8}}>
+    {[24,60].map(limit=>{
+     const index=limit===24?Math.floor(minutes/60):minutes%60;
+     return <View style={{flex:1}}>
+      <Text style={{height:24,textAlign:"center",fontSize:12,color:theme()["text-secondary"]}}>{limit===24?(p.locale==="zh"?"时":"Hour"):(p.locale==="zh"?"分":"Minute")}</Text>
+      <Scroll ref={node=>requestAnimationFrame(()=>node?.scrollTo({y:Math.max(0,index-2)*rowHeight,animated:false}))} style={{flex:1}}>
      {Array.from({length:limit},(_,i)=><Button variant="ghost" height={height()} label={String(i).padStart(2,"0")} selected={limit===24?hour()===i:(parseTime(raw())??0)%60===i}
       press={()=>{if(limit===24)hour.set(i);else{edit(timeLabel(hour()*60+i));close();}}}/>)}
-    </Scroll>)}
+      </Scroll>
+     </View>;
+    })}
    </View>;
-  });
+  },date?origin:group);
  }
- return <View class="flex-row items-center" style={{minWidth:date?132:92,height:height(),borderRadius:6,borderWidth:1,borderColor:parse(raw())===null?theme().danger:theme().border,backgroundColor:theme()["input-bg"]}}>
+ return <View ref={node=>group=node} class="flex-row items-center" style={{minWidth:date?132:92,height:height(),borderRadius:6,borderWidth:1,borderColor:parse(raw())===null?theme().danger:theme().border,backgroundColor:theme()["input-bg"]}}>
   <Input accessibilityLabel={p.label} value={raw()} readonly={p.disabled} onChange={event=>edit(event.value)} onCompositionChange={event=>{composing=event.composing;if(!composing)edit(raw());}} style={{flex:1,height:height(),fontSize:14,paddingLeft:7,color:theme().text}}/>
   <Button bind={node=>origin=node} variant="icon" icon={date?"reeflat-calendar":"reeflat-chevron-down"} label={p.label} disabled={p.disabled} press={open} width={height()} height={height()}/>
  </View>;
