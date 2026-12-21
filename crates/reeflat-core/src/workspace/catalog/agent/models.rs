@@ -1,7 +1,7 @@
 use super::*;
 use std::net::IpAddr;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Selection {
     pub provider_id: String,
@@ -133,7 +133,7 @@ fn endpoint(raw: &str, proxy: bool) -> Result<String> {
         tail.trim_end_matches('/')
     ))
 }
-fn valid_id(value: &str) -> bool {
+pub(super) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 240
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -152,7 +152,7 @@ fn levels(list: Vec<String>) -> Vec<String> {
         .collect()
 }
 impl Saved {
-    fn key(&self, store: &Store<'_>) -> Result<String> {
+    pub(super) fn key(&self, store: &Store<'_>) -> Result<String> {
         if self.secret.is_empty() {
             require(self.protector.is_empty(), MODEL)?;
             return Ok(String::new());

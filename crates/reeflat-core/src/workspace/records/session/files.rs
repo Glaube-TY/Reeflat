@@ -400,7 +400,12 @@ impl Session<'_> {
         let pin = Pin::new(path.parent().ok_or(ARG)?)?;
         if c.content_deleted {
             if present(&path)? {
-                require(matches(&path, c)?, EXTERNAL)?;
+                let withdrawal = c.module_key == "platform"
+                    && c.relative_path == format!("settings/agent-memory/{}.json", c.file);
+                require(
+                    matches(&path, c)? || withdrawal && matches(&path, prior.ok_or(EXTERNAL)?)?,
+                    EXTERNAL,
+                )?;
                 fs::remove_file(&path)?
             }
         } else if !present(&path)? {

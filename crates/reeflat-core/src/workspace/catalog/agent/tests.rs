@@ -1,4 +1,5 @@
 use super::*;
+mod sessions;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -73,7 +74,10 @@ fn provider_directory_and_ten_results() -> Result<()> {
         .api()
         .discover(&Context::default())
         .into_iter()
-        .filter(|d| d.operation_id.starts_with("platform.agent."))
+        .filter(|d| {
+            d.operation_id.starts_with("platform.agent.settings.")
+                || d.operation_id.starts_with("platform.agent.models.")
+        })
         .collect::<Vec<_>>();
     assert_eq!(directory.len(), 7);
     assert_eq!(

@@ -232,9 +232,9 @@ impl Host {
         true
     }
     pub(super) fn external(&self, ctx: &Context, b: &Binding, op: &str) -> bool {
-        if ctx.transport.is_empty() {
-            return true;
-        }
+        ctx.transport.is_empty() || self.allows_plugin_api(b, op)
+    }
+    pub(super) fn allows_plugin_api(&self, b: &Binding, op: &str) -> bool {
         match self.setting("plugin-api-access") {
             Ok(None) => true,
             Ok(Some(v)) => {

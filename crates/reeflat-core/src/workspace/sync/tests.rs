@@ -1,5 +1,6 @@
 use super::*;
 mod maintenance;
+mod memory;
 mod mobile;
 #[test]
 fn limits() {

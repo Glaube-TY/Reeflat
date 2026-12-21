@@ -1,7 +1,11 @@
 use super::*;
 use serde::de::DeserializeOwned;
+mod conversations;
+mod drafts;
 mod grants;
+mod memory;
 mod models;
+mod references;
 use grants::plugins;
 mod protocol;
 #[cfg(test)]
@@ -14,6 +18,7 @@ type Windows = BTreeMap<String, u32>;
 #[derive(Default)]
 pub(super) struct Providers {
     catalogs: Mutex<BTreeMap<String, (i64, Windows)>>,
+    preferences: Mutex<()>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -58,17 +63,42 @@ impl Store<'_> {
         self.db.query_row("SELECT CASE WHEN length(CAST(value_json AS BLOB))<=? THEN value_json END FROM app_settings WHERE scope=? AND setting_key=?",params![LIMIT,self.scope,key],|r|r.get::<_,String>(0)).optional()?.map(decode).transpose()
     }
     fn save(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        require(
+            !key.is_empty() && key.len() <= 180 && !key.contains(['\0', '\n', '\r']),
+            INVALID,
+        )?;
         let body = serde_json::to_string(&json!({"format":1,"value":value}))?;
         require(body.len() <= LIMIT, INVALID)?;
         self.db.execute("INSERT OR REPLACE INTO app_settings(scope,setting_key,value_json,updated_at) VALUES(?,?,?,?)",params![self.scope,key,body,now()])?;
         Ok(())
     }
     fn list(&self) -> Result<Vec<Saved>> {
-        let mut query=self.db.prepare("SELECT CASE WHEN length(CAST(value_json AS BLOB))<=? THEN value_json END FROM app_settings WHERE scope=? AND setting_key>='model:' AND setting_key<'model;' ORDER BY setting_key DESC LIMIT 16")?;
+        self.records("model:", 16)
+    }
+    fn records<T: DeserializeOwned>(&self, prefix: &str, limit: i64) -> Result<Vec<T>> {
+        self.before(prefix, &format!("{prefix}\x7f"), limit)
+    }
+    fn before<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        before: &str,
+        limit: i64,
+    ) -> Result<Vec<T>> {
+        let mut query=self.db.prepare("SELECT CASE WHEN length(CAST(value_json AS BLOB))<=? THEN CASE WHEN ?='session:' THEN json_remove(value_json,'$.value.messages','$.value.credentialDigest') ELSE value_json END END FROM app_settings WHERE scope=? AND setting_key>=? AND setting_key<? ORDER BY setting_key DESC LIMIT ?")?;
         query
-            .query_map(params![LIMIT, self.scope], |r| r.get::<_, String>(0))?
+            .query_map(
+                params![LIMIT, prefix, self.scope, prefix, before, limit],
+                |r| r.get::<_, String>(0),
+            )?
             .map(|row| decode(row?))
             .collect()
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
+            params![self.scope, key],
+        )?;
+        Ok(())
     }
     fn model(&self, key: &str) -> Result<Saved> {
         require(is_id(key), INVALID)?;
@@ -94,10 +124,7 @@ impl Store<'_> {
             settings.state = settings.state.checked_add(1).ok_or(BAD)?;
             self.save("settings", &settings)?;
         }
-        tx.execute(
-            "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
-            params![self.scope, format!("model:{}", change.id)],
-        )?;
+        self.remove(&format!("model:{}", change.id))?;
         tx.commit()?;
         Ok(Value::Bool(true))
     }
@@ -164,12 +191,38 @@ impl Providers {
         result["plugins"] = plugins(h)?;
         Ok(result)
     }
-    pub(super) fn invoke(&self, h: &Host, ctx: &Context, op: &str, bytes: &[u8]) -> Result<Value> {
+    pub(super) fn invoke(
+        &self,
+        h: &Arc<Host>,
+        ctx: &Context,
+        op: &str,
+        bytes: &[u8],
+    ) -> Result<Value> {
         require(ctx.session().is_none(), DENIED)?;
         require(bytes.len() <= 24000, INVALID)?;
         let input = argument(bytes)?;
         require(input.is_object(), INVALID)?;
+        let _preferences = (op.starts_with("memory.")
+            || matches!(op, "models.save" | "models.delete"))
+        .then(|| self.preferences.lock().unwrap());
         match op {
+            "references.search" => references::search(h, ctx, parse(input)?),
+            _ if op.starts_with("memory.") => self.memory(h, ctx, op, input),
+            _ if op.starts_with("sessions.")
+                || op.starts_with("groups.")
+                || op.starts_with("draft.") =>
+            {
+                self.access(h, ctx, |store| {
+                    let tx = store.db.unchecked_transaction()?;
+                    let reply = if op.starts_with("draft.") {
+                        store.draft(op, input)?
+                    } else {
+                        store.conversation(op, input)?
+                    };
+                    tx.commit().map_err(|_| UNKNOWN)?;
+                    Ok(reply)
+                })
+            }
             "settings.read" if input == json!({}) => self.settings(h, ctx, None),
             "settings.write" => self.settings(h, ctx, Some(parse(input)?)),
             "models.list" if input == json!({}) => self.access(h, ctx, |store| {

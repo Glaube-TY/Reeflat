@@ -635,7 +635,7 @@ impl Session<'_> {
     }
 }
 impl Session<'_> {
-    fn reconcile_mobile_projection(&self, s: &Stores, current: &Control) -> Result<()> {
+    fn reconcile_setting_projection(&self, s: &Stores, current: &Control) -> Result<()> {
         let Some((descriptor,hash))=s.db[3].query_row("SELECT descriptor,descriptor_hash FROM plugin_file_projections WHERE module_key='platform' AND file_id=? AND phase='ready'",[&current.file],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(())};
         require(digest(&descriptor) == hash, BAD)?;
         let saved: Value = serde_json::from_str(&descriptor)?;
@@ -653,6 +653,41 @@ impl Session<'_> {
         require(previous.value() == *baseline, BAD)?;
         self.materialize(s, current, Some(&previous), &current.bytes(s)?, false)
     }
+    pub(in crate::workspace) fn memory_ids(&self) -> Result<Vec<String>> {
+        require(self.module == "platform", DENY)?;
+        let s = self.root.inner.lock().unwrap();
+        s.check()?;
+        let mut request =
+            json!({"pathPrefix":"settings/agent-memory","fileExtension":"json","limit":20});
+        let mut result = Vec::new();
+        for _ in 0..7 {
+            let page = self.file_index(&s, "files.list", &request)?;
+            for item in page["items"].as_array().ok_or(BAD)? {
+                let key = string(item, "fileId");
+                require(
+                    is_id(key) && item["path"] == format!("settings/agent-memory/{key}.json"),
+                    BAD,
+                )?;
+                result.push(key.to_owned());
+            }
+            if page["nextCursor"].is_null() {
+                return Ok(result);
+            }
+            request["cursor"] = page["nextCursor"].clone();
+        }
+        Err(LIMIT)
+    }
+    pub(in crate::workspace) fn memory_setting(
+        &self,
+        key: &str,
+        value: &Value,
+        state: Option<&str>,
+    ) -> Result<Value> {
+        require(self.module == "platform" && is_id(key), DENY)?;
+        require(canonical(value)?.len() <= 4096, ARG)?;
+        let request = state.map(|_| id()).transpose()?;
+        self.setting_at(key, value, request.as_deref().zip(state), true)
+    }
     pub(in crate::workspace) fn shared_setting(
         &self,
         key: &str,
@@ -667,11 +702,27 @@ impl Session<'_> {
                 && canonical(value)?.len() <= 4096,
             ARG,
         )?;
+        self.setting_at(key, value, change, false)
+    }
+    fn setting_at(
+        &self,
+        key: &str,
+        value: &Value,
+        change: Option<(&str, &str)>,
+        memory: bool,
+    ) -> Result<Value> {
         let mut s = self.root.inner.lock().unwrap();
         s.check()?;
-        let name = format!("settings/k-{key}.json");
+        let name = if memory {
+            format!("settings/agent-memory/{key}.json")
+        } else {
+            format!("settings/k-{key}.json")
+        };
         let state = |version: &str| digest(format!("{}\0{name}\0{version}", s.g.space_id));
         let snapshot = |c: &Control| -> Result<Value> {
+            if memory && c.content_deleted {
+                return Ok(json!({"value":null,"state":state(&c.version)}));
+            }
             require(
                 !c.content_deleted && c.extension == "json" && c.size <= 8192,
                 BAD,
@@ -688,7 +739,11 @@ impl Session<'_> {
             };
             Ok(json!({"value":v["value"],"state":basis.unwrap_or_else(||state(&c.version))}))
         };
-        let file:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path=? AND deleted_at IS NULL",[&name],|r|r.get(0)).optional()?;
+        let file:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key='platform' AND logical_path=? AND (deleted_at IS NULL OR ?)",params![name,memory],|r|r.get(0)).optional()?;
+        if memory {
+            require(file.as_deref().is_none_or(|file| file == key), BAD)?;
+            require(!self.has_conflict(&s, key)?, CONFLICT)?;
+        }
         let prior = file
             .as_ref()
             .map(|key| self.file_version(&s, key, None))
@@ -716,12 +771,21 @@ impl Session<'_> {
         {
             return Ok(previous);
         }
-        if key == "mobile-home"
+        if (memory || key == "mobile-home")
             && let Some(current) = &prior
         {
-            self.reconcile_mobile_projection(&s, current)?;
+            self.reconcile_setting_projection(&s, current)?;
         }
-        let mut c=self.new_control(&s,&json!({"requestId":request,"fileId":file.unwrap_or(id()?),"expectedRevision":prior.as_ref().map_or(0,Control::revision),"fileExtension":"json","path":name,"totalBytes":bytes.len()}))?;
+        if memory && value.is_null() && prior.is_none() {
+            return Ok(json!({"value":null,"state":expected}));
+        }
+        let file = match file {
+            Some(file) => file,
+            None if memory => key.to_string(),
+            None => id()?,
+        };
+        let mut c=self.new_control(&s,&json!({"requestId":request,"fileId":file,"expectedRevision":prior.as_ref().map_or(0,Control::revision),"fileExtension":"json","path":name,"totalBytes":bytes.len()}))?;
+        c.content_deleted = memory && value.is_null();
         c.content_hash = digest(&bytes);
         self.publish(&s, &c, &bytes)?;
         let result = json!({"value":value,"state":state(&c.version)});
