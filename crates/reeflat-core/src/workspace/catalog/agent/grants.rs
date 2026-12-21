@@ -24,7 +24,7 @@ fn hidden(key: &str) -> bool {
             })
         })
 }
-fn eligible(descriptor: &Descriptor, all: &[&Descriptor], builtin: bool) -> bool {
+pub(super) fn eligible(descriptor: &Descriptor, all: &[&Descriptor], builtin: bool) -> bool {
     let key = &descriptor.operation_key;
     let Some(input) = descriptor
         .input_schema

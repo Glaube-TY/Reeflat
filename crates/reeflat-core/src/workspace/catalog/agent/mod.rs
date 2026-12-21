@@ -1,5 +1,23 @@
 use super::*;
 use serde::de::DeserializeOwned;
+mod approval;
+mod codec;
+mod execution;
+mod journal;
+mod meter;
+mod tools;
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use conversations::{Conversation, Message};
+use drafts::{Attachment, Draft, Reference};
+use execution::{Live, Run};
+const WINDOW: Error = Error("agent_context_limit");
+const PENDING: Error = Error("agent_approval_pending");
+fn clip(s: &str, n: usize) -> &str {
+    &s[..s.floor_char_boundary(n.min(s.len()))]
+}
+fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
 mod conversations;
 mod drafts;
 mod grants;
@@ -19,6 +37,11 @@ type Windows = BTreeMap<String, u32>;
 pub(super) struct Providers {
     catalogs: Mutex<BTreeMap<String, (i64, Windows)>>,
     preferences: Mutex<()>,
+    live: Mutex<Live>,
+    decisions: Mutex<BTreeSet<String>>,
+    admission: Mutex<()>,
+    #[cfg(test)]
+    fixed_response: Mutex<Option<&'static str>>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -202,10 +225,63 @@ impl Providers {
         require(bytes.len() <= 24000, INVALID)?;
         let input = argument(bytes)?;
         require(input.is_object(), INVALID)?;
+        if op == "sessions.approval"
+            || ["run.", "context.", "confirmations."]
+                .iter()
+                .any(|p| op.starts_with(p))
+        {
+            let name = format!("platform.agent.{op}");
+            let d = h
+                .api()
+                .discover(ctx)
+                .into_iter()
+                .find(|d| d.operation_id == name)
+                .ok_or(DENIED)?;
+            let mut schema: Value =
+                serde_json::from_str(d.input_schema.as_ref().ok_or(BAD)?.get())?;
+            if schema.get("required").is_none() {
+                schema["required"] = json!([])
+            }
+            let fields = &mut schema["properties"];
+            if let Some(attachments) = fields.get_mut("attachments") {
+                let maximum = attachments["maxItems"].as_u64().ok_or(BAD)?;
+                require(
+                    array(&input, "attachments").len() as u64 <= maximum,
+                    INVALID,
+                )?;
+                attachments.as_object_mut().ok_or(BAD)?.remove("maxItems");
+            }
+            if op == "run.start" {
+                fields["regenerate"]["properties"]["position"]
+                    .as_object_mut()
+                    .ok_or(BAD)?
+                    .remove("description");
+                fields["resumeRunId"]
+                    .as_object_mut()
+                    .ok_or(BAD)?
+                    .remove("format");
+                if input.get("resumeRunId").is_some() {
+                    require(is_id(string(&input, "resumeRunId")), INVALID)?
+                }
+            }
+            require(
+                OperationSchema::decode(&schema)
+                    .map_err(|_| BAD)?
+                    .accepts(&input),
+                INVALID,
+            )?
+        }
         let _preferences = (op.starts_with("memory.")
             || matches!(op, "models.save" | "models.delete"))
         .then(|| self.preferences.lock().unwrap());
         match op {
+            "sessions.approval" | "run.start" | "run.events" | "run.cancel" => {
+                self.execution(h, ctx, op, input)
+            }
+            "context.read" | "context.compact" => {
+                self.context_usage(h, ctx, input, op == "context.compact")
+            }
+            _ if op.starts_with("confirmations.") => self.confirmations(h, ctx, op, &input),
             "references.search" => references::search(h, ctx, parse(input)?),
             _ if op.starts_with("memory.") => self.memory(h, ctx, op, input),
             _ if op.starts_with("sessions.")
@@ -214,6 +290,10 @@ impl Providers {
             {
                 self.access(h, ctx, |store| {
                     let tx = store.db.unchecked_transaction()?;
+                    if matches!(op, "sessions.delete" | "sessions.change") {
+                        let key = string(&input, "id");
+                        require(!self.active(&store.session(key)?.run_id), BUSY)?;
+                    }
                     let reply = if op.starts_with("draft.") {
                         store.draft(op, input)?
                     } else {

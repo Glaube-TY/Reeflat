@@ -4,32 +4,32 @@ use drafts::{Attachment, Draft, Reference};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct Conversation {
-    id: String,
-    title: String,
-    updated_at: String,
+    pub id: String,
+    pub title: String,
+    pub updated_at: String,
     #[serde(skip_serializing_if = "String::is_empty")]
-    run_id: String,
+    pub run_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    selection: Option<Selection>,
-    approval_mode: String,
+    pub selection: Option<Selection>,
+    pub approval_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<i64>,
-    revision: i64,
+    pub revision: i64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pinned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    archived: bool,
+    pub archived: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     group_id: String,
     #[serde(skip_serializing_if = "is_zero")]
-    message_count: usize,
+    pub message_count: usize,
     #[serde(skip_serializing_if = "String::is_empty")]
-    fork_source: String,
+    pub fork_source: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     fork_message: String,
-    messages: Vec<Message>,
+    pub messages: Vec<Message>,
     #[serde(skip_serializing_if = "String::is_empty")]
     credential_digest: String,
 }
@@ -39,28 +39,28 @@ fn is_zero(n: &usize) -> bool {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct Message {
-    id: String,
-    role: String,
-    text: String,
+pub(super) struct Message {
+    pub id: String,
+    pub role: String,
+    pub text: String,
     #[serde(skip_serializing_if = "String::is_empty")]
-    run_id: String,
+    pub run_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    references: Vec<Reference>,
+    pub references: Vec<Reference>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    steps: Vec<Value>,
+    pub steps: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
-    model_label: String,
+    pub model_label: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    context: Vec<Reference>,
+    pub context: Vec<Reference>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    attachments: Vec<Attachment>,
+    pub attachments: Vec<Attachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    attachment_contents: Vec<String>,
+    pub attachment_contents: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
-    version: usize,
+    pub version: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -126,7 +126,7 @@ fn group_name(name: &str) -> Result<String> {
     )?;
     Ok(name.into())
 }
-fn timestamp() -> Result<String> {
+pub(super) fn timestamp() -> Result<String> {
     time::OffsetDateTime::now_utc()
         .format(time::macros::format_description!(
             "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
@@ -147,7 +147,7 @@ impl Conversation {
             self.approval_mode = "request".into()
         }
     }
-    fn summary(mut self) -> Value {
+    pub(super) fn summary(mut self) -> Value {
         self.messages.clear();
         self.credential_digest.clear();
         let mut result = json!(self);
@@ -158,7 +158,7 @@ impl Conversation {
         self.revision = self.revision.checked_add(1).ok_or(CONFLICT)?;
         store.save(&format!("session:{}", self.id), self)
     }
-    fn load(&mut self, s: &Store<'_>, before: usize, limit: usize) -> Result<usize> {
+    pub(super) fn load(&mut self, s: &Store<'_>, before: usize, limit: usize) -> Result<usize> {
         let count = if self.message_count > 0 {
             self.message_count
         } else {
@@ -390,7 +390,7 @@ impl Store<'_> {
         branch.page(self, 0, false)
     }
 
-    fn remove_prefix(&self, prefix: &str) -> Result<()> {
+    pub(super) fn remove_prefix(&self, prefix: &str) -> Result<()> {
         self.db.execute(
             "DELETE FROM app_settings WHERE scope=? AND setting_key>=? AND setting_key<?",
             params![self.scope, prefix, format!("{prefix}\x7f")],

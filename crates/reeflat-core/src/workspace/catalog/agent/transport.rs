@@ -256,9 +256,39 @@ pub(super) fn request(
     key: &str,
     request: Option<Request>,
 ) -> Result<Value> {
+    exchange_model(h, ctx, model, key, request, |_, _| {})
+}
+pub(super) fn exchange_model(
+    h: &Host,
+    ctx: &Context,
+    model: &Provider,
+    key: &str,
+    request: Option<Request>,
+    mut notify: impl FnMut(&str, usize) + Send,
+) -> Result<Value> {
     ctx.check_current().map_err(|_| DENIED)?;
     let path = request.as_ref().map_or("/models", |r| r.path);
     let streaming = request.as_ref().is_some_and(|r| r.body["stream"] == true);
+    #[cfg(test)]
+    if let Some(body) = *h.providers.fixed_response.lock().unwrap() {
+        require(
+            path == "/responses"
+                && streaming
+                && model.host() == "api.openai.com"
+                && request
+                    .as_ref()
+                    .is_some_and(|r| r.body["store"] == false && r.body["input"].is_array()),
+            INVALID,
+        )?;
+        return read(
+            path,
+            200,
+            "text/event-stream",
+            true,
+            body.as_bytes(),
+            &mut notify,
+        );
+    }
     let url = format!("{}{path}", model.base_url);
     require((5..=600).contains(&model.timeout_seconds), MODEL)?;
     let budget = Budget::new(model.timeout_seconds);
@@ -330,10 +360,17 @@ pub(super) fn request(
                             chunk: Bytes::new(),
                             failure: None,
                         };
-                        let result =
-                            read(path, status, &content, streaming, &mut body, &mut || {
-                                clock.progress()
-                            });
+                        let result = read(
+                            path,
+                            status,
+                            &content,
+                            streaming,
+                            &mut body,
+                            &mut |delta, tokens| {
+                                clock.progress();
+                                notify(delta, tokens)
+                            },
+                        );
                         match body.failure {
                             Some(NETWORK) if streaming => Err(protocol::INTERRUPTED),
                             Some(error) => Err(error),
@@ -361,7 +398,7 @@ pub(super) fn read(
     content: &str,
     streaming: bool,
     body: impl Read,
-    progress: &mut dyn FnMut(),
+    progress: &mut dyn FnMut(&str, usize),
 ) -> Result<Value> {
     let directory = path == "/models";
     if directory && status != 200 {

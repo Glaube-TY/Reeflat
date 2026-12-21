@@ -611,7 +611,7 @@ impl Host {
                     &options.frontend
                 },
                 capabilities: &caps,
-                agent_request: "",
+                agent_request: ctx.agent_request.as_str(),
                 external_transport: !ctx.transport.is_empty(),
                 resources: Some((&self.directory, self.as_ref())),
             }
@@ -659,6 +659,7 @@ impl Host {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.providers.stop_runs();
         if let Some(thread) = self.replication.lock().unwrap().take()
             && thread.thread().id() != std::thread::current().id()
         {

@@ -203,7 +203,7 @@ impl Chat {
 pub(super) fn stream(
     path: &str,
     mut source: impl BufRead,
-    mut progress: impl FnMut(),
+    mut progress: impl FnMut(&str, usize),
 ) -> Result<Value> {
     let mut chat = Chat::default();
     let mut line = Vec::new();
@@ -249,7 +249,17 @@ pub(super) fn stream(
         if responses {
             let kind = string(&event, "type");
             if kind.starts_with("response.") {
-                progress()
+                progress(
+                    if matches!(
+                        kind,
+                        "response.output_text.delta" | "response.refusal.delta"
+                    ) {
+                        string(&event, "delta")
+                    } else {
+                        ""
+                    },
+                    number(&event["response"]["usage"], "input_tokens").max(0) as usize,
+                )
             }
             match kind {
                 "response.output_text.delta" | "response.refusal.delta" => {
@@ -268,8 +278,14 @@ pub(super) fn stream(
                 "response.failed" | "error" => return Err(PROVIDER),
                 _ => {}
             }
-        } else if chat.accept(&event)? {
-            progress()
+        } else {
+            let start = chat.text.len();
+            if chat.accept(&event)? {
+                progress(
+                    &chat.text[start..],
+                    number(&event["usage"], "prompt_tokens").max(0) as usize,
+                )
+            }
         }
     }
     if responses {

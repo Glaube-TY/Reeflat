@@ -21,7 +21,7 @@ pub(super) struct TestSelection {
 pub(super) struct Provider {
     pub id: String,
     pub revision: i64,
-    name: String,
+    pub name: String,
     pub base_url: String,
     model_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -46,9 +46,9 @@ pub(super) struct Saved {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct Edit {
-    id: String,
+    pub id: String,
     revision: i64,
-    name: String,
+    pub name: String,
     base_url: String,
     model_id: String,
     proxy_url: Option<String>,
@@ -61,10 +61,10 @@ pub(super) struct Edit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Choice {
-    id: String,
+    pub id: String,
     selected: bool,
     #[serde(default)]
-    name: String,
+    pub name: String,
     efforts: Option<Vec<String>>,
     #[serde(default)]
     efforts_configured: bool,
@@ -73,9 +73,9 @@ struct Choice {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct Model {
-    id: String,
+    pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
-    name: String,
+    pub name: String,
     efforts: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     efforts_configured: bool,
@@ -84,9 +84,9 @@ pub(super) struct Model {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_context_window: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    context_window: Option<u32>,
+    pub context_window: Option<u32>,
     #[serde(skip_serializing_if = "String::is_empty")]
-    context_window_source: String,
+    pub context_window_source: String,
 }
 fn endpoint(raw: &str, proxy: bool) -> Result<String> {
     let address = raw.trim();

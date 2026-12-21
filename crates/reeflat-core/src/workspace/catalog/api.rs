@@ -207,7 +207,13 @@ impl Host {
                     && target.live()
             })),
         );
-        let descriptors = broker.discover(ctx);
+        let mut descriptors = broker.discover(ctx);
+        if let Some(owner) = &ctx.agent_provider {
+            descriptors.retain(|d| {
+                self.allows_plugin_api(&provider, &d.operation_key)
+                    && (d.domain_operation_key != "write" || !ctx.read_only && owner == key)
+            });
+        }
         let mut result = if op == "api.invoke" {
             let id = string(v, "operationId");
             let d = descriptors

@@ -188,13 +188,13 @@ fn conversations_directory_and_results() -> Result<()> {
         .into_iter()
         .filter(|d| d.operation_id.starts_with("platform.agent."))
         .collect::<Vec<_>>();
-    assert_eq!(directory.len(), 26);
+    assert_eq!(directory.len(), 35);
     assert_eq!(
         directory
             .iter()
             .filter(|d| d.domain_operation_key == "read")
             .count(),
-        11
+        14
     );
     println!("Agent descriptors {}", json!(directory));
     for transport in ["http", "mcp", "view"] {

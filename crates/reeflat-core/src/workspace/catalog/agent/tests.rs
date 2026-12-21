@@ -1,4 +1,5 @@
 use super::*;
+mod execution;
 mod sessions;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -304,7 +305,7 @@ fn responses_fixed_transport_and_temperature() -> Result<()> {
             "application/json",
             false,
             response.to_string().as_bytes(),
-            &mut || {},
+            &mut |_, _| {},
         )?;
         assert_eq!(reply["content"], "好");
         let compat = fixture_probe("https://api.openai.com.invalid/v1", name, "low");
@@ -333,7 +334,7 @@ fn frames(path: &str, values: &[Value]) -> Result<Value> {
         .map(|value| format!("data: {value}\r\n\r\n"))
         .collect::<String>();
     let reader = BufReader::with_capacity(1, text.as_bytes());
-    transport::read(path, 200, "text/event-stream", true, reader, &mut || {})
+    transport::read(path, 200, "text/event-stream", true, reader, &mut |_, _| {})
 }
 #[test]
 fn responses_deltas_terminal_and_tool_integrity() -> Result<()> {
@@ -374,7 +375,7 @@ fn chat_sse_tool_fragments_done_truncation_and_limits() -> Result<()> {
     assert_eq!(result["calls"]["0"]["arguments"], r#"{"name":"中"}"#);
     let pending = format!("data: {initial}\n\ndata: [DONE]\n");
     assert_eq!(
-        protocol::stream(path, pending.as_bytes(), || {}),
+        protocol::stream(path, pending.as_bytes(), |_, _| {}),
         Err(protocol::INTERRUPTED)
     );
     let terminal = json!({"choices":[{"finish_reason":"stop"}]});
@@ -389,11 +390,11 @@ fn chat_sse_tool_fragments_done_truncation_and_limits() -> Result<()> {
         );
     }
     assert_eq!(
-        protocol::stream(path, b"data: [DONE]".as_slice(), || {}),
+        protocol::stream(path, b"data: [DONE]".as_slice(), |_, _| {}),
         Err(protocol::INTERRUPTED)
     );
     assert_eq!(
-        protocol::stream(path, vec![b'x'; (4 << 20) + 2].as_slice(), || {}),
+        protocol::stream(path, vec![b'x'; (4 << 20) + 2].as_slice(), |_, _| {}),
         Err(protocol::INVALID_REPLY)
     );
     Ok(())
@@ -411,11 +412,18 @@ fn no_raw_errors_or_provider_echo() -> Result<()> {
         (302, "agent_model_unavailable"),
         (422, "agent_model_unavailable"),
     ] {
-        let result = transport::read("/responses", status, "", false, body.as_bytes(), &mut || {});
+        let result = transport::read(
+            "/responses",
+            status,
+            "",
+            false,
+            body.as_bytes(),
+            &mut |_, _| {},
+        );
         assert!(matches!(result,Err(Error(code)) if code==error));
     }
     assert!(matches!(
-        transport::read("/models", 401, "", false, body.as_bytes(), &mut || {}),
+        transport::read("/models", 401, "", false, body.as_bytes(), &mut |_, _| {}),
         Err(DENIED)
     ));
     assert!(matches!(
@@ -425,12 +433,19 @@ fn no_raw_errors_or_provider_echo() -> Result<()> {
             "application/json",
             true,
             body.as_bytes(),
-            &mut || {}
+            &mut |_, _| {}
         ),
         Err(protocol::INVALID_REPLY)
     ));
     assert!(matches!(
-        transport::read("/responses", 200, "", false, secret.as_bytes(), &mut || {}),
+        transport::read(
+            "/responses",
+            200,
+            "",
+            false,
+            secret.as_bytes(),
+            &mut |_, _| {}
+        ),
         Err(protocol::INVALID_REPLY)
     ));
     let provider: Provider = parse(json!({"baseUrl":"https://api.openai.com/v1"}))?;

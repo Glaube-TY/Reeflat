@@ -1,19 +1,19 @@
 use super::*;
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Reference {
-    plugin_key: String,
-    entity_id: String,
-    title: String,
+    pub plugin_key: String,
+    pub entity_id: String,
+    pub title: String,
 }
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Attachment {
-    id: String,
-    name: String,
-    mime: String,
-    size: usize,
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -88,7 +88,7 @@ impl Attachment {
         Ok(())
     }
 }
-fn valid(items: &[Attachment]) -> bool {
+pub(super) fn valid(items: &[Attachment]) -> bool {
     items.len() <= 3
         && items
             .iter()
@@ -108,7 +108,7 @@ impl Draft {
     }
 }
 impl Store<'_> {
-    fn read_draft(&self, key: &str) -> Result<Draft> {
+    pub(super) fn read_draft(&self, key: &str) -> Result<Draft> {
         if !key.is_empty() {
             require(self.session(key)?.external != Some(true), DENIED)?;
         }

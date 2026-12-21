@@ -408,6 +408,20 @@ impl Host {
         let mut jobs = vec![];
         let account = self.accounts.notification_account();
         let mut sources = self.bindings_for_notifications();
+        if ctx.agent_provider.is_some() {
+            let directory = self.api().discover(&Context::default());
+            sources.retain(|source| {
+                source.builtin
+                    && directory.iter().any(|d| {
+                        d.provider == source.key()
+                            && d.domain_operation_key == "read"
+                            && d.agent
+                                .as_ref()
+                                .is_some_and(|policy| policy.safety == "read")
+                            && self.allows_plugin_api(source, &d.operation_key)
+                    })
+            });
+        }
         if op.starts_with("notifications.") {
             let b = &caller(ctx)?.binding;
             sources.retain(|s| Arc::ptr_eq(s, b));
@@ -716,6 +730,18 @@ mod tests {
                 &json!({"feed":"upcoming","limit":10}),
             )?;
             assert_eq!(list["totalCount"], 1);
+            let mut agent = Context::default();
+            agent.agent_provider = Some("reeflat/platform".into());
+            let access = host.setting("plugin-api-access")?;
+            let policy = json!({"enabled":true,"platformOperations":["platform.notifications.list"],"disabledInstallationIds":[host.binding("tasks")?.installation]});
+            host.save("plugin-api-access", access.as_ref(), &policy)?;
+            let filtered = host.notifications(
+                &agent,
+                "platform.notifications.list",
+                &json!({"feed":"upcoming","limit":10}),
+            )?;
+            assert_eq!(filtered["totalCount"], 0);
+            host.save("plugin-api-access", Some(&policy), &json!({"enabled":true}))?;
             let job = &list["items"][0];
             assert_eq!(job["notificationId"], reminder);
             assert_eq!(job["target"]["entityId"], target);
