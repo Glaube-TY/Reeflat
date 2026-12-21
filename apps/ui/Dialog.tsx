@@ -1,4 +1,4 @@
-import {Text,View,Scroll,safeAreaInsets,keyboardFrame,signal,cleanup,host,windowSize} from "nsh";
+import {Text,View,Scroll,safeAreaInsets,keyboardFrame,signal,cleanup,effect,computed,host,windowSize} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Button,Icon,ring} from "./ShellControls";
 import {SettingSwitch} from "./SettingsControls";
@@ -7,21 +7,23 @@ import {DialogSession,DialogError,type DialogCall,type Inputs,type Prompt} from 
 import {protectedDraft} from "./dialog-draft";
 import {focusRing,layers,presentLayer} from "./LayerHost";
 import {Editor} from "./markdown/Editor";
+import {invoke} from "./workbench";
+import {clockLabel} from "./Notifications";
 import {translate,type Language} from "./language";
 type Progress={submitting:()=>void;closed:(ok:boolean)=>void};
-export function presentDialog(key:string,call:DialogCall,locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress,touch=false){
+export function presentDialog(key:string,call:DialogCall,locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress,touch=false,sheet=false){
  let release=()=>false as boolean|Promise<boolean>;
  const ring=focusRing();
- presentLayer({key,kind:"modal",placement:"center",titlebar,keyboard:true,returnFocus,beforeClose:()=>release(),focusables:ring.items,focusedIndex:ring.index,content:()=><Dialog touch={touch} call={call} locale={locale} focus={ring} titlebar={titlebar} submitting={progress?.submitting} close={async ok=>{release=()=>true;while(layers.snapshot().some(entry=>entry.key===key)){if(layers.top()?.key===key&&await layers.dismiss("programmatic"))break;await new Promise(resolve=>setTimeout(resolve,50));}progress?.closed(ok);}} protect={next=>{release=next;}}/>});
+ presentLayer({key,kind:"modal",placement:sheet?"bottom":"center",titlebar,keyboard:true,returnFocus,beforeClose:()=>release(),focusables:ring.items,focusedIndex:ring.index,content:()=><Dialog sheet={sheet} touch={touch} call={call} locale={locale} focus={ring} titlebar={titlebar} submitting={progress?.submitting} close={async ok=>{release=()=>true;while(layers.snapshot().some(entry=>entry.key===key)){if(layers.top()?.key===key&&await layers.dismiss("programmatic"))break;await new Promise(resolve=>setTimeout(resolve,50));}progress?.closed(ok);}} protect={next=>{release=next;}}/>});
 }
-export function presentViewDialog(view:{surfaceId:string;mount?:string;dialogRequestId?:string},locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress){
+export function presentViewDialog(view:{surfaceId:string;mount?:string;moduleKey?:string;dialogRequestId?:string},locale:Language,returnFocus?:()=>void,titlebar=0,progress?:Progress){
  const requestId=view.dialogRequestId;if(!requestId)return;
  const surfaceId=view.surfaceId,key="protected-dialog-"+requestId;
  if(layers.snapshot().some(item=>item.key.startsWith("protected-dialog-")))return;
  presentDialog(key,async(action,input={})=>{
   const packet={format:1,id:"protected-dialog",operationId:"platform.dialogs."+action,input:{...input,surfaceId,requestId}};
   return JSON.parse(await host.call<string>("command",JSON.stringify(packet)));
- },locale,returnFocus,titlebar,progress,view.mount==="mobilePrimary");
+ },locale,returnFocus,titlebar,progress,view.mount==="mobilePrimary",view.mount==="mobilePrimary"&&view.moduleKey==="calendar");
 }
 export function localDate(value:string){if(!value)return "";const date=new Date(value);return Number.isFinite(+date)?new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,-1):"";}
 export function utcDate(value:string){
@@ -32,7 +34,31 @@ export function utcDate(value:string){
  const instant=new Date(full);
  return Number.isFinite(+instant)&&localDate(instant.toISOString())===full?instant.toISOString():null;
 }
-export function Dialog(props:{touch?:boolean;call:DialogCall;locale:Language;titlebar?:number;submitting?:()=>void;close:(ok:boolean)=>Promise<void>;protect:(request:()=>boolean|Promise<boolean>)=>void;focus?:ReturnType<typeof focusRing>}){
+type Reminder=import("./dialog-session").DialogReminder;
+type Conflicts={count:number;items:{payload:{title:Record<Language,string>}}[]};
+export function previewReminder(fireAt:string,reminder:Reminder,show:(result:Conflicts)=>void,request=invoke){
+ let active=true;
+ const timer=setTimeout(()=>{
+  void request<Conflicts>("platform.notifications.conflicts",{fireAt,excludeProvider:reminder.provider,excludeNotificationId:reminder.notificationId})
+   .then(result=>{if(active)show(result);}).catch(()=>{});
+ },160);
+ return ()=>{active=false;clearTimeout(timer);};
+}
+function ReminderPreview(p:{fireAt:string;locale:Language;reminder:Reminder;registered:boolean}){
+ const conflict=signal<Conflicts|undefined>(undefined);
+ const time=computed(()=>p.fireAt);
+ effect(()=>{
+  const value=time();
+  conflict.set(undefined);
+  if(value&&Number.isFinite(Date.parse(value)))cleanup(previewReminder(value,p.reminder,conflict.set));
+ });
+ const hint=(message:string)=><Text role="status" style={{fontSize:12.13,lineHeight:18,color:theme()["text-muted"]}}>{message}</Text>;
+ return <>
+  {!!time()&&p.registered&&hint(translate(p.locale,"workbench.notificationRegistered",[clockLabel(p.locale,Date.parse(time()))]))}
+  {!!conflict()?.count&&hint(translate(p.locale,"workbench.notificationCollision",[conflict()!.count,conflict()!.items[0]?.payload.title[p.locale]??""]))}
+ </>;
+}
+export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;locale:Language;titlebar?:number;submitting?:()=>void;close:(ok:boolean)=>Promise<void>;protect:(request:()=>boolean|Promise<boolean>)=>void;focus?:ReturnType<typeof focusRing>}){
  const session=signal<DialogSession|undefined>(undefined),input=signal<Inputs>({text:"",values:{}}),busy=signal(false),completed=signal(false),fault=signal(""),error=signal("");
  const choice=signal("");
  const dates=signal<Record<string,string>>({}),safe=safeAreaInsets();
@@ -69,9 +95,10 @@ export function Dialog(props:{touch?:boolean;call:DialogCall;locale:Language;tit
  const setField=(key:string,value:string|boolean)=>change({...input(),values:{...input().values,[key]:value}});
  const composingNow=(value:boolean)=>{composing=value;layers.composition(value);};
  const editor=(label:string,source:string,send:(value:string)=>void,profile:Prompt["editorProfile"],options:Prompt["editorOptions"])=><Editor label={label} locale={props.locale} source={source} onChange={send} onCompositionChange={composingNow} profile={profile??"compact"} options={options} readOnly={locked()||prompt()?.kind==="markdown"}/>;
- const button=(label:string,confirm:boolean,disabled=false)=><Button label={label} variant={confirm?"primary":undefined} disabled={disabled} height={40} bind={node=>props.focus?.register(label,disabled?undefined:node)} focus={()=>props.focus?.focus(label)} press={()=>choose(confirm)}/>;
+ const button=(label:string,confirm:boolean,disabled=false)=><Button label={label} variant={confirm?"primary":undefined} disabled={disabled} height={props.sheet?48:40} bind={node=>props.focus?.register(label,disabled?undefined:node)} focus={()=>props.focus?.focus(label)} press={()=>choose(confirm)}/>;
  const large=()=>prompt()?.kind==="editor"||prompt()?.kind==="markdown";
- return <View role="dialog" style={{width:Math.min(large()?760:420,windowSize().width-48),maxHeight:height(),height:large()?Math.min(640,height()):undefined,borderWidth:1,borderColor:theme().border,borderRadius:10,backgroundColor:theme()["dialog-bg"],paddingHorizontal:24,paddingTop:20,paddingBottom:16,gap:12}} focusable ref={node=>{if(node)void Promise.resolve().then(()=>{if(mounted)node.focus();});}} accessibilityLabel={prompt()?.title[props.locale]??t("opening")}>
+ return <View role="dialog" style={{width:props.sheet?Math.min(480,windowSize().width):Math.min(large()?760:420,windowSize().width-48),maxHeight:height(),height:large()?Math.min(640,height()):undefined,borderWidth:1,borderColor:theme().border,borderRadius:props.sheet?0:10,borderTopLeftRadius:props.sheet?20:10,borderTopRightRadius:props.sheet?20:10,backgroundColor:theme()["dialog-bg"],paddingHorizontal:props.sheet?16:24,paddingTop:props.sheet?8:20,paddingBottom:16,gap:12}} focusable ref={node=>{if(node)void Promise.resolve().then(()=>{if(mounted)node.focus();});}} accessibilityLabel={prompt()?.title[props.locale]??t("opening")}>
+  {props.sheet&&<View style={{width:36,height:4,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
   <Text style={{fontWeight:600,fontSize:20.53,lineHeight:29,color:theme().text}}>{prompt()?.title[props.locale]??t("opening")}</Text>
   <Scroll style={{flexShrink:1}}><View style={{gap:10,paddingRight:12,paddingVertical:6}}>
   {prompt()?.message&&<Text style={{color:theme()["text-secondary"]}}>{prompt()?.message?.[props.locale]}</Text>}
@@ -85,11 +112,14 @@ export function Dialog(props:{touch?:boolean;call:DialogCall;locale:Language;tit
     onOpenChange={event=>{choice.set(event.open?field.key:"");layers.childPopup(event.open);}} ref={node=>props.focus?.register(field.key,node)} onFocusIn={()=>props.focus?.focus(field.key)} accessibilityLabel={field.label[props.locale]} style={{height:40,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"]}}
     trigger={<View class="flex-row items-center" style={{paddingHorizontal:12,height:38}}><Text style={{flex:1,color:theme().text}}>{field.choices?.find(choice=>choice.key===input().values[field.key])?.label[props.locale]??field.label[props.locale]}</Text><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>}
     popupStyle={{padding:6,backgroundColor:theme().surface,borderRadius:8}} itemStyle={{color:theme().text,padding:8}} disabled={locked()} value={String(input().values[field.key]??"")} items={field.choices?.map(choice=>({value:choice.key,title:choice.label[props.locale]}))} onChange={event=>{if(event.value!==null)setField(field.key,event.value);}}/>:
-   <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} style={{height:40,paddingHorizontal:10,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"],color:theme().text}} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?dates()[field.key]??localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{if(field.kind==="dateTime")dates.set({...dates(),[field.key]:event.value});const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value!==null)setField(field.key,value);}}/>}
+   <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} style={{height:props.sheet?46:40,paddingHorizontal:10,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"],color:theme().text}} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?dates()[field.key]??localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{if(field.kind==="dateTime")dates.set({...dates(),[field.key]:event.value});const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value!==null)setField(field.key,value);}}/>}
+  {field.kind==="dateTime"&&field.reminder&&<ReminderPreview locale={props.locale} reminder={field.reminder}
+   registered={field.reminder.registered&&field.initial===input().values[field.key]}
+   fireAt={input().values[field.reminder.enabledBy]!==true||busy()||completed()?"":dates()[field.key]===undefined?String(input().values[field.key]??""):utcDate(dates()[field.key])??""}/>}
   {field.kind==="dateTime"&&utcDate(dates()[field.key]??"")===null&&<Text role="alert" style={{color:theme().danger}}>{message("invalid_argument")}</Text>}
   </View>)}
   {!!error()&&<Text role="alert" style={{color:theme().danger}}>{message(error())}</Text>}
   </View></Scroll>
-  <View class="flex-row justify-end" style={{paddingTop:16,borderTopWidth:1,borderColor:theme()["border-soft"],marginTop:4,gap:8}}>{!!fault()?button(t("closeAndKeepInput"),false,!completed()):<>{prompt()?.kind!=="alert"&&button(t("cancel"),false,!session()||busy())}{button(t("ok"),true,!session()||busy()||invalid())}</>}</View>
+  <View class="flex-row" style={{justifyContent:props.sheet?"flex-start":"flex-end",paddingTop:16,borderTopWidth:1,borderColor:theme()["border-soft"],marginTop:4,gap:8}}>{!!fault()?button(t("closeAndKeepInput"),false,!completed()):<>{prompt()?.kind!=="alert"&&button(t("cancel"),false,!session()||busy())}{button(t("ok"),true,!session()||busy()||invalid())}</>}</View>
  </View>;
 }

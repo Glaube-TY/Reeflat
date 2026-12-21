@@ -12,7 +12,7 @@ function groupAt(now:Date,stamp:number){
  const day=(offset:number)=>+new Date(now.getFullYear(),now.getMonth(),now.getDate()+offset);
  return stamp<day(1)?"notificationToday":stamp<day(2)?"notificationTomorrow":stamp<day(7-(now.getDay()+6)%7)?"notificationThisWeek":"notificationLater";
 }
-function clockLabel(locale:Language,stamp:number){
+export function clockLabel(locale:Language,stamp:number){
  const date=new Date(stamp);
  const pad=(value:number)=>String(value).padStart(2,"0");
  return locale==="zh"?date.getMonth()+1+"月"+date.getDate()+"日 "+pad(date.getHours())+":"+pad(date.getMinutes()):new Intl.DateTimeFormat("en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(date);
