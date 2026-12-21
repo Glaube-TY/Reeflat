@@ -1,6 +1,6 @@
 import {Canvas,signal,type CanvasRenderingContext2D} from "nsh";
 import {appearanceTokens} from "./native-appearance";
-import {axisColor,axisFontSize,categoryStatistics,chartCategoryLabel,chartLayout,chartNumber,splitColor,trendStatistics,type Currency} from "./summary-statistics";
+import {axisFontSize,categoryStatistics,chartCategoryLabel,chartLayout,chartNumber,tooltipBox,trendStatistics,type Currency} from "./summary-statistics";
 
 type Props={label:string;currency:Currency;testID?:string}&(
  {categories:ReadonlyMap<string,bigint>}|{
@@ -9,6 +9,10 @@ type Props={label:string;currency:Currency;testID?:string}&(
 const font=axisFontSize+"px sans-serif";
 function line(context:CanvasRenderingContext2D,x:number,y:number,endX:number,endY:number){
  context.beginPath();context.moveTo(x,y);context.lineTo(endX,endY);context.stroke();
+}
+export function chartColors(palette=appearanceTokens()){
+ return {axis:palette["text-muted"],grid:palette.border,guide:palette["border-strong"],text:palette.text,
+  background:palette["color-scheme"]==="dark"?palette["surface-soft"]:palette["popover-bg"],outline:palette["popover-border"]};
 }
 export function CategoryChart(props:Props){
  const hover=signal<{x:number;y:number}|null>(null);
@@ -19,7 +23,7 @@ export function CategoryChart(props:Props){
   onTouchMove={event=>hover.set({x:event.locationX,y:event.locationY})} onTouchCancel={()=>hover.set(null)}
   draw={(context,size)=>{
    context.font=font;
-   const palette=appearanceTokens();
+   const palette=appearanceTokens(),colors=chartColors(palette);
    const category="categories" in props;
    const rows=category?categoryStatistics(props.categories,props.currency):trendStatistics(props.month,props.days,props.currency);
    const labels=rows.map(row=>row.label),series=category?[rows.map(row=>"value" in row?row.value:0)]:[
@@ -28,7 +32,7 @@ export function CategoryChart(props:Props){
    const drawing=chartLayout({...size,categories:category,labels,series,measure});
    const {left,right,top,bottom,band,zero,valueTicks,categoryTicks,bars}=drawing;
    context.lineWidth=1;
-   context.strokeStyle=splitColor;
+   context.strokeStyle=colors.grid;
    if(!category)for(const tick of valueTicks)line(context,left,tick.position,right,tick.position);
    context.save();context.beginPath();context.rect(left,top,right-left,bottom-top);context.clip();
    bars.forEach((rectangles,index)=>{context.fillStyle=index===0?palette.accent:palette.danger;
@@ -39,7 +43,7 @@ export function CategoryChart(props:Props){
    context.textAlign="right";context.textBaseline="middle";
    if(category){for(const tick of categoryTicks)context.fillText(chartCategoryLabel(tick.label,measure),left-8,tick.position);}
    else{
-    context.strokeStyle=axisColor;
+    context.strokeStyle=colors.axis;
     line(context,left,zero,right,zero);
     for(const tick of valueTicks)context.fillText(tick.label,left-8,tick.position);
     context.textAlign="center";context.textBaseline="top";
@@ -56,14 +60,15 @@ export function CategoryChart(props:Props){
    if(index<0)return;
    const names=category?[]:"income" in props?[props.income,props.expense]:[];
    const lines=series.map((values,seriesIndex)=>[names[seriesIndex],chartNumber(values[index])].filter(Boolean).join("  "));
-   context.strokeStyle="#b9bec9";
+   context.strokeStyle=colors.guide;
    const coordinate=category?bottom-(index+.5)*band:left+(index+.5)*band;
    if(category)line(context,left,coordinate,right,coordinate);else line(context,coordinate,top,coordinate,bottom);
-   const texts=[labels[index],...lines],tooltipWidth=Math.max(...texts.map(measure))+24,tooltipHeight=texts.length*20+12;
-   const tipX=Math.max(0,Math.min(size.width-tooltipWidth,point.x+12)),tipY=Math.max(0,Math.min(size.height-tooltipHeight,point.y+12));
-   context.fillStyle="#ffffff";context.fillRect(tipX,tipY,tooltipWidth,tooltipHeight);
-   context.strokeStyle="#ffffff";context.strokeRect(tipX,tipY,tooltipWidth,tooltipHeight);
-   context.fillStyle="#666666";context.textAlign="left";
-   texts.forEach((text,lineIndex)=>context.fillText(text,tipX+12,tipY+7+lineIndex*20));
+   const {x,y,width,height,texts}=tooltipBox(size,point,[labels[index],...lines],measure);
+   context.fillStyle=colors.background;context.fillRect(x,y,width,height);
+   context.strokeStyle=colors.outline;context.strokeRect(x,y,width,height);
+   context.save();context.beginPath();context.rect(x,y,width,height);context.clip();
+   context.fillStyle=colors.text;context.textAlign="left";context.textBaseline="top";
+   texts.forEach((text,i)=>context.fillText(text,x+12,y+7+i*20));
+   context.restore();
   }}/>;
 }

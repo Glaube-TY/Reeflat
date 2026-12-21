@@ -1,8 +1,6 @@
 export const currencyScale={CNY:2,USD:2,HKD:2,TWD:2,JPY:0,EUR:2,GBP:2,KRW:0,SGD:2,AUD:2,CAD:2} as const;
 export type Currency=keyof typeof currencyScale;
 export const axisFontSize=12;
-export const axisColor="#54555a";
-export const splitColor="#dbdee4";
 
 export function chartNumber(value:number){
  const [integer,fraction]=String(value).split(".");
@@ -21,11 +19,19 @@ export function valueAxis(values:readonly number[]){
  return {min:at(minimum),max:at(maximum),ticks:Array.from({length:maximum-minimum+1},(_,index)=>at(index+minimum))};
 }
 type Measure=(text:string)=>number;
-export function chartCategoryLabel(label:string,measure:Measure){
- if(measure(label)<=100)return label;
+export function chartCategoryLabel(label:string,measure:Measure,limit=100){
+ if(measure(label)<=limit)return label;
  const characters=Array.from(label);
- do{characters.pop();}while(characters.length&&measure(characters.join("")+"...")>100);
+ do{characters.pop();}while(characters.length&&measure(characters.join("")+"...")>limit);
  return characters.join("")+"...";
+}
+export function tooltipBox(size:{width:number;height:number},point:{x:number;y:number},lines:string[],measure:Measure){
+ const maxTipWidth=Math.max(48,size.width-8);
+ const texts=lines.map(line=>chartCategoryLabel(line,measure,maxTipWidth-24));
+ const width=Math.min(maxTipWidth,Math.max(...texts.map(measure))+24),height=texts.length*20+12;
+ const left=point.x+12+width>size.width-4?point.x-width-12:point.x+12;
+ const clamp=(position:number,limit:number)=>Math.max(4,Math.min(position,limit-4));
+ return {texts,width,height,x:clamp(left,size.width-width),y:clamp(point.y+12,size.height-height)};
 }
 type ChartInput={width:number;height:number;categories:boolean;labels:readonly string[];series:readonly(readonly number[])[];measure:Measure};
 export function chartLayout({width,height,categories,labels,series,measure}:ChartInput){
