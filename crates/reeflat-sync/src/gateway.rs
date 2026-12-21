@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+mod agent;
+mod runs;
 pub struct Gateway {
     pub host: Option<Arc<Host>>,
     pub hub: Option<Arc<SyncHub>>,
@@ -32,6 +34,7 @@ pub(crate) struct Server {
     pub(crate) config: Gateway,
     sessions: Mutex<BTreeMap<String, Instant>>,
     attempts: Mutex<(Instant, u8)>,
+    agents: agent::Agents,
     normal: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
     events: Arc<Semaphore>,
@@ -40,9 +43,13 @@ pub(crate) struct Server {
 }
 impl Gateway {
     pub fn routes(self, stop: Context) -> Router {
+        self.mount(stop, false)
+    }
+    pub(crate) fn mount(self, stop: Context, desktop: bool) -> Router {
         Router::new()
             .fallback(dispatch)
             .with_state(Arc::new(Server {
+                agents: agent::Agents::new(desktop),
                 config: self,
                 clients: Mutex::default(),
                 sessions: Mutex::default(),
@@ -114,6 +121,13 @@ impl Server {
         )
             .into_response()
     }
+    fn authenticated(&self, bearer: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(bearer)
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(43200))
+    }
     async fn acquire(&self, path: &str) -> Option<OwnedSemaphorePermit> {
         let pool = match path {
             "/api/events" | "/api/agent/events" => &self.events,
@@ -149,6 +163,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         "authorization",
         "origin",
         "content-type",
+        "mcp-session-id",
+        "mcp-protocol-version",
         crate::clients::HEADER,
     ] {
         if headers.get_all(name).iter().count() > 1 {
@@ -173,6 +189,24 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     {
         return reject(404);
     }
+    let bearer = field("authorization")
+        .strip_prefix("Bearer ")
+        .unwrap_or_default();
+    if matches!(path, "/api" | "/api/agent" | "/mcp/agent")
+        || path == "/mcp" && bearer.starts_with("rf_agent_")
+    {
+        let mut response = server.agents.serve(&server, &parts, body, bearer).await;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::HeaderValue::from_static("nosniff"),
+        );
+        return response;
+    }
+    let stream = path == "/api/agent/events";
     let client_path = path == "/api/views/client";
     if !(client_path && parts.method == "DELETE"
         || matches!(parts.method.as_str(), "GET" | "POST")
@@ -194,18 +228,9 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     }
     let login = path == "/api/auth/login";
     let docs = (path == "/api/docs" || path.starts_with("/api/docs/")) && parts.method == "GET";
-    let bearer = field("authorization")
-        .strip_prefix("Bearer ")
-        .unwrap_or_default();
-    let browser = server
-        .sessions
-        .lock()
-        .unwrap()
-        .get(bearer)
-        .is_some_and(|time| time.elapsed() < Duration::from_secs(43200));
-    let agent = matches!(path, "/api/agent" | "/mcp/agent" | "/api" | "/mcp")
-        && bearer.starts_with("rf_agent_");
-    if !sync && !login && !docs && !agent && !browser && !same(&cfg.bearer, bearer) {
+
+    let browser = server.authenticated(bearer);
+    if !sync && !login && !docs && !browser && (stream || !same(&cfg.bearer, bearer)) {
         return reject(401);
     }
     if docs {
@@ -289,7 +314,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     };
     let limit = if login {
         2048
-    } else if agent || path == "/api/events" {
+    } else if stream || path == "/api/events" {
         16384
     } else if sync {
         (64 << 20) + 65536
@@ -298,6 +323,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     };
     let raw = match tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) if stream => return runs::invalid(),
         Ok(Err(_)) => return reject(413),
         Err(_) => return reject(408),
     };
@@ -344,6 +370,12 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         })
         .await
         .unwrap_or_else(|_| reject(500));
+    }
+    if stream {
+        if parts.method != "POST" {
+            return reject(405);
+        }
+        return runs::start(server.clone(), bearer.to_owned(), &raw, slot).await;
     }
     let input = if parts.method == "GET" {
         Value::Null
@@ -416,7 +448,6 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         return events(api, ctx, input, slot);
     }
     let origin = cfg.origin.clone();
-    let token = agent.then(|| bearer.to_owned());
     let route = path.to_owned();
     let scope = scope.into_owned();
     tokio::task::spawn_blocking(move || {
@@ -432,12 +463,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 public.catalog(query.get("plugin").map_or("", String::as_str))
             }
             ("GET", "/api/openapi.json") => document(&public.operations(), &origin),
-            ("POST", "/api/agent" | "/api") if agent => {
-                public.agent(token.as_deref().unwrap(), &input)
-            }
-            ("POST", "/mcp/agent") if agent => public.mcp(&input, token.as_deref()),
-            ("POST", "/mcp") => public.mcp(&input, token.as_deref()),
-            ("POST", _) if !scope.is_empty() => public.mcp(&input, None),
+            ("POST", "/mcp") => public.mcp(&input),
+            ("POST", _) if !scope.is_empty() => public.mcp(&input),
             ("POST", _) if route.starts_with("/api/operations/") => {
                 let Ok(operation) =
                     percent_encoding::percent_decode_str(&route["/api/operations/".len()..])

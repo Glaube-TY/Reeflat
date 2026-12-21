@@ -116,6 +116,7 @@ fn unpack(effect: CallEffect) -> Result<Value> {
             "forbidden" => DENIED,
             "not_found" => MISSING,
             "plugin_busy" => BUSY,
+            "agent_approval_unavailable" => Error("agent_approval_unavailable"),
             "body_too_large" => LARGE,
             "cancelled" => Error("cancelled"),
             "plugin_outcome_unknown" => Error("plugin_outcome_unknown"),
@@ -145,6 +146,7 @@ struct DifferenceExport {
     size: u64,
 }
 pub struct Host {
+    approval_key: ring::hmac::Key,
     search_key: ring::hmac::Key,
     root: Arc<Root>,
     device: String,
@@ -304,6 +306,11 @@ impl Host {
         let mut search_secret = [0; 32];
         getrandom::fill(&mut search_secret).map_err(|_| UNAVAILABLE)?;
         let host = Arc::new(Self {
+            approval_key: ring::hmac::Key::generate(
+                ring::hmac::HMAC_SHA256,
+                &ring::rand::SystemRandom::new(),
+            )
+            .map_err(|_| UNAVAILABLE)?,
             search_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &search_secret),
             accounts,
             providers: agent::Providers::default(),
@@ -415,6 +422,8 @@ impl Host {
                 && !name.starts_with("platform.events.")
                 && !name.starts_with("platform.account.");
             let assistant = name.starts_with("platform.agent.");
+            let external_call = name == "platform.agent.external.call";
+            let run_events = name == "platform.agent.run.events";
             let browser_workbench = self.options.backend == "docker"
                 && (assistant
                     || workbench::handles(&name)
@@ -448,6 +457,12 @@ impl Host {
                 && !name.ends_with(".configure");
             let d = Descriptor {
                 available: Some(Arc::new(move |ctx| {
+                    if external_call && !ctx.transport.is_empty() {
+                        return ctx.external_agent
+                            && !ctx.browser_session
+                            && ctx.session().is_none()
+                            && matches!(ctx.transport.as_str(), "http" | "mcp");
+                    }
                     if assistant
                         && (ctx.session().is_some()
                             || !matches!(ctx.transport.as_str(), "" | "http"))
@@ -459,7 +474,7 @@ impl Host {
                         || browser_workbench
                             && ctx.browser_session
                             && ctx.session().is_none()
-                            && ctx.view_client.is_some()
+                            && (ctx.view_client.is_some() || run_events)
                         || browser_center && ctx.browser_session && ctx.session().is_none()
                 })),
                 watchable: v["watchable"] == true,
@@ -612,7 +627,7 @@ impl Host {
                 },
                 capabilities: &caps,
                 agent_request: ctx.agent_request.as_str(),
-                external_transport: !ctx.transport.is_empty(),
+                external_transport: ctx.external_agent || !ctx.transport.is_empty(),
                 resources: Some((&self.directory, self.as_ref())),
             }
             .call(ctx, op, bytes);

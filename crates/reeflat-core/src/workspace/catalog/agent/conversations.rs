@@ -15,7 +15,7 @@ pub(super) struct Conversation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expires_at: Option<i64>,
+    pub(super) expires_at: Option<i64>,
     pub revision: i64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pinned: bool,
@@ -31,7 +31,7 @@ pub(super) struct Conversation {
     fork_message: String,
     pub messages: Vec<Message>,
     #[serde(skip_serializing_if = "String::is_empty")]
-    credential_digest: String,
+    pub(super) credential_digest: String,
 }
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -134,7 +134,7 @@ pub(super) fn timestamp() -> Result<String> {
         .map_err(|_| BAD)
 }
 impl Conversation {
-    fn new(key: String) -> Result<Self> {
+    pub(super) fn new(key: String) -> Result<Self> {
         Ok(Self {
             id: key,
             updated_at: timestamp()?,
@@ -218,7 +218,7 @@ impl Store<'_> {
         )?;
         Ok(session)
     }
-    fn sessions(&self) -> Result<Vec<Conversation>> {
+    pub(super) fn sessions(&self) -> Result<Vec<Conversation>> {
         let mut rows: Vec<Conversation> = self.records("session:", 128)?;
         for row in &mut rows {
             row.normalize()
@@ -443,7 +443,9 @@ impl Store<'_> {
             }
             "sessions.read" => {
                 let page: Page = parse(input)?;
-                self.session(&page.id)?.page(self, page.before, true)
+                let session = self.session(&page.id)?;
+                require(session.external != Some(true), DENIED)?;
+                session.page(self, page.before, true)
             }
             "sessions.search" if shape(&input, "query", "") => self.search(string(&input, "query")),
             "sessions.change" => self.edit_session(parse(input)?),
@@ -457,6 +459,7 @@ impl Store<'_> {
                     is_id(&v.session_id) && is_id(&v.message_id) && v.version > 0,
                     INVALID,
                 )?;
+                require(self.session(&v.session_id)?.external != Some(true), DENIED)?;
                 let mut version: Message = self
                     .read(&format!(
                         "reply-version:{}:{}:{}",

@@ -293,6 +293,7 @@ struct Delivery {
 
 #[derive(Clone, Default)]
 pub struct Context {
+    pub external_agent: bool,
     pub agent_request: String,
     pub agent_provider: Option<String>,
     pub view_client: Option<String>,

@@ -13,11 +13,7 @@ fn external_metadata_and_group_rollback() -> Result<()> {
         assert!(summaries[0].get("messages").is_none()&&summaries[0].get("credentialDigest").is_none());
         Ok(())
     })?;
-    assert!(
-        call(&h, "sessions.read", json!({"id":key}))?
-            .get("credentialDigest")
-            .is_none()
-    );
+    assert_eq!(call(&h, "sessions.read", json!({"id":key})), Err(DENIED));
     assert_eq!(
         call(&h, "sessions.search", json!({"query":"Retained"}))?,
         json!([])
@@ -188,7 +184,7 @@ fn conversations_directory_and_results() -> Result<()> {
         .into_iter()
         .filter(|d| d.operation_id.starts_with("platform.agent."))
         .collect::<Vec<_>>();
-    assert_eq!(directory.len(), 35);
+    assert_eq!(directory.len(), 38);
     assert_eq!(
         directory
             .iter()

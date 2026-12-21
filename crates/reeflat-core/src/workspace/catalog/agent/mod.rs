@@ -3,6 +3,7 @@ use serde::de::DeserializeOwned;
 mod approval;
 mod codec;
 mod execution;
+mod external;
 mod journal;
 mod meter;
 mod tools;
@@ -73,6 +74,7 @@ fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
 struct Store<'a> {
     db: &'a Connection,
     secrets: &'a dyn SecretProtector,
+    path: &'a Path,
     scope: String,
 }
 fn decode<T: DeserializeOwned>(raw: String) -> Result<T> {
@@ -166,6 +168,7 @@ impl Providers {
         run(&Store {
             db: &stores.db[0],
             secrets: stores.secrets.as_ref(),
+            path: &stores.path,
             scope: format!("agent:{}:{}", stores.g.core_id, h.device),
         })
     }
@@ -222,6 +225,10 @@ impl Providers {
         bytes: &[u8],
     ) -> Result<Value> {
         require(ctx.session().is_none(), DENIED)?;
+        if op == "external.call" {
+            require(bytes.len() <= 65536, INVALID)?;
+            return self.external(h, ctx, parse(argument(bytes)?)?);
+        }
         require(bytes.len() <= 24000, INVALID)?;
         let input = argument(bytes)?;
         require(input.is_object(), INVALID)?;
@@ -275,6 +282,9 @@ impl Providers {
             || matches!(op, "models.save" | "models.delete"))
         .then(|| self.preferences.lock().unwrap());
         match op {
+            "external.issue" | "external.revoke" => {
+                self.access(h, ctx, |s| s.credential(op, &input))
+            }
             "sessions.approval" | "run.start" | "run.events" | "run.cancel" => {
                 self.execution(h, ctx, op, input)
             }

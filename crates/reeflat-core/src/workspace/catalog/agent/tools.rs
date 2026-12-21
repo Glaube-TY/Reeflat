@@ -71,15 +71,20 @@ pub(super) struct Target {
     pub key: String,
     pub installation: String,
     pub digest: String,
+    transport: String,
     binding: Option<Arc<Binding>>,
 }
 impl Target {
     pub fn get(h: &Host, key: &str) -> Result<Self> {
+        Self::for_transport(h, key, "")
+    }
+    pub fn for_transport(h: &Host, key: &str, transport: &str) -> Result<Self> {
         if key == PLATFORM {
             return Ok(Self {
                 key: key.into(),
                 installation: String::new(),
                 digest: String::new(),
+                transport: String::new(),
                 binding: None,
             });
         }
@@ -89,6 +94,7 @@ impl Target {
             key: key.into(),
             installation: b.installation.clone(),
             digest: b.package.digest.clone(),
+            transport: transport.into(),
             binding: Some(b),
         })
     }
@@ -97,7 +103,9 @@ impl Target {
             .setting("plugin-api-access")?
             .unwrap_or_else(|| json!({"enabled":true}));
         require(access["enabled"] == true, DENIED)?;
-        let mut entries = h.api().discover(&Context::default());
+        let mut discovery = Context::default();
+        discovery.transport = self.transport.clone();
+        let mut entries = h.api().discover(&discovery);
         if let Some(b) = &self.binding {
             require(
                 b.current()
@@ -132,7 +140,7 @@ impl Target {
     fn trusted(&self) -> bool {
         self.binding.as_ref().is_none_or(|b| b.builtin)
     }
-    fn catalog(&self, h: &Host) -> Result<Vec<Value>> {
+    pub fn catalog(&self, h: &Host) -> Result<Vec<Value>> {
         let entries = self.operations(h)?;
         let all = entries.iter().collect::<Vec<_>>();
         let mut visible = vec![];
@@ -215,10 +223,12 @@ impl Target {
         scoped.agent_provider = Some(self.key.clone());
         scoped.agent_request = request.into();
         scoped.read_only = !write;
-        scoped.transport.clear();
+        scoped.transport.clone_from(&self.transport);
         scoped.check_current().map_err(|_| DENIED)?;
-        h.providers
-            .access(h, &scoped, |s| require(s.settings()?.enabled, DENIED))?;
+        if !ctx.external_agent {
+            h.providers
+                .access(h, &scoped, |s| require(s.settings()?.enabled, DENIED))?;
+        }
         let effect = h.api().invoke(&scoped, &d.operation_id, Some(&raw(input)?));
         scoped
             .check_current()

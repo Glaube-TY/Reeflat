@@ -13,7 +13,7 @@ pub(super) struct Run {
     ctx: Context,
     view: Mutex<Value>,
 }
-fn rank(mode: &str) -> Result<u8> {
+pub(super) fn rank(mode: &str) -> Result<u8> {
     match mode {
         "request" => Ok(1),
         "assisted" => Ok(2),

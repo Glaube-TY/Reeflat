@@ -182,7 +182,7 @@ impl Public<'_> {
         }
         success(json!({"platform":{"operationCount":count,"groups":groups},"plugins":items}))
     }
-    pub fn mcp(&self, request: &Value, agent: Option<&str>) -> Value {
+    pub fn mcp(&self, request: &Value) -> Value {
         let id = &request["id"];
         let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
         if request["jsonrpc"] != "2.0" {
@@ -195,13 +195,11 @@ impl Public<'_> {
         }
         let result = match request["method"].as_str().unwrap_or_default() {
             "initialize" => {
-                json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":if agent.is_some(){"Reeflat Agent"}else{"Reeflat"},"version":APP_VERSION}})
+                json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"Reeflat","version":APP_VERSION}})
             }
             "ping" | "notifications/initialized" => json!({}),
             "tools/list" => {
-                let tools = if agent.is_some() {
-                    json!([{"name":"reeflat_agent","inputSchema":{"type":"object"}}])
-                } else if scoped {
+                let tools = if scoped {
                     json!(ops.iter().map(|op|{
  let mut schema=json!(op.input_schema);
  if schema["type"]!="object"{if schema.is_null(){schema=json!({})}schema=json!({"type":"object","properties":{"input":schema},"required":["input"],"additionalProperties":false})}
@@ -217,12 +215,7 @@ impl Public<'_> {
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
                 let args = &request["params"]["arguments"];
-                let receipt = if let Some(token) = agent {
-                    if name != "reeflat_agent" {
-                        return error(-32602, "Invalid params");
-                    }
-                    self.agent(token, args)
-                } else if scoped {
+                let receipt = if scoped {
                     let Some(op) = ops.iter().find(|op| op.operation_key == name) else {
                         return error(-32602, "Invalid params");
                     };
@@ -251,14 +244,6 @@ impl Public<'_> {
             _ => return error(-32601, "Method not found"),
         };
         json!({"jsonrpc":"2.0","id":id,"result":result})
-    }
-    pub fn agent(&self, token: &str, request: &Value) -> Value {
-        call(
-            self.api,
-            self.ctx,
-            "platform.agent.external.call",
-            &json!({"token":token,"call":request,"approval":null}),
-        )
     }
 }
 pub fn tool_result(receipt: Value) -> Value {

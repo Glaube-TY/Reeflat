@@ -77,6 +77,9 @@ pub(super) fn eligible(descriptor: &Descriptor, all: &[&Descriptor], builtin: bo
     })
 }
 pub(super) fn plugins(h: &Host) -> Result<Value> {
+    directory(h, &Context::default())
+}
+pub(super) fn directory(h: &Host, ctx: &Context) -> Result<Value> {
     let access = h
         .setting("plugin-api-access")?
         .unwrap_or_else(|| json!({"enabled":true}));
@@ -93,6 +96,7 @@ pub(super) fn plugins(h: &Host) -> Result<Value> {
             .iter()
             .filter(|d| {
                 d.provider == key
+                    && (ctx.transport.is_empty() || d.transports.contains(&ctx.transport))
                     && !d.api_contract_key.is_empty()
                     && (!allowed
                         || !array(&access, "disabledOperations").contains(&json!(format!(

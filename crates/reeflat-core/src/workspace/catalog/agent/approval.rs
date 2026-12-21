@@ -71,7 +71,7 @@ pub(super) fn previous(h: &Host, run: &Run, items: &[Value]) -> Result<Option<Va
                 a["status"] != "skipped" && a["requestId"].is_string() && identity(a) == key
             }) {
                 require(!unresolved(p), PENDING)?;
-                target(h, a)?;
+                target(h, a, "")?;
                 matched.push(a);
                 break;
             }
@@ -89,7 +89,7 @@ pub(super) fn previous(h: &Host, run: &Run, items: &[Value]) -> Result<Option<Va
         json!({"status":"partial","receipt":reply.to_string(),"detail":"Through their original receipts, the matching actions are already recorded. Submit only new actions."})
     }))
 }
-fn fingerprint(plan: &Value) -> String {
+pub(super) fn fingerprint(plan: &Value) -> String {
     let mut immutable = plan.clone();
     let fields = immutable.as_object_mut().unwrap();
     fields.remove("status");
@@ -150,7 +150,15 @@ fn validate(s: &Store<'_>, p: &Value, key: &str) -> Result<()> {
             && is_id(key)
             && p["version"] == 1
             && p["owner"] == s.scope
-            && is_id(string(p, "runId"))
+            && match p.get("transport") {
+                None => is_id(string(p, "runId")),
+                Some(v) => {
+                    matches!(v.as_str(), Some("http" | "mcp"))
+                        && p["runId"] == ""
+                        && array(p, "actions").len() == 1
+                        && p["actions"][0]["id"] == key
+                }
+            }
             && is_id(string(p, "sessionId"))
             && (1..=8).contains(&array(p, "actions").len())
             && array(p, "actions")
@@ -196,15 +204,15 @@ impl Store<'_> {
         }
         Ok(plans)
     }
-    fn confirmation(&self, key: &str) -> Result<Value> {
+    pub(super) fn confirmation(&self, key: &str) -> Result<Value> {
         require(is_id(key), INVALID)?;
         let plan = self.read(&format!("confirmation:{key}"))?.ok_or(MISSING)?;
         validate(self, &plan, key)?;
         Ok(plan)
     }
 }
-fn target(h: &Host, a: &Value) -> Result<Target> {
-    let t = Target::get(h, string(a, "pluginKey"))?;
+pub(super) fn target(h: &Host, a: &Value, transport: &str) -> Result<Target> {
+    let t = Target::for_transport(h, string(a, "pluginKey"), transport)?;
     require(
         a["installationId"] == t.installation && a["packageDigest"] == t.digest,
         CONFLICT,
@@ -231,7 +239,8 @@ fn target(h: &Host, a: &Value) -> Result<Target> {
     }
     Ok(t)
 }
-fn stage(h: &Host, p: &mut Value, selected: Option<&Value>) -> Result<()> {
+pub(super) fn stage(h: &Host, p: &mut Value, selected: Option<&Value>) -> Result<()> {
+    let transport = string(p, "transport").to_owned();
     let mut chosen = BTreeSet::new();
     if let Some(v) = selected {
         for key in v.as_array().ok_or(INVALID)? {
@@ -253,7 +262,7 @@ fn stage(h: &Host, p: &mut Value, selected: Option<&Value>) -> Result<()> {
             a["status"] = json!("skipped");
             continue;
         }
-        target(h, a)?;
+        target(h, a, &transport)?;
         a["requestId"] = if a["kind"] == "plugin" && a["arguments"]["requestId"].is_string() {
             a["arguments"]["requestId"].clone()
         } else {
@@ -344,7 +353,12 @@ fn observe(a: &mut Value, v: &Value, receipt: bool) {
     }
 }
 fn reconcile(h: &Arc<Host>, ctx: &Context, a: &mut Value) -> Result<()> {
-    let t = target(h, a)?;
+    let transport = if ctx.external_agent {
+        ctx.transport.as_str()
+    } else {
+        ""
+    };
+    let t = target(h, a, transport)?;
     let op = string(a, "outcome");
     if op.is_empty() {
         return Ok(());
@@ -369,7 +383,7 @@ fn reconcile(h: &Arc<Host>, ctx: &Context, a: &mut Value) -> Result<()> {
     }
     require(input["requestId"] == a["requestId"], DENIED)?;
     let result = t.invoke(h, ctx, op, &input, string(a, "requestId"))?;
-    target(h, a)?;
+    target(h, a, transport)?;
     observe(a, &result, true);
     Ok(())
 }
@@ -389,7 +403,33 @@ fn finish(plan: &mut Value) {
         "partial"
     })
 }
+pub(super) fn automatic(mode: &str, actions: &[Value]) -> bool {
+    mode == "full-access" || mode == "assisted" && actions.iter().all(|a| a["safety"] == "routine")
+}
+pub(super) fn decide(
+    h: &Host,
+    plan: &mut Value,
+    choice: &str,
+    selected: Option<&Value>,
+) -> Result<()> {
+    if choice == "approve" {
+        stage(h, plan, selected)
+    } else {
+        require(choice == "reject", INVALID)?;
+        plan["status"] = json!("rejected");
+        for a in plan["actions"].as_array_mut().ok_or(BAD)? {
+            a["status"] = json!("skipped")
+        }
+        Ok(())
+    }
+}
 impl Providers {
+    pub(super) fn with_decision<T>(&self, key: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        require(self.decisions.lock().unwrap().insert(key.into()), BUSY)?;
+        let result = run();
+        self.decisions.lock().unwrap().remove(key);
+        result
+    }
     pub(super) fn propose(
         &self,
         h: &Arc<Host>,
@@ -398,11 +438,10 @@ impl Providers {
         actions: Vec<Value>,
     ) -> Result<Value> {
         ctx.check_current().map_err(|_| DENIED)?;
-        let automatic = run.mode == "full-access"
-            || run.mode == "assisted" && actions.iter().all(|a| a["safety"] == "routine");
+        let automatic = automatic(&run.mode, &actions);
         require((1..=8).contains(&actions.len()), INVALID)?;
         for a in &actions {
-            target(h, a)?;
+            target(h, a, "")?;
         }
         let mut p = json!({"id":id()?,"sessionId":run.sid,"runId":run.key,"version":1,"installationId":"","actions":actions,"status":"pending"});
         if automatic {
@@ -424,8 +463,15 @@ impl Providers {
         }
         Ok(p)
     }
-    fn apply(&self, h: &Arc<Host>, ctx: &Context, p: &mut Value, check: bool) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        h: &Arc<Host>,
+        ctx: &Context,
+        p: &mut Value,
+        check: bool,
+    ) -> Result<()> {
         let sid = string(p, "sessionId").to_owned();
+        let transport = string(p, "transport").to_owned();
         let key = format!("confirmation:{}", string(p, "id"));
         let save = |plan: &Value| self.access(h, &Context::default(), |s| s.save(&key, &plan));
         for i in 0..array(p, "actions").len() {
@@ -443,7 +489,7 @@ impl Providers {
                 action["code"] = json!("not_submitted");
                 continue;
             }
-            let t = match target(h, action) {
+            let t = match target(h, action, &transport) {
                 Ok(t) => t,
                 Err(e) => {
                     action["status"] = json!("failed");
@@ -467,7 +513,9 @@ impl Providers {
             };
             match result {
                 Ok(reply) if matches!(string(a, "kind"), "plugin" | "journal-attachment") => {
-                    if let Err(e) = reconcile(h, &Context::default(), a) {
+                    let detached = Context::default();
+                    let receipt_ctx = if ctx.external_agent { ctx } else { &detached };
+                    if let Err(e) = reconcile(h, receipt_ctx, a) {
                         a["code"] = json!(e.0)
                     }
                     drop(reply)
@@ -509,8 +557,7 @@ impl Providers {
         let check = op == "confirmations.check";
         let choice = string(input, "decision");
         require(check || matches!(choice, "approve" | "reject"), INVALID)?;
-        require(self.decisions.lock().unwrap().insert(key.into()), BUSY)?;
-        let result = (|| {
+        self.with_decision(key, || {
             let mut plan = self.access(h, ctx, |s| s.confirmation(key))?;
             let rid = string(&plan, "runId").to_owned();
             require(plan.get("transport").is_none(), DENIED)?;
@@ -525,14 +572,7 @@ impl Providers {
                     return Ok(public(plan));
                 }
                 require(!self.active(&rid), BUSY)?;
-                if choice == "approve" {
-                    stage(h, &mut plan, input.get("selectedActionIds"))?
-                } else {
-                    plan["status"] = json!("rejected");
-                    for a in plan["actions"].as_array_mut().ok_or(BAD)? {
-                        a["status"] = json!("skipped")
-                    }
-                }
+                decide(h, &mut plan, choice, input.get("selectedActionIds"))?;
                 self.access(h, ctx, |s| {
                     let sid = string(&plan, "sessionId");
                     let session = s.session(sid)?;
@@ -563,8 +603,6 @@ impl Providers {
                 self.continue_plan(h, ctx, &plan)?
             }
             Ok(public(plan))
-        })();
-        self.decisions.lock().unwrap().remove(key);
-        result
+        })
     }
 }

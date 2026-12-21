@@ -1,4 +1,5 @@
 use super::*;
+mod external;
 use crate::public::{Public, document, failure, tool_result};
 use axum::{
     Router,
@@ -417,14 +418,14 @@ async fn same_principal_distinct_entries_and_revocation() {
         assert_eq!(http["ok"], allowed, "{http}");
         let (_, mcp) = send(&routes, "/mcp", "owner", rpc(op)).await;
         assert_eq!(mcp["result"]["structuredContent"]["ok"], allowed, "{mcp}");
-        let (_, external) = send(
+        let (status, _) = send(
             &routes,
             "/api/agent",
             "rf_agent_fixture",
             json!({"action":"invoke","operationId":op,"input":{}}),
         )
         .await;
-        assert_eq!(external["ok"], false, "{external}");
+        assert_eq!(status, 401);
     }
     let (_, encoded) = send(
         &routes,

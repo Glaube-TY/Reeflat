@@ -89,7 +89,7 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
                     let changed = shutdown.clone();
                     let closing = status.clone();
                     let current = host.clone();
-                    let _ = axum::serve(socket, gateway.routes(stop.clone()))
+                    let _ = axum::serve(socket, gateway.mount(stop.clone(), true))
                         .with_graceful_shutdown(async move {
                             while !changed.load(Ordering::Acquire) {
                                 tokio::time::sleep(Duration::from_millis(250)).await;
