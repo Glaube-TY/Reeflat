@@ -1,4 +1,4 @@
-import {View,Text,Scroll,signal,windowSize,type ViewRef} from "nsh";
+import {View,Text,Scroll,signal,windowSize,cleanup,keymap,type ViewRef} from "nsh";
 import {Input} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 import {presentLayer,layers} from "./LayerHost";
@@ -16,13 +16,23 @@ export function agentDialog(key:string,title:string,width:number,body:()=>Conten
    <Scroll style={{flexShrink:1}}><View style={{width:size()-2,paddingHorizontal:20,paddingVertical:16,gap:key==="provider-models"?4:key==="assistant-provider"?windowSize().width<=648?6:12:12}}>{body()}</View></Scroll>
   </View>});
 }
-export function AgentInput(p:{scope:SettingsScope;label:string;inline?:boolean;search?:boolean;placeholder?:string;secret?:boolean;readonly?:boolean;limit?:number;value:string;disabled?:boolean;set?:(s:string)=>void;focus?:()=>void;submit?:()=>unknown;commit?:()=>unknown;bind?:(node:ViewRef)=>void}){
+export function AgentInput(p:{scope:SettingsScope;label:string;inline?:boolean;search?:boolean;placeholder?:string;secret?:boolean;readonly?:boolean;limit?:number;stepRange?:[number,number,number];value:string;disabled?:boolean;set?:(s:string)=>void;focus?:()=>void;submit?:()=>unknown;commit?:()=>unknown;bind?:(node:ViewRef)=>void}){
  const focused=signal(false);
+ let composing=false,releaseKeys:(()=>void)|undefined;
+ const stopKeys=()=>{releaseKeys?.();releaseKeys=undefined;};
+ function step(direction:number){
+  if(!p.stepRange||p.disabled||composing)return;
+  const [min,max,increment]=p.stepRange;
+  const entered=Number(p.value),units=((Number.isFinite(entered)?entered:0)-min)/increment;
+  const aligned=direction>0?Math.floor(units+1e-8)+1:Math.ceil(units-1e-8)-1;
+  p.set?.(String(Number(Math.min(max,Math.max(min,min+aligned*increment)).toFixed(1))));
+ }
+ cleanup(stopKeys);
  return <View style={{gap:4,minWidth:0,flexShrink:1}}>
   {!p.inline&&heading(p.label)}
   <View class="flex-row items-center" style={{gap:8,paddingHorizontal:10,height:controlHeight(p.scope)+(agentTouch(p.scope)?2:0),backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderRadius:6,borderWidth:1,borderColor:focused()?theme().accent:theme()[p.search?"border-soft":"input-border"]}}>
    {p.search&&<Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>}
-   <Input ref={node=>p.bind?.(node)} accessibilityLabel={p.label} testID={p.label} placeholder={p.placeholder??""} value={p.value} autoCapitalize="none" autoCorrect={false} masked={p.secret} readonly={p.readonly} selectTextOnFocus={p.readonly} maxLength={p.limit} disabled={p.disabled} onSubmit={()=>{const action=p.submit??p.commit;if(action)run(action);}} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>{focused.set(true);p.focus?.();}} onBlur={()=>{focused.set(false);if(p.commit)run(p.commit);}} onChange={event=>p.set?.(event.value)} style={{flex:1,minWidth:0,height:agentTouch(p.scope)?44:34,fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"],backgroundColor:"transparent",borderWidth:0,padding:0}}/>
+   <Input ref={node=>p.bind?.(node)} accessibilityLabel={p.label} testID={p.label} placeholder={p.placeholder??""} value={p.value} autoCapitalize="none" autoCorrect={false} masked={p.secret} readonly={p.readonly} selectTextOnFocus={p.readonly} maxLength={p.limit} disabled={p.disabled} onSubmit={()=>{const action=p.submit??p.commit;if(action&&!composing)run(action);}} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} onFocus={()=>{focused.set(true);p.focus?.();stopKeys();if(p.stepRange)releaseKeys=keymap.bind({up:()=>step(1),down:()=>step(-1)},{when:"always",forFocus:true,repeat:true});}} onBlur={()=>{stopKeys();focused.set(false);if(p.commit)run(p.commit);}} onChange={event=>p.set?.(event.value)} style={{flex:1,minWidth:0,height:agentTouch(p.scope)?44:34,fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"],backgroundColor:"transparent",borderWidth:0,padding:0}}/>
   </View>
  </View>;
 }

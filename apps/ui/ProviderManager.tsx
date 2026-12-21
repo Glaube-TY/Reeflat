@@ -16,6 +16,11 @@ const contextWindowSourceLabels={override:'settings.contextWindowSourceOverride'
 const maximumContextWindow=16777216;
 
 
+function temperatureText(value?:number){
+ if(value===undefined)return "";
+ const tenth=Math.round(value*10)/10;
+ return String(Math.fround(tenth)===value?tenth:value);
+}
 export function requiresNewKey(saved:Model,draft:Model){
  return !!saved.keyMask&&saved.baseUrl!==draft.baseUrl.trim();
 }
@@ -132,14 +137,14 @@ function ProviderModelChoices(scope:SettingsScope,provider:()=>Model,busy:()=>bo
 
 export function ProviderManager(scope:SettingsScope,providers:()=>Model[],reload:()=>Promise<void>,trigger:ViewRef){
  const t=message(scope),saved=signal(providers()[0]??newProvider),draft=signal(saved());
- const secret=signal(""),status=signal(""),busy=signal(false),connection=signal(false),temperature=signal(String(saved().temperature??""));
+ const secret=signal(""),status=signal(""),busy=signal(false),connection=signal(false),temperature=signal(temperatureText(saved().temperature));
  const selection=signal<ModelSelection|undefined>(undefined);
  const proxyKeys=Object.keys(proxyModes) as ProviderProxyMode[];
  const proxy=()=>draft().proxyMode??(draft().proxyUrl?"manual":"inherit");
  const chosen=()=>selectAvailableModel([draft()],selection());
  const changedAddress=()=>requiresNewKey(saved(),draft());
  const reset=(provider:Model)=>{
-  saved.set(provider);draft.set(provider);temperature.set(String(provider.temperature??""));secret.set("");status.set("");
+  saved.set(provider);draft.set(provider);temperature.set(temperatureText(provider.temperature));secret.set("");status.set("");
  };
  let first:ViewRef,choices:ViewRef,flight:Promise<boolean>|undefined;
  function perform(work:()=>Promise<boolean>){
@@ -152,7 +157,7 @@ export function ProviderManager(scope:SettingsScope,providers:()=>Model[],reload
  function persist(clear=false,choice?:ModelChoice,closing=false){
   if(flight)return flight;
   const current=draft();
-  if(!clear&&!choice&&!secret()&&JSON.stringify(current)===JSON.stringify(saved())&&temperature()===String(saved().temperature??""))return Promise.resolve(true);
+  if(!clear&&!choice&&!secret()&&JSON.stringify(current)===JSON.stringify(saved())&&temperature()===temperatureText(saved().temperature))return Promise.resolve(true);
   if(!clear&&changedAddress()&&!secret().trim())return Promise.resolve(false);
   if(!current.name.trim()||!current.baseUrl.trim()||proxy()==="manual"&&!current.proxyUrl?.trim())return Promise.resolve(closing?failed():false);
   if(!Number.isInteger(current.timeoutSeconds)||current.timeoutSeconds<5||current.timeoutSeconds>600||temperature()!==""&&!/^(?:[01](?:\.\d)?|2(?:\.0)?)$/.test(temperature()))return Promise.resolve(failed());
@@ -220,8 +225,8 @@ export function ProviderManager(scope:SettingsScope,providers:()=>Model[],reload
    {connection()&&<>
     <AgentSelect scope={scope} title={t("settings.networkProxyMode")} options={proxyKeys.map(key=>t(proxyModes[key]))} selected={proxyKeys.indexOf(proxy())} disabled={busy()} change={index=>{update({proxyMode:proxyKeys[index]});return save();}}/>
     {proxy()==="manual"&&<AgentInput scope={scope} label={t("settings.proxyUrl")} limit={2048} value={draft().proxyUrl??""} set={proxyUrl=>update({proxyUrl})} disabled={busy()} commit={save}/>}
-    <AgentInput scope={scope} label={t("settings.timeoutSeconds")} value={String(draft().timeoutSeconds||"")} set={value=>update({timeoutSeconds:Number(value)})} disabled={busy()} commit={save}/>
-    <AgentInput scope={scope} label={t("settings.temperature")} value={temperature()} set={temperature.set} disabled={busy()} commit={save}/>
+    <AgentInput scope={scope} label={t("settings.timeoutSeconds")} stepRange={[5,600,1]} value={String(draft().timeoutSeconds||"")} set={value=>update({timeoutSeconds:Number(value)})} disabled={busy()} commit={save}/>
+    <AgentInput scope={scope} label={t("settings.temperature")} stepRange={[0,2,0.1]} value={temperature()} set={temperature.set} disabled={busy()} commit={save}/>
     {!!saved().keyMask&&<Button variant="text" alignStart fontSize={13} color={theme()["text-secondary"]} label={t("settings.clearKey")} height={actionHeight()} disabled={busy()} press={()=>persist(true)}/>}
    </>}
   </View>

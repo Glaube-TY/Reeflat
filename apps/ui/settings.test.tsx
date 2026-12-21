@@ -163,6 +163,19 @@ test("外部凭据提示人工批准限制并支持签发与撤销",async()=>{
  }finally{app.dispose();}
 });
 
+test("凭据名称回车只签发一次并可撤销",async()=>{
+ const {app,writes}=await settingsApp(1280,"agent");
+ try{
+  await app.press("id:settings-tab-network");await app.press("id:外部 Agent");
+  await app.type("id:连接名称","   ");await app.keyboard.press("enter");
+  expect(writes).toEqual([]);
+  await app.type("id:连接名称","keyboard");await app.keyboard.press("enter");
+  await app.waitFor("id:撤销授权");await app.keyboard.press("enter");
+  await app.press("id:撤销授权");await app.waitUntil(()=>!app.shows("id:撤销授权"));
+  expect(writes).toEqual([{title:"keyboard",mode:"request"},{id:"credential"}]);
+ }finally{app.dispose();}
+});
+
 test("维护决议失败刷新、退役、显式激活与导入二次确认",async()=>{
  const {app,writes}=await settingsApp(1280,"pending");
  try{

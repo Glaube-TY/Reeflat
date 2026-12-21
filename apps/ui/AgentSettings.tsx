@@ -37,9 +37,9 @@ function MemoryEditor(scope:SettingsScope,memories:()=>Memory[],reload:()=>Promi
    finally{await reload();busy.set(false);}
   }
   let input:ViewRef;
-  return <View style={{gap:4}}>
+  return <View onFocusOut={()=>{focused=undefined;void save();}} style={{gap:4}}>
    <View class="flex-row items-center" style={{gap:4}}>
-    <View style={{flex:1}}><AgentInput scope={scope} inline label={label} placeholder={t("settings.enterAPreference")} limit={350} value={text()} set={edit} disabled={busy()} bind={node=>{input=node;if(!index)first=node;}} focus={()=>focused=input} commit={()=>{focused=undefined;return save();}}/></View>
+    <View style={{flex:1}}><AgentInput scope={scope} inline label={label} placeholder={t("settings.enterAPreference")} limit={350} value={text()} set={edit} disabled={busy()} bind={node=>{input=node;if(!index)first=node;}} focus={()=>focused=input} submit={()=>save()}/></View>
     {!!id&&<SettingSwitch touch={agentTouch(scope)} title={t("settings.enablePreference")} checked={value.enabled} disabled={busy()} change={enabled=>save(enabled)}/>}
     {!!id&&<Button variant="icon" icon="reeflat-delete" height={controlHeight(scope)} width={controlHeight(scope)} label={t("settings.removePreference")} disabled={busy()} press={()=>save(value.enabled,!!value.shared,true)}/>}
    </View>

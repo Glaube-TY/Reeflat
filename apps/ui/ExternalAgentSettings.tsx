@@ -51,7 +51,7 @@ export function ExternalAgentSettings(p:{scope:SettingsScope;origin:string}){
     <Text style={{fontSize:13,flex:1,fontFamily:"monospace",color:theme().text}}>{origin+(index?"/api":"/mcp")}</Text>
    </View>)}</View>
    <View class="flex-row flex-wrap" style={{alignItems:"flex-end",gap:12}}>
-    <View style={{flexGrow:1,flexBasis:144}}><AgentInput scope={scope} bind={node=>first=node} label={t("settings.agentCredentialName")} value={name()} set={name.set} disabled={busy()} limit={40}/></View>
+    <View style={{flexGrow:1,flexBasis:144}}><AgentInput scope={scope} bind={node=>first=node} label={t("settings.agentCredentialName")} value={name()} set={name.set} submit={()=>update()} disabled={busy()} limit={40}/></View>
     <View style={{flexGrow:1,flexBasis:144}}><AgentSelect scope={scope} title={t("settings.agentApprovalMode")} options={labels} selected={mode()} change={mode.set} disabled={busy()}/></View>
     <Button variant="primary" height={controlHeight(scope)} label={t("settings.issueAgentCredential")} disabled={busy()||!name().trim()} press={()=>update()}/>
    </View>
@@ -60,8 +60,12 @@ export function ExternalAgentSettings(p:{scope:SettingsScope;origin:string}){
     <View style={{flexGrow:1,flexBasis:192}}><AgentInput scope={scope} label={t("settings.agentCredentialOnce")} readonly value={issued()!.token}/></View>
     <Button height={controlHeight(scope)} label={t("settings.copyAccessToken")} press={()=>copyText(scope.locale(),issued()!.token)}/>
    </View>}
-   {sessions().map(row=><Row inset bold title={row.title} detail={labels[modes.indexOf(row.approvalMode)]+" · "+localTime(row.expiresAt!*1000,scope.locale(),true)}>
-    <Button variant="text" height={controlHeight(scope)} color={theme().danger} label={t("workbench.revokeAccess")} disabled={busy()} press={()=>update(row.id)}/>
+   {sessions().map(row=><Row inset stack>
+    <View style={{gap:2,minWidth:0}}>
+     <Label bold text={row.title}/>
+     <Label small text={labels[modes.indexOf(row.approvalMode)]+" · "+localTime(row.expiresAt!*1000,scope.locale())}/>
+    </View>
+    <View style={{alignSelf:"flex-start"}}><Button alignStart variant="text" height={controlHeight(scope)} color={theme().danger} label={t("workbench.revokeAccess")} disabled={busy()} press={()=>update(row.id)}/></View>
    </Row>)}
    {!!error()&&<Label danger text={error()}/>}
   </>,()=>!busy(),trigger,()=>first?.focus());
