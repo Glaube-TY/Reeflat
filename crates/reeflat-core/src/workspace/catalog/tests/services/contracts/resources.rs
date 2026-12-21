@@ -1,4 +1,183 @@
 use super::*;
+#[test]
+fn launcher_browser_projection() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let native = Arc::new(Native {
+        directory: folder.path().to_owned(),
+        opened: AtomicU64::new(0),
+    });
+    with_platform(Some(native.clone()), |host, api, _, _| {
+        let view = desktop_view(host, api, "launcher")?;
+        let panel =
+            json!({"workspaceId":view["workspaceId"],"panelId":view["panelId"],"viewKey":"main"});
+        let shortcut = id()?;
+        view_call(
+            api,
+            &view,
+            "launcher/create",
+            json!({"shortcutId":shortcut,"requestId":id()?,"values":{"kindKey":"link","target":"https://example.org/","title":"Site"}}),
+        )?;
+        for desktop in [false, true] {
+            let mut browser = Context::default();
+            browser.browser_desktop = desktop;
+            browser.view_client = Some(id()?);
+            let config = if desktop {
+                json!({"mount":"desktop","key":"launcher","viewKey":"main","workspaceId":view["workspaceId"],"panelId":view["panelId"]})
+            } else {
+                json!({"mount":"mobilePrimary","pluginKey":"launcher","viewKey":"main"})
+            };
+            let invoke =
+                |ctx: &Context, op: &str, v: Value| unpack(api.invoke(ctx, op, Some(&raw(&v)?)));
+            let lease = invoke(&browser, "platform.views.open", config)?;
+            let run = |ctx: &Context, key: &str, input: Value| {
+                invoke(
+                    ctx,
+                    "platform.views.invoke",
+                    json!({"surfaceId":lease["surfaceId"],"operationId":format!("launcher/{key}"),"input":input}),
+                )
+            };
+            let env = run(&browser, "environment", json!({}))?;
+            assert_eq!(
+                env["frontend"],
+                if desktop {
+                    "browser-desktop"
+                } else {
+                    "browser-mobile"
+                }
+            );
+            assert_eq!(lease["clientCapabilities"], env["capabilities"]);
+            assert_eq!(
+                env["capabilities"],
+                json!([
+                    "system.links.open",
+                    "system.links.icon",
+                    "system.icons.normalize"
+                ])
+            );
+            for (key, input) in [
+                ("browse", json!({"source":"desktop"})),
+                ("browse", json!({"source":"folder"})),
+                ("add-programs", json!({})),
+                ("choose-folder", json!({})),
+                (
+                    "launch",
+                    json!({"id":shortcut,"expectedRevision":1,"panel":panel,"requestId":id()?}),
+                ),
+            ] {
+                assert!(run(&browser, key, input).is_err());
+            }
+            assert_eq!(
+                run(&browser, "launch", json!({"id":shortcut}))?,
+                json!({"state":"client-required","uri":"https://example.org/"})
+            );
+            let mut wrong = browser.clone();
+            wrong.view_client = Some(id()?);
+            assert!(run(&wrong, "launch", json!({"id":shortcut})).is_err());
+            wrong = browser.clone();
+            wrong.read_only = true;
+            assert!(run(&wrong, "launch", json!({"id":shortcut})).is_err());
+            invoke(
+                &browser,
+                "platform.views.close",
+                json!({"surfaceId":lease["surfaceId"]}),
+            )?;
+            assert!(run(&browser, "launch", json!({"id":shortcut})).is_err());
+        }
+        assert_eq!(native.opened.load(Ordering::Acquire), 0);
+        Ok(())
+    })
+}
+#[test]
+fn launcher_native_authorizations() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let native = Arc::new(Native {
+        directory: folder.path().to_owned(),
+        opened: AtomicU64::new(0),
+    });
+    with_platform(Some(native.clone()), |host, api, notes, _| {
+        let view = desktop_view(host, api, "launcher")?;
+        let run = |key: &str, input| view_call(api, &view, &format!("launcher/{key}"), input);
+        let direct = |key: &str, input: Value| {
+            unpack(api.invoke(
+                &Context::default(),
+                &format!("launcher/{key}"),
+                Some(&raw(&input)?),
+            ))
+        };
+        let b = host.binding("launcher")?;
+        let panel =
+            json!({"panelId":view["panelId"],"workspaceId":view["workspaceId"],"viewKey":"main"});
+        let picked = run("add-programs", json!({}))?;
+        assert!(!picked.to_string().contains("exe"));
+        let list = run("browse", json!({"source":"custom"}))?;
+        let shortcut = &list["items"][0]["id"];
+        let saved = run("read", json!({"shortcutId":shortcut}))?;
+        let key = format!("program:{}:{}", b.installation, string(&saved, "target"));
+        assert!(host.setting(&key)?.is_some());
+        let req = id()?;
+        let mut input = json!({"id":shortcut,"source":"custom","expectedRevision":1,"panel":panel,"requestId":req});
+        input["panel"]["panelId"] = notes["panelId"].clone();
+        assert!(direct("launch", input.clone()).is_err());
+        assert!(run("launch", input.clone()).is_err());
+        input["panel"] = panel.clone();
+        input["expectedRevision"] = json!(2);
+        assert!(direct("launch", input.clone()).is_err());
+        assert_eq!(native.opened.load(Ordering::Acquire), 0);
+        input["expectedRevision"] = json!(1);
+        direct("launch", input.clone())?;
+        direct("launch", input.clone())?;
+        assert_eq!(native.opened.load(Ordering::Acquire), 1);
+        let outcome = |request: &str| direct("launch-outcome", json!({"requestId":request}));
+        assert_eq!(outcome(&req)?["outcome"], "confirmed");
+        assert!(run("launch-outcome", json!({"requestId":req})).is_err());
+        run("choose-folder", json!({}))?;
+        let page = run("browse", json!({"source":"folder"}))?;
+        let request = id()?;
+        let entry = json!({"source":"folder","id":"demo.md","panel":panel,"requestId":request,"state":page["state"]});
+        direct("launch", entry.clone())?;
+        assert_eq!(outcome(&request)?["outcome"], "confirmed");
+        let mut mounted = actor(&b);
+        mounted.view = Some(view.clone());
+        let bound = host.scoped(mounted);
+        call(
+            &bound,
+            "system.resources.clear",
+            json!({"slot":"root","state":page["state"]}),
+        );
+        assert!(direct("launch", entry).is_err());
+        assert_eq!(native.opened.load(Ordering::Acquire), 2);
+        run(
+            "delete",
+            json!({"shortcutId":shortcut,"expectedRevision":1,"requestId":id()?}),
+        )?;
+        assert!(host.setting(&key)?.is_some());
+        run(
+            "restore",
+            json!({"shortcutId":shortcut,"expectedRevision":2,"requestId":id()?}),
+        )?;
+        let records=(0..21).map(|n|json!({"path":folder.path().join(format!("Tool{n}.exe")),"parent":"a","target":"b"})).collect::<Vec<_>>();
+        let pick = |programs: &[Value]| {
+            host.save_programs(
+                &Context::default(),
+                &b,
+                &json!({"cancelled":false,"programs":programs}),
+            )
+        };
+        assert!(pick(&[]).is_err());
+        assert!(pick(&records).is_err());
+        assert!(pick(&[records[0].clone(), records[0].clone()]).is_err());
+        assert!(pick(&[json!({"path":"fake.cmd","parent":"p","target":"f"})]).is_err());
+        assert_eq!(array(&pick(&records[..20])?, "items").len(), 20);
+        host.root
+            .detach_file_bindings("launcher", &b.installation)?;
+        assert!(host.setting(&key)?.is_none());
+        input["expectedRevision"] = json!(3);
+        input["requestId"] = json!(id()?);
+        assert!(direct("launch", input).is_err());
+        assert_eq!(native.opened.load(Ordering::Acquire), 2);
+        Ok(())
+    })
+}
 
 #[test]
 fn resource_services_on_both_paths() -> Result<()> {
@@ -361,6 +540,19 @@ fn shortcut_domain() -> Result<()> {
         }
         let created = create(link.clone())?;
         assert_eq!(
+            run("launch", json!({"id":shortcut}))?,
+            json!({"state":"client-required","uri":link["target"]})
+        );
+        let caps = run("environment", json!({}))?;
+        assert_eq!(
+            caps["capabilities"],
+            json!([
+                "system.links.open",
+                "system.links.icon",
+                "system.icons.normalize"
+            ])
+        );
+        assert_eq!(
             run("read", json!({"shortcutId":shortcut}))?["target"],
             link["target"]
         );
@@ -391,6 +583,46 @@ fn shortcut_domain() -> Result<()> {
         assert_eq!(icon["revision"], 1);
         assert!(run("icon", json!({"source":"custom","id":shortcut}))?["pngBase64"].is_string());
         run("clear-icon", json!({"id":shortcut,"expectedRevision":1}))?;
+        for (ext, format) in [
+            ("png", image::ImageFormat::Png),
+            ("jpg", image::ImageFormat::Jpeg),
+            ("webp", image::ImageFormat::WebP),
+            ("gif", image::ImageFormat::Gif),
+        ] {
+            let mut bytes = Cursor::new(vec![]);
+            image::RgbImage::new(92, 46)
+                .write_to(&mut bytes, format)
+                .unwrap();
+            let encoded = STANDARD.encode(bytes.into_inner());
+            let input = normalize_launcher_icon(&format!("choice.{ext}"), &encoded)?;
+            assert!(
+                normalize_launcher_icon(
+                    if ext == "png" { "fake.jpg" } else { "fake.png" },
+                    &encoded
+                )
+                .is_err()
+            );
+            let body = string(&input, "pngBase64");
+            assert!(body.len() <= 10924);
+            let pixel = image::load_from_memory(&STANDARD.decode(body).unwrap())
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(pixel.dimensions(), (128, 128));
+            assert_eq!(pixel.get_pixel(0, 0)[3], 0);
+            let expected = run("icon-file", json!({"id":shortcut}))?["revision"]
+                .as_i64()
+                .unwrap_or(0);
+            let write = json!({"id":shortcut,"expectedRevision":expected,"pngBase64":body});
+            run("set-icon", write.clone())?;
+            assert_eq!(
+                run("icon", json!({"id":shortcut,"source":"custom"}))?["pngBase64"],
+                input["pngBase64"]
+            );
+            let head = run("icon-file", json!({"id":shortcut}))?;
+            assert_eq!(head["contentHash"], input["contentHash"]);
+            assert_eq!(head["revision"], expected + 1);
+            assert_eq!(run("set-icon", write), Err(CONFLICT));
+        }
         for key in [
             "save-shortcut",
             "finish-save",

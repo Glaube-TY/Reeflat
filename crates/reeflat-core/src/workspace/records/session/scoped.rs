@@ -444,6 +444,13 @@ impl Root {
                 format!("plugin-resource:{installation}:*")
             ],
         )?;
+        tx.execute(
+            "DELETE FROM app_settings WHERE scope=? AND setting_key GLOB ?",
+            params![
+                format!("device:{}", stores.g.device_id),
+                format!("program:{installation}:*")
+            ],
+        )?;
         tx.execute("DELETE FROM app_settings WHERE scope=? AND json_extract(value_json,'$.installationId')=?",params![format!("external-files:{module}"),installation])?;
         tx.commit().map_err(|_| UNKNOWN)?;
         stores.changed();

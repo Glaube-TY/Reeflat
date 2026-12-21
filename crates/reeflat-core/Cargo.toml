@@ -24,7 +24,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json.workspace = true
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png", "ico", "gif", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico", "gif", "jpeg", "webp"] }
 url = "2"
 getrandom = "0.4"
 

@@ -68,7 +68,7 @@ fn resource_page_bounds() {
         20
     ));
 }
-fn separate(a: &Path, b: &Path) -> bool {
+pub(super) fn separate(a: &Path, b: &Path) -> bool {
     a.components().zip(b.components()).any(|(left, right)| {
         left.as_os_str().to_string_lossy().to_lowercase()
             != right.as_os_str().to_string_lossy().to_lowercase()
@@ -84,7 +84,7 @@ pub(super) struct Panel<'a> {
     pub slot: &'a str,
 }
 impl Panel<'_> {
-    fn grant(&self, change: Option<(&Value, &Value)>) -> Result<Value> {
+    pub(super) fn grant(&self, change: Option<(&Value, &Value)>) -> Result<Value> {
         let panel = string(self.identity, "panelId");
         let workspace = string(self.identity, "workspaceId");
         let key = format!("plugin-resource:{}:{}", self.b.installation, self.slot);
@@ -214,6 +214,7 @@ impl Host {
                                 | "system.links.open"
                                 | "system.programs.open"
                                 | "system.desktop.open"
+                                | "system.resources.open"
                         ))
         }) {
             result["outcome"] = json!(match string(row, "state") {
@@ -271,7 +272,9 @@ impl Host {
                     row["input"] == input
                         && row["method"] == op
                         && row["digest"] == b.package.digest
-                        && row["panelId"] == identity["panelId"],
+                        && row["panelId"] == identity["panelId"]
+                        && row["workspaceId"] == identity["workspaceId"]
+                        && row["viewKey"] == identity["viewKey"],
                     CONFLICT,
                 )?;
                 return match string(row, "state") {
@@ -280,6 +283,8 @@ impl Host {
                     _ => Err(UNKNOWN),
                 };
             }
+        }
+        for row in rows.iter() {
             require(
                 row["observed"] == true
                     || row["invocationId"] == invocation && row["state"] != "unknown",
@@ -364,7 +369,8 @@ impl Host {
                 b.builtin
                     && matches!(b.key(), "launcher" | "files")
                     && self.options.frontend != "mobile"
-                    && (b.key() != "files" || source.view.as_ref() == Some(explicit)),
+                    && (b.key() != "files" || source.view.as_ref() == Some(explicit))
+                    && same_panel(source, explicit),
                 DENIED,
             )?;
             explicit
@@ -531,6 +537,16 @@ impl Host {
                 .is_none_or(|state| state == &grant["authorizationId"]),
             CONFLICT,
         )?;
+        if b.key() == "launcher" && v.get("panel").is_some() {
+            require(
+                identity["viewKey"] == "main"
+                    && source.view.as_ref().is_some_and(|scope| {
+                        scope["nativeRequest"] == v["requestId"]
+                            && scope["nativeRequest"].is_string()
+                    }),
+                DENIED,
+            )?;
+        }
         let evidence = json!({"slot":panel.slot,"entryKey":v["entryKey"],"authorizationId":grant["authorizationId"]});
         self.dispatch_once(ctx, &panel, op, v, evidence, || {
             panel.current(&grant)?;

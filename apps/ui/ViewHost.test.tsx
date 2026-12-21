@@ -4,9 +4,43 @@ import {connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,
 import {hasView} from "./PluginView";
 import {summaryList} from "./shared-controls";
 import {light,dark} from "./kestrel";
+import {storeLauncherIcon} from "./view-resources";
 import {DialogSession} from "./dialog-session";
 
 const mounted:Surface={moduleKey:"tasks",viewKey:"main",mount:"mobilePrimary",surfaceId:"a",sessionId:"s",generation:1,contentRevision:1,readOnly:false,trustedBuiltin:true};
+
+test("启动器按内容摘要复用，同步校验版本，删除后重写",async()=>{
+ const calls:string[]=[];
+ let deleted=false;
+ const session={operation:async<T,>(name:string)=>{calls.push(name);return {contentHash:"abc",revision:3,deleted} as T;}};
+ const png={pngBase64:"abc",contentHash:"abc"};
+ expect(await storeLauncherIcon(session,"id",png,3)).toBe("reused");
+ expect(await storeLauncherIcon(session,"id",png,2).then(()=>false,()=>true)).toBe(true);
+ deleted=true;
+ expect(await storeLauncherIcon(session,"id",png,3)).toBe("saved");
+ expect(calls).toEqual(["icon-file","icon-file","icon-file","set-icon"]);
+});
+
+test("启动器外链拒绝失效租约、只读、越权与不安全协议",async()=>{
+ for(const fault of ["generation","readOnly","untrusted","close","javascript:alert(1)","file://host/a","data:,x","https://?broken","https://bad host"]){
+  const source={...mounted,moduleKey:"launcher"};
+  let invoked=0,checked=0;
+  const session=connectView(source,"zh",0,async()=>source,()=>{},async<T,>(op:string)=>{
+   if(op.endsWith("invoke")){
+    invoked++;
+    if(fault==="close")session.close();
+    return {state:"client-required",uri:fault.includes(":")?fault:"https://example.org/"} as T;
+   }
+   checked++;
+   return {...source,generation:fault==="generation"?2:1,readOnly:fault==="readOnly",trustedBuiltin:fault!=="untrusted"} as T;
+  });
+  const refused=await session.operation("launch",{id:"a"}).then(()=>false,()=>true);
+  expect(refused).toBe(true);
+  expect(invoked).toBe(1);
+  if(fault==="generation")expect(checked>0).toBe(true);
+  session.close();
+ }
+});
 
 test("原生注册表拒绝缺失视图，导航回执区分面板与代次",()=>{
  expect(hasView({moduleKey:"welcome",viewKey:"main"})).toBe(true);

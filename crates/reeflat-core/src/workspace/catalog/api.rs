@@ -83,6 +83,18 @@ impl Host {
         require(b.current(), DENIED)?;
         let service = b.service.as_ref().ok_or(UNAVAILABLE)?;
         let api = self.scoped(actor.clone());
+        let launch = if mode == "operation"
+            && key == "launch"
+            && b.key() == "launcher"
+            && b.builtin
+            && value.get("panel").is_some()
+        {
+            let mut scoped = actor.clone();
+            scoped.view = Some(self.launch_scope(ctx, &actor, value)?);
+            Some(self.scoped(scoped))
+        } else {
+            None
+        };
         let callback = |method: &str, input: &str| {
             let failed = |code: &str| reeflat_runner::Reply {
                 envelope: json!({"code":code}),
@@ -100,7 +112,15 @@ impl Host {
             let Ok(request) = serde_json::from_str::<Box<RawValue>>(input) else {
                 return failed("invalid_argument");
             };
-            let reply = api.invoke(ctx, method, Some(&request));
+            let bound = match method {
+                "system.desktop.open"
+                | "system.resources.open"
+                | "system.links.open"
+                | "system.applications.open"
+                | "system.programs.open" => launch.as_ref().unwrap_or(&api),
+                _ => &api,
+            };
+            let reply = bound.invoke(ctx, method, Some(&request));
             let may_write = reply.may_write;
             let envelope = if let Some(e) = reply.error {
                 json!({"code":if e.code()=="unknown"{"plugin_outcome_unknown"}else{e.code()}})

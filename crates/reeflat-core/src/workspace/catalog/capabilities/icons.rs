@@ -5,7 +5,7 @@ use image::{
 };
 use std::{io::Cursor, net::IpAddr};
 use url::Url;
-fn public(ip: &IpAddr) -> bool {
+pub(super) fn public(ip: &IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v) => {
             !v.is_private()
@@ -15,18 +15,25 @@ fn public(ip: &IpAddr) -> bool {
                 && !v.is_multicast()
                 && !matches!(
                     v.octets(),
-                    [0 | 240..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [198, 18 | 19, ..]
+                    [0 | 240..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18 | 19, ..]
                 )
         }
         IpAddr::V6(v) => {
-            !v.is_unspecified()
+            (0x2000..=0x3fff).contains(&v.segments()[0])
                 && !v.is_loopback()
                 && !v.is_multicast()
                 && !v.is_unique_local()
                 && !v.is_unicast_link_local()
                 && !matches!(
                     v.segments(),
-                    [0x2001, 0xdb8, ..] | [0x64, 0xff9b, 0, 0, 0, 0, ..] | [0x2002, ..]
+                    [0x2001, 0..=0x1ff | 0xdb8, ..]
+                        | [0x3fff, 0..=0xfff, ..]
+                        | [0x64, 0xff9b, 0, 0, 0, 0, ..]
+                        | [0x2002, ..]
                 )
         }
     }
@@ -39,16 +46,30 @@ fn valid(u: &Url) -> bool {
         && u.password().is_none()
         && matches!(u.port(), None | Some(80 | 443))
 }
-fn fetch(p: &dyn Platform, mut url: Url, max: usize, deadline: Instant) -> Result<(Vec<u8>, Url)> {
+fn fetch(
+    p: Option<&dyn Platform>,
+    mut url: Url,
+    max: usize,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Url)> {
     for _ in 0..3 {
         require(valid(&url), INVALID)?;
         require(Instant::now() < deadline, UNAVAILABLE)?;
-        let addresses = p.resolve(url.host_str().ok_or(INVALID)?, deadline)?;
+        let host = url.host_str().ok_or(INVALID)?;
+        let addresses = if let Some(p) = p {
+            p.resolve(host, deadline)
+        } else {
+            site::resolve(host, deadline)
+        }?;
         require(
             !addresses.is_empty() && addresses.iter().all(public),
             INVALID,
         )?;
-        let (bytes, redirect) = p.fetch(url.as_str(), &addresses, max, deadline)?;
+        let (bytes, redirect) = if let Some(p) = p {
+            p.fetch(url.as_str(), &addresses, max, deadline)
+        } else {
+            site::fetch(url.as_str(), &addresses, max, deadline)
+        }?;
         require(bytes.len() <= max, LARGE)?;
         require(Instant::now() < deadline, UNAVAILABLE)?;
         if let Some(next) = redirect {
@@ -67,8 +88,8 @@ fn attribute<'a>(s: &'a str, key: &str) -> Option<&'a str> {
         _ => value.split_whitespace().next(),
     }
 }
-fn website(p: &dyn Platform, raw: &str) -> Result<Value> {
-    let mut origin = Url::parse(raw).map_err(|_| INVALID)?;
+pub(super) fn website(p: Option<&dyn Platform>, raw: &str) -> Result<Value> {
+    let mut origin = link(raw)?;
     require(raw.len() <= 8192 && valid(&origin), INVALID)?;
     origin.set_query(None);
     origin.set_fragment(None);
@@ -116,14 +137,49 @@ fn website(p: &dyn Platform, raw: &str) -> Result<Value> {
 }
 pub(super) fn normalize(bytes: &[u8]) -> Result<Value> {
     require((4..=128 << 10).contains(&bytes.len()), INVALID)?;
+    thumbnail(bytes, None)
+}
+pub fn normalize_launcher_icon(name: &str, encoded: &str) -> Result<Value> {
+    require(
+        !name.contains(['/', '\\', ':'])
+            && !name.chars().any(char::is_control)
+            && (4..=1398104).contains(&encoded.len()),
+        INVALID,
+    )?;
+    let format = match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::WebP,
+        _ => return Err(INVALID),
+    };
+    let bytes = STANDARD.decode(encoded).map_err(|_| INVALID)?;
+    require((4..=1 << 20).contains(&bytes.len()), INVALID)?;
+    thumbnail(&bytes, Some(format))
+}
+fn thumbnail(bytes: &[u8], expected: Option<ImageFormat>) -> Result<Value> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| INVALID)?;
+    let custom = expected.is_some();
+    require(!custom || reader.format() == expected, INVALID)?;
     let ico = reader.format() == Some(ImageFormat::Ico);
     require(
         matches!(
             reader.format(),
-            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::Jpeg | ImageFormat::Ico)
+            Some(
+                ImageFormat::Png
+                    | ImageFormat::Gif
+                    | ImageFormat::Jpeg
+                    | ImageFormat::Ico
+                    | ImageFormat::WebP
+            )
         ),
         INVALID,
     )?;
@@ -134,15 +190,28 @@ pub(super) fn normalize(bytes: &[u8]) -> Result<Value> {
         )?
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(if ico { 256 } else { 2048 });
+    limits.max_image_width = Some(if ico {
+        256
+    } else if custom {
+        4096
+    } else {
+        2048
+    });
     limits.max_image_height = limits.max_image_width;
-    limits.max_alloc = Some(32 << 20);
+    limits.max_alloc = Some(if custom { 96 << 20 } else { 32 << 20 });
     reader.limits(limits);
     let source = reader.decode().map_err(|_| INVALID)?.into_rgba8();
     let (w, h) = source.dimensions();
     require(w > 0 && h > 0, INVALID)?;
     for requested in [128, 96, 64, 48, 32, 24, 16] {
-        let size = requested.min(w.max(h));
+        if custom && requested < 32 {
+            break;
+        }
+        let size = if custom {
+            requested
+        } else {
+            requested.min(w.max(h))
+        };
         let width = (size * w / w.max(h)).max(1);
         let height = (size * h / w.max(h)).max(1);
         let mut canvas = RgbaImage::new(size, size);
@@ -160,7 +229,12 @@ pub(super) fn normalize(bytes: &[u8]) -> Result<Value> {
             .write_image(&canvas, size, size, image::ExtendedColorType::Rgba8)
             .map_err(|_| INVALID)?;
         if output.len() <= 8192 {
-            return Ok(json!({"pngBase64":STANDARD.encode(output)}));
+            let mut result = json!({"pngBase64":STANDARD.encode(&output)});
+            if custom {
+                result["contentHash"] =
+                    json!(reeflat_contract::sha256(output.as_slice()).map_err(|_| INVALID)?);
+            }
+            return Ok(result);
         }
     }
     Err(LARGE)
@@ -180,15 +254,48 @@ impl Host {
             normalize(&STANDARD.decode(body).map_err(|_| INVALID)?)
         } else {
             require(shape(v, "uri", ""), INVALID)?;
-            let p = self
-                .options
-                .platform
-                .as_ref()
-                .filter(|p| p.supports(op) && self.options.capabilities.iter().any(|c| c == op))
-                .ok_or(UNAVAILABLE)?;
-            website(p.as_ref(), string(v, "uri"))
+            let p =
+                self.options.platform.as_deref().filter(|p| {
+                    p.supports(op) && self.options.capabilities.iter().any(|c| c == op)
+                });
+            require(
+                p.is_some() || self.client_links(ctx) && b.builtin && b.key() == "launcher",
+                UNAVAILABLE,
+            )?;
+            website(p, string(v, "uri"))
         }
     }
+}
+#[test]
+fn launcher_decode_limits() {
+    for invalid in [
+        "file.svg",
+        "file.bmp",
+        "file.tiff",
+        "fake.jpg",
+        "dir/file.png",
+        "../file.png",
+    ] {
+        let mut png = Cursor::new(Vec::new());
+        RgbaImage::new(8, 16)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        assert!(normalize_launcher_icon(invalid, &STANDARD.encode(png.into_inner())).is_err());
+    }
+    for (name, bytes) in [
+        ("bad.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+        ("bad.jpeg", vec![255, 216, 255, 1]),
+        ("bad.gif", b"GIF89a".to_vec()),
+        ("bad.webp", b"RIFF0000WEBP".to_vec()),
+        ("large.png", vec![0; 1048577]),
+    ] {
+        assert!(normalize_launcher_icon(name, &STANDARD.encode(bytes)).is_err());
+    }
+    let mut png = Cursor::new(Vec::new());
+    RgbaImage::new(4097, 1)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    assert!(normalize_launcher_icon("wide.png", &STANDARD.encode(png.into_inner())).is_err());
 }
 #[test]
 fn network_and_image_limits() {

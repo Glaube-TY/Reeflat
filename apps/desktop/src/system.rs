@@ -16,12 +16,14 @@ use windows::{
     core::{HSTRING, PCSTR, w},
 };
 mod interaction;
+mod namespace;
 mod resources;
 pub use interaction::cancel_interaction;
 pub const CAPABILITIES: &[&str] = &[
     "system.resources.read",
     "system.resources.open",
     "system.resources.context-menu",
+    "system.desktop.context-menu",
     "system.desktop.list",
     "system.desktop.icon",
     "system.desktop.open",
@@ -38,6 +40,7 @@ pub const CAPABILITIES: &[&str] = &[
     "system.applications.icon",
     "system.applications.open",
     "system.links.open",
+    "system.links.icon",
 ];
 const DENIED: Error = Error("forbidden");
 const INVALID: Error = Error("invalid_argument");
@@ -45,7 +48,6 @@ const UNAVAILABLE: Error = Error("capability_unavailable");
 #[derive(Default)]
 pub struct Windows {
     entries: resources::Directory,
-    targets: Mutex<BTreeMap<(String, String, String), PathBuf>>,
 }
 pub(crate) fn launch(path: &std::ffi::OsStr) -> Result<()> {
     let target = HSTRING::from(path);
@@ -55,21 +57,50 @@ pub(crate) fn launch(path: &std::ffi::OsStr) -> Result<()> {
     }
     Ok(())
 }
-fn pick() -> Option<PathBuf> {
-    let mut file = [0u16; 32768];
+fn pick() -> Result<Value> {
+    let mut file = vec![0u16; 65536];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
+        lpstrFilter: w!("Programs\0*.exe;*.com;*.lnk;*.appref-ms;*.bat;*.cmd\0"),
         nMaxFile: file.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_PATHMUSTEXIST
+            | OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_NODEREFERENCELINKS,
         ..Default::default()
     };
     if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-        return None;
+        return if unsafe { CommDlgExtendedError() }.0 == 0 {
+            Ok(json!({"cancelled":true}))
+        } else {
+            Err(UNAVAILABLE)
+        };
     }
-    Some(PathBuf::from(
-        String::from_utf16(&file[..file.iter().position(|c| *c == 0)?]).ok()?,
-    ))
+    let mut parts = file
+        .split(|c| *c == 0)
+        .take_while(|s| !s.is_empty())
+        .map(|s| String::from_utf16(s).map_err(|_| INVALID));
+    let first = PathBuf::from(parts.next().ok_or(INVALID)??);
+    let mut paths = Vec::new();
+    for name in parts {
+        let name = name?;
+        if Path::new(&name).file_name() != Some(name.as_ref()) || paths.len() == 20 {
+            return Err(INVALID);
+        }
+        paths.push(first.join(name));
+    }
+    if paths.is_empty() {
+        paths.push(first);
+    }
+    let programs = paths
+        .iter()
+        .map(|path| resources::program(path, None, |record, _| Ok(record)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"programs":programs,"cancelled":false}))
 }
 fn context_menu(path: &Path, current: &dyn Fn() -> bool) -> windows::core::Result<Value> {
     unsafe {
@@ -120,6 +151,10 @@ fn context_menu(path: &Path, current: &dyn Fn() -> bool) -> windows::core::Resul
     }
 }
 fn icon(path: &Path, size: i32) -> Result<Value> {
+    let name = HSTRING::from(path.as_os_str());
+    render_icon(windows::core::PCWSTR(name.as_ptr()), SHGFI_ICON, size)
+}
+fn render_icon(name: windows::core::PCWSTR, flags: SHGFI_FLAGS, size: i32) -> Result<Value> {
     if !(16..=256).contains(&size) {
         return Err(INVALID);
     }
@@ -127,11 +162,11 @@ fn icon(path: &Path, size: i32) -> Result<Value> {
     let mut buffer = vec![0u8; (size * size * 4) as usize];
     unsafe {
         if SHGetFileInfoW(
-            &HSTRING::from(path.as_os_str()),
+            name,
             Default::default(),
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON,
+            flags,
         ) == 0
         {
             return Err(UNAVAILABLE);
@@ -202,7 +237,9 @@ impl Platform for Windows {
             "system.resources.list" | "system.resources.icon" | "system.resources.menu"
         ) || !matches!(
             op,
-            "system.resources.read" | "system.resources.context-menu"
+            "system.resources.read"
+                | "system.resources.context-menu"
+                | "system.desktop.context-menu"
         ) && CAPABILITIES.contains(&op)
     }
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
@@ -258,149 +295,31 @@ impl Windows {
             launch(v["uri"].as_str().ok_or(INVALID)?.as_ref())?;
             return Ok(Value::Null);
         }
-        let group = op.split('.').nth(1).ok_or(INVALID)?;
-        let field = match group {
-            "programs" => "targetId",
-            "desktop" => "entryKey",
-            "applications" => "applicationKey",
-            _ => return Err(UNAVAILABLE),
-        };
-        let key = |id: &str| (installation.to_string(), group.to_string(), id.to_string());
         if op == "system.programs.select" {
-            let Some(path) = pick() else {
-                return Ok(json!({"items":[],"cancelled":true}));
-            };
-            if !matches!(
-                path.extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .as_str(),
-                "exe" | "com" | "lnk" | "appref-ms" | "bat" | "cmd"
-            ) {
-                return Err(INVALID);
-            }
-            let id = reeflat_contract::ordered_id().map_err(|_| UNAVAILABLE)?;
-            let name = path
-                .file_stem()
-                .ok_or(INVALID)?
-                .to_string_lossy()
-                .into_owned();
-            self.targets.lock().unwrap().insert(key(&id), path);
-            return Ok(json!({"items":[{"targetId":id,"displayName":name}],"cancelled":false}));
+            return pick();
         }
-        if op.ends_with(".list") {
-            let query = v["query"].as_str().unwrap_or_default().to_lowercase();
-            let offset = v
-                .get("offset")
-                .map_or(Some(0), Value::as_u64)
-                .ok_or(INVALID)? as usize;
-            let limit = v
-                .get("limit")
-                .map_or(Some(20), Value::as_u64)
-                .ok_or(INVALID)? as usize;
-            if offset > 4096 || limit > 20 || query.len() > 512 {
-                return Err(INVALID);
-            }
-            let desktop = group == "desktop";
-            let roots = if desktop {
-                ["USERPROFILE", "PUBLIC"]
-            } else {
-                ["APPDATA", "PROGRAMDATA"]
-            };
-            let mut pending = roots
-                .iter()
-                .filter_map(std::env::var_os)
-                .map(|p| {
-                    PathBuf::from(p).join(if desktop {
-                        "Desktop"
-                    } else {
-                        "Microsoft/Windows/Start Menu/Programs"
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mut entries = vec![];
-            while let Some(dir) = pending.pop() {
-                let Ok(children) = dir.read_dir() else {
-                    continue;
-                };
-                for child in children.flatten() {
-                    use std::os::windows::fs::MetadataExt;
-                    let meta = child.metadata()?;
-                    if meta.file_attributes() & 0x406 != 0 {
-                        continue;
+        if op.starts_with("system.programs.") {
+            let record = &v["program"];
+            return resources::program(
+                Path::new(record["path"].as_str().ok_or(DENIED)?),
+                Some(record),
+                |_, path| {
+                    if !current() {
+                        return Err(DENIED);
                     }
-                    let path = child.path();
-                    if !desktop && meta.is_dir() {
-                        pending.push(path);
-                        continue;
+                    match op {
+                        "system.programs.icon" => icon(path, namespace::size(v)?),
+                        "system.programs.open" => launch(path.as_os_str()).map(|_| Value::Null),
+                        "system.programs.menu" => context_menu(path, &|| {
+                            current()
+                                && resources::program(path, Some(record), |_, _| Ok(())).is_ok()
+                        })
+                        .map_err(|_| UNAVAILABLE),
+                        _ => Err(UNAVAILABLE),
                     }
-                    if !desktop
-                        && !path
-                            .extension()
-                            .is_some_and(|v| v.eq_ignore_ascii_case("lnk"))
-                    {
-                        continue;
-                    }
-                    let name = child.file_name().to_string_lossy().into_owned();
-                    if !name.to_lowercase().contains(&query) {
-                        continue;
-                    }
-                    entries.push((!meta.is_dir(), name, path));
-                    if entries.len() > 4096 {
-                        return Err(Error("body_too_large"));
-                    }
-                }
-            }
-            entries.sort();
-            let mut items = vec![];
-            let mut targets = self.targets.lock().unwrap();
-            for (file, name, path) in
-                entries
-                    .iter()
-                    .skip(offset)
-                    .take(if limit == 0 { 20 } else { limit })
-            {
-                let id = reeflat_contract::sha256(path.to_string_lossy().as_bytes())
-                    .map_err(|_| INVALID)?;
-                let mut row = json!({(field):id,"displayName":name});
-                if desktop {
-                    row["kind"] = json!(if *file { "file" } else { "directory" })
-                }
-                items.push(row);
-                if json!(items).to_string().len() > 6144 {
-                    items.pop();
-                    break;
-                }
-                targets.insert(key(&id), path.clone());
-            }
-            let next = offset + items.len();
-            return Ok(json!({"items":items,"nextOffset":(next<entries.len()).then_some(next)}));
-        }
-        let path = self
-            .targets
-            .lock()
-            .unwrap()
-            .get(&key(v[field].as_str().ok_or(INVALID)?))
-            .cloned()
-            .ok_or(DENIED)?;
-        if op.ends_with(".icon") {
-            return icon(
-                &path,
-                v["pixelSize"]
-                    .as_i64()
-                    .unwrap_or(32)
-                    .try_into()
-                    .map_err(|_| INVALID)?,
+                },
             );
         }
-        if op.ends_with(".menu") {
-            return context_menu(&path, current).map_err(|_| UNAVAILABLE);
-        }
-        if op.ends_with(".open") {
-            launch(path.as_os_str())?;
-            return Ok(Value::Null);
-        }
-        Err(UNAVAILABLE)
+        namespace::execute(op, v, current)
     }
 }

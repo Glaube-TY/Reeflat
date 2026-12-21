@@ -66,6 +66,11 @@ fn with_platform(
                         "system.resources.context-menu",
                         "system.desktop.context-menu",
                         "system.programs.select",
+                        "system.programs.open",
+                        "system.programs.icon",
+                        "system.desktop.open",
+                        "system.applications.open",
+                        "system.links.icon",
                         "system.launch.outcome",
                     ]
                     .into_iter()

@@ -330,6 +330,29 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_importDocument(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_launcherIcon(
+    mut env: JNIEnv,
+    _: JClass,
+    name: JString,
+    encoded: JString,
+) -> jstring {
+    let normalize = || -> Option<String> {
+        let name: String = env.get_string(&name).ok()?.into();
+        let encoded: String = env.get_string(&encoded).ok()?.into();
+        Some(
+            reeflat_core::workspace::catalog::normalize_launcher_icon(&name, &encoded)
+                .ok()?
+                .to_string(),
+        )
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(normalize))
+        .ok()
+        .flatten()
+        .and_then(|s| env.new_string(s).ok())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_reeflat_mobile_MainActivity_exchange(
     mut env: JNIEnv,
     _: JClass,

@@ -79,6 +79,7 @@ impl Surface {
                 }
                 if !op.provider.is_empty() {
                     return op.provider == b.key()
+                        && !(b.builtin && op.operation_id == "launcher/launch-outcome")
                         && (!op.api_contract_key.is_empty()
                             || array(&d, "operations")
                                 .iter()
@@ -248,8 +249,9 @@ impl Host {
                 d[name] = value.clone()
             }
         }
-        if !self.options.capabilities.is_empty() {
-            d["clientCapabilities"] = json!(self.options.capabilities)
+        let caps = self.client_capabilities(ctx);
+        if !caps.is_empty() {
+            d["clientCapabilities"] = json!(caps)
         }
         if let Some(r) = declaration.get("resources") {
             d["resources"] = r.clone()
@@ -652,6 +654,8 @@ impl Host {
         let panel = if let Some(panel) = v.get("panel") {
             require(
                 self.options.frontend != "mobile"
+                    && ctx.view_client.is_none()
+                    && capabilities::same_panel(actor, panel)
                     && shape(panel, "workspaceId panelId viewKey", ""),
                 DENIED,
             )?;

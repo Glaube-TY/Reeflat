@@ -1036,6 +1036,19 @@ impl Platform for Native {
         }
     }
     fn dispatch(&self, _: &str, op: &str, args: &Value) -> Result<Value> {
+        if op == "system.programs.select" {
+            return Ok(
+                json!({"cancelled":false,"programs":[{"path":self.directory.join("Tool.exe"),"parent":"parent","target":"file"}]}),
+            );
+        }
+        if op == "system.programs.open" {
+            assert_eq!(
+                args["program"]["path"],
+                json!(self.directory.join("Tool.exe"))
+            );
+            self.opened.fetch_add(1, Ordering::AcqRel);
+            return Ok(Value::Null);
+        }
         assert_eq!(Path::new(string(&args["grant"], "path")), self.directory);
         match op {
             "system.resources.open" | "system.resources.menu" => {

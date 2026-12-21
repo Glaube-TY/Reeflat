@@ -17,6 +17,7 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.open-logs",
     "application.save",
     "attachment.digest",
+    "launcher.icon",
     "difference.upload",
     "difference.progress",
     "application.info",
@@ -244,6 +245,13 @@ impl Settings {
             }
             "difference.progress" => return Ok(json!(*self.transfer.lock().unwrap())),
             "attachment.digest" => return attachment_digest(input),
+            "launcher.icon" => {
+                return reeflat_core::workspace::catalog::normalize_launcher_icon(
+                    text("name")?,
+                    text("contentBase64")?,
+                )
+                .map_err(|_| invalid);
+            }
             "application.save" if text("kind")? == "diagnostics" => {
                 let content = text("content")?;
                 if content.len() > 1 << 20 {

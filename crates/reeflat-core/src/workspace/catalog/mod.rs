@@ -39,7 +39,7 @@ mod capabilities;
 #[cfg(test)]
 mod tests;
 use background::*;
-pub use capabilities::Platform;
+pub use capabilities::{Platform, normalize_launcher_icon};
 use views::*;
 const UNAVAILABLE: Error = Error("capability_unavailable");
 const MISSING: Error = Error("not_found");
@@ -574,8 +574,8 @@ impl Host {
             || matches!(op, "system.status" | "system.environment")
         {
             let options = &self.options;
-            let caps = options
-                .capabilities
+            let caps = self
+                .client_capabilities(ctx)
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
@@ -584,7 +584,15 @@ impl Host {
                 device: &self.device,
                 catalog_context: &self.context,
                 backend: &options.backend,
-                frontend: &options.frontend,
+                frontend: if ctx.view_client.is_some() {
+                    if ctx.browser_desktop {
+                        "browser-desktop"
+                    } else {
+                        "browser-mobile"
+                    }
+                } else {
+                    &options.frontend
+                },
                 capabilities: &caps,
                 agent_request: "",
                 external_transport: !ctx.transport.is_empty(),

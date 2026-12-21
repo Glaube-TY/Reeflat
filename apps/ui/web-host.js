@@ -399,7 +399,58 @@ async function claimToast(jobId) {
   });
 }
 
+async function launcherIcon(packet){
+ const {name,contentBase64}=JSON.parse(packet);
+ if(typeof name!=="string"||!name||/[\\/:]/.test(name)||typeof contentBase64!=="string"||contentBase64.length>1398104)throw Error("invalid_argument");
+ const raw=atob(contentBase64);
+ if(!raw.length||raw.length>1048576||btoa(raw)!==contentBase64)throw Error("invalid_argument");
+ const bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
+ const view=new DataView(bytes.buffer);
+ let w,h,mime;
+ if(/\.png$/i.test(name)&&raw.startsWith("\x89PNG\r\n\x1a\n")&&raw.slice(12,16)==="IHDR"){
+  w=view.getUint32(16);h=view.getUint32(20);mime="image/png";
+ }else if(/\.gif$/i.test(name)&&/^GIF8[79]a/.test(raw)){
+  w=view.getUint16(6,true);h=view.getUint16(8,true);mime="image/gif";
+ }else if(/\.webp$/i.test(name)&&raw.startsWith("RIFF")&&raw.slice(8,15)==="WEBPVP8"){
+  const kind=raw[15];
+  if(kind==="X"){w=1+(view.getUint32(24,true)&0xffffff);h=1+(view.getUint32(27,true)&0xffffff);}
+  if(kind==="L"){const size=view.getUint32(21,true);w=1+(size&16383);h=1+((size>>>14)&16383);}
+  if(kind===" "){w=view.getUint16(26,true)&16383;h=view.getUint16(28,true)&16383;}
+  mime="image/webp";
+ }else if(/\.jpe?g$/i.test(name)&&raw.startsWith("\xff\xd8\xff")){
+  for(let i=2;i+9<bytes.length&&bytes[i]===255;){
+   const tag=bytes[i+1],size=view.getUint16(i+2);
+   if([192,193,194].includes(tag)){w=view.getUint16(i+7);h=view.getUint16(i+5);break;}
+   if(size<2||tag===218)break;
+   i+=size+2;
+  }
+  mime="image/jpeg";
+ }
+ if(!w||!h||w>4096||h>4096)throw Error("invalid_argument");
+ const bitmap=await createImageBitmap(new Blob([bytes],{type:mime}));
+ try{
+  if(!bitmap.width||!bitmap.height||Math.max(bitmap.width,bitmap.height)>4096)throw Error("invalid_argument");
+  const canvas=document.createElement("canvas");
+  for(const size of [128,96,64,48,32]){
+   canvas.width=canvas.height=size;
+   const scale=size/Math.max(bitmap.width,bitmap.height);
+   const width=Math.max(1,Math.floor(bitmap.width*scale)),height=Math.max(1,Math.floor(bitmap.height*scale));
+   canvas.getContext("2d").drawImage(bitmap,Math.floor((size-width)/2),Math.floor((size-height)/2),width,height);
+   const pngBase64=canvas.toDataURL("image/png").split(",")[1];
+   if(pngBase64&&pngBase64.length<=10924&&atob(pngBase64).length<=8192){
+    const digest=await crypto.subtle.digest("SHA-256",Uint8Array.from(atob(pngBase64),c=>c.charCodeAt(0)));
+    const contentHash=Array.from(new Uint8Array(digest),c=>c.toString(16).padStart(2,"0")).join("");
+    return JSON.stringify({pngBase64,contentHash});
+   }
+  }
+  throw Error("too_large");
+ }finally{bitmap.close();}
+}
 export function createHost(player) {
+  let pendingLink,gesture=0,used=0;
+  const ready=()=>document.visibilityState==="visible"&&document.hasFocus()&&navigator.userActivation?.isActive;
+  const capture=event=>{if(event.isTrusted){gesture++;pendingLink=undefined;}};
+  if(typeof window!=="undefined")for(const type of ["pointerup","keydown"])window.addEventListener(type,capture,true);
   let guard=false,unwinding=false;
   const mark=()=>history.pushState({reeflatMobile:true},"");
   if(mobile)window.addEventListener("popstate",()=>{
@@ -425,6 +476,17 @@ export function createHost(player) {
       return true;
     }
     if(name==="cancel"){searches.get(packet)?.abort();return true;}
+    if(name==="launcher.icon")return launcherIcon(packet);
+    if(name==="launcher.link"){
+      const ticket=pendingLink;
+      pendingLink=undefined;
+      const {uri,surfaceId}=JSON.parse(packet);
+      if(!ticket||!ticket.client||ticket.client!==client||ticket.uri!==uri||surfaceId!==ticket.surfaceId||!ready()||ticket.gesture!==gesture||typeof uri!=="string"||!/^https?:\/\/[^/\\\s?#]/i.test(uri)||/[\\\s\u0000-\u001f]|%(?![a-f0-9]{2})/i.test(uri))throw Error("forbidden");
+      const url=new URL(uri);
+      if(!url.hostname||url.username||url.password||url.port==="0")throw Error("forbidden");
+      window.open(url.href,"_blank","noopener,noreferrer");
+      return "true";
+    }
     if(name==="api.docs"){
       if(!navigator.userActivation?.isActive)throw Error("forbidden");
       window.open("/api/docs/","_blank","noopener,noreferrer");
@@ -479,7 +541,10 @@ if(name==="application.link"){
     if (name !== "command" || typeof packet !== "string") throw new Error("forbidden");
     await ensureClient();
     const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":"application/json","X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
-    const {operationId,id}=JSON.parse(packet);
+    const {operationId,id,input}=JSON.parse(packet);
+    const issue=operationId==="platform.views.invoke"&&input?.operationId==="launcher/launch"&&ready()&&gesture!==used?{client,surfaceId:input.surfaceId,gesture}:undefined;
+    if(issue)used=gesture;
+    if(operationId==="platform.views.close"||issue)pendingLink=undefined;
     const abort=operationId==="platform.search.query"?new AbortController():undefined;
     if(abort)searches.set(id,abort);
     let response;
@@ -492,6 +557,13 @@ if(name==="application.link"){
     }
     if (response.status === 410) client = undefined;
     if (!response.ok) throw new Error("capability_unavailable");
-    return response.text();
+    const raw=await response.text();
+    if(issue&&issue.gesture===gesture&&client===issue.client&&ready()){
+      const reply=JSON.parse(raw);
+      if(reply.ok&&reply.id===id&&reply.result?.state==="client-required"){
+        pendingLink={...issue,uri:reply.result.uri};
+      }
+    }
+    return raw;
   }};
 }

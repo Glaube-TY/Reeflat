@@ -16,6 +16,30 @@ export function safeAttachmentName(name:string){
 export function saveAttachment(name:string,bytes:Uint8Array){
  return native<boolean|"started">("application.save",{kind:"attachment",name:safeAttachmentName(name),contentBase64:base64(bytes)});
 }
+type LauncherIcon={pngBase64:string;contentHash:string};
+type IconHead={revision:number;contentHash:string;deleted:boolean};
+export async function storeLauncherIcon(session:Pick<import("./view-host").ViewSession,"operation">,id:string,icon:LauncherIcon,expectedRevision:number){
+ const head=await session.operation<IconHead|null>("icon-file",{id});
+ if((head?.revision??0)!==expectedRevision)throw Error("conflict");
+ if(head&&!head.deleted){
+  if(head.contentHash===icon.contentHash)return "reused";
+  if(platform.os==="web"){
+   const previous=await session.operation<{pngBase64:string}>("icon",{source:"custom",id});
+   const normalized=await native<LauncherIcon>("launcher.icon",{name:"icon.png",contentBase64:previous.pngBase64});
+   if(normalized.contentHash===icon.contentHash)return "reused";
+  }
+ }
+ await session.operation("set-icon",{id,pngBase64:icon.pngBase64,expectedRevision});
+ return "saved";
+}
+export async function pickLauncherIcon(){
+ const [picked]=await Picker.pickFiles({multiple:false,maxSize:1048576});
+ if(!picked)return;
+ if(!picked.file)throw Error("picker_required");
+ const bytes=new Uint8Array(await picked.file.arrayBuffer());
+ if(!bytes.length||bytes.length>1048576)throw Error("invalid_argument");
+ return native<LauncherIcon>("launcher.icon",{name:picked.name,contentBase64:base64(bytes)});
+}
 export async function pickAttachments(){
  const selected=await Picker.pickFiles({multiple:true,maxSize:1048576});
  return selected.map(item=>{if(!item.file)throw Error("picker_required");return item.file;});

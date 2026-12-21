@@ -32,6 +32,8 @@ public final class MainActivity extends Activity {
     private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, String joinSpace, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
     private static native void close(String path);
     private static native String exchange(String path, String request);
+    private static native String launcherIcon(String name,String encoded);
+    private final LauncherLink launcher=new LauncherLink();
     private static native String importDocument(int descriptor);
     private ReeflatNotifications notifications;
     private NshView view;
@@ -477,6 +479,24 @@ public final class MainActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_DOCUMENT);
         });
+        view.handle("launcher.icon",(request,reply)->worker.execute(()->{
+            try{
+                if(!(request instanceof String packet)||packet.length()>1400000)throw new IOException();
+                JSONObject input=new JSONObject(packet);
+                String result=launcherIcon(input.getString("name"),input.getString("contentBase64"));
+                if(result==null)throw new IOException();
+                runOnUiThread(()->reply.resolve(result));
+            }catch(Exception invalid){runOnUiThread(()->reply.reject("invalid_argument"));}
+        }));
+        view.handle("launcher.link",(request,reply)->runOnUiThread(()->{
+            try{
+                if(!updateForeground()||!hasWindowFocus()||preparing||hosts.paused())throw new IOException();
+                JSONObject input=new JSONObject((String)request);
+                String uri=launcher.consume(lease,input.getString("surfaceId"),input.getString("uri"),android.os.SystemClock.uptimeMillis());
+                startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(uri)).addCategory(Intent.CATEGORY_BROWSABLE));
+                reply.resolve("true");
+            }catch(Exception invalid){launcher.reset();reply.reject("forbidden");}
+        }));
         view.handle("command", (request, reply) -> {
             if (preparing || !(request instanceof String packet) || packet.length() > 1048576) {
                 reply.reject("invalid_argument");
@@ -501,7 +521,18 @@ public final class MainActivity extends Activity {
                 } catch (Exception invalid) { access.remember(null); }
                 runOnUiThread(() -> {
                     if (isDestroyed() || current != lease || response == null) reply.reject("capability_unavailable");
-                    else reply.resolve(response);
+                    else {
+                        if(packet.contains("launcher/launch")&&updateForeground()&&hasWindowFocus())try{
+                            JSONObject frame=new JSONObject(packet);
+                            JSONObject input=frame.getJSONObject("input");
+                            JSONObject result=new JSONObject(response);
+                            if("platform.views.invoke".equals(frame.getString("operationId"))&&"launcher/launch".equals(input.getString("operationId"))&&result.getBoolean("ok")&&result.getString("id").equals(frame.getString("id"))){
+                                JSONObject link=result.getJSONObject("result");
+                                if("client-required".equals(link.getString("state")))launcher.receipt(current,input.getString("surfaceId"),link.getString("uri"),android.os.SystemClock.uptimeMillis());
+                            }
+                        }catch(Exception invalid){launcher.reset();}
+                        reply.resolve(response);
+                    }
                 });
             };
             if (CapsuleNavigation.matches(packet)) {
@@ -543,7 +574,18 @@ public final class MainActivity extends Activity {
         lease.ready.thenRunAsync(() -> ReeflatAlarmScheduler.finishHandoff(notifications, !isDestroyed()), worker);
     }
 
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+        if(event.getActionMasked()==android.view.MotionEvent.ACTION_UP&&updateForeground()&&hasWindowFocus())launcher.gesture(lease,event.getEventTime());
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event){
+        if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0&&updateForeground()&&hasWindowFocus()&&(event.getKeyCode()==android.view.KeyEvent.KEYCODE_ENTER||event.getKeyCode()==android.view.KeyEvent.KEYCODE_DPAD_CENTER))launcher.gesture(lease,event.getEventTime());
+        return super.dispatchKeyEvent(event);
+    }
+
     @Override protected void onPause() {
+        launcher.reset();
         foreground=false;
         ReeflatAlarmScheduler.pause(notifications);
         super.onPause();

@@ -1,7 +1,77 @@
 use super::*;
 mod entities;
 mod icons;
+mod site;
+pub use icons::normalize_launcher_icon;
+mod programs;
 mod resources;
+
+pub(super) fn same_panel(actor: &Caller, panel: &Value) -> bool {
+    actor.view.as_ref().is_none_or(|source| {
+        ["panelId", "workspaceId", "viewKey"]
+            .iter()
+            .all(|k| source[*k] == panel[*k])
+    })
+}
+
+fn link(raw: &str) -> Result<url::Url> {
+    require(
+        raw.len() <= 8192
+            && raw.split_once("://").is_some_and(|(_, tail)| {
+                !tail.starts_with(['/', '?', '#'])
+                    && !tail
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .contains('@')
+            })
+            && !raw.contains('\\')
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+            && raw.split('%').skip(1).all(|s| {
+                s.as_bytes()
+                    .get(..2)
+                    .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+            }),
+        INVALID,
+    )?;
+    let url = url::Url::parse(raw).map_err(|_| INVALID)?;
+    require(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|name| {
+                !name.is_empty() && !name.starts_with('.') && !name.contains("..")
+            })
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port() != Some(0),
+        INVALID,
+    )?;
+    Ok(url)
+}
+
+impl Host {
+    fn client_links(&self, ctx: &Context) -> bool {
+        ctx.view_client.is_some()
+            || matches!(
+                self.options.frontend.as_str(),
+                "mobile" | "android" | "browser-desktop" | "browser-mobile"
+            )
+    }
+    pub(super) fn client_capabilities(&self, ctx: &Context) -> &[String] {
+        if self.client_links(ctx) {
+            static CAPS: std::sync::LazyLock<[String; 3]> = std::sync::LazyLock::new(|| {
+                [
+                    "system.links.open",
+                    "system.links.icon",
+                    "system.icons.normalize",
+                ]
+                .map(String::from)
+            });
+            &*CAPS
+        } else {
+            &self.options.capabilities
+        }
+    }
+}
 pub trait Platform: Send + Sync {
     fn alarms(&self, _policy: &Value, _plan: &Value) -> Result<()> {
         Ok(())
@@ -13,17 +83,17 @@ pub trait Platform: Send + Sync {
     fn forget_directory(&self, _authorization: &str) {}
     fn select(&self, plugin: &str, purpose: &str) -> Result<Option<PathBuf>>;
     fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()>;
-    fn resolve(&self, _host: &str, _deadline: Instant) -> Result<Vec<std::net::IpAddr>> {
-        Err(UNAVAILABLE)
+    fn resolve(&self, host: &str, deadline: Instant) -> Result<Vec<std::net::IpAddr>> {
+        site::resolve(host, deadline)
     }
     fn fetch(
         &self,
-        _url: &str,
-        _addresses: &[std::net::IpAddr],
-        _limit: usize,
-        _deadline: Instant,
+        url: &str,
+        addresses: &[std::net::IpAddr],
+        limit: usize,
+        deadline: Instant,
     ) -> Result<(Vec<u8>, Option<String>)> {
-        Err(UNAVAILABLE)
+        site::fetch(url, addresses, limit, deadline)
     }
     fn dispatch(&self, installation: &str, operation: &str, input: &Value) -> Result<Value>;
     fn interact(
@@ -127,7 +197,10 @@ impl Host {
     pub(super) fn supported(&self, name: &str) -> bool {
         if name.starts_with("platform.system.actions.")
             || name.starts_with("system.resources.")
-            || matches!(name, "system.icons.normalize" | "system.links.icon")
+            || matches!(
+                name,
+                "system.icons.normalize" | "system.links.icon" | "system.links.open"
+            )
         {
             return true;
         }
@@ -340,12 +413,41 @@ impl Host {
             return self.icon(ctx, op, v);
         }
         if op == "system.launch.outcome" {
-            return self.outcome(&caller(ctx)?.binding, op, v);
+            let b = &caller(ctx)?.binding;
+            require(
+                b.builtin && b.key() == "launcher" && !self.client_links(ctx),
+                DENIED,
+            )?;
+            return self.outcome(b, op, v);
         }
         if op == "system.files.open-outcome" {
             let b = &caller(ctx)?.binding;
             require(b.builtin && matches!(b.key(), "notes" | "tasks"), DENIED)?;
             return self.outcome(b, "system.files.open", v);
+        }
+        if self.client_links(ctx)
+            && (op.starts_with("system.desktop.")
+                || op.starts_with("system.programs.")
+                || op.starts_with("system.applications.")
+                || op == "system.links.open")
+        {
+            let actor = caller(ctx)?;
+            require(
+                op == "system.links.open"
+                    && actor.binding.builtin
+                    && actor.binding.key() == "launcher"
+                    && actor.binding.current()
+                    && !ctx.read_only
+                    && actor
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v["viewKey"] == "main" && v["mount"] != "mobileBento"),
+                DENIED,
+            )?;
+            require(shape(v, "uri", ""), INVALID)?;
+            link(string(v, "uri"))?;
+            ctx.check_current().map_err(|_| DENIED)?;
+            return Ok(json!({"state":"client-required","uri":v["uri"]}));
         }
         let platform = self
             .options
@@ -356,6 +458,23 @@ impl Host {
         let actor = caller(ctx)?;
         let b = &actor.binding;
         require(b.current(), DENIED)?;
+        let mut private;
+        let args = if op.starts_with("system.programs.") {
+            require(b.builtin && b.key() == "launcher", DENIED)?;
+            if op == "system.programs.select" {
+                v
+            } else {
+                let target = string(v, "targetId");
+                require(is_id(target), INVALID)?;
+                private = v.clone();
+                private["program"] = self
+                    .setting(&format!("program:{}:{target}", b.installation))?
+                    .ok_or(DENIED)?;
+                &private
+            }
+        } else {
+            v
+        };
         if op.ends_with(".open") || op.ends_with(".menu") {
             let identity = actor.view.as_ref().ok_or(Error("plugin_ui_unavailable"))?;
             let valid = match op {
@@ -376,15 +495,7 @@ impl Host {
                     shape(v, "applicationKey", "")
                         && (1..=2048).contains(&string(v, "applicationKey").encode_utf16().count())
                 }
-                "system.links.open" => {
-                    shape(v, "uri", "")
-                        && url::Url::parse(string(v, "uri")).is_ok_and(|url| {
-                            matches!(url.scheme(), "http" | "https")
-                                && url.host_str().is_some()
-                                && url.username().is_empty()
-                                && url.password().is_none()
-                        })
-                }
+                "system.links.open" => shape(v, "uri", "") && link(string(v, "uri")).is_ok(),
                 _ => false,
             };
             require(valid, INVALID)?;
@@ -394,16 +505,36 @@ impl Host {
                 identity,
                 slot: "",
             };
-            return self.dispatch_once(ctx, &panel, op, v, v.clone(), || {
+            let explicit = json!({"requestId":identity["nativeRequest"]});
+            let request = if identity.get("nativeRequest").is_some() {
+                &explicit
+            } else {
+                v
+            };
+            let current = || {
+                ctx.check_current().is_ok()
+                    && (b.key() != "launcher"
+                        || resources::Panel {
+                            host: self,
+                            b,
+                            identity,
+                            slot: "root",
+                        }
+                        .grant(None)
+                        .is_ok())
+            };
+            require(current(), DENIED)?;
+            return self.dispatch_once(ctx, &panel, op, request, v.clone(), || {
+                require(current(), DENIED)?;
                 if op == "system.files.open" {
                     self.root
                         .record_session(b.key(), &b.installation, true, true, b.as_ref())?
                         .execute(op, &encode(v)?)
                 } else {
                     if op.ends_with(".menu") {
-                        interaction(platform.as_ref(), b, op, v, || ctx.check_current().is_ok())
+                        interaction(platform.as_ref(), b, op, args, current)
                     } else {
-                        platform.dispatch(&b.installation, op, v)
+                        platform.dispatch(&b.installation, op, args)
                     }
                 }
             });
@@ -412,9 +543,11 @@ impl Host {
             require(actor.view.is_some() && !ctx.read_only, DENIED)?;
             ctx.check_system_dispatch().map_err(|_| DENIED)?;
             if op == "system.programs.select" {
-                return interaction(platform.as_ref(), b, op, v, || ctx.check_current().is_ok());
+                let selected =
+                    interaction(platform.as_ref(), b, op, v, || ctx.check_current().is_ok())?;
+                return self.save_programs(ctx, b, &selected);
             }
         }
-        platform.dispatch(&b.installation, op, v)
+        platform.dispatch(&b.installation, op, args)
     }
 }

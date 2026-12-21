@@ -173,7 +173,18 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  }
  async function operation<T>(key:string,input:unknown={},interaction=false){
   const interactive=interaction&&surface.mount==="mobileBento";
-  try{return await request<T>(interactive?"interact":"invoke",{operationId:moduleKey+"/"+key,input,...(interactive?{generation}:{})});}
+  try{
+   const source=surface;
+   const result=await request<T>(interactive?"interact":"invoke",{operationId:moduleKey+"/"+key,input,...(interactive?{generation}:{})});
+   if(moduleKey==="launcher"&&key==="launch"&&(result as {state?:string}|null)?.state==="client-required"){
+    const {uri}=result as {uri?:string};
+    if(!source.trustedBuiltin||source.viewKey!=="main"||source.readOnly||source.mount==="mobileBento"||typeof uri!=="string"||!/^https?:\/\/[^/\\\s?#]/i.test(uri)||/[\\\s\u0000-\u001f]/.test(uri))throw Error("forbidden");
+    const checked=await request<Surface>("describe");
+    if(!sameSurface(source,checked)||checked.readOnly||!checked.trustedBuiltin||!active)throw Error("forbidden");
+    if(await host.call("launcher.link",JSON.stringify({surfaceId,uri}))!=="true")throw Error("capability_unavailable");
+   }
+   return result;
+  }
   finally{void refresh().catch(()=>{});}
  }
  async function menu(keys:string[],input:object,point:Point,origin?:ViewRef){

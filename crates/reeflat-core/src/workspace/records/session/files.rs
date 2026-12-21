@@ -439,7 +439,7 @@ impl Session<'_> {
             self.fence(s, &c.request)?.is_none() && self.committed(s, &c.request)?.is_none(),
             CONFLICT,
         )?;
-        require(!db.prepare("SELECT 1 FROM managed_files WHERE module_key=? AND file_id<>? AND deleted_at IS NULL AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?.exists(params![self.module,c.file,c.path()])?,CONFLICT)?;
+        require(!db.prepare("SELECT 1 FROM managed_files WHERE module_key=? AND file_id<>? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?.exists(params![self.module,c.file,c.path()])?,CONFLICT)?;
         self.materialize(s, c, prior.as_ref(), bytes, true)?;
         let control = canonical(&c.value())?;
         let fingerprint = database::fingerprint(&self.installation, &self.module, &control)?;

@@ -526,9 +526,9 @@ impl Session<'_> {
         for file in ids(
             &s.db[1],
             &format!(
-                "SELECT file_id FROM managed_files WHERE module_key=? AND (deleted_at IS NOT NULL)=? ORDER BY {order}"
+                "SELECT file_id FROM managed_files WHERE module_key=? AND ((deleted_at IS NOT NULL)=? OR ?) ORDER BY {order}"
             ),
-            params![self.module, v["deleted"] == true],
+            params![self.module, v["deleted"] == true, !lookup.is_empty()],
         )? {
             let c = self.current_file(s, &file)?.ok_or(BAD)?;
             if !ext.is_empty() && ext != c.extension
@@ -537,9 +537,12 @@ impl Session<'_> {
                 continue;
             }
             if !lookup.is_empty() {
-                if c.path() == lookup
-                    || v["logicalOnly"] != true && location(&s.db[3], &c)? == lookup
+                if c.path().eq_ignore_ascii_case(&lookup)
+                    || !c.content_deleted
+                        && v["logicalOnly"] != true
+                        && location(&s.db[3], &c)?.eq_ignore_ascii_case(&lookup)
                 {
+                    require(!self.has_conflict(s, &file)?, CONFLICT)?;
                     return Ok(c.metadata());
                 }
                 continue;

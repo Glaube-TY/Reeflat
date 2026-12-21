@@ -241,8 +241,7 @@ impl Chain {
         self.handles.push(file);
         Ok(())
     }
-    fn pin(grant: &Value, parent: &str) -> Result<Self> {
-        let path = Path::new(grant["path"].as_str().ok_or(DENIED)?);
+    fn root(path: &Path) -> Result<Self> {
         let mut parts = path.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             return Err(DENIED);
@@ -266,9 +265,14 @@ impl Chain {
             };
             chain.descend(name.to_str().ok_or(DENIED)?)?;
         }
-        if chain.path.as_os_str() != path.as_os_str()
-            || grant["options"]["identity"] != identity(chain.last())?
-        {
+        if chain.path.as_os_str() != path.as_os_str() {
+            return Err(DENIED);
+        }
+        Ok(chain)
+    }
+    fn pin(grant: &Value, parent: &str) -> Result<Self> {
+        let mut chain = Self::root(Path::new(grant["path"].as_str().ok_or(DENIED)?))?;
+        if grant["options"]["identity"] != identity(chain.last())? {
             return Err(CHANGED);
         }
         if !parent.is_empty() {
@@ -281,6 +285,36 @@ impl Chain {
         }
         Ok(chain)
     }
+}
+pub(super) fn program<T>(
+    path: &Path,
+    expected: Option<&Value>,
+    dispatch: impl FnOnce(Value, &Path) -> Result<T>,
+) -> Result<T> {
+    let directory = Chain::root(path.parent().ok_or(INVALID)?)?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or(INVALID)?;
+    if !name_valid(name)
+        || !matches!(
+            path.extension()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "exe" | "com" | "lnk" | "bat" | "cmd" | "appref-ms"
+        )
+    {
+        return Err(INVALID);
+    }
+    let target = child(directory.last(), name, false)?;
+    if !target.metadata()?.is_file() {
+        return Err(DENIED);
+    }
+    let record =
+        json!({"path":path,"parent":identity(directory.last())?,"target":identity(&target)?});
+    if expected.is_some_and(|original| *original != record) {
+        return Err(CHANGED);
+    }
+    dispatch(record, path)
 }
 fn allowed(grant: &Value, name: &str, directory: bool) -> bool {
     let options = &grant["options"];
