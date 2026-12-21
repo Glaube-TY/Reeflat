@@ -159,6 +159,14 @@ impl Host {
                     || matches!(self.options.frontend.as_str(), "mobile" | "android")),
             DENIED,
         )?;
+        require(
+            key != "files"
+                || ctx.view_client.is_none()
+                    && self.options.backend == "windows"
+                    && self.options.frontend == "desktop"
+                    && mount == "desktop",
+            DENIED,
+        )?;
         let b = self.binding(key)?;
         let mut declaration = array(&b.package.manifest, "views")
             .iter()

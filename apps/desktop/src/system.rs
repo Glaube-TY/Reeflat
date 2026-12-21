@@ -15,7 +15,13 @@ use windows::{
     },
     core::{HSTRING, PCSTR, w},
 };
-pub const OPERATIONS: &[&str] = &[
+mod interaction;
+mod resources;
+pub use interaction::cancel_interaction;
+pub const CAPABILITIES: &[&str] = &[
+    "system.resources.read",
+    "system.resources.open",
+    "system.resources.context-menu",
     "system.desktop.list",
     "system.desktop.icon",
     "system.desktop.open",
@@ -38,6 +44,7 @@ const INVALID: Error = Error("invalid_argument");
 const UNAVAILABLE: Error = Error("capability_unavailable");
 #[derive(Default)]
 pub struct Windows {
+    entries: resources::Directory,
     targets: Mutex<BTreeMap<(String, String, String), PathBuf>>,
 }
 pub(crate) fn launch(path: &std::ffi::OsStr) -> Result<()> {
@@ -64,7 +71,7 @@ fn pick() -> Option<PathBuf> {
         String::from_utf16(&file[..file.iter().position(|c| *c == 0)?]).ok()?,
     ))
 }
-fn context_menu(path: &Path) -> windows::core::Result<Value> {
+fn context_menu(path: &Path, current: &dyn Fn() -> bool) -> windows::core::Result<Value> {
     unsafe {
         OleInitialize(None)?;
         let result = (|| {
@@ -78,21 +85,26 @@ fn context_menu(path: &Path) -> windows::core::Result<Value> {
                     .ok()?;
                 let mut point = POINT::default();
                 GetCursorPos(&mut point)?;
-                let window = GetForegroundWindow();
+                let window = interaction::owner()?;
                 let command = TrackPopupMenu(
                     menu,
                     TPM_RETURNCMD | TPM_RIGHTBUTTON,
                     point.x,
                     point.y,
                     None,
-                    window,
+                    window.0,
                     None,
                 )
                 .0;
                 if command > 0 {
+                    if !current() {
+                        return Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_ACCESSDENIED,
+                        ));
+                    }
                     actions.InvokeCommand(&CMINVOKECOMMANDINFO {
                         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-                        hwnd: window,
+                        hwnd: window.0,
                         lpVerb: PCSTR((command - 1) as usize as *const u8),
                         nShow: SW_SHOWNORMAL.0,
                         ..Default::default()
@@ -181,8 +193,17 @@ fn icon(path: &Path, size: i32) -> Result<Value> {
     Ok(json!({"pngBase64":STANDARD.encode(out.into_inner())}))
 }
 impl Platform for Windows {
+    fn forget_directory(&self, state: &str) {
+        self.entries.forget(state);
+    }
     fn supports(&self, op: &str) -> bool {
-        OPERATIONS.contains(&op)
+        matches!(
+            op,
+            "system.resources.list" | "system.resources.icon" | "system.resources.menu"
+        ) || !matches!(
+            op,
+            "system.resources.read" | "system.resources.context-menu"
+        ) && CAPABILITIES.contains(&op)
     }
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         crate::windows_host::choose_directory().map_err(|_| UNAVAILABLE)
@@ -199,7 +220,40 @@ impl Platform for Windows {
     fn notify(&self, payload: &Value) -> Result<String> {
         crate::windows_host::reminder(payload)
     }
+    fn interact(
+        &self,
+        installation: &str,
+        op: &str,
+        input: &Value,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Value> {
+        interaction::watch(current, |valid| {
+            if op == "system.resources.select" {
+                return self
+                    .select(
+                        input["plugin"].as_str().ok_or(INVALID)?,
+                        input["slot"].as_str().ok_or(INVALID)?,
+                    )
+                    .map(|p| json!(p));
+            }
+            self.execute(installation, op, input, valid)
+        })
+    }
     fn dispatch(&self, installation: &str, op: &str, v: &Value) -> Result<Value> {
+        self.execute(installation, op, v, &|| true)
+    }
+}
+impl Windows {
+    fn execute(
+        &self,
+        installation: &str,
+        op: &str,
+        v: &Value,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        if op.starts_with("system.resources.") {
+            return self.entries.execute(installation, op, v, current);
+        }
         if op == "system.links.open" {
             launch(v["uri"].as_str().ok_or(INVALID)?.as_ref())?;
             return Ok(Value::Null);
@@ -341,7 +395,7 @@ impl Platform for Windows {
             );
         }
         if op.ends_with(".menu") {
-            return context_menu(&path).map_err(|_| UNAVAILABLE);
+            return context_menu(&path, current).map_err(|_| UNAVAILABLE);
         }
         if op.ends_with(".open") {
             launch(path.as_os_str())?;

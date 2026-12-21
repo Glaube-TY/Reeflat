@@ -1,3 +1,4 @@
+import {FilesView} from "../../plugins/files/src/views/main";
 import {CalendarView} from "../../plugins/calendar/src/views/main";
 import {AccountingView} from "../../plugins/accounting/src/views/main";
 import {JournalView} from "../../plugins/journal/src/views/main";
@@ -19,6 +20,7 @@ import {registerViewSession,type Surface,type Reach,type Destination,type ViewSe
 type Context={locale:Language;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
 export type ViewProps=Context&{surface:()=>Surface;session:ViewSession;available:boolean;readOnly:boolean;contentRevision:number;openPrimary?:()=>Promise<void>;syncPolicy?:"local"|"hub-authoritative"};
 const registry=new Map<string,(props:ViewProps)=>JSX.Element>([
+ ["files/main",FilesView],
  ["calendar/main",CalendarView],
  ["accounting/main",AccountingView],
  ["journal/main",JournalView],["capsules/main",CapsulesView],

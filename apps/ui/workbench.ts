@@ -25,6 +25,12 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  abort?.addEventListener("abort",cancel);
  try{
  const answer=JSON.parse(await host.call<string>("command",packet));
+ if(operationId==="platform.views.invoke"&&answer.id===id&&answer.code!=="unknown"&&answer.code!=="plugin_outcome_unknown"&&Array.isArray(answer.systemReceipts)){
+  for(const {installationId,requestId} of answer.systemReceipts){
+   try{await invoke("platform.system.actions.observe",{installationId,requestIds:[requestId],allowUnknown:false});}
+   catch{throw new OperationError("plugin_outcome_unknown");}
+  }
+ }
  if(!answer.ok)throw new OperationError(answer.code,answer.result);
  return answer.result;
  }finally{abort?.removeEventListener("abort",cancel);}

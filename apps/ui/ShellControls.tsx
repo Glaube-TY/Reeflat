@@ -45,7 +45,7 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
  </View>});
 }
 export interface Item {label:string;icon?:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
-export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void){
+export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void,touch=false){
  let selected=false;
  const policy=menuGroups(source,items.length);
  const rows=policy.more?[...items,{label:locale==="zh"?"更多":"More",children:global,divider:true}]:policy.workbench?global:items;
@@ -74,7 +74,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
     {options.map((item,index)=><>
     {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
     <View role="menuitem" focusable disabled={item.disabled} accessibilityLabel={item.label} ref={node=>refs[index]=node} onFocus={()=>current.set(index)}
-     class="flex-row items-center justify-between" style={{height:36.3,paddingHorizontal:12,borderRadius:6,opacity:item.disabled?.5:1}}
+     class="flex-row items-center justify-between" style={{height:touch?44:36.3,paddingHorizontal:12,borderRadius:6,opacity:item.disabled?.5:1}}
      hoverStyle={{backgroundColor:theme()["menu-hover-bg"]}} focusVisibleStyle={ring()} onPress={()=>run(()=>activate(item,index))}
      onMouseEnter={()=>{if(item.children)run(()=>activate(item,index));}}
      captureKeys={["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"]} onKeyDown={event=>{

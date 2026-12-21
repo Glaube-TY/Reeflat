@@ -244,6 +244,34 @@ fn resource_directory() -> Result<()> {
             json!({"descriptors":descriptors,"manifests":manifests})
         );
         let view = desktop_view(host, api, "files")?;
+        let mut browser = Context::default();
+        browser.browser_desktop = true;
+        browser.view_client = Some(id()?);
+        let desktop = json!({"mount":"desktop","key":"files","viewKey":"main","workspaceId":view["workspaceId"],"panelId":view["panelId"]});
+        assert!(
+            api.invoke(&browser, "platform.views.open", Some(&raw(&desktop)?))
+                .error
+                .is_some()
+        );
+        let browser_call =
+            json!({"surfaceId":view["surfaceId"],"operationId":"files/choose","input":{}});
+        assert!(
+            api.invoke(
+                &browser,
+                "platform.views.invoke",
+                Some(&raw(&browser_call)?)
+            )
+            .error
+            .is_some()
+        );
+        let binding = host.binding("files")?;
+        assert!(
+            host.scoped(actor(&binding))
+                .invoke(&browser, "files/choose", Some(&raw(&json!({}))?))
+                .error
+                .is_some()
+        );
+        assert_eq!(native.opened.load(Ordering::Acquire), 0);
         let run = |key: &str, input| view_call(api, &view, &format!("files/{key}"), input);
         assert_eq!(run("browse", json!({}))?["bound"], false);
         assert_eq!(run("choose", json!({}))?["cancelled"], false);
@@ -295,6 +323,21 @@ fn resource_directory() -> Result<()> {
 fn shortcut_domain() -> Result<()> {
     with_services(|host, api, _, _| {
         assert!(host.binding("files").is_err());
+        let mobile = json!({"mount":"mobilePrimary","pluginKey":"files","viewKey":"main"});
+        assert!(
+            api.invoke(
+                &Context::default(),
+                "platform.views.open",
+                Some(&raw(&mobile)?)
+            )
+            .error
+            .is_some()
+        );
+        assert!(
+            api.invoke(&Context::default(), "files/choose", Some(&raw(&json!({}))?))
+                .error
+                .is_some()
+        );
         let view = mobile_view(api, "launcher");
         let run = |key: &str, input| view_call(api, &view, &format!("launcher/{key}"), input);
         let allocation = run("allocate", json!({}))?;

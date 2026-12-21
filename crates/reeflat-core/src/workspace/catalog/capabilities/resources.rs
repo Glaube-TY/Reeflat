@@ -6,6 +6,74 @@ fn entry(name: &str) -> bool {
             .split('/')
             .all(|p| leaf(p) && p.trim() == p && p.encode_utf16().count() <= 255)
 }
+fn valid_page(page: &Value, parent: &str, offset: u64, limit: u64) -> bool {
+    let Some(rows) = page["items"].as_array() else {
+        return false;
+    };
+    let end = offset + rows.len() as u64;
+    let mut seen = BTreeSet::new();
+    shape(page, "items nextOffset", "")
+        && rows.len() as u64 <= limit
+        && end <= 4096
+        && (page["nextOffset"].is_null()
+            || !rows.is_empty() && end < 4096 && page["nextOffset"].as_u64() == Some(end))
+        && rows.iter().all(|item| {
+            let key = string(item, "entryKey");
+            let (directory, name) = key.rsplit_once('/').unwrap_or(("", key));
+            shape(item, "entryKey displayName kind", "size")
+                && entry(key)
+                && directory == parent
+                && name == string(item, "displayName")
+                && seen.insert(key)
+                && matches!(string(item, "kind"), "file" | "directory")
+                && item.get("size").is_none_or(|size| {
+                    item["kind"] == "file"
+                        && size.as_u64().is_some_and(|bytes| bytes <= 9007199254740991)
+                })
+        })
+}
+#[test]
+fn resource_page_bounds() {
+    let row = json!({"entryKey":"a/b","displayName":"b","kind":"file","size":0});
+    let page = json!({"items":[row],"nextOffset":2});
+    assert!(valid_page(&page, "a", 1, 20));
+    assert!(!valid_page(&page, "x", 1, 20));
+    for offset in [json!(0), json!(1), json!(3), json!("2"), json!(4096)] {
+        let mut invalid = page.clone();
+        invalid["nextOffset"] = offset;
+        assert!(!valid_page(&invalid, "a", 1, 20));
+    }
+    for (field, value) in [
+        ("entryKey", json!("a/../b")),
+        ("displayName", json!("c")),
+        ("kind", json!("directory")),
+        ("size", json!(-1)),
+        ("size", json!(9007199254740992u64)),
+    ] {
+        let mut invalid = page.clone();
+        invalid["items"][0][field] = value;
+        assert!(!valid_page(&invalid, "a", 1, 20));
+    }
+    assert!(!valid_page(
+        &json!({"items":[row,row],"nextOffset":null}),
+        "a",
+        1,
+        20
+    ));
+    assert!(!valid_page(&json!({"items":[],"nextOffset":1}), "a", 1, 20));
+    assert!(!valid_page(
+        &json!({"items":[row],"nextOffset":4096}),
+        "a",
+        4095,
+        20
+    ));
+}
+fn separate(a: &Path, b: &Path) -> bool {
+    a.components().zip(b.components()).any(|(left, right)| {
+        left.as_os_str().to_string_lossy().to_lowercase()
+            != right.as_os_str().to_string_lossy().to_lowercase()
+    })
+}
 fn public_binding(grant: &Value) -> Value {
     json!({"bound":grant.is_object(),"displayName":grant["displayName"],"state":grant["authorizationId"],"hideWindowsShortcutFiles":grant["options"]["hideWindowsShortcutFiles"]==true,"launchableOnly":grant["options"]["launchableOnly"]==true})
 }
@@ -56,8 +124,8 @@ impl Panel<'_> {
             let path = Path::new(string(next, "path"));
             require(
                 path.is_absolute()
-                    && !path.starts_with(&stores.path)
-                    && !stores.path.starts_with(path)
+                    && separate(path, &stores.path)
+                    && separate(path, &self.host.options.settings)
                     && is_id(string(next, "authorizationId")),
                 DENIED,
             )?;
@@ -69,6 +137,9 @@ impl Panel<'_> {
         }
         tx.commit().map_err(|_| UNKNOWN)?;
         stores.changed();
+        if let Some(native) = &self.host.options.platform {
+            native.forget_directory(string(&old, "authorizationId"));
+        }
         Ok(next.clone())
     }
     fn current(&self, grant: &Value) -> Result<Pin> {
@@ -271,6 +342,7 @@ impl Host {
         }
         let source = caller(ctx)?;
         let b = &source.binding;
+        require(ctx.view_client.is_none(), DENIED)?;
         if op == "system.resources.open-outcome" {
             require(b.builtin && b.key() == "files", DENIED)?;
             return self.outcome(b, "system.resources.open", v);
@@ -291,7 +363,8 @@ impl Host {
             require(
                 b.builtin
                     && matches!(b.key(), "launcher" | "files")
-                    && self.options.frontend != "mobile",
+                    && self.options.frontend != "mobile"
+                    && (b.key() != "files" || source.view.as_ref() == Some(explicit)),
                 DENIED,
             )?;
             explicit
@@ -304,6 +377,7 @@ impl Host {
             identity,
             slot: string(v, "slot"),
         };
+        ctx.check_current().map_err(|_| DENIED)?;
         let grant = panel.grant(None)?;
         match op {
             "system.resources.binding" => {
@@ -319,7 +393,16 @@ impl Host {
                     .as_ref()
                     .filter(|p| p.supports(op))
                     .ok_or(UNAVAILABLE)?;
-                let Some(path) = native.select(b.key(), panel.slot)? else {
+                require(source.view.is_some(), DENIED)?;
+                let selected = interaction(
+                    native.as_ref(),
+                    b,
+                    op,
+                    &json!({"plugin":b.key(),"slot":panel.slot}),
+                    || ctx.check_current().is_ok(),
+                )?;
+                let Some(path) = selected.as_str().map(PathBuf::from) else {
+                    require(selected.is_null(), UNAVAILABLE)?;
                     return Ok(json!({"cancelled":true}));
                 };
                 let pin = Pin::new(&path)?;
@@ -382,6 +465,10 @@ impl Host {
                 .map_or(Some(5), Value::as_u64)
                 .filter(|n| (1..=20).contains(n))
                 .ok_or(INVALID)?;
+            require(
+                v.get("parentEntryKey").is_none_or(Value::is_string),
+                INVALID,
+            )?;
             let parent = string(v, "parentEntryKey");
             require(
                 shape(v, "slot", "panel parentEntryKey offset limit")
@@ -394,18 +481,12 @@ impl Host {
                 &json!({"grant":grant,"parentEntryKey":parent,"offset":offset,"limit":limit}),
             )?;
             require(
-                shape(&page, "items nextOffset", "")
-                    && page["items"].is_array()
-                    && array(&page, "items").len() <= limit as usize
-                    && canonical(&page)?.len() <= 6144
-                    && array(&page, "items").iter().all(|i| {
-                        shape(i, "entryKey displayName kind", "size")
-                            && entry(string(i, "entryKey"))
-                    }),
+                valid_page(&page, parent, offset, limit) && canonical(&page)?.len() <= 6144,
                 UNAVAILABLE,
             )?;
             pin.verify()?;
             panel.current(&grant)?;
+            ctx.check_current().map_err(|_| DENIED)?;
             return Ok(page);
         }
         require(entry(string(v, "entryKey")), INVALID)?;
@@ -423,6 +504,7 @@ impl Host {
             )?;
             pin.verify()?;
             panel.current(&grant)?;
+            ctx.check_current().map_err(|_| DENIED)?;
             if icon.is_null() {
                 return Ok(icon);
             }
@@ -444,15 +526,24 @@ impl Host {
             ) && (v.get("requestId").is_none() || v.get("panel").is_some()),
             INVALID,
         )?;
+        require(
+            v.get("state")
+                .is_none_or(|state| state == &grant["authorizationId"]),
+            CONFLICT,
+        )?;
         let evidence = json!({"slot":panel.slot,"entryKey":v["entryKey"],"authorizationId":grant["authorizationId"]});
         self.dispatch_once(ctx, &panel, op, v, evidence, || {
             panel.current(&grant)?;
             pin.verify()?;
-            native.dispatch(
-                &b.installation,
-                op,
-                &json!({"grant":grant,"entryKey":v["entryKey"]}),
-            )
+            let input = json!({"grant":grant,"entryKey":v["entryKey"]});
+            let current = || ctx.check_current().is_ok() && panel.current(&grant).is_ok();
+            let result = if op == "system.resources.menu" {
+                interaction(native.as_ref(), b, op, &input, current)
+            } else {
+                native.dispatch(&b.installation, op, &input)
+            };
+            require(current(), UNKNOWN)?;
+            result
         })
     }
 }

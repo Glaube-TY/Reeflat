@@ -177,13 +177,13 @@ impl InstanceState {
         written: &mut bool,
         closed: &AtomicBool,
     ) -> Result<Value, Rejection> {
-        let wall = Instant::now() + Duration::from_secs(5);
+        let clock = interaction::Invocation::start(Instant::now() + Duration::from_secs(5));
         let mut sequence = 0;
         let mut unknown = false;
         self.vm.deadline = Instant::now() + MAX_TURN;
         self.run("start", &[json!(key), json!(input), json!(mode)])?;
         loop {
-            if closed.load(Ordering::Acquire) || Instant::now() >= wall {
+            if closed.load(Ordering::Acquire) || Instant::now() >= clock.deadline() {
                 return Err(Failure::Deadline.into());
             }
             let snapshot = self.poll()?;
@@ -228,7 +228,7 @@ impl InstanceState {
             }
             for request in requests {
                 let start = Instant::now();
-                if closed.load(Ordering::Acquire) || start >= wall {
+                if closed.load(Ordering::Acquire) || start >= clock.deadline() {
                     return Err(Failure::Deadline.into());
                 }
                 let reply = if unknown {
@@ -250,7 +250,7 @@ impl InstanceState {
                 if encoded.len() > ENVELOPE {
                     return Err(Failure::Result.into());
                 }
-                self.vm.deadline = (self.vm.deadline + start.elapsed()).min(wall);
+                self.vm.deadline = (self.vm.deadline + start.elapsed()).min(clock.deadline());
                 self.run("settle", &[request["id"].clone(), json!(encoded)])?;
             }
         }
@@ -380,6 +380,21 @@ impl Service {
         result
     }
 }
+#[test]
+fn trusted_selection_outlives_normal_wall() {
+    let spec = json!({"operations":["choose"],"views":[],"intervals":[],"entitySources":[],"configuration":false});
+    let service=Service::new(&spec,"reeflat.registerOperation('choose',async()=>await reeflat.selectResourceDirectory('root'));").unwrap();
+    let result = service.invoke("operation", "choose", &json!({}), |method, _| {
+        assert_eq!(method, "system.resources.select");
+        wait_for_interaction(|_| std::thread::sleep(Duration::from_millis(5100))).unwrap();
+        Reply {
+            envelope: json!({"value":{"cancelled":true}}),
+            may_write: false,
+        }
+    });
+    assert_eq!(result.unwrap(), json!({"cancelled":true}));
+}
+
 #[test]
 fn isolated_service_calls() {
     let spec = json!({"operations":["read"],"views":[],"intervals":[],"entitySources":[],"configuration":false});

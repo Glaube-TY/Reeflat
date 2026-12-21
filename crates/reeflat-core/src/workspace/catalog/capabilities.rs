@@ -10,6 +10,7 @@ pub trait Platform: Send + Sync {
         Err(UNAVAILABLE)
     }
     fn supports(&self, operation: &str) -> bool;
+    fn forget_directory(&self, _authorization: &str) {}
     fn select(&self, plugin: &str, purpose: &str) -> Result<Option<PathBuf>>;
     fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()>;
     fn resolve(&self, _host: &str, _deadline: Instant) -> Result<Vec<std::net::IpAddr>> {
@@ -25,6 +26,48 @@ pub trait Platform: Send + Sync {
         Err(UNAVAILABLE)
     }
     fn dispatch(&self, installation: &str, operation: &str, input: &Value) -> Result<Value>;
+    fn interact(
+        &self,
+        installation: &str,
+        op: &str,
+        input: &Value,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Value> {
+        require(current(), DENIED)?;
+        if op == "system.resources.select" {
+            return self
+                .select(string(input, "plugin"), string(input, "slot"))
+                .map(|path| json!(path));
+        }
+        self.dispatch(installation, op, input)
+    }
+}
+fn interaction(
+    platform: &dyn Platform,
+    b: &Binding,
+    op: &str,
+    input: &Value,
+    current: impl Fn() -> bool + Sync,
+) -> Result<Value> {
+    require(b.live() && current(), DENIED)?;
+    let result = reeflat_runner::wait_for_interaction(|end| {
+        let valid = || Instant::now() < end && b.live() && current();
+        let reply = platform.interact(&b.installation, op, input, &valid);
+        if valid() {
+            reply
+        } else {
+            Err(if op.ends_with(".menu") {
+                UNKNOWN
+            } else {
+                DENIED
+            })
+        }
+    });
+    result.unwrap_or(Err(if op.ends_with(".menu") {
+        UNKNOWN
+    } else {
+        UNAVAILABLE
+    }))
 }
 fn actor(binding: Arc<Binding>) -> Caller {
     Caller {
@@ -357,13 +400,20 @@ impl Host {
                         .record_session(b.key(), &b.installation, true, true, b.as_ref())?
                         .execute(op, &encode(v)?)
                 } else {
-                    platform.dispatch(&b.installation, op, v)
+                    if op.ends_with(".menu") {
+                        interaction(platform.as_ref(), b, op, v, || ctx.check_current().is_ok())
+                    } else {
+                        platform.dispatch(&b.installation, op, v)
+                    }
                 }
             });
         }
         if op.ends_with(".select") {
             require(actor.view.is_some() && !ctx.read_only, DENIED)?;
-            ctx.check_system_dispatch().map_err(|_| DENIED)?
+            ctx.check_system_dispatch().map_err(|_| DENIED)?;
+            if op == "system.programs.select" {
+                return interaction(platform.as_ref(), b, op, v, || ctx.check_current().is_ok());
+            }
         }
         platform.dispatch(&b.installation, op, v)
     }

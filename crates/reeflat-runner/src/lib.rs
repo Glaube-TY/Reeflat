@@ -1,4 +1,6 @@
 mod bundled;
+mod interaction;
+pub use interaction::wait_for_interaction;
 mod service;
 pub use bundled::{ACCOUNTING, CALENDAR, CAPSULES, FILES, JOURNAL, LAUNCHER, NOTES, TASKS};
 use flate2::read::GzDecoder;

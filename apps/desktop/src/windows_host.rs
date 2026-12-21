@@ -369,10 +369,13 @@ impl Window {
                 let parent = self.parent.0 as usize;
                 channel.handle(action, move |call| controls.answer(action, parent, call));
             }
-            channel.set_params(serde_json::Map::from_iter([(
-                "action".to_string(),
-                action.into(),
-            )]));
+            let touch = unsafe {
+                GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0 && GetSystemMetrics(SM_MOUSEPRESENT) == 0
+            };
+            channel.set_params(serde_json::Map::from_iter([
+                ("action".to_string(), action.into()),
+                ("touch".to_string(), touch.into()),
+            ]));
             let queue = self.requests.clone();
             let navigation = self.navigation.clone();
             let parent = self.parent.0 as usize;
@@ -900,7 +903,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| error.0)?,
         backend: "windows".into(),
         frontend: "desktop".into(),
-        capabilities: crate::system::OPERATIONS
+        capabilities: crate::system::CAPABILITIES
             .iter()
             .map(|op| (*op).into())
             .collect(),
@@ -920,6 +923,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let commands = crate::supervisor::commands();
     if !crate::supervisor::await_startup(&host, &commands)? {
+        crate::system::cancel_interaction();
         host.close();
         return Ok(());
     }
@@ -1095,6 +1099,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         | NORMAL
                         | INSTALL
                 ) {
+                    if action != RETIRE_REPLY {
+                        crate::system::cancel_interaction();
+                    }
                     let decision = if action == RETIRE_REPLY {
                         window.complete_retirement(false)
                     } else {
@@ -1211,6 +1218,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let commands = worker.join();
     navigator.join().map_err(|_| "navigation worker failed")?;
     commands.map_err(|_| "worker failed")?;
+    crate::system::cancel_interaction();
     host.close();
     drop(host);
     updater.finish()?;

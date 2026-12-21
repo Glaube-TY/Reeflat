@@ -7,6 +7,13 @@ impl Host {
         key: &str,
         input: Option<&RawValue>,
     ) -> Result<CallEffect> {
+        require(
+            b.key() != "files"
+                || ctx.view_client.is_none()
+                    && self.options.backend == "windows"
+                    && self.options.frontend == "desktop",
+            DENIED,
+        )?;
         let op = b.package.operations.get(key).ok_or(UNAVAILABLE)?;
         let raw_input = input.ok_or(INVALID)?.get();
         require(raw_input.len() <= 16384, LARGE)?;
