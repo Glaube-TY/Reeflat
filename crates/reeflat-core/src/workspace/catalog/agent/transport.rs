@@ -38,28 +38,41 @@ fn tls() -> Result<rustls::ClientConfig> {
     .with_no_client_auth())
 }
 fn direct_tls(host: &str, port: u16, ips: &[IpAddr]) -> Result<bool> {
+    let config = Arc::new(tls()?);
+    probe_tls(host, port, ips, config)
+}
+
+fn probe_tls(
+    host: &str,
+    port: u16,
+    ips: &[IpAddr],
+    config: Arc<rustls::ClientConfig>,
+) -> Result<bool> {
     let stop = Instant::now() + Duration::from_millis(1800);
-    let config = tls()?;
     for ip in ips {
-        let Ok(mut stream) = TcpStream::connect_timeout(
-            &(*ip, port).into(),
-            stop.saturating_duration_since(Instant::now()),
-        ) else {
+        let remaining = stop.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(mut stream) = TcpStream::connect_timeout(&(*ip, port).into(), remaining) else {
             continue;
         };
-        let left = Some(stop.saturating_duration_since(Instant::now()));
-        stream.set_read_timeout(left).map_err(|_| NETWORK)?;
-        stream.set_write_timeout(left).map_err(|_| NETWORK)?;
+        let left = stop.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        stream.set_read_timeout(Some(left)).map_err(|_| NETWORK)?;
+        stream.set_write_timeout(Some(left)).map_err(|_| NETWORK)?;
         let mut client = rustls::ClientConnection::new(
-            Arc::new(config),
+            config.clone(),
             host.to_owned().try_into().map_err(|_| NETWORK)?,
         )
         .map_err(|_| NETWORK)?;
-        return match client.complete_io(&mut stream) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(NETWORK),
-            Err(_) => Ok(false),
-        };
+        match client.complete_io(&mut stream) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(NETWORK),
+            Err(_) => continue,
+        }
     }
     Ok(false)
 }
@@ -383,6 +396,71 @@ pub(super) fn read(
         return serde_json::from_slice(&raw).map_err(|_| UNAVAILABLE);
     }
     protocol::parse_json(path, &raw)
+}
+
+#[test]
+fn direct_tls_retries_disconnect_but_stops_on_invalid_certificate() -> Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    let first = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))?;
+    let port = first.local_addr()?.port();
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let ips = [first.local_addr()?.ip(), second.local_addr()?.ip()];
+    let host = "provider.invalid";
+    let leaf = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(leaf.cert.der().clone()).unwrap();
+    #[expect(deprecated)]
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let trusted = rustls::ClientConfig::builder_with_provider(crypto.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut server = rustls::ServerConfig::builder_with_provider(crypto)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    server.send_tls13_tickets = 0;
+    let server = Arc::new(server);
+    let peer = std::thread::spawn(move || -> Result<()> {
+        let accept = |listener: &TcpListener| -> Result<TcpStream> {
+            listener.set_nonblocking(true)?;
+            let end = Instant::now() + Duration::from_secs(4);
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false)?;
+                        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                        socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+                        return Ok(socket);
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return Err(NETWORK),
+                }
+            }
+        };
+        drop(accept(&first)?);
+        for _ in 0..2 {
+            let mut socket = accept(&second)?;
+            let mut connection = rustls::ServerConnection::new(server.clone()).unwrap();
+            let _ = connection.complete_io(&mut socket);
+        }
+        assert!(matches!(first.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        Ok(())
+    });
+    assert!(probe_tls(host, port, &ips, Arc::new(trusted))?);
+    assert_eq!(direct_tls(host, port, &[ips[1], ips[0]]), Err(NETWORK));
+    peer.join().unwrap()?;
+    Ok(())
 }
 
 #[test]

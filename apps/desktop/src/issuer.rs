@@ -57,6 +57,7 @@ fn proxy_for(host: &str, servers: &str, bypass: &str) -> Option<ureq::Proxy> {
         let rule = rule.trim().to_ascii_lowercase();
         rule == "*"
             || rule == host
+            || host.starts_with('[') && rule == host.trim_matches(['[', ']'])
             || rule
                 .strip_prefix("*.")
                 .is_some_and(|domain| host.ends_with(&format!(".{domain}")))
@@ -87,9 +88,16 @@ fn system_proxy(url: &str) -> Option<ureq::Proxy> {
     resolve_system_proxy(url, host)
 }
 
+fn provider_host(url: &str) -> Option<String> {
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    if uri.scheme_str()? != "https" {
+        return None;
+    }
+    Some(uri.host()?.to_ascii_lowercase())
+}
+
 pub fn provider_proxy(url: &str) -> Option<String> {
-    let host = url.strip_prefix("https://")?.split('/').next()?;
-    resolve_system_proxy(url, host).map(|proxy| proxy.uri().to_string())
+    resolve_system_proxy(url, &provider_host(url)?).map(|proxy| proxy.uri().to_string())
 }
 
 fn resolve_system_proxy(url: &str, host: &str) -> Option<ureq::Proxy> {
@@ -177,6 +185,24 @@ pub fn update_request(
         }
         result => result,
     }
+}
+
+#[test]
+fn provider_proxy_obeys_bypass_without_ports() {
+    let server = "https=127.0.0.1:8000";
+    for (url, rule) in [
+        ("https://api.example.com:8443/v1", "api.example.com"),
+        ("https://API.Example.com/v1", "api.example.com"),
+        ("https://API.Example.com:8443/v1", "*.example.com"),
+        ("https://[::1]:8443/v1", "[::1]"),
+        ("https://[::1]:8443/v1", "::1"),
+        ("https://[2001:DB8::AB]:8443/v1", "[2001:db8::ab]"),
+    ] {
+        let host = provider_host(url).unwrap();
+        assert!(proxy_for(&host, server, rule).is_none());
+        assert!(proxy_for(&host, server, "*.other.invalid").is_some());
+    }
+    assert!(provider_host("http://127.0.0.1:8080").is_none());
 }
 
 #[test]
