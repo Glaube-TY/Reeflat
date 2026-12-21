@@ -153,6 +153,62 @@ fn answer(req: &Value, prompt: &Value, decision: Value) -> Value {
     reply
 }
 #[tokio::test]
+async fn browser_settings_require_current_client() {
+    loopback(false,true,|host,agent| {
+        let owner=Peer{address:agent.address,token:"owner".into()};
+        let browser=Peer{address:agent.address,token:owner.post("/api/auth/login","",json!({"password":"fixture"})).json()["token"].as_str().unwrap().into()};
+        let operations=["platform.plugins.api-access.read","platform.plugins.api-access.operations","platform.plugins.api-access.configure","platform.local-api.remote-address.read","platform.local-api.remote-address.write"];
+        let packet=|name:&str,input:Value|json!({"format":1,"id":"test","operationId":name,"input":input});
+        let context=host.context();
+        for mode in ["desktop","mobile"] {
+            let header=format!("X-Reeflat-View-Mode: {mode}\r\n");
+            let lease=browser.open("POST","/api/views/client",&header,"");
+            assert_eq!(lease.status,204);
+            let id=lease.headers.lines().find_map(|line|line.strip_prefix("x-reeflat-view-client: ")).unwrap();
+            let headers=format!("{header}X-Reeflat-View-Client: {id}\r\nX-Reeflat-Context: {context}\r\n");
+            let call=|name:&str,input:Value|browser.post("/api/broker",&headers,packet(name,input)).json();
+            let [read,list,update,address,write]=operations;
+            let access=call(read,json!({}))["result"].clone();
+            assert_eq!(access["context"],context);
+            assert_eq!(call(list,json!({}))["result"],invoke(&host,list,json!({})));
+            let saved=json!({"context":context,"state":access["state"],"enabled":!access["enabled"].as_bool().unwrap()});
+            let mut other=saved.clone();
+            other["context"]=json!(ordered_id().unwrap());
+            assert_eq!(call(update,other)["code"],"conflict");
+            let plugin=&access["plugins"][0];
+            let mut invalid=saved.clone();
+            invalid["key"]=plugin["key"].clone();
+            invalid["installationId"]=json!(ordered_id().unwrap());
+            invalid["installationRevision"]=plugin["installationRevision"].clone();
+            assert_eq!(call(update,invalid)["code"],"conflict");
+            assert_eq!(call(update,saved.clone())["ok"],true);
+            assert_eq!(call(update,saved)["code"],"conflict");
+            let current=call(address,json!({"context":context}))["result"].clone();
+            let next=format!("https://{mode}.example.org");
+            assert_eq!(call(write,json!({"context":context,"address":next,"expected":current}))["result"],next);
+            assert_eq!(call(write,json!({"context":context,"address":"","expected":current}))["code"],"conflict");
+            assert_eq!(call(address,json!({"context":ordered_id().unwrap()}))["code"],"conflict");
+            for op in ["platform.local-api.read","platform.local-api.configure"] {
+                assert_eq!(call(op,json!({}))["ok"],false);
+            }
+            for op in operations {
+                let frame=packet(op,json!({}));
+                assert_eq!(browser.post("/api/broker","",frame.clone()).json()["ok"],false);
+                for source in [&owner,&agent] {
+                    assert_ne!(source.post("/api/broker",&headers,frame.clone()).status,200);
+                }
+                let result=owner.post("/mcp","",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":op,"arguments":{}}})).json();
+                assert!(result.get("error").is_some() || result["result"]["isError"]==true);
+            }
+            assert_eq!(browser.open("DELETE","/api/views/client",&headers,"").status,204);
+            for op in operations {
+                assert_eq!(browser.post("/api/broker",&headers,packet(op,json!({}))).status,410);
+            }
+        }
+    }).await
+}
+
+#[tokio::test]
 async fn http_limits_modern_forms_and_revoke() {
     loopback(false, true, verify).await;
     fn verify(h: Arc<Host>, peer: Peer) {

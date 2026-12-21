@@ -1,4 +1,8 @@
 import {test,expect,open} from "nsh/test";
+import {activeCredentials} from "./assistant";
+import {requiresNewKey,validWindow} from "./ProviderManager";
+import {externalAgentAvailable} from "./ExternalAgentSettings";
+import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
 import {displayNameValid} from "./AccountSettings";
 import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
@@ -49,7 +53,8 @@ test("共享主题写回与本机偏好隔离",async()=>{
 
 async function settingsApp(width=1280,initial=""){
  const writes:unknown[]=[],device:unknown[]=[];
- let stage=initial,fail=true;
+ let stage=initial,fail=true,issued=false;
+ const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
  const app=await open("./App.tsx",{width,height:800,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
@@ -58,7 +63,7 @@ async function settingsApp(width=1280,initial=""){
   "window.preferences":()=>JSON.stringify({minimizeToTray:false,startupBehavior:"restore-last"}),
   "window.zoom":()=>JSON.stringify({value:100}),
   "network.proxy.read":()=>JSON.stringify("auto"),
-  "network.status":()=>"{}",
+  "network.status":()=>initial==="agent"?JSON.stringify({local:{port:1024,url:"http://127.0.0.1:1024"}}):"{}",
   "update.snapshot":()=>"{}",
   "difference.progress":()=>JSON.stringify(50),
   "difference.upload":()=>JSON.stringify({name:"sample.zip",size:8193,id:"archive"}),
@@ -77,7 +82,13 @@ async function settingsApp(width=1280,initial=""){
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
     "platform.account.status":{signedIn:false},
-    "platform.local-api.read":{enabled:false,port:1024,state:"current"},
+    "platform.agent.settings.read":{context:"ctx",state:1,enabled:true},
+    "platform.agent.models.list":[{id:"p",name:"Model",revision:1,modelId:"main",keyMask:"••••",baseUrl:"https://example.invalid",timeoutSeconds:45,models:[{id:"main",efforts:["low"]}]}],
+    "platform.agent.models.refresh":{models:[{id:"extra"}]},
+    "platform.agent.memory.list":[{id:"m",revision:1,text:"Saved",enabled:true}],
+    "platform.agent.sessions.list":issued?[session]:[],
+    "platform.agent.external.issue":{session,token:"sample"},
+    "platform.local-api.read":{enabled:initial==="agent",port:1024,state:"current"},
     "platform.local-api.remote-address.read":"",
     "platform.plugins.sync-status":{pendingRequests:[],issues:{}},
     "platform.safety.read":{safeMode:false},
@@ -85,6 +96,8 @@ async function settingsApp(width=1280,initial=""){
     "platform.plugins.api-access.operations":[{key:"example.read",safety:"read",description:"Read"}],
     "identity.allocate":"request"
    };
+   if(operationId.startsWith("platform.agent.external.")){issued=operationId.endsWith(".issue");writes.push(input);}
+   if(operationId==="platform.agent.models.save")writes.push(input);
    if(operationId==="platform.workspaces.preferences"){writes.push(input);Object.assign(preferences,input.preferences);}
    if(operationId==="platform.sync.maintenance.change"||operationId==="platform.sync.conflicts.resolve")writes.push(input);
    if(initial&&operationId==="platform.sync.maintenance.change"){
@@ -105,6 +118,51 @@ async function settingsApp(width=1280,initial=""){
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("助理入口按宿主隔离并校验覆盖值、凭据到期和推理档位",()=>{
+ expect(externalAgentAvailable({android:true,mobile:true})).toBe(false);
+ expect(externalAgentAvailable({android:true,browser:true})).toBe(false);
+ expect(externalAgentAvailable({mobile:true})).toBe(false);
+ expect(externalAgentAvailable({mobile:true,browser:true})).toBe(true);
+ expect(externalAgentAvailable({desktop:true})).toBe(true);
+ expect(activeCredentials([{external:true,expiresAt:10},{external:true,expiresAt:11},{expiresAt:12}],10)).toEqual([{external:true,expiresAt:11}]);
+ expect(["","0","1","16777216","16777217","-1","2.3","1e2"].map(validWindow)).toEqual([true,false,true,true,false,false,false,false]);
+ const model={id:"p",revision:1,name:"Model",baseUrl:"https://example.invalid",modelId:"main",timeoutSeconds:45,keyMask:"••••",models:[{id:"main",efforts:["low","high"]}]};
+ expect(requiresNewKey(model,{...model,baseUrl:model.baseUrl+"/v1"})).toBe(true);
+ expect(requiresNewKey(model,{...model,name:"other"})).toBe(false);
+ expect(selectAvailableModel([model],{providerId:"p",modelId:"main",reasoningEffort:"high"})?.reasoningEffort).toBe("high");
+ expect(selectAvailableModel([model],{providerId:"p",modelId:"main",reasoningEffort:"medium"})?.reasoningEffort).toBe(undefined);
+});
+
+test("助理管理供应商、配置模型、偏好与更换接口的关闭保护",async()=>{
+ const {app,writes}=await settingsApp(1280,"agent");
+ try{
+  await app.press("id:settings-tab-agent");
+  await app.waitFor("id:管理偏好");await app.press("id:管理偏好");
+  await app.waitFor("id:新增偏好");await app.waitFor("text:跨设备同步");
+  await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:assistant-memory"));
+  await app.press("id:管理供应商");await app.waitFor("id:选择模型");await app.press("id:选择模型");
+  await app.waitFor("text:extra");await app.press("id:模型设置");await app.waitFor("id:上下文上限");
+  await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:provider-models"));
+  await app.type("id:接口地址","/changed");await app.waitFor("text:更换 Base URL 后请重新输入或清除密钥");
+  await app.keyboard.press("escape");expect(app.shows("id:assistant-provider")).toBe(true);
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+
+test("外部凭据提示人工批准限制并支持签发与撤销",async()=>{
+ const {app,writes}=await settingsApp(1280,"agent");
+ try{
+  await app.press("id:settings-tab-network");await app.waitFor("text:外部 Agent");
+  await app.press("id:外部 Agent");
+  await app.waitFor("id:连接名称");
+  await app.waitFor("text:HTTP 无法交互批准。需要人工批准时，请使用支持表单交互的 MCP 客户端。");
+  await app.type("id:连接名称","review");await app.press("id:生成凭据");
+  await app.waitFor("id:撤销授权");await app.press("id:撤销授权");
+  await app.waitUntil(()=>!app.shows("id:撤销授权"));
+  expect(writes).toEqual([{title:"review",mode:"request"},{id:"credential"}]);
+ }finally{app.dispose();}
+});
+
 test("维护决议失败刷新、退役、显式激活与导入二次确认",async()=>{
  const {app,writes}=await settingsApp(1280,"pending");
  try{

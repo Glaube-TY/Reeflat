@@ -3,18 +3,18 @@ import {View,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
-import {Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,pickArchive,type Page,type SettingsScope} from "./SettingsControls";
+import {compact,Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,pickArchive,type Page,type SettingsScope} from "./SettingsControls";
 import {allocate,invoke,type Names} from "./workbench";
 
 type AccessPlugin={key:string;name:Names;installationId:string;installationRevision:number;enabled:boolean;external:boolean};
 type Access={context:string;state:string;enabled:boolean;disabledOperations:string[];platformOperations:string[];plugins:AccessPlugin[]};
 type Operation={key:string;safety:string;description:string};
-export function PluginAPI(props:Page){
+export function PluginAPI(props:Page&{summary?:boolean}){
  const scope=props.scope;
  const t=message(scope),query=signal(""),filter=signal(0);
  const gridWidth=signal(0);
  const risk=(value:string)=>value==="read"?t("settings.apiRead"):value==="routine"?(scope.locale()==="zh"?"常规":t("settings.apiRoutine")):(scope.locale()==="zh"?"高影响":t("settings.apiHighImpact"));
- const api=guarded<Access>(scope,"api",()=>invoke("platform.plugins.api-access.read"),{context:"",state:"",enabled:false,disabledOperations:[],platformOperations:[],plugins:[]});
+ const api=guarded<Access>(scope,props.summary?"agent-access":"api",()=>invoke("platform.plugins.api-access.read"),{context:"",state:"",enabled:false,disabledOperations:[],platformOperations:[],plugins:[]});
  const rows=()=>api.value().plugins.filter(row=>(!filter()||!row.enabled)&&(row.name[scope.locale()]+row.key).toLowerCase().includes(query().trim().toLowerCase()));
  function configure(enabled:boolean,plugin?:AccessPlugin,operation?:string){
   if(api.disabled())return;
@@ -40,6 +40,13 @@ export function PluginAPI(props:Page){
    {api.feedback()}
   </>);
  }
+ if(props.summary)return <>
+  <Row agent title={t("settings.pluginApiAccess")} inlineDetail={api.value().state?t("settings.open",api.value().enabled?api.value().plugins.filter(row=>row.enabled).length:0,api.value().plugins.length):undefined}>
+   <Button variant="text" height={scope.seed.mobile||scope.seed.android||compact()?44:36} label={t("settings.manageAccess")} trailingIcon="reeflat-chevron-right" size={14} press={()=>scope.select("api")}/>
+  </Row>
+  {!!api.value().state&&<Row agent title={t("settings.softwareOperations")}><Button variant="text" height={scope.seed.mobile||scope.seed.android||compact()?44:36} label={t("settings.manageAccess")} size={14} trailingIcon="reeflat-chevron-right" press={()=>operationAccess()}/></Row>}
+  {api.feedback()}
+ </>;
  return <Group title={t("settings.pluginApiAccess")}>
   <Row first title={t("settings.softwareOperations")}><Button variant="text" label={t("settings.manageAccess")} trailingIcon="reeflat-chevron-right" press={()=>operationAccess()}/></Row>
   <Toggle title={t("settings.allowPluginApiCalls")} checked={api.value().enabled} disabled={api.disabled()} change={enabled=>configure(enabled)}/>

@@ -270,6 +270,7 @@ impl Service {
             "journal" => &JOURNAL,
             "files" => &FILES,
             "launcher" => &LAUNCHER,
+            "assistant" => &ASSISTANT,
             _ => return Err(Failure::Source),
         };
         Self::load(declaration, source, Some(service))

@@ -2,7 +2,9 @@ mod bundled;
 mod interaction;
 pub use interaction::wait_for_interaction;
 mod service;
-pub use bundled::{ACCOUNTING, CALENDAR, CAPSULES, FILES, JOURNAL, LAUNCHER, NOTES, TASKS};
+pub use bundled::{
+    ACCOUNTING, ASSISTANT, CALENDAR, CAPSULES, FILES, JOURNAL, LAUNCHER, NOTES, TASKS,
+};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 pub use service::{Rejection, Reply, Service};

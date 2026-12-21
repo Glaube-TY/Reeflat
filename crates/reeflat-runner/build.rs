@@ -11,6 +11,7 @@ fn main() {
         "plugins/journal",
         "plugins/files",
         "plugins/launcher",
+        "plugins/assistant",
         "sdk/plugin",
         "packages/contracts",
         "packages/markdown/src",

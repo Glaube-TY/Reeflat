@@ -1,6 +1,29 @@
 use super::*;
+
+fn desktop_resources(test: impl FnOnce() -> Result<()>) -> Result<()> {
+    let thread = std::thread::current();
+    let name = thread.name().expect("named resource test");
+    const CHILD: &str = "REEFLAT_DESKTOP_RESOURCE_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return test();
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .env(CHILD, name)
+        .args(["--exact", name, "--nocapture"])
+        .output()?;
+    let report = String::from_utf8_lossy(&output.stdout);
+    print!("{report}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && report.contains("1 passed; 0 failed"));
+    Ok(())
+}
+
 #[test]
 fn launcher_browser_projection() -> Result<()> {
+    desktop_resources(check_launcher_browser_projection)
+}
+
+fn check_launcher_browser_projection() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let native = Arc::new(Native {
         directory: folder.path().to_owned(),
@@ -89,6 +112,10 @@ fn launcher_browser_projection() -> Result<()> {
 }
 #[test]
 fn launcher_native_authorizations() -> Result<()> {
+    desktop_resources(check_launcher_native_authorizations)
+}
+
+fn check_launcher_native_authorizations() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let native = Arc::new(Native {
         directory: folder.path().to_owned(),
@@ -383,6 +410,10 @@ fn resource_services_on_both_paths() -> Result<()> {
 
 #[test]
 fn resource_directory() -> Result<()> {
+    desktop_resources(check_resource_directory)
+}
+
+fn check_resource_directory() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let native = Arc::new(Native {
         directory: folder.path().to_owned(),

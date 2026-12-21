@@ -1,4 +1,6 @@
 import {View,Text,signal,cleanup,type ViewRef} from "nsh";
+import {controlHeight} from "./AgentControls";
+import {ExternalAgentSettings} from "./ExternalAgentSettings";
 import {Progress} from "nsh/base";
 import emojiLicense from "./generated-emoji/license.json";
 import {Button,Icon,ring,confirmAction,run} from "./ShellControls";
@@ -34,11 +36,12 @@ function ServiceAddress(props:Page){
  <Row first title={t("settings.servicePort")}><Label text={scope.seed.port??"—"}/></Row>
  <Row title={t("settings.dockerServiceAddress")}><Label text={scope.seed.origin??"—"}/></Row>
  <Row title={t("settings.serviceRemoteAddress")}><View style={{width:210,gap:6}}>
- <Field stretch label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} disabled={remote.disabled()} value={address()??remote.value()} set={address.set} submit={save}/>
- {dirty()&&<Button label={scope.locale()==="zh"?"保存":"Save"} disabled={remote.disabled()||!!address()&&!secureAddress(address()!)} press={save}/>}
+ <Field stretch height={controlHeight(scope)} label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} disabled={remote.disabled()} value={address()??remote.value()} set={address.set} submit={save}/>
+ {dirty()&&<Button height={controlHeight(scope)} label={scope.locale()==="zh"?"保存":"Save"} disabled={remote.disabled()||!!address()&&!secureAddress(address()!)} press={save}/>}
  </View></Row>
  {remote.feedback()}
- <Row title={t("settings.apiDocumentation")}><Button variant="text" label={t("settings.openApiDocs")} trailingIcon="reeflat-external-link" press={()=>native("api.docs")}/></Row>
+ <Row title={t("settings.apiDocumentation")}><Button height={controlHeight(scope)} variant="text" label={t("settings.openApiDocs")} trailingIcon="reeflat-external-link" press={()=>native("api.docs")}/></Row>
+ {!!scope.seed.origin&&<ExternalAgentSettings scope={scope} origin={scope.seed.origin!}/>}
  </Group>;
 }
 export function Network(props:Page){
@@ -98,6 +101,7 @@ export function Network(props:Page){
     <Button label={t("settings.rotateAccessToken")} disabled={api.disabled()} press={()=>confirmAction(scope.locale(),zh()?"更换后，旧令牌立即失效。":"The current token will stop working.",t("settings.rotateAccessToken"),()=>configure({rotate:true}))}/>
    </Row>}
    <Row title={zh()?"API 文档":"API documentation"}><Button variant="text" trailingIcon="reeflat-external-link" size={14} label={zh()?"打开 API 文档":"Open API documentation"} disabled={!local()} press={()=>native("api.docs")}/></Row>
+   {!!local()&&<ExternalAgentSettings scope={scope} origin={local()!}/>}
    {api.feedback()}
   </Group>
  </>;

@@ -424,6 +424,15 @@ impl Host {
             let assistant = name.starts_with("platform.agent.");
             let external_call = name == "platform.agent.external.call";
             let run_events = name == "platform.agent.run.events";
+            let settings_access = matches!(
+                name.as_str(),
+                "platform.plugins.api-access.read"
+                    | "platform.plugins.api-access.operations"
+                    | "platform.plugins.api-access.configure"
+                    | "platform.local-api.remote-address.read"
+                    | "platform.local-api.remote-address.write"
+            );
+            let docker = self.options.backend == "docker";
             let browser_workbench = self.options.backend == "docker"
                 && (assistant
                     || workbench::handles(&name)
@@ -457,6 +466,15 @@ impl Host {
                 && !name.ends_with(".configure");
             let d = Descriptor {
                 available: Some(Arc::new(move |ctx| {
+                    if settings_access {
+                        return ctx.session().is_none()
+                            && !ctx.external_agent
+                            && (ctx.transport.is_empty()
+                                || docker
+                                    && ctx.browser_session
+                                    && ctx.transport == "http"
+                                    && ctx.view_client.is_some());
+                    }
                     if external_call && !ctx.transport.is_empty() {
                         return ctx.external_agent
                             && !ctx.browser_session

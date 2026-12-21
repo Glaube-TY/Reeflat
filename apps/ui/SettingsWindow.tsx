@@ -5,6 +5,7 @@ import {SidebarSeparator} from "./SharedControls";
 import {layers,presentLayer,focusRing} from "./LayerHost";
 import {invoke,type Sidebar} from "./workbench";
 import {compact,settingsWidth,message,native,Label,type SettingsScope,type Page} from "./SettingsControls";
+import {AgentSettings} from "./AgentSettings";
 import {General,DataSpace} from "./GeneralSettings";
 import {Account} from "./AccountSettings";
 import {Synchronization} from "./SyncSettings";
@@ -12,11 +13,7 @@ import {Extensions,PluginAPI} from "./ExtensionSettings";
 import {Network,About} from "./ServiceSettings";
 
 export const tabs:[string,SymbolName][]=[["general","reeflat-settings"],["agent","reeflat-assistant"],["data","reeflat-database"],["extensions","reeflat-component"],["account","reeflat-account"],["sync","reeflat-sync"],["network","reeflat-network"],["api","reeflat-api"],["about","reeflat-info"]];
-export const pages=[General,AgentBoundary,DataSpace,Extensions,Account,Synchronization,Network,PluginAPI,About];
-function AgentBoundary(props:Page){
- const scope=props.scope;
- return <Label small text={scope.locale()==="zh"?"AI 助理暂不可用":"AI assistant unavailable"}/>;
-}
+export const pages=[General,AgentSettings,DataSpace,Extensions,Account,Synchronization,Network,PluginAPI,About];
  export function discardChanges(zh:()=>boolean,top:number,focus:()=>void,next:()=>void){
   const buttons=focusRing();
   presentLayer({key:"discard-settings",kind:"confirm",placement:"center",titlebar:top,focusables:buttons.items,focusedIndex:buttons.index,returnFocus:focus,content:()=>
@@ -70,14 +67,14 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
   });
  }
  function navigation(){
-  return <View role="tablist" accessibilityLabel={t("settings.settingsCategories")} style={{flexDirection:compact()?"row":"column",gap:compact()?2:4,paddingHorizontal:compact()?8:12,paddingVertical:compact()?8:16}}>
+  return <View role="tablist" accessibilityLabel={t("settings.settingsCategories")} style={{flexDirection:compact()?"row":"column",gap:compact()?2:4,paddingHorizontal:compact()?8:12,paddingVertical:compact()?4:16}}>
    {tabs.map(([key,icon],index)=>{
     const label=()=>t(key==="account"?"account.title":"settings.section."+key);
     const active=()=>key===selected();
     return <View ref={node=>nodes.set(key,node)} role="tab" testID={"settings-tab-"+key} accessibilityLabel={label()} accessibilityState={{selected:active()}} focusable={active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"]} onKeyDown={event=>{
      const next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(/Right|Down/.test(event.key)?1:-1)+tabs.length)%tabs.length;
      select(tabs[next][0]);
-    }} class="flex-row items-center" style={{gap:compact()?6:8,height:36,paddingHorizontal:compact()?8:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
+    }} class="flex-row items-center" style={{gap:8,height:compact()?44:36,paddingHorizontal:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
     <Icon name={icon} color={active()?theme().accent:theme()["tab-text"]}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,color:active()?theme().text:theme()["tab-text"],fontSize:14}}>{label()}</Text>
     {key==="about"&&available()&&<View style={{width:7,height:7,borderRadius:4,backgroundColor:theme().accent}}/>}

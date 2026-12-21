@@ -1361,6 +1361,7 @@ fn desktop_workbench() -> Result<()> {
             .collect::<Vec<_>>(),
         [
             "accounting",
+            "assistant",
             "calendar",
             "capsules",
             "files",
@@ -1383,7 +1384,7 @@ fn desktop_workbench() -> Result<()> {
             "builtins"
         )
         .len(),
-        10
+        11
     );
     let view = call(
         &api,

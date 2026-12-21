@@ -247,7 +247,15 @@ impl Host {
         }
     }
     fn access(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
-        require(ctx.transport.is_empty(), DENIED)?;
+        require(
+            ctx.session().is_none()
+                && !ctx.external_agent
+                && (!ctx.read_only || !op.ends_with("configure")),
+            DENIED,
+        )?;
+        ctx.check_current().map_err(|_| DENIED)?;
+        let mut directory = ctx.clone();
+        directory.transport.clear();
         let key = string(v, "key");
         if op.ends_with("operations") {
             require(shape(v, "", "key"), INVALID)?;
@@ -255,12 +263,14 @@ impl Host {
                 self.binding(key)?;
             }
             let mut list = vec![];
-            for d in self
-                .api()
-                .discover(ctx)
-                .iter()
-                .filter(|d| d.provider == key && (!key.is_empty() || d.agent.is_some()))
-            {
+            for d in self.api().discover(&directory).iter().filter(|d| {
+                d.provider == key
+                    && if key.is_empty() {
+                        d.agent.is_some()
+                    } else {
+                        !d.api_contract_key.is_empty()
+                    }
+            }) {
                 let safety = if d.domain_operation_key == "read" {
                     "read"
                 } else {
@@ -296,7 +306,7 @@ impl Host {
             } else {
                 let (field, scope, add) = if key.is_empty() {
                     require(
-                        self.api().discover(ctx).iter().any(|d| {
+                        self.api().discover(&directory).iter().any(|d| {
                             d.operation_id == operation
                                 && d.provider.is_empty()
                                 && d.agent.is_some()

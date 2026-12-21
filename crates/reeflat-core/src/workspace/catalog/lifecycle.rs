@@ -430,7 +430,28 @@ impl Host {
         if !builtin {
             self.safety.lock().unwrap().mark(None)?
         }
-        let service = service?;
+        let service = service?.filter(|_| {
+            !(builtin
+                && p.key() == "assistant"
+                && p.operations.is_empty()
+                && matches!(array(&p.manifest, "views"), [view] if view["key"] == "main")
+                && p.manifest["storage"].is_null()
+                && p.manifest["calendarSource"].is_null()
+                && [
+                    "operations",
+                    "collections",
+                    "providedApis",
+                    "apiDependencies",
+                    "configuration",
+                    "intervals",
+                    "entitySources",
+                    "entitySourceIntents",
+                    "notificationSources",
+                    "searchSources",
+                ]
+                .iter()
+                .all(|key| array(&p.manifest, key).is_empty()))
+        });
         let b = Arc::new(Binding {
             owner: Arc::downgrade(self),
             package: p,

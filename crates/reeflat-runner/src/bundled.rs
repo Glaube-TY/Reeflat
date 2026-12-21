@@ -23,6 +23,7 @@ pub static CALENDAR: Builtin = builtin!("calendar");
 pub static CAPSULES: Builtin = builtin!("capsules");
 pub static JOURNAL: Builtin = builtin!("journal");
 pub static FILES: Builtin = builtin!("files");
+pub static ASSISTANT: Builtin = builtin!("assistant");
 pub static LAUNCHER: Builtin = builtin!("launcher");
 
 impl Builtin {
@@ -61,6 +62,7 @@ fn fixed_images_match_only_their_own_sources_and_runtime() {
         &JOURNAL,
         &FILES,
         &LAUNCHER,
+        &ASSISTANT,
     ];
     for service in services {
         for other in services {

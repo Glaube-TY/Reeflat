@@ -57,13 +57,13 @@ export function Group(p:{title:string;children?:Content}){
   <View style={{backgroundColor:theme().surface,borderRadius:12,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden"}}>{p.children}</View>
  </View>;
 }
-export function Row(p:{title?:string;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;children?:Content}){
+export function Row(p:{title?:string;inlineDetail?:string;agent?:boolean;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;children?:Content}){
  const vertical=()=>p.stack||compact()&&!!p.detail;
- return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.inset?0:compact()?12:20,paddingVertical:compact()?6:8,minHeight:compact()?48:p.first?52:53,borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
+ return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.inset?0:p.agent?20:compact()?12:20,paddingVertical:p.agent?4:compact()?6:8,minHeight:p.agent?52:compact()?48:p.first?52:53,borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
   {!!p.title&&<View style={{flexShrink:1,gap:2}}>
    <View class="flex-row items-center flex-wrap" style={{gap:8}}>
     {p.avatar&&<Icon name="reeflat-account" color={theme()["text-secondary"]} size={24}/>}
-    <Label text={p.title!} medium bold={p.bold}/>
+    <Label text={p.title!} medium bold={p.bold}/>{!!p.inlineDetail&&<Label text={p.inlineDetail!} small/>}
     {!!p.badge&&<Pill text={p.badge!}/>}{!!p.warning&&<Pill warning text={p.warning!}/>}{!!p.code&&<Pill code text={p.code!}/>}
    </View>
    {!!p.detail&&<Label text={p.detail!} small/>}{!!p.error&&<Label text={p.error!} small danger/>}
@@ -99,15 +99,15 @@ export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];
  <Label text={p.options[p.selected]??"…"} /><Icon name="reeflat-chevron-down" size={14}/></View>;
  return p.stacked?<View style={{gap:8,width:154}}><Label small text={p.title}/>{control}</View>:<Row title={p.title} first={p.first}>{control}</Row>;
 }
-export function Field(p:{label:string;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
+export function Field(p:{label:string;height?:number;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
  return <View style={{gap:4,flexGrow:p.stretch?1:0,flexShrink:1,minWidth:90}}>
- <Input testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{placeholderColor:theme()["text-secondary"],height:p.multiline?92:36,paddingLeft:p.search?36:10,paddingRight:10,fontSize:14,color:theme().text,backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderColor:p.error?theme().danger:theme()[p.search?"border-soft":"input-border"],borderWidth:1,borderRadius:6}}/>
+ <Input testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{placeholderColor:theme()["text-secondary"],height:p.multiline?92:p.height===44?46:36,paddingLeft:p.search?36:10,paddingRight:10,fontSize:14,color:theme().text,backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderColor:p.error?theme().danger:theme()[p.search?"border-soft":"input-border"],borderWidth:1,borderRadius:6}}/>
  {p.search&&<View style={{position:"absolute",left:11,top:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
-export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean,icon?:()=>Content,origin?:ViewRef){
+export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean|Promise<boolean>,icon?:()=>Content,origin?:ViewRef){
  let close:ViewRef;
- const size=scope.seed.desktop?32:44;
+ const size=scope.seed.desktop&&!compact()?32:44;
  presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose,initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>origin?.focus()),content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:Math.min(580,windowSize().height-120),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
  <View class="flex-row items-center" style={{gap:12,borderBottomWidth:icon?1:0,borderColor:theme()["border-soft"],paddingBottom:icon?16:0}}>{icon?.()}<Text style={{flex:1,fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text>
   <Button variant="icon" icon="reeflat-close" label={scope.locale()==="zh"?"关闭":"Close"} bind={node=>close=node} width={size} height={size} color={theme()["text-secondary"]} press={closeDialog}/>

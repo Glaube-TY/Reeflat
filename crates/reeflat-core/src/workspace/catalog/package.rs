@@ -241,6 +241,7 @@ impl Package {
                     | "journal"
                     | "files"
                     | "launcher"
+                    | "assistant"
             )
         {
             reeflat_runner::Service::bundled(&spec, self.key(), source)

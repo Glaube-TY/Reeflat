@@ -14,6 +14,117 @@ pub(in crate::workspace::catalog) fn with_services(
 ) -> Result<()> {
     with_platform(None, test)
 }
+#[test]
+fn assistant_registration_keeps_both_workbenches_available() -> Result<()> {
+    let _fixtures = crate::workspace::tests::SERVICE_FIXTURES
+        .each_ref()
+        .map(|slot| slot.lock().unwrap_or_else(|error| error.into_inner()));
+    let mut hosts = Vec::new();
+    for _ in 0..2 {
+        let (parent, _proof, root) = super::super::super::tests::create()?;
+        let settings = parent.path().join("installation");
+        std::fs::create_dir(&settings)?;
+        let host = Host::new(
+            Arc::new(root),
+            Options {
+                settings,
+                installation: id()?,
+                backend: "android".into(),
+                frontend: "mobile".into(),
+                capabilities: vec![],
+                platform: None,
+                force_safe: false,
+            },
+            builtin_packages()?,
+        )?;
+        hosts.push((parent, host));
+    }
+    for (_, host) in &hosts {
+        let list = call(
+            &host.api(),
+            "platform.plugins.list",
+            json!({"kind":"plugin"}),
+        );
+        let registered = array(&list, "items")
+            .iter()
+            .filter(|item| item["registered"] == true)
+            .map(|item| string(item, "key"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            registered,
+            [
+                "accounting",
+                "assistant",
+                "calendar",
+                "capsules",
+                "journal",
+                "launcher",
+                "notes",
+                "tasks",
+                "welcome"
+            ]
+        );
+    }
+    for (_, host) in &hosts {
+        host.close();
+    }
+    Ok(())
+}
+
+#[test]
+fn assistant_view_has_no_settings_authority() -> Result<()> {
+    with_services(|host, api, _, _| {
+        let view = call(
+            api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":"assistant","viewKey":"main"}),
+        );
+        let binding = host.binding("assistant")?;
+        assert!(binding.builtin && binding.package.operations.is_empty());
+        assert!(binding.service.is_none());
+        assert!(host.binding("tasks")?.service.is_some());
+        let scoped = host.scoped(actor(&binding));
+        assert!(
+            !scoped
+                .discover(&Context::default())
+                .iter()
+                .any(|d| d.provider == "assistant")
+        );
+        for name in [
+            "platform.plugins.api-access.read",
+            "platform.plugins.api-access.operations",
+            "platform.plugins.api-access.configure",
+            "platform.local-api.remote-address.read",
+            "platform.local-api.remote-address.write",
+            "platform.agent.external.issue",
+            "platform.agent.settings.read",
+        ] {
+            let input = json!({});
+            assert!(unpack(scoped.invoke(&Context::default(), name, Some(&raw(&input)?))).is_err());
+            assert!(view_call(api, &view, name, input).is_err());
+        }
+        let inactive = call(
+            api,
+            "platform.plugins.enable",
+            json!({"key":"assistant","revision":binding.revision,"enabled":false}),
+        );
+        assert!(host.binding("assistant").is_err());
+        call(
+            api,
+            "platform.plugins.enable",
+            json!({"key":"assistant","revision":inactive["revision"],"enabled":true}),
+        );
+        assert!(!binding.current());
+        assert!(host.binding("assistant")?.service.is_none());
+        call(
+            api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":"assistant","viewKey":"main"}),
+        );
+        Ok(())
+    })
+}
+
 fn desktop_view(host: &Host, api: &Broker, key: &str) -> Result<Value> {
     let state = call(api, "platform.workspaces.read", json!({}));
     let workspace = &state["workspaces"][0]["id"];
@@ -373,7 +484,8 @@ fn installed_services_reopen() -> Result<()> {
         draft.raw_values.as_ref().unwrap().get(),
         r#"{"title":"shore"}"#
     );
-    for key in ["notes", "tasks", "welcome"]
+    assert!(reopened.binding("assistant")?.service.is_none());
+    for key in ["notes", "tasks", "welcome", "assistant"]
         .into_iter()
         .chain(contracts::PLUGINS)
     {

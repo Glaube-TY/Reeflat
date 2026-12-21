@@ -15,6 +15,8 @@ pub(super) fn browser_operation(name: &str) -> bool {
         name,
         "platform.sync.maintenance.read"
             | "platform.sync.maintenance.change"
+            | "platform.local-api.remote-address.read"
+            | "platform.local-api.remote-address.write"
             | "platform.settings.shared.read"
             | "platform.settings.shared.change"
     )
@@ -150,6 +152,7 @@ impl Host {
                 self.device_proof(!read)
             }
             "local-api.remote-address.read" | "local-api.remote-address.write" => {
+                require(ctx.session().is_none() && !ctx.external_agent, DENIED)?;
                 let s = self.root.inner.lock().unwrap();
                 s.check()?;
                 let scope = format!("device:{}", self.device);
