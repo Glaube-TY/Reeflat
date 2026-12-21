@@ -5,6 +5,36 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class HostTest {
+ @Test public void capsuleNavigationIsExact() {
+  String frame="{\"operationId\":\"platform.views.invoke\",\"input\":{\"operationId\":\"capsules/open-note\"}}";
+  assertTrue(CapsuleNavigation.matches(frame));
+  for(String invalid:new String[]{"null","{","{}",frame.replace("invoke","interact"),frame.replace("open-note","open-link"),frame.replace("open-note","open-note "),frame.replace("input","payload")}) {
+   assertFalse(CapsuleNavigation.matches(invalid));
+  }
+ }
+
+ @Test public void navigationRejectsOverlapAndDrainsBeforeHandoff() throws Exception {
+  var gate=new CapsuleNavigation();
+  var running=new java.util.concurrent.CountDownLatch(1);
+  var release=new java.util.concurrent.CompletableFuture<Void>();
+  AtomicInteger calls=new AtomicInteger();
+  assertTrue(gate.start(()->{running.countDown();release.join();calls.incrementAndGet();}));
+  assertTrue(running.await(5,TimeUnit.SECONDS));
+  assertFalse(gate.start(calls::incrementAndGet));
+  var draining=gate.pause();
+  assertFalse(draining.isDone());
+  release.complete(null);
+  draining.get(5,TimeUnit.SECONDS);
+  assertEquals(1,calls.get());
+  assertFalse(gate.start(calls::incrementAndGet));
+  gate.resume();
+  assertTrue(gate.start(calls::incrementAndGet));
+  gate.retire().get(5,TimeUnit.SECONDS);
+  gate.resume();
+  assertFalse(gate.start(calls::incrementAndGet));
+  assertEquals(2,calls.get());
+ }
+
  @Test public void attachmentBoundaries() {
   for (String name : new String[]{"", "a..b", "a/b", "a:b", "a\\b", "a.", "a ", "prn", "com1.txt", "LPT²", "\u0001"}) {
    assertThrows(IllegalArgumentException.class, () -> Attachment.decode(name,"YQ=="));

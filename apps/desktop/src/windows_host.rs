@@ -326,6 +326,7 @@ struct Window {
     parent: HWND,
     view: Option<Surface>,
     requests: SyncSender<HostCall>,
+    navigation: SyncSender<HostCall>,
     updater: Arc<crate::updates::Updates>,
     update_requests: SyncSender<(&'static str, HostCall)>,
     controls: settings::Settings,
@@ -373,9 +374,17 @@ impl Window {
                 action.into(),
             )]));
             let queue = self.requests.clone();
+            let navigation = self.navigation.clone();
             let parent = self.parent.0 as usize;
             channel.handle("window.control", move |call| window_control(parent, call));
-            channel.handle("command", move |call| enqueue(&queue, call));
+            channel.handle("command", move |call| {
+                let target = if call.data().as_str().is_some_and(opens_capsule_note) {
+                    &navigation
+                } else {
+                    &queue
+                };
+                enqueue(target, call);
+            });
             let edition = self.edition;
             let logs = self.logs.clone();
             for &action in &crate::updates::ACTIONS {
@@ -496,6 +505,13 @@ fn answer_update(updater: &crate::updates::Updates, action: &str, call: HostCall
     };
     call.resolve(result.to_string().into());
 }
+fn opens_capsule_note(packet: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(packet).is_ok_and(|frame| {
+        frame["operationId"] == "platform.views.invoke"
+            && frame["input"]["operationId"] == "capsules/open-note"
+    })
+}
+
 fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     if let Err(TrySendError::Full(call) | TrySendError::Disconnected(call)) = queue.try_send(call) {
         call.reject("Busy");
@@ -924,32 +940,37 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut tray = Tray::attach(parent).ok();
     let (sender, requests) = sync_channel::<HostCall>(8);
-    let service = host.clone();
+    let (navigation, focus) = sync_channel::<HostCall>(0);
     let scan = Arc::new(std::sync::Mutex::new(None));
-    let session = scan.clone();
-    let worker = std::thread::spawn(move || {
-        let ctx = Context::default();
+    let start_worker = |requests: std::sync::mpsc::Receiver<HostCall>| {
+        let service = host.clone();
+        let session = scan.clone();
+        std::thread::spawn(move || {
+            let ctx = Context::default();
 
-        for request in requests {
-            if let Some(packet) = request.data().as_str() {
-                let receipt = service.api().handle_frame(&ctx, packet.as_bytes());
-                let mut reply = serde_json::json!(receipt);
-                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(packet) {
-                    settings::filter(
-                        frame["operationId"].as_str().unwrap_or_default(),
-                        &mut reply,
-                        &session,
-                    );
+            for request in requests {
+                if let Some(packet) = request.data().as_str() {
+                    let receipt = service.api().handle_frame(&ctx, packet.as_bytes());
+                    let mut reply = serde_json::json!(receipt);
+                    if let Ok(frame) = serde_json::from_str::<serde_json::Value>(packet) {
+                        settings::filter(
+                            frame["operationId"].as_str().unwrap_or_default(),
+                            &mut reply,
+                            &session,
+                        );
+                    } else {
+                        request.reject("invalid_argument");
+                        continue;
+                    }
+                    request.resolve(reply.to_string().into())
                 } else {
-                    request.reject("invalid_argument");
-                    continue;
+                    request.reject("invalid_argument")
                 }
-                request.resolve(reply.to_string().into())
-            } else {
-                request.reject("invalid_argument")
             }
-        }
-    });
+        })
+    };
+    let worker = start_worker(requests);
+    let navigator = start_worker(focus);
     let http = reeflat_sync::listen_local(host.clone());
     let (update_requests, pending) = sync_channel::<(&'static str, HostCall)>(1);
     let controller = updater.clone();
@@ -988,6 +1009,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         parent,
         view: None,
         requests: sender,
+        navigation,
         directory: profile.join("view").join(&generation.space_id),
     };
     window.restore("restore")?;
@@ -1186,7 +1208,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(window);
     http.shutdown();
     transfer.join().map_err(|_| "transfer failed")?;
-    worker.join().map_err(|_| "worker failed")?;
+    let commands = worker.join();
+    navigator.join().map_err(|_| "navigation worker failed")?;
+    commands.map_err(|_| "worker failed")?;
     host.close();
     drop(host);
     updater.finish()?;
@@ -1204,4 +1228,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .spawn()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn only_capsule_note_invocation_leaves_the_command_queue() {
+        let packet = |action: &str, operation: &str| {
+            serde_json::json!({"operationId":action,"input":{"operationId":operation}}).to_string()
+        };
+        let invoke = "platform.views.invoke";
+        let open = "capsules/open-note";
+        assert!(opens_capsule_note(&packet(invoke, open)));
+        for invalid in [
+            packet("platform.views.interact", open),
+            packet("platform.views.navigation.claim", open),
+            packet(invoke, "capsules/open-link"),
+            packet(invoke, "capsules/open-note "),
+            packet(invoke, "notes/open-source-note"),
+            "{".into(),
+        ] {
+            assert!(!opens_capsule_note(&invalid));
+        }
+    }
+
+    #[test]
+    fn navigation_has_no_waiting_slot_and_drains_on_disconnect() {
+        let (sender, receiver) = sync_channel(0);
+        let (reply, result) = sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            receiver.recv().unwrap();
+            result.recv().unwrap();
+            assert!(receiver.recv().is_err());
+        });
+        sender.send(()).unwrap();
+        assert!(matches!(sender.try_send(()), Err(TrySendError::Full(()))));
+        drop(sender);
+        reply.send(()).unwrap();
+        worker.join().unwrap();
+    }
 }

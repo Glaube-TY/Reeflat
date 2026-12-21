@@ -221,3 +221,28 @@ test("仅轮询读取的宿主 Busy 可等下次读取，拒绝重放写",async(
  }
  expect(calls).toEqual(["read","read","read","submit","ack"]);
 });
+
+test("胶囊打开笔记先交付导航，来源列表在操作返回后补刷",async()=>{
+ const events:string[]=[];
+ let finish!:()=>void,done!:()=>void,waiting=false;
+ const receipt=new Promise<void>(resolve=>finish=resolve);
+ const refreshed=new Promise<void>(resolve=>done=resolve);
+ const origin={...mounted,moduleKey:"capsules"};
+ const session=connectView(origin,"zh",0,async target=>{
+  events.push(target.moduleKey);
+  return {...mounted,moduleKey:"notes",surfaceId:"target"};
+ },state=>{
+  if(state.contentRevision===2){events.push("reload");done();}
+ },async<T,>(key:string)=>{
+  if(key.endsWith("invoke")){waiting=true;await receipt;}
+  if(key.endsWith("claim"))events.push("claim");
+  if(key.endsWith("complete")){events.push("complete");waiting=false;finish();}
+  return {...origin,contentRevision:2,navigation:waiting?{id:"nav",moduleKey:"notes",viewKey:"main",detail:{operationKey:"open-source-note",entityId:"note"}}:undefined} as T;
+ });
+ const operation=session.operation("open-note",{capsuleId:"source"});
+ await session.refresh();
+ await operation;
+ await refreshed;
+ expect(events).toEqual(["claim","notes","complete","reload"]);
+ session.close();
+});

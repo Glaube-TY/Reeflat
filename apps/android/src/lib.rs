@@ -341,12 +341,19 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_exchange(
         let packet: String = env.get_string(&request).ok()?.into();
         let active = ACTIVE.lock().ok()?;
         let owner = active.as_ref().filter(|a| a.path == path)?;
-        let search = SEARCH.begin(&Context::default(), packet.as_bytes()).ok()?;
-        let reply = owner
-            .host
-            .api()
-            .handle_frame(&search.context, packet.as_bytes());
         let command = reeflat_contract::wire::decode_value(packet.as_bytes()).ok()?;
+        let exchange = |host: &Host| {
+            let search = SEARCH.begin(&Context::default(), packet.as_bytes()).ok()?;
+            Some(host.api().handle_frame(&search.context, packet.as_bytes()))
+        };
+        if command["operationId"] == "platform.views.invoke"
+            && command["input"]["operationId"] == "capsules/open-note"
+        {
+            let host = owner.host.clone();
+            drop(active);
+            return serde_json::to_string(&exchange(&host)?).ok();
+        }
+        let reply = exchange(&owner.host)?;
         if command["operationId"] == "system.environment" {
             for (object, method) in [
                 (&owner.proxy, "networkGeneration"),

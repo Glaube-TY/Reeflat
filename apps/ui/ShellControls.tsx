@@ -32,14 +32,15 @@ export function Button(props:ButtonProps){
    {props.trailingIcon&&<Icon name={props.trailingIcon} size={props.size} color={color()}/>}
  </View>;
 }
-export function confirmAction(locale:Locale,message:string,label:string,submit:Action,origin?:ViewRef){
+export function confirmAction(locale:Locale,message:string,label:string,submit:Action,origin?:ViewRef,decline?:()=>void){
+ let accepted=false;
  const focus=focusRing(),cancel=()=>layers.dismiss("programmatic");
- presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:shellTitlebar(),focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>origin?.focus(),
+ presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:shellTitlebar(),focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>{origin?.focus();if(!accepted)decline?.();},
  content:()=><View style={{width:Math.min(420,windowSize().width-48),borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],padding:20,gap:20}}>
   <Text style={{fontSize:14,lineHeight:20,color:theme().text}}>{message}</Text>
   <View class="flex-row justify-end" style={{gap:8}}>
    <Button bind={node=>focus.register("cancel",node)} focus={()=>focus.focus("cancel")} label={locale==="zh"?"取消":"Cancel"} press={cancel}/>
-   <Button bind={node=>focus.register("ok",node)} focus={()=>focus.focus("ok")} variant="danger" label={label} press={async()=>{if(await cancel())await submit();}}/>
+   <Button bind={node=>focus.register("ok",node)} focus={()=>focus.focus("ok")} variant="danger" label={label} press={async()=>{accepted=true;if(await cancel())await submit();else accepted=false;}}/>
   </View>
  </View>});
 }

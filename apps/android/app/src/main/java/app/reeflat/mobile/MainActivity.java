@@ -9,6 +9,7 @@ import com.longbridge.nsh.NshView;
 import android.util.Log;
 import java.io.IOException;
 import java.io.File;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
@@ -25,6 +26,7 @@ public final class MainActivity extends Activity {
     private volatile ReeflatHostCoordinator<String>.Lease lease;
     static native String updateControl(String action, String input);
     private ReeflatUpdates updates;
+    private volatile CapsuleNavigation navigation;
     private volatile boolean preparing;
     private volatile boolean foreground;
     private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, String joinSpace, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
@@ -290,9 +292,10 @@ public final class MainActivity extends Activity {
         boolean permission = android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction());
         if (preflight && !permission) return "";
         var current = lease;
+        var gate = navigation;
         String result = current.prepareInstallation(permission, () -> {
+            gate.pause().get(30, TimeUnit.SECONDS);
             preparing = true;
-
             worker.submit(() -> {}).get(30, TimeUnit.SECONDS);
             if (!updateForeground() || lease != current) return "update_drafts_pending";
             current.ready.get(30, TimeUnit.SECONDS);
@@ -301,6 +304,7 @@ public final class MainActivity extends Activity {
         }, () -> {
             preparing = false;
             updateControl("release","");
+            gate.resume();
         }, () -> {
             if (!updateForeground() || lease != current) throw new IllegalStateException();
             ReeflatAlarmScheduler.pause(notifications);
@@ -326,6 +330,8 @@ public final class MainActivity extends Activity {
     }
 
     private void acquire(){
+        var gate = new CapsuleNavigation();
+        navigation = gate;
         lease = hosts.acquire(() -> {
             File files = getFilesDir();
             File app = files.getParentFile();
@@ -342,7 +348,10 @@ public final class MainActivity extends Activity {
             if (!joinSpace.isEmpty()) java.nio.file.Files.deleteIfExists(pending.toPath());
             ReeflatAlarmScheduler.rearm(getApplicationContext());
             return path;
-        }, MainActivity::close);
+        }, root -> {
+            gate.retire().join();
+            close(root);
+        });
     }
     @Override
     protected void onCreate(Bundle state) {
@@ -473,7 +482,13 @@ public final class MainActivity extends Activity {
                 reply.reject("invalid_argument");
                 return;
             }
-            lease.ready.thenAcceptAsync(root -> {
+            var current = lease;
+            var gate = navigation;
+            java.util.function.Consumer<String> dispatch = root -> {
+                if (current != lease || gate != navigation || isDestroyed()) {
+                    runOnUiThread(() -> reply.reject("capability_unavailable"));
+                    return;
+                }
                 String response = exchange(root, packet);
                 try {
                     String operation = new JSONObject(packet).optString("operationId");
@@ -485,10 +500,24 @@ public final class MainActivity extends Activity {
                     }
                 } catch (Exception invalid) { access.remember(null); }
                 runOnUiThread(() -> {
-                    if (isDestroyed() || response == null) reply.reject("capability_unavailable");
+                    if (isDestroyed() || current != lease || response == null) reply.reject("capability_unavailable");
                     else reply.resolve(response);
                 });
-            }, worker).exceptionally(error -> { runOnUiThread(() -> reply.reject("capability_unavailable")); return null; });
+            };
+            if (CapsuleNavigation.matches(packet)) {
+                if (!gate.start(() -> {
+                    try {
+                        dispatch.accept(current.ready.join());
+                    } catch (RuntimeException error) {
+                        runOnUiThread(() -> reply.reject("capability_unavailable"));
+                    }
+                })) reply.reject("Busy");
+            } else {
+                current.ready.thenAcceptAsync(dispatch, worker).exceptionally(error -> {
+                    runOnUiThread(() -> reply.reject("capability_unavailable"));
+                    return null;
+                });
+            }
         });
         if (!view.loadAssetBundle("nsh")) finish();
         activate(getIntent());
@@ -524,8 +553,46 @@ public final class MainActivity extends Activity {
         guard(false);
         document = null;
         if (copying) updateControl("abort","");
-        lease.retire();
+        var current = lease;
+        navigation.retire().thenRun(current::retire);
         view.destroy();
         super.onDestroy();
+    }
+}
+
+final class CapsuleNavigation {
+    private boolean paused;
+    private boolean retired;
+    private CompletableFuture<Void> drained = CompletableFuture.completedFuture(null);
+
+    static boolean matches(String packet) {
+        try {
+            var frame = com.google.gson.JsonParser.parseString(packet).getAsJsonObject();
+            return new com.google.gson.JsonPrimitive("platform.views.invoke").equals(frame.get("operationId"))
+                && new com.google.gson.JsonPrimitive("capsules/open-note").equals(frame.getAsJsonObject("input").get("operationId"));
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    synchronized boolean start(Runnable command) {
+        if (paused || retired || !drained.isDone()) return false;
+        drained = CompletableFuture.runAsync(command, job -> new Thread(job, "CapsuleNavigation").start())
+            .handle((value, failure) -> null);
+        return true;
+    }
+
+    synchronized CompletableFuture<Void> pause() {
+        paused = true;
+        return drained;
+    }
+
+    synchronized void resume() {
+        paused = false;
+    }
+
+    synchronized CompletableFuture<Void> retire() {
+        retired = true;
+        return drained;
     }
 }

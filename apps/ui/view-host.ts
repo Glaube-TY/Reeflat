@@ -151,7 +151,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    }
    if(!sameSurface(initial,next))throw Error("view_unavailable");
    const previous=surface;
-   if(next.contentRevision!==previous.contentRevision&&(next.dialogRequestId||[...live.values()].some(session=>{
+   if(next.contentRevision!==previous.contentRevision&&(next.navigation||next.dialogRequestId||[...live.values()].some(session=>{
     const sibling=session.surface();
     return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
    })))next={...next,contentRevision:previous.contentRevision};

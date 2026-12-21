@@ -4,8 +4,7 @@ import type {ImageSpan} from './image-format.ts';
 import type {WikiSpan} from './wikilinks.ts';
 export type MarkdownReference={kind:'asset';id:string;href:string;from:number;to:number}|{kind:'note';href:string;from:number;to:number};
 export {referenceTitle};
-export const escapeCaption=(value:string)=>value.replace(/[\\[\]]/g,'\\$&').replace(/[\r\n]/g,' ');
-export const referenceMarkdown=(id:string,label:string,href:string,image=false)=>(image?'!':'')+'['+escapeCaption(label)+']('+href+' "rf-asset:'+id+'")';
+export {escapeCaption,referenceMarkdown} from './reference-title.ts';
 export function relativeReference(from:string,to:string):string{
  const base=from.split('/').slice(0,-1),target=to.split('/');while(base.length&&target.length&&base[0]===target[0]){base.shift();target.shift();}
  return [...base.map(()=>'..'),...target].map(part=>encodeURIComponent(part).replace(/[!'()*]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase())).join('/');

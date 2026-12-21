@@ -1,3 +1,5 @@
+import {JournalView} from "../../plugins/journal/src/views/main";
+import {CapsulesView} from "../../plugins/capsules/src/views/main";
 import {TasksView} from "../../plugins/tasks/src/views/main";
 import {TodayTasks} from "../../plugins/tasks/src/views/today";
 import type {JSX} from "nsh/jsx-runtime";
@@ -15,6 +17,7 @@ import {registerViewSession,type Surface,type Reach,type Destination,type ViewSe
 type Context={locale:Language;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
 export type ViewProps=Context&{surface:()=>Surface;session:ViewSession;available:boolean;readOnly:boolean;contentRevision:number;openPrimary?:()=>Promise<void>;syncPolicy?:"local"|"hub-authoritative"};
 const registry=new Map<string,(props:ViewProps)=>JSX.Element>([
+ ["journal/main",JournalView],["capsules/main",CapsulesView],
  ["tasks/main",TasksView],["tasks/today",TodayTasks],
  ["notes/main",NotesView],["notes/recent",RecentNotes],["notes/favorites",FavoriteNotes],["notes/topic",TopicNotes],
  ["welcome/main",p=><Welcome locale={p.locale} components={p.components} create={async moduleKey=>{await p.session.reach({moduleKey,viewKey:"main",create:true});}}/>]
