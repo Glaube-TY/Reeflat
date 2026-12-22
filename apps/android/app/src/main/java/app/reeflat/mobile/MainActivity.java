@@ -64,6 +64,12 @@ public final class MainActivity extends Activity {
     }
 
     private void back() {
+        var insets = androidx.core.view.ViewCompat.getRootWindowInsets(view);
+        int keyboard = androidx.core.view.WindowInsetsCompat.Type.ime();
+        if (insets != null && insets.isVisible(keyboard)) {
+            androidx.core.view.WindowCompat.getInsetsController(getWindow(), view).hide(keyboard);
+            return;
+        }
         if (!view.handleBack() && guarded) view.send("back", null);
     }
 

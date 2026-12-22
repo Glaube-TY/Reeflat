@@ -22,7 +22,7 @@ export function selectAvailableModel(providers:Model[],...choices:(ModelSelectio
  return provider&&model?{providerId:provider.id,modelId:model.id}:undefined;
 }
 
-type PickerProps={providers:Model[];selection?:ModelSelection;scope:SettingsScope;onChange:(selection:ModelSelection)=>void;onManage?:()=>void;onOpen?:()=>void;disabled?:boolean;label?:string};
+type PickerProps={providers:Model[];selection?:ModelSelection;scope:Pick<SettingsScope,"seed"|"appearance"|"locale">;onChange:(selection:ModelSelection)=>void;onManage?:()=>void;onOpen?:()=>void;disabled?:boolean;label?:string};
 
 
 export function ModelPicker(p:PickerProps){
@@ -31,8 +31,9 @@ export function ModelPicker(p:PickerProps){
  const title=()=>chosen()?.name??chosen()?.id??translate(zh(),"assistant.chooseModel");
  let trigger:ViewRef;
  async function open(){
-  const rect=await trigger.measure();
-  if(!rect)return;
+  const opener=trigger,parent=layers.top();
+  const rect=await opener.measure();
+  if(!rect||trigger!==opener||layers.top()!==parent)return;
   p.onOpen?.();
   const query=signal(""),searchable=showModelSearch(p.providers),nodes=new Map<string,ViewRef>();
   let search:ViewRef;
@@ -46,7 +47,7 @@ export function ModelPicker(p:PickerProps){
   function select(providerId:string,modelId:string){
    if(p.selection?.providerId!==providerId||p.selection.modelId!==modelId)p.onChange({providerId,modelId});
   }
-  presentLayer({key:"assistant-model",kind:"popover",placement:"anchor",keyboard:true,titlebar:shellTitlebar(),anchor:{...rect.pagePosition,...rect.bounds.size},returnFocus:()=>trigger.focus(),initialFocus:()=>searchable&&!agentTouch(scope)?search?.focus():move("",1),content:()=>
+  presentLayer({key:"assistant-model",kind:"popover",placement:"anchor",keyboard:true,titlebar:shellTitlebar(),anchor:{...rect.pagePosition,...rect.bounds.size},returnFocus:()=>requestAnimationFrame(()=>{if(trigger===opener&&layers.top()===parent)opener.focus();}),initialFocus:()=>searchable&&!agentTouch(scope)?search?.focus():move("",1),content:()=>
    <View style={{width:Math.min(300,windowSize().width-24),padding:8,borderRadius:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
     {searchable&&<View captureKeys={["ArrowUp","ArrowDown"]} onKeyDown={event=>{if(!event.isComposing)move("",event.key==="ArrowUp"?-1:1);}}>
      <AgentInput search inline scope={scope} bind={node=>search=node} value={query()} set={query.set} label={translate(zh(),"assistant.searchModels")} placeholder={translate(zh(),"assistant.searchModelsOrProviders")} submit={()=>{const first=groups()[0];if(query().trim()&&first)select(first.provider.id,first.models[0].id);}}/>
@@ -57,7 +58,7 @@ export function ModelPicker(p:PickerProps){
       <Label small bold text={provider.name}/>
       {models.map(model=>{
        const key=provider.id+"/"+model.id,active=()=>p.selection?.providerId===provider.id&&p.selection?.modelId===model.id;
-       return <View ref={node=>nodes.set(key,node)} focusable role="button" accessibilityLabel={model.name??model.id} focusVisibleStyle={ring()} captureKeys={["ArrowDown","ArrowUp"]} onKeyDown={event=>move(key,event.key==="ArrowUp"?-1:1)} onPress={()=>select(provider.id,model.id)} class="flex-row items-center" style={{paddingHorizontal:8,minHeight:controlHeight(scope),borderRadius:6,backgroundColor:active()?theme()["row-selected-bg"]:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
+       return <View ref={node=>nodes.set(key,node)} focusable role="button" accessibilityLabel={model.name&&model.name!==model.id?model.name+" "+model.id:model.id} accessibilityState={{selected:active()}} accessibilityHint={model.id} focusVisibleStyle={ring()} captureKeys={["ArrowDown","ArrowUp"]} onKeyDown={event=>move(key,event.key==="ArrowUp"?-1:1)} onPress={()=>select(provider.id,model.id)} class="flex-row items-center" style={{paddingHorizontal:8,minHeight:controlHeight(scope),borderRadius:6,backgroundColor:active()?theme()["row-selected-bg"]:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
         <Text style={{flex:1,fontSize:14,color:active()?theme().accent:theme().text}}>{model.name??model.id}</Text>
         {active()&&<Icon name="reeflat-check" color={theme().accent} size={16}/>}
        </View>;
@@ -65,7 +66,9 @@ export function ModelPicker(p:PickerProps){
      </View>)}
     </Scroll>
     {!!chosen()?.efforts?.length&&<EffortSlider dark={scope.appearance.mode()==="dark"||scope.appearance.mode()==="system"&&colorScheme()==="dark"} stops={["",...chosen()!.efforts!]} value={p.selection?.reasoningEffort??""} zh={zh()} touch={agentTouch(scope)} onChange={effort=>p.onChange({...p.selection!,reasoningEffort:effort||undefined})}/>}
-    {!!p.onManage&&<Button variant="text" height={controlHeight(scope)} label={translate(zh(),"assistant.manageProviders")} press={async()=>{if(await layers.dismiss("programmatic"))p.onManage?.();}}/>}
+    {!!p.onManage&&<View style={{alignItems:"flex-end",borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:4}}>
+     <Button variant="text" height={controlHeight(scope)} color={theme()["text-secondary"]} label={translate(zh(),"assistant.manageProviders")} press={async()=>{if(await layers.dismiss("programmatic"))p.onManage?.();}}/>
+    </View>}
    </View>});
  }
  return <View ref={node=>trigger=node} role="button" accessibilityLabel={p.label??translate(zh(),"assistant.switchModel")} focusVisibleStyle={ring()} focusable disabled={p.disabled} class="flex-row items-center" onPress={()=>run(open)} style={{minHeight:agentTouch(scope)?44:32,minWidth:44,flexShrink:1,borderRadius:22,gap:4,paddingHorizontal:8,backgroundColor:theme()["surface-soft"],opacity:p.disabled?.55:1}}>

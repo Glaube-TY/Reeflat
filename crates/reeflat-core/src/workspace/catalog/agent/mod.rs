@@ -306,6 +306,8 @@ impl Providers {
                     }
                     let reply = if op.starts_with("draft.") {
                         store.draft(op, input)?
+                    } else if op == "sessions.fork" {
+                        store.fork(input, |run_id| self.active(run_id))?
                     } else {
                         store.conversation(op, input)?
                     };

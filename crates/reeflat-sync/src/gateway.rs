@@ -294,6 +294,10 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                         "x-reeflat-safe",
                         if seed["safe"] == false { "0" } else { "1" },
                     ),
+                    (
+                        "x-reeflat-safe-mode",
+                        if seed["safeMode"] == false { "0" } else { "1" },
+                    ),
                     ("x-reeflat-theme", seed["theme"].as_str().unwrap_or("")),
                 ] {
                     if let Ok(header) = value.parse() {

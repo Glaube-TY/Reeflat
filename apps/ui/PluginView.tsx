@@ -19,7 +19,7 @@ import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {registerViewSession,type Surface,type Reach,type Destination,type ViewSession} from "./view-host";
 
-type Context={locale:Language;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
+type Context={locale:Language;assistant?:import("./assistant").AssistantNavigation;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
 export type ViewProps=Context&{surface:()=>Surface;session:ViewSession;available:boolean;readOnly:boolean;contentRevision:number;openPrimary?:()=>Promise<void>;syncPolicy?:"local"|"hub-authoritative"};
 const registry=new Map<string,(props:ViewProps)=>JSX.Element>([
  ["assistant/main",AssistantView],
@@ -71,5 +71,5 @@ export function PluginView(p:Context&{initial?:Surface;reach:Reach;titlebar?:num
   get visible(){return p.visible??true;},get active(){return p.active??true;},get available(){return surface().trustedBuiltin;},
   get readOnly(){return surface().readOnly;},get contentRevision(){return surface().contentRevision;},
   get panelHeadersVisible(){return p.panelHeadersVisible;},get bentoSize(){return p.bentoSize;},app:p.app,workspaceMenu:p.workspaceMenu,
-  returnFromDetail:p.returnFromDetail,openPrimary:initial.mount==="mobileBento"?async()=>{await p.reach({moduleKey:initial.moduleKey,viewKey:"main"});}:undefined});
+  assistant:p.assistant,returnFromDetail:p.returnFromDetail,openPrimary:initial.mount==="mobileBento"?async()=>{await p.reach({moduleKey:initial.moduleKey,viewKey:"main"});}:undefined});
 }

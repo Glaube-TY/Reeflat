@@ -15,7 +15,7 @@ import {allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,dupl
 interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plugin;view?:Declaration;surface?:Surface}
 type Layouts=Record<string,PanelLayout>;
 export type BoardActions={reach:Reach;leave:()=>Promise<boolean>};
-export type BoardProps={locale:Locale;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>)=>Promise<void>};
+export type BoardProps={locale:Locale;assistant?:import("./assistant").AssistantNavigation;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>)=>Promise<void>};
 function ResizeHandle(props:{offset:(side:"left"|"right"|"top"|"bottom")=>number;direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void;move:(event:GestureResponderEvent)=>void;end:(cancel?:boolean)=>void}){
  const progress=signal(0),d=props.direction.toLowerCase();
  let velocity=0,frame=0;
@@ -240,7 +240,7 @@ export function Board(props:BoardProps){
     {props.current.preferences.panelHeadersVisible&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
      <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.moduleKey}</Text>
     </View>}
-    <PluginView initial={panel.surface} locale={props.locale} components={picker} titlebar={props.top} reach={reach} active={!props.edit} panelHeadersVisible={props.current.preferences.panelHeadersVisible} workspaceMenu={menu}/>
+    <PluginView initial={panel.surface} assistant={props.assistant} locale={props.locale} components={picker} titlebar={props.top} reach={reach} active={!props.edit} panelHeadersVisible={props.current.preferences.panelHeadersVisible} workspaceMenu={menu}/>
    </View>
    {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={()=>end()} onTouchCancel={()=>end(true)}>
     <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}

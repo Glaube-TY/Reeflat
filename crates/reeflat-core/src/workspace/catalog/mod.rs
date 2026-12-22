@@ -354,11 +354,13 @@ impl Host {
     pub fn appearance_seed(&self) -> Result<Value> {
         let settings = ApplicationSettings::open(&self.options.settings)?;
         let preferences = self.root.read_workbench()?;
+        let safe_mode = self.options.force_safe || self.safety.lock().unwrap().safe();
         Ok(json!({
             "theme":preferences["preferences"]["globalThemeKey"],
             "mode":settings.appearance_mode(None)?,
             "language":settings.language(None)?,
-            "safe":self.options.force_safe || !self.permitted(),
+            "safe":safe_mode || !self.trusted.load(Ordering::Acquire),
+            "safeMode":safe_mode,
         }))
     }
     pub fn api(&self) -> Broker {

@@ -1,4 +1,4 @@
-import {platform,signal,Picker} from "nsh";
+import {host,platform,signal,Picker} from "nsh";
 import {assetDataURL,type AssetRuntime} from "../../sdk/plugin/assets-client";
 import {native} from "./SettingsControls";
 import {allocate,invoke,type Sidebar} from "./workbench";
@@ -14,7 +14,9 @@ export function safeAttachmentName(name:string){
  return /^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(\.|$)/i.test(clean)?"_"+clean:clean;
 }
 export function saveAttachment(name:string,bytes:Uint8Array){
- return native<boolean|"started">("application.save",{kind:"attachment",name:safeAttachmentName(name),contentBase64:base64(bytes)});
+ const action="application.save",input={kind:"attachment",name:safeAttachmentName(name),contentBase64:base64(bytes)};
+ if(platform.os!=="windows")return native<boolean|"started">(action,input);
+ return host.call<string>(action,JSON.stringify(input),{timeout:0}).then(answer=>JSON.parse(answer) as boolean);
 }
 type LauncherIcon={pngBase64:string;contentHash:string};
 type IconHead={revision:number;contentHash:string;deleted:boolean};

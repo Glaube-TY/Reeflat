@@ -15,7 +15,7 @@ import {DayCard,EntryCard,secondary,calendarLabel} from "../EntryPreview";
 import {MoodButton,MoodPicker,MoodDot,moodLabel,moodOptions,latestEntryFirst} from "../MoodPicker";
 import {JournalCalendar} from "../Calendar";
 import {emptyDay,monthEntries} from "../month-entries";
-import {dayNumber} from "../dates.js";
+import {dayNumber,dateInput} from "../dates.js";
 import {blankEntry,draftFrom,isRejected,journalClient,type Draft,type Entry,type Mood,type Page,type Translate} from "../client";
 
 const displayModes = {stream: "journal.timeline", day: "journal.day", month: "journal.month2"} as const;
@@ -46,7 +46,7 @@ export function JournalView(p:ViewProps){
  const retained=signal<Draft|null>(null),draftReady=signal(false),draftError=signal(false),moving=signal(false),notice=signal(""),protect=editorProtection();
  const cache=monthEntries(client),page=signal<Page<Entry>|undefined>(undefined),current=signal<ReturnType<typeof composer>|undefined>(undefined);
  const restoreRequests=new Map<string,string>(),restoring=signal(""),offsets=new Map<string,number>(),dates=new Map<number,ViewRef>();
- let generation=0,origin="",position=0,editorPosition=0,alive=true,readKey="",lastSaved="",composing=false;
+ let generation=0,origin="",position=0,editorPosition=0,alive=true,readKey="",lastSaved="",composing=false,returningFromDetail=false;
  let searchInput:ViewRef,reading:ScrollRef,filterButton:ViewRef,moreButton:ViewRef,timer:ReturnType<typeof setTimeout>;
  const ctx:JournalContext={client,t,touch,get locale(){return p.locale;},get narrow(){return narrow();}};
  const active=()=>p.available&&p.visible!==false&&!writing(),writable=()=>!p.readOnly&&p.available&&draftReady()&&!retained();
@@ -116,6 +116,7 @@ export function JournalView(p:ViewProps){
   if(active()&&(tool()||daily())&&(tool()!=="search"||query()))untracked(()=>void load());
   else{generation++;loading.set(false);readError.set(false);if(tool()==="search")page.set(undefined);}
  });
+ const share=(entry:Entry)=>p.available&&entry.revision?p.assistant?.share({pluginKey:"journal",entityId:entry.entryId,title:dateInput(entry.day)+" "+t("journal.journal")})??Promise.resolve():Promise.resolve();
  function replace(value:Draft,recovered=false){
   current()?.dispose();
   current.set(composer({...ctx,get narrow(){return narrow();},get locale(){return p.locale;},get jot(){return !writing();},get targetDay(){return targetDay();},
@@ -123,7 +124,7 @@ export function JournalView(p:ViewProps){
    onSaved:entry=>{
     if(daily()){lastSaved=entry.entryId;if(writing())select(entry.day);}
     cache.update(entry.entryId,{...entry,body:[...entry.body.slice(0,720)].slice(0,360).join("")});refresh();
-   },onRemove:id=>{cache.update(id);refresh();void reset();},onClose:()=>void back(),onExpand:enter},value,recovered));
+   },onRemove:id=>{cache.update(id);refresh();void reset();},onClose:()=>void back(),onExpand:enter,onShare:p.assistant?share:undefined},value,recovered));
  }
  async function init(recover=false){
   if(moving())return;
@@ -151,7 +152,12 @@ export function JournalView(p:ViewProps){
    const result=await current()?.close();
    if(!result?.allowed)return true;
    if(result.retained)retained.set(result.retained);
-   if(origin&&origin===current()?.item().entryId&&p.returnFromDetail){await p.returnFromDetail();return true;}
+   if(origin&&origin===current()?.item().entryId&&p.returnFromDetail){
+    returningFromDetail=true;
+    try{await p.returnFromDetail();if(!p.active)origin="";}
+    finally{returningFromDetail=false;}
+    return true;
+   }
    await reset();
   }finally{moving.set(false);}
   return true;
@@ -168,6 +174,10 @@ export function JournalView(p:ViewProps){
    const source=direct||entry?await client.entry(direct||entry!.entryId):await blankEntry(value);
    if(!source)throw Error("not_found");
    if(!alive||key()!==snapshot)return false;
+   const shown=current()?.item();
+   if(direct&&writing()&&shown?.entryId===source.entryId&&shown.revision===source.revision&&shown.body===source.body){
+    origin=direct;return true;
+   }
    if(!direct&&!entry&&!stream())select(value);
    origin=direct;replace(draftFrom(source));enter();return true;
   }catch{message(t("journal.cannotOpenThisEntry"));return false;}
@@ -180,7 +190,7 @@ export function JournalView(p:ViewProps){
   if(target.detail){
    if(target.detail.operationKey!=="open-source-entry"||!await open(undefined,day(),target.detail.entityId))throw Error("navigation_unavailable");
   }else if(target.create&&!await open())throw Error("create_failed");
- },async()=>!moving()&&(!current()||(await current()!.close()).allowed),back);
+ },async()=>(!moving()||returningFromDetail)&&(!current()||(await current()!.close()).allowed),back);
  effect(()=>protect(!!current()?.dirty()));
  cleanup(()=>{alive=false;generation++;clearTimeout(timer);cache.cancel();current()?.dispose();protect(false);});
  async function restore(entry:Entry){

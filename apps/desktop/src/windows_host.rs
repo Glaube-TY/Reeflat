@@ -14,6 +14,7 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         System::{LibraryLoader::GetModuleHandleW, Ole::OleInitialize},
         UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
@@ -456,9 +457,13 @@ impl Window {
             self.resize();
         }
         unsafe {
+            let surface = self.view.as_ref().unwrap().0.hwnd();
             let _ = ShowWindow(self.parent, SW_RESTORE);
             let _ = SetForegroundWindow(self.parent);
-            let _ = ShowWindow(self.view.as_ref().unwrap().0.hwnd(), SW_SHOW);
+            let _ = ShowWindow(surface, SW_SHOW);
+            if GetForegroundWindow() == self.parent && GetFocus() == self.parent {
+                let _ = SetFocus(Some(surface));
+            }
         }
         Ok(())
     }

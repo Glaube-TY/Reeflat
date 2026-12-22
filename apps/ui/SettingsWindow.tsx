@@ -25,8 +25,8 @@ export const pages=[General,AgentSettings,DataSpace,Extensions,Account,Synchroni
     </View>
    </View>});
  }
-export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pending"|"writing"|"update">,top:number,restore:()=>void){
- const selected=signal("general"),mountedTabs=tabs.map((_,index)=>signal(index===0)),width=signal(168),available=signal(false);
+export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pending"|"writing"|"update">,top:number,restore:()=>void,initial="general"){
+ const selected=signal(initial),mountedTabs=tabs.map(([key])=>signal(key===initial)),width=signal(168),available=signal(false);
  const scope:SettingsScope={...options,active:selected,select,pending:new Map(),writing:new Set(),update:available.set};
  const t=message(scope),zh=()=>scope.locale()==="zh";
  const nodes=new Map<string,ViewRef>();

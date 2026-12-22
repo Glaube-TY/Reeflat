@@ -334,7 +334,8 @@ impl Store<'_> {
         row.change(self)?;
         Ok(row.summary())
     }
-    fn fork(&self, f: Fork) -> Result<Value> {
+    pub(super) fn fork(&self, input: Value, active: impl FnOnce(&str) -> bool) -> Result<Value> {
+        let f: Fork = parse(input)?;
         require(
             is_id(&f.id) && is_id(&f.message_id) && is_id(&f.branch_id) && f.id != f.branch_id,
             INVALID,
@@ -352,6 +353,7 @@ impl Store<'_> {
         }
         let mut original = self.session(&f.id)?;
         require(original.external != Some(true), DENIED)?;
+        require(!active(&original.run_id), BUSY)?;
         require(self.sessions()?.len() < 128, INVALID)?;
         original.load(self, 0, usize::MAX)?;
         let history = &mut original.messages;
@@ -449,7 +451,6 @@ impl Store<'_> {
             }
             "sessions.search" if shape(&input, "query", "") => self.search(string(&input, "query")),
             "sessions.change" => self.edit_session(parse(input)?),
-            "sessions.fork" => self.fork(parse(input)?),
             "sessions.delete" if shape(&input, "id", "") => {
                 self.delete_session(string(&input, "id"))
             }

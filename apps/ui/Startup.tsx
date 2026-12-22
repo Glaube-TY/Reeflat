@@ -4,8 +4,8 @@ import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./
 import {presentLayer,layers,focusRing} from "./LayerHost";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
-export type HostSeed=AppearanceSeed&{picker?:string[];pending?:string;spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
-export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>void;fullscreen:(value:boolean)=>void}){
+export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];pending?:string;spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
+export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown;assistantBadge?:number;assistantBind?:(node:ViewRef)=>void;fullscreen:(value:boolean)=>void}){
  const zh=()=>props.locale==="zh",max=signal(false),focused=signal(true),hoverClose=signal(false);
  const color=()=>theme()[focused()?"titlebar-text":"titlebar-inactive-text"];
  let last=0,drag:{x:number;y:number}|undefined,live=true;
@@ -18,11 +18,12 @@ export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>void;fu
  cleanup(()=>{live=false;clearInterval(poll);});
  function key(label:string,icon:SymbolName,action:string){
   const close=action==="close";
-  return <View role="button" focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
+  return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
    hoverStyle={{backgroundColor:theme()[close?"titlebar-close-bg":"titlebar-hover-bg"]}} activeStyle={{backgroundColor:theme()["titlebar-active-bg"]}}
    onMouseEnter={()=>{if(close)hoverClose.set(true);}} onMouseLeave={()=>{if(close)hoverClose.set(false);}}
    onPress={()=>run(()=>action==="assistant"?props.assistant?.():control(action))}>
    <Icon name={icon} color={close&&hoverClose()?theme()["titlebar-close-text"]:color()} size={14}/>
+    {action==="assistant"&&!!props.assistantBadge&&<Text class="absolute" style={{right:4,top:2,fontSize:10,color:theme().danger,pointerEvents:"none"}}>{Math.min(99,props.assistantBadge)}</Text>}
   </View>;
  }
  return <View class="flex-row items-center" style={{height:34,flexShrink:0,backgroundColor:theme()["titlebar-bg"],borderBottomWidth:1,borderColor:theme()["titlebar-border"]}}>

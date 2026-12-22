@@ -1,4 +1,4 @@
-import {platform,View,Text,signal,cleanup,effect,untracked,type ViewRef} from "nsh";
+import {platform,View,Text,signal,cleanup,effect,untracked,type InputRef,type ViewRef} from "nsh";
 import {Input} from "nsh/base";
 import type {JSX} from "nsh/jsx-runtime";
 import {translate} from "../../i18n/messages.mts";
@@ -39,9 +39,10 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const tags=()=>current()?.note.fields.tags as string[]??[],single=()=>width()<=600,touch=()=>p.surface().mount!=="desktop";
  const visible=()=>p.visible!==false&&p.available;
  const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||!!draft.attempt()||draft.merge();
- const editor=signal<MarkdownHandle|null>(null);
+ const editor=signal<MarkdownHandle|null>(null),documentFocus=signal(false);
  const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch);
- let titleInput:ViewRef,tagField:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
+ let titleInput:InputRef,tagField:ViewRef,documentPane:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
+ let titleSelection:{fileId:string;value:string;range:{start:number;end:number}}|undefined,titleFocused=false;
  let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false,saved:Sidebar|undefined;
  const hover=compact?undefined:hoverPreview<string>(p.session,(fileId,protect)=><NotesView {...p} compact={{id:fileId,protect,open}}/>);
  const key="notes-sidebar";
@@ -52,6 +53,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   catch{saved=await invoke<Sidebar>("platform.ui.sidebars.read");sidebar.set(saved.widths[key]??244);}
  }
  cleanup(()=>{alive=false;menuTicket++;linkTicket++;});
+ effect(()=>{if(titleSelection&&titleSelection.fileId!==id())titleSelection=undefined;});
  effect(()=>{draft.blocked.set(!!action()||merging()||resources.busy()||!!tag().trim());});
  let lastRevision=p.contentRevision;
  effect(()=>{
@@ -97,7 +99,17 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  if(compact){compact.protect(leave);void draft.select(compact.id);}
  else p.session.bind(async target=>{
   if(target.detail){
-   if(target.detail.operationKey!=="open-source-note"||!await select(target.detail.entityId,true))throw Error("not_found");
+   const {operationKey,entityId}=target.detail;
+   if(operationKey!=="open-source-note"||!isReeflatId(entityId))throw Error("not_found");
+   const source=await p.session.operation<{id:string}>(operationKey,{id:entityId});
+   if(source.id!==entityId||!await select(entityId,true))throw Error("not_found");
+   if(target.focus&&!touch()){
+    documentFocus.set(true);
+    requestAnimationFrame(()=>{
+     if(alive&&visible()&&!navigation()&&current()?.file.fileId===entityId)documentPane?.focus();
+     else documentFocus.set(false);
+    });
+   }
   }else if(target.create&&!await create())throw Error("create_failed");
  },leave,back);
  function first(row:NoteRow){
@@ -188,7 +200,10 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  let edge:{x:number;y:number;id:number}|undefined;
  const titleRow=()=><View class="flex-1 flex-row items-center" style={{gap:12}}>
    <DocumentIconPicker label={t("changeDocumentIcon")} locale={p.locale} touch={touch()} value={icon()} disabled={controlsDisabled()} onSelect={async value=>draft.change({icon:value})&&await draft.save()}/>
-   <Input ref={node=>titleInput=node} value={title()} disabled={controlsDisabled()} accessibilityLabel={t("noteTitle")}
+   <Input ref={node=>{titleInput=node;titleFocused=false;}} value={title()} disabled={controlsDisabled()} accessibilityLabel={t("noteTitle")}
+    selectedRange={titleSelection?.fileId===id()&&titleSelection?.value===title()?titleSelection.range:undefined}
+    onFocus={()=>titleFocused=true} onBlur={()=>titleFocused=false}
+    onSelectionChange={({start,end})=>{if(titleFocused&&visible()&&id()&&!draft.composing()&&!draft.deleted())titleSelection={fileId:id(),value:title(),range:{start,end}};}}
     onChange={event=>draft.change({title:event.value})} onCompositionChange={event=>event.composing?draft.composing.set(true):draft.resume()} onSubmit={()=>void draft.save()}
     style={{flex:1,padding:0,borderWidth:0,height:40,fontSize:width()<=680?26:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
   </View>;
@@ -199,14 +214,16 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
     fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
    {!single()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeNotesSidebar")} width={sidebarWidth()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}
   </View>
-  <View class="flex-1" onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
+  <View class="flex-1" ref={node=>documentPane=node} focusable={documentFocus()} onBlur={()=>documentFocus.set(false)} onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
    onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
    onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
    {id()?<View class="flex-1" style={{flexDirection:"column"}}>
     <View style={{paddingLeft:reading()?inset()-45:inset(),paddingRight:width()<=680?12:20,paddingTop:single()?0:width()<=680?16:20,paddingBottom:single()?0:width()<=680?8:4,gap:single()?0:4}}>
      <View class="flex-row items-center" style={{gap:8,minHeight:single()?44:0}}>
       {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={touch()?44:32} width={touch()?44:32} press={()=>void back()}/>}
-      {single()?<View class="flex-1"/>:titleRow()}{modes()?.()}
+      {single()?<View class="flex-1"/>:titleRow()}
+      {!!p.assistant&&p.available&&!draft.deleted()&&!!current()?.file.revision&&<Button variant="icon" icon="reeflat-assistant" height={touch()?44:32} width={touch()?44:32} label={t("shareWithAssistant")} disabled={draft.pending()||!title().trim()} press={async()=>{const shown=current();if(shown?.file.revision&&!draft.deleted()&&!draft.pending()&&p.available)await p.assistant?.share({pluginKey:"notes",entityId:shown.file.fileId,title:title().slice(0,80)});}}/>}
+      {modes()?.()}
      </View>
      {single()&&<View class="flex-row items-center">{titleRow()}</View>}
     </View>

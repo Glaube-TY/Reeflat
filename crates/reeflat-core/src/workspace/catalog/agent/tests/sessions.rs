@@ -417,6 +417,80 @@ fn reference_sources_and_revocation() -> Result<()> {
 }
 
 #[test]
+fn retired_note_lease_preserves_assistant_draft() -> Result<()> {
+    with_services(|host, api, original_view, _| {
+        let note_id = id()?;
+        let title = "Retained reference";
+        let note = view_call(
+            api,
+            &original_view,
+            "notes/create",
+            json!({"noteId":note_id,"requestId":id()?,"title":title,"body":"Original note","tags":[]}),
+        )?;
+        let session = call(host, "sessions.create", json!({}))?;
+        let read_draft = || call(host, "draft.read", json!({"id":session["id"]}));
+        let reference = json!({"pluginKey":"notes","entityId":note_id,"title":title});
+        call(
+            host,
+            "draft.save",
+            json!({"sessionId":session["id"],"revision":0,"text":"Keep this draft","selection":{"providerId":id()?,"modelId":"local-fixture"},"references":[reference]}),
+        )?;
+        let draft = read_draft()?;
+        assert_eq!(draft["text"], "Keep this draft");
+        assert_eq!(draft["references"], json!([reference]));
+        let original_note =
+            view_call(api, &original_view, "notes/read", json!({"fileId":note_id}))?;
+        assert_eq!(original_note["revision"], note["revision"]);
+        let rejected_write = json!({"fileId":note_id,"requestId":id()?,"expectedRevision":note["revision"],"expectedVersionId":note["versionId"],"source":string(&note, "source").replace("Original note", "Abandoned edit")});
+        let binding = host.binding("notes")?;
+        let toggle = |enabled, revision| {
+            unpack(api.invoke(
+                &Context::default(),
+                "platform.plugins.enable",
+                Some(&raw(
+                    &json!({"key":"notes","enabled":enabled,"revision":revision}),
+                )?),
+            ))
+        };
+        let disabled = toggle(false, json!(binding.revision))?;
+        assert_eq!(
+            view_call(api, &original_view, "notes/replace", rejected_write.clone()),
+            Err(MISSING)
+        );
+        assert_eq!(read_draft()?, draft);
+        let search = || {
+            call(
+                host,
+                "references.search",
+                json!({"pluginKey":"notes","query":""}),
+            )
+        };
+        assert_eq!(search(), Err(DENIED));
+        toggle(true, disabled["revision"].clone())?;
+        let reopened = unpack(api.invoke(
+            &Context::default(),
+            "platform.views.open",
+            Some(&raw(
+                &json!({"mount":"mobilePrimary","pluginKey":"notes","viewKey":"main","dialogs":true}),
+            )?),
+        ))?;
+        assert_ne!(reopened["surfaceId"], original_view["surfaceId"]);
+        assert!(!binding.current());
+        assert_eq!(
+            view_call(api, &original_view, "notes/replace", rejected_write),
+            Err(MISSING)
+        );
+        assert_eq!(
+            view_call(api, &reopened, "notes/read", json!({"fileId":note_id}))?,
+            original_note
+        );
+        assert_eq!(read_draft()?, draft);
+        assert_eq!(search()?["items"], json!([reference]));
+        Ok(())
+    })
+}
+
+#[test]
 fn draft_chunks_names_images_and_limits() -> Result<()> {
     let prefix = "a".repeat(7999);
     assert_eq!(

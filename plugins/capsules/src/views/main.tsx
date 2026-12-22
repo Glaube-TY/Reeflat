@@ -62,7 +62,8 @@ export function CapsulesView(p:ViewProps){
   try{
    const item=await client.read(id);
    if(ticket!==request)return false;
-   detail.set(item);return true;
+   if(JSON.stringify(detail())!==JSON.stringify(item))detail.set(item);
+   return true;
   }catch{if(ticket===request)error.set(t("unableToReadTheOriginalMaterial"));return false;}
   finally{if(ticket===request)reading.set(false);}
  }
@@ -70,7 +71,7 @@ export function CapsulesView(p:ViewProps){
   if(review()){if(await review()!.leave())review.set(undefined);return true;}
   if(selecting()){selection();return true;}
   if(!detail()&&!reading())return false;
-  if(origin&&detail()?.capsuleId===origin&&p.returnFromDetail){await p.returnFromDetail();return true;}
+  if(origin&&detail()?.capsuleId===origin&&p.returnFromDetail){await p.returnFromDetail();if(!p.active)origin="";return true;}
   request++;reading.set(false);detail.set(undefined);error.set("");return true;
  }
  async function leave(){
@@ -133,6 +134,7 @@ export function CapsulesView(p:ViewProps){
    <View class="flex-row items-center" style={toolbar()}>
     <Button icon="reeflat-chevron-left" variant="icon" width={bar} height={bar} label={t("back")} press={back}/>
     <Text style={{color:theme().text,flex:1,fontWeight:600}}>{t("originalMaterial")}</Text>
+    {!!p.assistant&&p.available&&<Button variant="icon" width={bar} height={bar} icon="reeflat-assistant" label={t("shareWithAssistant")} press={()=>p.assistant?.share({pluginKey:"capsules",entityId:item.capsuleId,title:(item.preview||item.sourceTitle||t("inspirationCapsule")).slice(0,80)})}/>}
     {!item.archivedAt?<Button variant="primary" height={bar} label={t(item.reviewId?"viewDraft":"organize")} disabled={ctx.readOnly||reading()} press={()=>organize([item])}/>:
      !!item.noteId&&<Button variant="primary" height={bar} label={t("openNote")} disabled={ctx.readOnly} press={()=>openNote(item)}/>}
    </View>

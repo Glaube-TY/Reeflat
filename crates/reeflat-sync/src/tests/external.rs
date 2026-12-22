@@ -175,12 +175,24 @@ async fn browser_settings_require_current_client() {
             let mut other=saved.clone();
             other["context"]=json!(ordered_id().unwrap());
             assert_eq!(call(update,other)["code"],"conflict");
-            let plugin=&access["plugins"][0];
+            let plugins = access["plugins"].as_array().expect("API access plugin catalogue");
+            let plugin = plugins.iter().find(|plugin| {
+                plugin["enabled"] == true
+                    && plugin["key"].as_str().is_some_and(|key| !key.is_empty())
+                    && plugin["installationId"].as_str().is_some_and(|id| !id.is_empty())
+                    && plugin["installationRevision"].as_u64().is_some()
+            }).unwrap_or_else(|| panic!("{mode}: no available plugin with complete identity ({} rows)", plugins.len()));
             let mut invalid=saved.clone();
             invalid["key"]=plugin["key"].clone();
             invalid["installationId"]=json!(ordered_id().unwrap());
             invalid["installationRevision"]=plugin["installationRevision"].clone();
-            assert_eq!(call(update,invalid)["code"],"conflict");
+            let rejected = call(update, invalid);
+            let unchanged = call(read, json!({}));
+            println!("scope fixture mode={mode} catalogue={} plugin={} installation={} revision={} code={} ok={} unchanged={}",
+                plugins.len(), plugin["key"], plugin["installationId"], plugin["installationRevision"],
+                rejected["code"], rejected["ok"], unchanged["result"] == access);
+            assert_eq!(rejected["code"],"conflict");
+            assert_eq!(unchanged["result"], access);
             assert_eq!(call(update,saved.clone())["ok"],true);
             assert_eq!(call(update,saved)["code"],"conflict");
             let current=call(address,json!({"context":context}))["result"].clone();

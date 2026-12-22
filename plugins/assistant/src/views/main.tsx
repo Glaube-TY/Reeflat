@@ -1,9 +1,11 @@
-import {Text,View} from "nsh";
-import {appearanceTokens} from "../../../../apps/ui/native-appearance";
+import {Text} from "nsh";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
+import {AssistantChat} from "../AssistantChat";
 
 export function AssistantView(props:ViewProps){
- return <View class="flex-1 items-center justify-center">
-  <Text style={{color:appearanceTokens()["text-secondary"],fontSize:14}}>{props.locale==="zh"?"助理对话暂不可用":"Assistant chat unavailable"}</Text>
- </View>;
+ const nav=props.assistant;
+ if(!nav)return <Text role="status">{props.locale==="zh"?"助理对话暂不可用":"Assistant chat unavailable"}</Text>;
+ let leave=async()=>true;
+ props.session.bind(async()=>{},()=>leave());
+ return <AssistantChat locale={props.locale} navigation={{...nav,openPanel:undefined}} visible={()=>!!props.visible&&!!props.active} writable={()=>props.available&&!props.readOnly&&!!props.active&&!!props.visible} guard={action=>leave=action}/>;
 }

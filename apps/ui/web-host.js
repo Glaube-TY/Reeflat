@@ -30,7 +30,7 @@ async function downloadAttachment(packet){
     downloading=false;
   }
 }
-let client,opening,context,safe,theme;
+let client,opening,context,safe,safeMode,theme;
 async function acquire(){
   const token=sessionStorage.getItem(sessionKey)||await (pending??=login().finally(()=>{pending=undefined;}));
   const headers={Authorization:"Bearer "+token,"X-Reeflat-View-Mode":viewMode};
@@ -39,6 +39,7 @@ async function acquire(){
   if(!lease.ok)throw new Error("view_unavailable");
   context=lease.headers.get("X-Reeflat-Context");
   safe=lease.headers.get("X-Reeflat-Safe")!=="0";
+  safeMode=lease.headers.get("X-Reeflat-Safe-Mode")!=="0";
   theme=lease.headers.get("X-Reeflat-Theme");
   client=lease.headers.get("X-Reeflat-View-Client");
   if(!client||!context)throw new Error("view_unavailable");
@@ -524,7 +525,7 @@ if(name==="application.link"){
       await ensureClient();
       const language = localStorage.getItem("reeflat.language");
       return JSON.stringify({browser:true,mobile,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
-        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe});
+        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe,safeMode});
     }
     if (name === "appearance.preference") {
       if (typeof packet !== "string" || packet.length > 128) throw new Error("invalid_argument");

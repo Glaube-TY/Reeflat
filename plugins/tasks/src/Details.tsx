@@ -107,9 +107,10 @@ function Subtasks(p:Detail){
   {failed()&&<Action ctx={c} label={t("subtaskOperationIncomplete")+" "+t("reload")} press={()=>load()}/>}
  </View>;
 }
-export function TaskDetails(p:{ctx:TaskContext;row:TaskRow;bind:(flush:()=>Promise<boolean>)=>void;dirty:(dirty:boolean)=>void;complete:()=>Promise<void>;command:(name:string)=>void;authoritative:boolean}){
+export type TaskTitleRange={taskId:string;title:string;range:{start:number;end:number}};
+export function TaskDetails(p:{titleRange:()=>TaskTitleRange|undefined;rememberTitleRange:(value:TaskTitleRange)=>void;ctx:TaskContext;row:TaskRow;bind:(flush:()=>Promise<boolean>)=>void;dirty:(dirty:boolean)=>void;complete:()=>Promise<void>;command:(name:string)=>void;authoritative:boolean}){
  const c=p.ctx,t=c.t,zh=c.locale==="zh",api=c.api,fields=signal(form(p.row)),saving=signal(false),fault=signal<unknown>(undefined);
- let base=p.row,live=true,composing=false,bodyDirty=false,bodyFlush=async()=>true,flight:Promise<boolean>|undefined,timer:ReturnType<typeof setTimeout>|undefined;
+ let base=p.row,live=true,composing=false,titleFocused=false,bodyDirty=false,bodyFlush=async()=>true,flight:Promise<boolean>|undefined,timer:ReturnType<typeof setTimeout>|undefined;
  const historical=()=>!!p.row.seriesId&&p.row.statusKey!=="open",locked=()=>c.locked||historical()||!!p.row.deletedAt;
  const protect=()=>p.dirty(bodyDirty||!same(fields(),form(base)));
  cleanup(()=>{live=false;clearTimeout(timer);});
@@ -170,7 +171,10 @@ export function TaskDetails(p:{ctx:TaskContext;row:TaskRow;bind:(flush:()=>Promi
    {historical()&&<Caption label={t("thisRecurringOccurrenceHasEndedItsHistoryIs")}/>}
    <View class="flex-row items-center" style={{gap:8}}>
     <TaskCheck ctx={c} label={t(p.row.statusKey==="completed"?"markIncomplete":"completeTask")} checked={p.row.statusKey==="completed"} priority={fields().priority} disabled={locked()} press={p.complete}/>
-    <Input accessibilityLabel={t("taskTitle")} value={fields().title} readonly={locked()} multiline onChange={event=>change("title",event.value)} onBlur={()=>void flush()} onCompositionChange={e=>{composing=e.composing;if(!composing)change("title",fields().title);}}
+    <Input accessibilityLabel={t("taskTitle")} value={fields().title} readonly={locked()} multiline ref={()=>titleFocused=false}
+     selectedRange={(()=>{const saved=p.titleRange();return saved?.taskId===p.row.taskId&&saved.title===fields().title?saved.range:undefined;})()}
+     onFocus={()=>titleFocused=true} onBlur={()=>{titleFocused=false;void flush();}} onSelectionChange={range=>{if(titleFocused&&!composing&&!locked())p.rememberTitleRange({taskId:p.row.taskId,title:fields().title,range});}}
+     onChange={event=>change("title",event.value)} onCompositionChange={e=>{composing=e.composing;if(!composing)change("title",fields().title);}}
      style={{flex:1,minHeight:44,fontWeight:600,fontSize:c.compact?20:24,color:theme().text,backgroundColor:"transparent",borderWidth:0,padding:0}}/>
    </View>
    <TaskOrganization ctx={c} row={p.row} disabled={locked()}/>

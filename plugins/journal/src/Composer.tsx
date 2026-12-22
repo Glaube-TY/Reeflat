@@ -13,7 +13,7 @@ import {Templates} from "./Templates";
 
 type CloseEntry=()=>Promise<{allowed:boolean;retained?:Draft}>;
 export type JournalContext={touch:boolean;locale:"zh"|"en";t:Translate;client:JournalClient;narrow:boolean};
-type Workspace=JournalContext&{jot:boolean;targetDay:number;showDate:boolean;readOnly:boolean;onSaved:(entry:Entry)=>void;onRemove:(id:string)=>void;onClose:()=>void;onExpand:()=>void};
+type Workspace=JournalContext&{jot:boolean;targetDay:number;showDate:boolean;readOnly:boolean;onSaved:(entry:Entry)=>void;onRemove:(id:string)=>void;onClose:()=>void;onExpand:()=>void;onShare?:(entry:Entry)=>Promise<void>};
 export function composer(p:Workspace,initial:Draft,recovered=false){
  const {client,t,touch,onSaved,onRemove}=p,bar=touch?48:36;
  const item=signal(initial),state=signal<"idle"|"saving"|"saved"|"failed">(recovered?"failed":initial.revision?"saved":"idle");
@@ -334,6 +334,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
       <Button variant="icon" width={bar} height={bar} icon="reeflat-list" bind={node=>templates=node} label={t("journal.writingTemplates")} disabled={composing()} press={()=>anchored(templates,"journal-templates",322,close=><Templates t={t} touch={touch} expanded insert={text=>{insert(text);close();}}/>)}/>
       <Button variant="icon" width={bar} height={bar} icon="reeflat-type" selected={toolbar()} label={t("journal.toggleFormattingToolbar")} press={()=>toolbar.set(!toolbar())}/>
       {addButton()}
+   {!!item().revision&&!!p.onShare&&<Button variant="icon" width={bar} height={bar} icon="reeflat-assistant" label={t("journal.shareWithAssistant")} disabled={!base||dirty()||busy()} press={()=>base?.revision&&!dirty()&&p.onShare?.(base)}/>}
      </>}
      {item().body.includes(' "rf-asset:')&&<Button variant="icon" height={bar} width={bar} icon="reeflat-link" label={t("journal.viewAttachments")} press={()=>resources.open()}/>}
      {!!item().revision&&!p.readOnly&&<Button variant="icon" width={bar} height={bar} icon="reeflat-delete" disabled={state()!=="saved"||dirty()||busy()} label={t(removalRequest()?"journal.checkDeletion":"journal.deleteEntry")}

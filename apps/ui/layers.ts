@@ -2,11 +2,12 @@ export interface Point { x: number; y: number }
 export interface Extent { width: number; height: number }
 export interface Anchor extends Point, Extent {}
 export type LayerKind = "modal" | "nonmodal" | "drawer" | "menu" | "submenu" | "popover" | "confirm";
-export type Placement = "center" | "bottom" | "anchor" | "anchor-side" | "cursor" | "sidebar" | "palette";
+export type Placement = "center" | "bottom" | "anchor" | "anchor-side" | "cursor" | "sidebar" | "palette" | "drawer";
 export type DismissReason = "outside" | "escape" | "programmatic";
 
 export function placeLayer(placement: Placement, viewport: Extent, content: Extent, titlebar: number, anchor?: Anchor, cursor?: Point, offset: Point = { x: 0, y: 0 }) {
   const { width, height } = viewport;
+  if(placement==="drawer")return {x:Math.max(0,width-content.width),y:titlebar,availableWidth:width,availableHeight:Math.max(0,height-titlebar)};
   const pad = placement === "bottom" ? 0 : placement === "center" ? Math.min(24, Math.max(12, Math.round(Math.min(width, Math.max(0, height - titlebar)) * .04))) : 8;
   const top = titlebar + pad, bottom = height - pad;
   let x = (width - content.width) / 2, y = placement === "bottom" ? height - content.height : top + (bottom - top - content.height) / 2;

@@ -105,6 +105,15 @@ pub(super) fn propose(
         input,
         &references::title(string(&entry, "body"), 100),
     )?;
+    let entry_day = number(&entry, "day");
+    if (10101..=99991231).contains(&entry_day) {
+        a["planDay"] = json!(format!(
+            "{:04}-{:02}-{:02}",
+            entry_day / 10000,
+            entry_day / 100 % 100,
+            entry_day % 100
+        ));
+    }
     a["preview"] = file["name"].clone();
     a["allocate"] = json!([
         "assetId",

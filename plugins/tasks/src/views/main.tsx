@@ -1,4 +1,4 @@
-import {View,Text,Scroll,signal,effect,cleanup,platform,lifecycle,untracked,type ViewRef} from "nsh";
+import {View,Text,Scroll,signal,computed,effect,cleanup,platform,lifecycle,untracked,type ViewRef} from "nsh";
 import {Input} from "nsh/base";
 import {translate,type MessageKey} from "../../i18n/messages.mts";
 import {assetDataURL} from "../../../../sdk/plugin/assets-client";
@@ -12,7 +12,7 @@ import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createTasksClient,isTaskRow,type TaskPage,type TaskRow,type TaskPreferences,type taskValues} from "../client";
 import {localDay,collectionWindow,taskDueState,taskCollections,type TaskCollection,type TaskQuery} from "../collections";
 import {taskTags} from "../validation";
-import {TaskDetails,taskError} from "../Details";
+import {TaskDetails,type TaskTitleRange,taskError} from "../Details";
 import {TaskParent,TaskHistory} from "../Parent";
 import {Action,TaskCheck,labels,muted,line,popup,type TaskContext} from "../Controls";
 import {organizations,manage} from "../Organization";
@@ -36,6 +36,7 @@ export function TasksView(p:ViewProps){
  const projects=organizations(ctx,"project"),tags=organizations(ctx,"tag"),views=organizations(ctx,"saved-view"),sections=organizations(ctx,"section");
  const key="tasks-sidebar",showQuick=()=>!["completed","trash"].includes(collection());
  let saved:Sidebar|undefined,preferences:TaskPreferences|undefined,preferencesFlight:Promise<void>|undefined,quick:ViewRef,live=true,composing=false,dirty=false;
+ let titleRange:TaskTitleRange|undefined;
  let flight:Promise<boolean>|undefined,flush=async()=>true,sequence=0,lastChanged="",prior="",searching=false,searchTimer:ReturnType<typeof setTimeout>|undefined;
  const origin=signal(false),started=signal(false);
  const updateProtection=()=>protect(!!title()||dirty);
@@ -44,7 +45,7 @@ export function TasksView(p:ViewProps){
  const rows=()=>page()?.items??[];
  const request=():TaskQuery=>({collection:collection(),query:query(),...collectionWindow(collection(),clock()),...filters(),...group()?{group:group()}:{}});
  function clear(multi=false){selection.set(resetSelection());selecting.set(multi);}
- function leaveDetail(){detail.set("");selected.set(null);flush=async()=>true;dirty=false;updateProtection();}
+ function leaveDetail(){titleRange=undefined;detail.set("");selected.set(null);flush=async()=>true;dirty=false;updateProtection();}
  async function load(append=false){
   if(!p.active||!p.available||api.uncertain||busy()||append&&(reading()||!page()?.nextCursor))return;
   const turn=++sequence,params=request(),previous=rows(),cursor=append?page()?.nextCursor:null;
@@ -332,6 +333,7 @@ export function TasksView(p:ViewProps){
  function options(close:()=>Promise<boolean>){
   const row=selected()!,disabled=ctx.locked||!!row.deletedAt||!!row.seriesId&&row.statusKey!=="open";
   return <>
+   {!!p.assistant&&p.available&&!row.deletedAt&&<Action ctx={ctx} label={t("shareWithAssistant")} icon="reeflat-assistant" disabled={dirty||!row.title.trim()} press={async()=>{if(await close()&&selected()?.taskId===row.taskId&&!selected()?.deletedAt&&!dirty&&p.available)await p.assistant?.share({pluginKey:"tasks",entityId:row.taskId,title:row.title.slice(0,80)});}}/>}
    {actions(row).slice(row.deletedAt?0:1).map(action=><Action ctx={ctx} label={action.label} icon={action.icon} danger={action.danger} disabled={action.disabled} press={async()=>{if(await close())await action.press?.();}}/>)}
    <TaskParent ctx={ctx} row={row} disabled={disabled} close={close}/><TaskHistory ctx={ctx} row={row} disabled={disabled} close={close}/>
   </>;
@@ -343,13 +345,14 @@ export function TasksView(p:ViewProps){
     <View style={{flex:1}}/><Action ctx={ctx} label={t("currentTaskActions")} only icon="reeflat-more" press={node=>popup(ctx,node,t("currentTaskActions"),options)}/>
     {pane()>719&&<Action ctx={ctx} label={t("closeTaskDetails")} only icon="reeflat-close" press={back}/>}
    </View>
-   <TaskDetails ctx={ctx} row={selected()!} bind={save=>flush=save} dirty={value=>{dirty=value;updateProtection();}} authoritative={p.syncPolicy==="hub-authoritative"}
+   <TaskDetails titleRange={()=>titleRange} rememberTitleRange={value=>titleRange=value} ctx={ctx} row={selected()!} bind={save=>flush=save} dirty={value=>{dirty=value;updateProtection();}} authoritative={p.syncPolicy==="hub-authoritative"}
     complete={()=>complete(selected()!)} command={op=>run(()=>command(op,detail()))}/>
   </View>;
  }
- return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
+ const showMain=computed(()=>!compact()||!navigation());
+ return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>{const measured=event.bounds.size.width;if(measured>0)width.set(measured);}}>
   {(!compact()||navigation())&&sidebarPanel()}
-  {(!compact()||!navigation())&&<View class="flex-1">
+  {showMain()&&<View class="flex-1">
    {!!problem()&&<View class="flex-row items-center" style={{paddingHorizontal:16,paddingVertical:8}}><Text role="alert" style={{flex:1,color:theme().danger}}>{taskError(problem(),zh)}</Text>
     {api.uncertain&&<Action ctx={ctx} label={t("checkSave")} press={async()=>{const saved=await api.reconcile();if(isTaskRow(saved)&&saved.title===title())quickTitle("");problem.set(undefined);revision.set(revision()+1);}}/>}
    </View>}

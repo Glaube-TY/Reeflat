@@ -815,8 +815,14 @@ fn independent_services_and_revocation() -> Result<()> {
             .iter()
             .any(|m| m["key"] == "provider" && m["pendingTrust"] == true)
     );
+    let untrusted_seed = isolated.appearance_seed()?;
+    assert_eq!(untrusted_seed["safe"], true);
+    assert_eq!(untrusted_seed["safeMode"], false);
     isolated.close();
     let safe = Host::new(root.clone(), options(true), vec![bundled()])?;
+    let safe_seed = safe.appearance_seed()?;
+    assert_eq!(safe_seed["safe"], true);
+    assert_eq!(safe_seed["safeMode"], true);
     assert!(safe.binding("provider").is_err() && safe.binding("consumer").is_err());
     assert_eq!(call(&safe.api(), "bundled/check", Value::Null), true);
     let platform = safe.platform_files()?;

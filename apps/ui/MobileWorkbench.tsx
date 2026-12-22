@@ -9,6 +9,8 @@ import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
 import {readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
 import {native,type SettingsScope} from "./SettingsControls";
+import {assistantDestination,shareSurface,shareWorkspace,type AssistantNavigation} from "./assistant";
+import type {Reference} from "../../plugins/assistant/src/types";
 import {entries,readHome,mobileHome,visit,homeWidth,columns,pullDistance,eligiblePull,refreshCards,type HomeSnapshot} from "./mobile-home";
 import {MobileBento,openSurface,closeSurface,type Summary} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
@@ -81,9 +83,52 @@ export function MobileWorkbench(p:Props){
    const previous=current().preferences;
    await transact(current(),"preferences",{preferences:{...previous,id:previous.id??await allocate(),...patch}},await allocate());await reload();
   }};
+ const deliveries=signal<{serial:number;item:Reference;workspace:string}[]>([]);
+ const referenceFocus=new WeakMap<string[],()=>void>();
+ let shareSerial=0,sharing=false;
+ const navigation:AssistantNavigation={
+  identity:()=>current().context+"/"+(current().activeWorkspaceId??""),
+  appearance:p.appearance,touch:()=>true,handoff:()=>deliveries().find(row=>row.workspace===shareWorkspace(current())),
+  consume:value=>deliveries.set(deliveries().filter(row=>row.serial!==value)),
+  async share(item){
+   const destination=assistantDestination(item),route=destination.moduleKey+"/"+destination.viewKey;
+   const previous=mounted.get(route),path=trail(),workspace=shareWorkspace(current());
+   if(sharing||selected()!==route||!previous||!find("assistant/main"))throw Error("view_unavailable");
+   const source={...previous};
+   const starting=()=>alive&&path===trail()&&shareWorkspace(current())===workspace;
+   sharing=true;
+   try{
+    if(!await leaveViews([source])||!starting())throw Error("cancelled");
+    let show:(()=>void)|undefined;
+    await visitRoute("assistant/main",false,{source,stage:reveal=>{show=reveal;}});
+    const target=await deliverTo({moduleKey:"assistant",viewKey:"main"});
+    const describe=(surface:Surface)=>invoke<Surface>("platform.views.describe",{surfaceId:surface.surfaceId});
+    const [workbench,currentSource,currentTarget]=await Promise.all([readWorkbench(),describe(source),describe(target)]);
+    if(!starting()||!show||shareWorkspace(workbench)!==workspace)throw Error("cancelled");
+    if(!shareSurface(source,currentSource)||!shareSurface(target,currentTarget)||currentTarget.readOnly)throw Error("view_unavailable");
+    show();
+    deliveries.set([...deliveries().filter(row=>row.workspace===workspace),{serial:++shareSerial,item,workspace}]);
+   }catch(error){
+    if(error instanceof Error&&error.message==="cancelled")throw Error(t("workbench.theActionCouldNotCompleteTryAgain"));
+    throw error;
+   }finally{sharing=false;}
+  },
+  async openReference(item,restore){
+   const destination=assistantDestination(item),origin=trail();
+   const target=await visitRoute(destination.moduleKey+"/"+destination.viewKey,false,undefined,true);
+   if(!target||trail()!==target)throw Error("cancelled");
+   if(restore)referenceFocus.set(target,restore);
+   try{await deliverTo(destination);}
+   catch(error){
+    if(alive&&trail()===target){referenceFocus.delete(target);navigate(origin);restoreReferenceFocus(origin,restore);}
+    throw error;
+   }
+  },
+  openSettings:()=>settings("agent"),
+ };
  function pageView(route:string){
   return <View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
- <PluginView initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
+ <PluginView assistant={navigation} initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
  </View>;
  }
  function navigate(path:string[]){
@@ -91,8 +136,13 @@ export function MobileWorkbench(p:Props){
   if(searchMounted()!==path.includes("search"))searchMounted.set(!searchMounted());
   if(libraryMounted()!==path.includes("library"))libraryMounted.set(!libraryMounted());
  }
+ function restoreReferenceFocus(path:string[],restore?:()=>void){
+  if(restore)requestAnimationFrame(()=>{if(alive&&trail()===path)restore();});
+ }
  function finish(){
-  navigate(trail().slice(0,-1));
+  const previous=trail(),path=previous.slice(0,-1),restore=referenceFocus.get(previous);
+  referenceFocus.delete(previous);
+  navigate(path);restoreReferenceFocus(path,restore);
   if(!selected()){
    if(issue()==="deferred")void snapshot();
    requestAnimationFrame(()=>origin?.focus());
@@ -109,7 +159,7 @@ export function MobileWorkbench(p:Props){
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
  const extensions=()=>settings("extensions");
- async function visitRoute(route:string,root=false,handoff?:Handoff){
+ async function visitRoute(route:string,root=false,handoff?:Handoff,rememberOrigin=false){
   if(opening||!alive)throw Error("view_unavailable");
   opening=true;
   try{
@@ -124,8 +174,9 @@ export function MobileWorkbench(p:Props){
     mounted.set(route,surface);
     visited.append(route);
    }
-   const show=()=>{if(alive&&origin===trail())navigate(root?(route?[route]:[]):visit(origin,route));};
-   if(handoff)handoff.stage(show);else show();
+   const next=root?(route?[route]:[]):rememberOrigin&&origin.at(-1)!==route?[...origin,route]:visit(origin,route);
+   const show=()=>{if(alive&&origin===trail()){navigate(next);return next;}};
+   if(handoff)handoff.stage(show);else return show();
   }finally{opening=false;}
  }
  const reach:Reach=async(target,handoff)=>{
