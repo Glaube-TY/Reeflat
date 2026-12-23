@@ -288,7 +288,8 @@ fn broker_account_lifecycle() -> Result<()> {
         let state = "b".repeat(64);
         let uri = if wechat {
             format!(
-                "https://open.weixin.qq.com/connect/qrconnect?appid=wx0123456789abcdef&redirect_uri=https%3A%2F%2Fapi.reeflat.cn%2Fapi%2Freeflat%2Fbrowser%2Fwechat%2Fframe-callback&response_type=code&scope=snsapi_login&state={state}&login_type=jssdk&self_redirect=true#wechat_redirect"
+                "https://open.weixin.qq.com/connect/qrconnect?appid=wx{app_id}&redirect_uri=https%3A%2F%2Fapi.reeflat.cn%2Fapi%2Freeflat%2Fbrowser%2Fwechat%2Fframe-callback&response_type=code&scope=snsapi_login&state={state}&login_type=jssdk&self_redirect=true#wechat_redirect",
+                app_id = "0".repeat(16)
             )
         } else {
             format!("{ORIGIN}/api/reeflat/browser?launch={state}")
