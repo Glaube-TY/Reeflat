@@ -12,7 +12,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, HBRUSH, HDC, ReleaseDC},
+        Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC},
         System::{LibraryLoader::GetModuleHandleW, Ole::OleInitialize},
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
@@ -177,13 +177,6 @@ fn resize_surface(parent: HWND, client: RECT, preparing: bool) {
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
-        }
-        if !preparing && IsWindowVisible(surface).as_bool() {
-            let dc = GetDC(Some(surface));
-            if !dc.is_invalid() {
-                paint_canvas(parent, dc, &client);
-                let _ = ReleaseDC(Some(surface), dc);
-            }
         }
     }
 }
@@ -1600,7 +1593,8 @@ mod navigation_tests {
             GetClientRect(parent, &mut client).unwrap();
             assert_eq!(actual, client);
             use windows::Win32::Graphics::Gdi::{
-                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetPixel, ReleaseDC,
+                SelectObject,
             };
             let screen = GetDC(None);
             let sample = CreateCompatibleDC(Some(screen));

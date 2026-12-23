@@ -31,7 +31,7 @@ Reeflat 是本地优先的个人工作平台。
 ## 许可
 
 Reeflat 采用 [AGPL-3.0-only](LICENSE)。
-[NSH](https://github.com/longbridge/nsh/releases/tag/v0.10.1) 由 Longbridge 提供，采用 [Apache-2.0](LICENSE-NSH)。
+[NSH](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 由 Longbridge 提供，采用 [Apache-2.0](LICENSE-NSH)。
 [图标目录](apps/ui/icons/catalog.json)保留来源及语义名称。
 Lucide 图标遵循[原始许可](apps/ui/icons/LICENSE)。
 接口文档内置 Swagger UI 5.34.1。

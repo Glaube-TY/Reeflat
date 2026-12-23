@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const [entry, output, signingKey] = process.argv.slice(2);
 if (!entry?.endsWith(".tsx") || !output || !signingKey) throw Error("Expected App.tsx, output directory and Ed25519 PEM");
 const scratch = mkdtempSync(join(tmpdir(), "reeflat-"));
-if (!execFileSync("nsh", ["--version"], { encoding: "utf8" }).startsWith("nsh 0.10.1 ")) throw Error("Expected NSH 0.10.1");
+if (!execFileSync("nsh", ["--version"], { encoding: "utf8" }).startsWith("nsh 0.11.0 ")) throw Error("Expected NSH 0.11.0");
 execFileSync("nsh", ["build", resolve(entry), "--release", "-o", scratch], { stdio: "inherit" });
 const native = readFileSync(join(scratch, "bundle.js"), "utf8");
 const result = await build({

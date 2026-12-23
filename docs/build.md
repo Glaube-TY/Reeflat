@@ -2,28 +2,30 @@
 
 ## 工具链
 
-使用 [NSH v0.10.1 官方发布包](https://github.com/longbridge/nsh/releases/tag/v0.10.1)。
-源提交为 `b799cb02bf7b01ffec81b2d2df6b42fee56f9b74`。
+使用 [NSH v0.11.0 官方发布包](https://github.com/longbridge/nsh/releases/tag/v0.11.0)。
+源提交为 `02c8f4fbae450c705340178e1ce34e49a44961c8`。
 解压前核对 SHA-256。
 
 | 发布文件 | SHA-256 |
 | --- | --- |
-| nsh-windows-x86_64.zip | `85f8fd4be215834b92863a0fe882bab6fd4a35873017730331e6d3f253d0b896` |
-| nsh-web.tar.gz | `e116f1238110b28cc9418fbd09a467998222819ac1ed259925b755b9c8b9c79f` |
-| nsh-embed-android.zip | `0ca6a19943dd2a2bbde5deb31962554875a0c6e41e157e8a350dc4931d68b888` |
+| nsh-windows-x86_64.zip | `3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6` |
+| nsh-web.tar.gz | `f40b0face8d8f6cbe5e2f0a1a9aa76c3906d915b2d586dafd8b25ce10572b10d` |
+| nsh-embed-android.zip | `b241c14a66efad45cc1ae0eab13db18245f201ba8e853934e26f4dd0cce7820b` |
 
 将 Windows 和 Web 包解压到同一目录。
+核对 `nsh/bin/nsh.exe` 的 SHA-256。
+`80a705760eea8aec34251ca726e220e38644d10d1994a5b9705598deeb3fede9`。
 把其中的 `nsh/bin` 加入当前终端的 PATH。
-`nsh --version` 应显示 `0.10.1 (b799cb0)`。
+`nsh --version` 应显示 `nsh 0.11.0 (02c8f4f)`。
 Android 使用发行版 `nsh-embed-android/nsh.aar`。
 将其绝对路径赋给 `NSH_AAR`。
 该文件的 SHA-256 为
-`f1a69c0d214d829f7fd82abb95005749d04d8aa16dd5064d316915dba4555e95`。
+`68873adde0b0eadcfe08c9dfd259b27d8cde49da63b905afa200de4355a6abc1`。
 
 | 组件 | 基线 |
 | --- | --- |
 | Rust 和 Cargo | 1.100.1，Windows x64 MSVC，edition 2024 |
-| NSH 桌面库 | 精确锁定 0.10.1，关闭默认功能，启用 js、plot、svg、editor |
+| NSH 桌面库 | 精确锁定 0.11.0，关闭默认功能，启用 js、plot、svg、editor、rich-editor、webp |
 | NSH TSX | CLI 内置打包器，类型检查使用 TypeScript 7.0.2 |
 | Node | 24.18.0 可选，应用运行无需 Node |
 | Android | JDK 17、Gradle 8.14、AGP 8.13.0、NDK 28.2.13676358 |

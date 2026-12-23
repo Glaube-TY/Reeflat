@@ -37,7 +37,7 @@ function ServiceAddress(props:Page){
  <Row first title={t("settings.servicePort")}><Label text={scope.seed.port??"—"}/></Row>
  <Row title={t("settings.dockerServiceAddress")}><Label text={scope.seed.origin??"—"}/></Row>
  <Row title={t("settings.serviceRemoteAddress")}><View style={{width:210,gap:6}}>
- <Field stretch height={controlHeight(scope)} label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} disabled={remote.disabled()} value={address()??remote.value()} set={address.set} submit={save}/>
+ <Field stretch autoCorrect={false} height={controlHeight(scope)} label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} disabled={remote.disabled()} value={address()??remote.value()} set={address.set} submit={save}/>
  {dirty()&&<Button height={controlHeight(scope)} label={scope.locale()==="zh"?"保存":"Save"} disabled={remote.disabled()||!!address()&&!secureAddress(address()!)} press={save}/>}
  </View></Row>
  {remote.feedback()}
@@ -84,12 +84,12 @@ export function Network(props:Page){
  return <>
   <Group title={t("settings.serviceAddress")}>
    <Row first error={portError()} title={t("settings.servicePort")}><View class="flex-row items-center" style={{gap:8,width:port()===null?108:220}}>
-    <Field stretch label={t("settings.servicePort")} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} disabled={api.disabled()} submit={commitPort}/>
+    <Field stretch autoCorrect={false} label={t("settings.servicePort")} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} disabled={api.disabled()} submit={commitPort}/>
     {port()!==null&&<Button label={save()} disabled={api.disabled()} press={commitPort}/>}
    </View></Row>
    {!!origin("remote")&&<Row title={zh()?"局域网地址":"LAN address"} detail={origin("remote")}/>}
    <Row title={t("settings.serviceRemoteAddress")}><View class="flex-row items-center" style={{gap:8,flexShrink:1,width:465}}>
-    <Field stretch label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} bind={node=>addressInput=node} value={address()??remote.value()} set={address.set} error={addressError()} disabled={remote.disabled()} submit={commitAddress}/>
+    <Field stretch autoCorrect={false} label={t("settings.serviceRemoteAddress")} placeholder="https://example.com" limit={512} bind={node=>addressInput=node} value={address()??remote.value()} set={address.set} error={addressError()} disabled={remote.disabled()} submit={commitAddress}/>
     {address()!==null&&<Button label={save()} disabled={remote.disabled()} press={commitAddress}/>}
    </View></Row>{remote.feedback()}
   </Group>

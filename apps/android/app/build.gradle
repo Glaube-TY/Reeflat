@@ -50,8 +50,8 @@ tasks.register("stageWorkbench", Sync) {
     doFirst {
         def digest = java.security.MessageDigest.getInstance("SHA-256")
         file(nshArchive).eachByte(65536) { bytes, count -> digest.update(bytes, 0, count) }
-        if (digest.digest().encodeHex().toString() != "f1a69c0d214d829f7fd82abb95005749d04d8aa16dd5064d316915dba4555e95") {
-            throw new GradleException("Expected NSH 0.10.1 release AAR")
+        if (digest.digest().encodeHex().toString() != "68873adde0b0eadcfe08c9dfd259b27d8cde49da63b905afa200de4355a6abc1") {
+            throw new GradleException("Expected NSH 0.11.0 release AAR")
         }
     }
 }

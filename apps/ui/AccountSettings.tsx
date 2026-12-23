@@ -147,15 +147,15 @@ export function Account(props:Page){
   </>}
   {qr()?<Button label={scan()?(zh()?"重新打开授权页":"Reopen browser"):t("sync.wechat")} disabled={busy()} press={()=>perform(scan()?open:startScan)}/>:<>
    <View style={{gap:8}}><Label text={t(mobile()?"sync.mobileNumber":"sync.email")}/>
-    <Field placeholder="" label={t(mobile()?"sync.mobileNumber":"sync.email")} limit={254} value={recipient()()} set={recipient().set} bind={bind("recipient")} error={problem("recipient")}/>
+    <Field autoCorrect={false} placeholder="" label={t(mobile()?"sync.mobileNumber":"sync.email")} limit={254} value={recipient()()} set={recipient().set} bind={bind("recipient")} error={problem("recipient")}/>
    </View>
    {mode()!=="email"&&<View class="flex-row items-center" style={{gap:8}}>
-    <Field label={t("sync.verificationCode")} limit={6} value={otp()} set={otp.set} bind={bind("otp")} error={problem("otp")}/>
+    <Field autoCorrect={false} label={t("sync.verificationCode")} limit={6} value={otp()} set={otp.set} bind={bind("otp")} error={problem("otp")}/>
     <Button label={retry()?retry()+" s":t("sync.sendCode")} disabled={!!retry()||busy()} press={()=>perform(()=>authenticate(true))}/>
    </View>}
    {!mobile()&&mode()!=="email-login"&&<View style={{gap:6}}>
     <View class="flex-row items-center justify-between"><Label text={t("sync.password")}/>{mode()==="email"&&alternative("recover",t("sync.forgotPassword"))}</View>
-    <Field placeholder="" label={t("sync.password")} secret limit={512} value={password()} set={password.set} bind={bind("password")} error={problem("password")} submit={()=>perform(authenticate)}/>
+    <Field autoCorrect={false} placeholder="" label={t("sync.password")} secret limit={512} value={password()} set={password.set} bind={bind("password")} error={problem("password")} submit={()=>perform(authenticate)}/>
    </View>}
    <Button variant="primary" height={44} disabled={busy()||!offered(mode())||!recipient()().trim()||mode()==="email"&&!password()} label={mode()==="register"?t("sync.createAnAccount"):linking()?(zh()?"绑定":"Link"):mode()==="recover"?t("sync.forgotPassword"):t("sync.signIn")} press={()=>perform(authenticate)}/>
   </>}
@@ -209,7 +209,7 @@ export function Account(props:Page){
     {devices()?.workspaceDevices.map(device=><Row title={device.label||device.platform} detail={[device.platform,localTime(device.lastActiveAt,scope.locale())].filter(Boolean).join(" · ")}>{!device.current&&<Button label={t("account.revokeBinding")} press={()=>confirm(t("account.revokeBinding"),device.label,t("account.revokeBindingConfirm"),"workspace-device.revoke",{deviceId:device.deviceId})}/>}</Row>)}
    </Group>
    {(account()?.redemptionAvailable||!!history()?.redemptions.length)&&<Group title={t("account.redemption")}>
-    {account()?.redemptionAvailable&&<Row first><Field secret limit={64} label={t("sync.redemptionCode")} value={redemption()} set={redemption.set}/><Button label={redeemWait()?redeemWait()+" s":t("sync.redeemCode")} disabled={busy()||!redemption().trim()||!!redeemWait()} press={()=>perform(redeem)}/></Row>}
+    {account()?.redemptionAvailable&&<Row first><Field autoCorrect={false} secret limit={64} label={t("sync.redemptionCode")} value={redemption()} set={redemption.set}/><Button label={redeemWait()?redeemWait()+" s":t("sync.redeemCode")} disabled={busy()||!redemption().trim()||!!redeemWait()} press={()=>perform(redeem)}/></Row>}
     {!!notice()&&<Row title={notice()}/>}
     {history()?.redemptions.map(item=><Row title={t(item.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={localTime(item.redeemedAt,scope.locale())}/>)}
    </Group>}

@@ -199,7 +199,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  const clear=()=>{fields.set({});problem.set("");virtual.set(null);selected.set("");};
  const invalid=(key:string)=>{problem.set(key);refs.get(key)?.focus();};
  const field=(key:string,label:string,secret=false,limit=512)=><Row title={label}>
-  <Field stretch secret={secret} limit={limit} label={label} value={value(key)} set={next=>{fields.set({...fields(),[key]:next});problem.set("");}} bind={node=>refs.set(key,node)}
+  <Field stretch autoCorrect={false} secret={secret} limit={limit} label={label} value={value(key)} set={next=>{fields.set({...fields(),[key]:next});problem.set("");}} bind={node=>refs.set(key,node)}
    error={problem()===key?(key==="serverKey"?(zh()?"请输入 64 位十六进制指纹":"Enter 64 hex digits"):key==="address"?t("sync.checkHubAddressAndFingerprint"):key==="endpoint"?(zh()?"请输入 HTTPS 地址":"Enter an HTTPS address"):t("sync.relayInvalidConfiguration")):""}/>
  </Row>;
  const request=(action:string,params:object={})=>{
