@@ -8,6 +8,7 @@ import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {Button,confirmAction,contextMenu,ring,run,type Item} from "./ShellControls";
 import {presentPicker} from "./PanelPicker";
 import {translate} from "./language";
+import {panelOpenFailure} from "./feedback-copy";
 import {resizePoints,resizeSpring} from "./resize-motion";
 import {geometry,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
 import {allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
@@ -94,7 +95,7 @@ export function Board(props:BoardProps){
     const mounted=await invoke<Surface>("platform.views.open",{key,viewKey,workspaceId,panelId,mount:"desktop",dialogs:true});
     if(!active)await close(mounted.surfaceId);
     else{surfaces.push(mounted);surface=mounted;}
-   }catch(reason){if(active)feedback.show(String(reason),{tone:"error"});}
+   }catch(reason){if(active)feedback.show(panelOpenFailure(props.locale,view.title[props.locale],reason),{tone:"error"});}
   }
   return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
  }
@@ -238,7 +239,7 @@ export function Board(props:BoardProps){
    onContextMenu={event=>{if(drag){end(true);return;}if(props.edit)chosen.set(panel.panelId);contextMenu("panel",event.pagePosition,props.edit?actions():[],menu(),props.locale,origin);}}>
    <View class="flex-1" style={{borderRadius:flush()?0:8,borderWidth:flush()?0:1,borderColor:theme()["panel-border"],backgroundColor:theme()["panel-bg"],boxShadow:flush()?undefined:theme()["panel-shadow"],overflow:"hidden"}}>
     {props.current.preferences.panelHeadersVisible&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
-     <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.moduleKey}</Text>
+     <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.plugin?.name[props.locale]??t("unavailablePanel")}</Text>
     </View>}
     <PluginView initial={panel.surface} assistant={props.assistant} locale={props.locale} components={picker} titlebar={props.top} reach={reach} active={!props.edit} panelHeadersVisible={props.current.preferences.panelHeadersVisible} workspaceMenu={menu}/>
    </View>

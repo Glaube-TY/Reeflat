@@ -121,8 +121,16 @@ impl Safety {
         }
         Ok(())
     }
-    pub(super) fn status(&mut self, h: &Host, op: &str, v: &Value) -> Result<Value> {
-        self.timeout(Instant::now())?;
+    pub(super) fn status(
+        &mut self,
+        h: &Host,
+        op: &str,
+        v: &Value,
+        browser_session: bool,
+    ) -> Result<Value> {
+        if !browser_session || op != "platform.safety.read" {
+            self.timeout(Instant::now())?;
+        }
         match op {
             "platform.safety.read" => require(shape(v, "", ""), INVALID)?,
             "platform.safety.heartbeat" => {

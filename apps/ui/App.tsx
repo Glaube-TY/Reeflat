@@ -9,6 +9,7 @@ import {listThemes} from "./theme-resources";
 import type {ThemePackage} from "./appearance";
 import {MobileWorkbench} from "./MobileWorkbench";
 import {Desktop} from "./Desktop";
+import {createWorkspaceRecovery} from "./WorkspaceRecovery";
 import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
 import {Button,shellTitlebar} from "./ShellControls";
 import {acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
@@ -20,6 +21,7 @@ function StartupScreen() {
   const seed=signal<HostSeed>({safe:true});
   const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
   const shared=signal<Workbench["preferences"]|undefined>(undefined);
+  const recovery=createWorkspaceRecovery();
   let context="",request=0,subscription="",afterSequence=0,checking=false;
   function applyWorkbench(current:Workbench){
     if(!active||!acceptsTheme(context,shared()?.revision??-1,current))return;
@@ -59,7 +61,7 @@ function StartupScreen() {
     store:hostAppearanceStore(seed,async globalThemeKey=>{
       const current=await readWorkbench();
       const preferences={...current.preferences,id:current.preferences.id??await allocate(),globalThemeKey};
-      await transact(current,"preferences",{preferences},await allocate());
+      await transact(current,"preferences",{preferences},await allocate(),recovery);
       await refreshTheme();
     }),
   });
@@ -142,7 +144,7 @@ function StartupScreen() {
         const current=await readWorkbench(),plugins=next.mobile?await readCatalog():await readPlugins();
         context=current.context;
         applyWorkbench(current);
-        if(active)session.set({current,plugins});
+        if(active){session.set({current,plugins});void recovery.refresh(current);}
         if(active&&(next.desktop||next.browser)&&!disconnect)disconnect=retirementChannel(!!next.browser);
         if(active&&(next.desktop||next.android))requestAnimationFrame(()=>void signalReady().catch(()=>{}));
       }
@@ -156,13 +158,13 @@ function StartupScreen() {
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
-    session()?seed().mobile?<MobileWorkbench registerNotice={registerNotice} refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop registerNotice={registerNotice} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
+    session()?seed().mobile?<MobileWorkbench recovery={recovery} registerNotice={registerNotice} refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop recovery={recovery} registerNotice={registerNotice} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
     <View class="flex-1 items-center justify-center" style={{padding:24,gap:16}}>
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>
       {!!state()&&<><Text role="alert" style={{color:tokens().danger}}>{state()}</Text><Button label={language()==="zh"?"重试":"Retry"} variant="primary" press={start}/></>}
     </View></>}
-    <LayerHost/><FeedbackHost locale={language()} titlebar={seed().desktop?34:0}/>
+    <LayerHost titlebar={seed().desktop?34:0}/><FeedbackHost locale={language()} titlebar={seed().desktop?34:0}/>
   </View>;
 }
 mount(StartupScreen);

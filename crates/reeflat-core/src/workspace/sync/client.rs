@@ -78,7 +78,13 @@ pub fn service_origin(address: &str) -> Result<url::Url> {
     let u = url::Url::parse(address).map_err(|_| INVALID)?;
     require(
         address.len() <= 512
-            && u.scheme() == "https"
+            && (u.scheme() == "https"
+                || u.scheme() == "http"
+                    && match u.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_unique_local() || ip.is_loopback(),
+                        _ => false,
+                    })
             && u.host().is_some()
             && u.username().is_empty()
             && u.password().is_none()
@@ -210,6 +216,9 @@ impl HubClient {
             .ok_or(DOWN)?;
         socket.set_write_timeout(Some(timeout))?;
         socket.set_read_timeout(Some(Duration::from_secs(8)))?;
+        if u.scheme() == "http" {
+            return Self::exchange_stream(socket, &u, target, bearer, body);
+        }
         #[expect(deprecated)]
         let provider = Arc::new(crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -226,7 +235,21 @@ impl HubClient {
             ServerName::try_from(host.to_owned()).map_err(|_| INVALID)?,
         )
         .map_err(|_| DOWN)?;
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        Self::exchange_stream(
+            rustls::StreamOwned::new(connection, socket),
+            &u,
+            target,
+            bearer,
+            body,
+        )
+    }
+    fn exchange_stream(
+        mut stream: impl std::io::Read + Write,
+        u: &url::Url,
+        target: &str,
+        bearer: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>)> {
         let object = blob_path(target);
         let maximum = if object { MAX_OBJECT } else { MAX_PULL };
         let method = if object && body.is_some() {
@@ -421,6 +444,11 @@ impl HubClient {
 }
 #[test]
 fn blob_query_and_http_errors() {
+    assert!(service_origin("http://10.1.2.3:8787").is_ok());
+    assert!(service_origin("http://127.0.0.1").is_ok());
+    assert!(service_origin("http://example.org").is_err());
+    assert!(service_origin("http://8.8.8.8").is_err());
+    assert!(service_origin("http://user@10.1.2.3").is_err());
     assert!(!blob_path("/api/sync/blobs/missing"));
     assert!(!blob_path("/api/sync/blobs/bad"));
     assert!(blob_path(&format!("/api/sync/blobs/{}", digest(b"object"))));

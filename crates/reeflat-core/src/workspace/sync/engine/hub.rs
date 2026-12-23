@@ -198,7 +198,13 @@ impl SyncHub {
         s.check_peer(&self.epoch, text(&grant, "deviceId"))?;
         Ok(grant)
     }
-    pub fn handshake(&self, r: &Value, join: bool, tls: bool, ms: i64) -> Result<Value> {
+    pub fn handshake(
+        &self,
+        r: &Value,
+        join: bool,
+        transport_allowed: bool,
+        ms: i64,
+    ) -> Result<Value> {
         let message = signing_bytes(r, &self.server_key(), join)?;
         let device = text(r, "deviceId");
         let nonce = text(r, "nonce");
@@ -210,7 +216,7 @@ impl SyncHub {
                 && (!r.get("platform").is_some_and(|p| p != "") || plugin_key(text(r, "platform"))),
             INVALID,
         )?;
-        require(tls, AUTH)?;
+        require(transport_allowed, AUTH)?;
         let g = self.root.generation();
         require(join || space == g.space_id, DENY)?;
         require(
@@ -640,6 +646,22 @@ fn answer(status: u16, v: Value) -> Result<Response> {
     })
 }
 impl Root {
+    pub fn hosted_server_key(&self) -> Result<String> {
+        let binding = {
+            let state = self.inner.lock().unwrap();
+            state.check()?;
+            state.sync_binding()?
+        };
+        if !binding.is_null() {
+            let key = text(&binding, "serverKey");
+            self.check_hosted_pin(key)?;
+            return Ok(key.to_owned());
+        }
+        self.prepare_sync_identity()?;
+        Ok(server_fingerprint(
+            self.signing_identity()?.verifying_key().as_bytes(),
+        ))
+    }
     pub fn check_hosted_pin(&self, pin: &str) -> Result<()> {
         require(hash_valid(pin), INVALID)?;
         let s = self.inner.lock().unwrap();
@@ -669,10 +691,10 @@ impl SyncHub {
         target: &str,
         authorization: &str,
         body: &[u8],
-        tls: bool,
+        transport_allowed: bool,
         ms: i64,
     ) -> Response {
-        self.route(method, target, authorization, body, tls, ms)
+        self.route(method, target, authorization, body, transport_allowed, ms)
             .unwrap_or_else(|e| {
                 let status = match e {
                     VERSION => 426,
@@ -700,7 +722,7 @@ impl SyncHub {
         target: &str,
         authorization: &str,
         body: &[u8],
-        tls: bool,
+        transport_allowed: bool,
         ms: i64,
     ) -> Result<Response> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -713,7 +735,12 @@ impl SyncHub {
             .collect::<BTreeMap<_, _>>();
         if method == "POST" && matches!(endpoint, "handshake" | "space-join") {
             require(body.len() <= 16384, LIMIT)?;
-            return match self.handshake(&parse(body)?, endpoint == "space-join", tls, ms) {
+            return match self.handshake(
+                &parse(body)?,
+                endpoint == "space-join",
+                transport_allowed,
+                ms,
+            ) {
                 Err(RETIRED) if endpoint == "handshake" => {
                     let s = self.root.inner.lock().unwrap();
                     answer(
@@ -724,7 +751,7 @@ impl SyncHub {
                 welcome => answer(200, welcome?),
             };
         }
-        require(tls, AUTH)?;
+        require(transport_allowed, AUTH)?;
         let token = authorization.strip_prefix("Bearer ").ok_or(AUTH)?;
         let grant = self.grant(token, ms)?;
         match (method, endpoint) {

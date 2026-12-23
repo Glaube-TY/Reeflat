@@ -177,7 +177,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
     };
-    let tls = cfg.origin.starts_with("https://");
+    let transport_allowed = reeflat_core::workspace::sync::service_origin(&cfg.origin).is_ok();
     if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host"))
         || headers.contains_key("origin") && field("origin") != cfg.origin
     {
@@ -348,7 +348,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 uri.path_and_query().unwrap().as_str(),
                 &auth,
                 &raw,
-                tls,
+                transport_allowed,
                 reeflat_contract::now_ms() as i64,
             );
             let body = if let Some(stream) = response.stream {

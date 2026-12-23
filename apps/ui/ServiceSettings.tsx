@@ -1,4 +1,5 @@
 import {View,Text,signal,cleanup,type ViewRef} from "nsh";
+import {postUpdateText} from "./feedback-copy";
 import {controlHeight} from "./AgentControls";
 import {ExternalAgentSettings} from "./ExternalAgentSettings";
 import {Progress} from "nsh/base";
@@ -109,7 +110,10 @@ export function Network(props:Page){
 
 type Reply<T>={ok:boolean;result:T;code?:string};
 type Preferences={state:string;frequency:string;channel:string;skippedVersion:string};
-type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;offer?:{version:string;notes:string};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:{outcome:string;targetVersion:string}};
+type UpdateNotice={outcome:string;targetVersion:string;fromVersion?:string};
+let dismissedUpdateNotice="";
+const noticeIdentity=(notice:UpdateNotice)=>JSON.stringify([notice.fromVersion??"",notice.targetVersion,notice.outcome]);
+type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;offer?:{version:string;notes:string};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:UpdateNotice};
 type Info={version:string;arch:string;system:string;licenses:[string,string][]};
 async function request<T>(channel:string,input:object={}){
  const reply=await native<Reply<T>>(channel,input);
@@ -121,7 +125,7 @@ export function About(props:Page){
  const t=message(scope),zh=()=>scope.locale()==="zh",info=signal<Info|null>(null),update=signal<Update|null>(null),busy=signal(false);
  const desktop=scope.seed.desktop||scope.seed.android;
  const frequencies=["startup","daily","weekly","manual"];
- const result=(value:Update)=>{update.set(value);scope.update(value.phase==="available"||value.phase==="ready");};
+ const result=(value:Update)=>{update.set(value.postUpdate&&noticeIdentity(value.postUpdate)===dismissedUpdateNotice?{...value,postUpdate:undefined}:value);scope.update(value.phase==="available"||value.phase==="ready");};
  const refresh=async()=>result(await request<Update>("update.snapshot"));
  if(desktop){
   void native<Info>("application.info").then(info.set).catch(()=>{});
@@ -134,6 +138,10 @@ export function About(props:Page){
   busy.set(true);
   try{result(await request<Update>("update."+name,input));}
   finally{busy.set(false);}
+ }
+ function dismissNotice(){
+  const current=update();if(!current?.postUpdate)return;
+  dismissedUpdateNotice=noticeIdentity(current.postUpdate);result(current);
  }
  const prefs=()=>update()?.preferences;
  const configure=(patch:Partial<Preferences>)=>{
@@ -160,7 +168,9 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersi
 }
   const summary=await request<{version:string;edition:string;system:string}>("application.diagnostics");
   const edition=summary.edition==="development"?"Development":summary.edition==="portable"?"Portable":"Installed";
-  return [[t("settings.diagnosticPlatform"),scope.seed.android?"Android":"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
+  const report=[[t("settings.diagnosticPlatform"),scope.seed.android?"Android":"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
+  const journal=await request<{text:string}>("update.logs").then(value=>value.text).catch(()=>t("settings.diagnosticsUnavailable"));
+  return journal?report+"\n\n"+t("settings.updateLog")+"\n"+journal:report;
  }
  const heading=(title:string)=><View style={{gap:12,paddingTop:20,borderTopWidth:1,borderColor:theme()["border-soft"]}}><Label bold text={title}/></View>;
  return <View style={{maxWidth:532,width:"100%",alignSelf:"center",gap:12}}>
@@ -168,7 +178,7 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersi
    <Text style={{fontWeight:600,fontSize:20,color:theme().text}}>Reeflat</Text>
   <Label small text={t("settings.aboutDescription")}/></View></View>
   {!!info()&&<View class="flex-row"><Button variant="text" color={theme()["text-secondary"]} label={t("settings.softwareVersion")+" "+info()!.version} press={()=>dialog(scope,"build-info",t("settings.softwareVersion"),420,()=> <Label text={[info()?.version,info()?.system,info()?.arch,update()?.edition].join(" · ")}/>)}/></View>}
-  {!!update()?.postUpdate&&<Label text={update()!.postUpdate!.targetVersion+" · "+update()!.postUpdate!.outcome}/>}
+  {!!update()?.postUpdate&&<View style={{gap:8}}><Label text={postUpdateText(scope.locale(),update()!.postUpdate!)}/><Button variant="text" label={t("settings.dismissBoot")} press={dismissNotice}/></View>}
   {!!prefs()&&<>
    <View class="flex-row flex-wrap" style={{gap:16}}>
    <SettingSelect stacked title={t("settings.updateFrequency")} locale={scope.locale()} selected={frequencies.indexOf(prefs()!.frequency)} options={["Startup","Daily","Weekly","Manual"].map(value=>t("settings.update"+value))} change={index=>configure({frequency:frequencies[index]})} disabled={busy()}/>

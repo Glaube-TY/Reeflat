@@ -11,12 +11,14 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, HBRUSH, HDC, ReleaseDC},
         System::{LibraryLoader::GetModuleHandleW, Ole::OleInitialize},
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -27,54 +29,29 @@ use windows::{
 const APP_CLASS: windows::core::PCWSTR = w!("ReeflatWorkbench");
 const TRAY_EVENT: u32 = WM_APP + 1;
 const DRAG_TITLE: u32 = WM_APP + 36;
+const UPDATE_BACKGROUND: u32 = WM_APP + 37;
+static SYSTEM_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 struct Tray(NOTIFYICONDATAW);
-static CLICK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 const OPEN_REMINDER: u32 = WM_APP + 12;
-pub fn reminder(payload: &serde_json::Value) -> reeflat_core::workspace::Result<String> {
-    use windows::Win32::UI::Shell::{NIF_INFO, NIM_MODIFY};
-    let mut icon = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: HWND(PRIMARY.load(Ordering::Acquire) as *mut _),
-        uID: 1,
-        uFlags: NIF_INFO,
-        ..Default::default()
-    };
-    let title = if payload["showPreview"] == true {
-        payload["title"]["zh"].as_str().unwrap_or("Reeflat")
-    } else {
-        "Reeflat"
-    };
-    for (out, ch) in icon
-        .szInfoTitle
-        .iter_mut()
-        .take(63)
-        .zip(title.encode_utf16())
-    {
-        *out = ch
-    }
-    for (out, ch) in icon.szInfo.iter_mut().zip("有 1 条到期提醒".encode_utf16()) {
-        *out = ch
-    }
-    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) }.as_bool() {
-        return Ok("unavailable".into());
-    }
-    *CLICK.lock().unwrap() = payload["token"].as_str().map(str::to_owned);
-    Ok("accepted".into())
-}
+mod notifications;
+pub(crate) use notifications::reminder;
 
 impl Tray {
-    fn attach(parent: HWND) -> windows::core::Result<Self> {
+    fn attach(parent: HWND, name: &str) -> windows::core::Result<Self> {
         unsafe {
-            let icon = NOTIFYICONDATAW {
+            let mut icon = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: parent,
                 uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: TRAY_EVENT,
-                hIcon: LoadIconW(None, IDI_APPLICATION)?,
+                hIcon: HICON(GetClassLongPtrW(parent, GCLP_HICONSM) as *mut _),
                 ..Default::default()
             };
+            for (slot, unit) in icon.szTip.iter_mut().zip(name.encode_utf16()) {
+                *slot = unit;
+            }
             Shell_NotifyIconW(NIM_ADD, &icon).ok()?;
             Ok(Self(icon))
         }
@@ -94,6 +71,7 @@ const HIDE: u32 = WM_APP + 3;
 const EDIT: u32 = WM_APP + 4;
 const RESIZE: u32 = WM_APP + 5;
 const SETTINGS: u32 = WM_APP + 6;
+const TRAY_MENU: u32 = WM_APP + 7;
 const TASKBAR: u32 = WM_APP + 8;
 const SAFE: u32 = WM_APP + 9;
 const NORMAL: u32 = WM_APP + 10;
@@ -104,11 +82,16 @@ const RETIRE_REPLY: u32 = WM_APP + 16;
 const INSTALL: u32 = WM_APP + 17;
 const INSTALL_RESULT: u32 = WM_APP + 18;
 const RESTORED: u32 = WM_APP + 19;
+const REMEMBER_PLACEMENT: u32 = WM_APP + 20;
+const REFIT_PLACEMENT: u32 = WM_APP + 21;
+mod placement;
+use placement::WindowPlacement;
 mod retirement;
 use retirement::{Destination, Retirement};
 mod settings;
 static EXPLORER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRIMARY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRIMARY_SURFACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn other_workbench() -> bool {
     unsafe {
@@ -130,6 +113,81 @@ fn notify(message: u32) {
     }
 }
 
+fn canvas_color(mode: &str) -> COLORREF {
+    let dark = match mode {
+        "dark" => true,
+        "light" => false,
+        _ => crate::supervisor::system_dark(),
+    };
+    COLORREF(if dark { 0x171311 } else { 0xf5f3f2 })
+}
+
+fn update_background(parent: HWND, mode: &str) {
+    SYSTEM_BACKGROUND.store(mode == "system", Ordering::Release);
+    unsafe {
+        let brush = CreateSolidBrush(canvas_color(mode));
+        if !brush.is_invalid() {
+            let previous = SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, brush.0 as isize);
+            if previous != 0 {
+                let _ = DeleteObject(HBRUSH(previous as *mut _).into());
+            }
+        }
+    }
+}
+
+fn paint_canvas(parent: HWND, dc: HDC, area: &RECT) -> i32 {
+    unsafe {
+        let brush = HBRUSH(GetClassLongPtrW(parent, GCLP_HBRBACKGROUND) as *mut _);
+        if brush.is_invalid() {
+            return 0;
+        }
+        FillRect(dc, area, brush)
+    }
+}
+
+fn fit_surface(parent: HWND) {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(parent, &mut client) }.is_ok() {
+        resize_surface(parent, client, false);
+    }
+}
+
+fn resize_surface(parent: HWND, client: RECT, preparing: bool) {
+    let surface = HWND(PRIMARY_SURFACE.load(Ordering::Acquire) as *mut _);
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    if surface.0.is_null() || width < 1 || height < 1 {
+        return;
+    }
+    unsafe {
+        let mut view = RECT::default();
+        if GetParent(surface).ok() != Some(parent) || GetClientRect(surface, &mut view).is_err() {
+            return;
+        }
+        if preparing && (width < view.right || height < view.bottom) {
+            return;
+        }
+        if width != view.right || height != view.bottom {
+            let _ = SetWindowPos(
+                surface,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+        }
+        if !preparing && IsWindowVisible(surface).as_bool() {
+            let dc = GetDC(Some(surface));
+            if !dc.is_invalid() {
+                paint_canvas(parent, dc, &client);
+                let _ = ReleaseDC(Some(surface), dc);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn window(
     parent: HWND,
     message: u32,
@@ -140,7 +198,70 @@ unsafe extern "system" fn window(
     unsafe {
         match message {
             WM_CLOSE if main => notify(EXIT),
+            WM_ACTIVATE if main && (wparam.0 & 0xffff) != WA_INACTIVE as usize => {
+                placement::resume_background_maximize(parent);
+                return DefWindowProcW(parent, message, wparam, lparam);
+            }
+            UPDATE_BACKGROUND if main => {
+                update_background(
+                    parent,
+                    match wparam.0 {
+                        1 => "light",
+                        2 => "dark",
+                        _ => "system",
+                    },
+                );
+            }
+            WM_ERASEBKGND if wparam.0 != 0 => {
+                let mut area = RECT::default();
+                if GetClientRect(parent, &mut area).is_ok()
+                    && paint_canvas(parent, HDC(wparam.0 as *mut _), &area) != 0
+                {
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(parent, message, wparam, lparam);
+            }
+            WM_WINDOWPOSCHANGING if main && lparam.0 != 0 => {
+                let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                if !position.flags.contains(SWP_NOSIZE) {
+                    position.flags |= SWP_NOCOPYBITS;
+                }
+                return DefWindowProcW(parent, message, wparam, lparam);
+            }
+            WM_GETMINMAXINFO if lparam.0 != 0 => {
+                let result = DefWindowProcW(parent, message, wparam, lparam);
+                placement::track_limits(parent, &mut *(lparam.0 as *mut MINMAXINFO));
+                return result;
+            }
+            WM_NCCALCSIZE if lparam.0 != 0 => {
+                if !IsZoomed(parent).as_bool() {
+                    let bounds = lparam.0 as *mut RECT;
+                    let top = (*bounds).top;
+                    DefWindowProcW(parent, message, wparam, lparam);
+                    (*bounds).top = top;
+                }
+                if main && wparam.0 != 0 && !IsIconic(parent).as_bool() {
+                    resize_surface(parent, *(lparam.0 as *const RECT), true);
+                }
+                return LRESULT(0);
+            }
+            WM_NCHITTEST if !IsZoomed(parent).as_bool() => {
+                let hit = DefWindowProcW(parent, message, wparam, lparam);
+                let mut bounds = RECT::default();
+                if hit.0 == HTCLIENT as isize && GetWindowRect(parent, &mut bounds).is_ok() {
+                    let dpi = GetDpiForWindow(parent);
+                    let border = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let y = (lparam.0 >> 16) as i16 as i32;
+                    if (bounds.top..bounds.top + border).contains(&y) {
+                        return LRESULT(HTTOP as isize);
+                    }
+                }
+                return hit;
+            }
+            WM_MOVE if main && IsZoomed(parent).as_bool() => notify(REFIT_PLACEMENT),
             WM_SIZE if main && wparam.0 == SIZE_RESTORED as usize => {
+                fit_surface(parent);
                 notify(RESTORED);
                 notify(RESIZE);
             }
@@ -158,15 +279,24 @@ unsafe extern "system" fn window(
                     );
                 }
             }
-            TRAY_EVENT if lparam.0 as u32 == windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
-                notify(OPEN_REMINDER)
+            WM_COPYDATA if main => {
+                if notifications::queue(lparam) {
+                    notify(OPEN_REMINDER);
+                    return LRESULT(1);
+                }
+                return LRESULT(0);
             }
             TRAY_EVENT if lparam.0 as u32 == WM_LBUTTONUP => notify(SHOW),
-            TRAY_EVENT if lparam.0 as u32 == WM_RBUTTONUP => {
-                let _ = tray_menu(parent);
-            }
+            TRAY_EVENT if lparam.0 as u32 == WM_RBUTTONUP => notify(TRAY_MENU),
             WM_SIZE if main && wparam.0 == SIZE_MINIMIZED as usize => notify(HIDE),
-            WM_SIZE if main => notify(RESIZE),
+            WM_SIZE if main => {
+                fit_surface(parent);
+                notify(RESIZE);
+            }
+            WM_EXITSIZEMOVE if main => {
+                fit_surface(parent);
+                notify(REMEMBER_PLACEMENT);
+            }
             WM_DPICHANGED if main && lparam.0 != 0 => {
                 let rect = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -178,9 +308,17 @@ unsafe extern "system" fn window(
                     rect.bottom - rect.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                fit_surface(parent);
+                notify(REFIT_PLACEMENT);
                 notify(RESIZE);
             }
-            WM_DISPLAYCHANGE if main => notify(RESIZE),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED if main => {
+                if SYSTEM_BACKGROUND.load(Ordering::Acquire) {
+                    update_background(parent, "system");
+                }
+                notify(REFIT_PLACEMENT);
+                return DefWindowProcW(parent, message, wparam, lparam);
+            }
             WM_DESTROY if main => PostQuitMessage(0),
             value if main && value == EXPLORER.load(Ordering::Acquire) => notify(TASKBAR),
             _ => return DefWindowProcW(parent, message, wparam, lparam),
@@ -220,17 +358,34 @@ pub(crate) fn choose_directory() -> windows::core::Result<Option<PathBuf>> {
 fn create_workbench() -> windows::core::Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW {
+        let load_icon = |width, height| {
+            LoadImageW(
+                Some(instance),
+                windows::core::PCWSTR(std::ptr::without_provenance(101)),
+                IMAGE_ICON,
+                GetSystemMetrics(width),
+                GetSystemMetrics(height),
+                LR_SHARED,
+            )
+            .map(|image| HICON(image.0))
+        };
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            hIcon: load_icon(SM_CXICON, SM_CYICON)?,
+            hIconSm: load_icon(SM_CXSMICON, SM_CYSMICON)?,
+            hbrBackground: CreateSolidBrush(canvas_color("system")),
             lpfnWndProc: Some(window),
             hInstance: instance,
             lpszClassName: APP_CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
-        if RegisterClassW(&class) == 0 {
-            return Err(windows::core::Error::from_thread());
+        if RegisterClassExW(&class) == 0 {
+            let error = windows::core::Error::from_thread();
+            let _ = DeleteObject(class.hbrBackground.into());
+            return Err(error);
         }
-        CreateWindowExW(
+        let parent = CreateWindowExW(
             Default::default(),
             APP_CLASS,
             w!("Reeflat"),
@@ -248,7 +403,16 @@ fn create_workbench() -> windows::core::Result<HWND> {
             None,
             Some(instance),
             None,
-        )
+        )?;
+        for (kind, icon) in [(ICON_BIG, class.hIcon), (ICON_SMALL, class.hIconSm)] {
+            SendMessageW(
+                parent,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+        Ok(parent)
     }
 }
 
@@ -263,6 +427,12 @@ use windows::{Win32::UI::HiDpi::*, core::HSTRING};
 struct Surface(Rc<AppView>);
 impl Drop for Surface {
     fn drop(&mut self) {
+        let _ = PRIMARY_SURFACE.compare_exchange(
+            self.0.hwnd().0 as usize,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.0.stop();
         unsafe {
             if IsWindow(Some(self.0.hwnd())).as_bool() {
@@ -325,6 +495,7 @@ struct Window {
     edition: &'static str,
     logs: PathBuf,
     parent: HWND,
+    placement: WindowPlacement,
     view: Option<Surface>,
     requests: SyncSender<HostCall>,
     navigation: SyncSender<HostCall>,
@@ -336,21 +507,20 @@ struct Window {
     directory: PathBuf,
 }
 impl Window {
-    fn resize(&self) {
-        let Some(view) = &self.view else { return };
-        let mut rect = RECT::default();
-        unsafe {
-            if GetClientRect(self.parent, &mut rect).is_ok() {
-                let _ = MoveWindow(view.0.hwnd(), 0, 0, rect.right, rect.bottom.max(1), true);
-            }
-        }
-    }
     fn restore(&mut self, action: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.show_workbench(action, true)
+    }
+
+    fn show_workbench(
+        &mut self,
+        action: &str,
+        activate: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.view.is_none() {
             let assets = std::env::current_exe()?
                 .parent()
                 .ok_or("Executable directory")?
-                .join("assets");
+                .join(option_env!("REEFLAT_DESKTOP_ASSET_DIRECTORY").unwrap_or("assets"));
             let view = AppView::new(
                 Some(self.parent),
                 AppOptions {
@@ -453,16 +623,32 @@ impl Window {
                     "../../ui/dist/native/capabilities.json"
                 )))?;
             view.load(bundle.into());
+            PRIMARY_SURFACE.store(view.hwnd().0 as usize, Ordering::Release);
             self.view = Some(Surface(view));
-            self.resize();
+            fit_surface(self.parent);
         }
         unsafe {
             let surface = self.view.as_ref().unwrap().0.hwnd();
-            let _ = ShowWindow(self.parent, SW_RESTORE);
-            let _ = SetForegroundWindow(self.parent);
-            let _ = ShowWindow(surface, SW_SHOW);
-            if GetForegroundWindow() == self.parent && GetFocus() == self.parent {
-                let _ = SetFocus(Some(surface));
+            if activate {
+                self.placement.show(self.parent);
+                fit_surface(self.parent);
+                let _ = SetForegroundWindow(self.parent);
+                let _ = ShowWindow(surface, SW_SHOW);
+                if GetForegroundWindow() == self.parent && GetFocus() == self.parent {
+                    let _ = SetFocus(Some(surface));
+                }
+            } else {
+                self.placement.show_in_background(self.parent)?;
+                fit_surface(self.parent);
+                SetWindowPos(
+                    surface,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )?;
             }
         }
         Ok(())
@@ -494,7 +680,20 @@ fn answer_appearance(path: &std::path::Path, call: HostCall) {
             },
         );
     match result {
-        Ok(value) => call.resolve(value.into()),
+        Ok(value) => {
+            if preference.0 == "reeflat.appearanceMode" {
+                let mode = match value.as_str() {
+                    "light" => 1,
+                    "dark" => 2,
+                    _ => 0,
+                };
+                unsafe {
+                    let parent = HWND(PRIMARY.load(Ordering::Acquire) as *mut _);
+                    let _ = PostMessageW(Some(parent), UPDATE_BACKGROUND, WPARAM(mode), LPARAM(0));
+                }
+            }
+            call.resolve(value.into());
+        }
         Err(error) => call.reject(error.0),
     }
 }
@@ -526,17 +725,29 @@ fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
     }
 }
 
-fn tray_menu(parent: HWND) -> windows::core::Result<()> {
+fn tray_labels(language: &str) -> [&'static str; 4] {
+    if language == "zh" || language == "system" && crate::supervisor::system_language() == "zh" {
+        [
+            "恢复 Reeflat",
+            "编辑工作台界面",
+            "工作台设置",
+            "退出 Reeflat",
+        ]
+    } else {
+        [
+            "Restore Reeflat",
+            "Edit workbench",
+            "Workbench settings",
+            "Quit Reeflat",
+        ]
+    }
+}
+fn tray_menu(parent: HWND, language: &str) -> windows::core::Result<()> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let result = (|| {
-            for (id, label) in [
-                (1, w!("恢复 Reeflat")),
-                (2, w!("编辑工作台界面")),
-                (3, w!("工作台设置")),
-                (4, w!("退出 Reeflat")),
-            ] {
-                AppendMenuW(menu, MF_STRING, id, label)?
+            for (index, label) in tray_labels(language).into_iter().enumerate() {
+                AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(label))?
             }
             let mut point = windows::Win32::Foundation::POINT::default();
             GetCursorPos(&mut point)?;
@@ -598,13 +809,7 @@ fn window_control(parent: usize, call: HostCall) {
         {
             return call.reject("capability_unavailable");
         }
-        let mut rect = RECT::default();
-        let fullscreen = !maximized
-            && GetWindowRect(hwnd, &mut rect).is_ok()
-            && rect.left == 0
-            && rect.top == 0
-            && rect.right == GetSystemMetrics(SM_CXSCREEN)
-            && rect.bottom == GetSystemMetrics(SM_CYSCREEN);
+        let fullscreen = placement::fullscreen(hwnd);
         call.resolve(serde_json::json!({"maximized":maximized,"fullscreen":fullscreen,"focused":GetForegroundWindow()==hwnd}).to_string().into());
     }
 }
@@ -654,6 +859,7 @@ fn pick_space(
     set_ui_sets(vec![nsh_base::registry()]);
     let parent = create_workbench()?;
     PRIMARY.store(parent.0 as usize, Ordering::Release);
+    update_background(parent, first["mode"].as_str().unwrap_or("system"));
     let exe = std::env::current_exe()?;
     let view = Surface(AppView::new(
         Some(parent),
@@ -691,6 +897,7 @@ fn pick_space(
     let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
         .with_capabilities_json(Some(include_str!("../../ui/dist/native/capabilities.json")))?;
     view.0.load(bundle.into());
+    PRIMARY_SURFACE.store(view.0.hwnd().0 as usize, Ordering::Release);
     unsafe {
         let _ = ShowWindow(parent, SW_SHOW);
         let _ = ShowWindow(view.0.hwnd(), SW_SHOW);
@@ -698,9 +905,7 @@ fn pick_space(
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if message.hwnd == parent && message.message == RESIZE {
-                let mut rect = RECT::default();
-                GetClientRect(parent, &mut rect)?;
-                MoveWindow(view.0.hwnd(), 0, 0, rect.right, rect.bottom.max(1), true)?;
+                fit_surface(parent);
                 continue;
             }
             if message.hwnd == parent && message.message == EXIT {
@@ -782,9 +987,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "Reeflat"
     });
+    let notification_identity = notifications::Identity::for_executable(&exe);
     let mut arguments = std::env::args_os().skip(1);
     let mut explicit = None;
     let mut choose = false;
+    let mut click = None;
     while let Some(arg) = arguments.next() {
         if arg == "--workspace" {
             explicit = arguments.next().map(PathBuf::from)
@@ -792,6 +999,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if arg == "--choose-workspace" {
             choose = true
         }
+        if arg == "--notification-server" {
+            if let Some(identity) = &notification_identity {
+                notifications::serve(&exe, &profile, identity)?;
+            }
+            return Ok(());
+        }
+        if arg == "--notification-token" {
+            let Some(token) = arguments.next().and_then(|value| value.into_string().ok()) else {
+                return Ok(());
+            };
+            click = Some(token);
+        }
+    }
+    if let Some(token) = &click {
+        let Some(directory) = notifications::workspace(&profile, token) else {
+            return Ok(());
+        };
+        explicit = Some(directory);
+        choose = false;
     }
     if choose
         || explicit.is_none()
@@ -840,7 +1066,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all(&profile)?;
     let safe = std::env::args_os().any(|a| a == "--safe-mode");
-    if crate::supervisor::dispatch(&directory, &profile, safe)? {
+    if crate::supervisor::dispatch(&directory, &profile, safe, click.as_deref())? {
         return Ok(());
     }
     crate::supervisor::report("index");
@@ -870,7 +1096,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut after = None;
                     while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
                         if !GetPropW(parent, &identity).is_invalid() {
-                            PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
+                            if let Some(token) = &click {
+                                if !notifications::forward(parent, token) {
+                                    return Err("notification activation busy".into());
+                                }
+                            } else {
+                                PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
+                            }
                             println!("activation forwarded");
                             return Ok(());
                         }
@@ -915,6 +1147,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform: Some(platform),
         force_safe: safe,
     };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?;
+    }
+    if let Some(identity) = &notification_identity {
+        notifications::enable(identity, &exe, &profile);
+    }
     let host = Host::with_account(
         root,
         options,
@@ -922,10 +1161,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::new(AccountHttp::default())),
     )
     .map_err(|e| e.0)?;
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        OleInitialize(None)?;
-    }
     let commands = crate::supervisor::commands();
     if !crate::supervisor::await_startup(&host, &commands)? {
         crate::system::cancel_interaction();
@@ -947,7 +1182,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ordering::Release,
         );
     }
-    let mut tray = Tray::attach(parent).ok();
+    let tray_name = notification_identity
+        .as_ref()
+        .map_or("Reeflat", |identity| identity.name);
+    let mut tray = Tray::attach(parent, tray_name).ok();
     let (sender, requests) = sync_channel::<HostCall>(8);
     let (navigation, focus) = sync_channel::<HostCall>(0);
     let scan = Arc::new(std::sync::Mutex::new(None));
@@ -994,6 +1232,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut appearance = host
         .appearance_seed()
         .unwrap_or_else(|_| serde_json::json!({"safe":true}));
+    update_background(parent, appearance["mode"].as_str().unwrap_or("system"));
     appearance["systemLanguage"] = serde_json::json!(crate::supervisor::system_language());
     appearance["desktop"] = true.into();
     appearance["spacePath"] = serde_json::json!(directory);
@@ -1016,12 +1255,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         edition,
         logs: updates.clone(),
         parent,
+        placement: WindowPlacement::prepare(parent, &profile),
         view: None,
         requests: sender,
         navigation,
         directory: profile.join("view").join(&generation.space_id),
     };
-    window.restore("restore")?;
+    let initial = click
+        .as_deref()
+        .and_then(|token| notifications::route(&host, token));
+    let activate = activate_on_startup(
+        initial.is_some(),
+        std::env::args_os().any(|arg| arg == "--background"),
+    );
+    window.show_workbench(initial.as_deref().unwrap_or("restore"), activate)?;
     boot.finish(
         &updates,
         reeflat_contract::APP_VERSION,
@@ -1091,6 +1338,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     continue;
                 }
+                if action == OPEN_REMINDER
+                    && !notifications::matches_workspace(&profile, &directory)
+                {
+                    notifications::next_click();
+                    continue;
+                }
                 if matches!(
                     action,
                     RETIRE_REPLY
@@ -1147,23 +1400,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match action {
                     EXIT => break None,
                     RESIZE => {
-                        window.resize();
+                        if window.placement.observe(parent) {
+                            window.placement.save(&profile);
+                        }
+                        continue;
+                    }
+                    REMEMBER_PLACEMENT => {
+                        window.placement.observe(parent);
+                        window.placement.save(&profile);
+                        continue;
+                    }
+                    REFIT_PLACEMENT => {
+                        window.placement.refit(parent);
+                        window.placement.observe(parent);
+                        window.placement.save(&profile);
                         continue;
                     }
                     OPEN_REMINDER => {
-                        if let Some(token) = CLICK.lock().unwrap().take() {
-                            let response = reeflat_sync::public::call(
-                                &host.api(),
-                                &Context::default(),
-                                "platform.notifications.open",
-                                &serde_json::json!({"token":token}),
-                            );
-                            if response["ok"] == true {
-                                window.view = None;
-                                host.suspend_views();
-                                window.restore(&response["result"].to_string())?;
-                                continue;
-                            }
+                        if let Some(route) = notifications::next_click()
+                            .and_then(|token| notifications::route(&host, &token))
+                        {
+                            window.view = None;
+                            host.suspend_views();
+                            window.restore(&route)?;
+                            continue;
                         }
                         window.resume(String::new());
                         continue;
@@ -1193,9 +1453,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         host.suspend_views();
                         continue;
                     }
+                    TRAY_MENU => {
+                        let language = reeflat_core::workspace::ApplicationSettings::open(&profile)
+                            .and_then(|settings| settings.language(None))
+                            .unwrap_or_else(|_| "system".into());
+                        let _ = tray_menu(parent, &language);
+                        continue;
+                    }
                     TASKBAR => {
                         drop(tray.take());
-                        tray = Tray::attach(parent).ok();
+                        tray = Tray::attach(parent, tray_name).ok();
                         if tray.is_none() {
                             window.restore("restore")?
                         }
@@ -1216,6 +1483,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     crate::supervisor::report("saving");
+    window.placement.observe(parent);
+    window.placement.save(&profile);
     drop(tray);
     drop(window);
     http.shutdown();
@@ -1243,8 +1512,144 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn activate_on_startup(has_requested_notification: bool, background: bool) -> bool {
+    has_requested_notification || !background
+}
+
 #[cfg(test)]
 mod navigation_tests {
+    #[test]
+    fn workbench_frame_and_icons() {
+        use super::*;
+        unsafe {
+            let parent = create_workbench().unwrap();
+            let mut bounds = RECT::default();
+            GetWindowRect(parent, &mut bounds).unwrap();
+            let mut limits = MINMAXINFO::default();
+            SendMessageW(
+                parent,
+                WM_GETMINMAXINFO,
+                None,
+                Some(LPARAM(std::ptr::from_mut(&mut limits) as isize)),
+            );
+            let dpi = GetDpiForWindow(parent).max(96);
+            assert_eq!(limits.ptMinTrackSize.x, (760 * dpi).div_ceil(96) as i32);
+            assert_eq!(limits.ptMinTrackSize.y, (540 * dpi).div_ceil(96) as i32);
+            assert_ne!(GetClassLongPtrW(parent, GCLP_HBRBACKGROUND), 0);
+            let mut origin = windows::Win32::Foundation::POINT::default();
+            assert!(windows::Win32::Graphics::Gdi::ClientToScreen(parent, &mut origin).as_bool());
+            assert_eq!(origin.y, bounds.top);
+            let point = |y: i32| {
+                let x = (bounds.left + bounds.right) / 2;
+                LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize)
+            };
+            let hit = |y| SendMessageW(parent, WM_NCHITTEST, None, Some(point(y))).0;
+            assert_eq!(hit(bounds.top + 1), HTTOP as isize);
+            assert_eq!(hit(bounds.top + 48), HTCLIENT as isize);
+            for (kind, index) in [(ICON_BIG, GCLP_HICON), (ICON_SMALL, GCLP_HICONSM)] {
+                let class_icon = GetClassLongPtrW(parent, index);
+                let instance_icon =
+                    SendMessageW(parent, WM_GETICON, Some(WPARAM(kind as usize)), None);
+                assert_ne!(class_icon, 0);
+                assert_eq!(instance_icon.0 as usize, class_icon);
+            }
+            let child = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                WS_CHILD,
+                0,
+                0,
+                900,
+                700,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            PRIMARY.store(parent.0 as usize, Ordering::Release);
+            PRIMARY_SURFACE.store(child.0 as usize, Ordering::Release);
+            let propose = |width, height| {
+                let mut proposal = NCCALCSIZE_PARAMS::default();
+                proposal.rgrc[0] = RECT {
+                    left: 100,
+                    top: 100,
+                    right: 100 + width,
+                    bottom: 100 + height,
+                };
+                let mut position = WINDOWPOS::default();
+                proposal.lppos = &mut position;
+                SendMessageW(
+                    parent,
+                    WM_NCCALCSIZE,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(std::ptr::from_mut(&mut proposal) as isize)),
+                );
+                let mut client = RECT::default();
+                GetClientRect(child, &mut client).unwrap();
+                (client.right, client.bottom)
+            };
+            let grown = propose(1200, 840);
+            assert!(grown.0 > 1100 && grown.1 > 800);
+            assert_eq!(propose(800, 600), grown);
+            fit_surface(parent);
+            let mut actual = RECT::default();
+            let mut client = RECT::default();
+            GetClientRect(child, &mut actual).unwrap();
+            GetClientRect(parent, &mut client).unwrap();
+            assert_eq!(actual, client);
+            use windows::Win32::Graphics::Gdi::{
+                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+            };
+            let screen = GetDC(None);
+            let sample = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 2, 2);
+            let original = SelectObject(sample, bitmap.into());
+            for mode in ["dark", "light"] {
+                update_background(parent, mode);
+                assert_ne!(paint_canvas(parent, sample, &client), 0);
+                assert_eq!(GetPixel(sample, 1, 1), canvas_color(mode));
+            }
+            let _ = SelectObject(sample, original);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(sample);
+            let _ = ReleaseDC(None, screen);
+            PRIMARY_SURFACE.store(0, Ordering::Release);
+            PRIMARY.store(0, Ordering::Release);
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn localized_tray_commands_keep_the_same_order() {
+        assert_eq!(
+            super::tray_labels("en"),
+            [
+                "Restore Reeflat",
+                "Edit workbench",
+                "Workbench settings",
+                "Quit Reeflat"
+            ]
+        );
+        assert_eq!(
+            super::tray_labels("zh"),
+            [
+                "恢复 Reeflat",
+                "编辑工作台界面",
+                "工作台设置",
+                "退出 Reeflat"
+            ]
+        );
+    }
+    #[test]
+    fn only_an_explicit_background_open_without_a_notification_defers_focus() {
+        assert!(!super::activate_on_startup(false, true));
+        assert!(super::activate_on_startup(false, false));
+        assert!(super::activate_on_startup(true, true));
+        assert!(super::activate_on_startup(true, false));
+    }
+
     use super::*;
 
     #[test]

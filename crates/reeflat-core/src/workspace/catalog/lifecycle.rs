@@ -423,35 +423,38 @@ impl Host {
             self.root
                 .declare_records(p.key(), &encode(&p.manifest["storage"])?)?
         }
-        if !builtin {
-            self.safety.lock().unwrap().mark(Some(&p))?
-        }
-        let service = p.service(builtin);
-        if !builtin {
-            self.safety.lock().unwrap().mark(None)?
-        }
-        let service = service?.filter(|_| {
-            !(builtin
-                && p.key() == "assistant"
-                && p.operations.is_empty()
-                && matches!(array(&p.manifest, "views"), [view] if view["key"] == "main")
-                && p.manifest["storage"].is_null()
-                && p.manifest["calendarSource"].is_null()
-                && [
-                    "operations",
-                    "collections",
-                    "providedApis",
-                    "apiDependencies",
-                    "configuration",
-                    "intervals",
-                    "entitySources",
-                    "entitySourceIntents",
-                    "notificationSources",
-                    "searchSources",
-                ]
-                .iter()
-                .all(|key| array(&p.manifest, key).is_empty()))
-        });
+        let native_assistant = builtin
+            && p.key() == "assistant"
+            && p.operations.is_empty()
+            && matches!(array(&p.manifest, "views"), [view] if view["key"] == "main")
+            && p.manifest["storage"].is_null()
+            && p.manifest["calendarSource"].is_null()
+            && [
+                "operations",
+                "collections",
+                "providedApis",
+                "apiDependencies",
+                "configuration",
+                "intervals",
+                "entitySources",
+                "entitySourceIntents",
+                "notificationSources",
+                "searchSources",
+            ]
+            .iter()
+            .all(|key| array(&p.manifest, key).is_empty());
+        let service = if native_assistant {
+            None
+        } else {
+            if !builtin {
+                self.safety.lock().unwrap().mark(Some(&p))?
+            }
+            let service = p.service(builtin);
+            if !builtin {
+                self.safety.lock().unwrap().mark(None)?
+            }
+            service?
+        };
         let b = Arc::new(Binding {
             owner: Arc::downgrade(self),
             package: p,
@@ -880,7 +883,7 @@ impl Host {
         self.refresh();
         Ok(if rescue { json!({"ok":true}) } else { record })
     }
-    pub(super) fn manage(self: &Arc<Self>, _: &Context, op: &str, v: &Value) -> Result<Value> {
+    pub(super) fn manage(self: &Arc<Self>, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
         let _guard = self.mutation.lock().unwrap();
         match op {
             "platform.plugins.list" => self.list(v),
@@ -946,7 +949,10 @@ impl Host {
                 Ok(json!({"ok":true}))
             }
             op if op.starts_with("platform.safety.") => {
-                self.safety.lock().unwrap().status(self, op, v)
+                self.safety
+                    .lock()
+                    .unwrap()
+                    .status(self, op, v, ctx.browser_session)
             }
             _ => Err(UNAVAILABLE),
         }

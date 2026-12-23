@@ -42,7 +42,7 @@ export function retirementChannel(web:boolean){
   try{
    for(const session of [...live.values()]){
     if(!active||pending!==requestId)return;
-    if(!await session.leave()){allowed=false;break;}
+    if(!await session.prepareWindowClose()){allowed=false;break;}
    }
   }catch{allowed=false;}
   if(active&&pending===requestId){
@@ -95,6 +95,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  const protections=new Set<Retire>();
  let dialogResult:{requestId:string;done:(confirmed:boolean)=>void}|undefined;
  let refreshSummary:(()=>Promise<boolean>)|undefined;
+ let dialogClose:{requestId:string;save:Retire}|undefined;
  let submitting="",answered="",showTarget:(()=>void)|undefined;
  let active=true,surface=initial,refreshing=false,dirty=false,claimed="",retire:Retire|undefined,deliver:Deliver|undefined;
  async function request<T>(action:string,fields:object={}){
@@ -162,9 +163,11 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    if(next.navigation)await navigate(next.navigation);
    const head=next.dialogRequestId;
    if(active&&head)showDialog(next,locale,undefined,titlebar,{
+    prepareClose(save){dialogClose={requestId:head,save};},
     submitting(){if(active&&sameSurface(next,surface)&&surface.dialogRequestId===head){submitting=head;void refresh().catch(()=>{});}},
     closed(ok,confirmed){
      if(!active||!sameSurface(next,surface)||surface.dialogRequestId!==head)return;
+     dialogClose=undefined;
      submitting="";
      const reveal=showTarget;showTarget=undefined;
      if(ok)reveal?.();
@@ -206,7 +209,13 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   for(const protect of [...protections])if(!await protect())return false;
   return !retire||await retire();
  }
- const session={surface:()=>surface,refresh,operation,menu,reach,leave,
+ async function prepareWindowClose():Promise<boolean>{
+  const requestId=surface.dialogRequestId;
+  if(!requestId)return leave();
+  if(submitting||dialogClose?.requestId!==requestId||!await dialogClose.save())return false;
+  return active&&surface.dialogRequestId===requestId&&!submitting&&await canRetire();
+ }
+ const session={surface:()=>surface,refresh,operation,menu,reach,leave,prepareWindowClose,
   afterDialog(requestId:string,done:(confirmed:boolean)=>void){dialogResult={requestId,done};},
   protect(guard:Retire){protections.add(guard);return ()=>{protections.delete(guard);};},
   summary(reload:()=>Promise<boolean>){refreshSummary=reload;return ()=>{if(refreshSummary===reload)refreshSummary=undefined;};},

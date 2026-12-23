@@ -1,6 +1,7 @@
 import {Image,Text,View,Scroll,signal,cleanup,effect,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
+import {actionFailureText} from "./feedback-copy";
 import {layers,presentLayer} from "./LayerHost";
 import {instantFeedback,notificationCenter,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
 
@@ -22,20 +23,20 @@ export function FeedbackHost(props:{locale:Language;titlebar?:number}){
  return <View class="absolute" style={{pointerEvents:"box-none",top:(props.titlebar??0)+16,right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),windowSize().width-32)}}>
  {visible().map(entry=><View class="flex-row items-center" onMouseEnter={()=>feedback.pause(entry.id,"hover",true)} onMouseLeave={()=>feedback.pause(entry.id,"hover",false)}
   style={{boxShadow:tokens()["toast-shadow"],backgroundColor:entry.tone==="error"?tokens()["danger-soft"]:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),paddingVertical:12,paddingHorizontal:16,gap:12}}>
-  <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.text}</Text>
+  <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.tone==="error"?actionFailureText(props.locale,entry.text):entry.text}</Text>
   {entry.action&&<View role="button" focusable accessibilityLabel={entry.action.label} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>{feedback.close(entry.id);entry.action?.run();}}><Text style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.action.label}</Text></View>}
   <View class="items-center justify-center" style={{width:32,height:32,borderRadius:6}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} role="button" focusable accessibilityLabel={translate(props.locale,"ui.dismiss")} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>feedback.close(entry.id)}>
    <Image src={semanticIcons()["reeflat-close"]} style={{width:16,height:16,tintColor:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}/>
   </View>
  </View>)}</View>;
 }
-export async function presentNotificationCenter(options:{locale:Language;trigger:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
+export async function presentNotificationCenter(options:{locale:Language;trigger?:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
  const key="notification-center";
  if(layers.top()?.key===key){await layers.dismiss("programmatic");return;}
- const measured=await options.trigger.measure();if(!measured&&!options.compact)return;
+ const measured=await options.trigger?.measure();if(!measured&&!options.compact)return;
  presentLayer({key,kind:"popover",placement:options.compact?"bottom":"anchor-side",
   anchor:measured?{...measured.pagePosition,...measured.bounds.size}:undefined,
-  returnFocus:()=>options.trigger.focus(),content:()=><View style={{width:Math.min(400,windowSize().width-16),maxHeight:windowSize().height*.7,padding:8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:10,backgroundColor:tokens()["popover-bg"]}}><NotificationCenter {...options}/></View>});
+  returnFocus:()=>options.trigger?.focus(),content:()=><View style={{width:Math.min(400,windowSize().width-16),maxHeight:windowSize().height*.7,padding:8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:10,backgroundColor:tokens()["popover-bg"]}}><NotificationCenter {...options}/></View>});
 }
 export function NotificationCenter(props:{locale:Language;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
  const center=notificationCenter(props.invoke),history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);

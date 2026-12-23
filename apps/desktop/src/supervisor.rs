@@ -86,6 +86,7 @@ impl Screen {
             let definition = WNDCLASSW {
                 lpfnWndProc: Some(procedure),
                 hInstance: module,
+                hIcon: LoadIconW(module, std::ptr::without_provenance(101)),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: background,
                 lpszClassName: class.as_ptr(),
@@ -437,6 +438,7 @@ pub fn dispatch(
     directory: &Path,
     profile: &Path,
     safe_mode: bool,
+    mut notification_token: Option<&str>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if env::var_os(ROLE).is_some() {
         let _ = GUARDED.set(true);
@@ -457,7 +459,9 @@ pub fn dispatch(
     }
     let screen = Screen::create()?;
     let mut choose_space = false;
-    let mut silent = env::args_os().any(|arg| arg == "--silent")
+    let background = env::args_os().any(|arg| arg == "--background");
+    let mut silent = background
+        || env::args_os().any(|arg| arg == "--silent")
         || env::args_os().any(|arg| arg == "-Embedding");
     let mut safe = safe_mode
         || (!env::args_os().any(|a| a == "--normal-mode")
@@ -511,17 +515,24 @@ pub fn dispatch(
         if silent {
             command.arg("--silent");
         }
+        if background && silent {
+            command.arg("--background");
+        }
         if env::args_os().any(|arg| arg == "-Embedding") {
             command.arg("-Embedding");
         }
         if safe {
             command.arg("--safe-mode");
         }
+        if let Some(token) = notification_token {
+            command.args(["--notification-token", token]);
+        }
         let Ok(mut child) = command.spawn() else {
             reason = "failed";
             menu = true;
             continue;
         };
+        notification_token = None;
         let mut commands = child.stdin.take().ok_or("startup input")?;
         let output = child.stdout.take().ok_or("startup output")?;
         let (send, events) = mpsc::channel();

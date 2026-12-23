@@ -1574,3 +1574,83 @@ fn desktop_workbench() -> Result<()> {
     host.close();
     Ok(())
 }
+#[test]
+fn retained_workspace_scope_and_result() -> Result<()> {
+    let (parent, _proof, root) = super::super::tests::create()?;
+    let root = Arc::new(root);
+    let settings = parent.path().join("retained-workspace-settings");
+    fs::create_dir(&settings)?;
+    let host = Host::new(
+        root.clone(),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let api = host.api();
+    let context = host.context();
+    let starting = call(&api, "platform.workspaces.read", json!({}));
+    let workspace = starting["workspaces"][0]["id"].clone();
+    let original = id()?;
+    let input = json!({"requestId":original,"state":starting["state"],"action":"rename","workspaceId":workspace,"name":"Retained name"});
+    let body = canonical(&input)?;
+    let fingerprint =
+        database::fingerprint(&format!("platform/{}", host.device), "workspace", &body)?;
+    root.inner.lock().unwrap().db[3].execute(
+        "INSERT INTO platform_command_intents VALUES(?,?,'workspace',?,?,?)",
+        params![original, host.device, body, fingerprint, now()],
+    )?;
+    let pending = call(
+        &api,
+        "platform.workspaces.pending",
+        json!({"context":context}),
+    );
+    assert_eq!(pending[0]["requestId"], original);
+    assert_eq!(pending[0]["outcome"], "unknown");
+    let outcome = |request: &str| {
+        call(
+            &api,
+            "platform.workspaces.outcome",
+            json!({"context":context,"requestId":request}),
+        )
+    };
+    assert_eq!(outcome(&original)["input"], input);
+    let invoke = |operation: &str, input: Value| {
+        api.invoke(&Context::default(), operation, Some(&raw(&input).unwrap()))
+    };
+    let forget = |request: &str| {
+        invoke(
+            "platform.workspaces.forget",
+            json!({"context":context,"requestId":request}),
+        )
+    };
+    assert!(forget(&original).error.is_some());
+    let blocked = id()?;
+    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":blocked,"state":starting["state"],"action":"rename","workspaceId":workspace,"name":"Must not replace"})).error.is_some());
+    assert_eq!(outcome(&blocked), Value::Null);
+    assert_eq!(outcome(&original)["outcome"], "unknown");
+    let distinct = id()?;
+    let confirmed = id()?;
+    call(
+        &api,
+        "platform.workspaces.change",
+        json!({"context":context,"requestId":confirmed,"state":starting["state"],"action":"create","workspaceId":distinct,"name":"Independent workspace"}),
+    );
+    assert_eq!(outcome(&confirmed)["outcome"], "confirmed");
+    assert!(forget(&confirmed).error.is_none());
+    let rejected = id()?;
+    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":rejected,"state":starting["state"],"action":"rename","workspaceId":distinct,"name":"Rejected stale name"})).error.is_some());
+    assert_eq!(outcome(&rejected)["outcome"], "rejected");
+    assert_eq!(outcome(&rejected)["input"]["name"], "Rejected stale name");
+    assert!(forget(&rejected).error.is_none());
+    assert_eq!(outcome(&rejected), Value::Null);
+    assert_eq!(outcome(&original)["input"], input);
+    host.close();
+    Ok(())
+}

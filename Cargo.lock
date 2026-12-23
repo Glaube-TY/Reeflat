@@ -2690,6 +2690,7 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "ed25519-dalek",
+ "find-msvc-tools",
  "image",
  "nsh-base",
  "nsh-engine",
@@ -2703,6 +2704,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 
@@ -2721,16 +2723,13 @@ name = "reeflat-server"
 version = "0.0.1"
 dependencies = [
  "axum",
- "base64 0.22.1",
  "libc",
- "rcgen",
  "reeflat-contract",
  "reeflat-core",
  "reeflat-sync",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tower",
  "tower-http",
  "url",

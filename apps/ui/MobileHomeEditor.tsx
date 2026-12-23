@@ -111,7 +111,7 @@ export function MobileHomeEditor(p:Sheet&{locale:Language;records:Plugin[];initi
    if(!latest.conflict&&JSON.stringify(latest.value)===JSON.stringify(draft()))return p.done(latest);
    if(latest.state!==base().state){
     pendingId="";base.set(latest);choice.set(-1);compare.set(!!latest.conflict);
-    error.set(t(latest.conflict?"conflict":"updated"));
+    error.set(t(latest.conflict?"conflict":"layoutChangedElsewhere"));
    }else error.set(t("saveFailed"));
    uncertain.set(false);
   }catch{error.set(t("uncertain"));}finally{busy.set(false);}

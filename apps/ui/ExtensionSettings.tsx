@@ -122,7 +122,8 @@ function ExternalFileAccess(props:Page&{row:Extension}){
  </>;
 }
 
-async function catalog(){
+async function catalog(scope:SettingsScope){
+ const safety=await invoke<{safeMode:boolean}>("platform.safety.read");
  const rows:Extension[]=[];
  for(const kind of ["plugin","theme"]){
   let cursor="";
@@ -132,15 +133,15 @@ async function catalog(){
    cursor=batch.nextCursor;
   }while(cursor);
  }
- const sync=await invoke<{pendingRequests:string[];issues:Record<string,string>}>("platform.plugins.sync-status");
- const safety=await invoke<{safeMode:boolean;instance:string;attempt:string}>("platform.safety.read");
-
- return {rows,safe:safety.safeMode,pending:!!sync.pendingRequests.length||!!Object.keys(sync.issues).length};
+ const sync=await invoke<{pendingRequests:string[];issues:Record<string,string>}>("platform.plugins.sync-status").catch(reason=>{
+  if(!scope.seed.browser||!["forbidden","not_found","capability_unavailable"].includes(reason instanceof Error?reason.message:""))throw reason;
+ });
+ return {rows,safe:safety.safeMode,pending:!!sync&&(!!sync.pendingRequests.length||!!Object.keys(sync.issues).length)};
 }
 export function Extensions(props:Page){
  const scope=props.scope;
  const t=message(scope),zh=()=>scope.locale()==="zh",page=signal(0),kind=signal(0),query=signal("");
- const list=guarded(scope,"extensions",catalog,{rows:[],safe:!!scope.seed.safe,pending:false});
+ const list=guarded(scope,"extensions",()=>catalog(scope),{rows:[],safe:!!scope.seed.safeMode,pending:false});
  const safe=()=>list.value().safe;
  const trust=guarded(scope,"trust",()=>invoke<{context:string;state:string;value:string}>("platform.extensions.trust.status"),{context:"",state:"",value:"unset"});
  const name=(row:Extension)=>row.name[scope.locale()]||row.key;

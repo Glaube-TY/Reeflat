@@ -19,7 +19,76 @@ struct Policy {
     version: i64,
     enabled_at: i64,
 }
+#[derive(Serialize, Deserialize)]
+struct DesktopClick {
+    space: String,
+    generation: String,
+    account: String,
+    job: String,
+    state: String,
+    version: i64,
+    expires: i64,
+}
+
 impl ApplicationSettings {
+    fn desktop_clicks<T>(
+        &self,
+        apply: impl FnOnce(&mut BTreeMap<String, DesktopClick>) -> (T, bool),
+    ) -> Result<T> {
+        self.change("desktop-notification-clicks", 16384, |raw| {
+            let mut clicks = if raw.is_empty() {
+                BTreeMap::new()
+            } else {
+                wire::decode(raw).map_err(|_| BAD)?
+            };
+            let (result, changed) = apply(&mut clicks);
+            Ok((
+                result,
+                changed.then(|| serde_json::to_vec(&clicks)).transpose()?,
+            ))
+        })
+    }
+
+    pub fn desktop_notification_workspace(&self, token: &str) -> Result<Option<String>> {
+        if !desktop_click_token(token) {
+            return Ok(None);
+        }
+        let time = ms();
+        self.desktop_clicks(|clicks| {
+            let space = clicks
+                .get(&digest(token))
+                .filter(|click| click.expires > time)
+                .map(|click| click.space.clone());
+            (space, false)
+        })
+    }
+
+    fn take_desktop_click(
+        &self,
+        token: &str,
+        scope: (&str, &str, &str),
+        time: i64,
+    ) -> Result<DesktopClick> {
+        require(desktop_click_token(token), INVALID)?;
+        let policy = self.notification_policy(None)?;
+        require(policy["enabled"] == true, MISSING)?;
+        self.desktop_clicks(|clicks| {
+            let hash = digest(token);
+            let matches = clicks.get(&hash).is_some_and(|click| {
+                click.expires > time
+                    && (
+                        click.space.as_str(),
+                        click.generation.as_str(),
+                        click.account.as_str(),
+                    ) == scope
+                    && click.version == number(&policy, "version")
+            });
+            let click = if matches { clicks.remove(&hash) } else { None };
+            (click, matches)
+        })?
+        .ok_or(MISSING)
+    }
+
     pub fn notification_policy(&self, change: Option<&Value>) -> Result<Value> {
         self.change("notifications", 512, |raw| {
             let mut p: Policy = if raw.is_empty() {
@@ -202,17 +271,29 @@ impl Host {
     }
     pub(super) fn notification_tick(self: &Arc<Self>) -> Result<()> {
         let account = self.accounts.notification_account();
-        let changed = {
+        let previous = {
             let mut reminders = self.reminders.lock().unwrap();
-            let changed = reminders.account != account;
-            if changed {
+            if reminders.account == account {
+                None
+            } else {
                 reminders.clicks.clear();
                 reminders.revision = 0;
-                reminders.account = account.clone();
+                Some(std::mem::replace(&mut reminders.account, account.clone()))
             }
-            changed
         };
-        if changed && let Some(platform) = &self.options.platform {
+        if let Some(previous) = previous.as_deref()
+            && self.options.backend == "windows"
+            && !previous.is_empty()
+        {
+            ApplicationSettings::open(&self.options.settings)?.desktop_clicks(|clicks| {
+                let count = clicks.len();
+                clicks.retain(|_, click| click.space != self.space || click.account != previous);
+                ((), clicks.len() != count)
+            })?;
+        }
+        if previous.is_some()
+            && let Some(platform) = &self.options.platform
+        {
             platform.alarms(&self.policy()?, &Value::Null)?;
         }
         let sources = self.bindings_for_notifications();
@@ -321,23 +402,59 @@ impl Host {
                     && self.revision.load(Ordering::Acquire) == revision
                     && self.policy()? == policy;
                 let result = if current && let Some(platform) = &self.options.platform {
-                    let mut reminders = self.reminders.lock().unwrap();
-                    reminders
-                        .clicks
-                        .retain(|_, (start, _, _, _)| start.elapsed() < Duration::from_secs(600));
-                    reminders.clicks.insert(
-                        token,
-                        (
-                            Instant::now(),
-                            id.into(),
-                            string(job, "state").into(),
-                            account.clone(),
-                        ),
-                    );
-                    drop(reminders);
-                    platform
-                        .notify(&payload)
-                        .unwrap_or_else(|_| "unknown".into())
+                    let stored = if self.options.backend == "windows" {
+                        let time = ms();
+                        let click = DesktopClick {
+                            space: self.space.clone(),
+                            generation: self.root.generation().generation,
+                            account: account.clone(),
+                            job: id.into(),
+                            state: string(job, "state").into(),
+                            version: number(&policy, "version"),
+                            expires: time + 600_000,
+                        };
+                        ApplicationSettings::open(&self.options.settings).and_then(|settings| {
+                            settings.desktop_clicks(|clicks| {
+                                let previous = clicks.len();
+                                clicks.retain(|_, entry| entry.expires > time);
+                                let key = digest(&token);
+                                if clicks.contains_key(&key)
+                                    || clicks.len() >= 32
+                                    || clicks
+                                        .values()
+                                        .filter(|entry| entry.space == click.space)
+                                        .count()
+                                        >= 12
+                                {
+                                    return (false, clicks.len() != previous);
+                                }
+                                clicks.insert(key, click);
+                                (true, true)
+                            })
+                        })
+                    } else {
+                        let mut reminders = self.reminders.lock().unwrap();
+                        reminders.clicks.retain(|_, (start, _, _, _)| {
+                            start.elapsed() < Duration::from_secs(600)
+                        });
+                        reminders.clicks.insert(
+                            token.clone(),
+                            (
+                                Instant::now(),
+                                id.into(),
+                                string(job, "state").into(),
+                                account.clone(),
+                            ),
+                        );
+                        Ok(true)
+                    };
+                    if matches!(stored, Ok(true)) {
+                        platform
+                            .notify(&payload)
+                            .unwrap_or_else(|_| "unknown".into())
+                    } else {
+                        "failed".into()
+                    }
                 } else {
                     "unavailable".into()
                 };
@@ -490,7 +607,18 @@ impl Host {
                             && self.options.frontend != "service",
                         DENIED,
                     )?;
-                    if key.is_empty() {
+                    if key.is_empty() && self.options.backend == "windows" {
+                        require(ctx.transport.is_empty() && !ctx.external_agent, DENIED)?;
+                        let generation = self.root.generation().generation;
+                        let click = ApplicationSettings::open(&self.options.settings)?
+                            .take_desktop_click(
+                                string(v, "token"),
+                                (&self.space, &generation, &account),
+                                time,
+                            )?;
+                        key = click.job;
+                        expected = click.state;
+                    } else if key.is_empty() {
                         let (created, id, state, owner) = self
                             .reminders
                             .lock()
@@ -588,6 +716,13 @@ impl Host {
         }
     }
 }
+fn desktop_click_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn random_token() -> Result<[u8; 24]> {
     let mut bytes = [0; 24];
     getrandom::fill(&mut bytes).map_err(|_| UNAVAILABLE)?;
@@ -697,6 +832,86 @@ fn alarm_window_and_slot_limits() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_activation_is_persistent_bounded_and_consumed_once() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let settings = ApplicationSettings::open(folder.path())?;
+        let version = settings.notification_policy(None)?;
+        let version = settings.notification_policy(Some(&json!({
+            "enabled":true,"showPreview":false,"state":version["state"]
+        })))?;
+        let time = ms();
+        let tokens = [
+            sync::B64.encode(random_token()?),
+            sync::B64.encode(random_token()?),
+        ];
+        for (position, token) in tokens.iter().enumerate() {
+            settings.desktop_clicks(|clicks| {
+                clicks.insert(
+                    digest(token),
+                    DesktopClick {
+                        space: "space".into(),
+                        generation: "generation".into(),
+                        account: "account".into(),
+                        state: "state".into(),
+                        job: format!("reminder-{position}"),
+                        version: number(&version, "version"),
+                        expires: time + 600_000,
+                    },
+                );
+                ((), true)
+            })?;
+        }
+        drop(settings);
+        let settings = ApplicationSettings::open(folder.path())?;
+        let scope = ("space", "generation", "account");
+        assert_eq!(
+            settings
+                .desktop_notification_workspace(&tokens[1])?
+                .as_deref(),
+            Some("space")
+        );
+        assert!(
+            settings
+                .take_desktop_click(&tokens[0], ("other", "generation", "account"), time)
+                .is_err()
+        );
+        assert!(
+            settings
+                .take_desktop_click(&tokens[0], ("space", "other", "account"), time)
+                .is_err()
+        );
+        assert!(
+            settings
+                .take_desktop_click(&tokens[0], ("space", "generation", "other"), time)
+                .is_err()
+        );
+        assert_eq!(
+            settings.take_desktop_click(&tokens[1], scope, time)?.job,
+            "reminder-1"
+        );
+        assert!(
+            settings
+                .take_desktop_click(&tokens[1], scope, time)
+                .is_err()
+        );
+        assert!(
+            settings
+                .take_desktop_click(&tokens[0], scope, time + 600_000)
+                .is_err()
+        );
+        let version = settings.notification_policy(None)?;
+        settings.notification_policy(Some(&json!({
+            "enabled":false,"showPreview":false,"state":version["state"]
+        })))?;
+        assert!(
+            settings
+                .take_desktop_click(&tokens[0], scope, time)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn notification_opens_only_current_target() -> Result<()> {
         use super::super::tests::services::{view_call, with_services};

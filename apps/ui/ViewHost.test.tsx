@@ -177,7 +177,7 @@ test("选择列表的手势与返回先交给子层，外部点击不取消原�
 test("仅同一租约队首提交后交付，确认前不切路由，失败和旧回包不能切换",async()=>{
  for(const denied of [false,true]){
   const events:string[]=[];
-  let step:{submitting:()=>void;closed:(ok:boolean)=>void}|undefined;
+  let step:{prepareClose:(save:()=>Promise<boolean>)=>void;submitting:()=>void;closed:(ok:boolean)=>void}|undefined;
   const surface={...mounted,dialogRequestId:"form",navigation:{id:"nav",moduleKey:"notes",viewKey:"main"}};
   const session=connectView({...mounted},"zh",0,async(_target,handoff)=>{
    events.push("deliver");handoff!.stage(()=>events.push("show"));return {...mounted,surfaceId:"b"};
@@ -185,12 +185,17 @@ test("仅同一租约队首提交后交付，确认前不切路由，失败和�
    if(key.endsWith("claim"))events.push("claim");
    if(key.endsWith("complete"))events.push("complete");
    return surface as T;
-  },(_view,_locale,_focus,_bar,progress)=>{step=progress;});
+  },(_view,_locale,_focus,_bar,progress)=>{if(progress?.prepareClose)step={...progress,prepareClose:progress.prepareClose};});
   session.bind(async()=>{},async()=>true);
   await session.refresh();
   expect(events).toEqual([]);
   expect(await session.leave()).toBe(false);
+  expect(await session.prepareWindowClose()).toBe(false);
+  step!.prepareClose(async()=>!denied);
+  expect(await session.prepareWindowClose()).toBe(!denied);
+  expect(await session.leave()).toBe(false);
   step!.submitting();
+  expect(await session.prepareWindowClose()).toBe(false);
   await new Promise(resolve=>setTimeout(resolve,15));
   await session.refresh();
   expect(events).toEqual(["claim","deliver","complete"]);

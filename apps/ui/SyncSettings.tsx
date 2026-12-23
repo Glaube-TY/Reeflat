@@ -200,7 +200,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  const invalid=(key:string)=>{problem.set(key);refs.get(key)?.focus();};
  const field=(key:string,label:string,secret=false,limit=512)=><Row title={label}>
   <Field stretch secret={secret} limit={limit} label={label} value={value(key)} set={next=>{fields.set({...fields(),[key]:next});problem.set("");}} bind={node=>refs.set(key,node)}
-   error={problem()===key?(key==="serverKey"?(zh()?"请输入 64 位十六进制指纹":"Enter 64 hex digits"):key==="address"||key==="endpoint"?(zh()?"请输入 HTTPS 地址":"Enter an HTTPS address"):t("sync.relayInvalidConfiguration")):""}/>
+   error={problem()===key?(key==="serverKey"?(zh()?"请输入 64 位十六进制指纹":"Enter 64 hex digits"):key==="address"?t("sync.checkHubAddressAndFingerprint"):key==="endpoint"?(zh()?"请输入 HTTPS 地址":"Enter an HTTPS address"):t("sync.relayInvalidConfiguration")):""}/>
  </Row>;
  const request=(action:string,params:object={})=>{
   const state=action.startsWith("relay.")?relay:hub;
@@ -233,7 +233,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
   </>);
  }
  function manual(){
-  if(!secureAddress(value("address")))return invalid("address");
+  if(!secureAddress(value("address"))&&!/^http:\/\/(?:[\d.]+|\[[\da-f:]+\])(?::\d{1,5})?\/?$/i.test(value("address")))return invalid("address");
   if(!/^[a-f\d]{64}$/i.test(value("serverKey")))return invalid("serverKey");
   return request("connection.write",{address:value("address"),serverKey:value("serverKey").toLowerCase()});
  }
@@ -278,9 +278,10 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  };
 
  const modes=["none","hub","s3"];
- return <Group title={t("sync.settingsTitle")}>
-  <Row first title={t("sync.modeLabel")}><Segments options={[t("sync.modeDisabled"),t("sync.dataHub"),t("sync.relayTitle")]} selected={modes.indexOf(target())} change={index=>selected.set(modes[index])}/></Row>
-  {target()==="none"&&<Row title={t("sync.syncStatus")}><Pill text={t("sync.modeLocalOnly")}/></Row>}
+ const mobile=scope.seed.mobile;
+ return <Group title={t("sync.settingsTitle")} titleInset={mobile?4:undefined}>
+  <Row first title={t("sync.modeLabel")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Segments syncMobile={mobile} options={[t("sync.modeDisabled"),t("sync.dataHub"),t("sync.relayTitle")]} selected={modes.indexOf(target())} change={index=>selected.set(modes[index])}/></Row>
+  {target()==="none"&&<Row title={t("sync.syncStatus")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}><Pill flat={mobile} text={t("sync.modeLocalOnly")}/></Row>}
   {target()==="hub"&&<>
    <Row title={t("sync.syncStatus")} detail={hub.value().location?.address??hub.value().address}><Label text={hub.value().role}/></Row>
    {!!hub.value().serverKey&&<Row title={t("sync.hubFingerprint")} detail={hub.value().serverKey}/>}
@@ -341,25 +342,39 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
 export function Synchronization(props:Page){
  const scope=props.scope;
  const t=message(scope),call=client(scope);
- const overview=guarded<Record<string,number>>(scope,"status",()=>call("status.read"),{});
+ const mobile=scope.seed.mobile;
+ const overview=guarded<Record<string,number>>(scope,"status",async()=>{
+  const status=await call<Record<string,number>>("status.read");
+  if(status.protocol!==1||metrics.some(key=>!Number.isSafeInteger(status[key])||status[key]<0))throw Error("invalid_sync_status");
+  return status;
+ },{});
+ const metricWidth=signal(0),inset=()=>scope.seed.mobile?16:20;
+ const metricSize=()=>{
+  const available=Math.max(1,metricWidth()-2*inset());
+  const columns=Math.min(metrics.length,Math.max(1,Math.floor((available+12)/124)));
+  return (available-12*(columns-1))/columns;
+ };
  const account=guarded<AccountState>(scope,"sync-account",()=>invoke("platform.account.status",{context:scope.current().context}),{signedIn:false,supported:false,entitlements:[]});
  const conflicts=guarded<{items:Conflict[]}>(scope,"conflicts",()=>call("conflicts.list"),{items:[]});
- return <>
-  <Group title={t("sync.overview")}>
-   <Row first bold title="Sync v1"><Button variant="text" label={t("sync.maintenance")} press={()=>maintenance(scope)}/></Row>
-   <View class="flex-row flex-wrap" style={{gap:8,paddingHorizontal:20,paddingVertical:12}}>
-   {metrics.map(key=><View style={{width:"15%",minWidth:88,gap:4}}>
+ return <View style={{gap:mobile?20:16}}>
+  <Group title={t("sync.overview")} titleInset={mobile?4:undefined}>
+   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):"Sync v1"} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
+    {overview.phase()==="failed"&&<Button variant="text" label={t("sync.retry")} press={overview.refresh}/>}
+    <Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("sync.maintenance")} press={()=>maintenance(scope)}/>
+   </Row>
+   {!overview.disabled()&&<View class="flex-row flex-wrap" onLayout={event=>metricWidth.set(event.bounds.size.width)} style={{columnGap:12,rowGap:14,paddingHorizontal:inset(),paddingTop:mobile?0:12,paddingBottom:19}}>
+   {metrics.map(key=><View style={{width:metricSize(),gap:4}}>
     <Label small text={t("sync."+key)}/><Label bold text={String(overview.value()[key]??"…")}/>
-   </View>)}</View>{overview.feedback()}
+   </View>)}</View>}
   </Group>
-  <Group title={t("sync.reeflatAccount")}>
-   <Row first title={t(account.value().signedIn?"account.signedIn":"account.signedOut")}><Button variant="text" label={t("account.accountLink")} trailingIcon="reeflat-chevron-right" press={()=>scope.select("account")}/></Row>{account.feedback()}
+  <Group title={t("sync.reeflatAccount")} titleInset={mobile?4:undefined}>
+   <Row first title={t(account.value().signedIn?"account.signedIn":"account.signedOut")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("account.accountLink")} trailingIcon={mobile?undefined:"reeflat-chevron-right"} press={()=>scope.select("account")}/></Row>{account.feedback()}
   </Group>
   <SyncMode scope={scope} eligible={account.value().signedIn&&account.value().entitlements.includes("selfHostedMultiDevice")}/>
-  <Group title={t("sync.syncConflicts")}>
-   {!conflicts.disabled()&&!conflicts.value().items.length&&<Row first title={t("sync.noConflicts")}/>}
+  <Group title={t("sync.syncConflicts")} titleInset={mobile?4:undefined}>
+   {!conflicts.disabled()&&!conflicts.value().items.length&&<Row first title={t("sync.noConflicts")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}/>}
    {conflicts.value().items.map(item=><Row first title={item.name}>{item.versions.filter(version=>!version.local).map(version=><Button variant="text" label={scope.locale()==="zh"?"查看版本":"Review versions"} press={()=>compare(scope,item,version,conflicts.refresh)}/>)}</Row>)}
    {conflicts.feedback()}
   </Group>
- </>;
+ </View>;
 }

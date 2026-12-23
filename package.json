@@ -1,6 +1,9 @@
 {
   "name": "reeflat-workbench",
   "private": true,
+  "scripts": {
+    "build:windows": "node tools/build-windows.mjs"
+  },
   "dependencies": {
     "@reeflat/contracts": "file:packages/contracts",
     "node-diff3": "3.2.0",

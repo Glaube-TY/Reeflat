@@ -14,15 +14,6 @@ fn dual_mode_health_and_drain() -> Result<()> {
     )?;
     std::fs::create_dir(path.join("web"))?;
     std::fs::write(path.join("web/index.html"), "workbench")?;
-    let pair = rcgen::generate_simple_self_signed(vec!["test.invalid".into()])?;
-    let certificate = path.join("leaf.pem");
-    std::fs::write(
-        &certificate,
-        format!(
-            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pair.cert.der())
-        ),
-    )?;
     for mode in ["--workbench", "--hub"] {
         let service = Probe::bind("127.0.0.1:0")?;
         let health = Probe::bind("127.0.0.1:0")?;
@@ -33,8 +24,7 @@ fn dual_mode_health_and_drain() -> Result<()> {
             .env_remove("REEFLAT_SPACE")
             .env("TEST_HEALTH", health.local_addr()?.to_string())
             .env("REEFLAT_BIND", service.local_addr()?.to_string())
-            .env("REEFLAT_ORIGIN", "https://test.invalid")
-            .env("REEFLAT_REVERSE_PROXY", "1")
+            .env("REEFLAT_ORIGIN", "http://127.0.0.1")
             .env("REEFLAT_API", "1")
             .env("REEFLAT_HUB", "1")
             .env("REEFLAT_ACCOUNT", "test")
@@ -50,13 +40,6 @@ fn dual_mode_health_and_drain() -> Result<()> {
             child.env("REEFLAT_SPACE", path.join("workspace"));
         }
         drop((health, service));
-        child
-            .env_remove("REEFLAT_TLS_CERT")
-            .env("TEST_MISSING_CERT", "1");
-        assert!(child.status()?.success());
-        child
-            .env_remove("TEST_MISSING_CERT")
-            .env("REEFLAT_TLS_CERT", &certificate);
         assert!(child.status()?.success());
         assert!(
             path.join(if mode == "--workbench" {
@@ -77,13 +60,6 @@ fn isolated_service() -> Result<()> {
     };
     let workbench = mode == "--workbench";
     let runtime = tokio::runtime::Runtime::new()?;
-    if env::var_os("TEST_MISSING_CERT").is_some() {
-        let error = runtime
-            .block_on(serve(vec![mode, "--create".into()]))
-            .unwrap_err();
-        assert!(error.is::<env::VarError>());
-        return Ok(());
-    }
     let job = runtime.spawn(async move {
         serve(vec![mode, "--create".into()])
             .await
@@ -104,7 +80,7 @@ fn isolated_service() -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(4)))?;
         write!(
             stream,
-            "GET {route} HTTP/1.1\r\nHost: test.invalid\r\nConnection: close\r\n\r\n"
+            "GET {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
         )?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;

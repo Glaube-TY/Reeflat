@@ -16,13 +16,6 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    },
-};
 use tower_http::services::ServeDir;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -30,7 +23,6 @@ static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn terminate(_: i32) {
     STOP.store(true, Ordering::Release)
 }
-use reeflat_sync::Secure;
 fn read_secret(name: &str) -> Result<String> {
     let path = PathBuf::from(env::var(name)?);
     if !path.is_absolute() || !path.symlink_metadata()?.is_file() || path.metadata()?.len() > 4096 {
@@ -105,43 +97,13 @@ async fn serve(args: Vec<String>) -> Result<()> {
         .parse()?;
     let origin = env::var("REEFLAT_ORIGIN")?;
     let parsed = url::Url::parse(&origin)?;
-    if parsed.scheme() != "https"
+    if parsed.scheme() != "http"
         || parsed.origin().ascii_serialization() != origin
         || !parsed.username().is_empty()
     {
-        return Err("https origin required".into());
-    }
-    let proxy = env::var("REEFLAT_REVERSE_PROXY").as_deref() == Ok("1");
-    if proxy && !bind.ip().is_loopback() {
-        return Err("proxy listener must be loopback".into());
+        return Err("http origin required".into());
     }
     let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
-    let mut certs = Vec::new();
-    let pin = if !proxy || hub_enabled {
-        certs = CertificateDer::pem_file_iter(env::var("REEFLAT_TLS_CERT")?)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let hostname = match parsed.host().ok_or("missing_host")? {
-            url::Host::Ipv6(ip) => ip.to_string(),
-            host => host.to_string(),
-        };
-        reeflat_core::workspace::sync::endpoint_pin(certs.first().ok_or("missing_leaf")?, &hostname)
-            .map_err(|_| "invalid_leaf_or_san")?
-    } else {
-        String::new()
-    };
-    let tls = if proxy {
-        None
-    } else {
-        let key = PrivateKeyDer::from_pem_file(env::var("REEFLAT_TLS_KEY")?)?;
-        #[expect(deprecated)]
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-        Some(TlsAcceptor::from(Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_single_cert(certs, key)?,
-        )))
-    };
     let key = VolumeKey::read(&directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?)
         .map_err(|e| e.0)?;
     let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
@@ -194,9 +156,11 @@ async fn serve(args: Vec<String>) -> Result<()> {
     if expected.is_some_and(|space| root.generation().space_id != space) {
         return Err("space_mismatch".into());
     }
-    if hub_enabled {
-        root.check_hosted_pin(&pin).map_err(|e| e.0)?;
-    }
+    let pin = if hub_enabled {
+        root.hosted_server_key().map_err(|e| e.0)?
+    } else {
+        String::new()
+    };
     let hub = keys
         .map(|(epoch, account, keys)| {
             SyncHub::with_server_key(
@@ -299,15 +263,9 @@ async fn serve(args: Vec<String>) -> Result<()> {
         )
         .await;
     });
-    let result = if let Some(config) = tls {
-        axum::serve(Secure(socket, config), routes)
-            .with_graceful_shutdown(shutdown(stop))
-            .await
-    } else {
-        axum::serve(socket, routes)
-            .with_graceful_shutdown(shutdown(stop))
-            .await
-    };
+    let result = axum::serve(socket, routes)
+        .with_graceful_shutdown(shutdown(stop))
+        .await;
     probe.abort();
     if let Some(host) = host {
         host.close()

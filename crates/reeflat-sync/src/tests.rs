@@ -246,7 +246,12 @@ async fn same_principal_distinct_entries_and_revocation() {
     let second = second.headers()["x-reeflat-view-client"].to_str().unwrap();
     assert_ne!(first, second);
     let desktop_call = |key: &str, operation: &str| {
-        let input = if operation == "platform.sync.maintenance.read" {
+        let input = if matches!(
+            operation,
+            "platform.sync.maintenance.read"
+                | "platform.sync.conflicts.list"
+                | "platform.sync.relay.read"
+        ) {
             json!({"context":host.context()})
         } else {
             json!({})
@@ -273,6 +278,8 @@ async fn same_principal_distinct_entries_and_revocation() {
     for (op, allowed) in [
         ("platform.workspaces.read", true),
         ("platform.local-api.read", false),
+        ("platform.sync.conflicts.list", false),
+        ("platform.sync.relay.read", false),
     ] {
         let response = desktop_call(second, op).await.unwrap();
         let body: Value =
@@ -295,6 +302,222 @@ async fn same_principal_distinct_entries_and_revocation() {
             assert_eq!(body["result"]["role"], "none");
         }
     }
+    assert_eq!(lease.status(), 204);
+    let mobile = lease.headers()["x-reeflat-view-client"].to_str().unwrap();
+    let sync_read = "platform.sync.status.read";
+    let known_context = json!({"context":host.context()});
+    for (caller, key, operation, input, allowed) in [
+        (token, mobile, sync_read, known_context.clone(), true),
+        (token, second, sync_read, known_context.clone(), false),
+        (token, "", sync_read, known_context.clone(), false),
+        ("owner", "", sync_read, known_context.clone(), false),
+        (token, mobile, sync_read, json!({"context":"stale"}), false),
+        (
+            token,
+            mobile,
+            sync_read,
+            json!({"context":host.context(),"diagnostics":true}),
+            false,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.connection.resume",
+            known_context,
+            false,
+        ),
+    ] {
+        let response = run(Request::post("/api/broker")
+            .header("host", "localhost")
+            .header("user-agent", "mobile")
+            .header("authorization", format!("Bearer {caller}"))
+            .header("x-reeflat-view-client", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"format":1,"id":"sync","operationId":operation,"input":input}).to_string(),
+            ))
+            .unwrap())
+        .await
+        .unwrap();
+        if caller == "owner" {
+            assert_eq!(response.status(), 404);
+            continue;
+        }
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+        if allowed {
+            assert_eq!(
+                body["result"],
+                json!({"protocol":1,"received":0,"materialized":0,"pendingMaterialization":0,
+                    "conflicts":0,"validationFailed":0,"pendingSend":0,"pendingReceive":0,"owners":[]})
+            );
+        }
+    }
+
+    for (caller, key, operation, input, allowed) in [
+        (
+            token,
+            mobile,
+            "platform.sync.conflicts.list",
+            json!({"context":host.context()}),
+            true,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.relay.read",
+            json!({"context":host.context()}),
+            true,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.conflicts.list",
+            json!({"context":host.context(),"target":{}}),
+            false,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.relay.read",
+            json!({"context":"stale"}),
+            false,
+        ),
+        (
+            token,
+            "",
+            "platform.sync.relay.read",
+            json!({"context":host.context()}),
+            false,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.conflicts.version",
+            json!({"context":host.context()}),
+            false,
+        ),
+        (
+            token,
+            mobile,
+            "platform.sync.relay.configure",
+            json!({"context":host.context()}),
+            false,
+        ),
+    ] {
+        let response = run(Request::post("/api/broker")
+            .header("host", "localhost")
+            .header("user-agent", "mobile")
+            .header("authorization", format!("Bearer {caller}"))
+            .header("x-reeflat-view-client", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"format":1,"id":"sync-neighbor","operationId":operation,"input":input})
+                    .to_string(),
+            ))
+            .unwrap())
+        .await
+        .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], allowed, "{body}");
+        if allowed {
+            assert!(body["result"].get("credentials").is_none());
+        }
+    }
+
+    let workspace_pending = "platform.workspaces.pending";
+    let safety_read = "platform.safety.read";
+    for (caller, key, agent, operation, input, allowed) in [
+        (
+            token,
+            second,
+            "desktop",
+            workspace_pending,
+            json!({"context":host.context()}),
+            true,
+        ),
+        (
+            token,
+            mobile,
+            "mobile",
+            workspace_pending,
+            json!({"context":host.context()}),
+            true,
+        ),
+        (
+            token,
+            "",
+            "mobile",
+            workspace_pending,
+            json!({"context":host.context()}),
+            false,
+        ),
+        (
+            token,
+            first,
+            "desktop",
+            workspace_pending,
+            json!({"context":host.context()}),
+            false,
+        ),
+        (
+            token,
+            mobile,
+            "mobile",
+            workspace_pending,
+            json!({"context":"stale"}),
+            false,
+        ),
+        (token, second, "desktop", safety_read, json!({}), true),
+        (token, mobile, "mobile", safety_read, json!({}), true),
+        (token, "", "mobile", safety_read, json!({}), false),
+        ("owner", "", "desktop", safety_read, json!({}), false),
+        (
+            token,
+            mobile,
+            "mobile",
+            safety_read,
+            json!({"extra":true}),
+            false,
+        ),
+        (
+            token,
+            second,
+            "desktop",
+            "platform.safety.startup",
+            json!({"spaceContext":host.context(),"action":"safe"}),
+            false,
+        ),
+    ] {
+        let response = run(Request::post("/api/broker")
+            .header("host", "localhost")
+            .header("user-agent", agent)
+            .header("authorization", format!("Bearer {caller}"))
+            .header("x-reeflat-view-client", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"format":1,"id":"workspace-observation","operationId":operation,"input":input}).to_string(),
+            ))
+            .unwrap())
+        .await
+        .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap_or_default();
+        assert_eq!(body["ok"] == true, allowed, "{operation}: {body}");
+        if allowed && operation == workspace_pending {
+            assert_eq!(body["result"], json!([]));
+        }
+        if allowed && operation == safety_read {
+            assert_eq!(body["result"]["safeMode"], false);
+            assert_eq!(body["result"]["stage"], "ready");
+        }
+    }
+
     let shared = |lease: &str, context: &str, operation: &str, input: Value| {
         run(Request::post("/api/broker")
         .header("host","localhost").header("user-agent","desktop")

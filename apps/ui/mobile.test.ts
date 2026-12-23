@@ -1,5 +1,5 @@
-import {test,expect} from "nsh/test";
-import {columns,homeWidth,mobileHome,homeSizeError,homeRequest,openingQueue,retryDelay,refreshCards,mayRelease,leavePage,visit,pullDistance,pullPhase,eligiblePull} from "./mobile-home";
+import {test,expect,open} from "nsh/test";
+import {type HomeLayout,columns,homeWidth,mobileHome,homeSizeError,homeRequest,openingQueue,retryDelay,refreshCards,mayRelease,leavePage,visit,pullDistance,pullPhase,eligiblePull} from "./mobile-home";
 import {matchEntries,restoreSearchFocus,searchBatch,debounceMs,roundBudgetMs,requestTimeoutMs,type SearchGroup} from "./mobile-search";
 import {acceptsTheme} from "./workbench";
 
@@ -68,4 +68,38 @@ test("下拉阻尼、子滚动、横向、取消及多指",()=>{
  expect(pullDistance(96)).toBe(96*(1-Math.exp(-1)));
  expect([pullPhase(85),pullPhase(86)]).toEqual(["pulling","armed"]);
  expect([eligiblePull(0,96,0,1,false),eligiblePull(0,96,2,1,false),eligiblePull(96,96,0,1,false),eligiblePull(0,96,0,1,true),eligiblePull(0,96,0,2,false)]).toEqual([true,false,false,false,false]);
+});
+
+test("手机首页保存成功正常返回，另一端改动保留编辑页和核对提示",async()=>{
+ for(const elsewhere of [false,true]){
+  const base:HomeLayout={schema:1,icons:["notes/main"],cards:[],tabs:[]},title={zh:"笔记",en:"Notes"};
+  let state="local",layout=base,requests=0;
+  const view={key:"main",title,role:"primary",hosts:["mobilePage"],preferredWidth:0.8,preferredHeight:0.8};
+  const plugin={key:"notes",name:title,installed:true,enabled:true,registered:true,trustedBuiltin:true,bundled:true,views:[view]};
+  const app=await open("./App.tsx",{width:420,height:840,platform:"android",host:{handlers:{
+   ready:()=>JSON.stringify({mobile:true,android:true,safe:false,theme:"kestrel-web",language:"zh",mode:"light",spaceName:"Example"}),
+   command:(packet:unknown)=>{
+    const {id,operationId,input}=JSON.parse(String(packet));
+    let result:unknown={items:[],unreadCount:0};
+    if(operationId==="platform.workspaces.read")result={context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{},panels:[]};
+    if(operationId==="platform.plugins.list")result={items:[plugin]};
+    if(operationId==="identity.allocate")result="01000000-0000-7000-8000-000000000004";
+    if(operationId==="platform.settings.shared.read")result={state,value:layout};
+    if(operationId==="platform.settings.shared.change"){
+     requests++;state=elsewhere?"other":"saved";
+     if(elsewhere){layout={...base,tabs:["notes/main"]};return JSON.stringify({ok:false,id,code:"stale_state"});}
+     layout=input.value;result={state,value:layout};
+    }
+    return JSON.stringify({ok:true,id,result});
+   }
+  }}});
+  try{
+   await app.waitFor("text:编辑首页");await app.press("text:编辑首页");
+   await app.waitFor("text:快捷图标");await app.press("text:快捷图标");
+   await app.press("id:清空首页");await app.waitFor("id:confirmation");await app.press("id:confirmation >> id:清空首页");await app.press("text:保存");
+   await app.waitUntil(()=>requests===1);
+   if(elsewhere){await app.waitFor("text:其他设备已修改首页，请刷新后核对。");expect(app.shows("text:保存")).toBe(true);}
+   else{await app.waitUntil(()=>!app.shows("text:保存"));expect(layout.icons).toEqual([]);expect(app.shows("text:其他设备已修改首页，请刷新后核对。")).toBe(false);}
+  }finally{app.dispose();}
+ }
 });

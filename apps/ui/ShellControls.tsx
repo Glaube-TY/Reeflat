@@ -10,7 +10,7 @@ export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
 export const ring=()=>({outlineWidth:1,outlineOffset:-1,outlineColor:theme().accent});
 export function run(action:Action){
- Promise.resolve().then(action).catch(reason=>feedback.show(reason instanceof Error?reason.message:"操作失败",{tone:"error",duration:5000}));
+ Promise.resolve().then(action).catch(reason=>feedback.show(reason instanceof Error?reason.message:"operation_failed",{tone:"error",duration:5000}));
 }
 export function Icon(props:{name:string;size?:number;color?:string;builtin?:boolean}){
  const source=()=>props.builtin?icons:semanticIcons();

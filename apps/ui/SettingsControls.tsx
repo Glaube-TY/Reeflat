@@ -8,12 +8,14 @@ import {layers,presentLayer} from "./LayerHost";
 import {translate} from "./language";
 import type {HostSeed} from "./Startup";
 import type {Locale,Workbench,Preferences} from "./workbench";
+import type {WorkspaceRecovery} from "./WorkspaceRecovery";
 
 export type SettingsScope={
  locale:()=>Locale;
  seed:HostSeed;
  appearance:ReturnType<typeof attachAppearance>;
  current:()=>Workbench;
+ recovery?:WorkspaceRecovery;
  preferences:(patch:Partial<Preferences>)=>Promise<void>;
  reload:()=>Promise<void>;
  change:(fields:object)=>Promise<void>;
@@ -37,8 +39,8 @@ export function localTime(value:string|number|undefined,locale:Locale,seconds=fa
  const offset=-date.getTimezoneOffset();
  return calendar+" "+time+(seconds?" UTC"+(offset<0?"-":"+")+pad(Math.floor(Math.abs(offset)/60))+":"+pad(Math.abs(offset)%60):"");
 }
-export function Pill(p:{text:string;accent?:boolean;warning?:boolean;code?:boolean}){
- return <View class="justify-center" style={{borderRadius:999,paddingHorizontal:10,height:22,backgroundColor:p.warning?theme()["warning-soft"]:p.accent?theme()["accent-soft"]:theme()["surface-soft"]}}>
+export function Pill(p:{text:string;accent?:boolean;warning?:boolean;code?:boolean;flat?:boolean}){
+ return <View class="justify-center" style={{borderRadius:p.flat?6:999,paddingHorizontal:p.flat?6:10,height:p.flat?18:22,borderWidth:p.flat?1:0,borderColor:theme()["tag-border"],backgroundColor:p.warning?theme()["warning-soft"]:p.accent?theme()["accent-soft"]:theme()["surface-soft"]}}>
   <Text style={{fontSize:12.13,fontFamily:p.code?"monospace":undefined,color:p.warning?theme().warning:p.accent?theme().accent:theme()["text-secondary"]}}>{p.text}</Text>
  </View>;
 }
@@ -51,15 +53,15 @@ export const closeDialog=()=>layers.dismiss("programmatic");
 export function Label(p:{text:string;small?:boolean;medium?:boolean;bold?:boolean;danger?:boolean;color?:string}){
  return <Text style={{fontVariant:"tabular-nums",fontWeight:p.bold?600:p.medium?500:400,fontSize:p.small?12:14,lineHeight:p.small?18:20,color:p.color??(p.danger?theme().danger:p.small?theme()["text-muted"]:theme().text)}}>{p.text}</Text>;
 }
-export function Group(p:{title:string;children?:Content}){
+export function Group(p:{title:string;titleInset?:number;children?:Content}){
  return <View role="group" accessibilityLabel={p.title} style={{gap:8}}>
-  <Text role="header" style={{fontSize:12.5,fontWeight:500,color:theme()["text-muted"],lineHeight:17.5}}>{p.title}</Text>
+  <Text role="header" style={{fontSize:12.5,fontWeight:500,color:theme()["text-muted"],lineHeight:17.5,paddingLeft:p.titleInset}}>{p.title}</Text>
   <View style={{backgroundColor:theme().surface,borderRadius:12,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden"}}>{p.children}</View>
  </View>;
 }
-export function Row(p:{title?:string;inlineDetail?:string;agent?:boolean;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;children?:Content}){
+export function Row(p:{title?:string;inlineDetail?:string;agent?:boolean;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;minHeight?:number;horizontalPadding?:number;children?:Content}){
  const vertical=()=>p.stack||compact()&&!!p.detail;
- return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.inset?0:p.agent?20:compact()?12:20,paddingVertical:p.agent?4:compact()?6:8,minHeight:p.agent?52:compact()?48:p.first?52:53,borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
+ return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.horizontalPadding??(p.inset?0:p.agent?20:compact()?12:20),paddingVertical:p.agent?4:compact()?6:8,minHeight:p.minHeight??(p.agent?52:compact()?48:p.first?52:53),borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
   {!!p.title&&<View style={{flexShrink:1,gap:2}}>
    <View class="flex-row items-center flex-wrap" style={{gap:8}}>
     {p.avatar&&<Icon name="reeflat-account" color={theme()["text-secondary"]} size={24}/>}
@@ -77,10 +79,10 @@ export function Toggle(p:{title:string;inset?:boolean;badge?:string;warning?:str
 export function SettingSwitch(p:{title:string;touch?:boolean;bind?:(node?:{focus:()=>void})=>void;focus?:()=>void;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
  return <View style={{opacity:p.disabled?0.45:1}}><Switch ref={node=>p.bind?.(node)} onFocusIn={()=>p.focus?.()} style={p.touch?{width:44,height:44,alignItems:"center",justifyContent:"center"}:undefined} accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme()["button-primary-bg"]:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/></View>;
 }
-export function Segments(p:{plain?:boolean;touch?:boolean;options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
- return <View class="flex-row items-center" role="group" style={{backgroundColor:p.plain?"transparent":theme()["surface-soft"],borderRadius:10,padding:p.plain?0:4,gap:2,alignSelf:"center"}}>
- {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>run(()=>p.change(index))} class="flex-row items-center justify-center" style={{gap:5,paddingHorizontal:9,height:p.touch?48:p.plain?36:28,minWidth:p.touch?44:undefined,borderRadius:7,backgroundColor:p.selected===index?p.plain?theme()["accent-soft"]:theme().surface:"transparent"}}>
- {p.icons&&<Icon name={p.icons[index]} size={15} color={p.selected===index?theme().accent:theme()["text-muted"]}/>}<Text style={{fontSize:p.plain?14:12.5,fontWeight:p.plain&&p.selected===index?600:500,color:p.selected===index?theme().accent:theme()["text-muted"]}}>{label}</Text></View>)}
+export function Segments(p:{plain?:boolean;touch?:boolean;syncMobile?:boolean;options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
+ return <View class="flex-row items-center" role="group" style={{backgroundColor:p.plain||p.syncMobile?"transparent":theme()["surface-soft"],borderRadius:10,padding:p.plain||p.syncMobile?0:4,gap:2,alignSelf:"center"}}>
+ {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>run(()=>p.change(index))} class="flex-row items-center justify-center" style={{gap:5,paddingHorizontal:p.syncMobile?0:9,height:p.touch?48:p.syncMobile?44:p.plain?36:28,minWidth:p.touch||p.syncMobile?44:undefined,borderRadius:7,backgroundColor:p.syncMobile?"transparent":p.selected===index?p.plain?theme()["accent-soft"]:theme().surface:"transparent"}}>
+ {p.syncMobile?<View class="justify-center items-center" style={{height:32,minWidth:44,paddingHorizontal:8,borderRadius:6,backgroundColor:p.selected===index?theme()["accent-soft"]:"transparent"}}><Text style={{fontSize:12.5,fontWeight:500,color:p.selected===index?theme().accent:theme()["text-secondary"]}}>{label}</Text></View>:<>{p.icons&&<Icon name={p.icons[index]} size={15} color={p.selected===index?theme().accent:theme()["text-muted"]}/>}<Text style={{fontSize:p.plain?14:12.5,fontWeight:p.plain&&p.selected===index?600:500,color:p.selected===index?theme().accent:theme()["text-muted"]}}>{label}</Text></>}</View>)}
  </View>;
 }
 export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];selected:number;locale:Locale;disabled?:boolean;first?:boolean;change:(index:number)=>unknown}){
@@ -145,7 +147,7 @@ export function guarded<T>(scope:SettingsScope,key:string,read:()=>Promise<T>,in
  <Warning text={message(scope)(phase()==="failed"?"settings.checkState":"settings.theChangeIsUnconfirmedYourOriginalChoiceIs")}/>
  <Button label={message(scope)("settings.checkState")} press={refresh}/>
  {phase()==="checked"&&<Button label={message(scope)("settings.useCurrentState")} press={()=>{value.set(checked);phase.set("ready");}}/>}</View>}</>;
- return {value,refresh,write,feedback,disabled:()=>busy()||phase()!=="ready"};
+ return {value,phase,refresh,write,feedback,disabled:()=>busy()||phase()!=="ready"};
 }
 export async function copyText(locale:Locale,text:string){
  const result=await Clipboard.writeText(text);

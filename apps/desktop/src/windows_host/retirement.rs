@@ -12,6 +12,9 @@ pub(super) struct Destination {
 
 impl Destination {
     pub fn deny(self) {
+        if self.action == OPEN_REMINDER {
+            notifications::next_click();
+        }
         if self.supervised {
             crate::supervisor::report("denied");
         }

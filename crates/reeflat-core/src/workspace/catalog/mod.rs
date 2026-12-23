@@ -435,8 +435,14 @@ impl Host {
                     | "platform.local-api.remote-address.write"
             );
             let docker = self.options.backend == "docker";
+            let mobile_sync_status = name == "platform.sync.status.read";
+            let browser_observation = matches!(
+                name.as_str(),
+                "platform.safety.read" | "platform.workspaces.pending"
+            );
             let browser_workbench = self.options.backend == "docker"
                 && (assistant
+                    || browser_observation
                     || workbench::handles(&name)
                     || synchronization::browser_operation(&name)
                     || matches!(
@@ -493,6 +499,12 @@ impl Host {
                         || ctx.transport.is_empty()
                         || browser_workbench
                             && ctx.browser_session
+                            && (!browser_observation
+                                || !ctx.external_agent && ctx.transport == "http")
+                            && (!mobile_sync_status
+                                || !ctx.browser_desktop
+                                    && !ctx.external_agent
+                                    && ctx.transport == "http")
                             && ctx.session().is_none()
                             && (ctx.view_client.is_some() || run_events)
                         || browser_center && ctx.browser_session && ctx.session().is_none()

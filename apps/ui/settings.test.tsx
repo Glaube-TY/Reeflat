@@ -3,7 +3,7 @@ import {activeCredentials} from "./assistant";
 import {requiresNewKey,validWindow} from "./ProviderManager";
 import {externalAgentAvailable} from "./ExternalAgentSettings";
 import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
-import {displayNameValid} from "./AccountSettings";
+import {displayNameValid,installationCode} from "./AccountSettings";
 import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
 import {readConflictText} from "./SyncSettings";
@@ -42,6 +42,14 @@ test("端口、HTTPS 地址与账号名边界",()=>{
  expect(displayNameValid("-name")).toBe(false);
 });
 
+test("同名安装的显示编号可辨认，排序不改变选择",()=>{
+ const first="old-Windows-K40-12345678",second="new-Android-NAS-12345678",other="other-abcdef09";
+ const visible=[first,second,other];
+ expect(installationCode(other,visible)).toBe("abcdef09");
+ expect(installationCode(first,visible)).not.toBe(installationCode(second,visible));
+ expect(installationCode(first,[...visible].reverse())).toBe(installationCode(first,visible));
+});
+
 test("共享主题写回与本机偏好隔离",async()=>{
  const writes:string[]=[];
  const store=hostAppearanceStore(()=>({language:"en",mode:"light",theme:"reeflat-default"}),async value=>{writes.push(value);});
@@ -51,20 +59,27 @@ test("共享主题写回与本机偏好隔离",async()=>{
  expect(await store.read("windows","reeflat.appearanceMode")).toBe("light");
 });
 
-async function settingsApp(width=1280,initial=""){
+async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh"){
  const writes:unknown[]=[],device:unknown[]=[];
+ const seatTime="2026-12-12T09:32:16Z";
+ const seatDevices=[
+  {id:"fixture-first-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime},
+  {id:"fixture-next-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime}
+ ];
  let stage=initial,fail=true,issued=false;
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
  const app=await open("./App.tsx",{width,height:800,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
-  ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language:"zh",mode:"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
+  ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language,mode:"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.preferences":()=>JSON.stringify({minimizeToTray:false,startupBehavior:"restore-last"}),
   "window.zoom":()=>JSON.stringify({value:100}),
   "network.proxy.read":()=>JSON.stringify("auto"),
   "network.status":()=>initial==="agent"?JSON.stringify({local:{port:1024,url:"http://127.0.0.1:1024"}}):"{}",
-  "update.snapshot":()=>"{}",
+  "update.snapshot":()=>postUpdate?JSON.stringify({ok:true,result:{phase:"current",postUpdate}}):"{}",
+  "application.diagnostics":()=>JSON.stringify({ok:true,result:{version:"2.4.2",edition:"development",system:"system"}}),
+  "update.logs":()=>JSON.stringify({ok:true,result:{text:"2026-12-23 verified stable"}}),
   "difference.progress":()=>JSON.stringify(50),
   "difference.upload":()=>JSON.stringify({name:"sample.zip",size:8193,id:"archive"}),
   "application.save":(input:unknown)=>{device.push(JSON.parse(String(input)));return "false";},
@@ -73,6 +88,8 @@ async function settingsApp(width=1280,initial=""){
    const {operationId,input}=JSON.parse(String(packet));
    const results:Record<string,unknown>={
     "platform.workspaces.read":{context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences,panels:[]},
+    "platform.workspaces.pending":recoverPreferences?[{requestId:"01000000-0000-7000-8000-000000000004",operation:"preferences",createdAt:1,outcome:"unknown"}]:[],
+    "platform.workspaces.outcome":{requestId:"01000000-0000-7000-8000-000000000004",operation:"preferences",createdAt:1,outcome:"unknown",input:{preferences}},
     "platform.notifications.settings":{enabled:false,showPreview:true},
     "platform.ui.sidebars.read":{widths:{}},
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
@@ -81,7 +98,11 @@ async function settingsApp(width=1280,initial=""){
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
-    "platform.account.status":{signedIn:false},
+    "platform.account.status":{signedIn:initial==="seats-active",supported:initial.startsWith("seats-"),entitlements:[]},
+    "platform.account.login.limit.status":initial==="seats-limit"?{devices:seatDevices,limit:2}:null,
+    "platform.account.profile.read":{displayName:"Example"},
+    "platform.account.devices.read":{installations:seatDevices.map((seat,index)=>({installationId:seat.id,label:seat.displayName,platform:seat.platform,current:index===0,lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[]},
+    "platform.account.grants.read":{grants:[],redemptions:[]},
     "platform.agent.settings.read":{context:"ctx",state:1,enabled:true},
     "platform.agent.models.list":[{id:"p",name:"Model",revision:1,modelId:"main",keyMask:"••••",baseUrl:"https://example.invalid",timeoutSeconds:45,models:[{id:"main",efforts:["low"]}]}],
     "platform.agent.models.refresh":{models:[{id:"extra"}]},
@@ -97,6 +118,7 @@ async function settingsApp(width=1280,initial=""){
     "identity.allocate":"request"
    };
    if(operationId.startsWith("platform.agent.external.")){issued=operationId.endsWith(".issue");writes.push(input);}
+   if(["platform.account.login.replace","platform.account.installation.release","platform.account.workspace-device.revoke"].includes(operationId))writes.push({operationId,...input});
    if(operationId==="platform.agent.models.save")writes.push(input);
    if(operationId==="platform.workspaces.preferences"){writes.push(input);Object.assign(preferences,input.preferences);}
    if(operationId==="platform.sync.maintenance.change"||operationId==="platform.sync.conflicts.resolve")writes.push(input);
@@ -114,10 +136,32 @@ async function settingsApp(width=1280,initial=""){
    return JSON.stringify({ok:true,result:results[operationId]??{items:[],unreadCount:0}});
   }
  }}});
- if(width>600){await app.waitFor("id:设置");await app.press("id:设置");}
+ if(width>600){const settings=language==="zh"?"id:设置":"id:Settings";await app.waitFor(settings);await app.press(settings);}
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("满额接替与已登录释放分别列最近活动，确认前不变更安装",async()=>{
+ const timestamp=localTime("2026-12-12T09:32:16Z","zh");
+ const rows=["fixture-first-A0001234","fixture-next-A0001234"];
+ for(const scenario of ["seats-limit","seats-active"]){
+  const {app,writes}=await settingsApp(1280,scenario);
+  try{
+   await app.press("id:settings-tab-account");
+   await app.waitFor("text:已占用的安装席位：2");
+   const target=scenario==="seats-limit"?rows[0]:rows[1];
+   const detail="android · 最近活动 "+timestamp+" · #"+installationCode(target,rows);
+   await app.waitFor("text:"+detail);
+   const action=scenario==="seats-limit"?"接替此安装":"释放席位";
+   await app.press("id:"+action+(scenario==="seats-limit"?" >> nth=0":""));
+   const effect=scenario==="seats-limit"?"让所选旧安装退出，在此安装上登录？旧安装的本地数据不会删除。":"释放其他安装的席位并结束其会话？不会删除对端的离线本地副本。";
+   await app.waitFor("text:Reeflat · "+detail+" · "+effect);
+   await app.keyboard.press("escape");
+   await app.waitUntil(()=>!app.shows("text:Reeflat · "+detail+" · "+effect));
+   expect(writes).toEqual([]);
+  }finally{app.dispose();}
+ }
+});
+
 test("助理入口按宿主隔离并校验覆盖值、凭据到期和推理档位",()=>{
  expect(externalAgentAvailable({android:true,mobile:true})).toBe(false);
  expect(externalAgentAvailable({android:true,browser:true})).toBe(false);
@@ -269,5 +313,52 @@ test("600 宽度使用横向设置导航",async()=>{
  try{
   await app.waitUntil(()=>!!app.layout("id:settings-tab-agent"));
   expect(app.layout("id:settings-tab-agent")?.y).toBe(app.layout("id:settings-tab-general")?.y);
+ }finally{app.dispose();}
+});
+
+test("已挂载的设置在异步恢复后显示原待确认偏好",async()=>{
+ const {app,writes}=await settingsApp(1280,"",true);
+ try{
+  await app.waitFor("text:原更改仍未确认，输入已保留。");
+  expect(app.shows("id:使用已保存工作区状态")).toBe(false);
+  expect(writes).toHaveLength(0);
+ }finally{app.dispose();}
+});
+
+test("更新结果在真实设置页面显示版本、未完成及安全模式，不显示内部状态",async()=>{
+ const cases=[
+  ["verified","zh","已更新至 2.4.1。"],
+  ["incomplete","en","The update to 2.4.1 did not finish. Check the update log."],
+  ["safe_mode_automatic","zh","Reeflat 在更新后自动进入安全模式。目标版本：2.4.1。"],
+  ["safe_mode_manual","en","Reeflat started in safe mode as requested. Target version: 2.4.1."],
+  ["unrecognized_fixture","zh","无法确认是否已更新至 2.4.1。请查看当前版本和更新记录。"]
+ ] as const;
+ for(const [outcome,locale,expected] of cases){
+  const {app}=await settingsApp(1280,"",false,{outcome,targetVersion:"2.4.1"},locale);
+  try{
+   await app.press("id:settings-tab-about");
+   await app.waitFor("text:"+expected);
+   expect(app.shows("text:2.4.1 · "+outcome)).toBe(false);
+  }finally{app.dispose();}
+ }
+});
+
+test("原生关于页可关闭本次提示，预览复制导出包含同一份脱敏更新记录",async()=>{
+ const {app,device}=await settingsApp(1280,"",false,{outcome:"incomplete",targetVersion:"2.4.2"});
+ try{
+  await app.press("id:settings-tab-about");
+  await app.waitFor("id:知道了");await app.press("id:知道了");
+  await app.waitUntil(()=>!app.shows("id:知道了"));
+  await app.press("id:settings-tab-general");await app.press("id:settings-tab-about");
+  expect(app.shows("id:知道了")).toBe(false);
+  await app.press("id:复制诊断摘要");
+  await app.waitUntil(()=>!!app.clipboard()?.includes("近期更新诊断（已脱敏）"));
+  const copied=app.clipboard()!;
+  expect(copied.includes("软件版本 — 2.4.2")).toBe(true);
+  expect(copied.endsWith("近期更新诊断（已脱敏）\n2026-12-23 verified stable")).toBe(true);
+  await app.press("id:预览脱敏诊断");await app.waitFor("text:"+copied);
+  await app.press("id:diagnostics >> id:导出诊断文件");
+  await app.waitUntil(()=>device.some(item=>(item as {content?:string})?.content===copied));
+  expect(device.some(item=>(item as {kind?:string})?.kind==="diagnostics")).toBe(true);
  }finally{app.dispose();}
 });

@@ -81,7 +81,7 @@ Android 打包 `bundle.nshc` 和权限清单。
 执行 `cargo build --locked -p reeflat-server`。
 按[服务部署说明](workbench.md)配置运行模式和密钥。
 本机健康检查使用 `reeflat-server --healthcheck`。
-浏览器访问要求 HTTPS。
+请在可信局域网内通过 HTTP 访问 Docker 工作台。
 
 ## Android
 

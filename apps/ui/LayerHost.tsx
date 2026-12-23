@@ -34,7 +34,7 @@ export const layers=createLayerRegistry(()=>{
 export function presentLayer(entry:NativeEntry){layers.open(entry);}
 export const layersVisible=()=>visible();
 export function layerOpen(key:string){revision();return layers.snapshot().some(entry=>entry.key===key);}
-export function LayerHost(){
+export function LayerHost(props:{titlebar?:number}){
   const entries=()=>{revision();return layers.snapshot() as NativeEntry[];};
   const recorded=new Map<string,{width:number;height:number}>();
   const initialized=new WeakSet<NativeEntry>();
@@ -47,7 +47,7 @@ export function LayerHost(){
     return placeLayer(entry.placement,viewport,bounds(entry),Math.max(entry.titlebar??0,entry.keyboard?safe().top:0),entry.anchor,entry.point);
   };
   const shade=()=>entries().find(entry=>entry.kind==="modal"||entry.kind==="confirm");
-  const shadeTop=()=>shade()?.titlebar??0;
+  const shadeTop=()=>props.titlebar||shade()?.titlebar||0;
   function inside(event:GestureResponderEvent){
     const top=layers.top() as NativeEntry|undefined;if(!top)return false;
     const at=placement(top),size=bounds(top);
@@ -100,15 +100,13 @@ export function LayerHost(){
      {!!current()&&<Frame entry={current()!}/>}{!!current()&&<Branch index={props.index+1}/>}</>;
   }
   function Backdrop(){
-   return <Overlay class="absolute inset-0">
-    <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
+   return <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
       onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchCancelCapture={()=>layers.cancelPointer()}
       onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
       <Branch index={0}/>
-    </View>
-   </Overlay>;
+    </View>;
   }
-  return <>{visible()&&<Backdrop/>}</>;
+  return <>{visible()&&(props.titlebar?<Backdrop/>:<Overlay class="absolute inset-0"><Backdrop/></Overlay>)}</>;
 }

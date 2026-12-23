@@ -56,7 +56,7 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
  const calls:string[]=[];
  const app=await open("./App.tsx",{width:1280,height:800,colorScheme:"light",platform:"windows",host:{handlers:{
   ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:true,language:"zh",mode:"light"}),
-  "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  "window.control":(action:unknown)=>{if(action!=="state")calls.push(String(action));return JSON.stringify({focused:true,maximized:false,fullscreen:false});},
   command:(packet:unknown)=>{
    const operation=JSON.parse(String(packet)).operationId;
    calls.push(operation);
@@ -66,7 +66,7 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   },
  }}});
  try{
-  await app.waitFor("text:sample");
+  await app.waitFor("text:不可用的面板");
   await app.waitFor("text:9+");
   expect(app.viewStyle("id:unread-badge")?.backgroundColor).toBe("#ebeef2ff");
   expect(badgeColors(light)).toEqual({backgroundColor:"#ebeef2",color:"#2c4f72"});
@@ -74,7 +74,24 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   expect(calls).toContain("platform.plugins.list");
   expect(app.shows("id:mode")).toBe(false);
   expect(app.shows("text:Preview")).toBe(false);
-  await app.rightClick("text:sample");
+  const reads=()=>calls.filter(action=>action==="platform.workspaces.read").length;
+  const beforeResize=reads();
+  for(const [width,height] of [[746,533],[1070,533],[1070,810],[746,533],[1280,800]]){
+   await app.setViewport(width,height);
+   const settings=app.layout("id:设置")!;
+   expect(settings.hidden||settings.clipped).toBe(false);
+   expect(settings.y+settings.height<=height&&settings.y>height-60).toBe(true);
+   expect(app.shows("text:不可用的面板")).toBe(true);
+  }
+  expect(reads()).toBe(beforeResize);
+  const layoutReads=()=>calls.filter(action=>action==="platform.workspaces.layout.read").length;
+  const beforeSettings=layoutReads();
+  await app.press("id:设置");
+  await app.waitFor("id:settings-tab-general");
+  await app.keyboard.press("escape");
+  await app.waitUntil(()=>!app.shows("id:settings-tab-general"));
+  expect(layoutReads()).toBe(beforeSettings);
+  await app.rightClick("text:不可用的面板");
   await app.waitFor("id:workbench-menu");
   expect(app.viewStyle("id:layer-backdrop")?.backgroundColor??"#00000000").toBe("#00000000");
   await app.press("text:编辑工作台界面");
@@ -86,7 +103,7 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   await app.waitFor("text:组件置顶");
   expect(app.shows("text:更多")).toBe(true);
   await app.keyboard.press("escape");
-  await app.rightClick("text:sample");
+  await app.rightClick("text:不可用的面板");
   await app.waitFor("text:复制组件");
   expect(app.shows("text:更多")).toBe(true);
   await app.keyboard.press("escape");
@@ -96,6 +113,12 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   await app.waitUntil(()=>app.layout("id:confirmation")?.x===430);
   expect(app.layout("id:layer-backdrop")?.y).toBe(34);
   expect(app.layout("id:confirmation")?.y).toBe(358);
+  await app.drag("text:Example >> nth=0",{x:48,y:0});
+  await app.press("role:button[最小化]");
+  await app.press("role:button[最大化]");
+  await app.press("role:button[关闭窗口]");
+  expect(calls.filter(action=>["drag","minimize","toggle-maximize","close"].includes(action))).toEqual(["drag","minimize","toggle-maximize","close"]);
+  expect(app.shows("id:confirmation")).toBe(true);
   await app.keyboard.press("escape");
   await app.waitFor("id:完成编辑");
   await app.press("id:完成编辑");
@@ -141,4 +164,93 @@ test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",
   expect(proof.layout("id:mode")?.width).toBe(32);
   expect(proof.shows("text:Preview")).toBe(false);
  }finally{proof.dispose();}
+});
+
+test("侧栏变宽后八向手柄布局随画布调整，拖移组件只在松手提交",async()=>{
+ for(const colorScheme of ["light","dark"] as const){
+  const width=colorScheme==="light"?1280:1040,height=800;
+  let panel={...initialLayout(0,1,1),x:.23,y:.2,width:.42,height:.42};
+  let sidebar=192,layoutRevision=0;
+  const changes:{x:number;y:number;width:number;height:number}[]=[];
+  const sideChanges:number[]=[];
+  const app=await open("./App.tsx",{width,height,colorScheme,platform:"windows",host:{handlers:{
+   ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:true,language:"zh",mode:colorScheme}),
+   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+   command:(packet:unknown)=>{
+    const {operationId,input}=JSON.parse(String(packet));
+    let result:unknown={items:[],unreadCount:0};
+    if(operationId==="platform.workspaces.read")result={context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{workspaceSidebarVisible:true,panelHeadersVisible:true},panels:[{workspaceId:"w",panelId:"p",viewKey:"one",moduleKey:"sample"}]};
+    if(operationId==="platform.ui.sidebars.read")result={state:"sidebar-0",widths:{"workspace-sidebar":sidebar}};
+    if(operationId==="platform.ui.sidebars.write"){sidebar=input.width;sideChanges.push(sidebar);result={state:"sidebar-"+sideChanges.length,widths:{"workspace-sidebar":sidebar}};}
+    if(operationId==="platform.workspaces.layout.read")result={layoutState:"panel-"+layoutRevision,layout:panel};
+    if(operationId==="platform.workspaces.layout.batch"){const [update]=input.updates;panel={...panel,x:update.x,y:update.y,width:update.width,height:update.height};changes.push({...panel});result={p:"panel-"+ ++layoutRevision};}
+    return JSON.stringify({ok:true,result});
+   }
+  }}});
+  try{
+   await app.waitFor("text:不可用的面板");
+   const divider="role:adjustable[workspace-sidebar]";
+   await app.waitFor(divider);
+   await app.drag(divider,{x:64,y:0});
+   expect(sideChanges).toEqual([256]);
+   await app.rightClick("text:不可用的面板");
+   await app.press("text:编辑工作台界面");
+   await app.waitFor("id:layout-mask");await app.press("id:layout-mask");
+   const mask=app.layout("id:layout-mask")!;
+   const handles:{x:number;y:number}[]=[];
+   const visit=(nodes:ReturnType<typeof app.layoutTree>)=>{
+    for(const node of nodes){
+     if(node.type==="view"&&node.frame.width===30&&node.frame.height===30&&node.children.some(child=>child.type==="canvas")){
+      const x=node.frame.x+15-mask.x,y=node.frame.y+15-mask.y;
+      if(x>=-2&&y>=-2&&x<=mask.width+2&&y<=mask.height+2)handles.push({x,y});
+     }
+     visit(node.children);
+    }
+   };
+   visit(app.layoutTree());
+   for(const direction of resizeDirections){
+    const d=direction.toLowerCase();
+    const x=d.includes("left")?0:d.includes("right")?mask.width:mask.width/2;
+    const y=d.includes("top")?0:d.includes("bottom")?mask.height:mask.height/2;
+    if(!handles.some(center=>Math.abs(center.x-x)<2&&Math.abs(center.y-y)<2))throw Error(colorScheme+" missing "+direction+" handle at "+x+","+y+": "+JSON.stringify(handles));
+   }
+   const at={x:mask.width/3,y:mask.height/3};
+   const before={...panel};
+   await app.touch([{id:1,actions:[{type:"down",target:"id:layout-mask",position:at},{type:"move",position:{x:at.x+27,y:at.y+19}}]}]);
+   expect(changes.length).toBe(0);
+   await app.touch([{id:1,actions:[{type:"up"}]}]);
+   await app.waitUntil(()=>changes.length===1);
+   const moved=app.layout("id:layout-mask")!;
+   expect([panel.width,panel.height]).toEqual([before.width,before.height]);
+   expect(Math.abs(moved.x-mask.x-27)<2&&Math.abs(moved.y-mask.y-19)<2).toBe(true);
+  }finally{app.dispose();}
+ }
+});
+
+test("打开面板失败时用本地化标题说明权限或未决状态",async()=>{
+ for(const [locale,code,expected] of [
+  ["zh","permission_denied","没有打开“每日笔记”的权限。"],
+  ["en","plugin_outcome_unknown","Could not confirm that “Daily notes” opened. Check the workspace before trying again."],
+  ["en","fixture_internal_detail","Could not open “Daily notes”. Check whether its extension is available."]
+ ] as const){
+  let attempted=0;
+  const app=await open("./App.tsx",{width:1280,height:800,platform:"windows",host:{handlers:{
+   ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:false,language:locale,mode:"light"}),
+   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+   command:(packet:unknown)=>{
+    const {operationId,id}=JSON.parse(String(packet));
+    if(operationId==="platform.views.open"){attempted++;return JSON.stringify({id,ok:false,code});}
+    const title={zh:"每日笔记",en:"Daily notes"};
+    const result=operationId==="platform.workspaces.read"?{context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{workspaceSidebarVisible:true,panelHeadersVisible:true},panels:[{workspaceId:"w",panelId:"p",moduleKey:"notes",viewKey:"main"}]}:
+     operationId==="platform.plugins.list"?{items:[{key:"notes",name:title,installed:true,enabled:true,registered:true,trustedBuiltin:true,bundled:true,views:[{key:"main",title,hosts:["desktopCanvas"]}]}]}:
+     operationId==="platform.ui.sidebars.read"?{widths:{}}:operationId==="platform.workspaces.layout.read"?{layoutState:"one",layout:initialLayout(0)}:{items:[],unreadCount:0};
+    return JSON.stringify({id,ok:true,result});
+   }
+  }}});
+  try{
+   await app.waitFor("text:"+expected);
+   expect(attempted).toBe(1);
+   expect(app.shows("text:Error: "+code)).toBe(false);
+  }finally{app.dispose();}
+ }
 });

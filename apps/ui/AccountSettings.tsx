@@ -7,13 +7,18 @@ import {invoke} from "./workbench";
 export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
 type Device={installationId:string;deviceId:string;label:string;platform:string;current:boolean;lastActiveAt:string};
 type Devices={installations:Device[];workspaceDevices:Device[];sessions:Device[]};
-type Challenge={devices:{id:string;displayName:string;platform:string}[];pendingDeviceId?:string};
+type Challenge={devices:{id:string;displayName:string;platform:string;lastSeenAt:string}[];pendingDeviceId?:string};
 type History={grants:{entitlementKey:string;endsAt:string;status:string}[];redemptions:{redeemedAt:string;entitlementKey:string}[]};
 type Methods={actions:Record<string,boolean>;identities:{identityId:string;provider:string;label:string;canUnbind:boolean}[]};
 type Scan={uri:string;code:string;expiresAt:string};
 const actions={email:"passwordSignIn","email-login":"emailCodeSignIn",register:"register",recover:"recover",phone:"phoneSignIn",wechat:"wechatSignIn","link-email":"bindEmail","link-phone":"bindPhone","link-wechat":"bindWechat"};
 type Mode=keyof typeof actions;
 export function displayNameValid(name:string){return [...name].length<=24&&/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _-]*$/u.test(name);}
+export function installationCode(installationId:string,peers:string[]){
+ let length=8;
+ while(length<installationId.length&&peers.some(peer=>peer!==installationId&&peer.endsWith(installationId.slice(-length))))length+=4;
+ return installationId.slice(-length);
+}
 export function Account(props:Page){
  const scope=props.scope;
  const t=message(scope),zh=()=>scope.locale()==="zh",context=scope.current().context;
@@ -106,6 +111,9 @@ export function Account(props:Page){
   const profile=await call<{displayName:string}>("profile.update",{displayName,expectedDisplayName:saved()});
   saved.set(profile.displayName);name.set(profile.displayName);editName.set(false);
  };
+ function seatDetail(id:string,platform:string,lastActiveAt:string,peers:string[]){
+  return [platform,t("sync.deviceLastActive",localTime(lastActiveAt,scope.locale())), "#"+installationCode(id,peers)].join(" · ");
+ }
  function confirm(title:string,target:string,detail:string,operation:string,fields:object={}){
   confirmAction(scope.locale(),target+" · "+detail,title,()=>perform(async()=>{await call(operation,fields);await complete();}));
  }
@@ -165,8 +173,11 @@ export function Account(props:Page){
   <Group title={t("account.security")}>
    {!!account()&&!signed()&&!limit()&&signIn()}
    {!!limit()&&<>
-    <Row first title={t("sync.chooseDeviceToSignOut")}/>
-    {limit()!.devices.map(device=><Row title={device.displayName} detail={device.platform}><Button disabled={busy()||!!limit()?.pendingDeviceId&&limit()?.pendingDeviceId!==device.id} label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.displayName,t("account.releaseSeatConfirm"),"login.replace",{deviceId:device.id})}/></Row>)}
+    <Row first title={t("sync.chooseDeviceToSignOut")} detail={t("account.installationCount",limit()!.devices.length)}/>
+    {limit()!.devices.map(device=>{
+     const detail=seatDetail(device.id,device.platform,device.lastSeenAt,limit()!.devices.map(installation=>installation.id));
+     return <Row title={device.displayName} detail={detail}><Button disabled={busy()||!!limit()?.pendingDeviceId&&limit()?.pendingDeviceId!==device.id} label={t("account.replaceSeat")} press={()=>confirm(t("account.replaceSeat"),device.displayName+" · "+detail,t("account.replaceSeatConfirm"),"login.replace",{deviceId:device.id})}/></Row>;
+    })}
     <Button label={t("account.cancelAction")} press={()=>perform(async()=>{await call("login.cancel");await complete();})}/>
    </>}
    {signed()&&<>
@@ -187,7 +198,11 @@ export function Account(props:Page){
    </Group>
    <Group title={t("account.devices")}>
     {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform||t("account.unknown")}/></Row>)}
-    {devices()?.installations.map(device=><Row title={device.label||device.platform} detail={[device.platform,localTime(device.lastActiveAt,scope.locale())].filter(Boolean).join(" · ")}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),device.label,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>)}
+    {devices()&&<Row title={t("account.installationCount",devices()!.installations.length)}/>}
+    {devices()?.installations.map(device=>{
+     const detail=seatDetail(device.installationId,device.platform,device.lastActiveAt,devices()!.installations.map(installation=>installation.installationId));
+     return <Row title={device.label||device.platform} detail={device.current?t("account.currentDevice")+" · "+detail:detail}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),(device.label||device.platform)+" · "+detail,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>;
+    })}
     <Row title={t("account.activeSessions",devices()?.sessions.length??0)}/>
     <Button label={t("sync.signOut")} press={()=>confirm(t("sync.signOut"),account()?.account?.emailLabel??"Reeflat",t("account.signOutConfirm"),"logout")}/>
     {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):session.installationId} detail={localTime(session.lastActiveAt,scope.locale())}/>)}

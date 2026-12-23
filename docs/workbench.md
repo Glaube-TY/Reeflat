@@ -3,7 +3,7 @@
 Windows 和 Android 通过 NSH 调用 Rust。
 插件视图受租约和权限限制。
 后台服务在独立的 QuickJS 运行器中执行。
-界面尚处于启动阶段。
+在工作台中打开笔记、任务和其他已启用的组件。未启用的扩展可在设置中管理。
 
 ## 服务部署
 
@@ -24,10 +24,8 @@ docker build --target workbench -t reeflat-workbench .
 
 | 配置 | 要求 |
 | --- | --- |
-| REEFLAT_ORIGIN | 外部 HTTPS 来源，不含路径 |
-| REEFLAT_TLS_CERT、REEFLAT_TLS_KEY | 证书链与私钥的容器内路径 |
+| REEFLAT_ORIGIN | 外部 HTTP 来源，如 http://10.0.0.2:8787，不含路径 |
 | REEFLAT_BIND | 镜像默认监听 0.0.0.0:8787 |
-| REEFLAT_REVERSE_PROXY | 设为 1 时只允许回环监听。代理负责 TLS 并保留 Host |
 | REEFLAT_SECRET_FILE | 卷保护密钥，默认 /run/secrets/volume，32 个随机字节 |
 | REEFLAT_SPACE、REEFLAT_SETTINGS | 工作台空间和安装配置，默认 /data/root、/data/installation |
 | REEFLAT_WEB | 工作台静态资源，镜像默认 /web |
@@ -43,6 +41,8 @@ docker build --target workbench -t reeflat-workbench .
 
 ## 访问
 
+Docker 仅提供 HTTP。请在可信局域网内使用。
+HTTP 不加密口令和会话。请勿将端口暴露到公网。
 浏览器通过同源 `POST /api/auth/login` 登录。
 会话保存在当前标签页。不要在 URL 中传令牌。
 API 客户端使用 Bearer 令牌访问 `/api/catalog` 和 `/api/openapi.json`。

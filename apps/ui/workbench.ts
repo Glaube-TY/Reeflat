@@ -64,7 +64,12 @@ export function permits(plugin:Plugin,view:Declaration,panels:Member[]){
  const local=panels.filter(p=>p.moduleKey===plugin.key);
  return (plugin.maxInstances==null||local.length<plugin.maxInstances)&&(view.maxInstances==null||local.filter(p=>p.viewKey===view.key).length<view.maxInstances);
 }
-export async function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string){
+export type WorkbenchRecovery={
+ before:(current:Workbench,operation:"change"|"preferences",input:object)=>Promise<void>;
+ refresh:(current:Workbench)=>Promise<void>;
+};
+export async function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery){
+ await recovery?.before(current,operation,payload);
  const fields=operation==="change"?{state:current.state,...payload}:payload;
  const input={requestId,context:current.context,...fields};
  const receipt={context:current.context,requestId};
@@ -72,14 +77,14 @@ export async function transact(current:Workbench,operation:"change"|"preferences
  try{result=await invoke("platform.workspaces."+operation,input);}
  catch(reason){
   const status=await invoke<{outcome:string;result:unknown}|null>("platform.workspaces.outcome",receipt).catch(()=>null);
-  if(!status||status.outcome==="unknown")throw reason;
-  if(status.outcome==="rejected"){
-   await invoke("platform.workspaces.forget",receipt).catch(()=>{});
+  if(status?.outcome!=="confirmed"){
+   if(recovery)await recovery.refresh(current);
+   else if(status?.outcome==="rejected")await invoke("platform.workspaces.forget",receipt).catch(()=>{});
    throw reason;
   }
   result=status.result;
  }
- await invoke("platform.workspaces.forget",receipt).catch(()=>{});
+ await invoke("platform.workspaces.forget",receipt).catch(()=>recovery?.refresh(current));
  return result;
 }
 export const fallbackLayout=(index:number):PanelLayout=>({x:index%2===0?.06:.52,y:.08+(Math.floor(index/2)%3)*.28,width:.42,height:.24,zIndex:index,locked:false,viewConfigJson:"{}"});

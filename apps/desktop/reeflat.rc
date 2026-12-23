@@ -1,0 +1,25 @@
+101 ICON "reeflat.ico"
+
+1 VERSIONINFO
+FILEVERSION @numbers@,0
+PRODUCTVERSION @numbers@,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Reeflat"
+            VALUE "FileVersion", "@version@"
+            VALUE "InternalName", "@name@"
+            VALUE "OriginalFilename", "@name@.exe"
+            VALUE "ProductName", "Reeflat"
+            VALUE "ProductVersion", "@version@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -16,10 +16,11 @@ import {MobileBento,openSurface,closeSurface,type Summary} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
 import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
 import {MobileSearch} from "./MobileSearch";
+import {WorkspaceRecoveryPanel,type WorkspaceRecovery} from "./WorkspaceRecovery";
 import type {NoticeRoute} from "./notification-feed";
 import type {SearchRoute} from "./mobile-search";
 
-type Props={registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
+type Props={recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
 function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>void;extensions:()=>void}){
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
@@ -70,18 +71,22 @@ export function MobileWorkbench(p:Props){
    issue.set(next.conflict?"conflict":"");
   }catch{if(alive&&ticket===request)issue.set("loadFailed");}
  }
+ let readingStatus=false;
  async function status(){
-  if(p.seed.browser)return;
+  if(readingStatus)return;
+  readingStatus=true;
   try{
    const result=await invoke<Record<string,number>>("platform.sync.status.read",{context:current().context});
-   sync.set(result.conflicts||result.validationFailed||result.pendingMaterialization?"settings.syncNeedsAttention":result.pendingReceive||result.pendingSend?"settings.syncing":"");
-  }catch{sync.set("sync.statusUnavailable");}
+   if(alive)sync.set(result.conflicts||result.validationFailed||result.pendingMaterialization?"settings.syncNeedsAttention":result.pendingReceive||result.pendingSend?"settings.syncing":"");
+  }catch{if(alive)sync.set("sync.statusUnavailable");}
+  finally{readingStatus=false;}
  }
- const options:Parameters<typeof MobileSettings>[0]["options"]={appearance:p.appearance,seed:p.seed,locale:()=>p.locale,current,reload,
-  change:async fields=>{await transact(current(),"change",fields,await allocate());await reload();},
+ const statusPoll=p.seed.browser?setInterval(()=>{if(onHome()&&!refreshing())void status();},3000):undefined;
+ const options:Parameters<typeof MobileSettings>[0]["options"]={appearance:p.appearance,seed:p.seed,locale:()=>p.locale,current,reload,recovery:p.recovery,
+  change:async fields=>{await transact(current(),"change",fields,await allocate(),p.recovery);await reload();},
   preferences:async patch=>{
    const previous=current().preferences;
-   await transact(current(),"preferences",{preferences:{...previous,id:previous.id??await allocate(),...patch}},await allocate());await reload();
+   await transact(current(),"preferences",{preferences:{...previous,id:previous.id??await allocate(),...patch}},await allocate(),p.recovery);await reload();
   }};
  const deliveries=signal<{serial:number;item:Reference;workspace:string}[]>([]);
  const referenceFocus=new WeakMap<string[],()=>void>();
@@ -245,7 +250,7 @@ export function MobileWorkbench(p:Props){
    void Promise.resolve().then(()=>{if(!alive)return;void snapshot();void status();void updateBadge().catch(()=>{});});
   }else reset();
  });
- cleanup(()=>{alive=false;round++;clearTimeout(release);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
+ cleanup(()=>{alive=false;round++;clearTimeout(release);clearInterval(statusPoll);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
  const hidden=(show:boolean)=>show?"flex" as const:"none" as const;
  const attention=()=>!!issue();
  function Edit(){
@@ -274,6 +279,7 @@ export function MobileWorkbench(p:Props){
  <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()||"sync.syncStatus")} dot={!!sync()} press={()=>settings("sync")}/>
  <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={notices}/>
  </View>
+ <WorkspaceRecoveryPanel recovery={p.recovery} current={current} locale={()=>p.locale} adopted={next=>{current.set(next);p.apply(next);}}/>
  {attention()&&<Edit/>}
  <View class="flex-row flex-wrap" style={{marginTop:Math.max(12,Math.min(20,windowSize().height*.025)),marginBottom:Math.max(16,Math.min(24,windowSize().height*.03)),rowGap:16}}>
  {[...icons(),undefined].map(entry=>{

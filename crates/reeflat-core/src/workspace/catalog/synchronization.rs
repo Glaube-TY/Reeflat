@@ -13,7 +13,10 @@ const RELAY: &str = "s3-relay";
 pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
         name,
-        "platform.sync.maintenance.read"
+        "platform.sync.status.read"
+            | "platform.sync.conflicts.list"
+            | "platform.sync.relay.read"
+            | "platform.sync.maintenance.read"
             | "platform.sync.maintenance.change"
             | "platform.local-api.remote-address.read"
             | "platform.local-api.remote-address.write"
@@ -59,10 +62,23 @@ impl Host {
                         && ctx.transport == "http"
                         && ctx.browser_session
                         && ctx.view_client.is_some()
-                        && ctx.session().is_none()),
+                        && ctx.session().is_none()
+                        && (name != "platform.sync.status.read"
+                            || !ctx.browser_desktop && !ctx.external_agent)),
             DENIED,
         )?;
         let v = argument(bytes)?;
+        if ctx.browser_session
+            && matches!(
+                name,
+                "platform.sync.conflicts.list" | "platform.sync.relay.read"
+            )
+        {
+            require(
+                !ctx.external_agent && !ctx.browser_desktop && shape(&v, "context", ""),
+                DENIED,
+            )?;
+        }
         let op = name
             .trim_start_matches("platform.")
             .trim_start_matches("sync.");
@@ -181,6 +197,9 @@ impl Host {
                 Ok(json!(next))
             }
             "status.read" => {
+                if ctx.browser_session {
+                    require(shape(&v, "context", ""), INVALID)?;
+                }
                 let s = self.root.inner.lock().unwrap();
                 s.check()?;
                 let mut result = progress(&s)?;

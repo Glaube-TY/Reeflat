@@ -233,6 +233,25 @@ impl Host {
     }
 }
 
+fn workspace_targets(input: &Value) -> Vec<&str> {
+    if input["action"] == "reorder"
+        && let Some(order) = input["order"].as_array()
+    {
+        return order.iter().filter_map(Value::as_str).collect();
+    }
+    let workspace = string(input, "workspaceId");
+    vec![if workspace.is_empty() { "*" } else { workspace }]
+}
+
+fn overlaps_workspace(previous: &Value, next: &Value) -> bool {
+    let previous = workspace_targets(previous);
+    workspace_targets(next).iter().any(|target| {
+        previous
+            .iter()
+            .any(|prior| prior == target || *prior == "*" || *target == "*")
+    })
+}
+
 impl Host {
     fn shared_command(&self, request: &str, op: &str, input: &Value) -> Result<Value> {
         require(is_id(request), INVALID)?;
@@ -273,6 +292,26 @@ impl Host {
         {
             require(hash == fingerprint, CONFLICT)?;
             return Err(UNKNOWN);
+        }
+        {
+            let mut statement = runtime.prepare(
+                "SELECT request_id,input_json,request_fingerprint FROM platform_command_intents WHERE device_key=? AND operation_key=?",
+            )?;
+            let mut pending = statement.query(params![self.device, op])?;
+            while let Some(row) = pending.next()? {
+                let input_json: String = row.get(1)?;
+                let retained = wire::decode_value(input_json.as_bytes()).map_err(|_| BAD)?;
+                if op == "workspace" && !overlaps_workspace(&retained, input) {
+                    continue;
+                }
+                let retained_id: String = row.get(0)?;
+                let retained_fingerprint: String = row.get(2)?;
+                require(
+                    state.prepare("SELECT 1 FROM local_command_receipts WHERE device_id=? AND request_id=? AND owner_domain_key='platform' AND request_fingerprint=?")?
+                        .exists(params![self.device, retained_id, retained_fingerprint])?,
+                    CONFLICT,
+                )?;
+            }
         }
         require(
             runtime.query_row("SELECT count(*) FROM platform_command_intents", [], |r| {
