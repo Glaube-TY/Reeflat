@@ -33,7 +33,7 @@ fn sign(v: &Value) -> String {
     )
 }
 #[test]
-fn go_vectors() {
+fn account_binding_vectors() {
     let mut results = json!({});
     let mut history = KeyHistory::default();
     history

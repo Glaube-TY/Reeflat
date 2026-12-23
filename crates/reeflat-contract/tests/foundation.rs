@@ -33,7 +33,7 @@ fn typed_ids_and_reserved_sources() {
     }
     macro_rules! roundtrip{($($kind:ty),*)=>{$(
  let reserved=<$kind>::allocate().unwrap();
- let bytes=wire::go_json(&reserved).unwrap();
+ let bytes=wire::to_json(&reserved).unwrap();
  assert_eq!(reserved,serde_json::from_slice::<$kind>(&bytes).unwrap());
  assert_eq!(reserved.to_string().parse::<$kind>().unwrap(),reserved);
  assert!(id(10).to_uppercase().parse::<$kind>().is_err());
@@ -70,7 +70,7 @@ fn typed_ids_and_reserved_sources() {
         .register(&mut registry, description.identity.clone())
         .unwrap();
     description.title = "b".into();
-    let renamed: Description = wire::decode(&wire::go_json(&description).unwrap()).unwrap();
+    let renamed: Description = wire::decode(&wire::to_json(&description).unwrap()).unwrap();
     assert_eq!(renamed.identity, description.identity);
     binding
         .register(&mut registry, renamed.identity.clone())
@@ -186,7 +186,7 @@ fn claims_and_widening() {
 
 #[test]
 fn signed_patch_and_replay() {
-    let mut patch:Patch=wire::decode(&wire::go_json(&json!({"Request":id(1),"Author":id(2),"Dataset":id(3),"Collection":id(4),"Record":id(5),"Catalog":id(6),"Channel":"local","Revision":1,"Strict":true,"Parents":[id(6)],"ReadHeads":{(id(7)):""},"Writes":{(id(7)):{"Kind":"text","Scalar":"a"}}})).unwrap()).unwrap();
+    let mut patch:Patch=wire::decode(&wire::to_json(&json!({"Request":id(1),"Author":id(2),"Dataset":id(3),"Collection":id(4),"Record":id(5),"Catalog":id(6),"Channel":"local","Revision":1,"Strict":true,"Parents":[id(6)],"ReadHeads":{(id(7)):""},"Writes":{(id(7)):{"Kind":"text","Scalar":"a"}}})).unwrap()).unwrap();
     let field = Definition {
         id: id(7),
         kind: Kind::Text,

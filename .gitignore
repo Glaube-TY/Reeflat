@@ -24,16 +24,5 @@ local.properties
 *.sqlite*
 *.jks
 *.keystore
-/apps/desktop/src-tauri/
-/apps/desktop/test/
-/apps/android/app/src/test/
-/apps/mobile/
-/apps/web/
 /apps/ui/generated-emoji/
-/fixtures/
-/kernel/
-/packages/*/test/
-/plugins/*/test/
-/runtime/*/test/
-/sdk/*/test/
-/tool/
+/tool/run_scoped_test*.ps1

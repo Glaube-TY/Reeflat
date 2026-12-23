@@ -1,6 +1,6 @@
 use crate::{
     identity::valid_id,
-    wire::{Checked, SAFE, go_json},
+    wire::{Checked, SAFE, to_json},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -599,7 +599,7 @@ pub struct Patch {
 impl Patch {
     pub fn signing_bytes(&self) -> Checked<Vec<u8>> {
         let mut message = b"reeflat/field-patch/1\n".to_vec();
-        message.extend(go_json(self).map_err(|_| INVALID)?);
+        message.extend(to_json(self).map_err(|_| INVALID)?);
         Ok(message)
     }
     fn matches(&self, s: &Snapshot) -> bool {

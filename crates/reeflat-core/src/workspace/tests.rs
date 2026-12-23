@@ -37,7 +37,7 @@ pub(super) fn create() -> Result<(tempfile::TempDir, Arc<Proof>, Root)> {
     Ok((parent, secrets, root))
 }
 #[test]
-fn go_master_shape_and_pragmas() -> Result<()> {
+fn database_schema_and_pragmas() -> Result<()> {
     let parent = tempfile::tempdir()?;
     let db = database::connections(parent.path(), true)?;
     let mut tables = 0;
@@ -84,7 +84,7 @@ fn go_master_shape_and_pragmas() -> Result<()> {
     Ok(())
 }
 #[test]
-fn go_envelopes_and_classification() -> Result<()> {
+fn envelopes_and_classification() -> Result<()> {
     let secrets = Arc::new(Proof::default());
     let g: Generation = serde_json::from_slice(fixture!("generation.json"))?;
     assert_eq!(encode(&g)?, fixture!("generation.json"));

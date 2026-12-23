@@ -278,7 +278,7 @@ fn wire_layers_preserve_input_and_marshal_results() {
     );
     let schema = OperationSchema::from_source(br#"{"type":"number","minimum":-0}"#).unwrap();
     assert_eq!(
-        go_json(&schema).unwrap(),
+        to_json(&schema).unwrap(),
         br#"{"minimum":0,"type":"number"}"#
     );
     let desktop = EnvironmentSupport::decode(&json!({"frontends":["desktop"]})).unwrap();

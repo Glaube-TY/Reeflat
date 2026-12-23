@@ -23,11 +23,15 @@ fn compare(left: &[u8], right: &[u8]) {
         let excerpt = |v: &[u8]| {
             String::from_utf8_lossy(&v[i.saturating_sub(55)..v.len().min(i + 135)]).to_string()
         };
-        panic!("byte {i} Rust {} Go {}", excerpt(left), excerpt(right))
+        panic!(
+            "byte {i} actual {} expected {}",
+            excerpt(left),
+            excerpt(right)
+        )
     }
 }
 #[test]
-fn signed_go_histories() -> Result<()> {
+fn signed_record_histories() -> Result<()> {
     let cases = include_bytes!("../../../tests/records/cases.json");
     let scenarios: Vec<Scenario> = serde_json::from_slice(cases).unwrap();
     compare(&encode(&scenarios)?, cases);

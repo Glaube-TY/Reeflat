@@ -179,8 +179,8 @@ pub fn ordered_object(fields: &[(&str, Value)]) -> Checked<Vec<u8>> {
     ))
 }
 
-struct GoFormat;
-impl serde_json::ser::Formatter for GoFormat {
+struct WireFormat;
+impl serde_json::ser::Formatter for WireFormat {
     fn write_raw_fragment<W: Write + ?Sized>(
         &mut self,
         out: &mut W,
@@ -208,11 +208,11 @@ impl serde_json::ser::Formatter for GoFormat {
     }
 }
 
-pub fn go_json<T: Serialize>(value: &T) -> Checked<Vec<u8>> {
+pub fn to_json<T: Serialize>(value: &T) -> Checked<Vec<u8>> {
     let mut bytes = Vec::new();
     value
         .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut bytes, GoFormat,
+            &mut bytes, WireFormat,
         ))
         .map_err(|_| INVALID)?;
     let text = String::from_utf8(bytes).map_err(|_| INVALID)?;
@@ -226,7 +226,7 @@ pub fn go_json<T: Serialize>(value: &T) -> Checked<Vec<u8>> {
 }
 
 pub fn marshal_json<T: Serialize>(value: &T) -> Checked<Vec<u8>> {
-    normalize_json(&go_json(value)?)
+    normalize_json(&to_json(value)?)
 }
 
 pub fn normalize_json(source: &[u8]) -> Checked<Vec<u8>> {

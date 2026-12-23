@@ -406,7 +406,7 @@ pub struct CallEffect {
 }
 impl CallEffect {
     pub fn result<T: Serialize>(value: &T) -> Self {
-        match wire::go_json(value).and_then(|bytes| {
+        match wire::to_json(value).and_then(|bytes| {
             let encoded = String::from_utf8(bytes).map_err(|_| INVALID)?;
             RawValue::from_string(encoded).map_err(|_| INVALID)
         }) {

@@ -109,7 +109,7 @@ fn vector(group: &str, input: &Value) -> Value {
         "id" => json!(is_id(raw)),
         "cell" => {
             let cell: Cell = serde_json::from_slice(bytes).unwrap();
-            assert_eq!(go_json(&cell).unwrap(), bytes);
+            assert_eq!(to_json(&cell).unwrap(), bytes);
             json!(result(cell.validate()))
         }
         "patch" => {
@@ -129,7 +129,7 @@ fn vector(group: &str, input: &Value) -> Value {
                 .into_bytes();
                 packet.resize(input[1].as_u64().unwrap() as usize, b' ');
             }
-            json!(String::from_utf8(go_json(&bind().handle_frame(&ctx, &packet)).unwrap()).unwrap())
+            json!(String::from_utf8(to_json(&bind().handle_frame(&ctx, &packet)).unwrap()).unwrap())
         }
         "error" => json!(Failure::Cause(raw.into()).code()),
         "api" => json!(
@@ -164,7 +164,7 @@ fn vector(group: &str, input: &Value) -> Value {
                     &OperationSchema::decode(&json!({})).unwrap(),
                 ),
             };
-            json!(String::from_utf8(go_json(&descriptor).unwrap()).unwrap())
+            json!(String::from_utf8(to_json(&descriptor).unwrap()).unwrap())
         }
         "response" => {
             let response = Response {
@@ -180,7 +180,7 @@ fn vector(group: &str, input: &Value) -> Value {
                 }],
                 ..Response::default()
             };
-            json!(String::from_utf8(go_json(&response).unwrap()).unwrap())
+            json!(String::from_utf8(to_json(&response).unwrap()).unwrap())
         }
         "cancel" => {
             let ctx = Context::default();
@@ -189,7 +189,7 @@ fn vector(group: &str, input: &Value) -> Value {
             let id = active.id.clone();
             let duplicate = calls.begin(&ctx, bytes).is_err();
             let cancel = calls.cancel(&id);
-            let reply = go_json(&bind().handle_frame(&active.context, bytes)).unwrap();
+            let reply = to_json(&bind().handle_frame(&active.context, bytes)).unwrap();
             drop(active);
             json!([
                 id,

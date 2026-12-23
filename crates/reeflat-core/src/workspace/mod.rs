@@ -136,7 +136,7 @@ fn utc() -> Result<String> {
         .map_err(|_| BAD)
 }
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
-    wire::go_json(v).map_err(|_| BAD)
+    wire::to_json(v).map_err(|_| BAD)
 }
 fn canonical(v: &Value) -> Result<String> {
     String::from_utf8(wire::canonical(v).map_err(|_| BAD)?).map_err(|_| BAD)

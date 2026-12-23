@@ -40,7 +40,7 @@ fn asset(byte: u8, rev: i32) -> Value {
     json!({"requestId":uid(208+rev),"expectedRevision":rev,"manifest":{"attachmentId":uid(210),"versionId":uid(211+rev*2),"objectId":uid(212+rev*2),"sha256":digest([byte]),"layout":"whole","bytes":1},"offset":0,"name":"example.txt","mime":"text/plain","contentBase64":STANDARD.encode([byte])})
 }
 #[test]
-fn go_acknowledgments_and_heads() -> Result<()> {
+fn acknowledgments_and_heads() -> Result<()> {
     let (parent, secrets, root) = create()?;
     let plugin = session(&root)?;
     let ack = call(&plugin, "files.write", write())?;
