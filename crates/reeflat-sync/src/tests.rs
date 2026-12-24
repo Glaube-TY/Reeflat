@@ -350,7 +350,7 @@ async fn same_principal_distinct_entries_and_revocation() {
         if allowed {
             assert_eq!(
                 body["result"],
-                json!({"protocol":1,"received":0,"materialized":0,"pendingMaterialization":0,
+                json!({"protocol":2,"received":0,"materialized":0,"pendingMaterialization":0,
                     "conflicts":0,"validationFailed":0,"pendingSend":0,"pendingReceive":0,"owners":[]})
             );
         }

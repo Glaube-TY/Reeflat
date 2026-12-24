@@ -18,6 +18,7 @@ mod application;
 mod backup;
 pub mod catalog;
 mod database;
+mod position;
 mod preferences;
 pub mod records;
 mod recovery;
@@ -49,7 +50,7 @@ const CONFIRM: Error = Error("directory_confirmation_required");
 const UNKNOWN: Error = Error("unknown");
 const FORMAT: &str = "reeflat-workspace";
 const PURPOSE: &str = "reeflat-workspace-generation:1";
-const FLOOR: &str = "database/format-workspace-1";
+const FLOOR: &str = "database/format-workspace-2";
 const GENERATIONS: &str = "database/generations";
 const ROLES: [&str; 4] = ["core", "state", "index", "runtime"];
 const RECOVERY: &str = "files/.platform/recovery/offline-snapshot";
@@ -112,6 +113,47 @@ fn id() -> Result<String> {
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     reeflat_contract::sha256(bytes.as_ref()).unwrap()
 }
+fn note_revisions(info: &mut Value, bytes: &[u8]) {
+    if info["fileExtension"] != "md" {
+        return;
+    }
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Some(front) = source.trim_start_matches('\u{feff}').strip_prefix("---\n") else {
+        return;
+    };
+    let Some((metadata, body)) = front.split_once("\n---\n") else {
+        return;
+    };
+    let meaningful = metadata
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("\"updated\":"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    info["metadataRevision"] = json!(digest(meaningful));
+    info["bodyRevision"] = json!(digest(body));
+}
+
+#[test]
+fn note_parts_have_independent_revisions() {
+    let parts = |title: &str, stamp: u8, body: &str| {
+        let mut info = json!({"fileExtension":"md"});
+        note_revisions(
+            &mut info,
+            format!("---\n\"title\": \"{title}\"\n\"updated\": {stamp}\n---\n{body}").as_bytes(),
+        );
+        info
+    };
+    let first = parts("Book", 1, "A");
+    let renamed = parts("Index", 2, "A");
+    let edited = parts("Index", 3, "B");
+    assert_ne!(first["metadataRevision"], renamed["metadataRevision"]);
+    assert_eq!(first["bodyRevision"], renamed["bodyRevision"]);
+    assert_eq!(edited["metadataRevision"], renamed["metadataRevision"]);
+    assert_ne!(edited["bodyRevision"], renamed["bodyRevision"]);
+}
+
 fn valid_digest(hash: &str) -> bool {
     hash.len() == 64
         && hash
@@ -174,7 +216,7 @@ pub fn validate_manifest(source: &[u8]) -> Result<()> {
     require(!fields["format"].is_null(), BAD)?;
     require(fields["format"] == FORMAT, UNSUPPORTED)?;
     require(fields.get("formatVersion").is_some(), BAD)?;
-    require(fields["formatVersion"].as_i64() == Some(1), UNSUPPORTED)?;
+    require(fields["formatVersion"].as_i64() == Some(2), UNSUPPORTED)?;
     if let Some(features) = fields.get("requiredFeatures") {
         require(
             features == &json!([]) || features == &json!([SPARSE_FORMAT]),
@@ -367,7 +409,7 @@ impl Root {
             let g = Generation {
                 required_features: vec![SPARSE_FORMAT.into()],
                 format: FORMAT.into(),
-                format_version: 1,
+                format_version: 2,
                 created_at: utc()?,
                 generation: id()?,
                 store_group_id: id()?,
@@ -490,7 +532,7 @@ impl Root {
     fn initial_workspace(&self) -> Result<(String, String, String)> {
         let stores = self.inner.lock().unwrap();
         stores.check()?;
-        Ok(stores.db[1].query_row("SELECT name,module_key,view_key FROM workspaces JOIN workspace_panels USING(workspace_id) ORDER BY sort_order LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        Ok(stores.db[1].query_row("SELECT name,module_key,view_key FROM workspaces JOIN workspace_panels USING(workspace_id) ORDER BY position LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
     }
 }
 impl Drop for Root {

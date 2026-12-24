@@ -64,7 +64,7 @@ export function Account(props:Page){
   catch(reason){
    const code=reason instanceof Error?reason.message:"unknown";
    if(code.includes("limit")&&!signed())limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));
-   error.set(code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):code.includes("password")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
+   error.set(code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
   }finally{busy.set(false);scope.writing.delete("account");}
  }
  const local=()=>closeDialog();

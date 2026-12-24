@@ -1,4 +1,119 @@
 use super::*;
+#[test]
+fn parent_and_child_arrival_preserves_content_and_path() -> Result<()> {
+    for delete_first in [true, false] {
+        for edit in [true, false] {
+            let (_dir, _proof, root) = tests::create()?;
+            let workspace = root.read_workbench()?["workspaces"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let panel = id()?;
+            {
+                let stores = root.inner.lock().unwrap();
+                let db = &stores.db[1];
+                let insert = || -> Result<()> {
+                    database::reserve(db, &panel, "workspace-panel")?;
+                    db.execute(
+                        "INSERT INTO workspace_panels VALUES(?,?,'notes','main',1,1,NULL)",
+                        params![panel, workspace],
+                    )?;
+                    Ok(())
+                };
+                let remove = || {
+                    db.execute(
+                        "UPDATE workspaces SET deleted_at=updated_at WHERE workspace_id=?",
+                        [&workspace],
+                    )
+                };
+                if edit {
+                    insert()?;
+                }
+                if delete_first {
+                    remove()?;
+                }
+                if edit {
+                    db.execute(
+                        "UPDATE workspace_panels SET updated_at=2 WHERE panel_id=?",
+                        [&panel],
+                    )?;
+                } else {
+                    insert()?;
+                }
+                if !delete_first {
+                    remove()?;
+                }
+            }
+            let view = root.read_workbench()?;
+            let protected = view["displaced"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["panelId"] == panel)
+                .expect("retained child");
+            assert_eq!(protected["workspaceId"], workspace);
+            assert_eq!(protected["moduleKey"], "notes");
+            assert!(protected["parentName"].is_string());
+            assert!(
+                !view["panels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["panelId"] == panel)
+            );
+            println!("parent removed first={delete_first}, child edit={edit}, path retained");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn observed_clear_preserves_new_members() -> Result<()> {
+    for count in [127, 128, 129, 257] {
+        let (_dir, _proof, root) = tests::create()?;
+        let stores = root.inner.lock().unwrap();
+        let db = stores.db[1].unchecked_transaction()?;
+        let workspace: String =
+            db.query_row("SELECT workspace_id FROM workspaces LIMIT 1", [], |r| {
+                r.get(0)
+            })?;
+        let mut ids = vec![];
+        for _ in 0..=count {
+            let panel = id()?;
+            database::reserve(&db, &panel, "workspace-panel")?;
+            db.execute(
+                "INSERT INTO workspace_panels VALUES(?,?,'sample','main',1,1,NULL)",
+                params![panel, workspace],
+            )?;
+            ids.push(panel);
+        }
+        let new = ids.pop().ok_or(BAD)?;
+        let clear = json!({"workspaceId":workspace,"removed":2,"members":ids});
+        clear_panels(&db, &clear)?;
+        clear_panels(&db, &clear)?;
+        assert_eq!(db.query_row("SELECT panel_id FROM workspace_panels WHERE module_key='sample' AND deleted_at IS NULL",[],|r|r.get::<_,String>(0))?,new);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM panel_removals", [], |r| r
+                .get::<_, usize>(0))?,
+            count
+        );
+    }
+    Ok(())
+}
+pub(super) fn clear_panels(db: &Connection, clear: &Value) -> Result<()> {
+    let workspace = clear["workspaceId"].as_str().ok_or(INVALID)?;
+    let members = clear["members"].as_array().ok_or(INVALID)?;
+    let stamp = clear["removed"].as_i64().ok_or(INVALID)?;
+    require(
+        is_id(workspace) && members.len() <= 2048 && (0..=253402300799).contains(&stamp),
+        INVALID,
+    )?;
+    for member in members {
+        let id = member.as_str().filter(|id| is_id(id)).ok_or(INVALID)?;
+        db.execute("INSERT INTO panel_removals VALUES(?,?,?) ON CONFLICT(workspace_id,panel_id) DO UPDATE SET removed_at=max(removed_at,excluded.removed_at)",params![workspace,id,stamp])?;
+        db.execute("UPDATE workspace_panels SET deleted_at=max(updated_at,?1),updated_at=max(updated_at,?1) WHERE workspace_id=?2 AND panel_id=?3",params![stamp,workspace,id])?;
+    }
+    Ok(())
+}
 use service::device_key;
 pub(super) const PANEL_SCOPE: &str = " FROM workspace_panels p JOIN workspaces w ON w.workspace_id=p.workspace_id JOIN entity_ownerships o ON o.entity_id=p.panel_id WHERE p.workspace_id=? AND p.deleted_at IS NULL AND w.deleted_at IS NULL AND o.data_class='platform' AND o.owner_domain_key='platform' AND o.entity_type_key='workspace-panel' AND o.container_entity_id IS NULL AND o.purged_at IS NULL";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -401,7 +516,7 @@ impl Root {
         let conflicts=tx.prepare("SELECT type,entity_id FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','workspace-panel','user-preferences') AND length(conflicts)>4")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let mut workspaces = database::rows(
             &tx,
-            "SELECT workspace_id AS id,name FROM workspaces WHERE deleted_at IS NULL ORDER BY sort_order,created_at,workspace_id LIMIT 129",
+            "SELECT workspace_id AS id,name FROM workspaces WHERE deleted_at IS NULL ORDER BY position,workspace_id LIMIT 129",
         )?;
         let mut panels = database::rows(
             &tx,
@@ -412,22 +527,26 @@ impl Root {
             Error("body_too_large"),
         )?;
         for w in &mut workspaces {
+            if let Some(rank)=tx.query_row("SELECT (SELECT count(*) FROM workspaces w WHERE w.deleted_at IS NULL AND w.workspace_id<>m.workspace_id AND w.position<m.position) FROM workspace_moves m WHERE workspace_id=? ORDER BY logical_seq DESC,writer_gen DESC,op_id DESC LIMIT 1 OFFSET 1",[w["id"].as_str().ok_or(BAD)?],|row|row.get::<_,usize>(0)).optional()?{
+                w["previousIndex"]=json!(rank);
+            }
             if conflicts.contains(&("workspace".into(), w["id"].as_str().ok_or(BAD)?.into())) {
                 w["conflicted"] = json!(true)
             }
         }
         for p in &mut panels {
             if conflicts.contains(&(
-                "workspace".into(),
-                p["workspaceId"].as_str().ok_or(BAD)?.into(),
-            )) || conflicts.contains(&(
                 "workspace-panel".into(),
                 p["panelId"].as_str().ok_or(BAD)?.into(),
             )) {
                 p["conflicted"] = json!(true)
             }
         }
-        let mut result = json!({"preferences":preferences,"state":workbench_state(&stores.g,&tx)?,"workspaces":workspaces,"panels":panels});
+        let displaced = database::rows(
+            &tx,
+            "SELECT p.workspace_id AS workspaceId,w.name AS parentName,p.panel_id AS panelId,p.module_key AS moduleKey,p.view_key AS viewKey FROM workspace_panels p JOIN workspaces w USING(workspace_id) WHERE p.deleted_at IS NULL AND w.deleted_at IS NOT NULL ORDER BY p.panel_id",
+        )?;
+        let mut result = json!({"listGeneration":stores.g.space_id,"displaced":displaced,"preferences":preferences,"state":workbench_state(&stores.g,&tx)?,"workspaces":workspaces,"panels":panels});
         if !conflicts.is_empty() {
             result["conflictCount"] = json!(conflicts.len())
         }
@@ -462,12 +581,6 @@ impl Root {
                     )?
                     .exists([w])?,
                 Error("not_found"),
-            )?;
-            require(
-                !stores.db[1]
-                    .prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='workspace' AND entity_id=? AND length(conflicts)>4")?
-                    .exists([w])?,
-                CONFLICT,
             )?;
             require(expected == stamp(&body)?, CONFLICT)?;
             if active.as_deref() != Some(w) {

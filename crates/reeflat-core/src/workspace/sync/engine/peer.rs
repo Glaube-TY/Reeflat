@@ -15,7 +15,7 @@ impl PeerScope {
         require(is_id(space) && is_id(epoch) && space != epoch, INVALID)?;
         Ok(Self {
             required_features: vec![SPARSE_FORMAT.into()],
-            protocol: 1,
+            protocol: 2,
             space_id: space.into(),
             mode_epoch: epoch.into(),
         })
@@ -650,7 +650,9 @@ impl RelayStream<'_> {
         let mut events = vec![];
         for u in &batch.units {
             require(transaction(&tx, &u.transaction.id)?.is_none(), FORK)?;
-            project_unit(&tx, &path, u, None)?;
+            if project_unit(&tx, &path, u, None)?.1["echo"] == true {
+                continue;
+            }
             for c in &u.changes {
                 events.push(c.invalidation(&batch.request_id, 0))
             }
@@ -689,8 +691,11 @@ impl RelayStream<'_> {
                 require(db.execute("UPDATE sync_outbox SET status='sent' WHERE request_id=? AND epoch=? AND body_sha256=? AND status IN ('queued','sent')",params![batch.request_id,epoch,digest(&raw)])?==1,CONFLICT)?;
                 serde_json::from_value(prior)?
             };
+            let request = batch.request_id.clone();
             self.publish(root, batch, heads, ms)?;
-            require(!self.receive(root, ms, |_| None)?.is_empty(), WAIT)?;
+            self.receive(root, ms, |_| None)?;
+            let stores = root.inner.lock().unwrap();
+            require(stores.db[1].prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=? AND status='terminal'")?.exists([epoch,&request])?,WAIT)?;
             count += 1;
         }
         Ok(count)

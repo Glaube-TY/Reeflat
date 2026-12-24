@@ -11,11 +11,11 @@ import {TextMergeReview} from "./markdown/MergeReview";
 const metrics=["received","materialized","pendingMaterialization","conflicts","validationFailed","pendingSend","pendingReceive"];
 type Member={id:string;displayName:string;current:boolean;platform:string;status:string;generation?:string;available?:boolean};
 type Plan={planId:string;drafts:number;pending:number;unknown:number;conflicts:number;address?:string;serverKey?:string;occupied?:boolean};
-type Hub={role:string;state:string;paused:boolean;hostEnabled:boolean;canToggle:boolean;canEnable:boolean;canJoinEmptySpace:boolean;location?:{address:string;remoteAddress?:string};serverKey?:string;address?:string};
+type Hub={role:string;state:string;paused:boolean;hostEnabled:boolean;canToggle:boolean;canEnable:boolean;canJoinEmptySpace:boolean;spaceJoinPending?:boolean;location?:{address:string;remoteAddress?:string};serverKey?:string;address?:string};
 type Location={endpoint:string;region:string;bucket:string;prefix:string;virtualHosted:boolean};
 type Relay={mode?:string;location?:Location;paused:boolean;phase?:string;administrator:boolean;acceleration:boolean;code?:string};
 type Maintenance={role:string;stage:string;sealSeq?:string;sealHash?:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;deviceId:string;count:number}[]};
-type Version={transactionId:string;local:boolean;deleted:boolean};
+type Version={content?:object;transactionId:string;local:boolean;deleted:boolean};
 type Conflict={fileId:string;fingerprint:string;name:string;versions:Version[]};
 type Chunk={fileId:string;contentBase64:string;offset:number;nextOffset:number|null;size:number};
 function client(scope:SettingsScope){
@@ -158,7 +158,7 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
  const read=(transactionId?:string)=>readConflictText(item.fileId,offset=>call<Chunk>("conflicts.version",{fingerprint:item.fingerprint,transactionId,offset}));
  const own=item.versions.find(version=>version.local);
  if(!own)throw Error("conflict");
- const [base,local,remote]=await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
+ const [base,local,remote]=own.content&&candidate.content?["",JSON.stringify(own.content,null,2),JSON.stringify(candidate.content,null,2)]:await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
  const receipt={requestId:await allocate(),fileId:item.fileId,conflictFingerprint:item.fingerprint,transactionId:candidate.transactionId};
  const unknown=signal(false),busy=signal(false);
  async function apply(body?:string,transactionId=candidate.transactionId){
@@ -170,16 +170,22 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
   if(busy())return;
   busy.set(true);
   try{
-   const result=await call<{requestId:string;status:string;published:boolean}>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(body===undefined?{}:{sourceBase64:bytes64(new TextEncoder().encode(body))})});
+   type Outcome={requestId:string;status:string;published:boolean};
+   let result=await call<Outcome>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(body===undefined?{}:{sourceBase64:bytes64(new TextEncoder().encode(body))})});
+   for(const delay of [150,350,700,1200,1800]){
+    if(result.requestId!==receipt.requestId||result.status!=="unknown")break;
+    await new Promise(done=>setTimeout(done,delay));
+    result=await call<Outcome>("conflicts.outcome",receipt);
+   }
    if(result.requestId!==receipt.requestId||result.status!=="confirmed"||!result.published)throw Error("unknown");
    await closeDialog();await after();
   }catch{unknown.set(true);throw Error(t("sync.recoveryIsUnconfirmedCheckTheOriginalRequest"));}
   finally{busy.set(false);}
  }
- dialog(scope,"merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!unknown()&&!busy()}>
+ dialog(scope,"merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!own.content&&!unknown()&&!busy()}>
    <View class="flex-row flex-wrap" style={{gap:16}}>
     <Button variant="text" label={t("sync.keepCurrentVersion")} disabled={busy()||unknown()} press={()=>apply(undefined,own.transactionId)}/>
-    <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted} press={()=>apply()}/>
+    <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted&&!candidate.content} press={()=>apply()}/>
    </View>
   </TextMergeReview>
  {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
@@ -207,7 +213,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
   return state.write(async()=>{
    const result=await call<Plan>(action,params);
    if(action==="connection.write"&&result.planId){await review(true,result);return;}
-   if(["connection.write","relay.configure","relay.join","relay.initialize"].includes(action))clear();
+   if(["connection.write","connection.join","relay.configure","relay.join","relay.initialize"].includes(action))clear();
    if(action==="authority.enable"||action==="connection.write")await relay.refresh();
   });
  };
@@ -232,10 +238,10 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
    </Row>)}
   </>);
  }
- function manual(){
+ function manual(join=false){
   if(!secureAddress(value("address"))&&!/^http:\/\/(?:[\d.]+|\[[\da-f:]+\])(?::\d{1,5})?\/?$/i.test(value("address")))return invalid("address");
   if(!/^[a-f\d]{64}$/i.test(value("serverKey")))return invalid("serverKey");
-  return request("connection.write",{address:value("address"),serverKey:value("serverKey").toLowerCase()});
+  return request(join?"connection.join":"connection.write",{address:value("address"),serverKey:value("serverKey").toLowerCase()});
  }
  function storage(){
   const endpoint=value("endpoint").trim(),region=value("region").trim(),bucket=value("bucket").trim(),prefix=value("prefix").trim();
@@ -287,14 +293,15 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
    {!!hub.value().serverKey&&<Row title={t("sync.hubFingerprint")} detail={hub.value().serverKey}/>}
    {hub.value().canToggle&&<Toggle disabled={hub.disabled()||!props.eligible} title={t("sync.hostOnThisDevice")} checked={hub.value().hostEnabled} change={enabled=>request("authority.enable",{enabled})}/>}
    {hub.value().canEnable&&!hub.value().canToggle&&<Button label={t("sync.enableDataHub")} disabled={!props.eligible} press={()=>request("authority.enable")}/>}
-   {hub.value().canJoinEmptySpace&&<Button label={t("sync.joinEmptySpace")} disabled={!props.eligible} press={()=>request("connection.join")}/>}
+   {hub.value().spaceJoinPending&&<Row title={zh()?"重新打开应用以完成加入":"Reopen the app to finish joining"}/>}
    <Toggle title={zh()?"暂停同步":"Pause sync"} checked={hub.value().paused} disabled={hub.disabled()} change={paused=>request("connection.pause",{paused})}/>
    <Row><Button label={t("settings.syncNow")} disabled={!props.eligible||hub.disabled()||hub.value().paused} press={()=>request("connection.check")}/>
     <Button label={zh()?"同步成员":"Members"} press={()=>members(false)}/>
     <Button label={t("sync.chooseHubDevice")} disabled={!props.eligible} press={()=>members(false,true)}/>
    </Row>
    {field("address",t("sync.hubAddress"))}{field("serverKey",t("sync.hubFingerprint"),false,64)}
-   <Row><Button label={t("sync.bindDataHub")} disabled={!props.eligible||hub.disabled()} press={manual}/>
+   <Row><Button label={t("sync.bindDataHub")} disabled={!props.eligible||hub.disabled()} press={()=>manual()}/>
+    {hub.value().canJoinEmptySpace&&!hub.value().spaceJoinPending&&<Button label={t("sync.joinEmptySpace")} disabled={!props.eligible||hub.disabled()} press={()=>manual(true)}/>}
     {hub.value().role==="client"&&<Button label={zh()?"重新绑定":"Rebind"} press={()=>review(true)}/>}
    </Row>
    {hub.feedback()}
@@ -345,7 +352,7 @@ export function Synchronization(props:Page){
  const mobile=scope.seed.mobile;
  const overview=guarded<Record<string,number>>(scope,"status",async()=>{
   const status=await call<Record<string,number>>("status.read");
-  if(status.protocol!==1||metrics.some(key=>!Number.isSafeInteger(status[key])||status[key]<0))throw Error("invalid_sync_status");
+  if(status.protocol!==2||metrics.some(key=>!Number.isSafeInteger(status[key])||status[key]<0))throw Error("invalid_sync_status");
   return status;
  },{});
  const metricWidth=signal(0),inset=()=>scope.seed.mobile?16:20;
@@ -358,7 +365,7 @@ export function Synchronization(props:Page){
  const conflicts=guarded<{items:Conflict[]}>(scope,"conflicts",()=>call("conflicts.list"),{items:[]});
  return <View style={{gap:mobile?20:16}}>
   <Group title={t("sync.overview")} titleInset={mobile?4:undefined}>
-   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):"Sync v1"} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
+   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):"Sync v2"} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
     {overview.phase()==="failed"&&<Button variant="text" label={t("sync.retry")} press={overview.refresh}/>}
     <Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("sync.maintenance")} press={()=>maintenance(scope)}/>
    </Row>

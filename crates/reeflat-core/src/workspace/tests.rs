@@ -80,7 +80,7 @@ fn database_schema_and_pragmas() -> Result<()> {
         tables += count;
         objects += master.len();
     }
-    assert_eq!((tables, objects), (80, 203));
+    assert_eq!((tables, objects), (83, 213));
     Ok(())
 }
 #[test]

@@ -190,6 +190,13 @@ unsafe extern "system" fn window(
     let main = parent.0 as usize == PRIMARY.load(Ordering::Acquire);
     unsafe {
         match message {
+            WM_ACTIVATE if main && (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
+                let captured = windows::Win32::UI::Input::KeyboardAndMouse::GetCapture();
+                if captured == parent || IsChild(parent, captured).as_bool() {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+                return DefWindowProcW(parent, message, wparam, lparam);
+            }
             WM_CLOSE if main => notify(EXIT),
             WM_ACTIVATE if main && (wparam.0 & 0xffff) != WA_INACTIVE as usize => {
                 placement::resume_background_maximize(parent);
@@ -264,12 +271,15 @@ unsafe extern "system" fn window(
                     && windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0
                 {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                    return DefWindowProcW(
+                    let result = DefWindowProcW(
                         parent,
                         WM_NCLBUTTONDOWN,
                         WPARAM(HTCAPTION as usize),
                         LPARAM(((cursor.y as u16 as u32) << 16 | cursor.x as u16 as u32) as isize),
                     );
+                    fit_surface(parent);
+                    notify(RESIZE);
+                    return result;
                 }
             }
             WM_COPYDATA if main => {
@@ -825,7 +835,7 @@ fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
     if !path.is_absolute() || path.join("manifest.json").try_exists()? {
         return Err(Error("incompatible_root"));
     }
-    if !path.join("database/format-workspace-1").is_file() {
+    if !path.join("database/format-workspace-2").is_file() {
         return Err(Error("unsupported_format"));
     }
     let manifest = path.join("reeflat.json");

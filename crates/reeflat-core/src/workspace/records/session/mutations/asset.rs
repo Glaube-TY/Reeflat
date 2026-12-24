@@ -70,12 +70,13 @@ impl Session<'_> {
         Ok(json!({"received":received,"complete":true,"receipt":ack}))
     }
     pub(super) fn persist_asset(
-        &self,
+        module: &str,
         db: &Connection,
         values: &Value,
         replace: bool,
     ) -> Result<()> {
         let m: Manifest = serde_json::from_value(values["manifest"].clone())?;
+        require(m.validate().is_ok() && m.bytes > 0, ARG)?;
         let prior = string(values, "predecessor");
         if replace {
             require(db.prepare("SELECT 1 FROM sparse_attachments a WHERE attachment=? AND version_id=? AND NOT EXISTS(SELECT 1 FROM sparse_attachments b WHERE b.predecessor=a.version_id)")?.exists(params![m.attachment_id,prior])?,CONFLICT)?
@@ -90,7 +91,7 @@ impl Session<'_> {
                     params![
                         uuid,
                         serde_json::to_value(kind)?.as_str(),
-                        source(&self.module),
+                        source(module),
                         m.attachment_id,
                         m.version_id
                     ],
@@ -117,7 +118,7 @@ impl Session<'_> {
             "INSERT INTO sparse_assets VALUES(?,?,?)",
             params![
                 m.attachment_id,
-                field(&self.module, ASSETS, "manifest"),
+                field(module, ASSETS, "manifest"),
                 m.version_id
             ],
         )?;

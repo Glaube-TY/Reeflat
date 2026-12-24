@@ -27,6 +27,12 @@ impl Host {
         let _mutation = write.then(|| self.mutation.lock().unwrap());
         ctx.check_current().map_err(|_| DENIED)?;
         let device = &self.device;
+        let lease = ctx
+            .view_client
+            .as_ref()
+            .filter(|_| ctx.browser_desktop)
+            .map(|client| digest(format!("{}:{client}", self.device)));
+        let selection_device = lease.as_ref().unwrap_or(device);
         let root = &self.root;
         let workspace = string(&v, "workspaceId");
         let panel = string(&v, "panelId");
@@ -37,7 +43,7 @@ impl Host {
             "platform.workspaces.read" => {
                 require(shape(&v, "", ""), INVALID)?;
                 let mut result = root.read_workbench()?;
-                let selection = root.workspace_selection(device, None)?;
+                let selection = root.workspace_selection(selection_device, None)?;
                 require(result["state"] == selection["workbenchState"], CONFLICT)?;
                 result["context"] = json!(self.context);
                 result["selectionState"] = selection["selectionState"].clone();
@@ -90,7 +96,10 @@ impl Host {
             }
             "platform.workspaces.select" => {
                 require(shape(&v, "context selectionState workspaceId", ""), INVALID)?;
-                root.workspace_selection(device, Some((string(&v, "selectionState"), workspace)))
+                root.workspace_selection(
+                    selection_device,
+                    Some((string(&v, "selectionState"), workspace)),
+                )
             }
             "platform.workspaces.layout.read" => {
                 require(shape(&v, "workspaceId panelId", ""), INVALID)?;
@@ -234,11 +243,6 @@ impl Host {
 }
 
 fn workspace_targets(input: &Value) -> Vec<&str> {
-    if input["action"] == "reorder"
-        && let Some(order) = input["order"].as_array()
-    {
-        return order.iter().filter_map(Value::as_str).collect();
-    }
     let workspace = string(input, "workspaceId");
     vec![if workspace.is_empty() { "*" } else { workspace }]
 }
@@ -342,7 +346,7 @@ impl Host {
             Ok(value) => {
                 receipt[op] = value.clone();
                 if !changed.is_empty() {
-                    stores.queue_workbench(request, &changed)?;
+                    stores.queue_workbench(request, &changed, Some(input))?;
                 }
                 record(&tx, &receipt)?;
                 tx.commit()?;
@@ -378,9 +382,7 @@ impl Host {
         let workspace = string(input, "workspaceId");
         let panel = string(input, "panelId");
         let stamp = now();
-        require(input["state"] == workbench_state(g, db)?, CONFLICT)?;
-        require(!db.prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','workspace-panel') AND length(conflicts)>4")?.exists([])?,CONFLICT)?;
-        if !matches!(action, "create" | "reorder") {
+        if !matches!(action, "create" | "recover" | "discard") {
             require(
                 db.prepare("SELECT 1 FROM workspaces WHERE workspace_id=? AND deleted_at IS NULL")?
                     .exists([workspace])?,
@@ -398,29 +400,36 @@ impl Host {
                     LARGE,
                 )?;
                 reserve(db, workspace, "workspace")?;
-                db.execute("INSERT INTO workspaces SELECT ?,?,NULL,coalesce(max(sort_order),-1)+1,?,?,NULL FROM workspaces WHERE deleted_at IS NULL",params![workspace,string(input,"name"),stamp,stamp])?;
+                let position = position::place(db, g, input)?;
+                db.execute(
+                    "INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,NULL)",
+                    params![workspace, string(input, "name"), position, stamp, stamp],
+                )?;
             }
             "rename" => {
+                if let Some(observed) = input["observedName"].as_str() {
+                    let name: String = db.query_row(
+                        "SELECT name FROM workspaces WHERE workspace_id=?",
+                        [workspace],
+                        |r| r.get(0),
+                    )?;
+                    if observed != name {
+                        require(db.prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='workspace' AND entity_id=? AND json_array_length(CAST(conflicts AS TEXT))=0")?.exists([workspace])?,CONFLICT)?;
+                        changed.push(("workspace", workspace.into()));
+                        return Ok(
+                            json!({"state":workbench_state(g,db)?,"workspaceId":workspace,"panelId":panel}),
+                        );
+                    }
+                }
                 db.execute("UPDATE workspaces SET name=?,updated_at=max(updated_at,?) WHERE workspace_id=?",params![string(input,"name"),stamp,workspace])?;
             }
             "remove" => {
                 db.execute("UPDATE workspaces SET deleted_at=max(updated_at,?),updated_at=max(updated_at,?) WHERE workspace_id=?",params![stamp,stamp,workspace])?;
             }
             "reorder" => {
-                let order = array(input, "order");
-                require(
-                    db.query_row(
-                        "SELECT count(*) FROM workspaces WHERE deleted_at IS NULL",
-                        [],
-                        |r| r.get::<_, usize>(0),
-                    )? == order.len(),
-                    CONFLICT,
-                )?;
-                for (position, key) in order.iter().enumerate() {
-                    let key = key.as_str().ok_or(INVALID)?;
-                    require(db.execute("UPDATE workspaces SET sort_order=?,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NULL",params![position,stamp,key])?==1,CONFLICT)?;
-                    changed.push(("workspace", key.into()));
-                }
+                let position = position::place(db, g, input)?;
+                require(db.execute("UPDATE workspaces SET position=?,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NULL",params![position,stamp,workspace])?==1,CONFLICT)?;
+                changed.push(("workspace", workspace.into()));
             }
             "createPanel" => {
                 let module = string(input, "moduleKey");
@@ -452,7 +461,30 @@ impl Host {
                 )?;
                 changed.push(("workspace-panel", panel.into()));
             }
-            "removePanel" | "clearPanels" => {
+            "recover" => {
+                require(db.execute("UPDATE workspaces SET deleted_at=NULL,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NOT NULL",params![stamp,workspace])?==1,CONFLICT)?;
+                changed.push(("workspace", workspace.into()));
+            }
+            "discard" | "reparent" => {
+                require(db.execute("UPDATE workspace_panels SET workspace_id=CASE WHEN ?1='reparent' THEN ?2 ELSE workspace_id END,updated_at=max(updated_at,?3),deleted_at=CASE WHEN ?1='discard' THEN max(updated_at,?3) END WHERE panel_id=?4 AND deleted_at IS NULL AND workspace_id IN (SELECT workspace_id FROM workspaces WHERE deleted_at IS NOT NULL)",params![action,workspace,stamp,panel])?==1,CONFLICT)?;
+                changed.push(("workspace-panel", panel.into()));
+            }
+            "clearPanels" => {
+                let members = if input.get("members").is_some() {
+                    input["members"].clone()
+                } else {
+                    let mut query=db.prepare("SELECT panel_id FROM workspace_panels WHERE workspace_id=? AND deleted_at IS NULL ORDER BY panel_id")?;
+                    json!(
+                        query
+                            .query_map([workspace], |r| r.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    )
+                };
+                let clear = json!({"workspaceId":workspace,"members":members,"removed":stamp});
+                preferences::clear_panels(db, &clear)?;
+                changed.push(("panel-clear", canonical(&clear)?));
+            }
+            "removePanel" => {
                 let mut statement=db.prepare("UPDATE workspace_panels SET deleted_at=max(updated_at,?1),updated_at=max(updated_at,?1) WHERE workspace_id=?2 AND deleted_at IS NULL AND (?3='' OR panel_id=?3) RETURNING panel_id")?;
                 for id in statement
                     .query_map(params![stamp, workspace, panel], |r| r.get::<_, String>(0))?

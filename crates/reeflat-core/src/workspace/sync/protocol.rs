@@ -70,7 +70,7 @@ pub fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
 }
 pub fn signing_bytes(request: &Value, server: &str, join: bool) -> Result<Vec<u8>> {
     require(
-        request["protocol"] == 1 && request["requiredFeatures"] == json!([SPARSE_FORMAT]),
+        request["protocol"] == 2 && request["requiredFeatures"] == json!([SPARSE_FORMAT]),
         VERSION,
     )?;
     let mut v = request.clone();
@@ -80,7 +80,7 @@ pub fn signing_bytes(request: &Value, server: &str, join: bool) -> Result<Vec<u8
     } else {
         ("handshake", json!({"nasPublicKey":server,"handshake":v}))
     };
-    Ok(format!("reeflat-workspace-sync:1:{name}\n{}", canonical(&body)?).into_bytes())
+    Ok(format!("reeflat-workspace-sync:2:{name}\n{}", canonical(&body)?).into_bytes())
 }
 #[derive(Default)]
 pub struct GroupControl {

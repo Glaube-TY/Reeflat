@@ -283,6 +283,9 @@ impl Host {
         }
         self.root
             .queue_choice(epoch, &generation, request, selected.clone())?;
+        if let Some(thread) = self.replication.lock().unwrap().as_ref() {
+            thread.thread().unpark();
+        }
         Ok(result("unknown", selected))
     }
 }

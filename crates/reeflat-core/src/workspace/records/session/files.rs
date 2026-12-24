@@ -310,6 +310,9 @@ impl Session<'_> {
             )?;
             self.settle(s, &c).map_err(|_| UNKNOWN)?;
             let mut result = c.committed();
+            if c.module_key == "notes" && c.extension == "md" {
+                note_revisions(&mut result, &c.bytes(s)?);
+            }
             if self.has_conflict(s, &c.file)? {
                 result["conflicted"] = json!(true)
             }
@@ -519,7 +522,11 @@ impl Session<'_> {
             .map_err(|_| UNKNOWN)?;
         self.checkpoint("projected")?;
         self.cleanup(s, c).map_err(|_| UNKNOWN)?;
-        Ok(c.committed())
+        let mut result = c.committed();
+        if c.module_key == "notes" {
+            note_revisions(&mut result, bytes);
+        }
+        Ok(result)
     }
 }
 impl Session<'_> {

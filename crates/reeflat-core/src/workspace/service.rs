@@ -40,7 +40,14 @@ pub(super) fn valid_change(v: &Value, request: &str) -> bool {
                 "panelId" | "moduleKey" | "viewKey" | "name" => {
                     s.as_str().is_some_and(|x| !x.is_empty())
                 }
-                "order" => action == "reorder",
+                "leftId" | "rightId" | "listGeneration" => action == "reorder" && s.is_string(),
+                "observedName" => action == "rename" && s.as_str().is_some_and(|v| v.len() <= 4096),
+                "members" => {
+                    action == "clearPanels"
+                        && s.as_array().is_some_and(|a| {
+                            a.len() <= 2048 && a.iter().all(|v| v.as_str().is_some_and(is_id))
+                        })
+                }
                 _ => false,
             })
         })
@@ -48,16 +55,15 @@ pub(super) fn valid_change(v: &Value, request: &str) -> bool {
         return false;
     }
     if action == "reorder" {
-        return workspace.is_empty()
-            && v.get("workspaceId").is_some()
+        return is_id(workspace)
             && plain
             && name.is_empty()
             && panel.is_empty()
-            && v["order"].as_array().is_some_and(|a| {
-                let mut seen = BTreeSet::new();
-                (1..=128).contains(&a.len())
-                    && a.iter()
-                        .all(|item| item.as_str().is_some_and(|s| is_id(s) && seen.insert(s)))
+            && is_id(string("listGeneration"))
+            && ["leftId", "rightId"].iter().all(|key| {
+                v[*key]
+                    .as_str()
+                    .is_some_and(|s| s.is_empty() || is_id(s) && s != workspace)
             });
     }
     is_id(workspace)
@@ -65,11 +71,11 @@ pub(super) fn valid_change(v: &Value, request: &str) -> bool {
             "create" | "rename" => {
                 plain && panel.is_empty() && !name.trim().is_empty() && name.len() <= 4096
             }
-            "remove" | "clearPanels" => plain && panel.is_empty() && name.is_empty(),
+            "recover" | "remove" | "clearPanels" => plain && panel.is_empty() && name.is_empty(),
             "createPanel" => {
                 is_id(panel) && plugin_key(module) && plugin_key(view) && name.is_empty()
             }
-            "removePanel" => is_id(panel) && plain && name.is_empty(),
+            "reparent" | "discard" | "removePanel" => is_id(panel) && plain && name.is_empty(),
             _ => false,
         }
 }
@@ -332,7 +338,7 @@ impl Services<'_> {
         let value = match operation {
             "platform.storage.describe" => {
                 let g = root.generation();
-                json!({"spaceId":g.space_id,"deviceId":g.device_id,"storage":"sqlite","formatVersion":1,"syncPolicy":policy()})
+                json!({"spaceId":g.space_id,"deviceId":g.device_id,"storage":"sqlite","formatVersion":2,"syncPolicy":policy()})
             }
             "system.status" => {
                 json!({"platform":os,"architecture":arch,"workspaceReady":true,"storage":"sqlite","timeUTC":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).map_err(|_|BAD)?})
@@ -497,7 +503,7 @@ impl Services<'_> {
                     })
                     .collect::<Vec<_>>();
                 Ok(
-                    json!({"formatVersion":1,"snapshotsSupported":true,"offline":self.root.offline(),"lastFailure":last,"items":items}),
+                    json!({"formatVersion":2,"snapshotsSupported":true,"offline":self.root.offline(),"lastFailure":last,"items":items}),
                 )
             }
             "list" => {

@@ -5,17 +5,19 @@ import {presentLayer,layers,focusRing} from "./LayerHost";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
 export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];pending?:string;spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
-export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown;assistantBadge?:number;assistantBind?:(node:ViewRef)=>void;fullscreen:(value:boolean)=>void}){
+export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown;assistantBadge?:number;assistantBind?:(node:ViewRef)=>void;onDeactivate?:()=>void;fullscreen:(value:boolean)=>void}){
  const zh=()=>props.locale==="zh",max=signal(false),focused=signal(true),hoverClose=signal(false);
  const color=()=>theme()[focused()?"titlebar-text":"titlebar-inactive-text"];
  let last=0,drag:{x:number;y:number}|undefined,live=true;
  const control=async(action:string)=>{
   const reply=JSON.parse(await host.call<string>("window.control",action));
   if(!live)return;
+  if(!reply.focused){cancelDrag();props.onDeactivate?.();}
   max.set(reply.maximized);focused.set(reply.focused);props.fullscreen(reply.fullscreen);
  };
- const poll=setInterval(()=>void control("state").catch(()=>{}),400);
- cleanup(()=>{live=false;clearInterval(poll);});
+ function cancelDrag(){drag=undefined;last=0;}
+ const poll=setInterval(()=>void control("state").catch(cancelDrag),400);
+ cleanup(()=>{cancelDrag();live=false;clearInterval(poll);});
  function key(label:string,icon:SymbolName,action:string){
   const close=action==="close";
   return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
@@ -28,9 +30,9 @@ export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown
  }
  return <View class="flex-row items-center" style={{height:34,flexShrink:0,backgroundColor:theme()["titlebar-bg"],borderBottomWidth:1,borderColor:theme()["titlebar-border"]}}>
   <View class="flex-1 flex-row items-center" style={{paddingLeft:12,gap:8,height:33}}
-   onTouchStart={event=>{drag={x:event.pageX,y:event.pageY};}}
+   onBlur={cancelDrag} onTouchStart={event=>{props.onDeactivate?.();drag={x:event.pageX,y:event.pageY};}}
    onTouchMove={event=>{if(drag&&Math.hypot(event.pageX-drag.x,event.pageY-drag.y)>4){drag=undefined;last=0;run(()=>control("drag"));}}}
-   onTouchCancel={()=>drag=undefined}
+   onTouchCancel={cancelDrag}
    onTouchEnd={()=>{if(drag){const stamp=Date.now();if(stamp-last<450){run(()=>control("toggle-maximize"));last=0;}else last=stamp;drag=undefined;}}}>
    <Icon name="reeflat-logo" size={18} builtin color={color()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:parseFloat(theme()["titlebar-font-size"]),color:color()}}>{props.name}</Text>
   </View>

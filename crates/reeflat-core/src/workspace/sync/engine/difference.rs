@@ -103,7 +103,7 @@ impl Contents {
 }
 fn message(bytes: &[u8]) -> Vec<u8> {
     format!(
-        "reeflat-workspace-sync:1:offline-difference\n{}",
+        "reeflat-workspace-sync:2:offline-difference\n{}",
         digest(bytes)
     )
     .into_bytes()

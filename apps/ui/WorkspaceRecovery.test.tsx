@@ -29,7 +29,7 @@ test("重开保留原意图，未决时阻止同范围，也不改写其他范�
  expect(recovery.blocked(workbench,"preferences",{})).toBe(false);
  const rejected=async(action:()=>Promise<unknown>)=>{try{await action();return false;}catch{return true;}};
  expect(await rejected(()=>recovery.before(workbench,"change",{workspaceId}))).toBe(true);
- expect(await rejected(()=>recovery.before(workbench,"change",{action:"reorder",order:[workspaceId,"other"]}))).toBe(true);
+ expect(await rejected(()=>recovery.before(workbench,"change",{action:"reorder",workspaceId,leftId:"other",rightId:""}))).toBe(true);
  expect(await rejected(()=>recovery.before(workbench,"change",{workspaceId:"other"}))).toBe(false);
  expect(await rejected(()=>recovery.before(workbench,"preferences",{}))).toBe(false);
  expect(await rejected(()=>recovery.adopt(workbench,recovery.entries(workbench)[0]))).toBe(true);
@@ -85,7 +85,7 @@ test("写前重读允许等值推进，拒绝目标、成员、权限和信封�
  };
  expect(accepts({...workbench,state:"next"})).toBe(true);
  for(const field of ["state","context","requestId"])expect(accepts(workbench,{...rename,[field]:"override"})).toBe(false);
- for(const patch of [{context:"other"},{workspaces:[]},{workspaces:[{id:workspaceId,name:"Saved",conflicted:true}]},{workspaces:[{id:workspaceId,name:"Remote"}]},{panels:[{workspaceId,panelId:"p",moduleKey:"notes",viewKey:"main"}]}])expect(accepts({...workbench,...patch})).toBe(false);
+ for(const patch of [{context:"other"},{workspaces:[]},{workspaces:[{id:workspaceId,name:"Saved",conflicted:true}]},{workspaces:[{id:workspaceId,name:"Remote"}]}])expect(accepts({...workbench,...patch})).toBe(false);
  expect(accepts(workbench,{action:"createPanel",workspaceId,panelId:"new",moduleKey:"disabled",viewKey:"main"})).toBe(false);
  for(const locale of ["en","zh"] as const)expect(actionFailureText(locale,"private/path?secret=abc")).toBe(actionFailureText(locale,"operation_failed"));
 });

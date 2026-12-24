@@ -919,7 +919,7 @@
   "sync.signOut": "Sign out",
   "sync.smsDeliveryIsCurrentlyUnavailable": "SMS delivery is currently unavailable.",
   "sync.stateChangedCheckTheOriginalSpaceYourInput": "Check the device clock, then check sync.",
-  "sync.syncConflicts": "File conflicts",
+  "sync.syncConflicts": "Sync conflicts",
   "sync.dataChangedDraftKept": "The data changed. Your draft is still available.",
   "sync.reloadLatestData": "Reload latest data",
   "sync.syncService": "Sync service",

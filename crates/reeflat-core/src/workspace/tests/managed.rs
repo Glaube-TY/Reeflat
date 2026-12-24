@@ -776,7 +776,7 @@ fn conflict_graph_and_client_choice() -> Result<()> {
             ],
         )?;
     }
-    root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{epoch}"),canonical(&json!({"protocol":1,"role":"client","epoch":epoch,"stage":"active","decisionId":id()?,"memberGeneration":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
+    root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{epoch}"),canonical(&json!({"protocol":2,"role":"client","epoch":epoch,"stage":"active","decisionId":id()?,"memberGeneration":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
     let choice = call(&plugin, "files.conflicts.resolve", resolve.clone())?;
     assert_eq!(choice["published"], false);
     assert_eq!(

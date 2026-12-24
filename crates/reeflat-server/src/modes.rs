@@ -47,7 +47,7 @@ fn dual_mode_health_and_drain() -> Result<()> {
             } else {
                 "hub"
             })
-            .join("database/format-workspace-1")
+            .join("database/format-workspace-2")
             .exists()
         );
     }

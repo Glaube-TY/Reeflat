@@ -163,7 +163,7 @@ reeflat.registerOperation('complete', async prepared => reeflat.commitFileWrite(
     {
         let lock = root.inner.lock().unwrap();
         lock.db[1].execute(
-            "INSERT INTO workspaces VALUES(?,'Dialog fixture',NULL,0,1,1,NULL)",
+            "INSERT INTO workspaces VALUES(?,'Dialog fixture',NULL,'8',1,1,NULL)",
             [&workspace],
         )?;
         lock.db[1].execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','workspace-panel',NULL,NULL)",[&panel])?;
@@ -485,7 +485,7 @@ fn independent_services_and_revocation() -> Result<()> {
     {
         let stores = root.inner.lock().unwrap();
         stores.db[1].execute(
-            "INSERT INTO workspaces VALUES(?,'Test',NULL,0,1,1,NULL)",
+            "INSERT INTO workspaces VALUES(?,'Test',NULL,'8',1,1,NULL)",
             [&workspace],
         )?;
         stores.db[1].execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','workspace-panel',NULL,NULL)",[&panel])?;
@@ -1708,14 +1708,14 @@ fn unknown_cannot_forget() -> Result<()> {
             .is_some()
     );
     let stale = id()?;
-    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":stale,"state":starting["state"],"action":"create","workspaceId":id()?,"name":"Reading"})).error.is_some());
-    assert_eq!(outcome(&stale)["error"], "conflict");
+    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":stale,"state":starting["state"],"action":"create","workspaceId":id()?,"name":"Reading"})).error.is_none());
+    assert_eq!(outcome(&stale)["outcome"], "confirmed");
     assert_eq!(
         root.read_workbench()?["workspaces"]
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
     assert!(
         !root.inner.lock().unwrap().db[1]
@@ -1725,7 +1725,7 @@ fn unknown_cannot_forget() -> Result<()> {
     assert!(forget(&stale).error.is_none());
     assert!(forget(&confirmed).error.is_none());
     let rejected = id()?;
-    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":rejected,"state":starting["state"],"action":"rename","workspaceId":distinct,"name":"Rejected stale name"})).error.is_some());
+    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":rejected,"state":starting["state"],"action":"rename","workspaceId":distinct,"name":"Rejected stale name","observedName":"Earlier name"})).error.is_some());
     assert_eq!(outcome(&rejected)["outcome"], "rejected");
     assert_eq!(outcome(&rejected)["input"]["name"], "Rejected stale name");
     assert!(forget(&rejected).error.is_none());

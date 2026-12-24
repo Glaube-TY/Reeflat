@@ -26,7 +26,7 @@ fn ticket(r: &Root, account: &str, at: i64) -> Result<String> {
 }
 #[test]
 fn oracle() -> Result<()> {
-    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":1,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
+    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
     for v in [
         json!("01"),
         json!("-1"),
@@ -45,7 +45,7 @@ fn oracle() -> Result<()> {
         "POST",
         "/api/sync/handshake",
         "",
-        br#"{"protocol":2}"#,
+        br#"{"protocol":0}"#,
         false,
         0,
     );
@@ -183,6 +183,66 @@ fn hosted_test_pin() -> Result<String> {
     let cert = rcgen::generate_simple_self_signed(vec!["test.invalid".into()]).map_err(|_| BAD)?;
     assert!(endpoint_pin(cert.cert.der(), "wrong.invalid").is_err());
     endpoint_pin(cert.cert.der(), "test.invalid")
+}
+#[test]
+fn signed_local_echo_skips_business_writes() -> Result<()> {
+    let (directory, _proof, root) = create()?;
+    root.prepare_sync_identity()?;
+    let stores = root.inner.lock().unwrap();
+    let db = stores.db[1].unchecked_transaction()?;
+    let epoch = id()?;
+    let member = id()?;
+    for table in [
+        "workspaces",
+        "workspace_panels",
+        "managed_files",
+        "managed_file_versions",
+        "file_objects",
+        "platform_user_preferences",
+        "domain_query_states",
+        "record_collections",
+        "sparse_records",
+        "sparse_history",
+        "sparse_attachments",
+        "sparse_assets",
+        "plugin_record_references",
+    ] {
+        for verb in ["INSERT", "UPDATE", "DELETE"] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER deny_{table}_{verb} BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT,'unexpected business write'); END;"
+            )).expect("business write guard");
+        }
+    }
+    for (domain, kind) in [
+        ("platform", "workspace"),
+        ("platform", "workspace-panel"),
+        ("platform", "user-preferences"),
+        ("platform", "managed-file"),
+        ("platform", "managed-file-version"),
+        ("notes", "note"),
+        ("tasks", "task"),
+        ("journal", "entry"),
+        ("calendar", "event"),
+        ("accounting", "entry"),
+        ("capsules", "capsule"),
+        ("sample", "entry"),
+        ("sample", "reeflat-attachments"),
+    ] {
+        let mut change = edit(&id()?, "local", vec![]);
+        change.domain = domain.into();
+        change.kind = kind.into();
+        let batch = stores
+            .signed_batch(&epoch, &member, &id()?, vec![change], None)
+            .expect("signed local operation");
+        let unit = &batch.units[0];
+        let (_, outcome) =
+            engine::project_unit(&db, directory.path(), unit, None).expect("project echo");
+        assert_eq!(outcome["echo"], true, "{domain}/{kind}");
+        assert_eq!(outcome["state"], "accepted");
+        assert!(!db.prepare("SELECT 1 FROM sync_pending")?.exists([])?);
+        println!("echo {domain}/{kind} accepted without business writes");
+    }
+    Ok(())
 }
 #[test]
 fn three_devices() -> Result<()> {
@@ -366,9 +426,11 @@ fn three_devices() -> Result<()> {
     );
     assert_eq!(b.pending_batches(&epoch)?, pending);
     assert_eq!(
-        b.push_pending(&epoch, |bytes| Ok(
-            json!({"receipts":hub.push(other,&frames(bytes)?,at)?})
-        ))?,
+        b.push_pending(&epoch, |_| panic!("unverified retry")),
+        Err(UNKNOWN)
+    );
+    assert_eq!(
+        b.reconcile_pending(&epoch, |query| hub.receipt(other, query, at))?,
         8
     );
     assert!(b.pending_batches(&epoch)?.is_empty());
@@ -439,9 +501,17 @@ fn three_devices() -> Result<()> {
         a.entity("content", "entry", &entity)?,
         c.entity("content", "entry", &entity)?
     );
-    let mut decision = edit(&entity, "chosen", vec![]);
-    decision.base_revision = Some(Sequence(2));
-    let raw = send(&a, &first, decision)?;
+    let branch = a.entity("content", "entry", &entity)?;
+    let summary = engine::managed::branch_summary(&branch)?;
+    let incoming = &summary["versions"][1];
+    assert_eq!(incoming["content"]["title"], "right");
+    let choice = json!({"fileId":entity,"transactionId":incoming["transactionId"],"conflictFingerprint":summary["fingerprint"]});
+    let raw = encode(&a.queue_choice(
+        &epoch,
+        text(&first["maintenance"], "memberGeneration"),
+        &id()?,
+        choice,
+    )?)?;
     a.inner.lock().unwrap().db[1].execute_batch("CREATE TEMP TRIGGER block_publish BEFORE UPDATE OF published ON hub_sync_log BEGIN SELECT RAISE(ABORT,'power loss');END;")?;
     assert!(hub.push(lease, &[&raw], at).is_err());
     assert_eq!(a.watermark(&epoch)?.0, 11);
@@ -453,7 +523,7 @@ fn three_devices() -> Result<()> {
     c.apply_page(&epoch, &hub.pull(other, Sequence(11), 16, at)?, &authors)?;
     let resolved = c.entity("content", "entry", &entity)?;
     assert_eq!(resolved["conflicts"], json!([]));
-    assert_eq!(resolved["fields"]["title"]["value"], "chosen");
+    assert_eq!(resolved["fields"]["title"]["value"], "right");
     assert_eq!(resolved, a.entity("content", "entry", &entity)?);
     println!("RESOLVE signed=1 fault=hidden retry=visible sequence=12");
     println!(
@@ -1570,6 +1640,127 @@ fn rename_echo_then_create() -> Result<()> {
     preferences["globalThemeKey"] = json!("reeflat-default");
     let mut before_echo = None;
     let mut cursor: Sequence = serde_json::from_value(page["latestSeq"].clone())?;
+    let rename = |name: &str| -> Result<()> {
+        let input = json!({"action":"rename","name":name,"workspaceId":workspace,"context":second_host.context(),"requestId":id()?,"state":b.read_workbench()?["state"]});
+        let packet = json!({"format":1,"id":"rename","operationId":"platform.workspaces.change","input":input});
+        let response = json!(
+            second_host
+                .api()
+                .handle_frame(&Default::default(), &encode(&packet)?)
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        Ok(())
+    };
+    let neighbor = id()?;
+    let submit = |mut input: Value| -> Result<()> {
+        input["requestId"] = json!(id()?);
+        input["context"] = json!(second_host.context());
+        input["state"] = b.read_workbench()?["state"].clone();
+        let packet = json!({"format":1,"id":"placement","operationId":"platform.workspaces.change","input":input});
+        let response = json!(
+            second_host
+                .api()
+                .handle_frame(&Default::default(), &encode(&packet)?)
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        Ok(())
+    };
+    let mut previous = String::new();
+    for index in 74..=78 {
+        if index == 74 {
+            submit(json!({"action":"create","workspaceId":neighbor,"name":"Calendar"}))?;
+        } else {
+            let (left, right) = if index % 2 == 1 {
+                (neighbor.as_str(), "")
+            } else {
+                ("", neighbor.as_str())
+            };
+            submit(
+                json!({"action":"reorder","workspaceId":workspace,"listGeneration":g.space_id,"leftId":left,"rightId":right}),
+            )?;
+        }
+        let pending = b.pending_batches(&epoch)?;
+        assert_eq!(pending.len(), 1);
+        let batch: Batch = serde_json::from_slice(&pending[0])?;
+        let unit = &batch.units[0];
+        assert_eq!(unit.changes.len(), 1);
+        let change = &unit.changes[0];
+        if index != 74 {
+            assert_eq!(change.entity_id, workspace);
+            assert!(!change.fields.contains_key("order"));
+            assert!(change.fields.contains_key("placement"));
+            if !previous.is_empty() {
+                assert_eq!(unit.transaction.dependencies[0].head, previous);
+            }
+            previous = unit.transaction.id.clone();
+            println!(
+                "move {index} predecessor={} operation={previous}",
+                unit.transaction.dependencies[0].head
+            );
+        }
+        let replies = hub.push(text(&second, "lease"), &[&pending[0]], now() * 1000)?;
+        assert_eq!(replies[0]["results"][0]["state"], "accepted");
+        b.acknowledge(&epoch, &replies[0])?;
+    }
+    let visible = b.read_workbench()?;
+    let delayed = hub.pull(text(&second, "lease"), Sequence(cursor.0 + 2), 1, at)?;
+    assert!(b.apply_page(&epoch, &delayed, &authors).is_err());
+    assert_eq!(visible, b.read_workbench()?);
+    for _ in 74..=78 {
+        b.apply_page(
+            &epoch,
+            &hub.pull(text(&second, "lease"), cursor, 1, at)?,
+            &authors,
+        )?;
+        cursor = Sequence(cursor.0 + 1);
+        assert_eq!(visible, b.read_workbench()?);
+    }
+    let observed_order = |snapshot: &Value| {
+        snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["id"] == workspace || row["id"] == neighbor)
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        observed_order(&a.read_workbench()?),
+        observed_order(&visible)
+    );
+    assert_eq!(observed_order(&visible)[0], workspace);
+    let mut prior = String::new();
+    for name in ["draft", "shared", "draft", "shared"] {
+        rename(name)?;
+        let pending = b.pending_batches(&epoch)?;
+        assert_eq!(pending.len(), 1);
+        let batch: Batch = serde_json::from_slice(&pending[0])?;
+        let unit = &batch.units[0];
+        assert_eq!(unit.changes[0].fields["name"].value, name);
+        if !prior.is_empty() {
+            assert_eq!(unit.transaction.dependencies[0].head, prior);
+        }
+        prior = unit.transaction.id.clone();
+        let replies = hub.push(text(&second, "lease"), &[&pending[0]], now() * 1000)?;
+        assert_eq!(replies[0]["results"][0]["state"], "accepted");
+        b.acknowledge(&epoch, &replies[0])?;
+    }
+    let visible = b.read_workbench()?;
+    let notifications = second_host.content_revision("platform");
+    for _ in 0..4 {
+        let page = hub.pull(text(&second, "lease"), cursor, 1, at)?;
+        b.apply_page(&epoch, &page, &authors).expect("local echo");
+        cursor = Sequence(cursor.0 + 1);
+        assert_eq!(b.read_workbench()?, visible);
+        assert_eq!(second_host.content_revision("platform"), notifications);
+    }
+    assert_eq!(
+        a.entity("platform", "workspace", &workspace)?["conflicts"],
+        json!([])
+    );
+    println!(
+        "four unprojected acknowledgements, reverse edits and delayed echoes preserved the visible state"
+    );
     for (operation, mut input) in [
         ("preferences", json!({"preferences":preferences})),
         (
@@ -1641,9 +1832,16 @@ fn rename_echo_then_create() -> Result<()> {
                         dep.readers = vec![concurrent.transaction.id.clone()];
                     }
                 }
-                resolve.changes[0].base_revision = Some(serde_json::from_value(
-                    reply["entities"][0]["revision"].clone(),
-                )?);
+                let branch = engine::read_entity(&tx, "platform", "workspace", &workspace)?;
+                let summary = engine::managed::branch_summary(&branch)?;
+                let mut choice = json!({"fileId":workspace,"transactionId":concurrent.transaction.request_id,"conflictFingerprint":summary["fingerprint"]});
+                resolve.changes[0] =
+                    engine::managed::branch_choice(&branch, &choice, (Sequence(at), 1))?;
+                choice["conflictFingerprint"] = json!(digest("stale"));
+                resolve.file_resolution = Some(choice);
+                assert!(engine::project_unit(&tx, &stores.path, &resolve, None).is_err());
+                resolve.file_resolution.as_mut().unwrap()["conflictFingerprint"] =
+                    summary["fingerprint"].clone();
                 let (_, reply) =
                     engine::project_unit(&tx, &stores.path, &resolve, None).expect("resolve");
                 assert_eq!(reply["state"], "accepted");
@@ -1743,6 +1941,73 @@ fn rename_echo_then_create() -> Result<()> {
         a.entity("tasks", "reminder", &reminder)?["fields"]["taskId"]["value"],
         parent
     );
+    struct AttachmentPlugin;
+    impl records::Authority for AttachmentPlugin {
+        fn current(&self) -> bool {
+            true
+        }
+        fn open(&self, _: &Path, _: &str, _: usize) -> Result<()> {
+            Err(DENY)
+        }
+        fn field(&self, _: &str, _: &str, _: bool) -> bool {
+            true
+        }
+    }
+    let installation = id()?;
+    let producer = b.record_session("sample", &installation, true, true, &AttachmentPlugin)?;
+    let consumer = a.record_session("sample", &installation, true, true, &AttachmentPlugin)?;
+    let attachment = id()?;
+    let mut predecessor = String::new();
+    let mut after: Sequence = serde_json::from_value(page["latestSeq"].clone())?;
+    for revision in 0..2 {
+        let version = id()?;
+        let bytes = (0..(records::FRAME + 37))
+            .map(|n| (n + revision) as u8)
+            .collect::<Vec<_>>();
+        let manifest = json!({"attachmentId":attachment,"versionId":version,"objectId":id()?,"sha256":digest(&bytes),"layout":"whole","bytes":bytes.len()});
+        let request = id()?;
+        for (index, part) in bytes.chunks(records::FRAME).enumerate() {
+            let mut input = json!({"requestId":request,"expectedRevision":revision,"manifest":manifest,"offset":index*records::FRAME,"name":"example.txt","mime":"application/octet-stream","contentBase64":STANDARD.encode(part)});
+            if revision > 0 {
+                input["predecessor"] = json!(predecessor);
+            }
+            producer
+                .execute("data.attachment.write", &encode(&input)?)
+                .expect("attachment write");
+        }
+        let pending = b.pending_batches(&epoch)?;
+        assert_eq!(pending.len(), 1);
+        let batch: Batch = serde_json::from_slice(&pending[0])?;
+        let blob = &batch.units[0].changes[0].blobs[0];
+        assert_eq!(blob.sha256, digest(&bytes));
+        assert!(a.sync_object(blob).is_err());
+        a.store_sync_object(blob, b.sync_object(blob).expect("source object"))
+            .expect("target object");
+        let receipt = hub
+            .push(text(&second, "lease"), &[&pending[0]], now() * 1000)
+            .expect("attachment projection");
+        b.acknowledge(&epoch, &receipt[0])?;
+        let page = hub.pull(text(&second, "lease"), after, 16, now() * 1000)?;
+        b.apply_page(&epoch, &page, &authors).expect("local echo");
+        after = serde_json::from_value(page["latestSeq"].clone())?;
+        let mut received = vec![];
+        while received.len() < bytes.len() {
+            let range=consumer.execute("data.attachment.read",&encode(&json!({"attachmentId":attachment,"versionId":version,"offset":received.len()}))?).expect("range read");
+            let part = STANDARD
+                .decode(text(&range, "contentBase64"))
+                .map_err(|_| BAD)?;
+            assert!(!part.is_empty());
+            received.extend(part);
+        }
+        assert_eq!(digest(&received), blob.sha256);
+        println!(
+            "attachment {} bytes={} sha256={}",
+            revision + 1,
+            received.len(),
+            blob.sha256
+        );
+        predecessor = version;
+    }
     second_host.close();
     host.close();
     Ok(())

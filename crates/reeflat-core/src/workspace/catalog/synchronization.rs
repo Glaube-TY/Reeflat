@@ -335,7 +335,7 @@ impl Host {
                 });
                 let welcome = self.probe(ctx, &next, join)?;
                 require(
-                    welcome["protocol"] == 1
+                    welcome["protocol"] == 2
                         && welcome["requiredFeatures"] == json!([SPARSE_FORMAT])
                         && is_id(string(&welcome, "epoch")),
                     Error("protocol_version"),
@@ -642,6 +642,8 @@ impl Host {
                 return Ok(());
             }
             let account = self.sync_access().map_err(|_| DENIED)?;
+            self.root
+                .reconcile_pending(epoch, |query| server.receipt(&lease, query, timestamp_ms()))?;
             self.root.push_pending(epoch, |window| {
                 require(account.current(), DENIED)?;
                 Ok(json!({"receipts":server.push(&lease,&sync::frames(window)?,timestamp_ms())?}))

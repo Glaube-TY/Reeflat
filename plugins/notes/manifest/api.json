@@ -405,6 +405,12 @@
           "contentHash": {
             "type": "string"
           },
+          "metadataRevision": {
+            "type": "string"
+          },
+          "bodyRevision": {
+            "type": "string"
+          },
           "size": {
             "type": "integer"
           },

@@ -616,7 +616,7 @@ fn sync_directory_and_modes() -> Result<()> {
         (local.stage.as_str(), local.upstream.as_str()),
         ("ready", "deferred")
     );
-    assert_eq!(read("sync.status.read")["protocol"], 1);
+    assert_eq!(read("sync.status.read")["protocol"], 2);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
     assert_eq!(read("sync.relay.mode-review")["mode"], "none");
     assert_eq!(read("sync.conflicts.list")["unresolved"], 0);
@@ -836,7 +836,7 @@ fn offline_reopen_expiry_and_corruption() -> Result<()> {
         None,
         &json!({"role":"hub","accountId":SPACE,"epoch":DEVICE,"serverKey":digest("hub")}),
     )?;
-    h.root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{DEVICE}"),canonical(&json!({"protocol":1,"role":"hub","epoch":DEVICE,"stage":"active","decisionId":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
+    h.root.inner.lock().unwrap().db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{DEVICE}"),canonical(&json!({"protocol":2,"role":"hub","epoch":DEVICE,"stage":"active","decisionId":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
     local(&h.root, parent.path(), "anonymous")?;
     service.ok("login", login());
     call(&h, "login", credentials());

@@ -7,7 +7,7 @@ use maintenance::*;
 mod peer;
 pub use peer::*;
 mod generation;
-mod managed;
+pub(super) mod managed;
 pub use generation::Anchor;
 pub use hub::*;
 use reeflat_contract::schema::plugin_key;
@@ -90,8 +90,6 @@ pub struct Unit {
     pub rule: String,
     pub changes: Vec<Change>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_clear: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_resolution: Option<Value>,
 }
 impl Unit {
@@ -116,7 +114,7 @@ impl Unit {
             })
     }
     fn signed_records(&self) -> bool {
-        if self.workspace_clear.is_some() || self.file_resolution.is_some() {
+        if self.file_resolution.is_some() && self.changes.iter().any(|c| c.kind == "managed-file") {
             return false;
         }
         let Some(owner) = self
@@ -153,7 +151,7 @@ impl Unit {
         u.transaction.id.clear();
         u.transaction.signature = None;
         Ok(digest(
-            [b"reeflat-workspace-tx:1\0".as_slice(), &encode(&u)?].concat(),
+            [b"reeflat-workspace-tx:2\0".as_slice(), &encode(&u)?].concat(),
         ))
     }
     pub(in crate::workspace) fn verify(
@@ -181,13 +179,12 @@ impl Unit {
             (1..=128).contains(&self.changes.len())
                 && (self.kind == "entity" && self.changes.len() == 1 && self.rule.is_empty()
                     || self.kind == "transaction" && plugin_key(&self.rule))
-                && self.workspace_clear.is_none()
                 && self.file_resolution.as_ref().is_none_or(|v| {
                     is_id(text(v, "transactionId"))
                         && self.changes.iter().any(|c| {
-                            c.domain == "platform"
-                                && c.kind == "managed-file"
-                                && c.entity_id == v["fileId"]
+                            c.entity_id == v["fileId"]
+                                && (c.domain == "platform" && c.kind == "managed-file"
+                                    || self.changes.len() == 1 && c.kind != "managed-file")
                         })
                 }),
             INVALID,
@@ -296,6 +293,65 @@ fn transaction(db: &Connection, key: &str) -> Result<Option<Value>> {
 fn head_name(epoch: &str, key: &str) -> String {
     format!("v2head:{epoch}:{key}")
 }
+fn derived(change: &Change, name: &str) -> bool {
+    matches!(name, "updatedAt" | "revision")
+        || change.domain == "platform"
+            && (name == "updated" || change.kind == "workspace" && name == "placement")
+}
+fn previous(db: &Connection, epoch: &str, key: &str) -> Result<Value> {
+    let local=db.query_row("SELECT tx_id,local_order FROM sync_pending WHERE epoch=? AND entity_key=? AND visible IS NOT 'reader' ORDER BY local_order DESC LIMIT 1",params![epoch,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
+    let (mut head, after) = match local {
+        Some((writer, index)) => (json!({"Writer":writer,"Readers":[]}), index),
+        None => (
+            graph_value(db, &head_name(epoch, key))?.unwrap_or(json!({"Writer":"","Readers":[]})),
+            0,
+        ),
+    };
+    let mut readers = serde_json::from_value::<BTreeSet<String>>(head["Readers"].clone())?;
+    let mut pending=db.prepare("SELECT tx_id FROM sync_pending WHERE epoch=? AND entity_key=? AND local_order>? AND visible='reader'")?;
+    for reader in pending.query_map(params![epoch, key, after], |row| row.get::<_, String>(0))? {
+        readers.insert(reader?);
+    }
+    head["Readers"] = json!(readers);
+    Ok(head)
+}
+fn visible_entity(db: &Connection, domain: &str, kind: &str, id: &str) -> Result<Value> {
+    let key = format!("{domain}:{kind}/{id}");
+    if let Some(body)=db.query_row("SELECT visible FROM sync_pending WHERE entity_key=? AND visible<>'reader' ORDER BY local_order DESC LIMIT 1",[key],|r|r.get::<_,String>(0)).optional()? {
+        return Ok(serde_json::from_str(&body)?)
+    }
+    read_entity(db, domain, kind, id)
+}
+fn stage_projection(db: &Connection, unit: &Unit, local: bool) -> Result<()> {
+    let t = &unit.transaction;
+    let order = db.last_insert_rowid();
+    for dependency in t.dependencies.iter().filter(|dep| !dep.write) {
+        db.execute(
+            "INSERT INTO sync_pending VALUES(?,?,?,?,'reader')",
+            params![t.epoch, dependency.key, t.id, order],
+        )?;
+    }
+    for change in &unit.changes {
+        let body = if local {
+            let mut entity = visible_entity(db, &change.domain, &change.kind, &change.entity_id)?;
+            let revision: Sequence = serde_json::from_value(entity["revision"].clone())?;
+            entity["revision"] = json!(Sequence(revision.0.checked_add(1).ok_or(BAD)?));
+            entity["deleted"] = json!(change.op == "delete");
+            for (name, field) in &change.fields {
+                entity["fields"][name] =
+                    json!({"value":field.value,"clock":[field.clock.0,field.clock.1,t.writer_id]});
+            }
+            Some(serde_json::to_string(&entity)?)
+        } else {
+            None
+        };
+        db.execute(
+            "INSERT INTO sync_pending VALUES(?,?,?,?,?)",
+            params![t.epoch, change.key(), t.id, order, body],
+        )?;
+    }
+    Ok(())
+}
 fn validate_dependencies(db: &Connection, unit: &Unit) -> Result<bool> {
     let mut divergent = false;
     for dep in &unit.transaction.dependencies {
@@ -366,7 +422,7 @@ fn graph(db: &Connection, u: &Unit, conflict: bool) -> Result<()> {
     }
     Ok(())
 }
-fn read_entity(db: &Connection, d: &str, k: &str, id: &str) -> Result<Value> {
+pub(super) fn read_entity(db: &Connection, d: &str, k: &str, id: &str) -> Result<Value> {
     let mut v = json!({"domain":d,"type":k,"entityId":id,"revision":"0","deleted":false,"fields":{},"opaque":{},"blobs":[],"conflicts":[]});
     let mut stmt=db.prepare("SELECT revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts FROM sync_entity_clock WHERE domain=? AND type=? AND entity_id=?")?;
     let mut rows = stmt.query([d, k, id])?;
@@ -411,12 +467,9 @@ pub(super) fn project_unit(
 ) -> Result<(Committed, Value)> {
     let mobile = managed::mobile::candidate(db, path, unit)?;
     let mut conflict = validate_dependencies(db, unit)?;
-    let mut local_echo = unit.changes.iter().any(|change| {
-        change.domain == "platform"
-            && matches!(change.kind.as_str(), "workspace" | "workspace-panel")
-    }) && db
-        .prepare("SELECT 1 FROM store_generation WHERE device_id=? AND role='state'")?
-        .exists([&unit.transaction.writer_id])?;
+    let mut echo = db
+        .prepare("SELECT 1 FROM sync_pending WHERE tx_id=? AND visible<>'reader'")?
+        .exists([&unit.transaction.id])?;
     if let Some(choice) = &unit.file_resolution {
         require(!conflict, CONFLICT)?;
         managed::verify_choice(db, choice, unit)?;
@@ -426,7 +479,7 @@ pub(super) fn project_unit(
     let mut versions = vec![];
     for c in &unit.changes {
         let mut v = read_entity(db, &c.domain, &c.kind, &c.entity_id)?;
-        local_echo &= v["conflicts"] == json!([]);
+        echo &= v["conflicts"] == json!([]);
         let prior: Sequence = serde_json::from_value(v["revision"].clone())?;
         let same_parent = conflict
             && c.domain != "platform"
@@ -448,12 +501,19 @@ pub(super) fn project_unit(
         let divergent = if let Some(projection) = &mobile {
             projection.conflict && c.kind == "managed-file"
         } else {
-            v["deleted"] == true && c.op != "restore"
+            c.kind == "workspace"
+                && c.domain == "platform"
+                && c.patch.as_ref().is_some_and(|p| {
+                    p["observedName"].is_string()
+                        && p["observedName"] != v["fields"]["name"]["value"]
+                })
+                && prior.0 > 0
+                || v["deleted"] == true && c.op != "restore" && unit.file_resolution.is_none()
                 || conflict
                     && !same_parent
-                    && c.fields
-                        .iter()
-                        .any(|(name, field)| v["fields"][name]["clock"] != json!(field.base))
+                    && c.fields.iter().any(|(name, field)| {
+                        !derived(c, name) && v["fields"][name]["clock"] != json!(field.base)
+                    })
                 || c.base_revision.is_some_and(|n| n != prior) && c.op != "upsert"
         };
         let mut clocks = json!({});
@@ -466,14 +526,14 @@ pub(super) fn project_unit(
                     .is_some_and(|entries| entries.len() < 32),
                 Error("conflict_limit"),
             )?;
-            let item = json!({"id":branch,"requestId":unit.transaction.request_id,"kind":if c.op=="delete"||v["deleted"]==true{"delete_edit"}else{"concurrent"},"baseRevision":c.base_revision,"current":v["fields"],"incoming":c.fields,"blobs":c.blobs});
+            let item = json!({"id":branch,"requestId":unit.transaction.request_id,"kind":if c.op=="delete"||v["deleted"]==true{"delete_edit"}else{"concurrent"},"baseRevision":c.base_revision,"current":v["fields"],"incoming":c.fields,"blobs":c.blobs,"operation":c.op});
             v["conflicts"].as_array_mut().ok_or(BAD)?.push(item);
             ids.push(branch);
         } else {
             if !conflict
-                && (unit.file_resolution.is_some() || c.kind != "managed-file" || mobile.is_some())
+                && (unit.file_resolution.is_some() || mobile.is_some())
                 && c.base_revision == Some(prior)
-                && !c.fields.is_empty()
+                && (!c.fields.is_empty() || c.op == "delete")
                 && unit.transaction.dependencies.iter().any(|d| {
                     d.key == c.key()
                         && d.write
@@ -491,6 +551,20 @@ pub(super) fn project_unit(
             }
             v["deleted"] = json!(c.op == "delete");
             for (k, f) in &c.fields {
+                if c.domain == "platform"
+                    && c.kind == "workspace"
+                    && k == "placement"
+                    && !position::accept(
+                        db,
+                        &unit.transaction.space_id,
+                        &c.entity_id,
+                        &f.value,
+                        &v["fields"][k]["value"],
+                    )?
+                {
+                    echo = false;
+                    continue;
+                }
                 let clock = json!([f.clock.0, f.clock.1, unit.transaction.writer_id]);
                 v["fields"][k] = json!({"value":f.value,"clock":clock});
                 clocks[k] = clock
@@ -528,10 +602,17 @@ pub(super) fn project_unit(
     if let Some(expected) = committed {
         require(encode(&projected)? == encode(expected)?, INTEGRITY)?;
     }
-    let state = if let Some(projection) = mobile {
+    db.execute(
+        "DELETE FROM sync_pending WHERE tx_id=?",
+        [&unit.transaction.id],
+    )?;
+    echo &= ids.is_empty();
+    let state = if echo {
+        "accepted"
+    } else if let Some(projection) = mobile {
         projection.apply(db, path, unit)?
     } else {
-        managed::materialize(db, path, unit, false, local_echo && ids.is_empty())?;
+        managed::materialize(db, path, unit, false)?;
         if ids.is_empty() {
             "accepted"
         } else {
@@ -540,7 +621,7 @@ pub(super) fn project_unit(
     };
     Ok((
         projected,
-        json!({"state":state,"entities":versions,"conflictIds":ids}),
+        json!({"state":state,"entities":versions,"conflictIds":ids,"echo":echo}),
     ))
 }
 impl Root {
@@ -570,7 +651,8 @@ impl Root {
         s.check()?;
         require(!s.offline, DENY)?;
         let db = s.db[1].unchecked_transaction()?;
-        let batch = s.signed_batch(epoch, generation, request, changes, file_resolution)?;
+        let batch =
+            s.sign_and_queue(epoch, generation, request, changes, file_resolution, false)?;
         db.commit()?;
         s.changed();
         drop(s);
@@ -618,6 +700,17 @@ impl Stores {
         changes: Vec<Change>,
         file_resolution: Option<Value>,
     ) -> Result<Batch> {
+        self.sign_and_queue(epoch, generation, request, changes, file_resolution, true)
+    }
+    fn sign_and_queue(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        changes: Vec<Change>,
+        file_resolution: Option<Value>,
+        local: bool,
+    ) -> Result<Batch> {
         self.check_sync_write(epoch)?;
         let s = self;
         let key = s.sync_key()?;
@@ -634,7 +727,7 @@ impl Stores {
         let mut deps = BTreeMap::new();
         for change in &changes {
             let k = change.key();
-            let head = graph_value(db, &head_name(epoch, &k))?.unwrap_or_default();
+            let head = previous(db, epoch, &k)?;
             deps.insert(
                 k.clone(),
                 Dependency {
@@ -644,6 +737,50 @@ impl Stores {
                     readers: serde_json::from_value(head["Readers"].clone()).unwrap_or_default(),
                 },
             );
+        }
+        let mut references=db.prepare("SELECT target_type,target_id FROM plugin_record_references WHERE plugin_key=? AND type_key=? AND entity_id=?")?;
+        for change in changes
+            .iter()
+            .filter(|c| c.domain != "platform" && c.op != "delete")
+        {
+            let targets = references.query_map(
+                params![change.domain, change.kind, change.entity_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for target in targets {
+                let (kind, id) = target?;
+                let key = format!("{}:{kind}/{id}", change.domain);
+                let head = previous(db, epoch, &key)?;
+                deps.entry(key.clone()).or_insert(Dependency {
+                    key,
+                    write: false,
+                    head: text(&head, "Writer").into(),
+                    readers: vec![],
+                });
+            }
+        }
+        for change in changes.iter().filter(|c| {
+            c.domain == "platform" && matches!(c.kind.as_str(), "workspace-panel" | "panel-clear")
+        }) {
+            let parent = change
+                .fields
+                .get("workspaceId")
+                .map(|field| field.value.clone())
+                .unwrap_or(
+                    visible_entity(db, &change.domain, &change.kind, &change.entity_id)?["fields"]
+                        ["workspaceId"]["value"]
+                        .clone(),
+                );
+            if let Some(id) = parent.as_str() {
+                let key = format!("platform:workspace/{id}");
+                let head = previous(db, epoch, &key)?;
+                deps.entry(key.clone()).or_insert(Dependency {
+                    key,
+                    write: false,
+                    head: text(&head, "Writer").into(),
+                    readers: vec![],
+                });
+            }
         }
         let mut u = Unit {
             transaction: Transaction {
@@ -671,7 +808,6 @@ impl Stores {
                     .map_or_else(|| "platform".into(), |c| c.domain.clone())
             },
             changes,
-            workspace_clear: None,
             file_resolution,
         };
         u.transaction.id = u.fingerprint()?;
@@ -701,6 +837,7 @@ impl Stores {
             require(old == hash, CONFLICT)?
         } else {
             db.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,bytes,hash])?;
+            stage_projection(db, &batch.units[0], local)?;
         }
         Ok(batch)
     }
@@ -709,16 +846,46 @@ impl Root {
     pub fn pending_batches(&self, epoch: &str) -> Result<Vec<Vec<u8>>> {
         let s = self.inner.lock().unwrap();
         s.check()?;
-        let mut select=s.db[1].prepare("SELECT body FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent') ORDER BY local_order LIMIT 16")?;
+        let mut select=s.db[1].prepare("SELECT body FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent') ORDER BY local_order LIMIT 128")?;
         let mut result = vec![];
         let mut size = 1;
+        let mut deferred = BTreeSet::new();
+        let mut first_large = None;
         for row in select.query_map([epoch], |r| r.get::<_, Vec<u8>>(0))? {
             let body = row?;
+            let batch: Batch = serde_json::from_slice(&body)?;
+            let blocked = batch
+                .units
+                .iter()
+                .flat_map(|u| &u.transaction.dependencies)
+                .any(|dep| {
+                    deferred.contains(&dep.head)
+                        || dep.readers.iter().any(|id| deferred.contains(id))
+                });
+            let large = batch
+                .units
+                .iter()
+                .flat_map(|u| &u.changes)
+                .flat_map(|c| &c.blobs)
+                .any(|b| b.bytes.0 > 1 << 20);
+            if blocked || large {
+                deferred.extend(batch.units.iter().map(|u| u.transaction.id.clone()));
+                if first_large.is_none() && !blocked {
+                    first_large = Some(body);
+                }
+                continue;
+            }
             size += body.len() + 4;
             if size > ENVELOPE {
                 break;
             }
-            result.push(body)
+            result.push(body);
+            if result.len() == 16 {
+                break;
+            }
+        }
+        if result.is_empty() {
+            result.extend(first_large);
         }
         Ok(result)
     }
@@ -803,7 +970,9 @@ fn replay(
         for blob in u.changes.iter().flat_map(|c| &c.blobs) {
             verify_object(path, blob)?
         }
-        project_unit(db, path, u, Some(unit))?;
+        if project_unit(db, path, u, Some(unit))?.1["echo"] == true {
+            continue;
+        }
         for c in &u.changes {
             events.push(c.invalidation(&entry.request_id, entry.seq.0))
         }
@@ -878,6 +1047,41 @@ impl Root {
     }
 }
 impl Root {
+    pub(crate) fn reconcile_pending(
+        &self,
+        epoch: &str,
+        lookup: impl Fn(&Value) -> Result<Value>,
+    ) -> Result<usize> {
+        let pending = {
+            let s = self.inner.lock().unwrap();
+            s.check()?;
+            let mut query=s.db[1].prepare("SELECT request_id,body_sha256 FROM sync_outbox WHERE epoch=? AND status='sent' ORDER BY local_order")?;
+            query.query_map([epoch],|r|Ok(json!({"requestId":r.get::<_,String>(0)?,"requestHash":r.get::<_,String>(1)?,"epoch":epoch})))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut count = 0;
+        for query in pending {
+            let result = lookup(&query)?;
+            require(
+                result["query"] == query && result.get("receipt").is_some(),
+                INTEGRITY,
+            )?;
+            let receipt = &result["receipt"];
+            if receipt.is_null() {
+                let s = self.inner.lock().unwrap();
+                s.check()?;
+                require(s.db[1].execute("UPDATE sync_outbox SET status='queued' WHERE epoch=? AND request_id=? AND body_sha256=? AND status='sent'",params![epoch,text(&query,"requestId"),text(&query,"requestHash")])?==1,CONFLICT)?;
+            } else {
+                require(
+                    receipt["requestId"] == query["requestId"]
+                        && receipt["results"].as_array().is_some_and(|a| !a.is_empty()),
+                    INTEGRITY,
+                )?;
+                self.acknowledge(epoch, receipt)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
     pub fn push_pending(
         &self,
         epoch: &str,
@@ -895,6 +1099,11 @@ impl Root {
             require(!s.offline, DENY)?;
             s.check_sync_write(epoch)?;
             let tx = s.db[1].transaction()?;
+            require(
+                !tx.prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND status='sent'")?
+                    .exists([epoch])?,
+                UNKNOWN,
+            )?;
             for raw in pending {
                 let batch: Batch = serde_json::from_slice(&raw)?;
                 require(tx.execute("UPDATE sync_outbox SET status='sent' WHERE epoch=? AND request_id=? AND body_sha256=? AND status IN ('queued','sent')",params![epoch,batch.request_id,digest(raw)])?==1,CONFLICT)?;

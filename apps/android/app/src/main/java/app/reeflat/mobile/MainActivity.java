@@ -518,6 +518,10 @@ public final class MainActivity extends Activity {
                 String response = exchange(root, packet);
                 try {
                     String operation = new JSONObject(packet).optString("operationId");
+                    if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && (operation.startsWith("platform.account.") || operation.startsWith("platform.sync."))) {
+                        String code = new JSONObject(response).optString("code");
+                        if (code.matches("[a-z_]{1,64}")) android.util.Log.w("ReeflatBroker", code);
+                    }
                     if (operation.startsWith("platform.account.")) {
                         JSONObject envelope = new JSONObject(response);
                         JSONObject result = envelope.optJSONObject("result");

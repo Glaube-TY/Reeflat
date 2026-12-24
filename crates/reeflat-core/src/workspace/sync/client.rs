@@ -162,7 +162,7 @@ impl HubClient {
             _ => return Err(DENY),
         }
         require(
-            response["protocol"] == 1
+            response["protocol"] == 2
                 && response["requiredFeatures"] == json!([SPARSE_FORMAT])
                 && response["spaceId"] == probe["spaceId"]
                 && (epoch.is_empty() || response["epoch"] == epoch)
@@ -362,6 +362,10 @@ impl HubClient {
         let pushing = welcome["maintenance"]["stage"] == "active";
         require(pushing || welcome["maintenance"]["stage"] == "sealed", DENY)?;
         if pushing {
+            root.reconcile_pending(epoch, |query| {
+                active()?;
+                self.request("/api/sync/receipt", bearer, Some(&encode(query)?))
+            })?;
             root.push_pending(epoch, |window| {
                 for raw in frames(window)? {
                     let batch: Batch = serde_json::from_slice(raw)?;

@@ -13,7 +13,6 @@ type HeldWorkspace=PendingWorkspace&{error?:string;input:Record<string,unknown>}
 type RecoveryState={context:string;entries:HeldWorkspace[];failed:boolean};
 
 function targets(record:Record<string,unknown>){
- if(record.action==="reorder"&&Array.isArray(record.order)&&record.order.every(id=>typeof id==="string"))return record.order as string[];
  return [typeof record.workspaceId==="string"&&record.workspaceId?record.workspaceId:"*"];
 }
 

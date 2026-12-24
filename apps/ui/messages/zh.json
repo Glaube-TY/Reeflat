@@ -919,7 +919,7 @@
   "sync.signOut": "退出账号",
   "sync.smsDeliveryIsCurrentlyUnavailable": "暂时无法发送短信。",
   "sync.stateChangedCheckTheOriginalSpaceYourInput": "设备时间异常。请校准后核对。",
-  "sync.syncConflicts": "文件冲突",
+  "sync.syncConflicts": "同步冲突",
   "sync.dataChangedDraftKept": "数据已更新。当前编辑仍保留。",
   "sync.reloadLatestData": "重新加载最新数据",
   "sync.syncService": "同步服务",

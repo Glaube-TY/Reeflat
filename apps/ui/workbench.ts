@@ -9,7 +9,7 @@ export interface Selection {activeWorkspaceId:string|null;selectionState:string}
 export interface Preferences {id:string|null;revision:number;globalThemeKey:string;workspaceSidebarVisible:boolean;panelHeadersVisible:boolean}
 export interface Workbench extends Selection {
  context:string;state:string;preferences:Preferences;
- preferencesConflicted?:boolean;workspaces:{id:string;name:string;conflicted?:boolean}[];panels:Member[];
+ listGeneration?:string;displaced?:(Member&{parentName:string})[];preferencesConflicted?:boolean;workspaces:{id:string;name:string;conflicted?:boolean;previousIndex?:number}[];panels:Member[];
 }
 export type SearchSourceInfo={key:string;state:string;fields:string[];enabled:boolean;defaultEnabled:boolean};
 export interface Declaration {role?:string;targetViewKey?:string;bento?:{defaultSize?:"W"|"S";sizes:string[];options?:{key:string;maxLength?:number;label?:Names}[];primaryViewKey?:string};key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
@@ -181,7 +181,7 @@ export function navigationQueue(){
  return {schedule,dispose:()=>{disposed=true;supersede?.();}};
 }
 export function validTarget(snapshot:Workbench,id:string){
- return snapshot.workspaces.some(row=>row.id===id&&!row.conflicted);
+ return snapshot.workspaces.some(row=>row.id===id);
 }
 export async function confirmSelection(snapshots:Receiver,workspaceId:string,context:string,current:()=>boolean){
  await serialize(context,async()=>{
@@ -217,15 +217,16 @@ export function verifyBaseline(original:Workbench,latest:Workbench,operation:"ch
   return;
  }
  const {action,workspaceId,panelId}=payload as {action:string;workspaceId:string;panelId?:string};
- if(latest.workspaces.some(w=>w.conflicted)||latest.panels.some(p=>p.conflicted))throw Error("conflict");
  if(action==="create"){
   if(!workspaceId||latest.workspaces.some(w=>w.id===workspaceId))throw Error("conflict");
  }else if(action==="reorder"){
-  if(!same(original.workspaces,latest.workspaces))throw Error("conflict");
+  if(!validTarget(latest,workspaceId)||original.listGeneration!==latest.listGeneration)throw Error("conflict");
  }else{
   const target=(snapshot:Workbench)=>snapshot.workspaces.find(w=>w.id===workspaceId);
   const members=(snapshot:Workbench)=>snapshot.panels.filter(p=>p.workspaceId===workspaceId);
-  if(!target(latest)||!same(target(original),target(latest))||!same(members(original),members(latest)))throw Error("conflict");
+  if(action==="recover"||action==="discard"||action==="reparent")return;
+  if(!target(latest)||!target(original))throw Error("conflict");
+  if(action==="rename"&&(target(latest)?.conflicted||target(original)?.name!==target(latest)?.name&&!original.listGeneration))throw Error("conflict");
   if(action==="createPanel"){
    const {moduleKey,viewKey}=payload as Pick<Member,"moduleKey"|"viewKey">;
    const plugin=plugins.find(row=>row.key===moduleKey);
@@ -242,7 +243,9 @@ export function transact(current:Workbench,operation:"change"|"preferences",payl
   const plugins="action" in payload&&payload.action==="createPanel"?await readPlugins():[];
   const latest=await readWorkbench();
   verifyBaseline(current,latest,operation,payload,plugins);
-  const fields=operation==="change"?{...payload,state:latest.state}:payload;
+  const command=payload as {action?:string;workspaceId?:string};
+  const observed=command.action==="rename"?{observedName:current.workspaces.find(w=>w.id===command.workspaceId)?.name}:command.action==="clearPanels"?{members:current.panels.filter(p=>p.workspaceId===command.workspaceId).map(p=>p.panelId)}:{};
+  const fields=operation==="change"?{...payload,...observed,state:latest.state}:payload;
  const input={requestId,context:current.context,...fields};
  const receipt={context:current.context,requestId};
  let result:unknown;

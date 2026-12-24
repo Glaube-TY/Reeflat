@@ -21,7 +21,7 @@ fn capture(
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    let current = read_entity(db, domain, kind, key)?;
+    let current = visible_entity(db, domain, kind, key)?;
     let revision: Sequence = serde_json::from_value(current["revision"].clone())?;
     let mut fields = BTreeMap::new();
     for (field, value) in row.as_object().ok_or(BAD)? {
@@ -151,7 +151,7 @@ impl Root {
             }
             drop(rows);
             if !changed.is_empty() {
-                s.queue_workbench(&id()?, &changed)?;
+                s.queue_workbench(&id()?, &changed, None)?;
                 tx.commit()?;
                 return Ok(true);
             }
@@ -206,7 +206,31 @@ impl Stores {
         let entity = text(command, "entityId");
         let kind = text(command, "typeKey");
         let clock = (Sequence(elapsed().as_millis() as i64), 0);
-        let mut record = capture(db, (owner, kind, entity), row, clock, vec![])?;
+        let mut blobs = vec![];
+        if kind == "reeflat-attachments" {
+            let manifest: reeflat_contract::foundation::Manifest =
+                serde_json::from_value(row["manifest"].clone())?;
+            require(
+                manifest.validate().is_ok() && manifest.attachment_id == entity,
+                INVALID,
+            )?;
+            let blob = Blob {
+                sha256: manifest.sha256,
+                bytes: Sequence(manifest.bytes),
+            };
+            import_object(
+                &self.path,
+                &blob,
+                open_file(
+                    &self
+                        .path
+                        .join("files/.platform/attachments")
+                        .join(&blob.sha256),
+                )?,
+            )?;
+            blobs.push(blob);
+        }
+        let mut record = capture(db, (owner, kind, entity), row, clock, blobs)?;
         match text(command, "operation") {
             "delete" => {
                 record.fields.clear();
@@ -272,9 +296,17 @@ impl Stores {
             sha256: hash.clone(),
             bytes: Sequence(row.get(17)?),
         };
-        let source = open_file(&s.path.join("files").join(&path))?;
+        let mut source = open_file(&s.path.join("files").join(&path))?;
         require(source.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
-        let file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
+        let mut file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
+        if owner == "notes" && file_row["fileExtension"] == "md" {
+            let mut contents = Vec::new();
+            require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
+            std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
+            std::io::Seek::rewind(&mut source)?;
+            require(digest(&contents) == hash, INTEGRITY)?;
+            note_revisions(&mut file_row, &contents);
+        }
         let version_row = json!({"fileId":file,"objectId":object_id,"versionId":version,"previousVersionId":value(10)?,"requestDigest":value(11)?,"expectedState":value(12)?,"contentDeleted":value(13)?,"createdAt":value(8)?,"updatedAt":value(8)?,"deletedAt":null,"revision":value(7)?,"requestId":request});
         let object_row = json!({"objectId":object_id,"contentHash":hash,"relativePath":path,"size":value(17)?,"mime":value(18)?,"createdAt":value(19)?,"updatedAt":value(20)?,"deletedAt":value(21)?});
         let stamp = (Sequence(elapsed().as_millis() as i64), 0);
@@ -315,27 +347,58 @@ fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     }
     Ok(row)
 }
-pub(super) fn materialize(
-    db: &Connection,
-    base: &Path,
-    unit: &Unit,
-    mobile: bool,
-    local_echo: bool,
-) -> Result<()> {
+pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: bool) -> Result<()> {
     for change in unit.changes.iter().filter(|c| {
         c.domain == "platform"
             && matches!(
                 c.kind.as_str(),
-                "workspace" | "workspace-panel" | "user-preferences"
+                "workspace" | "workspace-panel" | "user-preferences" | "panel-clear"
             )
     }) {
-        project_workbench(db, &change.kind, &change.entity_id, local_echo)?;
+        project_workbench(db, &change.kind, &change.entity_id)?;
     }
     for change in unit.changes.iter().filter(|c| c.domain != "platform") {
         let state = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
         if state["fields"].get("reeflatCollectionSchema").is_some()
             && state["conflicts"] == json!([])
         {
+            if change.kind == "reeflat-attachments" && state["deleted"] != true {
+                let manifest: reeflat_contract::foundation::Manifest =
+                    serde_json::from_value(state["fields"]["manifest"]["value"].clone())?;
+                require(
+                    manifest.validate().is_ok()
+                        && manifest.attachment_id == change.entity_id
+                        && change.blobs.len() == 1
+                        && change.blobs[0].sha256 == manifest.sha256
+                        && change.blobs[0].bytes.0 == manifest.bytes,
+                    INTEGRITY,
+                )?;
+                let dest = base
+                    .join("files/.platform/attachments")
+                    .join(&manifest.sha256);
+                backup::ensure_dir(dest.parent().ok_or(UNSAFE)?)?;
+                if !present(&dest)? {
+                    let stage = Staging::new(dest.parent().ok_or(UNSAFE)?)?;
+                    let file = stage.path.join(&manifest.sha256);
+                    let mut output = File::create_new(&file)?;
+                    std::io::copy(
+                        &mut open_file(&object(base, &manifest.sha256)?)?,
+                        &mut output,
+                    )?;
+                    output.sync_all()?;
+                    drop(output);
+                    require(
+                        recovery::hash_file(&file)?
+                            == (manifest.bytes as u64, manifest.sha256.clone()),
+                        INTEGRITY,
+                    )?;
+                    std::fs::rename(file, &dest)?;
+                }
+                require(
+                    recovery::hash_file(&dest)? == (manifest.bytes as u64, manifest.sha256),
+                    INTEGRITY,
+                )?;
+            }
             records::apply_replica(db, &change.domain, &change.kind, &change.entity_id, &state)?;
         }
     }
@@ -491,6 +554,104 @@ pub(super) fn materialize(
     }
     Ok(())
 }
+pub(in crate::workspace::sync) fn branch_summary(entity: &Value) -> Result<Value> {
+    let id = text(entity, "entityId");
+    let domain = text(entity, "domain");
+    let kind = text(entity, "type");
+    let mut current = json!({});
+    for (name, cell) in entity["fields"].as_object().ok_or(BAD)? {
+        if name != "reeflatCollectionSchema" {
+            current[name] = cell["value"].clone();
+        }
+    }
+    let mut versions = vec![
+        json!({"local":true,"transactionId":id,"content":current,"deleted":entity["deleted"]}),
+    ];
+    for branch in entity["conflicts"].as_array().ok_or(BAD)? {
+        let mut content = current.clone();
+        for (name, cell) in branch["incoming"].as_object().ok_or(BAD)? {
+            if name != "reeflatCollectionSchema" {
+                content[name] = cell["value"].clone();
+            }
+        }
+        versions.push(json!({"local":false,"transactionId":branch["requestId"],"content":content,"deleted":branch["operation"]=="delete"}));
+    }
+    Ok(
+        json!({"fileId":id,"moduleKey":domain,"name":format!("{domain} / {kind} / {id}"),"type":kind,"versions":versions,"fingerprint":format!("sha256:{}",digest(encode(entity)?))}),
+    )
+}
+
+pub(in crate::workspace::sync) fn branch_choice(
+    entity: &Value,
+    choice: &Value,
+    clock: (Sequence, u16),
+) -> Result<Change> {
+    let summary = branch_summary(entity)?;
+    require(
+        summary["fingerprint"] == choice["conflictFingerprint"]
+            && choice.get("blob").is_none()
+            && entity["conflicts"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()),
+        CONFLICT,
+    )?;
+    let selected = summary["versions"]
+        .as_array()
+        .ok_or(BAD)?
+        .iter()
+        .find(|v| v["transactionId"] == choice["transactionId"])
+        .ok_or(CONFLICT)?;
+    let revision: Sequence = serde_json::from_value(entity["revision"].clone())?;
+    let mut fields = BTreeMap::new();
+    let deleted = selected["deleted"] == true;
+    if !deleted {
+        for (name, value) in selected["content"].as_object().ok_or(BAD)? {
+            if name == "placement" {
+                continue;
+            }
+            let value = if name == "revision" {
+                json!(
+                    entity["fields"]["revision"]["value"]
+                        .as_i64()
+                        .ok_or(BAD)?
+                        .checked_add(1)
+                        .ok_or(BAD)?
+                )
+            } else {
+                value.clone()
+            };
+            let base = serde_json::from_value(entity["fields"][name]["clock"].clone())?;
+            fields.insert(name.clone(), FieldChange { value, base, clock });
+        }
+    }
+    let mut blobs = vec![];
+    if entity["type"] == "reeflat-attachments" && !deleted {
+        let m = &selected["content"]["manifest"];
+        blobs.push(Blob {
+            sha256: text(m, "sha256").into(),
+            bytes: Sequence(m["bytes"].as_i64().ok_or(BAD)?),
+        });
+    }
+    Ok(Change {
+        domain: text(entity, "domain").into(),
+        kind: text(entity, "type").into(),
+        entity_id: text(entity, "entityId").into(),
+        op: if deleted {
+            "delete"
+        } else if entity["deleted"] == true {
+            "restore"
+        } else {
+            "upsert"
+        }
+        .into(),
+        base_revision: Some(revision),
+        fields,
+        clock: deleted.then_some(clock),
+        blobs,
+        patch: None,
+    })
+}
+
 fn versions(db: &Connection, device: &str, file: &str) -> Result<(Value, Vec<Blob>)> {
     let entity = read_entity(db, "platform", "managed-file", file)?;
     let branches = entity["conflicts"].as_array().ok_or(BAD)?;
@@ -552,6 +713,18 @@ fn choice_blob(db: &Connection, choice: &Value) -> Result<Blob> {
     Ok(blobs[index].clone())
 }
 pub(super) fn verify_choice(db: &Connection, choice: &Value, u: &Unit) -> Result<()> {
+    if u.changes.len() == 1 && u.changes[0].kind != "managed-file" {
+        let change = &u.changes[0];
+        let entity = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
+        let clock = change
+            .clock
+            .or_else(|| change.fields.values().next().map(|f| f.clock))
+            .ok_or(INVALID)?;
+        return require(
+            encode(&branch_choice(&entity, choice, clock)?)? == encode(change)?,
+            CONFLICT,
+        );
+    }
     let blob = choice_blob(db, choice)?;
     let projection = u
         .changes
@@ -672,6 +845,21 @@ impl Root {
             }
             items.push(versions(db, &s.g.device_id, &file)?.0)
         }
+        if text(target, "path").is_empty() {
+            let mut rows=db.prepare("SELECT domain,type,entity_id FROM sync_entity_clock WHERE (domain!='platform' OR type IN ('workspace','workspace-panel','user-preferences')) AND json_array_length(CAST(conflicts AS TEXT))>0 ORDER BY domain,type,entity_id")?;
+            let mut cursor = rows.query([])?;
+            while let Some(row) = cursor.next()? {
+                let id: String = row.get(2)?;
+                if text(target, "fileId").is_empty() || target["fileId"] == id {
+                    items.push(branch_summary(&read_entity(
+                        db,
+                        &row.get::<_, String>(0)?,
+                        &row.get::<_, String>(1)?,
+                        &id,
+                    )?)?);
+                }
+            }
+        }
         Ok(json!({"unresolved":items.len(),"items":items}))
     }
     pub(crate) fn file_choice(&self, selection: &Value) -> Result<Blob> {
@@ -686,6 +874,24 @@ impl Root {
         request: &str,
         choice: Value,
     ) -> Result<Batch> {
+        let target = self.file_conflicts(&json!({"fileId":choice["fileId"]}))?;
+        if let Some(item) =
+            target["items"].as_array().ok_or(BAD)?.iter().find(|v| {
+                v["fingerprint"] == choice["conflictFingerprint"] && v["type"].is_string()
+            })
+        {
+            let entity = self.entity(
+                text(item, "moduleKey"),
+                text(item, "type"),
+                text(item, "fileId"),
+            )?;
+            let change = branch_choice(
+                &entity,
+                &choice,
+                (Sequence(elapsed().as_millis() as i64), 0),
+            )?;
+            return self.queue_unit(epoch, generation, request, vec![change], Some(choice));
+        }
         let blob = self.file_choice(&choice)?;
         self.sync_object(&blob)?;
         let file = text(&choice, "fileId");
@@ -765,6 +971,7 @@ impl Stores {
         &self,
         request: &str,
         changed: &[(&str, String)],
+        input: Option<&Value>,
     ) -> Result<()> {
         let Some((epoch, generation)) = self.publication()? else {
             return Ok(());
@@ -772,9 +979,20 @@ impl Stores {
         let db = &self.db[1];
         let mut changes = Vec::new();
         for (kind, key) in changed {
+            if *kind == "panel-clear" {
+                changes.push(row_change(
+                    db,
+                    kind,
+                    request,
+                    serde_json::from_str(key)?,
+                    (Sequence(elapsed().as_millis() as i64), 0),
+                    vec![],
+                )?);
+                continue;
+            }
             let query = match *kind {
                 "workspace" => {
-                    "SELECT json_object('name',name,'sortOrder',sort_order,'created',created_at,'updated',updated_at,'removed',deleted_at) FROM workspaces WHERE workspace_id=?"
+                    "SELECT json_object('name',name,'created',created_at,'updated',updated_at,'removed',deleted_at) FROM workspaces WHERE workspace_id=?"
                 }
                 "workspace-panel" => {
                     "SELECT json_object('workspaceId',workspace_id,'moduleKey',module_key,'viewKey',view_key,'created',created_at,'updated',updated_at,'removed',deleted_at) FROM workspace_panels WHERE panel_id=?"
@@ -785,15 +1003,35 @@ impl Stores {
                 _ => return Err(INVALID),
             };
             let body: String = db.query_row(query, [key], |r| r.get(0))?;
-            let change = row_change(
+            let mut row: Value = serde_json::from_str(&body)?;
+            if *kind == "workspace" {
+                row["placement"] = position::placement(db, key)?;
+                if let Some(input) = input
+                    && input["action"] == "rename"
+                {
+                    row["name"] = input["name"].clone();
+                }
+            }
+            let mut change = row_change(
                 db,
                 kind,
                 key,
-                serde_json::from_str(&body)?,
+                row,
                 (Sequence(elapsed().as_millis() as i64), 0),
                 vec![],
             )?;
-            if !change.fields.is_empty() {
+            if *kind == "workspace"
+                && let Some(input) = input
+                && input["action"] == "rename"
+                && input["observedName"].is_string()
+            {
+                change.patch = Some(json!({"observedName":input["observedName"]}));
+            }
+            if change
+                .fields
+                .keys()
+                .any(|name| !derived(&change, name) || name == "placement")
+            {
                 changes.push(change)
             }
         }
@@ -804,9 +1042,16 @@ impl Stores {
     }
 }
 
-fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -> Result<()> {
+fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
     let entity = read_entity(db, "platform", kind, key)?;
     if entity["conflicts"] != json!([]) {
+        if kind == "workspace" {
+            let placement = position::placement(db, key)?;
+            db.execute(
+                "UPDATE workspaces SET position=?1 WHERE workspace_id=?2 AND position<>?1",
+                params![text(&placement, "key"), key],
+            )?;
+        }
         if kind != "user-preferences" {
             db.execute(
                 "UPDATE domain_query_states SET revision=revision+1 WHERE domain_key='platform'",
@@ -816,6 +1061,14 @@ fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -
         return Ok(());
     }
     let row = fields(db, kind, key)?;
+    if kind == "panel-clear" {
+        preferences::clear_panels(db, &row)?;
+        db.execute(
+            "UPDATE domain_query_states SET revision=revision+1 WHERE domain_key='platform'",
+            [],
+        )?;
+        return Ok(());
+    }
     let created = row["created"].as_i64().ok_or(INVALID)?;
     let updated = row["updated"].as_i64().ok_or(INVALID)?;
     let removed = row["removed"].as_i64();
@@ -826,7 +1079,6 @@ fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -
         INVALID,
     )?;
     let owner=db.query_row("SELECT entity_type_key FROM entity_ownerships WHERE entity_id=? AND owner_domain_key='platform' AND purged_at IS NULL",[key],|r|r.get::<_,String>(0)).optional()?;
-    let compare_projection = local_echo && owner.is_some();
     if let Some(old) = owner {
         require(old == kind, CONFLICT)?
     } else {
@@ -852,17 +1104,14 @@ fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -
         }
         "workspace" => {
             let name = text(&row, "name");
-            let position = row["sortOrder"].as_i64().ok_or(INVALID)?;
+            let placement = position::placement(db, key)
+                .or_else(|_| Ok::<_, Error>(row["placement"].clone()))?;
+            let position = text(&placement, "key");
             require(
-                !name.trim().is_empty()
-                    && name.len() <= 4096
-                    && (0..=wire::SAFE).contains(&position),
+                !name.trim().is_empty() && name.len() <= 4096 && !position.is_empty(),
                 INVALID,
             )?;
-            if compare_projection && db.prepare("SELECT 1 FROM workspaces WHERE workspace_id=? AND name=? AND sort_order=? AND created_at=? AND updated_at=? AND deleted_at IS ?")?.exists(params![key,name,position,created,updated,removed])? {
-                return Ok(());
-            }
-            db.execute("INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET name=excluded.name,sort_order=excluded.sort_order,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at",params![key,name,position,created,updated,removed])?;
+            db.execute("INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET name=excluded.name,position=excluded.position,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at",params![key,name,position,created,updated,removed])?;
         }
         "workspace-panel" => {
             let parent = text(&row, "workspaceId");
@@ -872,10 +1121,8 @@ fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -
                 is_id(parent) && plugin_key(module) && plugin_key(view),
                 INVALID,
             )?;
-            if compare_projection && db.prepare("SELECT 1 FROM workspace_panels WHERE panel_id=? AND workspace_id=? AND module_key=? AND view_key=? AND created_at=? AND updated_at=? AND deleted_at IS ?")?.exists(params![key,parent,module,view,created,updated,removed])? {
-                return Ok(());
-            }
-            require(db.execute("INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,?) ON CONFLICT(panel_id) DO UPDATE SET updated_at=excluded.updated_at,deleted_at=excluded.deleted_at WHERE workspace_id=excluded.workspace_id AND module_key=excluded.module_key AND view_key=excluded.view_key",params![key,parent,module,view,created,updated,removed])?==1,CONFLICT)?;
+            require(db.execute("INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,?) ON CONFLICT(panel_id) DO UPDATE SET workspace_id=excluded.workspace_id,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at WHERE module_key=excluded.module_key AND view_key=excluded.view_key",params![key,parent,module,view,created,updated,removed])?==1,CONFLICT)?;
+            db.execute("UPDATE workspace_panels SET updated_at=max(updated_at,removed_at),deleted_at=max(updated_at,removed_at) FROM panel_removals r WHERE workspace_panels.panel_id=? AND r.panel_id=workspace_panels.panel_id AND r.workspace_id=workspace_panels.workspace_id",[key])?;
         }
         _ => return Err(INVALID),
     }

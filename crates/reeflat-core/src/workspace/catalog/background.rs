@@ -547,6 +547,11 @@ impl Host {
         self.notify_content(&[json!({"domain":domain})], "local")
     }
     fn notify_content(&self, changes: &[Value], origin: &str) {
+        if origin == "local"
+            && let Some(worker) = self.replication.lock().unwrap().as_ref()
+        {
+            worker.thread().unpark();
+        }
         let mut versions = self.content.lock().unwrap();
         let mut events = Vec::new();
         for change in changes {

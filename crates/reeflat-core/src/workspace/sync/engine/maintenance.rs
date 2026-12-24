@@ -6,7 +6,7 @@ pub(super) const UNSETTLED: Error = Error("sync_switch_unsettled");
 fn position_hash(db: &Connection, space: &str, epoch: &str, seq: i64) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(format!(
-        "reeflat-workspace-sync:1:seal\n{space}\n{epoch}\n{seq}\n"
+        "reeflat-workspace-sync:2:seal\n{space}\n{epoch}\n{seq}\n"
     ));
     let mut stmt=db.prepare("SELECT domain,type,entity_id,revision,deleted,tombstone_stamp,fields,opaque,blobs,conflicts FROM sync_entity_clock ORDER BY domain,type,entity_id")?;
     let mut rows = stmt.query([])?;
@@ -58,7 +58,7 @@ pub(super) fn decision(db: &Connection, epoch: &str, role: &str) -> Result<Value
     require(is_id(epoch) && matches!(role, "hub" | "client"), BAD)?;
     if let Some(d) = graph_value(db, &format!("sync-maintenance:{epoch}"))? {
         require(
-            d["protocol"] == 1
+            d["protocol"] == 2
                 && d["role"] == role
                 && d["epoch"] == epoch
                 && valid_seal(&d)
@@ -70,7 +70,7 @@ pub(super) fn decision(db: &Connection, epoch: &str, role: &str) -> Result<Value
         return Ok(d);
     }
     Ok(
-        json!({"role":role,"epoch":epoch,"protocol":1,"stage":"pending","sealSeq":"0","sealHash":"","decisionId":"","memberGeneration":"","members":[],"imports":[]}),
+        json!({"role":role,"epoch":epoch,"protocol":2,"stage":"pending","sealSeq":"0","sealHash":"","decisionId":"","memberGeneration":"","members":[],"imports":[]}),
     )
 }
 impl Stores {
@@ -98,7 +98,7 @@ impl Stores {
         let m = hub::member(&self.db[0], epoch, &self.g.device_id)?.ok_or(DENY)?;
         require(!m.revoked, DENY)?;
         let msg = format!(
-            "reeflat-workspace-sync:1:authority\n{}\n{epoch}\n{}",
+            "reeflat-workspace-sync:2:authority\n{}\n{epoch}\n{}",
             self.g.space_id, m.generation
         );
         verify_signature(
@@ -233,7 +233,7 @@ impl Stores {
     ) -> Result<Value> {
         if b.is_null() {
             return Ok(
-                json!({"stage":"active","role":"none","epoch":"","protocol":1,"sealSeq":"0","sealHash":"","decisionId":"","members":[],"imports":[],"pending":0,"unknown":0,"conflicts":0,"drafts":0,"canManage":false}),
+                json!({"stage":"active","role":"none","epoch":"","protocol":2,"sealSeq":"0","sealHash":"","decisionId":"","members":[],"imports":[],"pending":0,"unknown":0,"conflicts":0,"drafts":0,"canManage":false}),
             );
         }
         let epoch = text(b, "epoch");

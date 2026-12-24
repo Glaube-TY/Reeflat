@@ -400,7 +400,7 @@ impl Session<'_> {
             Self::constraints(&self.module, Some(self.authority), db, plan, &row, cmd)?
         }
         if key == ASSETS {
-            self.persist_asset(db, &cmd["values"], !create)?
+            Self::persist_asset(&self.module, db, &cmd["values"], !create)?
         }
         db.execute("UPDATE sparse_clock SET revision=revision+1", [])?;
         Ok(row.revision + 1)
@@ -697,6 +697,10 @@ pub(in crate::workspace) fn apply_replica(
     }
     let revision = revision.max(row.revision + 1);
     db.execute("INSERT INTO sparse_records VALUES(?,?,?,'',?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET deleted=excluded.deleted,revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,payload=excluded.payload",params![entity,group,deleted,created_at,revision,updated_at,deleted.then_some(updated_at),body(&row.cells)?])?;
+    if key == ASSETS && !deleted {
+        require(values["manifest"]["attachmentId"] == entity, ARG)?;
+        Session::persist_asset(module, db, &values, row.revision != 0)?;
+    }
     if let Some(plan) = plan {
         let cmd = json!({"entityId":entity,"operation":if deleted{"delete"}else{"update"}});
         Session::constraints(module, None, db, &plan, &row, &cmd)?;

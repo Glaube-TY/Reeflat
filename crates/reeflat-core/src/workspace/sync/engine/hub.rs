@@ -157,7 +157,7 @@ impl SyncHub {
         let signature = hmac::sign(
             &self.secret,
             &[
-                format!("reeflat-workspace-sync:1:{kind}").as_bytes(),
+                format!("reeflat-workspace-sync:2:{kind}").as_bytes(),
                 &bytes,
             ]
             .concat(),
@@ -170,7 +170,7 @@ impl SyncHub {
         let body = public(a)?;
         hmac::verify(
             &self.secret,
-            &[format!("reeflat-workspace-sync:1:{kind}").as_bytes(), &body].concat(),
+            &[format!("reeflat-workspace-sync:2:{kind}").as_bytes(), &body].concat(),
             &public(b)?,
         )
         .map_err(|_| AUTH)?;
@@ -264,7 +264,7 @@ impl SyncHub {
                 AUTH,
             )?;
             return Ok(
-                json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":1,"spaceId":g.space_id,"epoch":self.epoch}),
+                json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":2,"spaceId":g.space_id,"epoch":self.epoch}),
             );
         }
         let after: Sequence = serde_json::from_value(r["afterSeq"].clone())?;
@@ -304,7 +304,7 @@ impl SyncHub {
         let (latest, floor, _) = cursor(&s.db[1], space, &self.epoch)?;
         let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"expires":expires}))?;
         Ok(
-            json!({"requiredFeatures":[SPARSE_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":1,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
+            json!({"requiredFeatures":[SPARSE_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":2,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
         )
     }
     pub(crate) fn local_publication(&self, ms: i64) -> Result<(String, String)> {
@@ -329,6 +329,25 @@ impl SyncHub {
         compact(&s, epoch, ms / 1000)?;
         let token=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":s.g.space_id,"epoch":epoch,"deviceId":s.g.device_id,"generation":generation,"domains":{"platform":1,"content":1},"expires":ms+120000}))?;
         Ok((generation, token))
+    }
+    pub(crate) fn receipt(&self, token: &str, query: &Value, ms: i64) -> Result<Value> {
+        let grant = self.grant(token, ms)?;
+        let id = text(query, "requestId");
+        let hash = text(query, "requestHash");
+        require(
+            is_id(id) && hash_valid(hash) && query["epoch"] == self.epoch,
+            INVALID,
+        )?;
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let row=stores.db[1].query_row("SELECT body_sha256,result FROM hub_sync_receipts WHERE writer_id=? AND request_id=?",params![text(&grant,"deviceId"),id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()?;
+        let receipt: Value = if let Some((prior, raw)) = row {
+            require(prior == hash, CONFLICT)?;
+            parse(&raw)?
+        } else {
+            Value::Null
+        };
+        Ok(json!({"query":query,"receipt":receipt}))
     }
     pub fn measurements(&self) -> Vec<Measurement> {
         self.metrics.lock().unwrap().clone()
@@ -382,16 +401,6 @@ impl SyncHub {
             let mut changed = BTreeSet::new();
             for change in b.units.iter().flat_map(|u| &u.changes) {
                 require(changed.insert(change.key()), INVALID)?;
-                require(
-                    change
-                        .fields
-                        .values()
-                        .all(|f| f.clock.0.0 <= ms.saturating_add(5000))
-                        && change
-                            .clock
-                            .is_none_or(|stamp| stamp.0.0 <= ms.saturating_add(5000)),
-                    Error("clock_skew"),
-                )?;
             }
             let file = b
                 .units
@@ -601,6 +610,7 @@ fn commit(
     s.check_sync_write(&b.epoch)?;
     let seq=Sequence(db.query_row("UPDATE sync_cursor SET latest_seq=latest_seq+1 WHERE space_id=? AND epoch=? RETURNING latest_seq",[space,&b.epoch],|r|r.get(0))?);
     let mut results = vec![];
+    let mut events = vec![];
     let mut units = vec![];
     for u in &b.units {
         require(transaction(db, &u.transaction.id)?.is_none(), CONFLICT)?;
@@ -619,8 +629,17 @@ fn commit(
                 DENY,
             )?;
         }
-        let (unit, result) = project_unit(db, path, u, None)?;
+        let (unit, mut result) = project_unit(db, path, u, None)?;
+        let echo = result.as_object_mut().ok_or(BAD)?.remove("echo") == Some(json!(true));
         results.push(result);
+        if !echo {
+            events.extend(
+                unit.original
+                    .changes
+                    .iter()
+                    .map(|change| change.invalidation(&b.request_id, seq.0)),
+            );
+        }
         units.push(unit)
     }
     let entry = Entry {
@@ -640,13 +659,7 @@ fn commit(
         "INSERT INTO hub_sync_receipts VALUES(?,?,?,?,?)",
         params![device, b.request_id, hash, encode(&receipt)?, seq.0],
     )?;
-    let changes = entry
-        .units
-        .iter()
-        .flat_map(|unit| &unit.original.changes)
-        .map(|change| change.invalidation(&b.request_id, seq.0))
-        .collect();
-    Ok((receipt, changes))
+    Ok((receipt, events))
 }
 pub type StreamPack = Box<dyn FnOnce(&mut dyn Write) -> Result<()> + Send>;
 pub struct Response {
@@ -774,6 +787,7 @@ impl SyncHub {
         let grant = self.grant(token, ms)?;
         match (method, endpoint) {
             ("GET", "capabilities") => answer(200, capabilities()),
+            ("POST", "receipt") => answer(200, self.receipt(token, &parse(body)?, ms)?),
             ("POST", "push") => answer(200, self.push(token, &[body], ms)?.remove(0)),
             ("POST", "push-window") => {
                 let reply = answer(200, json!({"receipts":self.push(token,&frames(body)?,ms)?}))?;
@@ -949,7 +963,7 @@ impl Root {
     ) -> Result<Value> {
         let public = self.prepare_sync_identity()?;
         let g = self.generation();
-        let mut r = json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":1,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
+        let mut r = json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":2,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
         let join = domains.is_none();
         if let Some(domains) = domains {
             r["domains"] = domains;

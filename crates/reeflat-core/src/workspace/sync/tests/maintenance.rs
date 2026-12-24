@@ -361,7 +361,7 @@ fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
         let mut sig = signing
             .sign(
                 format!(
-                    "reeflat-workspace-sync:1:offline-difference\n{}",
+                    "reeflat-workspace-sync:2:offline-difference\n{}",
                     digest(&body)
                 )
                 .as_bytes(),

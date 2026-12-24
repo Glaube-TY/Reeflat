@@ -585,6 +585,9 @@ impl Session<'_> {
                     return Ok(Value::Null);
                 }
                 let mut info = c.metadata();
+                if c.module_key == "notes" {
+                    note_revisions(&mut info, &bytes);
+                }
                 chunk(&mut info, &bytes, v, op == "files.read.chunk", false)?;
                 Ok(info)
             }
