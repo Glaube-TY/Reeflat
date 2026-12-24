@@ -4,11 +4,22 @@ pub struct AccountHttp(ureq::Agent);
 impl Default for AccountHttp {
     #[expect(deprecated)]
     fn default() -> Self {
+        use base64::Engine;
+        let roots = if reeflat_contract::account::PREVIEW {
+            let der = super::B64
+                .decode(option_env!("REEFLAT_PREVIEW_ROOT").unwrap_or_default())
+                .unwrap_or_default();
+            ureq::tls::RootCerts::Specific(Arc::new(vec![
+                ureq::tls::Certificate::from_der(&der).to_owned(),
+            ]))
+        } else {
+            ureq::tls::RootCerts::WebPki
+        };
         let client = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::Rustls)
-                    .root_certs(ureq::tls::RootCerts::WebPki)
+                    .root_certs(roots)
                     .unversioned_rustls_crypto_provider(Arc::new(
                         rustls::crypto::ring::default_provider(),
                     ))
@@ -23,11 +34,19 @@ impl Default for AccountHttp {
 }
 impl AccountTransport for AccountHttp {
     fn send(&self, request: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
-        request.send_with(&self.0, ORIGIN)
+        request.send_with(&self.0, &ORIGIN)
     }
 }
 impl AccountRequest<'_> {
     pub fn send_with(self, agent: &ureq::Agent, origin: &str) -> std::io::Result<AccountResponse> {
+        if reeflat_contract::account::PREVIEW
+            && !origin
+                .strip_prefix("https://")
+                .and_then(|host| host.parse::<std::net::SocketAddrV4>().ok())
+                .is_some_and(|addr| addr.port() == 39827 && addr.ip().is_private())
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let request = self;
         let url = format!("{origin}{}", request.path);
         let mut builder = ureq::http::Request::builder()

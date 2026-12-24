@@ -97,11 +97,11 @@ async fn serve(args: Vec<String>) -> Result<()> {
         .parse()?;
     let origin = env::var("REEFLAT_ORIGIN")?;
     let parsed = url::Url::parse(&origin)?;
-    if parsed.scheme() != "http"
+    if !matches!(parsed.scheme(), "http" | "https")
         || parsed.origin().ascii_serialization() != origin
         || !parsed.username().is_empty()
     {
-        return Err("http origin required".into());
+        return Err("http or https origin required".into());
     }
     let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
     let key = VolumeKey::read(&directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?)
@@ -150,6 +150,7 @@ async fn serve(args: Vec<String>) -> Result<()> {
             }
         }
         (true, None) => Intent::Create,
+        (false, None) if workbench && !root_dir.try_exists()? => Intent::Blank,
         (false, _) => Intent::Resume { expected: "" },
     };
     let root = Arc::new(Root::open(&root_dir, intent, Arc::new(key)).map_err(|e| e.0)?);
@@ -182,9 +183,7 @@ async fn serve(args: Vec<String>) -> Result<()> {
             .map_err(|e| e.0)?;
         if hub_enabled {
             host.configure_hosted_hub(pin).map_err(|e| e.0)?;
-            if host.sync_access().is_ok() {
-                host.activate_hosted_hub().map_err(|e| e.0)?;
-            }
+            host.set_hub_address(origin.clone());
         }
         host.start_replication().map_err(|e| e.0)?;
         Some(host)

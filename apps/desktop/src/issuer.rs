@@ -1,4 +1,4 @@
-use reeflat_contract::account::ISSUER;
+use reeflat_contract::account::account_origin;
 pub use reeflat_sync::WindowsCredentials;
 use std::time::Duration;
 use ureq::{
@@ -27,7 +27,10 @@ impl Default for AccountHttp {
 }
 impl AccountTransport for AccountHttp {
     fn send(&self, request: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
-        let origin = format!("https://{ISSUER}");
+        if reeflat_contract::account::PREVIEW {
+            return reeflat_core::workspace::catalog::AccountHttp::default().send(request);
+        }
+        let origin = account_origin();
         #[cfg(test)]
         let origin = self.loopback.clone().unwrap_or(origin);
         request.send_with(&self.agent, &origin)

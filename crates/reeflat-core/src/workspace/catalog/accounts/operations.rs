@@ -15,7 +15,7 @@ fn hex(s: &str, len: usize) -> bool {
 fn browser_uri(uri: &str, secret: &str, wechat: bool) -> bool {
     if !wechat {
         return uri
-            .strip_prefix(&format!("{ORIGIN}/api/reeflat/browser?launch="))
+            .strip_prefix(&format!("{}/api/reeflat/browser?launch=", *ORIGIN))
             .is_some_and(|s| hex(s, 64) && s != secret);
     }
     let Some(query) = uri
@@ -46,7 +46,7 @@ fn browser_uri(uri: &str, secret: &str, wechat: bool) -> bool {
                 .replace("%2F", "/")
                 .replace("%3a", ":")
                 .replace("%2f", "/")
-                == format!("{ORIGIN}/api/reeflat/browser/wechat/frame-callback")
+                == format!("{}/api/reeflat/browser/wechat/frame-callback", *ORIGIN)
         })
         && [
             ("response_type", "code"),
@@ -65,6 +65,9 @@ impl Flow<'_> {
         let refresh = json!({"refreshToken":self.stored.value["refreshToken"]});
         let result = self.request("token/refresh", Some(refresh), false)?;
         let next = session(result, None).map_err(|_| UNCERTAIN)?;
+        if self.c.session()?.revision != self.stored.revision {
+            return Err(STALE);
+        }
         if next["account"]["accountId"] != self.stored.value["account"]["accountId"] {
             return Err(UNCERTAIN);
         }
@@ -136,7 +139,18 @@ impl Flow<'_> {
         }
         let unclaimed = pending.unclaimed;
         let body = json!({"deviceId":device,"requestId":pending.request,"ticket":pending.ticket});
-        let response = self.request("login/replace", Some(body), false);
+        let offline = array(&pending.status, "devices")
+            .iter()
+            .any(|d| d["id"] == device && d["currentHub"] == true && d["online"] == false);
+        let response = self.request(
+            if offline {
+                "login/replace?confirmHub=offline"
+            } else {
+                "login/replace"
+            },
+            Some(body),
+            false,
+        );
         match response {
             Ok(v) => {
                 let saved = self.save(session(v, None).map_err(|_| UNCERTAIN)?)?;
@@ -178,7 +192,7 @@ impl Flow<'_> {
                     return Err(invalid());
                 }
                 return Ok(
-                    json!({"state":"client-required","uri":format!("{ORIGIN}/api/reeflat/portal?action={action}&lang={language}")}),
+                    json!({"state":"client-required","uri":format!("{}/api/reeflat/portal?action={action}&lang={language}",*ORIGIN)}),
                 );
             }
             "proofs" => return self.proofs(),
@@ -378,7 +392,17 @@ impl Flow<'_> {
                         is_id(string(&input, "identityId")),
                     ),
                     "installation.release" => (
-                        "account/installations/release",
+                        if input
+                            .as_object_mut()
+                            .and_then(|o| o.remove("confirmHub"))
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            == Some("offline")
+                        {
+                            "account/installations/release?confirmHub=offline"
+                        } else {
+                            "account/installations/release"
+                        },
                         "released",
                         installation_id(string(&input, "installationId")),
                     ),

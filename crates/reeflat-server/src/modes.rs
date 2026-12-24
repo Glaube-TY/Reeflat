@@ -100,7 +100,13 @@ fn isolated_service() -> Result<()> {
     } else {
         "HTTP/1.1 404"
     }));
-    assert!(request("/api/sync/capabilities")?.starts_with("HTTP/1.1 401"));
+    assert!(
+        request("/api/sync/capabilities")?.starts_with(if workbench {
+            "HTTP/1.1 426"
+        } else {
+            "HTTP/1.1 401"
+        })
+    );
     STOP.store(true, Ordering::Release);
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), job).await })???;
     assert!(healthcheck().is_err());

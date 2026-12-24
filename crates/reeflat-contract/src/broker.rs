@@ -71,6 +71,8 @@ impl Failure {
                         | "membership_expiry_out_of_range"
                         | "redemption_code_unavailable"
                         | "redemption_rate_limited"
+                        | "offline_hub_confirmation_required"
+                        | "current_hub_online"
                         | "redemption_disabled"
                         | "account_service_unavailable"
                 ) =>
@@ -87,6 +89,7 @@ impl Failure {
                     "entitlement_required",
                     "conflict",
                     UNAVAILABLE,
+                    "device_revoked",
                     "account_protocol_error",
                 ],
             ),
@@ -117,6 +120,13 @@ impl Failure {
                         | "peer_access_denied"
                         | "peer_stream_fork"
                         | "peer_waiting_dependency"
+                        | "device_revoked"
+                        | "sync_password_mismatch"
+                        | "hub_selection_changed"
+                        | "hub_not_found"
+                        | "hub_lease_expired"
+                        | "space_not_empty"
+                        | "sync_incomplete"
                         | "sync_switch_pending"
                         | "sync_switch_unsettled"
                         | "cancelled"

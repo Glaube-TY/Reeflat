@@ -176,7 +176,7 @@ impl SyncHub {
         .map_err(|_| AUTH)?;
         parse(&body)
     }
-    pub(super) fn grant(&self, token: &str, ms: i64) -> Result<Value> {
+    pub(crate) fn grant(&self, token: &str, ms: i64) -> Result<Value> {
         let grant = self.read_token("lease", token)?;
         let s = self.root.inner.lock().unwrap();
         s.check()?;
@@ -353,6 +353,15 @@ impl SyncHub {
         self.metrics.lock().unwrap().clone()
     }
     pub fn push(&self, token: &str, frames: &[&[u8]], ms: i64) -> Result<Vec<Value>> {
+        self.push_checked(token, frames, ms, &|| Ok(()))
+    }
+    pub(in crate::workspace::sync) fn push_checked(
+        &self,
+        token: &str,
+        frames: &[&[u8]],
+        ms: i64,
+        confirm: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<Value>> {
         require(
             (1..=64).contains(&frames.len())
                 && frames.iter().map(|f| f.len() + 4).sum::<usize>() < ENVELOPE,
@@ -469,6 +478,7 @@ impl SyncHub {
                     break;
                 }
             }
+            confirm()?;
             tx.commit()?;
             let held = lock_start.elapsed();
             drop(s);
@@ -725,7 +735,29 @@ impl SyncHub {
         transport_allowed: bool,
         ms: i64,
     ) -> Response {
-        self.route(method, target, authorization, body, transport_allowed, ms)
+        self.serve_checked(
+            method,
+            target,
+            authorization,
+            body,
+            if transport_allowed {
+                Some(&|| Ok(()))
+            } else {
+                None
+            },
+            ms,
+        )
+    }
+    pub(crate) fn serve_checked(
+        &self,
+        method: &str,
+        target: &str,
+        authorization: &str,
+        body: &[u8],
+        confirm: Option<&dyn Fn() -> Result<()>>,
+        ms: i64,
+    ) -> Response {
+        self.route(method, target, authorization, body, confirm, ms)
             .unwrap_or_else(|e| {
                 let status = match e {
                     VERSION => 426,
@@ -753,7 +785,7 @@ impl SyncHub {
         target: &str,
         authorization: &str,
         body: &[u8],
-        transport_allowed: bool,
+        confirm: Option<&dyn Fn() -> Result<()>>,
         ms: i64,
     ) -> Result<Response> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -769,7 +801,7 @@ impl SyncHub {
             return match self.handshake(
                 &parse(body)?,
                 endpoint == "space-join",
-                transport_allowed,
+                confirm.is_some(),
                 ms,
             ) {
                 Err(RETIRED) if endpoint == "handshake" => {
@@ -782,15 +814,21 @@ impl SyncHub {
                 welcome => answer(200, welcome?),
             };
         }
-        require(transport_allowed, AUTH)?;
+        let confirm = confirm.ok_or(AUTH)?;
         let token = authorization.strip_prefix("Bearer ").ok_or(AUTH)?;
         let grant = self.grant(token, ms)?;
         match (method, endpoint) {
             ("GET", "capabilities") => answer(200, capabilities()),
             ("POST", "receipt") => answer(200, self.receipt(token, &parse(body)?, ms)?),
-            ("POST", "push") => answer(200, self.push(token, &[body], ms)?.remove(0)),
+            ("POST", "push") => answer(
+                200,
+                self.push_checked(token, &[body], ms, confirm)?.remove(0),
+            ),
             ("POST", "push-window") => {
-                let reply = answer(200, json!({"receipts":self.push(token,&frames(body)?,ms)?}))?;
+                let reply = answer(
+                    200,
+                    json!({"receipts":self.push_checked(token,&frames(body)?,ms,confirm)?}),
+                )?;
                 require(reply.body.len() <= 2 << 20, LIMIT)?;
                 Ok(reply)
             }

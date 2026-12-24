@@ -21,7 +21,7 @@ final class AndroidSecrets {
         boolean hasKey = store.containsAlias(ALIAS);
         java.io.File root = new java.io.File(directory);
         String[] children = root.list();
-        initialize = !hasKey && (!root.exists() || children != null && children.length == 0);
+        initialize = !root.exists() || children != null && children.length == 0;
         if (!hasKey) {
             if (!initialize) throw new IllegalStateException("workspace_identity_lost");
             KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");

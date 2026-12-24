@@ -9,6 +9,7 @@ pub(super) struct Vault {
     pub root: Arc<Root>,
     pub header: String,
     pub name: String,
+    pub installation: String,
     pub platform: String,
     origin_key: String,
     scope: String,
@@ -37,13 +38,19 @@ fn publish_installation(directory: &Pin, stage: &Path, path: &Path) -> Result<()
     }
 }
 impl Vault {
-    pub fn new(root: &Arc<Root>, options: &Options) -> Result<Self> {
+    pub fn installation(
+        options: &Options,
+        protector: &dyn SecretProtector,
+    ) -> Result<(String, String, String)> {
         require(options.settings.is_absolute(), UNSAFE)?;
         let directory = Pin::new(&options.settings)?;
-        let path = options.settings.join("account-installation.key");
-        let stores = root.inner.lock().unwrap();
-        stores.check()?;
-        let protector = &stores.secrets;
+        let path = options
+            .settings
+            .join(if reeflat_contract::account::PREVIEW {
+                "preview-installation.key"
+            } else {
+                "account-installation.key"
+            });
         if !present(&path)? {
             let mut seed = [0u8; 32];
             getrandom::fill(&mut seed).map_err(|_| UNAVAILABLE)?;
@@ -104,8 +111,15 @@ impl Vault {
         })?);
         let installation = B64.encode(Sha256::digest(&seed));
         seed.fill(0);
+        Ok((header, installation, name))
+    }
+    pub fn new(root: &Arc<Root>, options: &Options) -> Result<Self> {
+        let stores = root.inner.lock().unwrap();
+        stores.check()?;
+        let (header, installation, name) = Self::installation(options, stores.secrets.as_ref())?;
+        let platform = options.backend.clone();
         let g = &stores.g;
-        let origin_key = digest(ORIGIN);
+        let origin_key = digest(&*ORIGIN);
         let scope = format!(
             "account-session:{}:{}:{}:{origin_key}:{installation}",
             g.core_id, g.space_id, g.device_id
@@ -113,6 +127,7 @@ impl Vault {
         Ok(Self {
             root: root.clone(),
             header,
+            installation,
             name,
             platform,
             origin_key,
@@ -121,6 +136,7 @@ impl Vault {
     }
     fn address(&self, kind: &str, request: &str) -> (String, &str) {
         let scope = match kind {
+            "sync-secret" => format!("{}:sync", self.scope),
             SESSION => self.scope.clone(),
             PROOF => format!("{}:proof:{request}", self.scope),
             _ => format!("{}:keys", self.scope),
@@ -143,7 +159,7 @@ impl Vault {
             shape(&row, "format origin revision protector sealed", "")
                 && canonical(&row)? == raw
                 && row["format"] == 1
-                && row["origin"] == ORIGIN
+                && row["origin"] == *ORIGIN
                 && row["protector"] == s.secrets.kind()
                 && (1..=9007199254740991).contains(&serial),
             UNAVAILABLE,
@@ -194,7 +210,7 @@ impl Vault {
         )?;
         plain.fill(0);
         let row = canonical(
-            &json!({"format":1,"revision":serial,"origin":ORIGIN,"protector":s.secrets.kind(),"sealed":B64.encode(sealed)}),
+            &json!({"format":1,"revision":serial,"origin":&*ORIGIN,"protector":s.secrets.kind(),"sealed":B64.encode(sealed)}),
         )?;
         let session_scope = format!("{SESSION}:{}", s.g.device_id);
         let tx = s.db[0].transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -297,7 +313,7 @@ impl Vault {
         )?;
         plain.fill(0);
         let row = canonical(
-            &json!({"format":1,"revision":1,"origin":ORIGIN,"protector":secrets.kind(),"sealed":B64.encode(sealed)}),
+            &json!({"format":1,"revision":1,"origin":&*ORIGIN,"protector":secrets.kind(),"sealed":B64.encode(sealed)}),
         )?;
         db.execute(
             "INSERT INTO app_settings VALUES(?,?,?,?)",

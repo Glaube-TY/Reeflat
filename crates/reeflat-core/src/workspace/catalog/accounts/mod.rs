@@ -2,7 +2,9 @@ use super::*;
 use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
+mod directory;
 mod http;
+
 pub use http::AccountHttp;
 mod vault;
 use vault::*;
@@ -19,7 +21,8 @@ const OFFLINE: Failure = Failure::Account("capability_unavailable");
 const PROTOCOL: Failure = Failure::Account("account_protocol_error");
 const STALE: Failure = Failure::Account("conflict");
 const UNCERTAIN: Failure = Failure::Account("unknown");
-const ORIGIN: &str = "https://api.reeflat.cn";
+static ORIGIN: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(reeflat_contract::account::account_origin);
 fn invalid() -> Failure {
     Failure::Cause("invalid_argument".into())
 }
@@ -55,7 +58,8 @@ pub fn sync_account_required(operation: &str) -> bool {
             !name.starts_with("relay.")
                 && !matches!(
                     name,
-                    "maintenance.read"
+                    "hosting.read"
+                        | "maintenance.read"
                         | "maintenance.change"
                         | "status.read"
                         | "connection.read"
@@ -98,6 +102,7 @@ struct State {
     browser: Option<Browser>,
     limit: Option<Limit>,
     history: Option<KeyHistory>,
+    refreshed: Option<(Instant, String, AccountResult<Value>)>,
     unknown: Option<Instant>,
     attempt: Option<Instant>,
     success: Option<Instant>,
@@ -234,10 +239,17 @@ impl Accounts {
                 return Err(invalid());
             }
             let mut input = wire::decode_value(bytes).map_err(|_| invalid())?;
-            if !shape(&input, &format!("context {keys}"), "")
-                || !input
-                    .as_object()
-                    .is_some_and(|o| o.values().all(Value::is_string))
+            if !shape(
+                &input,
+                &format!("context {keys}"),
+                if op == "installation.release" {
+                    "confirmHub"
+                } else {
+                    ""
+                },
+            ) || !input
+                .as_object()
+                .is_some_and(|o| o.values().all(Value::is_string))
                 || keys == "requestId" && !is_id(string(&input, "requestId"))
             {
                 return Err(invalid());
@@ -270,8 +282,16 @@ impl Accounts {
                     _ => Err(OFFLINE),
                 };
             };
+            let requested = Instant::now();
             let mut state = c.state.lock().unwrap();
             ctx.check_current()?;
+            if op == "refresh"
+                && let Some((completed, revision, answer)) = &state.refreshed
+                && *completed >= requested
+                && c.session()?.revision == *revision
+            {
+                return answer.clone();
+            }
             checked(!h.closed.load(Ordering::Acquire))?;
             let mut flow = Flow {
                 h,
@@ -281,7 +301,11 @@ impl Accounts {
                 state: &mut state,
                 stored: Stored::default(),
             };
-            flow.call(op, input)
+            let answer = flow.call(op, input);
+            if op == "refresh" {
+                state.refreshed = Some((Instant::now(), c.session()?.revision, answer.clone()));
+            }
+            answer
         };
         match run() {
             Ok(result) => CallEffect::result(&result),
@@ -321,6 +345,7 @@ impl Client {
 }
 impl Flow<'_> {
     fn save(&mut self, session: Value) -> AccountResult<Value> {
+        self.state.refreshed = None;
         let mut secret = session.clone();
         if !secret.is_null() {
             let profile = &mut secret["account"];
@@ -359,19 +384,22 @@ impl Flow<'_> {
         } else {
             ""
         };
-        let header = matches!(
-            path,
-            "login/methods"
-                | "login"
-                | "register"
-                | "login/verify"
-                | "browser/poll"
-                | "login/replace"
-                | "login/claim"
-                | "account/identities/unlink"
-                | "account/installations/release"
-                | "account/workspace-devices/revoke"
-        );
+        let header = path.starts_with("hub/")
+            || path.starts_with("login/replace?")
+            || path.starts_with("account/installations/release?")
+            || matches!(
+                path,
+                "login/methods"
+                    | "login"
+                    | "register"
+                    | "login/verify"
+                    | "browser/poll"
+                    | "login/replace"
+                    | "login/claim"
+                    | "account/identities/unlink"
+                    | "account/installations/release"
+                    | "account/workspace-devices/revoke"
+            );
         self.ctx.check_current()?;
         checked(!self.h.closed.load(Ordering::Acquire))?;
         let encoded = if matches!(path, "logout" | "revoke") {
@@ -448,6 +476,9 @@ impl Flow<'_> {
             {
                 return Err(api_error(error, code));
             }
+            if code == 401 && error == "device_revoked" {
+                return Err(Failure::Account("device_revoked"));
+            }
             if code == 401 {
                 return Err(AUTH);
             }
@@ -481,8 +512,12 @@ impl Host {
     pub(super) fn sync_credentials(&self, ctx: &Context, discover: bool) -> Result<Value> {
         let access = self.sync_access().map_err(|_| DENIED)?;
         let c = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
-        let stored = c.session().map_err(|_| DENIED)?;
         let mut state = c.state.lock().unwrap();
+        let stored = c.session().map_err(|_| DENIED)?;
+        require(
+            access.current() && stored.value["account"]["accountId"] == access.account_id,
+            DENIED,
+        )?;
         let mut flow = Flow {
             h: self,
             c,
@@ -492,39 +527,9 @@ impl Host {
             stored,
         };
         if !discover {
-            return flow.issue().map_err(|_| UNAVAILABLE);
+            return flow.issue().map_err(directory::failure);
         }
-        ctx.check_current().map_err(|_| DENIED)?;
-        let answer = c
-            .transport
-            .send(AccountRequest {
-                path: "/api/hub/devices?serverKey=1&routes=1",
-                access: string(&flow.stored.value, "accessToken"),
-                installation: None,
-                body: None,
-                timeout: Duration::from_secs(4),
-            })
-            .map_err(|_| UNAVAILABLE)?;
-        require(
-            access.current() && answer.status == 200 && answer.bytes.len() <= 1 << 20,
-            DENIED,
-        )?;
-        let response = argument(&answer.bytes)?;
-        let devices = response["devices"].as_array().ok_or(BAD)?;
-        require(devices.len() <= 50, BAD)?;
-        let mut seen = BTreeSet::new();
-        for item in devices {
-            require(
-                shape(
-                    item,
-                    "id displayName platform lastSeenAt location",
-                    "remoteAddress",
-                ) && is_id(string(item, "id"))
-                    && seen.insert(string(item, "id")),
-                BAD,
-            )?
-        }
-        Ok(response["devices"].clone())
+        flow.directory(&access)
     }
 }
 pub(super) const JOURNAL: &str = "files/.platform/transfers/space-join.pending";
@@ -577,7 +582,7 @@ impl Host {
             super::synchronization::mode::empty(&s)?,
             Error("space_not_empty"),
         )?;
-        let plan = json!({"SpaceID":target,"DeviceID":device,"Origin":ORIGIN,"Binding":binding});
+        let plan = json!({"SpaceID":target,"DeviceID":device,"Origin":&*ORIGIN,"Binding":binding});
         let sealed = s.secrets.protect(&join_scope(&s.g), &encode(&plan)?)?;
         require(sealed.len() <= 16384, INVALID)?;
         write_new(&s.path.join(JOURNAL), &sealed)
@@ -602,7 +607,7 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     let device = string(&plan, "DeviceID");
     let binding = &plan["Binding"];
     require(
-        plan["Origin"] == ORIGIN
+        plan["Origin"] == *ORIGIN
             && is_id(space)
             && is_id(device)
             && space != old.space_id
@@ -658,7 +663,15 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
  }
     }
 
-    let _device = device_lock(&digest(format!("{space}\n{device}")))?;
+    publish_join(&mut s, base, g)?;
+    drop(s);
+    root.prepare_sync_identity()?;
+    fs::remove_file(journal)?;
+    Ok(())
+}
+fn publish_join(s: &mut Stores, base: &Path, g: Generation) -> Result<()> {
+    s.check()?;
+    let _device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
     let dir = g.directory(&s.path);
     require(!present(&dir)?, CONFLICT)?;
     fs::rename(g.directory(base), &dir)?;
@@ -672,18 +685,15 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
         database::verify(c, i, &g)?
     }
     folder.sync()?;
-    replace(&s.path.join("reeflat.json"), &g.sealed(secrets.as_ref())?)?;
+    Pin::new(dir.parent().ok_or(UNSAFE)?)?.sync()?;
+    replace(&s.path.join("reeflat.json"), &g.sealed(s.secrets.as_ref())?)?;
     s.db = db;
     s.g = g;
     s._device = _device;
     s.folder = folder;
     s.identities = identities;
     s.changed();
-    s.check()?;
-    drop(s);
-    root.prepare_sync_identity()?;
-    fs::remove_file(journal)?;
-    Ok(())
+    s.check()
 }
 impl Accounts {
     pub(super) fn signing_history(&self) -> Result<KeyHistory> {

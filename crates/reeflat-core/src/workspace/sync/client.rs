@@ -75,16 +75,23 @@ impl ServerCertVerifier for Pinned {
     }
 }
 pub fn service_origin(address: &str) -> Result<url::Url> {
+    origin(address, false)
+}
+pub(crate) fn hub_origin(address: &str) -> Result<url::Url> {
+    origin(address, true)
+}
+fn origin(address: &str, hub: bool) -> Result<url::Url> {
     let u = url::Url::parse(address).map_err(|_| INVALID)?;
     require(
         address.len() <= 512
             && (u.scheme() == "https"
                 || u.scheme() == "http"
-                    && match u.host() {
-                        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback(),
-                        Some(url::Host::Ipv6(ip)) => ip.is_unique_local() || ip.is_loopback(),
-                        _ => false,
-                    })
+                    && (hub
+                        || match u.host() {
+                            Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback(),
+                            Some(url::Host::Ipv6(ip)) => ip.is_unique_local() || ip.is_loopback(),
+                            _ => false,
+                        }))
             && u.host().is_some()
             && u.username().is_empty()
             && u.password().is_none()
@@ -105,11 +112,24 @@ pub(super) fn missing_query(epoch: &str, blob: &Blob) -> Result<Vec<u8>> {
     encode(&json!({"epoch":epoch,"blobs":[blob]}))
 }
 pub struct HubClient {
+    pub(crate) channel: Option<Arc<Channel>>,
     pub server_key: String,
     pub address: String,
     pub remote_address: String,
 }
 impl HubClient {
+    pub(crate) fn header(&self, challenge: &[u8]) -> Result<Vec<u8>> {
+        let send = |address| self.send(address, "/api/sync/header", "", Some(challenge));
+        let (status, packet) = match send(&self.address) {
+            Err(DOWN) if !self.remote_address.is_empty() => send(&self.remote_address),
+            result => result,
+        }?;
+        require(
+            status == 200 && packet.len() < 16384,
+            Error("hub_lease_expired"),
+        )?;
+        Ok(packet)
+    }
     pub fn request(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Value> {
         parse(&self.exchange(target, bearer, body)?)
     }
@@ -190,6 +210,23 @@ impl HubClient {
                     .all(|b| b.is_ascii_graphic()),
             INVALID,
         )?;
+        if let Some(channel) = &self.channel {
+            let request = channel.request(target, bearer, body)?;
+            let send = |address| self.send(address, "/api/sync/sealed", "", Some(&request));
+            let (status, packet) = match send(&self.address) {
+                Err(DOWN) if !self.remote_address.is_empty() => send(&self.remote_address),
+                result => result,
+            }?;
+            require(status == 200, Error("hub_lease_expired"))?;
+            let (code, reply) = channel.reply(&request, &packet)?;
+            if code == 403 && parse(&reply).is_ok_and(|v| v["error"] == "device_revoked") {
+                return Err(Error("device_revoked"));
+            }
+            return Ok((code, reply));
+        }
+        if !cfg!(test) {
+            return Err(Error("sync_password_required"));
+        }
         match self.send(&self.address, target, bearer, body) {
             Err(DOWN) if !self.remote_address.is_empty() => {
                 self.send(&self.remote_address, target, bearer, body)
@@ -204,7 +241,7 @@ impl HubClient {
         bearer: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>)> {
-        let u = service_origin(address)?;
+        let u = hub_origin(address)?;
         let host = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
         let port = u.port_or_known_default().ok_or(INVALID)?;
         let timeout = Duration::from_secs(4);
@@ -251,7 +288,14 @@ impl HubClient {
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>)> {
         let object = blob_path(target);
-        let maximum = if object { MAX_OBJECT } else { MAX_PULL };
+        let sealed = target == "/api/sync/sealed";
+        let maximum = if sealed {
+            MAX_OBJECT + 65536
+        } else if object {
+            MAX_OBJECT
+        } else {
+            MAX_PULL
+        };
         let method = if object && body.is_some() {
             "PUT"
         } else if body.is_some() {
@@ -261,7 +305,14 @@ impl HubClient {
         };
         let body = body.unwrap_or_default();
         require(
-            body.len() <= if object { MAX_OBJECT } else { ENVELOPE },
+            body.len()
+                <= if sealed {
+                    maximum
+                } else if object {
+                    MAX_OBJECT
+                } else {
+                    ENVELOPE
+                },
             LIMIT,
         )?;
         let origin = &u[url::Position::BeforeHost..url::Position::AfterPort];
@@ -270,7 +321,7 @@ impl HubClient {
         } else {
             format!("Authorization: Bearer {bearer}\r\n")
         };
-        let media = if object {
+        let media = if object || sealed {
             "application/octet-stream"
         } else if target.ends_with("push-window") {
             PUSH_MEDIA

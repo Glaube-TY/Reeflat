@@ -4,7 +4,7 @@ import {Button,Icon,confirmAction,contextMenu,ring,run,type SymbolName} from "./
 import {presentLayer,layers,focusRing} from "./LayerHost";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
-export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];pending?:string;spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
+export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
 export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown;assistantBadge?:number;assistantBind?:(node:ViewRef)=>void;onDeactivate?:()=>void;fullscreen:(value:boolean)=>void}){
  const zh=()=>props.locale==="zh",max=signal(false),focused=signal(true),hoverClose=signal(false);
  const color=()=>theme()[focused()?"titlebar-text":"titlebar-inactive-text"];
@@ -54,7 +54,7 @@ export function serviceRecovery(locale:Locale,retry:()=>Promise<void>,desktop:bo
   </View>});
 }
 export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(value:Locale)=>Promise<void>}){
- const recent=signal(props.seed.picker??[]),pending=signal(props.seed.pending??""),busy=signal(false),fullscreen=signal(false);
+ const notice=signal(""),recent=signal(props.seed.picker??[]),busy=signal(false),fullscreen=signal(false);
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const narrow=()=>windowSize().width<=720;
  let languageButton:ViewRef;
@@ -71,8 +71,11 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
   if(busy())return;
   busy.set(true);
   try{
-   pending.set(await host.call<string>("window.space",action));
+   notice.set("");
+   await host.call("window.space",action);
    if(action.startsWith("forget:"))recent.set(recent().filter(path=>path!==action.slice(7)));
+  }catch{
+   notice.set(action.startsWith("forget:")?(zh()?"无法移除记录":"Could not remove the entry"):(zh()?"该文件夹非空且不是有效的数据空间目录，请重新选择":"This folder is not empty and does not contain a valid data space. Select another folder."));
   }finally{busy.set(false);}
  };
  const name=(path:string)=>path.split(/[\\/]/).pop()||path;
@@ -88,14 +91,15 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
     <View style={{flexDirection:narrow()?"column":"row",marginTop:narrow()?32:80,gap:narrow()?32:64}}>
      <View style={{flex:narrow()?undefined:1,alignItems:"flex-start",gap:16}}>
       <Icon name="reeflat-folder-open" size={24} color={theme().accent}/>
-      <Text style={{fontSize:26.13,fontWeight:600,lineHeight:37,color:theme().text}}>{pending()?(zh()?"在空文件夹中新建数据空间？":"Create a space in this empty folder?"):t("openYourWorkspace")}</Text>
-      <Text style={{fontSize:14,lineHeight:20,color:theme()["text-secondary"]}}>{pending()||t("chooseALocalFolderForYourNotesPlugin")}</Text>
+      <Text style={{fontSize:26.13,fontWeight:600,lineHeight:37,color:theme().text}}>{t("openYourWorkspace")}</Text>
+      <Text style={{fontSize:14,lineHeight:20,color:theme()["text-secondary"]}}>{t("chooseALocalFolderForYourNotesPlugin")}</Text>
+      {!!notice()&&<Text role="alert" style={{fontSize:14,lineHeight:21,color:theme().danger}}>{notice()}</Text>}
       <View style={{gap:12,marginTop:16}}>
-       <Button label={t("createWorkspace")} height={44} width={zh()?118:undefined} variant="primary" disabled={busy()} press={()=>choose(pending()?"confirm":"create")}/>
-       <Button label={pending()?(zh()?"取消":"Cancel"):t("openExistingWorkspace")} height={44} width={zh()?118:undefined} color={theme()["text-secondary"]} disabled={busy()} press={()=>choose(pending()?"cancel":"open")}/>
+       <Button label={t("createWorkspace")} height={44} width={zh()?118:undefined} variant="primary" disabled={busy()} press={()=>choose("create")}/>
+       <Button label={t("openExistingWorkspace")} height={44} width={zh()?118:undefined} color={theme()["text-secondary"]} disabled={busy()} press={()=>choose("open")}/>
       </View>
      </View>
-     {!pending()&&<View style={{flex:narrow()?undefined:1,gap:8}}>
+     <View style={{flex:narrow()?undefined:1,gap:8}}>
       <Text style={{fontSize:14,lineHeight:18,fontWeight:500,color:theme()["text-secondary"]}}>{t("recentWorkspaces")}</Text>
       {!recent().length&&<Text style={{fontSize:14,color:theme()["text-muted"]}}>{t("yourOpenedWorkspacesWillAppearHere")}</Text>}
       {recent().map(path=><View class="flex-row items-center" style={{borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface,borderRadius:8,padding:8,gap:4}}>
@@ -104,7 +108,7 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
        </View>
        <Button label={t("removeFromList")+name(path)} variant="icon" width={44} height={44} icon="reeflat-close" press={()=>confirmAction(props.locale,t("removeFromList")+name(path),t("removeFromListOnly"),()=>choose("forget:"+path))}/>
       </View>)}
-     </View>}
+     </View>
     </View>
    </View>
   </Scroll>

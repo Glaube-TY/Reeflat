@@ -2,6 +2,33 @@ use super::*;
 pub(super) use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::io::Write;
+pub(crate) struct Channel {
+    pub key: Arc<SyncKey>,
+    pub generation: String,
+    pub term: u64,
+    pub deadline: std::time::Instant,
+}
+impl Channel {
+    pub(crate) fn scope(&self, purpose: &str) -> Result<Vec<u8>> {
+        require(
+            self.deadline > std::time::Instant::now(),
+            Error("hub_lease_expired"),
+        )?;
+        encode(&("hub", purpose, &self.generation, self.term))
+    }
+    fn request(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
+        let header = encode(&(target, bearer, body.is_some()))?;
+        let mut plain = (header.len() as u32).to_be_bytes().to_vec();
+        plain.extend(header);
+        plain.extend(body.unwrap_or_default());
+        self.key.seal(&self.scope("request")?, &plain)
+    }
+    fn reply(&self, request: &[u8], packet: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let mut plain = self.key.open(&self.scope(&digest(request))?, packet)?;
+        require(plain.len() >= 2, INVALID)?;
+        Ok((u16::from_be_bytes([plain[0], plain[1]]), plain.split_off(2)))
+    }
+}
 mod client;
 mod protocol;
 mod startup;

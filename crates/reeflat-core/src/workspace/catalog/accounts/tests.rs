@@ -135,6 +135,9 @@ impl AccountTransport for Service {
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected {}", r.path));
         assert_eq!(r.path, path);
+        if path.starts_with("/api/reeflat/hub/") {
+            assert!(r.installation.is_some());
+        }
         if let Some(header) = r.installation {
             let v = wire::decode_value(&B64.decode(header).unwrap()).unwrap();
             assert_eq!(B64.decode(string(&v, "key")).unwrap().len(), 32)
@@ -292,7 +295,7 @@ fn broker_account_lifecycle() -> Result<()> {
                 app_id = "0".repeat(16)
             )
         } else {
-            format!("{ORIGIN}/api/reeflat/browser?launch={state}")
+            format!("{}/api/reeflat/browser?launch={state}", *ORIGIN)
         };
         let code = json!({"code":"1234ABCD"});
         s.ok(if wechat{"browser/wechat/start"}else{"browser/start"},json!({"uri":uri,"deviceCode":"a".repeat(64),"code":code["code"],"expiresAt":date(now()+120)}));
@@ -529,6 +532,25 @@ fn sync_empty_join_reopen() -> Result<()> {
     Ok(())
 }
 #[test]
+fn directory_rejects_space_ids_and_propagates_failures() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let ctx = Context::default();
+    let directory = || host.sync_credentials(&ctx, true);
+    let mut row = json!({"id":B64.encode([1;32]),"displayName":"Reeflat windows","platform":"windows","lastSeenAt":date(now()),"location":null});
+    service.ok("hub/devices", json!({"devices":[row]}));
+    assert_eq!(directory()?, json!([row]));
+    row["id"] = json!(SPACE);
+    service.ok("hub/devices", json!({"devices":[row]}));
+    assert!(directory().is_err());
+    service.reply("hub/devices", 503, json!({"error":"unavailable"}));
+    assert!(directory().is_err());
+    Ok(())
+}
+#[test]
 fn sync_directory_and_modes() -> Result<()> {
     let (parent, _proof, root) = create()?;
     let s = Arc::new(Service::default());
@@ -547,12 +569,12 @@ fn sync_directory_and_modes() -> Result<()> {
         .map(|d| (d.operation_id.clone(), d))
         .collect::<BTreeMap<_, _>>();
     println!("DESCRIPTORS {}", json!(descriptors));
-    assert_eq!(descriptors.len(), 46);
+    assert_eq!(descriptors.len(), 48);
     let controlled = descriptors
         .keys()
         .filter(|n| sync_account_required(n))
         .count();
-    assert_eq!(controlled, 12);
+    assert_eq!(controlled, 13);
     let run = |op: &str, mut v: Value| -> AccountResult<Value> {
         if !op.starts_with("settings.") {
             v["context"] = json!(h.context)
@@ -910,6 +932,39 @@ fn offline_reopen_expiry_and_corruption() -> Result<()> {
     assert!(!lease.current());
     local(&h.root, parent.path(), "damaged")?;
     h.close();
+    Ok(())
+}
+#[test]
+fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
+    let (parent, _secrets, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    let generation = host.root.generation();
+    let key = sync::SyncKey::derive("valid-local-passphrase", None)?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let account = host.sync_access().unwrap().account_id;
+    host.store_key(&key, &account, "")?;
+    let binding = json!({"role":"client","accountId":account,"epoch":id()?});
+    host.save("sync-v1-binding", None, &binding)?;
+    service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
+    let ctx = Context::default();
+    for _ in 0..2 {
+        assert_eq!(host.synchronize_once(&ctx), Err(Error("device_revoked")));
+    }
+    assert!(service.replies.lock().unwrap().is_empty());
+    let persisted = host.setting("sync-v1-binding")?.unwrap();
+    assert_eq!(persisted["paused"], true);
+    assert_eq!(persisted["revoked"], true);
+    assert_eq!(host.root.generation(), generation);
+    assert_eq!(
+        host.synchronize(
+            &ctx,
+            "platform.sync.connection.pause",
+            &encode(&json!({"context":host.context,"paused":false}))?
+        ),
+        Err(Error("device_revoked"))
+    );
     Ok(())
 }
 #[test]

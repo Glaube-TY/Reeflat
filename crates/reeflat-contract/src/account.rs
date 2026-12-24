@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-pub const ISSUER: &str = "api.reeflat.cn";
+pub const PREVIEW: bool = option_env!("REEFLAT_PREVIEW_ISSUER").is_some();
+pub const ISSUER: &str = match option_env!("REEFLAT_PREVIEW_ISSUER") {
+    Some(host) => host,
+    None => "api.reeflat.cn",
+};
+pub fn account_origin() -> String {
+    format!("https://{ISSUER}")
+}
 pub const SYNC_CAPABILITY: &str = "selfHostedMultiDevice";
 
 #[derive(Clone, Serialize, Deserialize)]

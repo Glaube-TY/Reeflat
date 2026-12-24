@@ -372,7 +372,11 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   <View testID="workspace-frame" class="flex-1 flex-row">
    {!hidden()&&sidebar(false)}
    <View class="flex-1">{boards.map(board=>board())}</View>
-   {!displayed()&&current().workspaces.length===0&&<View class="absolute items-center justify-center" style={{top:0,left:hidden()?0:sidebarWidth(),bottom:0,right:0}}><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
+   {!displayed()&&current().workspaces.length===0&&<View class="absolute items-center justify-center" style={{top:0,left:hidden()?0:sidebarWidth(),bottom:0,right:0,gap:16}}>
+    <Text style={{fontSize:24,fontWeight:600,color:theme().text}}>{zh()?"欢迎使用 Reeflat":"Welcome to Reeflat"}</Text>
+    <Button variant="primary" height={44} label={t("newWorkspace")} press={()=>begin()}/>
+    <Button variant="text" height={44} label={zh()?"账号与同步":"Account and sync"} press={()=>settings("sync")}/>
+   </View>}
    {hidden()?<View class="absolute" style={{width:8,top:0,bottom:0,left:0}} onPress={popup} onMouseEnter={popup}/>:
     <View class="absolute flex-row" style={{left:sidebarWidth()-4,width:8,top:0,bottom:0}}>
      <SidebarSeparator name={sidebarKey} width={sidebarWidth()} min={120} max={Math.min(480,Math.floor(windowSize().width*.55))} container={windowSize().width} onResize={width.set} onCommit={commitWidth}/>

@@ -847,6 +847,18 @@ fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
     Ok(())
 }
 
+fn prepare_space(
+    path: &std::path::Path,
+    index: &WorkspaceIndex,
+) -> reeflat_core::workspace::Result<()> {
+    if path.is_absolute() && path.is_dir() && path.read_dir()?.next().is_none() {
+        let root = Root::open(path, Intent::Blank, Arc::new(WindowsCredentials))?;
+        index.remember(path, &root.generation().space_id)
+    } else {
+        admission(path)
+    }
+}
+
 fn pick_space(
     profile: &std::path::Path,
     selected: Option<&std::path::Path>,
@@ -865,15 +877,7 @@ fn pick_space(
         .filter(|location| !location.recovery)
         .map(|location| location.path)
         .collect::<Vec<_>>();
-    let mut pending = selected
-        .filter(|p| {
-            p.is_absolute()
-                && p.is_dir()
-                && p.read_dir()
-                    .is_ok_and(|mut entries| entries.next().is_none())
-        })
-        .map(|p| p.to_path_buf());
-    let first = serde_json::json!({"picker":recent,"pending":pending,"desktop":true,"safe":true,"mode":settings.appearance_mode(None).map_err(|e|e.0)?,"language":settings.language(None).map_err(|e|e.0)?,"spaceName":selected.and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy(),"systemLanguage":crate::supervisor::system_language()});
+    let first = serde_json::json!({"picker":recent,"desktop":true,"safe":true,"mode":settings.appearance_mode(None).map_err(|e|e.0)?,"language":settings.language(None).map_err(|e|e.0)?,"spaceName":selected.and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy(),"systemLanguage":crate::supervisor::system_language()});
     set_ui_sets(vec![nsh_base::registry()]);
     let parent = create_workbench()?;
     PRIMARY.store(parent.0 as usize, Ordering::Release);
@@ -884,9 +888,9 @@ fn pick_space(
         AppOptions {
             app_id: "app.reeflat.workbench".into(),
             title: "Reeflat".into(),
-            asset_base: Some(AssetBase::Directory(
-                exe.parent().ok_or("directory")?.join("assets"),
-            )),
+            asset_base: Some(AssetBase::Directory(exe.parent().ok_or("directory")?.join(
+                option_env!("REEFLAT_DESKTOP_ASSET_DIRECTORY").unwrap_or("assets"),
+            ))),
             data_dir: Some(profile.to_path_buf()),
             ..Default::default()
         },
@@ -946,11 +950,6 @@ fn pick_space(
                 }
                 let choice = match action {
                     "create" | "open" => choose_directory()?,
-                    "confirm" => pending.take(),
-                    "cancel" => {
-                        pending = None;
-                        None
-                    }
                     _ => recent
                         .iter()
                         .find(|p| p.to_string_lossy() == action)
@@ -960,25 +959,7 @@ fn pick_space(
                     call.resolve("".into());
                     continue;
                 };
-                let empty = path.is_absolute()
-                    && path.is_dir()
-                    && path
-                        .read_dir()
-                        .is_ok_and(|mut entries| entries.next().is_none());
-                if empty && action != "confirm" {
-                    call.resolve(path.to_string_lossy().to_string().into());
-                    pending = Some(path);
-                    continue;
-                }
-                if action == "confirm" {
-                    if !empty
-                        || !matches!(index.expected_id(&path), Ok(None))
-                        || Root::open(&path, Intent::Create, Arc::new(WindowsCredentials)).is_err()
-                    {
-                        call.reject("workspace_identity_lost");
-                        continue;
-                    }
-                } else if action == "create" || admission(&path).is_err() {
+                if prepare_space(&path, &index).is_err() {
                     call.reject("incompatible_root");
                     continue;
                 }
@@ -1076,7 +1057,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     if directory.is_absolute() && directory.is_dir() && directory.read_dir()?.next().is_none() {
-        return pick_space(&profile, Some(&directory));
+        WorkspaceIndex::open(&profile)
+            .and_then(|index| prepare_space(&directory, &index))
+            .map_err(|e| e.0)?;
     }
     if let Err(reason) = admission(&directory) {
         println!("admission {} {}", reason.0, reason.workspace_code());

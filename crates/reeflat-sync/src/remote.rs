@@ -47,6 +47,7 @@ pub(super) async fn serve(
 ) {
     while !shutdown.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        host.set_hub_address(String::new());
         status.set("remote", json!(null));
         let config = network(&host);
         let remote = config["remoteEnabled"] == true;
@@ -69,6 +70,7 @@ pub(super) async fn serve(
             status.set("remote", json!({"error":"tls_unavailable","port":port}));
             continue;
         };
+        host.set_hub_address(format!("https://{address}:{port}"));
         let stop = Context::default();
         let router = Gateway {
             host: Some(host.clone()),

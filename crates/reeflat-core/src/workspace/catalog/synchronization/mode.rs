@@ -71,7 +71,7 @@ fn settled(r: &Value, seal: bool) -> Result<()> {
         UNSETTLED,
     )
 }
-pub(super) fn progress(s: &Stores) -> Result<Value> {
+pub(in crate::workspace::catalog) fn progress(s: &Stores) -> Result<Value> {
     let r = review(s)?;
     let db = &s.db[1];
     let received = count(

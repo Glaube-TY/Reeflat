@@ -285,6 +285,7 @@ pub enum Intent<'a> {
         expected: &'a str,
     },
     Create,
+    Blank,
     Join {
         space: &'a str,
         device: &'a str,
@@ -391,7 +392,7 @@ impl Root {
         let manifest = path.join("reeflat.json");
         let has_manifest = present(&manifest)?;
         let database = present(&path.join("database"))?;
-        let creating = matches!(intent, Intent::Create | Intent::Join { .. })
+        let creating = matches!(intent, Intent::Create | Intent::Blank | Intent::Join { .. })
             || selected && !has_manifest && !database;
         require(expected.is_empty() || is_id(expected) && database, LOST)?;
         if creating {
@@ -449,7 +450,11 @@ impl Root {
             }
             fs::create_dir(path.join(GENERATIONS))?;
             fs::create_dir(g.directory(path))?;
-            database::initialize(path, &g, !matches!(intent, Intent::Join { .. }))?;
+            database::initialize(
+                path,
+                &g,
+                !matches!(intent, Intent::Blank | Intent::Join { .. }),
+            )?;
             write_new(&manifest, &g.sealed(secrets.as_ref())?)?;
             write_new(&path.join(FLOOR), b"")?;
             fs::remove_file(path.join(".reeflat-creating"))?;

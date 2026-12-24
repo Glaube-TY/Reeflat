@@ -128,6 +128,7 @@ fn unpack(effect: CallEffect) -> Result<Value> {
         .value
         .map_or(Ok(Value::Null), |v| argument(v.get().as_bytes()))
 }
+#[derive(Clone)]
 pub struct Options {
     pub settings: PathBuf,
     pub installation: String,
@@ -155,6 +156,10 @@ pub struct Host {
     startup: Mutex<sync::Startup>,
     authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
     hosted_pin: std::sync::OnceLock<String>,
+    channel: Mutex<Option<Arc<sync::Channel>>>,
+    hub_address: Mutex<String>,
+    publishing: Mutex<()>,
+    preview: Mutex<Option<(Value, sync::SyncKey, String)>>,
     difference_export: Mutex<Option<DifferenceExport>>,
     options: Options,
     accounts: accounts::Accounts,
@@ -332,6 +337,10 @@ impl Host {
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
             hosted_pin: Default::default(),
+            channel: Mutex::default(),
+            hub_address: Mutex::default(),
+            publishing: Mutex::default(),
+            preview: Mutex::default(),
             difference_export: Mutex::default(),
             safety: Mutex::new(safety),
             hub: Mutex::default(),

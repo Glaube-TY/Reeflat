@@ -338,19 +338,28 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         let method = parts.method;
         let uri = parts.uri;
         return tokio::task::spawn_blocking(move || {
-            let hub = match host {
-                Some(host) => host.authority().ok().flatten(),
-                None => standalone,
+            let ms = reeflat_contract::now_ms() as i64;
+            let target = uri.path_and_query().unwrap().as_str();
+            let response = if let Some(host) = host {
+                if method != "POST"
+                    || !matches!(target, "/api/sync/sealed" | "/api/sync/header")
+                    || !auth.is_empty()
+                {
+                    return reject(426);
+                }
+                let Ok(response) = (if target == "/api/sync/header" {
+                    host.sealed_header(&raw)
+                } else {
+                    host.sealed_request(&raw, ms)
+                }) else {
+                    return reject(403);
+                };
+                response
+            } else if let Some(hub) = standalone {
+                hub.serve(method.as_str(), target, &auth, &raw, transport_allowed, ms)
+            } else {
+                return reject(401);
             };
-            let Some(hub) = hub else { return reject(401) };
-            let response = hub.serve(
-                method.as_str(),
-                uri.path_and_query().unwrap().as_str(),
-                &auth,
-                &raw,
-                transport_allowed,
-                reeflat_contract::now_ms() as i64,
-            );
             let body = if let Some(stream) = response.stream {
                 let (tx, rx) = mpsc::channel(2);
                 tokio::task::spawn_blocking(move || {

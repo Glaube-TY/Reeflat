@@ -5,9 +5,10 @@ import {Group,localTime,Label,Row,copyText,Field,message,native,closeDialog,draf
 import {invoke} from "./workbench";
 
 export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
-type Device={installationId:string;deviceId:string;label:string;platform:string;current:boolean;lastActiveAt:string};
+type HubSeat={currentHub?:boolean;online?:boolean};
+type Device=HubSeat&{installationId:string;deviceId:string;label:string;platform:string;current:boolean;lastActiveAt:string};
 type Devices={installations:Device[];workspaceDevices:Device[];sessions:Device[]};
-type Challenge={devices:{id:string;displayName:string;platform:string;lastSeenAt:string}[];pendingDeviceId?:string};
+type Challenge={devices:(HubSeat&{id:string;displayName:string;platform:string;lastSeenAt:string})[];pendingDeviceId?:string};
 type History={grants:{entitlementKey:string;endsAt:string;status:string}[];redemptions:{redeemedAt:string;entitlementKey:string}[]};
 type Methods={actions:Record<string,boolean>;identities:{identityId:string;provider:string;label:string;canUnbind:boolean}[]};
 type Scan={uri:string;code:string;expiresAt:string};
@@ -64,7 +65,7 @@ export function Account(props:Page){
   catch(reason){
    const code=reason instanceof Error?reason.message:"unknown";
    if(code.includes("limit")&&!signed())limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));
-   error.set(code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
+   error.set(code.includes("current_hub_online")?onlineHub():code.includes("offline_hub_confirmation_required")?offlineHub():code.includes("limit")?(zh()?"设备席位已满，请先移除旧设备":"Device limit reached"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):code.includes("revoked")||code==="authentication_required"?(zh()?"登录已失效，请重新登录":"Please sign in again"):code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
   }finally{busy.set(false);scope.writing.delete("account");}
  }
  const local=()=>closeDialog();
@@ -116,6 +117,12 @@ export function Account(props:Page){
   const profile=await call<{displayName:string}>("profile.update",{displayName,expectedDisplayName:saved()});
   saved.set(profile.displayName);name.set(profile.displayName);editName.set(false);
  };
+ const onlineHub=()=>zh()?"该设备是当前数据中枢，请先切换中枢后再移除":"Switch to another hub before removing the current hub.";
+ const offlineHub=()=>zh()?"该中枢当前离线，移除后需重新指定新的数据中枢":"This hub is offline. Select another hub after removal.";
+ function hubDetail(device:HubSeat){
+  if(device.currentHub)return " · "+(device.online?onlineHub():offlineHub());
+  return device.online===undefined?"":" · "+(device.online?(zh()?"在线":"Online"):(zh()?"离线":"Offline"));
+ }
  function seatDetail(id:string,platform:string,lastActiveAt:string,peers:string[]){
   return [platform,t("sync.deviceLastActive",localTime(lastActiveAt,scope.locale())), "#"+installationCode(id,peers)].join(" · ");
  }
@@ -152,7 +159,7 @@ export function Account(props:Page){
   </>}
   {qr()?<Button label={scan()?(zh()?"重新打开授权页":"Reopen browser"):t("sync.wechat")} disabled={busy()} press={()=>perform(scan()?open:startScan)}/>:<>
    <View style={{gap:8}}><Label text={t(mobile()?"sync.mobileNumber":"sync.email")}/>
-    <Field autoCorrect={false} placeholder="" label={t(mobile()?"sync.mobileNumber":"sync.email")} limit={254} value={recipient()()} set={recipient().set} bind={bind("recipient")} error={problem("recipient")}/>
+    <Field autoCorrect={false} placeholder="" label={t(mobile()?"sync.mobileNumber":"sync.email")} limit={254} value={recipient()()} set={value=>recipient().set(value)} submit={()=>inputs.get(mode()==="email"?"password":"otp")?.focus()} bind={bind("recipient")} error={problem("recipient")}/>
    </View>
    {mode()!=="email"&&<View class="flex-row items-center" style={{gap:8}}>
     <Field autoCorrect={false} label={t("sync.verificationCode")} limit={6} value={otp()} set={otp.set} bind={bind("otp")} error={problem("otp")}/>
@@ -181,7 +188,7 @@ export function Account(props:Page){
     <Row first title={t("sync.chooseDeviceToSignOut")} detail={t("account.installationCount",limit()!.devices.length)}/>
     {limit()!.devices.map(device=>{
      const detail=seatDetail(device.id,device.platform,device.lastSeenAt,limit()!.devices.map(installation=>installation.id));
-     return <Row title={device.displayName} detail={detail}><Button disabled={busy()||!!limit()?.pendingDeviceId&&limit()?.pendingDeviceId!==device.id} label={t("account.replaceSeat")} press={()=>confirm(t("account.replaceSeat"),device.displayName+" · "+detail,t("account.replaceSeatConfirm"),"login.replace",{deviceId:device.id})}/></Row>;
+     return <Row title={device.displayName} detail={detail+hubDetail(device)}><Button disabled={!!device.currentHub&&!!device.online||busy()||!!limit()?.pendingDeviceId&&limit()?.pendingDeviceId!==device.id} label={t("account.replaceSeat")} press={()=>confirm(t("account.replaceSeat"),device.displayName+" · "+detail,device.currentHub?offlineHub():t("account.replaceSeatConfirm"),"login.replace",{deviceId:device.id})}/></Row>;
     })}
     <Button label={t("account.cancelAction")} press={()=>perform(async()=>{await call("login.cancel");await complete();})}/>
    </>}
@@ -206,7 +213,7 @@ export function Account(props:Page){
     {devices()&&<Row title={t("account.installationCount",devices()!.installations.length)}/>}
     {devices()?.installations.map(device=>{
      const detail=seatDetail(device.installationId,device.platform,device.lastActiveAt,devices()!.installations.map(installation=>installation.installationId));
-     return <Row title={device.label||device.platform} detail={device.current?t("account.currentDevice")+" · "+detail:detail}>{!device.current&&<Button label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),(device.label||device.platform)+" · "+detail,t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId})}/>}</Row>;
+     return <Row title={device.label||device.platform} detail={(device.current?t("account.currentDevice")+" · ":"")+detail+hubDetail(device)}>{!device.current&&<Button disabled={!!device.currentHub&&!!device.online} label={t("account.releaseSeat")} press={()=>confirm(t("account.releaseSeat"),(device.label||device.platform)+" · "+detail,device.currentHub?offlineHub():t("account.releaseSeatConfirm"),"installation.release",{installationId:device.installationId,...(device.currentHub?{confirmHub:"offline"}:{})})}/>}</Row>;
     })}
     <Row title={t("account.activeSessions",devices()?.sessions.length??0)}/>
     <Button label={t("sync.signOut")} press={()=>confirm(t("sync.signOut"),account()?.account?.emailLabel??"Reeflat",t("account.signOutConfirm"),"logout")}/>

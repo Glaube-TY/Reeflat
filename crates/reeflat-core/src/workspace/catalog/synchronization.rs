@@ -14,6 +14,8 @@ pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
         name,
         "platform.sync.status.read"
+            | "platform.sync.hosting.read"
+            | "platform.sync.hosting.activate"
             | "platform.sync.conflicts.list"
             | "platform.sync.relay.read"
             | "platform.sync.maintenance.read"
@@ -152,6 +154,26 @@ impl Host {
             return Ok(result);
         }
         require(v["context"] == self.context, CONFLICT)?;
+        if op.starts_with("hosting.") {
+            require(!ctx.external_agent && ctx.session().is_none(), DENIED)?;
+            if read {
+                require(shape(&v, "context", ""), INVALID)?;
+            } else if v.get("action").is_some() {
+                require(shape(&v, "context action", "password review"), INVALID)?;
+                return self.join_directory(ctx, &v);
+            } else {
+                require(
+                    shape(&v, "context password remoteAddress", "currentPassword")
+                        && v["password"].is_string()
+                        && v["remoteAddress"].is_string(),
+                    INVALID,
+                )?;
+                self.configure_sync(ctx, &v)?;
+            }
+            let mut status = self.hosting_status()?;
+            status["progress"] = progress(&self.root.inner.lock().unwrap())?;
+            return Ok(status);
+        }
         if let Some(kind) = op.strip_prefix("relay.") {
             return self.relay(ctx, kind, &v);
         }
@@ -253,6 +275,7 @@ impl Host {
             "connection.pause" | "connection.check" => {
                 let mut next = old.clone().ok_or(MISSING)?;
                 require(next["role"] == "client", MISSING)?;
+                require(next["revoked"] != true, Error("device_revoked"))?;
                 if op == "connection.pause" {
                     next["paused"] = json!(v["paused"].as_bool().ok_or(INVALID)?);
                     self.save(BINDING, old.as_ref(), &next)?
@@ -405,11 +428,12 @@ impl Host {
     }
     fn probe(&self, ctx: &Context, b: &Value, join: bool) -> Result<Value> {
         let client = HubClient {
+            channel: self.channel.lock().unwrap().clone(),
             server_key: string(b, "serverKey").into(),
             address: string(b, "address").into(),
             remote_address: string(b, "remoteAddress").into(),
         };
-        service_origin(&client.address)?;
+        sync::hub_origin(&client.address)?;
         require(valid_digest(&client.server_key), INVALID)?;
         let credential = self.sync_credentials(ctx, false)?;
         let probe = self.root.signed_probe(
@@ -486,7 +510,7 @@ impl Host {
         Ok(json!(members.into_values().collect::<Vec<_>>()))
     }
 }
-fn timestamp_ms() -> i64 {
+pub(super) fn timestamp_ms() -> i64 {
     elapsed().as_millis() as i64
 }
 impl Host {
@@ -616,7 +640,23 @@ impl Host {
     }
 }
 impl Host {
-    fn synchronize_once(&self, ctx: &Context) -> Result<()> {
+    pub(super) fn synchronize_once(&self, ctx: &Context) -> Result<()> {
+        if self.setting(BINDING)?.is_some_and(|b| b["revoked"] == true) {
+            return Err(Error("device_revoked"));
+        }
+        let outcome = self.synchronize_active(ctx);
+        if outcome == Err(Error("device_revoked"))
+            && let Some(binding) = self.setting(BINDING)?
+        {
+            self.channel.lock().unwrap().take();
+            let mut paused = binding.clone();
+            paused["paused"] = json!(true);
+            paused["revoked"] = json!(true);
+            self.save(BINDING, Some(&binding), &paused)?;
+        }
+        outcome
+    }
+    fn synchronize_active(&self, ctx: &Context) -> Result<()> {
         require(
             !self.closed.load(Ordering::Acquire)
                 && !self.options.force_safe
@@ -632,6 +672,7 @@ impl Host {
         }
         let binding = self.setting(BINDING)?.unwrap_or_default();
         if binding["role"] == "hub" {
+            self.publish_directory(ctx, &binding)?;
             let server = self.authority()?.ok_or(UNAVAILABLE)?;
             let epoch = string(&binding, "epoch");
             let (generation, lease) = server.local_publication(timestamp_ms())?;
@@ -656,6 +697,7 @@ impl Host {
         )?;
         let account = self.sync_access().map_err(|_| DENIED)?;
         require(binding["accountId"] == account.account_id, DENIED)?;
+        let binding = self.resolve_directory(ctx, &binding)?;
         let welcome = self.probe(ctx, &binding, false)?;
         let current = self.setting(BINDING)?.ok_or(DENIED)?;
         require(
@@ -677,6 +719,7 @@ impl Host {
             self.save(BINDING, Some(&previous), &binding)?;
         }
         let client = HubClient {
+            channel: self.channel.lock().unwrap().clone(),
             address: string(&binding, "address").into(),
             remote_address: string(&binding, "remoteAddress").into(),
             server_key: string(&binding, "serverKey").into(),
@@ -722,6 +765,82 @@ impl Host {
     }
 }
 impl Host {
+    pub fn sealed_request(&self, packet: &[u8], ms: i64) -> Result<sync::Response> {
+        let hub = self.authority()?.ok_or(DENIED)?;
+        let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
+        let plain = channel.key.open(&channel.scope("request")?, packet)?;
+        let length = u32::from_be_bytes(
+            plain
+                .get(..4)
+                .ok_or(INVALID)?
+                .try_into()
+                .map_err(|_| INVALID)?,
+        ) as usize;
+        require(length <= 16384 && length + 4 <= plain.len(), INVALID)?;
+        let (path, bearer, write): (String, String, bool) =
+            serde_json::from_slice(&plain[4..4 + length])?;
+        let body = &plain[4 + length..];
+        let method = if !write {
+            "GET"
+        } else if path
+            .strip_prefix("/api/sync/blobs/")
+            .is_some_and(valid_digest)
+        {
+            "PUT"
+        } else {
+            "POST"
+        };
+        let auth = if bearer.is_empty() {
+            String::new()
+        } else {
+            format!("Bearer {bearer}")
+        };
+        let writer = if path == "/api/sync/handshake" {
+            argument(body)?
+        } else {
+            hub.grant(&bearer, ms)?
+        };
+        let device = string(&writer, "deviceId");
+        require(is_id(device), INVALID)?;
+        let query = format!(
+            "hub/devices?writer={device}&spaceId={}&generation={}&term={}",
+            self.space, channel.generation, channel.term
+        );
+        let admission = self.hub_request(&Context::default(), &query, None)?;
+        let reply = if admission["admitted"] == false {
+            sync::Response {
+                status: 403,
+                media: "application/json",
+                stream: None,
+                body: encode(&json!({"error":"device_revoked"}))?,
+            }
+        } else {
+            require(admission["admitted"] == true, DENIED)?;
+            let confirm = self.writer_confirmation(query)?;
+            hub.serve_checked(method, &path, &auth, body, Some(&confirm), ms)
+        };
+        let mut result = reply.status.to_be_bytes().to_vec();
+        result.extend(reply.body);
+        if let Some(stream) = reply.stream {
+            stream(&mut result)?;
+        }
+        require(result.len() <= sync::MAX_OBJECT + 2, INVALID)?;
+        let active = self.channel.lock().unwrap();
+        require(
+            active
+                .as_ref()
+                .is_some_and(|c| c.generation == channel.generation && c.term == channel.term),
+            DENIED,
+        )?;
+        Ok(sync::Response {
+            status: 200,
+            media: "application/octet-stream",
+            stream: None,
+            body: channel
+                .key
+                .seal(&channel.scope(&digest(packet))?, &result)?,
+        })
+    }
     pub fn configure_hosted_hub(&self, pin: String) -> Result<()> {
         require(
             self.options.backend == "docker" && valid_digest(&pin),
@@ -731,8 +850,12 @@ impl Host {
         self.hosted_pin.set(pin).map_err(|_| CONFLICT)
     }
     pub fn activate_hosted_hub(&self) -> Result<String> {
-        let pin = self.hosted_pin.get().ok_or(DENIED)?;
-        self.root.check_hosted_pin(pin)?;
+        if self.options.backend == "docker" {
+            self.root
+                .check_hosted_pin(self.hosted_pin.get().ok_or(DENIED)?)?;
+        } else {
+            require(self.options.backend == "windows", DENIED)?;
+        }
         if self.setting(BINDING)?.is_none() {
             self.sync_credentials(&Context::default(), false)?;
             let plan = match self.setting("sync-mode-switch")? {

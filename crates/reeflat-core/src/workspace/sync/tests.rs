@@ -358,6 +358,12 @@ fn three_devices() -> Result<()> {
     let right = send(&b, &second, edit(&entity, "right", vec![]))?;
     let lease = text(&first, "lease");
     let other = text(&second, "lease");
+    let before = hub.pull(lease, Sequence(0), 16, at)?;
+    assert_eq!(
+        hub.push_checked(lease, &[&left], at, &|| Err(Error("device_revoked"))),
+        Err(Error("device_revoked"))
+    );
+    assert_eq!(hub.pull(lease, Sequence(0), 16, at)?, before);
     let mut response = ureq::post(format!("{}/api/sync/push-window", local.endpoint))
         .header("Authorization", format!("Bearer {lease}"))
         .header("Content-Type", PUSH_MEDIA)
@@ -581,6 +587,7 @@ fn pinned_blob_resume_and_download() -> Result<()> {
     )?;
     let local = Loopback::listen(Some(Arc::new(hub)), Some(Arc::new(tls)))?;
     let client = HubClient {
+        channel: None,
         address: local.endpoint.clone(),
         remote_address: String::new(),
         server_key: pin,

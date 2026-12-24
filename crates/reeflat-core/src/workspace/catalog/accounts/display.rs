@@ -97,7 +97,8 @@ pub(super) fn status(s: &Value, supported: bool) -> Value {
     let mut response = json!({"supported":supported,"signedIn":!s.is_null(),"account":s["account"],"entitlements":array(s,"entitlements"),"redemptionAvailable":s["redemptionAvailable"]==true});
     if supported {
         response["portal"] = json!(format!(
-            "{ORIGIN}/api/reeflat/portal?action=register&lang=zh"
+            "{}/api/reeflat/portal?action=register&lang=zh",
+            &*ORIGIN
         ))
     }
     response
@@ -122,7 +123,7 @@ pub(super) fn installation_id(id: &str) -> bool {
 }
 pub(super) fn limit(v: &Value, revision: &str, unclaimed: bool) -> AccountResult<Limit> {
     let ticket = string(v, "ticket");
-    let devices = rows(v, "devices", 50)?;
+    let devices = rows(v, "devices", 4096)?;
     validate(
         shape(v, "error ticket devices limit", "")
             && (1..=devices.len() as i64).contains(&number(v, "limit"))
@@ -135,7 +136,9 @@ pub(super) fn limit(v: &Value, revision: &str, unclaimed: bool) -> AccountResult
     for d in &devices {
         let platform = string(d, "platform");
         validate(
-            shape(d, "id displayName platform lastSeenAt", "")
+            shape(d, "id displayName platform lastSeenAt", "currentHub online")
+                && (d.get("currentHub").is_none()
+                    || d["currentHub"].is_boolean() && d["online"].is_boolean())
                 && valid_name(string(d, "displayName"))
                 && (1..=30).contains(&platform.len())
                 && platform
@@ -162,7 +165,7 @@ pub(super) fn devices(v: &Value) -> AccountResult<Value> {
         ("workspaceDevices", "deviceId"),
     ] {
         let mut list = vec![];
-        for row in rows(v, key, 100)? {
+        for row in rows(v, key, 4096)? {
             let session = key == "sessions";
             let mut item = project(
                 &row,
@@ -188,6 +191,16 @@ pub(super) fn devices(v: &Value) -> AccountResult<Value> {
                 ) {
                     item["platform"] = json!("other")
                 }
+            }
+            if key == "installations" && row.get("displayName").is_some() {
+                validate(
+                    valid_name(string(&row, "displayName"))
+                        && row["online"].is_boolean()
+                        && row["currentHub"].is_boolean(),
+                )?;
+                item["label"] = row["displayName"].clone();
+                item["online"] = row["online"].clone();
+                item["currentHub"] = row["currentHub"].clone();
             }
             list.push(item)
         }

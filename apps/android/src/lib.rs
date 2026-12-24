@@ -135,7 +135,6 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_open(
     path: JString,
     secrets: JObject,
     initialize: jni::sys::jboolean,
-    join_space: JString,
     notifications: JObject,
     proxy: JObject,
 ) -> jni::sys::jboolean {
@@ -150,23 +149,10 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_open(
             return None;
         }
         let directory = Path::new(&path);
-        let target: String = env.get_string(&join_space).ok()?.into();
-        let space;
-        let device;
         let intent = if initialize == 0 {
             Intent::Resume { expected: "" }
-        } else if target.is_empty() {
-            Intent::Create
         } else {
-            space = reeflat_contract::ordered_id().ok()?;
-            device = reeflat_contract::ordered_id().ok()?;
-            if !reeflat_contract::identity::is_id(&target) || space == target {
-                return None;
-            }
-            Intent::Join {
-                space: &space,
-                device: &device,
-            }
+            Intent::Blank
         };
         let root = Root::open(directory, intent, Arc::new(store)).ok()?;
         let notifications = env.new_global_ref(notifications).ok()?;

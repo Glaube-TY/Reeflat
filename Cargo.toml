@@ -18,6 +18,12 @@ tempfile = "3"
 [patch.crates-io]
 nsh-updater = { path = "compat/disabled-updater" }
 
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.dev.package.wasmi]
 opt-level = 3
 debug-assertions = false

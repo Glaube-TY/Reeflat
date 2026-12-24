@@ -171,12 +171,12 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
  }finally{app.dispose();}
  expect(placeLayer("palette",{width:1280,height:800},{width:280,height:180},34).y).toBe(90);
 });
-test("空目录须经确认，取消和确认只调用各自的宿主动作",async()=>{
+test("三个选目录入口直接交给宿主，无效目录留在启动页",async()=>{
  const actions:string[]=[];
  const app=await open("./App.tsx",{width:1280,height:800,platform:"windows",host:{handlers:{
-  ready:()=>JSON.stringify({desktop:true,picker:[],language:"zh",safe:true}),
+  ready:()=>JSON.stringify({desktop:true,picker:["D:/Recent"],language:"zh",safe:true}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
-  "window.space":(action:unknown)=>{actions.push(String(action));return action==="open"?"empty":"";},
+  "window.space":(action:unknown)=>{actions.push(String(action));if(action==="D:/Recent")throw Error("incompatible_root");return "";},
  }}});
  try{
   await app.waitFor("id:打开数据空间");
@@ -184,15 +184,13 @@ test("空目录须经确认，取消和确认只调用各自的宿主动作",asy
   await app.waitFor("text:English");
   await app.keyboard.press("escape");
   await app.press("id:打开数据空间");
-  await app.waitFor("id:取消");
-  expect(actions).toEqual(["open"]);
-  await app.press("id:取消");
-  await app.waitFor("id:打开数据空间");
-  await app.press("id:打开数据空间");
-  await app.waitFor("id:取消");
+  await app.waitFor("id:新建数据空间");
+  expect(app.shows("id:取消")).toBe(false);
+  expect(app.shows("id:加入已有空间")).toBe(false);
   await app.press("id:新建数据空间");
-  await app.waitFor("id:打开数据空间");
-  expect(actions).toEqual(["open","cancel","open","confirm"]);
+  await app.press("text:Recent");
+  await app.waitFor("text:该文件夹非空且不是有效的数据空间目录，请重新选择");
+  expect(actions).toEqual(["open","create","D:/Recent"]);
  }finally{app.dispose();}
 });
 test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",async()=>{

@@ -47,6 +47,90 @@ fn decrypt(c: &LessSafeKey, aad: &[u8], src: &[u8]) -> Result<Vec<u8>> {
     out.truncate(src.len() - 28);
     Ok(out)
 }
+pub struct SyncKey(zeroize::Zeroizing<[u8; 48]>);
+impl SyncKey {
+    pub fn derive(password: &str, salt: Option<&[u8]>) -> Result<Self> {
+        require(
+            (8..=1024).contains(&password.len()),
+            Error("invalid_sync_password"),
+        )?;
+        let mut key = zeroize::Zeroizing::new([0; 48]);
+        let (prefix, master) = key.split_at_mut(16);
+        if let Some(bytes) = salt {
+            require(bytes.len() == 16, INVALID)?;
+            prefix.copy_from_slice(bytes);
+        } else {
+            getrandom::fill(prefix).map_err(|_| UNLOCK)?;
+        }
+        let params = argon2::Params::new(65536, 3, 4, Some(32)).map_err(|_| CONFIG)?;
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into(password.as_bytes(), prefix, master)
+            .map_err(|_| UNLOCK)?;
+        Ok(Self(key))
+    }
+    pub fn salt(packet: &[u8]) -> Result<&[u8]> {
+        require(packet.len() >= 45 && packet[0] == 1, VERSION)?;
+        Ok(&packet[1..17])
+    }
+    pub(crate) fn export(&self) -> String {
+        B64.encode(&self.0[..])
+    }
+    pub(crate) fn import(value: &str) -> Result<Self> {
+        let bytes = zeroize::Zeroizing::new(B64.decode(value).map_err(|_| UNLOCK)?);
+        Ok(Self(zeroize::Zeroizing::new(
+            bytes[..].try_into().map_err(|_| UNLOCK)?,
+        )))
+    }
+    fn purpose(&self, scope: &[u8]) -> Result<LessSafeKey> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &self.0[..16]).extract(&self.0[16..]);
+        let mut key = zeroize::Zeroizing::new([0; 32]);
+        prk.expand(&[b"reeflat-sync-v1", scope], hkdf::HKDF_SHA256)
+            .map_err(|_| UNLOCK)?
+            .fill(&mut *key)
+            .map_err(|_| UNLOCK)?;
+        cipher(&*key)
+    }
+    pub fn seal(&self, scope: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        let mut packet = vec![1];
+        packet.extend(&self.0[..16]);
+        encrypt(&self.purpose(scope)?, scope, plain, &mut packet)?;
+        Ok(packet)
+    }
+    pub fn open(&self, scope: &[u8], packet: &[u8]) -> Result<Vec<u8>> {
+        let wrong = Error("sync_password_mismatch");
+        require(Self::salt(packet)? == &self.0[..16], wrong)?;
+        decrypt(&self.purpose(scope)?, scope, &packet[17..]).map_err(|_| wrong)
+    }
+}
+#[cfg(test)]
+#[test]
+fn sync_secret_authenticates_routes_and_binary_frames() -> Result<()> {
+    let key = SyncKey::derive("violet-river", None)?;
+    let message = b"private-address-and-content";
+    let packet = key.seal(b"directory", message)?;
+    assert!(!packet.windows(message.len()).any(|part| part == message));
+    assert_ne!(packet, key.seal(b"directory", message)?);
+    let salt = Some(SyncKey::salt(&packet)?);
+    let changed = SyncKey::derive("autumn-river", salt)?;
+    assert_eq!(
+        changed.open(b"directory", &packet),
+        Err(Error("sync_password_mismatch"))
+    );
+    assert!(key.open(b"content", &packet).is_err());
+    let next = SyncKey::import(&changed.export())?;
+    assert_eq!(
+        next.open(b"content", &changed.seal(b"content", message)?)?,
+        message
+    );
+    let mut altered = packet.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(key.open(b"directory", &altered).is_err());
+    assert_eq!(
+        SyncKey::derive("violet-river", salt)?.open(b"directory", &packet)?,
+        message
+    );
+    Ok(())
+}
 fn password_key(password: &str, salt: &[u8]) -> Result<LessSafeKey> {
     require((8..=1024).contains(&password.len()), UNLOCK)?;
     let mut key = [0; 32];
