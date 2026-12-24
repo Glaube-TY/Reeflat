@@ -638,6 +638,7 @@ fn sync_directory_and_modes() -> Result<()> {
         (local.stage.as_str(), local.upstream.as_str()),
         ("ready", "deferred")
     );
+    assert!(h.replication.lock().unwrap().is_some());
     assert_eq!(read("sync.status.read")["protocol"], 2);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
     assert_eq!(read("sync.relay.mode-review")["mode"], "none");
@@ -944,7 +945,10 @@ fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
     service.ok("login", login());
     call(&host, "login", credentials());
     let account = host.sync_access().unwrap().account_id;
-    host.store_key(&key, &account, "")?;
+    host.store_key(&key, &account, "https://sync.example.test:8443")?;
+    assert!(host.matches_hub_address("sync.example.test:8443"));
+    assert!(!host.matches_hub_address("sync.example.test"));
+    assert!(!host.matches_hub_address("sync.example.test:8443.invalid"));
     let binding = json!({"role":"client","accountId":account,"epoch":id()?});
     host.save("sync-v1-binding", None, &binding)?;
     service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
@@ -956,6 +960,16 @@ fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
     let persisted = host.setting("sync-v1-binding")?.unwrap();
     assert_eq!(persisted["paused"], true);
     assert_eq!(persisted["revoked"], true);
+    service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
+    assert_eq!(
+        host.synchronize(
+            &ctx,
+            "platform.sync.hosting.activate",
+            &encode(&json!({"context":host.context,"action":"resume"}))?
+        ),
+        Err(Error("device_revoked"))
+    );
+    assert_eq!(host.setting("sync-v1-binding")?, Some(persisted));
     assert_eq!(host.root.generation(), generation);
     assert_eq!(
         host.synchronize(

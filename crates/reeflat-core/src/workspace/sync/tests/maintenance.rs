@@ -11,7 +11,13 @@ struct Pair {
 impl Pair {
     fn new() -> Result<Self> {
         let (dir, proof, root) = create()?;
-        let root = Arc::new(root);
+        Self::from_local(dir, proof, Arc::new(root))
+    }
+    fn from_local(
+        dir: tempfile::TempDir,
+        proof: Arc<crate::workspace::tests::Proof>,
+        root: Arc<Root>,
+    ) -> Result<Self> {
         let epoch = id()?;
         let account = id()?;
         let hub = SyncHub::with_server_key(
@@ -163,6 +169,148 @@ fn maintenance_publish_before_seal_and_compact_only_active() -> Result<()> {
     p.change("activate", decision)?;
     p.hub.local_publication(stamp * 1000)?;
     assert_eq!(p.root.watermark(epoch)?, (1, 1, 0));
+    Ok(())
+}
+#[test]
+fn hosting_existing_workbench_preserves_space_and_drains_once() -> Result<()> {
+    verify_publication(Pair::new()?)
+}
+pub(super) fn publish_existing(
+    dir: tempfile::TempDir,
+    proof: Arc<crate::workspace::tests::Proof>,
+    root: Arc<Root>,
+) -> Result<()> {
+    verify_publication(Pair::from_local(dir, proof, root)?)
+}
+fn verify_publication(pair: Pair) -> Result<()> {
+    let identity = pair.root.generation().space_id;
+    pair.handshake()?;
+    pair.handshake()?;
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    let binding = pair.root.inner.lock().unwrap().sync_binding()?;
+    let mut batches = 0;
+    for _ in 0..128 {
+        if !pair.root.stage_workbench_baseline(&binding, &Value::Null)? {
+            break;
+        }
+        batches += pair.root.push_pending(&pair.epoch, |window| {
+            for frame in frames(window)? {
+                let batch: Batch = serde_json::from_slice(frame)?;
+                for blob in batch
+                    .units
+                    .iter()
+                    .flat_map(|unit| &unit.changes)
+                    .flat_map(|change| &change.blobs)
+                {
+                    pair.client
+                        .store_sync_object(blob, pair.root.sync_object(blob)?)?;
+                }
+            }
+            Ok(json!({"receipts":pair.hub.push(&lease,&frames(window)?,now()*1000)?}))
+        })?;
+    }
+    assert!(batches > 0);
+    assert!(!pair.root.stage_workbench_baseline(&binding, &Value::Null)?);
+    assert_eq!(identity, pair.root.generation().space_id);
+    let cut = pair.root.inner.lock().unwrap().verified_cut(&pair.epoch)?;
+    let page = pair.hub.pull(&lease, Sequence(0), 32, now() * 1000)?;
+    let authors = BTreeMap::from([(
+        pair.root.generation().device_id,
+        pair.root
+            .signing_identity()?
+            .verifying_key()
+            .to_bytes()
+            .to_vec(),
+    )]);
+    pair.client.apply_page(&pair.epoch, &page, &authors)?;
+    {
+        let replica = pair.client.inner.lock().unwrap();
+        recovery::closure(&replica.path, &replica.db[1], &replica.g)?;
+    }
+    assert_eq!(
+        cut,
+        pair.client
+            .inner
+            .lock()
+            .unwrap()
+            .verified_cut(&pair.epoch)?
+    );
+    Ok(())
+}
+#[test]
+fn handover_preserves_the_cut_receipt_and_rejects_old_leases() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let welcome = pair.handshake()?;
+    let epoch = &pair.epoch;
+    let request = id()?;
+    let payload = b"water level chart";
+    let object = Blob {
+        sha256: digest(payload),
+        bytes: Sequence(payload.len() as i64),
+    };
+    for replica in [&pair.root, &pair.client] {
+        replica.store_sync_object(&object, payload.as_slice())?;
+    }
+    let batch = pair.client.enqueue(
+        epoch,
+        &pair.generation,
+        &request,
+        vec![edit(&id()?, "water level", vec![object.clone()])],
+    )?;
+    let body = encode(&batch)?;
+    let lease = text(&welcome, "lease");
+    let receipt = pair.hub.push(lease, &[&body], now() * 1000)?.remove(0);
+    pair.client.acknowledge(epoch, &receipt)?;
+    let page = pair.hub.pull(lease, Sequence(0), 32, now() * 1000)?;
+    let device = pair.client.generation().device_id;
+    let key = pair
+        .client
+        .signing_identity()?
+        .verifying_key()
+        .to_bytes()
+        .to_vec();
+    pair.client
+        .apply_page(epoch, &page, &BTreeMap::from([(device.clone(), key)]))?;
+    let cut = pair.root.inner.lock().unwrap().verified_cut(epoch)?;
+    {
+        let replica = pair.client.inner.lock().unwrap();
+        let file = replica
+            .path
+            .join("files/.platform/transfers")
+            .join(&object.sha256);
+        std::fs::remove_file(file)?;
+        assert_eq!(replica.verified_cut(epoch), Err(MISSING));
+        let missing = replica.missing_history(epoch)?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].sha256, object.sha256);
+    }
+    pair.client
+        .store_sync_object(&object, pair.root.sync_object(&object)?)?;
+    let pin = pair.client.hosted_server_key()?;
+    {
+        let replica = pair.client.inner.lock().unwrap();
+        assert_eq!(replica.verified_cut(epoch)?, cut);
+        assert_eq!(replica.change_replica_role(epoch, "hub")?, pair.generation);
+        replica.db[0].execute("UPDATE app_settings SET value_json=json_set(value_json,'$.role','hub','$.serverKey',?) WHERE setting_key='sync-v1-binding'",[&pin])?;
+    }
+    let next = SyncHub::with_server_key(
+        pair.client.clone(),
+        epoch.clone(),
+        pair.account.clone(),
+        ISSUER.into(),
+        keys(),
+        pin,
+    )?;
+    assert!(next.pull(lease, Sequence(0), 32, now() * 1000).is_err());
+    let (_, token) = next.local_publication(now() * 1000)?;
+    let query = json!({"epoch":epoch,"requestHash":digest(&body),"requestId":request});
+    assert_eq!(
+        next.receipt(&token, &query, now() * 1000)?["receipt"],
+        receipt
+    );
+    assert_eq!(next.push(&token, &[&body], now() * 1000)?[0], receipt);
+    assert_eq!(pair.client.watermark(epoch)?.0, 1);
     Ok(())
 }
 #[test]

@@ -615,18 +615,20 @@ fn pinned_blob_resume_and_download() -> Result<()> {
         vec![edit(&id()?, "attachment", vec![blob.clone()])],
     )?;
     assert_eq!(
-        client.replicate(&sender, &first, &epoch, || root.sync_object(&blob).is_err()),
+        client.replicate(&sender, &first, &epoch, false, || root
+            .sync_object(&blob)
+            .is_err()),
         Err(DENY)
     );
     root.sync_object(&blob)?;
     assert_eq!(root.watermark(&epoch)?.0, 0);
     assert_eq!(sender.pending_batches(&epoch)?.len(), 1);
     for _ in 0..2 {
-        client.replicate(&sender, &welcome(&sender)?, &epoch, || true)?;
+        client.replicate(&sender, &welcome(&sender)?, &epoch, false, || true)?;
     }
     assert!(sender.pending_batches(&epoch)?.is_empty());
     assert_eq!(root.watermark(&epoch)?.0, 1);
-    client.replicate(&receiver, &welcome(&receiver)?, &epoch, || true)?;
+    client.replicate(&receiver, &welcome(&receiver)?, &epoch, false, || true)?;
     let mut fetched = Vec::new();
     receiver.sync_object(&blob)?.read_to_end(&mut fetched)?;
     assert_eq!(fetched, bytes);
@@ -986,7 +988,7 @@ fn shared(root: Arc<Root>, path: &Path) -> Result<Arc<catalog::Host>> {
     )
 }
 #[test]
-fn baseline_rejects_missing_corrupt_and_retired_objects() -> Result<()> {
+fn baseline_requires_intact_objects_and_verified_retirement() -> Result<()> {
     let (dir, _proof, root) = create()?;
     let root = Arc::new(root);
     let path = {
@@ -1025,11 +1027,14 @@ fn baseline_rejects_missing_corrupt_and_retired_objects() -> Result<()> {
         "platform.settings.shared.change",
         json!({"key":"mobile-home","state":home["state"],"requestId":id()?,"value":value}),
     )?;
-    assert_eq!(root.preflight_workbench_baseline(), Err(CONFLICT));
+    assert!(root.preflight_workbench_baseline()?);
     let s = root.inner.lock().unwrap();
     assert!(s.sync_binding()?.is_null());
     assert!(!s.db[1].prepare("SELECT 1 FROM sync_outbox")?.exists([])?);
-    Ok(())
+    drop(s);
+    host.close();
+    drop(host);
+    maintenance::publish_existing(dir, _proof, root)
 }
 #[test]
 fn managed_roundtrip() -> Result<()> {
@@ -1201,10 +1206,45 @@ fn managed_roundtrip() -> Result<()> {
         assert_eq!(response[0]["results"][0]["state"], expected);
         root.acknowledge(&epoch, &response[0])?;
     }
+    let mut owners = authors.clone();
+    owners.insert(
+        b.generation().device_id,
+        b.signing_identity()?.verifying_key().to_bytes().to_vec(),
+    );
+    let accepted = &left.units[0].changes[0].blobs[0];
+    b.store_sync_object(accepted, a.sync_object(accepted)?)?;
+    b.apply_page(
+        &epoch,
+        &hub.pull(
+            text(&handshake(&b)?, "lease"),
+            Sequence(1),
+            32,
+            now() * 1000,
+        )?,
+        &owners,
+    )
+    .expect("the writer must replay its own conflict");
     let summary = a.file_conflicts(&Value::Null)?;
+    let other = b.file_conflicts(&Value::Null)?;
+    {
+        let replica = b.inner.lock().unwrap();
+        recovery::closure(&replica.path, &replica.db[1], &replica.g)?;
+    }
+    assert_eq!(
+        summary["items"][0]["fingerprint"],
+        other["items"][0]["fingerprint"]
+    );
+    assert_eq!(
+        other["items"][0]["versions"][1]["transactionId"],
+        right.request_id
+    );
+    assert_eq!(read(&peer)?, read(&sender)?);
     assert_eq!(summary["unresolved"], 1);
     let item = &summary["items"][0];
     assert_eq!(item["versions"][1]["transactionId"], right.request_id);
+    let ancestor = json!({"fileId":item["fileId"],"conflictFingerprint":item["fingerprint"],"transactionId":null});
+    assert_eq!(a.file_choice(&ancestor)?, blob);
+    assert_eq!(b.file_choice(&ancestor)?, blob);
     let choice = json!({"fileId":item["fileId"],"conflictFingerprint":item["fingerprint"],"transactionId":right.request_id});
     let decision = a.queue_choice(
         &epoch,
@@ -1219,11 +1259,6 @@ fn managed_roundtrip() -> Result<()> {
         now() * 1000,
     )?;
     assert_eq!(outcome[0]["results"][0]["state"], "accepted");
-    let mut owners = authors.clone();
-    owners.insert(
-        b.generation().device_id,
-        b.signing_identity()?.verifying_key().to_bytes().to_vec(),
-    );
     c.apply_page(
         &epoch,
         &hub.pull(

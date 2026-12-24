@@ -190,28 +190,38 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
   </TextMergeReview>
  {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
 }
-function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void}){
+function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void;onResumed?:()=>void}){
  const scope=props.scope,zh=()=>scope.locale()==="zh",call=client(scope);
  const current=guarded<{role:string;configured:boolean;active:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string}>(scope,"hosting",()=>call("hosting.read"),{role:"",configured:false,active:false,remoteAddress:""});
  const password=signal(""),previous=signal(""),remote=signal<string|null>(null),busy=signal(false),error=signal("");
- const clientMode=()=>current.value().role==="client",canHost=()=>!scope.seed.android&&!clientMode();
+ const clientMode=()=>current.value().role==="client",canHost=()=>!scope.seed.android;
  effect(()=>{
   if(current.value().revoked){props.onRevoked?.();return;}
   if(!clientMode()||scope.active()!=="sync")return;
   const timer=setInterval(()=>{if(!busy())void current.refresh();},1500);
   cleanup(()=>clearInterval(timer));
  });
- const preview=signal<{review:string;name:string;summary:{workspaces:number;panels:number;files:number}}|null>(null);
+ type SpaceSummary={workspaces:number;panels:number;files:number;records:number};
+ const preview=signal<{review:string;name:string;summary:SpaceSummary;local:SpaceSummary;blank:boolean;same:boolean;canPublish:boolean}|null>(null);
+ const summary=(space:SpaceSummary)=>zh()?space.workspaces+" 个工作区，"+space.panels+" 个面板，"+space.files+" 个文件，"+space.records+" 条记录":space.workspaces+" workspaces, "+space.panels+" panels, "+space.files+" files, "+space.records+" records";
+ const emptyHub=()=>{const space=preview()!.summary;return !(space.workspaces||space.panels||space.files||space.records);};
+ const replace=(local:boolean)=>confirmAction(scope.locale(),local?(zh()?"中枢现有数据将被本机内容替换。":"Replace the content on the hub with local data?"):(zh()?"本机现有数据将被中枢内容替换。":"Replace local content with data from the hub?"),zh()?"确认替换":"Replace",()=>save(local?"publish":"replace"));
  const save=async(action="host")=>{
   if(busy())return;
   busy.set(true);error.set("");
   try{
+   if(action==="resume"){
+    await call("hosting.activate",{action});
+    await current.refresh();props.onResumed?.();
+    return;
+   }
    if(action==="preview"){
     preview.set(await call("hosting.activate",{action,password:password()}));
     return;
    }
-   if(action==="join"){
+   if(action!=="host"){
     await call("hosting.activate",{action,review:preview()!.review});
+    if(action==="publish"){preview.set(null);await current.refresh();return;}
     await native("lifecycle.startup",{safe:false});
     return;
    }
@@ -227,18 +237,27 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
    {current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
   </Row>
   {current.value().revoked&&<Label danger text={zh()?"当前设备已从账号中移除，同步已暂停，本地数据不受影响":"Device removed. Sync paused. Local data is safe."}/>}
-  {props.eligible&&!current.value().revoked&&(canHost()||clientMode()||current.value().blank)&&<View style={{padding:16,gap:10}}>
+  {props.eligible&&current.value().revoked&&clientMode()&&<>
+   <Button height={44} label={zh()?"重新授权并恢复同步":"Reauthorize and resume sync"} disabled={busy()} press={()=>save("resume")}/>
+   {!!error()&&<Label text={error()} danger/>}
+  </>}
+  {props.eligible&&!current.value().revoked&&<View style={{padding:16,gap:10}}>
    {preview()?<>
     <Label bold text={preview()!.name}/>
-    <Label text={zh()?preview()!.summary.workspaces+" 个工作区，"+preview()!.summary.panels+" 个面板，"+preview()!.summary.files+" 个文件":preview()!.summary.workspaces+" workspaces, "+preview()!.summary.panels+" panels, "+preview()!.summary.files+" files"}/>
-    <Button height={44} variant="primary" label={busy()?(zh()?"正在同步…":"Syncing…"):(zh()?"确认加入":"Join")} disabled={busy()} press={()=>save("join")}/>
+    <Label text={(zh()?"中枢 · ":"Hub · ")+summary(preview()!.summary)}/>
+    {!preview()!.blank&&<Label text={(zh()?"本机 · ":"Local · ")+summary(preview()!.local)}/>}
+    {preview()!.blank||preview()!.same?<Button height={44} variant="primary" label={busy()?(zh()?"正在同步…":"Syncing…"):(zh()?"确认加入":"Join")} disabled={busy()} press={()=>save("join")}/>:<>
+     {!emptyHub()&&<Button height={44} variant="primary" label={zh()?"合并到一起":"Merge both spaces"} disabled={busy()} press={()=>save("merge")}/>}
+     {preview()!.canPublish&&<Button height={44} variant={emptyHub()?"primary":"text"} label={emptyHub()?(zh()?"将本机空间托管到此中枢":"Host this space here"):(zh()?"以本机替换中枢":"Replace hub with local")} disabled={busy()} press={()=>emptyHub()?save("publish"):replace(true)}/>}
+     {!emptyHub()&&<Button height={44} label={zh()?"以中枢替换本机":"Replace local with hub"} disabled={busy()} press={()=>replace(false)}/>}
+    </>}
     <Button height={44} label={zh()?"取消":"Cancel"} disabled={busy()} press={()=>{preview.set(null);error.set("");}}/>
    </>:<>
-   {canHost()&&current.value().configured&&<Field label={zh()?"当前同步密码":"Current sync password"} autoCorrect={false} secret value={previous()} set={previous.set} limit={512}/>}
+   {canHost()&&!clientMode()&&current.value().configured&&<Field label={zh()?"当前同步密码":"Current sync password"} autoCorrect={false} secret value={previous()} set={previous.set} limit={512}/>}
    <Field label={current.value().configured?(zh()?"修改同步密码":"Change sync password"):(zh()?"设置同步密码（至少 8 位）":"Sync password (8 or more characters)")} autoCorrect={false} secret value={password()} set={password.set} limit={512}/>
    {canHost()&&<Field label={zh()?"对外访问地址（可选）":"Public address (optional)"} autoCorrect={false} value={remote()??current.value().remoteAddress} set={remote.set} limit={512}/>}
-   {current.value().blank&&!scope.seed.browser&&<Button height={44} variant="primary" label={zh()?"开启同步并加入已有空间":"Enable sync and join"} disabled={busy()||current.disabled()||!password()} press={()=>save("preview")}/>}
-   {(canHost()||clientMode())&&<Button height={44} variant={current.value().blank&&!scope.seed.browser?"text":"primary"} disabled={busy()||current.disabled()||(!current.value().configured||!!password()||clientMode())&&password().length<8} press={()=>save()} label={canHost()&&!current.value().active?(zh()?"设为中枢":"Set as hub"):(zh()?"保存同步设置":"Save sync settings")}/>}
+   {!current.value().role&&<Button height={44} variant="primary" label={current.value().blank?(zh()?"开启同步并加入已有空间":"Enable sync and join"):(zh()?"选择已有中枢":"Use existing hub")} disabled={busy()||current.disabled()||!password()} press={()=>save("preview")}/>}
+   {(canHost()||clientMode())&&<Button height={44} variant={!current.value().role?"text":"primary"} disabled={busy()||current.disabled()||(!current.value().configured||!!password()||scope.seed.android)&&password().length<8} press={()=>save()} label={canHost()&&!clientMode()&&!current.value().active?(zh()?"设为中枢":"Set as hub"):(zh()?"保存同步设置":"Save sync settings")}/>}
    </>}
    {!!error()&&<Label text={error()} danger/>}
   </View>}
@@ -341,7 +360,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
     <Button label={t("settings.syncNow")} disabled={!props.eligible||hub.disabled()||hub.value().paused} press={()=>request("connection.check")}/>
    </>}
    {hub.value().role==="hub"&&<Button label={zh()?"同步成员":"Members"} press={()=>members(false)}/>}
-   <Hosting scope={scope} eligible={props.eligible} onRevoked={()=>revoked.set(true)}/>
+   <Hosting scope={scope} eligible={props.eligible} onRevoked={()=>revoked.set(true)} onResumed={()=>{revoked.set(false);void hub.refresh();}}/>
    {hub.feedback()}
   </>}
   {target()==="s3"&&<>
@@ -423,7 +442,9 @@ export function Synchronization(props:Page){
   </Group>
   {scope.seed.browser?<Hosting scope={scope} eligible={account.value().signedIn&&account.value().entitlements.includes("selfHostedMultiDevice")}/>:<SyncMode scope={scope} eligible={account.value().signedIn&&account.value().entitlements.includes("selfHostedMultiDevice")}/>}
   <Group title={t("sync.syncConflicts")} titleInset={mobile?4:undefined}>
-   {!conflicts.disabled()&&!conflicts.value().items.length&&<Row first title={t("sync.noConflicts")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}/>}
+   {scope.seed.browser&&!mobile
+    ? !overview.disabled()&&<Row first title={overview.value().conflicts>0?(scope.locale()==="zh"?"请在桌面或手机应用中查看并处理冲突。":"Review and resolve conflicts in the desktop or mobile app."):t("sync.noConflicts")}/>
+    : !conflicts.disabled()&&!conflicts.value().items.length&&<Row first title={t("sync.noConflicts")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}/>}
    {conflicts.value().items.map(item=><Row first title={item.name}>{item.versions.filter(version=>!version.local).map(version=><Button variant="text" label={scope.locale()==="zh"?"查看版本":"Review versions"} press={()=>compare(scope,item,version,conflicts.refresh)}/>)}</Row>)}
    {conflicts.feedback()}
   </Group>

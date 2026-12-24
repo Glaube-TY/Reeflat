@@ -478,6 +478,10 @@ export async function createHost(player) {
       else throw Error("invalid_argument");
       return true;
     }
+    if(name==="lifecycle.startup"){
+      setTimeout(()=>location.reload(),500);
+      return true;
+    }
     if(name==="application.save")return downloadAttachment(packet);
     if(name==="navigation.guard"){
       guard=mobile&&packet===true;

@@ -260,7 +260,19 @@ pub(in crate::workspace::sync) fn candidate(
         linked |= prior == &row(&parent, "managed-file-version")?.entity_id;
         previous.remove(id);
     }
-    let expected = if parents.is_empty() {
+    let expected = if parents.is_empty()
+        && version
+            .fields
+            .get("retiredParent")
+            .is_some_and(|flag| flag.value == true)
+    {
+        let ancestor = prior.as_str().ok_or(INVALID)?;
+        require(
+            previous.is_empty() && is_id(ancestor) && revision > 1 && file.base_revision.is_none(),
+            CONFLICT,
+        )?;
+        digest(format!("{}\0{HOME}\0{}", t.space_id, ancestor))
+    } else if parents.is_empty() {
         require(previous.is_empty() && prior.is_null(), CONFLICT)?;
         digest(format!("{HOME}\0"))
     } else {

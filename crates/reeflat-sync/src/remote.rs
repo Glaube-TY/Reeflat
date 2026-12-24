@@ -35,7 +35,7 @@ fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: I
         return false;
     }
     match (hub, host.authority().ok().flatten()) {
-        (None, None) => true,
+        (None, None) => config["remoteEnabled"] == true || host.hub_candidate(),
         (Some(active), Some(current)) => Arc::ptr_eq(active, &current),
         _ => false,
     }
@@ -52,7 +52,7 @@ pub(super) async fn serve(
         let config = network(&host);
         let remote = config["remoteEnabled"] == true;
         let hub = host.authority().ok().flatten();
-        if !remote && hub.is_none() {
+        if !remote && hub.is_none() && !host.hub_candidate() {
             continue;
         }
         let Some(address) = private_address() else {

@@ -42,6 +42,7 @@ impl Session<'_> {
         let runtime = &s.db[3];
         if s.db[0].prepare("SELECT 1 FROM app_settings WHERE scope=? AND setting_key='sync-v1-binding'")?.exists([format!("device:{}",s.g.device_id)])?
  ||db.prepare("SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain='peer:binding' AND type='space' AND entity_id=?")?.exists([&s.g.space_id])?
+ ||db.prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=?")?.exists([file])?
  ||self.has_conflict(s,file)?
  ||runtime.prepare("SELECT 1 FROM plugin_file_write_intents WHERE file_id=?1 UNION ALL SELECT 1 FROM plugin_file_uploads WHERE file_id=?1 UNION ALL SELECT 1 FROM plugin_file_projections WHERE file_id=?1 AND phase!='ready'")?.exists([file])?{return Ok(())}
         let tx = db.unchecked_transaction()?;

@@ -292,7 +292,7 @@ impl SyncHub {
         let core = s.db[0].unchecked_transaction()?;
         let admitting = member(&core, &self.epoch, device)?.is_none();
         let generation = self.admit(&core, device, key, false, text(r, "platform"))?;
-        let maintenance = s.handshake_seal(
+        let mut maintenance = s.handshake_seal(
             &self.epoch,
             device,
             &generation,
@@ -300,6 +300,13 @@ impl SyncHub {
             &r["position"],
             admitting,
         )?;
+        maintenance["peers"] = json!(database::rows(
+            &core,
+            &format!(
+                "SELECT setting_key AS device,value_json AS membership FROM app_settings WHERE scope='sync-v1-members:{}' ORDER BY setting_key",
+                self.epoch
+            )
+        )?);
         core.commit()?;
         let (latest, floor, _) = cursor(&s.db[1], space, &self.epoch)?;
         let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"expires":expires}))?;
@@ -693,7 +700,7 @@ impl Root {
             state.check()?;
             state.sync_binding()?
         };
-        if !binding.is_null() {
+        if binding["role"] == "hub" {
             let key = text(&binding, "serverKey");
             self.check_hosted_pin(key)?;
             return Ok(key.to_owned());
@@ -709,7 +716,10 @@ impl Root {
         s.check()?;
         let binding = s.sync_binding()?;
         require(
-            binding.is_null() || binding["role"] == "hub" && binding["serverKey"] == pin,
+            binding.is_null()
+                || binding["role"] == "client"
+                    && server_fingerprint(s.sync_key()?.verifying_key().as_bytes()) == pin
+                || binding["role"] == "hub" && binding["serverKey"] == pin,
             CONFLICT,
         )
     }

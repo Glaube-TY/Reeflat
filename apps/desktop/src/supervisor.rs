@@ -846,7 +846,10 @@ pub fn await_startup(
         }
     }
 }
-fn apply(host: &reeflat_core::workspace::catalog::Host, input: &str) -> Option<String> {
+fn apply(
+    host: &std::sync::Arc<reeflat_core::workspace::catalog::Host>,
+    input: &str,
+) -> Option<String> {
     let request: Value = serde_json::from_str(input).ok()?;
     let action = request["action"].as_str()?;
     host.startup_action(

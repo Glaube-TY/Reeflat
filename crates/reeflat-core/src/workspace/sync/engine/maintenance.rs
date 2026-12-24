@@ -284,6 +284,69 @@ impl Stores {
         }
         Ok(seal)
     }
+    pub(in crate::workspace) fn missing_history(&self, epoch: &str) -> Result<Vec<Blob>> {
+        let mut missing = BTreeMap::new();
+        self.check()?;
+        let db = &self.db[1];
+        let (visible, floor, _) = cursor(db, &self.g.space_id, epoch)?;
+        let count:i64=db.query_row("SELECT count(*) FROM hub_sync_log WHERE published=1 AND server_seq>? AND server_seq<=?",[floor,visible],|r|r.get(0))?;
+        require(
+            count == visible - floor
+                && db
+                    .prepare("SELECT 1 FROM sync_cursor WHERE epoch=? AND visible_seq=latest_seq")?
+                    .exists([epoch])?,
+            UNSETTLED,
+        )?;
+        let mut rows = db.prepare("SELECT body FROM hub_sync_log WHERE published=1 AND server_seq>? AND server_seq<=? ORDER BY server_seq")?;
+        for (index, row) in rows
+            .query_map([floor, visible], |r| r.get::<_, Vec<u8>>(0))?
+            .enumerate()
+        {
+            let entry: Entry = serde_json::from_slice(&row?)?;
+            require(entry.seq.0 == floor + index as i64 + 1, MISSING)?;
+            for blob in generation::objects(&entry) {
+                match verify_object(&self.path, blob) {
+                    Ok(()) => (),
+                    Err(MISSING) => {
+                        missing.insert(blob.sha256.clone(), blob.clone());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(missing.into_values().collect())
+    }
+    pub(in crate::workspace) fn verified_cut(&self, epoch: &str) -> Result<String> {
+        require(self.missing_history(epoch)?.is_empty(), MISSING)?;
+        let db = &self.db[1];
+        let (visible, _, _) = cursor(db, &self.g.space_id, epoch)?;
+        recovery::references(&self.path, db)?;
+        position_hash(db, &self.g.space_id, epoch, visible)
+    }
+    pub(in crate::workspace) fn change_replica_role(
+        &self,
+        epoch: &str,
+        role: &str,
+    ) -> Result<String> {
+        self.check()?;
+        let generation = self.administrator(epoch)?;
+        let tx = self.db[1].unchecked_transaction()?;
+        let key = format!("sync-maintenance:{epoch}");
+        let mut decision = graph_value(&tx, &key)?.ok_or(BAD)?;
+        require(
+            decision["stage"] == "active" && valid_seal(&decision),
+            UNSETTLED,
+        )?;
+        decision["role"] = json!(role);
+        decision["memberGeneration"] = json!(generation);
+        save_graph(&tx, &key, &decision)?;
+        tx.execute(
+            "UPDATE sync_cursor SET last_applied_seq=visible_seq WHERE epoch=?",
+            [epoch],
+        )?;
+        tx.commit()?;
+        Ok(generation)
+    }
     pub(super) fn position(&self, epoch: &str, after: i64) -> Result<Option<Value>> {
         let b = self.sync_binding()?;
         if b["role"] != "client" || b["epoch"] != epoch {
@@ -380,6 +443,33 @@ impl Root {
             }
             Ok(())
         })?;
+        if !retired && let Some(peers) = seal["peers"].as_array() {
+            require(peers.len() <= 128, LIMIT)?;
+            let tx = s.db[0].unchecked_transaction()?;
+            for peer in peers {
+                let device = text(peer, "device");
+                let membership = text(peer, "membership");
+                let member: hub::Member = serde_json::from_str(membership)?;
+                require(
+                    is_id(device)
+                        && is_id(&member.generation)
+                        && B64.decode(&member.public_key).is_ok_and(|k| k.len() == 32),
+                    INVALID,
+                )?;
+                if device == s.g.device_id {
+                    require(
+                        !member.revoked
+                            && member.generation == seal["memberGeneration"]
+                            && member.public_key
+                                == B64.encode(s.sync_key()?.verifying_key().as_bytes()),
+                        DENIED,
+                    )?;
+                }
+                let scope = format!("sync-v1-members:{epoch}");
+                tx.execute("INSERT INTO app_settings VALUES(?,?,?,?) ON CONFLICT(scope,setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at WHERE value_json<>excluded.value_json",params![scope,device,membership,now()])?;
+            }
+            tx.commit()?;
+        }
         if !retired && binding["memberGeneration"] != d["memberGeneration"] {
             s.db[0].execute("UPDATE app_settings SET value_json=json_set(value_json,'$.memberGeneration',?) WHERE scope=? AND setting_key='sync-v1-binding'",params![text(&d,"memberGeneration"),format!("device:{}",s.g.device_id)])?;
         }

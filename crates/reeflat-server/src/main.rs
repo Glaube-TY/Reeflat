@@ -69,8 +69,8 @@ fn directory(name: &str, default: &str) -> Result<PathBuf> {
     }
     Ok(folder)
 }
-async fn shutdown(context: Context) {
-    while !STOP.load(Ordering::Acquire) {
+async fn shutdown(context: Context, root: Arc<Root>, opened: String) {
+    while !STOP.load(Ordering::Acquire) && root.generation().device_id == opened {
         tokio::time::sleep(Duration::from_millis(200)).await
     }
     context.cancel();
@@ -83,7 +83,16 @@ async fn serve(args: Vec<String>) -> Result<()> {
     if args == ["--healthcheck"] {
         return healthcheck();
     }
-    let (workbench, create) = mode(&args)?;
+    let (workbench, mut create) = mode(&args)?;
+    loop {
+        serve_generation(workbench, create).await?;
+        if STOP.load(Ordering::Acquire) || !workbench {
+            return Ok(());
+        }
+        create = false;
+    }
+}
+async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
     if !workbench && env::var_os("REEFLAT_SPACE").is_some() {
         return Err("hub refuses workspace".into());
     }
@@ -262,10 +271,12 @@ async fn serve(args: Vec<String>) -> Result<()> {
         )
         .await;
     });
+    let opened = root.generation().device_id;
     let result = axum::serve(socket, routes)
-        .with_graceful_shutdown(shutdown(stop))
+        .with_graceful_shutdown(shutdown(stop, root.clone(), opened))
         .await;
     probe.abort();
+    let _ = probe.await;
     if let Some(host) = host {
         host.close()
     }

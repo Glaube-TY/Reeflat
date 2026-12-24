@@ -2,6 +2,51 @@ use super::*;
 mod asset;
 mod query;
 mod typed;
+impl Stores {
+    pub(in crate::workspace) fn record_snapshot(
+        &self,
+        module: &str,
+        command: &Value,
+    ) -> Result<Vec<sync::Change>> {
+        let writes = &self.db[1];
+        let entity = string(command, "entityId");
+        let key = string(command, "typeKey");
+        let row = load_row(writes, &collection(module, key), entity)?.ok_or(MISS)?;
+        let plan = typed::schema(writes, module, key)?;
+        let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
+        let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
+        payload[id_key] = json!(entity);
+        for (uuid, cell) in &row.cells {
+            let name: String = writes.query_row(
+                "SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",
+                [uuid],
+                |r| r.get(0),
+            )?;
+            payload[name] = if plan.is_some() {
+                typed::decode(cell)?
+            } else if cell.value.kind == Kind::Clear {
+                Value::Null
+            } else {
+                serde_json::from_str(&cell.value.scalar)?
+            };
+        }
+        payload["reeflatCollectionSchema"] = json!(match plan {
+            None => "open".to_string(),
+            Some(_) => {
+                let mut stmt=writes.prepare("SELECT declaration FROM record_collections WHERE plugin_key=? ORDER BY type_key")?;
+                let declarations = stmt
+                    .query_map([module], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let types = declarations
+                    .iter()
+                    .map(|raw| serde_json::from_str::<Value>(raw))
+                    .collect::<serde_json::Result<Vec<_>>>()?;
+                canonical(&json!({"format":1,"types":types}))?
+            }
+        });
+        self.record_changes(module, command, payload)
+    }
+}
 fn valid_field(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= 128
@@ -482,39 +527,7 @@ impl Session<'_> {
                 if let Some((epoch, generation)) = s.publication()? {
                     let mut changes = vec![];
                     for command in commands {
-                        let entity = string(command, "entityId");
-                        let key = string(command, "typeKey");
-                        let row = load_row(&writes, &collection(&self.module, key), entity)?
-                            .ok_or(MISS)?;
-                        let plan = typed::schema(&writes, &self.module, key)?;
-                        let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
-                        let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
-                        payload[id_key] = json!(entity);
-                        for (uuid, cell) in &row.cells {
-                            let name:String=writes.query_row("SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",[uuid],|r|r.get(0))?;
-                            payload[name] = if plan.is_some() {
-                                typed::decode(cell)?
-                            } else if cell.value.kind == Kind::Clear {
-                                Value::Null
-                            } else {
-                                serde_json::from_str(&cell.value.scalar)?
-                            };
-                        }
-                        payload["reeflatCollectionSchema"] = json!(match plan {
-                            None => "open".to_string(),
-                            Some(_) => {
-                                let mut stmt=writes.prepare("SELECT declaration FROM record_collections WHERE plugin_key=? ORDER BY type_key")?;
-                                let declarations = stmt
-                                    .query_map([&self.module], |row| row.get::<_, String>(0))?
-                                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                                let types = declarations
-                                    .iter()
-                                    .map(|raw| serde_json::from_str::<Value>(raw))
-                                    .collect::<serde_json::Result<Vec<_>>>()?;
-                                canonical(&json!({"format":1,"types":types}))?
-                            }
-                        });
-                        changes.extend(s.record_changes(&self.module, command, payload)?);
+                        changes.extend(s.record_snapshot(&self.module, command)?);
                     }
                     s.signed_batch(&epoch, &generation, request, changes, None)?;
                 }

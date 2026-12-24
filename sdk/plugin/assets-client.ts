@@ -1,10 +1,11 @@
+import {sha256} from '@noble/hashes/sha2';
 import {newReeflatId} from '@reeflat/contracts';
 export interface Asset {assetId:string;metadataId:string;name:string;hash:string;mime:string;extension:string;size:number;width:number;height:number;revision:number;status?:'ready'|'pending'}
 export interface ResolvedReference {kind:'note'|'asset';id:string;title:string;revision:number;href:string;markdown:string;mime?:string;wiki?:string;assetId?:string;size?:number;hash?:string}
 export interface ImportIdentity {assetId:string;metadataId:string;requestId:string;metadataRequestId:string}
 export class AssetImportError extends Error {constructor(readonly file:File,readonly identity:ImportIdentity,readonly cause:unknown){super('Import unconfirmed');}}
 type Call=<T>(operation:string,input:unknown)=>Promise<T>;
-const hash=async(bytes:Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes as Uint8Array<ArrayBuffer>)),value=>value.toString(16).padStart(2,'0')).join('');
+const hash=async(bytes:Uint8Array)=>Array.from(globalThis.crypto?.subtle?new Uint8Array(await crypto.subtle.digest('SHA-256',bytes as Uint8Array<ArrayBuffer>)):sha256(bytes),value=>value.toString(16).padStart(2,'0')).join('');
 const base64=(bytes:Uint8Array)=>btoa(String.fromCharCode(...bytes));
 export function assetDataURL(bytes:Uint8Array,mime:string){const parts:string[]=[];for(let offset=0;offset<bytes.length;offset+=8192)parts.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));return 'data:'+mime+';base64,'+btoa(parts.join(''));}
 export type AssetRuntime={allocateId:()=>Promise<string>;sha256?:(bytes:Uint8Array)=>Promise<string>};

@@ -159,7 +159,36 @@ impl Host {
             if read {
                 require(shape(&v, "context", ""), INVALID)?;
             } else if v.get("action").is_some() {
+                if matches!(string(&v, "action"), "targets" | "switch") {
+                    require(
+                        shape(&v, "context action", "target generation offline"),
+                        INVALID,
+                    )?;
+                    return self.handover(ctx, &v);
+                }
                 require(shape(&v, "context action", "password review"), INVALID)?;
+                if v["action"] == "resume" {
+                    require(shape(&v, "context action", ""), INVALID)?;
+                    let _guard = self.publishing.lock().unwrap();
+                    let binding = self.setting(BINDING)?.ok_or(MISSING)?;
+                    require(
+                        binding["role"] == "client" && binding["revoked"] == true,
+                        CONFLICT,
+                    )?;
+                    let route = self.resolve_directory(ctx, &binding)?;
+                    self.probe(ctx, &route, false)?;
+                    let mut resumed = route.clone();
+                    resumed["paused"] = json!(false);
+                    resumed["revoked"] = json!(false);
+                    ctx.check_current().map_err(|_| DENIED)?;
+                    self.save(BINDING, Some(&route), &resumed)?;
+                    if let Some(worker) = self.replication.lock().unwrap().as_ref() {
+                        worker.thread().unpark();
+                    }
+                    return self.hosting_status();
+                }
+                require(v["action"] != "receive", DENIED)?;
+                let _guard = self.publishing.lock().unwrap();
                 return self.join_directory(ctx, &v);
             } else {
                 require(
@@ -280,7 +309,7 @@ impl Host {
                     next["paused"] = json!(v["paused"].as_bool().ok_or(INVALID)?);
                     self.save(BINDING, old.as_ref(), &next)?
                 } else if next["paused"] != true {
-                    self.probe(ctx, &next, false)?;
+                    self.synchronize_once(ctx)?;
                 }
             }
             "authority.enable" => {
@@ -520,7 +549,7 @@ impl Host {
         gate.state.clone()
     }
     pub fn startup_action(
-        &self,
+        self: &Arc<Self>,
         instance: &str,
         space: &str,
         attempt: &str,
@@ -533,6 +562,7 @@ impl Host {
         gate.action(instance, space, attempt, action, ms)?;
         if action == "local" {
             gate.finish(ms, true, false)?;
+            self.start_replication_worker()?;
         }
         Ok(gate.state.clone())
     }
@@ -644,6 +674,7 @@ impl Host {
         if self.setting(BINDING)?.is_some_and(|b| b["revoked"] == true) {
             return Err(Error("device_revoked"));
         }
+        let _guard = self.publishing.lock().unwrap();
         let outcome = self.synchronize_active(ctx);
         if outcome == Err(Error("device_revoked"))
             && let Some(binding) = self.setting(BINDING)?
@@ -671,33 +702,51 @@ impl Host {
                 .map(|_| ());
         }
         let binding = self.setting(BINDING)?.unwrap_or_default();
-        if binding["role"] == "hub" {
-            self.publish_directory(ctx, &binding)?;
-            let server = self.authority()?.ok_or(UNAVAILABLE)?;
-            let epoch = string(&binding, "epoch");
-            let (generation, lease) = server.local_publication(timestamp_ms())?;
-            if let Some(request) = self.root.mobile_baseline(epoch)? {
-                self.root.enqueue_file(epoch, &generation, &request)?;
-            }
-            if self.root.pending_batches(epoch)?.is_empty() {
-                return Ok(());
-            }
-            let account = self.sync_access().map_err(|_| DENIED)?;
-            self.root
-                .reconcile_pending(epoch, |query| server.receipt(&lease, query, timestamp_ms()))?;
-            self.root.push_pending(epoch, |window| {
-                require(account.current(), DENIED)?;
-                Ok(json!({"receipts":server.push(&lease,&sync::frames(window)?,timestamp_ms())?}))
-            })?;
+        require(binding["paused"] != true, UNAVAILABLE)?;
+        if binding.is_object()
+            && matches!(self.options.backend.as_str(), "windows" | "docker")
+            && !self.coordinate_hub(ctx, &binding)?.is_null()
+        {
             return Ok(());
         }
+        if binding["role"] == "hub" {
+            self.publish_directory(ctx, &binding)?;
+            return self.flush_hosted(&binding);
+        }
+        self.sync_client(ctx, &binding, false)
+    }
+    pub(super) fn flush_hosted(&self, binding: &Value) -> Result<()> {
+        let server = self.authority()?.ok_or(UNAVAILABLE)?;
+        let epoch = string(binding, "epoch");
+        let (generation, lease) = server.local_publication(timestamp_ms())?;
+        if let Some(request) = self.root.mobile_baseline(epoch)? {
+            self.root.enqueue_file(epoch, &generation, &request)?;
+        }
+        if self.root.pending_batches(epoch)?.is_empty() {
+            return Ok(());
+        }
+        let account = self.sync_access().map_err(|_| DENIED)?;
+        self.root
+            .reconcile_pending(epoch, |query| server.receipt(&lease, query, timestamp_ms()))?;
+        self.root.push_pending(epoch, |window| {
+            require(account.current(), DENIED)?;
+            Ok(json!({"receipts":server.push(&lease,&sync::frames(window)?,timestamp_ms())?}))
+        })?;
+        Ok(())
+    }
+    pub(super) fn sync_client(
+        &self,
+        ctx: &Context,
+        binding: &Value,
+        pull_only: bool,
+    ) -> Result<()> {
         require(
             binding["role"] == "client" && binding["paused"] != true,
             UNAVAILABLE,
         )?;
         let account = self.sync_access().map_err(|_| DENIED)?;
         require(binding["accountId"] == account.account_id, DENIED)?;
-        let binding = self.resolve_directory(ctx, &binding)?;
+        let binding = self.resolve_directory(ctx, binding)?;
         let welcome = self.probe(ctx, &binding, false)?;
         let current = self.setting(BINDING)?.ok_or(DENIED)?;
         require(
@@ -724,13 +773,19 @@ impl Host {
             remote_address: string(&binding, "remoteAddress").into(),
             server_key: string(&binding, "serverKey").into(),
         };
-        client.replicate(&self.root, &welcome, string(&binding, "epoch"), || {
-            !self.closed.load(Ordering::Acquire)
-                && account.current()
-                && self
-                    .setting(BINDING)
-                    .is_ok_and(|s| s.as_ref() == Some(&binding))
-        })
+        client.replicate(
+            &self.root,
+            &welcome,
+            string(&binding, "epoch"),
+            pull_only,
+            || {
+                !self.closed.load(Ordering::Acquire)
+                    && account.current()
+                    && self
+                        .setting(BINDING)
+                        .is_ok_and(|s| s.as_ref() == Some(&binding))
+            },
+        )
     }
     pub fn start_replication(self: &Arc<Self>) -> Result<sync::StartupSnapshot> {
         let ctx = Context::default();
@@ -739,7 +794,13 @@ impl Host {
             service.synchronize_once(&ctx)?;
             service.startup_progress(attempt, "verify", 0, 0)
         })?;
-        if snapshot.stage == "ready" && !self.options.force_safe && !self.root.offline() {
+        if snapshot.stage == "ready" {
+            self.start_replication_worker()?;
+        }
+        Ok(snapshot)
+    }
+    fn start_replication_worker(self: &Arc<Self>) -> Result<()> {
+        if !self.options.force_safe && !self.root.offline() {
             let mut slot = self.replication.lock().unwrap();
             require(
                 slot.is_none() && !self.closed.load(Ordering::Acquire),
@@ -761,7 +822,7 @@ impl Host {
                     })?,
             );
         }
-        Ok(snapshot)
+        Ok(())
     }
 }
 impl Host {
@@ -795,6 +856,9 @@ impl Host {
         } else {
             format!("Bearer {bearer}")
         };
+        let publish =
+            matches!(path.as_str(), "/api/sync/push" | "/api/sync/push-window") || method == "PUT";
+        let _gate = publish.then(|| self.publishing.lock().unwrap());
         let writer = if path == "/api/sync/handshake" {
             argument(body)?
         } else {
@@ -803,8 +867,11 @@ impl Host {
         let device = string(&writer, "deviceId");
         require(is_id(device), INVALID)?;
         let query = format!(
-            "hub/devices?writer={device}&spaceId={}&generation={}&term={}",
-            self.space, channel.generation, channel.term
+            "hub/devices?writer={device}&spaceId={}&generation={}&term={}&publish={}",
+            self.space,
+            channel.generation,
+            channel.term,
+            u8::from(publish)
         );
         let admission = self.hub_request(&Context::default(), &query, None)?;
         let reply = if admission["admitted"] == false {
@@ -866,7 +933,13 @@ impl Host {
         }
         let server = self.authority()?.ok_or(DENIED)?;
         server.local_publication(timestamp_ms())?;
-        Ok(string(&self.setting(BINDING)?.ok_or(CONFLICT)?, "epoch").into())
+        let binding = self.setting(BINDING)?.ok_or(CONFLICT)?;
+        while self.root.stage_workbench_baseline(&binding, &Value::Null)? {
+            self.flush_hosted(&binding)?;
+        }
+        let epoch = string(&binding, "epoch");
+        self.root.inner.lock().unwrap().verified_cut(epoch)?;
+        Ok(epoch.into())
     }
     pub fn authority(&self) -> Result<Option<Arc<sync::SyncHub>>> {
         let binding = self.setting(BINDING)?.unwrap_or_default();

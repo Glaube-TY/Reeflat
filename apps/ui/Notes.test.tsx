@@ -1,3 +1,4 @@
+import {createAssetClient} from "../../sdk/plugin/assets-client";
 import {taskOffset} from "./markdown/tasks";
 import {validParents} from "../../plugins/notes/src/Actions";
 import {createNote,parseNote} from "../../plugins/notes/src/markdown";
@@ -7,6 +8,17 @@ import {expect,test} from "nsh/test";
 import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient,isKnownRejection} from "../../plugins/notes/src/client";
 import {connectView,type Surface} from "./view-host";
+
+test("附件复用前核对本地字节摘要",async()=>{
+ const expected="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+ const assets=createAssetClient(async<T,>(operation:string,input:unknown)=>{
+  expect(operation).toBe("asset-begin");
+  expect((input as {hash:string}).hash).toBe(expected);
+  return {status:"reused",asset:{hash:expected}} as T;
+ });
+ const file={name:"sheet.csv",size:3,arrayBuffer:async()=>new Uint8Array([97,98,99]).buffer} as File;
+ expect((await assets.importAsset(file)).hash).toBe(expected);
+});
 
 test("新建文档保留标题、标签与正文",()=>{
  const id=newReeflatId(),initial=createNote(id,"文档",new Date().toISOString(),"正文",["阅读"],null);

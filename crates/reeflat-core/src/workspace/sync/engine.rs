@@ -35,7 +35,7 @@ pub struct Transaction {
     pub public_key: String,
     pub signature: Option<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Blob {
     pub sha256: String,
@@ -959,6 +959,7 @@ fn replay(
 ) -> Result<Vec<Value>> {
     require(!entry.units.is_empty() && is_id(&entry.request_id), INVALID)?;
     let mut events = vec![];
+    let mut results = vec![];
     for unit in &entry.units {
         let u = &unit.original;
         u.verify(space, epoch, key)?;
@@ -970,13 +971,34 @@ fn replay(
         for blob in u.changes.iter().flat_map(|c| &c.blobs) {
             verify_object(path, blob)?
         }
-        if project_unit(db, path, u, Some(unit))?.1["echo"] == true {
+        let (_, mut result) = project_unit(db, path, u, Some(unit))?;
+        let echo = result.as_object_mut().ok_or(BAD)?.remove("echo") == Some(json!(true));
+        results.push(result);
+        if echo {
             continue;
         }
         for c in &u.changes {
             events.push(c.invalidation(&entry.request_id, entry.seq.0))
         }
     }
+    db.execute(
+        "INSERT INTO hub_sync_receipts VALUES(?,?,?,?,?)",
+        params![
+            entry.writer_id,
+            entry.request_id,
+            digest(encode(&Batch {
+                epoch: epoch.into(),
+                request_id: entry.request_id.clone(),
+                units: entry
+                    .units
+                    .iter()
+                    .map(|unit| unit.original.clone())
+                    .collect()
+            })?),
+            encode(&json!({"requestId":entry.request_id,"serverSeq":entry.seq,"results":results}))?,
+            entry.seq.0
+        ],
+    )?;
     db.execute(
         "INSERT INTO hub_sync_log VALUES(?,?,?,?,1,?)",
         params![

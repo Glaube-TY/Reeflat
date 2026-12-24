@@ -30,7 +30,7 @@ fn history_hash(prior: &[u8], proof: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(h.finalize().to_vec())
 }
-fn objects(e: &Entry) -> impl Iterator<Item = &Blob> {
+pub(super) fn objects(e: &Entry) -> impl Iterator<Item = &Blob> {
     e.units
         .iter()
         .flat_map(|u| &u.original.changes)

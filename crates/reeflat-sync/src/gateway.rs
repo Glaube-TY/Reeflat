@@ -178,9 +178,19 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             .unwrap_or_default()
     };
     let transport_allowed = reeflat_core::workspace::sync::service_origin(&cfg.origin).is_ok();
-    if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host"))
-        || headers.contains_key("origin") && field("origin") != cfg.origin
-    {
+    if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host")) {
+        if !cfg.hub_enabled
+            || parts.method != "POST"
+            || !matches!(path, "/api/sync/header" | "/api/sync/sealed")
+            || headers.contains_key("origin")
+            || !cfg
+                .host
+                .as_ref()
+                .is_some_and(|host| host.matches_hub_address(field("host")))
+        {
+            return reject(403);
+        }
+    } else if headers.contains_key("origin") && field("origin") != cfg.origin {
         return reject(403);
     }
     let sync = path.starts_with("/api/sync/");

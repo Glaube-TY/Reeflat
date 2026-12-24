@@ -346,7 +346,7 @@ fn query_domains_match_typed_declarations() -> Result<()> {
     validate_domains(&db)
 }
 
-fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
+pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
     validate_domains(db)?;
     for query in [
         "SELECT 1 FROM managed_files f WHERE f.revision<1 OR NOT EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision=f.revision AND v.created_at=f.updated_at AND f.deleted_at IS CASE WHEN v.content_deleted THEN v.created_at ELSE NULL END) OR EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision>f.revision)",
@@ -400,7 +400,30 @@ fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
             BAD,
         )?;
         if let Some(control) = result["fileVersion"]["control"].as_object() {
-            require(control.get("RequestID")==Some(&row["request_id"])&&db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=?1 AND file_id=?2 AND version_id=?3 AND object_id=?4 UNION ALL SELECT 1 FROM entity_ownerships v JOIN entity_ownerships o ON o.entity_id=?4 WHERE v.entity_id=?3 AND v.entity_type_key='managed-file-version' AND o.entity_type_key='file-object' AND v.purged_at IS NOT NULL AND o.purged_at IS NOT NULL AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)")?.exists(params![row["request_id"].as_str(),control.get("FileID").and_then(Value::as_str),control.get("VersionID").and_then(Value::as_str),control.get("ObjectID").and_then(Value::as_str)])?,BAD)?
+            let request = row["request_id"].as_str().ok_or(BAD)?;
+            let file = control.get("FileID").and_then(Value::as_str).ok_or(BAD)?;
+            let version = control
+                .get("VersionID")
+                .and_then(Value::as_str)
+                .ok_or(BAD)?;
+            let object = control.get("ObjectID").and_then(Value::as_str).ok_or(BAD)?;
+            require(control.get("RequestID") == Some(&row["request_id"]), BAD)?;
+            if !db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=?1 AND file_id=?2 AND version_id=?3 AND object_id=?4 UNION ALL SELECT 1 FROM entity_ownerships v JOIN entity_ownerships o ON o.entity_id=?4 WHERE v.entity_id=?3 AND v.entity_type_key='managed-file-version' AND o.entity_type_key='file-object' AND v.purged_at IS NOT NULL AND o.purged_at IS NOT NULL AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)")?.exists(params![request,file,version,object])? {
+                let sha = control.get("ContentHash").and_then(Value::as_str).ok_or(BAD)?;
+                let size = control.get("Size").and_then(Value::as_u64).ok_or(BAD)?;
+                require(valid_digest(sha) && db.prepare(
+                    "SELECT 1 FROM sync_outbox q JOIN hub_sync_receipts r USING(request_id,server_seq,body_sha256)
+                     JOIN sync_entity_clock v ON v.domain='platform' AND v.type='managed-file-version' AND v.entity_id=?3
+                     JOIN sync_entity_clock o ON o.domain='platform' AND o.type='file-object' AND o.entity_id=?4
+                     WHERE q.request_id=?1 AND q.status='terminal' AND r.writer_id=?5
+                       AND json_extract(CAST(r.result AS TEXT),'$.results[0].state')='conflict'
+                       AND json_extract(CAST(v.fields AS TEXT),'$.requestId.value')=?1
+                       AND json_extract(CAST(v.fields AS TEXT),'$.fileId.value')=?2
+                       AND json_extract(CAST(v.fields AS TEXT),'$.objectId.value')=?4
+                       AND json_extract(CAST(o.fields AS TEXT),'$.contentHash.value')=?6
+                       AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)"
+                )?.exists(params![request,file,version,object,g.device_id,sha])? && hash_file(&path.join("files/.platform/transfers").join(sha))?==(size,sha.to_owned()),BAD)?;
+            }
         }
     }
     references(path, db)

@@ -118,12 +118,16 @@ pub struct HubClient {
     pub remote_address: String,
 }
 impl HubClient {
-    pub(crate) fn header(&self, challenge: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn header(&mut self, challenge: &[u8]) -> Result<Vec<u8>> {
         let send = |address| self.send(address, "/api/sync/header", "", Some(challenge));
         let (status, packet) = match send(&self.address) {
-            Err(DOWN) if !self.remote_address.is_empty() => send(&self.remote_address),
-            result => result,
-        }?;
+            Err(DOWN) if !self.remote_address.is_empty() => {
+                let response = send(&self.remote_address)?;
+                std::mem::swap(&mut self.address, &mut self.remote_address);
+                response
+            }
+            result => result?,
+        };
         require(
             status == 200 && packet.len() < 16384,
             Error("hub_lease_expired"),
@@ -394,6 +398,7 @@ impl HubClient {
         root: &Root,
         welcome: &Value,
         epoch: &str,
+        pull_only: bool,
         current: impl Fn() -> bool,
     ) -> Result<()> {
         let bearer = text(welcome, "lease");
@@ -412,7 +417,19 @@ impl HubClient {
         active()?;
         let pushing = welcome["maintenance"]["stage"] == "active";
         require(pushing || welcome["maintenance"]["stage"] == "sealed", DENY)?;
-        if pushing {
+        let download = |blob: &Blob| -> Result<()> {
+            active()?;
+            let bytes = self.exchange(&format!("/api/sync/blobs/{}", blob.sha256), bearer, None)?;
+            active()?;
+            root.store_sync_object(blob, bytes.as_slice())
+        };
+        if pull_only {
+            let missing = root.inner.lock().unwrap().missing_history(epoch)?;
+            for blob in &missing {
+                download(blob)?;
+            }
+        }
+        if pushing && !pull_only {
             root.reconcile_pending(epoch, |query| {
                 active()?;
                 self.request("/api/sync/receipt", bearer, Some(&encode(query)?))
@@ -476,14 +493,7 @@ impl HubClient {
                     authors.insert(writer.to_owned(), key);
                     for blob in unit.changes.iter().flat_map(|c| &c.blobs) {
                         if root.sync_object(blob).is_err() {
-                            active()?;
-                            let bytes = self.exchange(
-                                &format!("/api/sync/blobs/{}", blob.sha256),
-                                bearer,
-                                None,
-                            )?;
-                            active()?;
-                            root.store_sync_object(blob, bytes.as_slice())?;
+                            download(blob)?;
                         }
                     }
                 }
