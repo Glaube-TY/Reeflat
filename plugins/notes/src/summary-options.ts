@@ -34,7 +34,7 @@ export function noteListPreferences<T extends object>(kind:'recent'|'favorite'|'
   })().finally(()=>{flight=undefined;});
   return flight;
  }
- return {read,choose,async leave(){await flight;return true;}};
+ return {read,choose,canLeave:()=>!flight,async leave(){await flight;return true;}};
 }
 export const sortOrders=['asc','desc'] as const;
 export type NoteSortOrder=typeof sortOrders[number];

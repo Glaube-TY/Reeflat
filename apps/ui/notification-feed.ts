@@ -22,8 +22,17 @@ export const invokeNotification: NoticeInvoke = async <T>(operation:string,input
 
 export function notificationCenter(invoke:NoticeInvoke = invokeNotification) {
   const pages:Partial<Record<Feed,NoticePage>> = {};
+  const reading=new Map<Feed,Promise<NoticePage|undefined>>();
   const epochs:Record<Feed,number> = {pending:0,upcoming:0,history:0};
-  async function list(feed:Feed, append=false) {
+  function list(feed:Feed,append=false){
+    if(append)return query(feed,true);
+    const pending=reading.get(feed);
+    if(pending)return pending;
+    const result=query(feed,false).finally(()=>{if(reading.get(feed)===result)reading.delete(feed);});
+    reading.set(feed,result);
+    return result;
+  }
+  async function query(feed:Feed,append:boolean){
     const previous=pages[feed], cursor=append?previous?.nextCursor:undefined;
     if (append&&!cursor) return previous;
     const observed=++epochs[feed];
@@ -39,7 +48,7 @@ export function notificationCenter(invoke:NoticeInvoke = invokeNotification) {
     conflicts:(fireAt:number,provider:string,notificationId:string)=>invoke<{count:number;items:{title:Labels}[]}>("conflicts",{fireAt,excludeProvider:provider,excludeNotificationId:notificationId}),
     async markRead(item:Notice) {
       await invoke("dismiss",{jobId:item.jobId,state:item.state});
-      epochs.pending++;
+      epochs.pending++;reading.delete("pending");
       if (pages.pending) pages.pending={...pages.pending,items:pages.pending.items.filter(row=>row.jobId!==item.jobId)};
     },
     async open(input:{jobId:string}|{token:string}, navigate:(route:NoticeRoute)=>Promise<void>, reveal:(jobId?:string)=>void){

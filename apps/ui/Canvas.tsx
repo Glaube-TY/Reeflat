@@ -5,18 +5,18 @@ import {Input} from "nsh/base";
 import {PluginView,hasView} from "./PluginView";
 import {feedback} from "./Notifications";
 import {openingQueue} from "./mobile-home";
-import {composition,contentReady,protectedView,whenReady,deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
+import {composition,contentReady,canSwitchView,protectedView,whenReady,deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {Button,confirmAction,contextMenu,ring,run,type Item} from "./ShellControls";
 import {presentPicker} from "./PanelPicker";
 import {translate} from "./language";
 import {panelOpenFailure} from "./feedback-copy";
 import {resizePoints,resizeSpring} from "./resize-motion";
 import {geometry,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
-import {allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
+import {sessionProjection,allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
 
 interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plugin;view?:Declaration;surface?:Surface}
 type Layouts=Record<string,PanelLayout>;
-export type BoardActions={reach:Reach;leave:()=>Promise<boolean>;ready:()=>boolean;protected:()=>boolean};
+export type BoardActions={reach:Reach;leave:()=>Promise<boolean>;ready:()=>boolean;canSwitch:()=>boolean;protected:()=>boolean};
 export type BoardProps={workspaceId:string;visible:boolean;entering:boolean;mounted:()=>void;locale:Locale;assistant?:import("./assistant").AssistantNavigation;current:Workbench;plugins:Plugin[];top:number;offset:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>)=>Promise<void>};
 function ResizeHandle(props:{offset:(side:"left"|"right"|"top"|"bottom")=>number;direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void;move:(event:GestureResponderEvent)=>void;end:(cancel?:boolean)=>void}){
  const progress=signal(0),d=props.direction.toLowerCase();
@@ -104,6 +104,7 @@ export function Board(props:BoardProps){
   const plugin=props.plugins.find(row=>row.key===member.moduleKey);
   return JSON.stringify([member.panelId,member.moduleKey,member.viewKey,plugin?.installationId,plugin?.revision]);
  };
+ const geometryMirror=(member:Member)=>sessionProjection<Snapshot>("layout",JSON.stringify([context,workspaceId,key(member)]));
  const panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
  const guides=signal<LayoutUpdate|null>(null),size=signal({width:Math.max(1,windowSize().width-props.offset),height:Math.max(1,windowSize().height-props.top)}),epoch=signal(0);
  const history=layoutJournal<Layouts>();
@@ -129,7 +130,9 @@ export function Board(props:BoardProps){
  async function open(member:Member,index:number){
   const {moduleKey:key,panelId,viewKey}=member;
   const plugin=props.plugins.find(row=>row.key===key),view=plugin?.views.find(row=>row.key===viewKey);
-  const snapshot=await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId});
+  const mirror=geometryMirror(member);
+  const snapshot=mirror.peek()??await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId});
+  if(active)mirror.save(snapshot);
   const waiting=closing.get(identity(workspaceId,panelId));
   if(waiting)await waiting;
   while(active&&allocated>=16&&closing.size)await Promise.race(closing.values());
@@ -188,6 +191,7 @@ export function Board(props:BoardProps){
   const states=await invoke<Record<string,string>>("platform.workspaces.layout.batch",{workspaceId,context,updates,complete:false});
   for(const panel of changed){
    panel.state=states[panel.panelId];panel.box.set({...panel.box(),...geometry(next[panel.panelId])});
+   geometryMirror(panel).save({layoutState:panel.state,layout:panel.box()});
   }
  }
  async function save(job:()=>Promise<void>){
@@ -197,6 +201,7 @@ export function Board(props:BoardProps){
   catch(reason){
    await Promise.all(panels().map(async panel=>{
     const actual=await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId:panel.panelId});
+    geometryMirror(panel).save(actual);
     if(actual.layout){panel.state=actual.layoutState;panel.box.set(actual.layout);}
    }));
    throw reason;
@@ -207,6 +212,7 @@ export function Board(props:BoardProps){
  const replay=(redo:boolean)=>save(()=>history.replay(snapshot(),redo,persist));
  async function write(panel:Panel,layout:PanelLayout){
   const updated=await invoke<Snapshot>("platform.workspaces.layout.write",{context,workspaceId,panelId:panel.panelId,layoutState:panel.state,layout});
+  geometryMirror(panel).save(updated);
   panel.state=updated.layoutState;panel.box.set(layout);
  }
  async function add(plugin:Plugin,view:Declaration,drop?:{x:number;y:number},copy?:PanelLayout,navigating=false){
@@ -236,10 +242,10 @@ export function Board(props:BoardProps){
   }
   return deliverTo(target,workspaceId);
  };
- props.attach({reach,ready:()=>ready,protected:()=>pending()||surfaces.some(protectedView),leave:()=>leaveViews(panels().flatMap(panel=>panel.surface?[panel.surface]:[]))});
+ props.attach({reach,ready:()=>ready,canSwitch:()=>ready&&!pending()&&surfaces.every(canSwitchView),protected:()=>pending()||surfaces.some(protectedView),leave:()=>leaveViews(panels().flatMap(panel=>panel.surface?[panel.surface]:[]))});
  function picker(){
   if(!props.edit){chosen.set("");props.setEdit(true);}
-  presentPicker(props.locale,props.top,members,add,launcher);
+  presentPicker(props.locale,props.top,members,add,launcher,props.plugins);
  }
  function tile(){
   const list=panels().filter(panel=>!panel.box().locked);

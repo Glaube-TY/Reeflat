@@ -1,7 +1,7 @@
 import {translate} from "./language";
 import type {NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
-import {invalidatePages,pollViews,retirementChannel} from "./view-host";
+import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChanges,type DomainChange,type Controls} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
@@ -41,21 +41,29 @@ function StartupScreen() {
     if(ticket===request)applyWorkbench(current);
   }
   let checkedAt=0;
-  type Events={subscriptionId:string;sequence:number;kind:string;value?:{domain:string;type:string}[]};
+  const monitor=controlMonitor();
+  type Events={controlVersion?:string;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
   async function updates(){
     if(checking||!context||!active)return;
     checking=true;
-    const domains=new Set<string>();
+    const changes=pendingChanges();
+    let platform=false,inspect:boolean=true;
     let reconcile=Date.now()-checkedAt>=60000,resubscribed=false;
     try{
       for(let batch=0;active&&batch<12;batch++){
-        const result:Events=subscription?await command("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0}):await command("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
+        const controls:ReturnType<typeof monitor>|undefined=inspect&&subscription?monitor():undefined;
+        const result:Events=subscription?await command("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0,...(controls?{surfaceIds:controls.ids}:{})}):await command("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
         subscription=result.subscriptionId;
+        if(active&&controls&&result.controls&&result.accessGeneration!==undefined)
+          inspect=controls.accept(result.controlVersion??"",result.controls,result.accessGeneration);
         afterSequence=result.sequence;
-        if(result.kind==="idle")break;
+        if(result.kind==="idle"){if(inspect&&controls&&result.controls)continue;break;}
         if(result.kind==="snapshot"){reconcile=true;resubscribed=checkedAt!==0;continue;}
-        for(const event of result.value??[])if(event.domain!=="platform"||!event.type||["workspace","workspace-panel","user-preferences"].includes(event.type))domains.add(event.domain);
-        if((result.value?.length??0)<24)break;
+        for(const event of result.value??[]){
+          if(event.domain!=="platform")changes.add(event);
+          else if(!event.type||["workspace","workspace-panel","user-preferences"].includes(event.type))platform=true;
+        }
+        if(!inspect&&(result.value?.length??0)<24)break;
       }
     }catch{
       const expired=subscription;
@@ -66,8 +74,8 @@ function StartupScreen() {
       if(subscription)await command("platform.events.close",{subscriptionId:subscription});
       return;
     }
-    void pollViews(domains,resubscribed);
-    if(reconcile||domains.has("platform")){
+    void pollViews(changes.drain(),resubscribed);
+    if(reconcile||platform){
       await refreshTheme();
       checkedAt=Date.now();
       if(seed().mobile)homeRefresh.set(homeRefresh()+1);

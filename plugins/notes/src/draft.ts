@@ -199,5 +199,5 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  function resume(){composing.set(false);if(pending())schedule();}
  function resolved(value:OpenNote){show(value,value.note.source!==value.baseline?.source);if(pending())schedule(0);refresh();}
  return {current,creating,reading,composing,saving,attempt,status,problem,titleError,deleted,merge,failedCreation,blocked,pending,parked,
-  leave,save,select,create,change,refreshCurrent,resume,resolved,clear:()=>untracked(()=>show(null))};
+  canLeave:()=>!reading()&&!unsaved()&&!deleted()&&!flight,leave,save,select,create,change,refreshCurrent,resume,resolved,clear:()=>untracked(()=>show(null))};
 }

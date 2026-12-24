@@ -9,8 +9,8 @@ export const shellTitlebar=signal(0);
 export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
 export const ring=()=>({outlineWidth:1,outlineOffset:-1,outlineColor:theme().accent});
-export function run(action:Action){
- Promise.resolve().then(action).catch(reason=>{
+export function run(action:Action|Promise<unknown>){
+ (typeof action==="function"?Promise.resolve().then(action):action).catch(reason=>{
   const code=reason instanceof Error?reason.message:"operation_failed";
   if(code==="cancelled")return;
   const safe=["view_unavailable","plugin_outcome_unknown","unknown","main_view_required","created_not_selected","saved_refresh_failed","conflict","protected_input"].includes(code)?code:"operation_failed";

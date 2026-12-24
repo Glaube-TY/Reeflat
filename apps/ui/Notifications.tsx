@@ -3,6 +3,7 @@ import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
 import {layers,presentLayer} from "./LayerHost";
+import {sessionProjection} from "./workbench";
 import {instantFeedback,notificationCenter,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
 
 const feedbackEpoch=signal(0);
@@ -40,7 +41,10 @@ export async function presentNotificationCenter(options:{locale:Language;trigger
   returnFocus:()=>options.trigger?.focus(),content:()=><View style={{width:Math.min(400,windowSize().width-16),maxHeight:windowSize().height*.7,padding:8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:10,backgroundColor:tokens()["popover-bg"]}}><NotificationCenter {...options}/></View>});
 }
 export function NotificationCenter(props:{locale:Language;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
- const center=notificationCenter(props.invoke),history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);
+ const recent=sessionProjection<ReturnType<typeof notificationCenter>>("notifications","center");
+ const center=props.invoke?notificationCenter(props.invoke):recent.peek()??notificationCenter();
+ if(!props.invoke)recent.save(center);
+ const history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);
  let active=true,revision=0;
  cleanup(()=>{active=false;revision++;});
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);

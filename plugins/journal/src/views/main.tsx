@@ -196,7 +196,7 @@ export function JournalView(p:ViewProps){
   if(target.detail){
    if(target.detail.operationKey!=="open-source-entry"||!await open(undefined,day(),target.detail.entityId))throw Error("navigation_unavailable");
   }else if(target.create&&!await open())throw Error("create_failed");
- },async()=>(!moving()||returningFromDetail)&&(!current()||(await current()!.close()).allowed),back);
+ },async()=>(!moving()||returningFromDetail)&&(!current()||(await current()!.close()).allowed),back,()=>!moving()&&!current());
  effect(()=>protect(!!current()?.dirty()));
  cleanup(()=>{alive=false;generation++;clearTimeout(timer);cache.cancel();current()?.dispose();protect(false);});
  async function restore(entry:Entry){

@@ -3,7 +3,7 @@ import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,Button,ring,run,type SymbolName} from "./ShellControls";
 import {SidebarSeparator} from "./SharedControls";
 import {layers,presentLayer,focusRing} from "./LayerHost";
-import {invoke,type Sidebar} from "./workbench";
+import {invoke,sessionProjection,type Sidebar} from "./workbench";
 import {compact,settingsWidth,message,native,Label,type SettingsScope,type Page} from "./SettingsControls";
 import {AgentSettings} from "./AgentSettings";
 import {General,DataSpace} from "./GeneralSettings";
@@ -30,7 +30,8 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  const scope:SettingsScope={...options,active:selected,select,pending:new Map(),writing:new Set(),update:available.set};
  const t=message(scope),zh=()=>scope.locale()==="zh";
  const nodes=new Map<string,ViewRef>();
- let strip:ScrollRef,saved:Sidebar,discard=false;
+ const preference=sessionProjection<Sidebar>("settings",scope.current().context);
+ let strip:ScrollRef,saved=preference.peek(),discard=false;
  const focus=()=>nodes.get(selected())?.focus();
  const size=settingsWidth;
  const keep=(tab:string)=>["network","sync","api","about"].includes(tab);
@@ -56,14 +57,14 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  }
  const sidebar="settings-nav";
  async function read(){
-  saved=await invoke<Sidebar>("platform.ui.sidebars.read");width.set(saved.widths[sidebar]??168);
+  saved=await invoke<Sidebar>("platform.ui.sidebars.read");preference.save(saved);width.set(saved.widths[sidebar]??168);
  }
- run(read);
+ if(saved)width.set(saved.widths[sidebar]??168);else run(read);
  if(scope.seed.desktop)void native<{result?:{phase:string}}>("update.snapshot").then(reply=>available.set(["available","ready"].includes(reply.result?.phase??""))).catch(()=>{});
  function save(next:number){
   run(async()=>{
    if(!saved)return read();
-   try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{state:saved.state,key:sidebar,width:Math.round(next)});}
+   try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{state:saved.state,key:sidebar,width:Math.round(next)});preference.save(saved);}
    catch(error){await read();throw error;}
   });
  }

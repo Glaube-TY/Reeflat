@@ -33,7 +33,7 @@ export function DatedNotes(p:ViewProps,kind:Kind){
  const disabled=()=>busy()||!ready()||p.readOnly||!p.available;
  if(mobile&&topic)ready.set(true);
  else void settings.read().then(preferences.set,()=>preferences.set(defaults)).finally(()=>ready.set(true));
- cleanup(p.session.protect(settings.leave));
+ cleanup(p.session.protect(settings.leave,settings.canLeave));
  async function choose(patch:Partial<Preferences>){
   if(disabled())return false;
   busy.set(true);

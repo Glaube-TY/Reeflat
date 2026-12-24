@@ -17,6 +17,23 @@ export interface Plugin {installationId?:string;revision?:number;context?:string
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
 export const authorization=signal(0);
+const projections=new Map<string,unknown>();
+let projectionEpoch=0;
+export function clearProjections(){projectionEpoch++;projections.clear();}
+export function sessionProjection<T>(kind:string,identity:string){
+ const generation=authorization(),epoch=projectionEpoch,key=JSON.stringify([generation,kind,identity]);
+ const valid=()=>epoch===projectionEpoch&&authorization()===generation;
+ return {
+  peek:()=>valid()?projections.get(key) as T|undefined:undefined,
+  save(value:T){
+   if(!valid())return;
+   projections.delete(key);
+   if(projections.size>=256)projections.delete(projections.keys().next().value!);
+   projections.set(key,value);
+  },
+  forget(){if(valid())projections.delete(key);}
+ };
+}
 let sequence=0;
 const readers:(()=>void)[]=[];
 let reading=0;
@@ -107,11 +124,11 @@ export function workbenchReceiver(initial:Workbench){
  function accept(next:Workbench,ticket:number,background=false){
   const prior=visible();
   if(ticket!==serial||next.context!==prior.context||next.preferences.revision<prior.preferences.revision)return false;
-  const retain=<T>(before:T,after:T)=>JSON.stringify(before)===JSON.stringify(after)?before:after;
+  const retain=<T>(before:T,after:T)=>before===after||JSON.stringify(before)===JSON.stringify(after)?before:after;
   next.preferences=retain(prior.preferences,next.preferences);
   next.workspaces=retain(prior.workspaces,next.workspaces);
   next.panels=retain(prior.panels,next.panels);
-  if(background&&prior.activeWorkspaceId!==next.activeWorkspaceId)return false;
+  if(background&&prior.activeWorkspaceId!==next.activeWorkspaceId&&commits.has(next.context))return false;
   if(prior.activeWorkspaceId===next.activeWorkspaceId&&prior.panels===next.panels&&prior.workspaces===next.workspaces&&prior.preferences===next.preferences&&prior.preferencesConflicted===next.preferencesConflicted){
    prior.state=next.state;
    prior.selectionState=next.selectionState;
@@ -133,7 +150,7 @@ export type Receiver=ReturnType<typeof workbenchReceiver>;
 export function navigationQueue(){
  type Job={pure:boolean;ticket:number;run:(current:()=>boolean,obsolete:Promise<void>)=>Promise<void>;finish:()=>void;fail:(reason:unknown)=>void};
  const waiting:Job[]=[];
- let sequence=0,running=false,disposed=false,requested=0;
+ let sequence=0,running=false,disposed=false,requested=0,barriers=0;
  let supersede:(()=>void)|undefined;
  async function drain(){
   if(running)return;
@@ -145,16 +162,17 @@ export function navigationQueue(){
     const obsolete=new Promise<void>(resolve=>{if(job.pure)supersede=resolve;});
     await job.run(()=>!disposed&&(!job.pure||job.ticket===requested),obsolete);
     job.finish();
-   }catch(reason){job.fail(reason);}finally{supersede=undefined;}
+   }catch(reason){job.fail(reason);}finally{if(!job.pure)barriers--;supersede=undefined;}
   }
   running=false;
  }
- function schedule(pure:boolean,run:Job["run"]){
+ function schedule(pure:boolean,run:Job["run"],present?:()=>void){
   const ticket=++sequence;
   if(pure){
    requested=ticket;supersede?.();
    if(waiting.at(-1)?.pure)waiting.pop()!.finish();
-  }
+   if(!disposed&&!barriers)present?.();
+  }else barriers++;
   return new Promise<void>((finish,fail)=>{
    waiting.push({ticket,pure,run,finish,fail});
    void drain();

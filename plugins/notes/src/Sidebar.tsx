@@ -10,7 +10,7 @@ import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow,NoteTag,NotesSettingsSnapshot} from "./client";
 import {noteSettings} from "./Settings";
 
-type Branch={items:NoteRow[];tags?:NoteTag[];next?:string|null;busy?:boolean;error?:boolean};
+type Branch={items:NoteRow[];version:string;filter:string;tags?:NoteTag[];next?:string|null;busy?:boolean;error?:boolean};
 type Entry={key:string;depth:number;row?:NoteRow;tag?:NoteTag;branch?:string};
 const tabs=["documents","outline","tags"] as const;
 type Tab=typeof tabs[number];
@@ -23,10 +23,12 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  const tab=signal<Tab>("documents"),drafts=signal({documents:"",tags:"",outline:""}),query=signal(""),expanded=signal(new Set<string>());
  const settings=signal<NotesSettingsSnapshot|undefined>(undefined),revision=signal(0),failed=signal(false);
  const branches=new Map<string,Branch>(),nodes=new Map<string,ViewRef>();
- let timer:ReturnType<typeof setTimeout>,composing=false,reader=new AbortController(),origin:ViewRef,scroll:(index:number)=>void,locating=0;
+ const reader=new AbortController();
+ let timer:ReturnType<typeof setTimeout>,composing=false,origin:ViewRef,scroll:(index:number)=>void,locating=0;
  const size=()=>p.touch?44:32,rowHeight=()=>p.touch?44:30;
  const invalidate=()=>revision.set(untracked(revision)+1);
  cleanup(()=>{clearTimeout(timer);reader.abort();locating++;});
+ let last="";
  const pending=new Set<string>();
  async function readBranch<T>(request:(cursor?:string)=>Promise<{items:T[];nextCursor:string|null}>,cursor:string|undefined,limit:number,abort:AbortSignal){
   const page=await request(cursor);
@@ -38,39 +40,48 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
   return page;
  }
  async function load(key:string,more=false,refresh=false){
-  const before=branches.get(key);
+  const filter=key==="tags"||key==="search"?query():"";
+  let before=branches.get(key);
+  if(before&&before.filter!==filter){
+   pending.delete(key);before=undefined;
+  }
+  if(before&&before.version!==last)refresh=true;
   if(before?.busy){if(refresh)pending.add(key);return;}
   if(!refresh&&before&&!before.error&&(!more||!before.next))return;
-  const branch=before??{items:[]},cursor=refresh?undefined:branch.next??undefined,abort=reader.signal;
-  branches.set(key,branch);branch.busy=true;branch.error=false;invalidate();
+  const branch:Branch=before??{items:[],version:last,filter},cursor=refresh?undefined:branch.next??undefined,abort=reader.signal;
+  branches.set(key,branch);branch.version=last;branch.busy=true;branch.error=false;invalidate();
   try{
    if(key==="tags"){
-    const page=await readBranch<NoteTag>(next=>p.api.tags(query(),next,undefined,abort),cursor,refresh?branch.tags?.length??0:0,abort);
+    const page=await readBranch<NoteTag>(next=>p.api.tags(filter,next,undefined,abort),cursor,refresh?branch.tags?.length??0:0,abort);
     if(abort.aborted)return;
     branch.tags=refresh?page.items:[...branch.tags??[],...page.items];branch.next=page.nextCursor;
    }else{
     const page=await readBranch<NoteRow>(next=>key.startsWith("#")?p.api.collection({kind:"tag",tag:key.slice(1)},next,undefined,abort):
-     key==="search"?p.api.collection({kind:"search",query:query()},next,undefined,abort):p.api.children(key||null,next,undefined,abort),cursor,refresh?branch.items.length:0,abort);
+     key==="search"?p.api.collection({kind:"search",query:filter},next,undefined,abort):p.api.children(key||null,next,undefined,abort),cursor,refresh?branch.items.length:0,abort);
     if(abort.aborted)return;
     if(refresh)branch.items=page.items;else branch.items.push(...page.items);
     branch.next=page.nextCursor;
     if(!refresh&&!key&&!cursor&&page.items.length)p.first(page.items[0]);
    }
   }catch{if(!abort.aborted)branch.error=true;}
-  finally{branch.busy=false;if(!abort.aborted){invalidate();if(pending.delete(key))void load(key,false,true);}}
+  finally{branch.busy=false;if(!abort.aborted&&branches.get(key)===branch){invalidate();if(pending.delete(key)&&p.visible&&(key===root()||expanded().has(key)))void load(key,false,true);}}
  }
  const root=()=>tab()==="tags"?"tags":query()?"search":"";
  function reset(){
-  reader.abort();reader=new AbortController();pending.clear();branches.clear();nodes.clear();invalidate();failed.set(false);
+  invalidate();failed.set(false);
   if(tab()==="outline"){p.query(query());return;}
-  void load(root()).then(()=>{for(const key of expanded())if(key.startsWith("#")===(tab()==="tags")&&!reader.signal.aborted)void load(key);});
+  const page=tab(),key=root();
+  void load(key).then(()=>{
+   if(reader.signal.aborted||!p.visible||tab()!==page||root()!==key||key==="search")return;
+   for(const child of expanded())if(child.startsWith("#")===(page==="tags"))void load(child);
+  });
  }
  function switchTo(next:Tab){
-  clearTimeout(timer);composing=false;locating++;tab.set(next);query.set(drafts()[next].trim());reset();
+  clearTimeout(timer);composing=false;locating++;if(tab()!==next)nodes.clear();tab.set(next);query.set(drafts()[next].trim());reset();
  }
  function search(value:string){
   drafts.set({...drafts(),[tab()]:value});clearTimeout(timer);
-  if(!composing)timer=setTimeout(()=>{query.set(value.trim());reset();},200);
+  if(!composing)timer=setTimeout(()=>{locating++;nodes.clear();query.set(value.trim());reset();},200);
  }
  function toggle(key:string){
   const next=new Set(expanded());
@@ -101,7 +112,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
     }
    }
    append(null);
-   if(branch.busy||branch.error||branch.next)list.push({key:"more:"+key,depth,branch:key});
+   if(branch.busy&&!branch.items.length&&!branch.tags?.length||branch.error||branch.next)list.push({key:"more:"+key,depth,branch:key});
   }
   visit(root(),0);return list;
  }
@@ -118,7 +129,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
     const key=row.parentId??"";
     if(key)expanded.set(new Set(expanded()).add(key));
     if(branches.get(key)?.busy)await new Promise<void>(resolve=>{const poll=()=>{if(abort.aborted||!branches.get(key)?.busy)resolve();else setTimeout(poll,30);};poll();});
-    if(!branches.has(key))await load(key);
+    if(branches.get(key)?.version!==last)await load(key);
     while(!abort.aborted&&!branches.get(key)?.items.some(item=>item.fileId===row.fileId)){
      if(!branches.get(key)?.next||branches.get(key)?.error)throw Error("missing");
      await load(key,true);
@@ -128,11 +139,10 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
   }catch{if(!abort.aborted&&ticket===locating)failed.set(true);}
  }
  p.bind({showTag:tag=>{drafts.set({...drafts(),tags:tag});expanded.set(new Set(expanded()).add("#"+tag));switchTo("tags");},reveal});
- let last="";
  effect(()=>{
   if(!p.visible)return;
   const version=p.version;
-  untracked(()=>{if(version!==last){last=version;if(!branches.size)reset();else for(const key of branches.keys())if(key===root()||expanded().has(key))void load(key,false,true);void p.api.readSettings().then(value=>{if(value.revision>=(settings()?.revision??0))settings.set(value);},()=>{});}});
+  untracked(()=>{if(version!==last){last=version;if(tab()!=="outline")reset();void p.api.readSettings().then(value=>{if(value.revision>=(settings()?.revision??0))settings.set(value);},()=>{});}});
  });
  effect(()=>{if(p.id&&settings()?.values.auto_reveal)untracked(()=>void reveal());});
  function navigate(index:number,direction:number){

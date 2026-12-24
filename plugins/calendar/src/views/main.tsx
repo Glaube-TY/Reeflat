@@ -47,10 +47,11 @@ export function CalendarView(p:ViewProps){
  }));
  effect(()=>{
   const current=gridRequest(),range=span(),summary=mode()==="year";
-  const key=JSON.stringify([range,summary,p.locale]);
+  const key=JSON.stringify([range,summary,p.locale,[...hidden()]]);
+  const mirror=p.session.projection<Group[]>("calendar-grid",key);
   retry();p.contentRevision;hidden();
   if(!p.available||periodKey!==key){
-   periodKey=key;entries.set([]);
+   periodKey=key;entries.set(p.available?mirror.peek()??[]:[]);
    if(!p.available)available.set([]);
   }
   if(!active())return;
@@ -66,17 +67,19 @@ export function CalendarView(p:ViewProps){
    const denied=new Set(groups.filter(group=>group.failed&&!available().some(item=>item.key===group.source.key)).map(group=>group.source.key));
    available.set([own,...list.filter(source=>!denied.has(source.key))]);
    entries.set(groups.filter(group=>!denied.has(group.source.key)).map(group=>group.failed?entries().find(previous=>previous.source.key===group.source.key)??group:group));
+   if(!groups.some(group=>group.failed))mirror.save(groups);
   }));
  });
  effect(()=>{
   const current=dayRequest(),day=detail(),list=shown();
   const key=JSON.stringify([day,p.locale,list.map(source=>source.key)]);
-  if(!p.available||key!==detailKey){rows.set([]);detailKey=key;}
+  const mirror=p.session.projection<Group[]>("calendar-detail",key);
+  if(!p.available||key!==detailKey){rows.set(p.available?mirror.peek()??[]:[]);detailKey=key;}
   if(!day||!active()||!list.length)return;
   loading.set(true);
   untracked(()=>void details(key,async()=>{
    const result=await Promise.all(list.map(source=>load(source,period("day",day),current)));
-   if(current()){rows.set(result);loading.set(false);}
+   if(current()){rows.set(result);if(!result.some(group=>group.failed))mirror.save(result);loading.set(false);}
   }));
  });
  cleanup(()=>{mounted=false;gridRequest();dayRequest();if(layers.top()?.key.startsWith("calendar-"))void layers.dismiss("programmatic");});
@@ -100,7 +103,7 @@ export function CalendarView(p:ViewProps){
    if(target.detail.operationKey!=="open-event"||!target.detail.entityId)throw Error("view_unavailable");
    await open("open-event",{id:target.detail.entityId});
   }
- },async()=>!pending());
+ },async()=>!pending(),undefined,()=>!pending());
  function pop(name:string,node:ViewRef,size:number,content:(close:()=>void)=>JSX.Element,center=false){
   const key="calendar-"+name,bottom=touch||width()<500;
   if(!center&&!bottom){void anchored(node,key,size,content);return;}

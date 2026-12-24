@@ -31,18 +31,23 @@ async function downloadAttachment(packet){
   }
 }
 let client,opening,context,safe,safeMode,theme;
-async function acquire(){
-  const token=sessionStorage.getItem(sessionKey)||await (pending??=login().finally(()=>{pending=undefined;}));
+async function acquire(recover=true){
+  const cached=sessionStorage.getItem(sessionKey);
+  const token=cached||await (pending??=login().finally(()=>{pending=undefined;}));
   const headers={Authorization:"Bearer "+token,"X-Reeflat-View-Mode":viewMode};
-  const lease=await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error"});
-  if(lease.status===401)sessionStorage.removeItem(sessionKey);
+  const lease=await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error",signal:AbortSignal.timeout(30000)});
+  if(lease.status===401){
+    if(sessionStorage.getItem(sessionKey)===token)sessionStorage.removeItem(sessionKey);
+    if(cached&&recover)return acquire(false);
+  }
   if(!lease.ok)throw new Error("view_unavailable");
-  context=lease.headers.get("X-Reeflat-Context");
+  const nextContext=lease.headers.get("X-Reeflat-Context"),nextClient=lease.headers.get("X-Reeflat-View-Client");
+  if(!nextContext||!nextClient||sessionStorage.getItem(sessionKey)!==token)throw new Error("view_unavailable");
+  context=nextContext;
   safe=lease.headers.get("X-Reeflat-Safe")!=="0";
   safeMode=lease.headers.get("X-Reeflat-Safe-Mode")!=="0";
   theme=lease.headers.get("X-Reeflat-Theme");
-  client=lease.headers.get("X-Reeflat-View-Client");
-  if(!client||!context)throw new Error("view_unavailable");
+  client=nextClient;
 }
 async function ensureClient(){
   if(!client)await (opening??=acquire().finally(()=>{opening=undefined;}));
@@ -447,7 +452,13 @@ async function launcherIcon(packet){
   throw Error("too_large");
  }finally{bitmap.close();}
 }
-export function createHost(player) {
+export async function createHost(player) {
+  let startupFailure;
+  try {
+    await ensureClient();
+  } catch (error) {
+    startupFailure=error;
+  }
   let pendingLink,gesture=0,used=0;
   const ready=()=>document.visibilityState==="visible"&&document.hasFocus()&&navigator.userActivation?.isActive;
   const capture=event=>{if(event.isTrusted){gesture++;pendingLink=undefined;}};
@@ -522,6 +533,11 @@ if(name==="application.link"){
       return "true";
     }
     if (name === "ready") {
+      if(startupFailure){
+        const error=startupFailure;
+        startupFailure=undefined;
+        throw error;
+      }
       await ensureClient();
       const language = localStorage.getItem("reeflat.language");
       return JSON.stringify({browser:true,mobile,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
@@ -551,12 +567,12 @@ if(name==="application.link"){
     let response;
     try{response=await fetch("/api/broker",{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body:packet,signal:abort?.signal});}
     finally{if(abort)searches.delete(id);}
-    if (response.status === 401) {
+    if (response.status === 401 && client===headers["X-Reeflat-View-Client"] && headers.Authorization==="Bearer "+sessionStorage.getItem(sessionKey)) {
       client = undefined;
       sessionStorage.removeItem(sessionKey);
       location.reload();
     }
-    if (response.status === 410) client = undefined;
+    if (response.status === 410 && client===headers["X-Reeflat-View-Client"]) client = undefined;
     if (!response.ok) throw new Error("capability_unavailable");
     const raw=await response.text();
     if(issue&&issue.gesture===gesture&&client===issue.client&&ready()){

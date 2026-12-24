@@ -27,6 +27,7 @@ export function Header(p:{surface?:boolean;title:string;locale:Language;back:()=
 export type Sheet={back:()=>void;register:(back:()=>void)=>void};
 const groups=[[0,1,3],[2,4,5],[6,7],[8]];
 export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,"select"|"active"|"pending"|"writing"|"update">}){
+ const mounted=tabs.map(([id])=>signal(p.start===id));
  const path=signal([p.start]),active=()=>path().at(-1)!,available=signal(false);
  const scope:SettingsScope={...p.options,select,active,pending:new Map(),writing:new Set(),update:available.set};
  const t=message(scope),title=(id:string)=>t(!id?"settings.settings":id==="account"?"account.title":"settings.section."+id);
@@ -34,6 +35,10 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  function navigate(next:string[]){
   leavePage(scope.pending,scope.writing,()=>{
    if(!next.length)return p.back();
+   const previousIndex=tabs.findIndex(([id])=>id===active());
+   if(previousIndex>=0&&[...scope.pending.values()].some(check=>check()))mounted[previousIndex].set(false);
+   const target=tabs.findIndex(([id])=>id===next.at(-1));
+   if(target>=0)mounted[target].set(true);
    path.set(next);
    requestAnimationFrame(()=>{(active()?backButton:prior)?.focus();});
   },action=>discardChanges(()=>scope.locale()==="zh",0,()=>backButton?.focus(),action));
@@ -60,7 +65,7 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  </View></Scroll></View>
  {tabs.map(([id],index)=>{
   const Component=pages[index];
-  return <View style={{flex:1,display:active()===id?"flex":"none"}}>{active()===id&&<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>}</View>;
+  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{mounted[index]()&&<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>}</View>;
  })}
  </View>;
 }

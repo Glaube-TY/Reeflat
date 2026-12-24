@@ -74,6 +74,10 @@ impl Host {
             h.intervals.len(),
         )
     }
+    pub(super) fn controls_changed(&self) {
+        self.control_revision.fetch_add(1, Ordering::AcqRel);
+        self.changed()
+    }
     pub(super) fn changed(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.wake.notify_all()
@@ -403,7 +407,20 @@ impl Host {
             self.wake.notify_all();
             return Ok(json!(true));
         }
-        require(shape(v, "subscriptionId afterSequence", "waitMs"), INVALID)?;
+        require(
+            shape(v, "subscriptionId afterSequence", "waitMs surfaceIds"),
+            INVALID,
+        )?;
+        let surfaces = v
+            .get("surfaceIds")
+            .map(|ids| {
+                ids.as_array()
+                    .filter(|list| {
+                        list.len() <= 32 && list.iter().all(|id| id.as_str().is_some_and(is_id))
+                    })
+                    .ok_or(INVALID)
+            })
+            .transpose()?;
         let wait = v
             .get("waitMs")
             .map_or(Some(10000), Value::as_u64)
@@ -436,6 +453,7 @@ impl Host {
                 wait == 0 || s.binding.is_none() || self.options.frontend != "mobile",
                 UNAVAILABLE,
             )?;
+            require(surfaces.is_none() || s.binding.is_none(), DENIED)?;
             require((0..=s.sequence).contains(&after), CONFLICT)?;
             s.last = Instant::now();
             if s.binding.is_none() && after == s.sequence && !s.entities.is_empty() {
@@ -473,9 +491,21 @@ impl Host {
             }
             if s.sequence > after || Instant::now() >= deadline {
                 let changed = s.sequence > after;
-                return Ok(
-                    json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}}),
-                );
+                let mut response = json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}});
+                drop(h);
+                if let Some(ids) = surfaces {
+                    let revision = self.control_revision.load(Ordering::Acquire);
+                    let access = self.accounts.generation();
+                    let mounted = self.views.lock().unwrap();
+                    response["controlVersion"] =
+                        json!(format!("{}:{revision}:{access}", mounted.generation));
+                    let views = mounted.controls(ctx, ids);
+                    drop(mounted);
+                    response["controls"] =
+                        Value::Array(views.iter().map(|v| v.control()).collect());
+                    response["accessGeneration"] = json!(access);
+                }
+                return Ok(response);
             }
             let _wait = self.wake.wait_timeout(
                 h,
@@ -562,22 +592,36 @@ impl Host {
             for e in sub.entities.iter().chain(changes) {
                 let domain = string(e, "domain");
                 let key = (domain, string(e, "type"), string(e, "entityId"));
-                let last = domains.entry(domain).or_insert(e);
-                if number(e, "serverSeq") >= number(last, "serverSeq") {
-                    *last = e
+                let (last, sequence) = domains.entry(domain).or_insert((e, 0));
+                if e["revision"].as_u64().unwrap_or_default()
+                    >= last["revision"].as_u64().unwrap_or_default()
+                {
+                    *last = e;
                 }
+                *sequence = (*sequence).max(e["serverSeq"].as_u64().unwrap_or_default());
                 let index = *positions.entry(key).or_insert(merged.len());
                 if index == merged.len() {
                     merged.push_back(e.clone())
-                } else if number(e, "revision") >= number(&merged[index], "revision") {
-                    merged[index] = e.clone()
+                } else {
+                    let previous = &mut merged[index];
+                    let sequence = previous["serverSeq"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .max(e["serverSeq"].as_u64().unwrap_or_default());
+                    if e["revision"].as_u64().unwrap_or_default()
+                        >= previous["revision"].as_u64().unwrap_or_default()
+                    {
+                        *previous = e.clone();
+                    }
+                    previous["serverSeq"] = json!(sequence);
                 }
             }
             if merged.len() > 256 {
                 merged = domains
                     .into_values()
-                    .map(|e| {
+                    .map(|(e, sequence)| {
                         let mut event = e.clone();
+                        event["serverSeq"] = json!(sequence);
                         event["kind"] = json!("query.changed");
                         event["entityId"] = json!("");
                         event["type"] = json!("");

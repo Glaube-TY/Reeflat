@@ -1,4 +1,4 @@
-import {authorization,invoke,type Locale,type Names} from "./workbench";
+import {authorization,clearProjections,invoke,type Locale,type Names} from "./workbench";
 import {resourceImage,type SummaryPage} from "./shared-controls";
 import {presentViewDialog} from "./Dialog";
 import {contextMenu,type Item} from "./ShellControls";
@@ -13,6 +13,7 @@ export type Handoff={source:Surface;stage:(show:()=>void)=>void};
 export type Reach=(target:Destination,handoff?:Handoff)=>Promise<Surface>;
 export const ViewOwner=context<ViewSession|undefined>(undefined);
 const live=new Map<string,ViewSession>();
+let membership=0;
 const waiting:(()=>void)[]=[];
 let running=0;
 async function dispatchView<T>(send:()=>Promise<T>){
@@ -39,6 +40,7 @@ export function whenReady<T>(read:()=>T|undefined){
  });
 }
 const firstPages=new Map<string,{module:string;value:string;savedAt:number}>();
+let pageBytes=0;
 const anchors=new Map<string,number>();
 const icons=new Map<string,string|null>();
 const revisions=new Map<string,number>();
@@ -51,13 +53,21 @@ export function pageValue(value:unknown){
 }
 let pageGeneration=0;
 export function invalidatePages(module?:string,broadcast=true){
- if(!module){pageGeneration++;firstPages.clear();anchors.clear();icons.clear();revisions.clear();return;}
+ if(!module){pageGeneration++;pageBytes=0;clearProjections();firstPages.clear();anchors.clear();icons.clear();revisions.clear();return;}
  revisions.set(module,(revisions.get(module)??0)+1);
  if(module==="launcher"||module==="files")icons.clear();
- for(const [id,page] of firstPages)if(page.module===module||broadcast&&page.module==="calendar"&&["tasks","journal","notes"].includes(module))firstPages.delete(id);
+ for(const [id,page] of firstPages)if(page.module===module||broadcast&&page.module==="calendar"&&["tasks","journal","notes"].includes(module))forgetPage(id);
+}
+function forgetPage(key:string){
+ const entry=firstPages.get(key);
+ if(entry){pageBytes-=(key.length+entry.value.length)*2;firstPages.delete(key);}
 }
 function rememberPage(key:string,module:string,value:string){
- if(firstPages.size>=384)firstPages.delete(firstPages.keys().next().value!);
+ forgetPage(key);
+ const bytes=(key.length+value.length)*2;
+ if(bytes>8*1024*1024)return;
+ while(firstPages.size>=384||pageBytes+bytes>8*1024*1024)forgetPage(firstPages.keys().next().value!);
+ pageBytes+=bytes;
  firstPages.set(key,{module,value,savedAt:Date.now()});
 }
 export async function summaryPage(surface:Surface,scope:string,force:boolean,load:()=>Promise<SummaryPage>){
@@ -109,19 +119,88 @@ export function retirementChannel(web:boolean){
  return ()=>{active=false;stop();resume();};
 }
 const current=(s:Surface)=>live.get(s.surfaceId);
+export type DomainChange={domain:string;type:string;entityId:string;revision:number;serverSeq:number;origin:string};
+export type Controls={surfaceId:string;dialog:boolean;navigating:boolean};
+type ChangeListener=(events:readonly DomainChange[])=>void;
+const routing=new Map<string,Set<ViewSession>>();
+export function pendingChanges(){
+ const rows=new Map<string,DomainChange>();
+ function add(event:DomainChange){
+  const {domain,type,entityId}=event;
+  const prefix=domain+"/",all=prefix+"[]";
+  let key=prefix+JSON.stringify([type,entityId]);
+  if(rows.has(all)||!type&&!entityId||rows.size>=64&&!rows.has(key)){
+   key=all;
+   for(const [id,row] of rows)if(row.domain===domain&&id!==key){
+    rows.delete(id);
+    addLatest(key,row);
+   }
+  }
+  addLatest(key,event);
+  if(key===all)rows.set(all,{...rows.get(all)!,type:"",entityId:""});
+ }
+ function addLatest(key:string,event:DomainChange){
+  const prior=rows.get(key);
+  rows.set(key,prior?{...(prior.revision>event.revision?prior:event),serverSeq:Math.max(prior.serverSeq,event.serverSeq)}:event);
+ }
+ return {add,size:()=>rows.size,drain(){const events=[...rows.values()];rows.clear();return events;},clear:()=>rows.clear()};
+}
+export const surfaceIds=()=>[...live.keys()];
+export function controlMonitor(){
+ let known="",checked=-1,access=-1;
+ return ()=>{
+  const captured=membership,probe=checked===captured&&!!known;
+  const ids=probe?[]:surfaceIds();
+  return {ids,accept(version:string,rows:Controls[],generation:number){
+   if(probe&&known===version&&captured===membership)return false;
+   known="";
+   if(probe){
+    if(generation!==access)for(const session of live.values())session.isolate();
+    return live.size>0;
+   }
+   if(checkControls(ids,rows,generation)&&captured===membership){
+    checked=captured;known=version;access=generation;
+   }
+   return false;
+  }};
+ };
+}
+export function checkControls(ids:string[],controls:Controls[],accessGeneration:number){
+ let stable=true;
+ const states=new Map(controls.map(row=>[row.surfaceId,row]));
+ for(const id of ids){
+  const session=live.get(id);
+  if(!session)continue;
+  const status=states.get(id),surface=session.surface();
+  if(!status||surface.accessGeneration!==accessGeneration)session.isolate();
+  if(!status||status.navigating||status.dialog!==!!surface.dialogRequestId||surface.accessGeneration!==accessGeneration||!surface.trustedBuiltin){
+   stable=false;
+   void session.refresh().catch(()=>{});
+  }
+ }
+ return stable;
+}
 let polling=false;
-export async function pollViews(domains=new Set<string>(),reconcile=false){
- if(reconcile)invalidatePages();
- else for(const domain of domains)invalidatePages(domain);
- for(const session of live.values())session.changed(domains,reconcile);
+export async function pollViews(events?:DomainChange[],reconcile=false){
+ if(events){
+  const recipients=new Map<ViewSession,DomainChange[]>();
+  const domains=new Set(events.map(row=>row.domain));
+  if(reconcile)invalidatePages();
+  else for(const domain of domains)invalidatePages(domain);
+  for(const event of events)for(const session of routing.get(event.domain)??[]){
+   let batch=recipients.get(session);
+   if(!batch)recipients.set(session,batch=[]);
+   batch.push(event);
+  }
+  if(reconcile)for(const session of live.values())if(!recipients.has(session))recipients.set(session,[]);
+  for(const [session,batch] of recipients)session.changed(batch,reconcile);
+  return;
+ }
  if(polling)return;
  polling=true;
  try{
   for(const session of [...live.values()])await session.refresh().catch(()=>{});
  }finally{polling=false;}
-}
-function refreshViews(){
- for(const session of live.values())void session.refresh().catch(()=>{});
 }
 export async function leaveViews(surfaces:Iterable<Surface>){
  for(const surface of surfaces)if(current(surface)&&!await current(surface)!.leave())return false;
@@ -147,7 +226,8 @@ type Menu={id:string;items:{key:string;title:Names;disabled:boolean;group?:strin
 export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:Reach,update:(s:Surface)=>void,command=invoke,showDialog=presentViewDialog){
  const {moduleKey}=initial;
  let {surfaceId,generation}=initial;
- const protections=new Set<Retire>();
+ const protections=new Map<Retire,()=>boolean>();
+ let readyToLeave=()=>true;
  const requests=new Map<string,Promise<unknown>>();
  const resumedReads=new Set<string>();
  const recentReads=new Set<string>();
@@ -155,21 +235,29 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  let composing=false,writes=0;
  const visible=signal(true);
  let foreground=true,changed=false,first=true,resuming=false,waitingForContent=false;
- const pendingDomains=new Set<string>();
+ const pending=pendingChanges();
+ const subscribers=new Set<ChangeListener>();
+ function publish(){
+  const events=pending.drain();
+  if(!events.length&&!changed)return;
+  const own=events.some(event=>event.domain===moduleKey);
+  if(own||changed)void refresh().catch(()=>{if(active&&surface.trustedBuiltin)changed=true;});
+  for(const receive of subscribers)receive(events);
+  changed=false;
+ }
  let deferred:Surface|undefined,activation=0;
  function resume(){
   const ticket=++activation;
   resuming=true;
   for(const key of recentReads)if(firstPages.has(key))resumedReads.add(key);
   recentReads.clear();
-  requestAnimationFrame(()=>{
+  if(!deferred&&!changed&&!pending.size()&&!resumedReads.size){resuming=false;return;}
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{
    if(!active||!foreground||ticket!==activation)return;
    resuming=false;
    if(deferred){deferred=undefined;update(surface);}
-   if(pendingDomains.size||changed){
-    sources?.(new Set(pendingDomains),changed);pendingDomains.clear();changed=false;
-   }
-  });
+   publish();
+  }));
  }
  function settled(){
   if(!operations&&!waitingForContent){
@@ -180,7 +268,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  }
  function checkReady(){if(first)setTimeout(settled,0);}
  let dialogResult:{requestId:string;done:(confirmed:boolean)=>void}|undefined;
- let sources:((domains:Set<string>,reconcile:boolean)=>void)|undefined,operations=0;
+ let operations=0;
  let refreshSummary:(()=>Promise<boolean>)|undefined;
  let dialogClose:{requestId:string;save:Retire}|undefined;
  let submitting="",answered="",showTarget:(()=>void)|undefined;
@@ -218,16 +306,23 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    if(head&&head===submitting&&active&&source===surface&&!("failed" in result))showTarget=reveal;
   }finally{claimed="";}
  }
+ let controlEpoch=0;
+ function isolate(){
+  if(!surface.trustedBuiltin)return;
+  controlEpoch++;pending.clear();changed=false;deferred=undefined;
+  invalidatePages();surface={...surface,trustedBuiltin:false,readOnly:true};update(surface);
+ }
  async function refresh():Promise<void>{
   if(!active)return;
   if(refreshing){dirty=true;return;}
   refreshing=true;
+  const epoch=controlEpoch;
   try{
    let next:Surface;
    try{next=await request<Surface>("describe");}
    catch(error){
     if(active&&error instanceof Error&&["forbidden","unauthorized","permission_denied","revoked"].includes(error.message)){
-     invalidatePages();surface={...surface,trustedBuiltin:false,readOnly:true};update(surface);
+     isolate();
     }
     if(!active||!(error instanceof Error)||error.message!=="not_found"||claimed||!await leave())throw error;
     const {viewKey,mount,workspaceId,panelId,cardId}=surface;
@@ -238,10 +333,11 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     }
     live.delete(surfaceId);
     surfaceId=next.surfaceId;generation=next.generation;
-    live.set(surfaceId,session);
+    live.set(surfaceId,session);membership++;
     dialogResult=undefined;
     Object.assign(initial,next);surface=next;update(next);
    }
+   if(!active||epoch!==controlEpoch)return;
    if(!sameSurface(initial,next))throw Error("view_unavailable");
    const previous=surface;
    if(next.contentRevision!==previous.contentRevision&&(next.navigation||next.dialogRequestId||[...live.values()].some(session=>{
@@ -249,7 +345,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
    })))next={...next,contentRevision:previous.contentRevision};
    const boundary=previous.viewScope!==next.viewScope||previous.accessGeneration!==next.accessGeneration||previous.trustedBuiltin!==next.trustedBuiltin||previous.readOnly!==next.readOnly;
-   if(boundary){invalidatePages();resumedReads.clear();recentReads.clear();}
+   if(boundary){invalidatePages();pending.clear();changed=false;resumedReads.clear();recentReads.clear();}
    else if(previous.contentRevision!==next.contentRevision)invalidatePages(moduleKey);
    surface=next;
    if(boundary||previous.dialogRequestId!==next.dialogRequestId){deferred=undefined;update(next);}
@@ -271,7 +367,8 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
       const {done}=dialogResult;dialogResult=undefined;
       done(ok&&confirmed===true);
      }
-     void refresh().then(refreshViews,refreshViews);
+     void refresh().catch(()=>{});
+     for(const peer of routing.get(moduleKey)??[])if(peer!==session&&peer.surface().moduleKey===moduleKey)peer.changed([],true);
     }
    });
   }finally{refreshing=false;if(dirty){dirty=false;void refresh().catch(()=>{});}}
@@ -295,7 +392,10 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    if(cacheKey&&recentReads.size<32)recentReads.add(cacheKey);
    const hit=cacheKey&&firstPages.get(cacheKey);
    const resumed=cacheKey&&resumedReads.delete(cacheKey);
-   if(hit&&(first||resuming||resumed))return JSON.parse(hit.value) as T;
+   if(hit&&cacheKey&&(first||resuming||resumed)){
+    firstPages.delete(cacheKey);firstPages.set(cacheKey,hit);
+    return JSON.parse(hit.value) as T;
+   }
    const requestKey=cacheKey&&versionOf(moduleKey)+cacheKey;
    const pending=requestKey&&requests.get(requestKey);
    if(pending)return await pending as T;
@@ -348,7 +448,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   return !surface.dialogRequestId&&await canRetire();
  }
  async function canRetire(){
-  for(const protect of [...protections])if(!await protect())return false;
+  for(const protect of [...protections.keys()])if(!await protect())return false;
   return !retire||await retire();
  }
  async function prepareWindowClose():Promise<boolean>{
@@ -357,7 +457,23 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   if(submitting||dialogClose?.requestId!==requestId||!await dialogClose.save())return false;
   return active&&surface.dialogRequestId===requestId&&!submitting&&await canRetire();
  }
- const session={surface:()=>surface,refresh,operation,menu,reach,leave,prepareWindowClose,
+ const session={surface:()=>surface,isolate,refresh,operation,menu,reach,leave,prepareWindowClose,
+  projection<T>(kind:string,query:string){
+   const source=surface,version=versionOf(moduleKey),access=authorization();
+   const valid=()=>active&&source.trustedBuiltin&&!!source.viewScope&&source.viewScope===surface.viewScope&&surface.trustedBuiltin&&source.accessGeneration===surface.accessGeneration&&access===authorization()&&source.contentRevision===surface.contentRevision&&source.readOnly===surface.readOnly&&version===versionOf(moduleKey);
+   const key=JSON.stringify(["view",owner,access,source.viewScope,source.accessGeneration,source.readOnly,source.contentRevision,kind,query]);
+   return {
+    peek():T|undefined{
+     const hit=valid()&&firstPages.get(key);
+     if(hit)return JSON.parse(hit.value) as T;
+    },
+    save(value:T){
+     if(!valid())return;
+     const encoded=pageValue(value);
+     if(encoded)rememberPage(key,moduleKey,encoded);
+    }
+   };
+  },
   bound:()=>active&&!!deliver,
   ready:()=>active&&!first,
   loading(value:boolean){waitingForContent=value;if(!value)checkReady();},
@@ -369,39 +485,64 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    if(!value&&foreground){activation++;resuming=false;resumedReads.clear();}
    foreground=value;visible.set(value);
   },
-  changed(domains:Set<string>,reconcile:boolean){
-   if(!sources||!domains.size&&!reconcile)return;
-   if(foreground&&!resuming)sources(domains,reconcile);
-   else{for(const domain of domains)pendingDomains.add(domain);changed||=reconcile;}
+  changed(events:DomainChange[],reconcile:boolean){
+   if(!active)return;
+   for(const event of events)pending.add(event);
+   changed||=reconcile;
+   if(foreground&&!resuming)publish();
   },
-  watchSources(receive:(domains:Set<string>,reconcile:boolean)=>void){sources=receive;return ()=>{sources=undefined;};},
+  onDomainChange(receive:ChangeListener,type?:string){
+   const notify:ChangeListener=events=>{
+    const selected=events.filter(row=>row.domain===moduleKey&&(!type||!row.type||row.type===type));
+    if(selected.length)receive(selected);
+   };
+   subscribers.add(notify);
+   return ()=>{subscribers.delete(notify);};
+  },
+  watchSources(receive:(domains:Set<string>,reconcile:boolean)=>void){
+   const notify:ChangeListener=events=>receive(new Set(events.map(row=>row.domain)),changed);
+   subscribers.add(notify);
+   return ()=>{subscribers.delete(notify);};
+  },
   composition(value:boolean){composing=value;},
-  protected:()=>!!(composing||writes||claimed||submitting||surface.dialogRequestId||[...dirtyEditors.values()].some(owner=>owner&&sameSurface(owner,surface))),
+  canSwitch:()=>active&&surface.trustedBuiltin&&!session.protected()&&readyToLeave()&&[...protections.values()].every(ready=>ready()),
+  protected:():boolean=>!!(composing||writes||claimed||submitting||surface.dialogRequestId||[...dirtyEditors.values()].some(owner=>owner&&sameSurface(owner,surface))),
   afterDialog(requestId:string,done:(confirmed:boolean)=>void){dialogResult={requestId,done};},
-  protect(guard:Retire){protections.add(guard);return ()=>{protections.delete(guard);};},
+  protect(guard:Retire,ready=()=>false){protections.set(guard,ready);return ()=>{protections.delete(guard);};},
   summary(reload:()=>Promise<boolean>){refreshSummary=reload;return ()=>{if(refreshSummary===reload)refreshSummary=undefined;};},
   reloadSummary:()=>refreshSummary?.()??Promise.resolve(true),
   openDetail:(viewKey:string,operationKey:string,input:{id:string},focus=false,provider=moduleKey)=>reach({moduleKey:provider,viewKey,focus,detail:{operationKey,entityId:input.id}}),
   back:async()=>false,
-  bind(onTarget:Deliver,beforeLeave:Retire,back?:()=>Promise<boolean>){deliver=onTarget;retire=beforeLeave;if(back)session.back=back;publishReady();},
+  bind(onTarget:Deliver,beforeLeave:Retire,back?:()=>Promise<boolean>,ready=()=>false){readyToLeave=ready;deliver=onTarget;retire=beforeLeave;if(back)session.back=back;publishReady();},
   async deliver(target:Destination){
    if(!active||!deliver)throw Error("view_unavailable");
    await deliver(target);
    if(!active)throw Error("plugin_outcome_unknown");
   },
-  close(){active=false;dialogResult=undefined;live.delete(surfaceId);}
+  close(){
+   active=false;dialogResult=undefined;live.delete(surfaceId);membership++;pending.clear();subscribers.clear();
+   for(const [domain,targets] of routing)if(targets.delete(session)&&!targets.size)routing.delete(domain);
+  }
  };
  return session;
 }
 export type ViewSession=ReturnType<typeof connectView>;
 export const composition=(surface:Surface,active:boolean)=>current(surface)?.composition(active);
 export const contentReady=(surface:Surface)=>current(surface)?.ready()??false;
+export const canSwitchView=(surface:Surface)=>current(surface)?.canSwitch()??false;
 export const protectedView=(surface:Surface)=>current(surface)?.protected()??true;
 export const refreshCard=(surface:Surface)=>current(surface)?.reloadSummary()??Promise.resolve(false);
 export const backWithin=(surface:Surface)=>current(surface)?.back()??Promise.resolve(false);
 export function registerViewSession(...args:Parameters<typeof connectView>){
  const session=connectView(...args);
- live.set(args[0].surfaceId,session);
+ live.set(args[0].surfaceId,session);membership++;
+ const surface=args[0],domains=[surface.moduleKey];
+ if(surface.trustedBuiltin&&surface.moduleKey==="calendar"&&surface.readOperations?.includes("source-items"))domains.push("tasks","journal","notes");
+ for(const domain of domains){
+  let targets=routing.get(domain);
+  if(!targets)routing.set(domain,targets=new Set());
+  targets.add(session);
+ }
  session.loading(false);publishReady();
  void session.refresh().catch(()=>{});
  return session;

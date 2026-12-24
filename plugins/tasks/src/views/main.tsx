@@ -59,6 +59,7 @@ export function TasksView(p:ViewProps){
  }
  async function fetchTasks(append:boolean){
   if(!p.active||!p.available||api.uncertain||busy()||append&&(reading()||!page()?.nextCursor))return;
+  const mirror=p.session.projection<TaskPage>("tasks",prior);
   const turn=++sequence,version=ctx.version,params=request(),previous=rows(),cursor=append?page()?.nextCursor:null;
   reading.set(true);
   try{
@@ -73,7 +74,7 @@ export function TasksView(p:ViewProps){
    const items=cursor?[...previous,...next.items]:next.items;
    if(new Set(items.map(row=>row.taskId)).size!==items.length)throw Error("conflict");
    if(!cursor)renderedRevision=version;
-   page.set({...next,items});failed.set(false);
+   page.set({...next,items});mirror.save({...next,items});failed.set(false);
    const old=selection(),valid=(id:string)=>items.some(row=>row.taskId===id&&!row.seriesId);
    if(old.rangeStart&&!valid(old.rangeStart)||[...old.checked].some(id=>!valid(id)))selection.set({checked:new Set([...old.checked].filter(valid)),rangeStart:valid(old.rangeStart)?old.rangeStart:""});
    const id=detail();
@@ -89,7 +90,10 @@ export function TasksView(p:ViewProps){
   if(!p.active||touch&&lifecycle()!=="active"&&prior)return;
   const params=JSON.stringify([request(),p.locale]),version=ctx.version;
   untracked(()=>{
-   if(params!==prior){prior=params;sequence++;renderedRevision=undefined;clear();page.set(undefined);}
+   if(params!==prior){
+    const cached=p.session.projection<TaskPage>("tasks",params).peek();
+    prior=params;sequence++;renderedRevision=cached?version:undefined;clear();page.set(cached);
+   }
    if(needsTaskRefresh(renderedRevision,version,failed()))void load();
   });
  });
@@ -144,7 +148,9 @@ export function TasksView(p:ViewProps){
    filters.set({});group.set(undefined);
    if(!p.readOnly&&preferences){
     preferencesFlight=api.setPreferences({collection:value},preferences.state).then(next=>{preferences=next;},error=>{problem.set(error);});
-    await preferencesFlight;
+    const saving=preferencesFlight;
+    await saving;
+    if(preferencesFlight===saving)preferencesFlight=undefined;
    }
   }
  }
@@ -174,7 +180,7 @@ export function TasksView(p:ViewProps){
   if(target.detail.operationKey!=="open-task"||!target.detail.entityId||origin()||!await commit())throw Error("view_unavailable");
   await api.command("open-task",target.detail.entityId);
   if(touch&&p.returnFromDetail)origin.set(true);
- },commit,back);
+ },commit,back,()=>!preferencesFlight&&!flight&&!detail()&&!title()&&!composing&&!searching&&!dirty&&!api.uncertain);
  effect(()=>{
   if(!origin())return;
   if(p.surface().dialogRequestId)started.set(true);

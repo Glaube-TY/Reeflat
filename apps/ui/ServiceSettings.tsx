@@ -1,4 +1,4 @@
-import {View,Text,signal,cleanup,type ViewRef} from "nsh";
+import {View,Text,signal,effect,cleanup,type ViewRef} from "nsh";
 import {postUpdateText} from "./feedback-copy";
 import {controlHeight} from "./AgentControls";
 import {ExternalAgentSettings} from "./ExternalAgentSettings";
@@ -58,8 +58,12 @@ export function Network(props:Page){
   const reply=await native<Status>("network.status").catch(()=>({}));
   if(alive)bindings.set(reply);
  };
- const timer=setInterval(()=>void readStatus(),1000);
- queueMicrotask(()=>void readStatus());cleanup(()=>{alive=false;clearInterval(timer);});
+ effect(()=>{
+  if(scope.active()!=="network")return;
+  const timer=setInterval(()=>void readStatus(),1000);
+  queueMicrotask(()=>void readStatus());cleanup(()=>clearInterval(timer));
+ });
+ cleanup(()=>{alive=false;});
  draft(scope,"network",()=>port()!==null&&port()!==String(api.value().port)||address()!==null&&address()!==remote.value());
  async function configure(patch:Partial<API>&{rotate?:boolean}){
   const previous=api.value();
@@ -129,9 +133,12 @@ export function About(props:Page){
  const refresh=async()=>result(await request<Update>("update.snapshot"));
  if(desktop){
   void native<Info>("application.info").then(info.set).catch(()=>{});
-  void refresh().catch(()=>{});
-  const timer=setInterval(()=>{if(busy()||update()?.phase==="downloading")void refresh().catch(()=>{});},350);
-  cleanup(()=>clearInterval(timer));
+  effect(()=>{
+   if(scope.active()!=="about")return;
+   void refresh().catch(()=>{});
+   const timer=setInterval(()=>{if(busy()||update()?.phase==="downloading")void refresh().catch(()=>{});},350);
+   cleanup(()=>clearInterval(timer));
+  });
  }
  async function action(name:string,input:object={}){
   if(busy()&&name!=="cancel")return;

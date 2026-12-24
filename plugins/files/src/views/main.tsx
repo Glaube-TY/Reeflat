@@ -38,7 +38,7 @@ export function FilesView(p:ViewProps){
  let live=true,deferred=false,controller=new AbortController();
  const showList=computed(()=>!!page()?.bound&&(tree()||visible().length>0));
  const restore=(id:string)=>requestAnimationFrame(()=>requestAnimationFrame(()=>{if(current())cursor?.focus(id);}));
- const release=p.session.protect(async()=>!busy());
+ const release=p.session.protect(async()=>!busy(),()=>!busy());
  cleanup(()=>{live=false;controller.abort();release();});
  const current=()=>live&&p.available&&!controller.signal.aborted;
  function clear(){
@@ -123,7 +123,8 @@ export function FilesView(p:ViewProps){
   }
  }
  const navigate=(path:string)=>work(async()=>{
-  if(!await fetchBranch(path))return;
+  const cached=branches().get(path);
+  if((!cached||cached.state!==page()?.state)&&!await fetchBranch(path))return;
   parent.set(path);selected.set("");query.set("");cursor?.reset();await save({parent:path});
  },"cannotSaveTheBrowsingPosition");
  const mode=(next:boolean)=>work(async()=>{

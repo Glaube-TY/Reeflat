@@ -1,6 +1,6 @@
 import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,type ViewRef} from "nsh";
 import {PluginView,hasView,viewSequence} from "./PluginView";
-import {sameSurface,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
+import {sameSurface,canSwitchView,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
 import {layers,layersVisible} from "./LayerHost";
@@ -137,7 +137,7 @@ export function MobileWorkbench(p:Props){
   openSettings:()=>settings("agent"),
  };
  function pageView(route:string){
-  return <View accessibilityElementsHidden={selected()!==route} style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
+  return <View class="absolute" accessibilityElementsHidden={selected()!==route} style={{top:0,left:0,right:0,bottom:0,visibility:selected()===route?"visible":"hidden",pointerEvents:selected()===route?"auto":"none",backgroundColor:theme().surface}}>
  <PluginView assistant={navigation} initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
  </View>;
  }
@@ -176,7 +176,7 @@ export function MobileWorkbench(p:Props){
    if(!alive)throw Error("view_unavailable");
    const origin=trail(),previous=mounted.get(selected());
    if(handoff&&(!previous||!sameSurface(previous,handoff.source)))throw Error("cancelled");
-   if(!handoff&&previous&&route!==selected()&&!await leaveViews([previous]))throw Error("cancelled");
+   if(!handoff&&previous&&route!==selected()&&!canSwitchView(previous)&&!await leaveViews([previous]))throw Error("cancelled");
    if(root&&pure&&route!==selected()&&(!route||mounted.has(route))){
     await Promise.race([obsolete,new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))]);
    }
@@ -203,10 +203,10 @@ export function MobileWorkbench(p:Props){
  function open(route:string,result?:SearchRoute,root=false){
   const ticket=++tabTicket;
   pressedTab.set(root?route:undefined);
-  run(async()=>{
+  run((async()=>{
    try{if(result)await reach(result);else await visitRoute(route,root,undefined,false,true);}
    finally{if(alive&&ticket===tabTicket)pressedTab.set(undefined);}
-  });
+  })());
  }
  const showComponents=()=>open("library");
  function edit(){
@@ -312,7 +312,7 @@ export function MobileWorkbench(p:Props){
  </View></Scroll></View>
  {secondary()&&selected()!=="settings"&&selected()!=="editor"&&selected()!=="search"&&<Header surface={selected()==="welcome/main"} locale={p.locale} title={selected()==="library"?t("workbench.mobileComponents"):find(selected())?.view.title[p.locale]??""} back={back}/>}
  {libraryMounted()&&<View style={{flex:1,display:hidden(selected()==="library")}}><MobileLibrary records={records()} locale={p.locale} open={open} extensions={extensions}/></View>}
- {visited.render()}
+ <View style={{flex:1,display:hidden(!!selected()&&mounted.has(selected()))}}>{visited.render()}</View>
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}
  {selected()==="editor"&&<MobileHomeEditor initial={home()} locale={p.locale} records={records()} back={finish} register={register} done={next=>{request++;home.set(next);issue.set("");finish();}}/>}

@@ -629,10 +629,31 @@ fn independent_services_and_revocation() -> Result<()> {
     let stream = call(&api, "platform.events.subscribe", request);
     assert_eq!(stream["value"], json!([]));
     let event = json!({"kind":"entity.changed","spaceId":h.space,"domain":"provider","type":"item","entityId":id()?,"revision":1,"origin":"sync","serverSeq":2,"queryVersion":digest("v"),"requestId":id()?});
-    h.publish_entities(&[event.clone(), event.clone()])?;
+    let mut earlier = event.clone();
+    earlier["revision"] = json!(0);
+    earlier["serverSeq"] = json!(7);
+    h.publish_entities(&[earlier, event.clone(), event.clone()])?;
     let poll = json!({"subscriptionId":stream["subscriptionId"],"afterSequence":0,"waitMs":0});
     let change = call(&api, "platform.events.next", poll.clone());
-    assert_eq!(change["value"], json!([event]));
+    let mut latest = event.clone();
+    latest["serverSeq"] = json!(7);
+    assert_eq!(change["value"], json!([latest]));
+    let mut controls = poll.clone();
+    controls["surfaceIds"] = json!([id()?]);
+    let controlled = call(&api, "platform.events.next", controls.clone());
+    assert_eq!(controlled["controls"], json!([]));
+    assert_eq!(controlled["accessGeneration"], h.accounts.generation());
+    controls["surfaceIds"] = json!([]);
+    let version = || call(&api, "platform.events.next", controls.clone())["controlVersion"].clone();
+    h.changed();
+    assert_eq!(version(), controlled["controlVersion"]);
+    h.controls_changed();
+    assert_ne!(version(), controlled["controlVersion"]);
+    controls["surfaceIds"] = json!(vec![id()?; 33]);
+    assert!(
+        h.events(&Context::default(), "platform.events.next", &controls)
+            .is_err()
+    );
     assert_eq!(call(&api, "platform.events.next", poll), change);
     let previous = h.content_revision("provider");
     h.changed();

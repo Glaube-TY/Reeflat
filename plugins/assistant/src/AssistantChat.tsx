@@ -70,7 +70,7 @@ async function nativeFile(uri:string){
  }catch{throw Error("invalid_attachment");}
 }
 
-type ChatProps={loading?:(value:boolean)=>void;locale:"zh"|"en";navigation:AssistantNavigation;visible:()=>boolean;writable:()=>boolean;guard?:(callback:()=>Promise<boolean>)=>void;drawer?:boolean;focus?:boolean};
+type ChatProps={loading?:(value:boolean)=>void;locale:"zh"|"en";navigation:AssistantNavigation;visible:()=>boolean;writable:()=>boolean;guard?:(callback:()=>Promise<boolean>,ready:()=>boolean)=>void;drawer?:boolean;focus?:boolean};
 type Controller=ReturnType<typeof conversation>;
 type OpenReference=(item:Reference,returnFocus?:()=>void)=>void;
 
@@ -369,7 +369,7 @@ function historyModel(state:Controller,visible:()=>boolean){
  });
  return {archive,query,search,folded,offsets,rows,sessions,failed:()=>!!matched()?.failed,loading:()=>!!query().trim()&&!matched()};
 }
-function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:boolean;height:number;touch:boolean;active:()=>boolean;writable:()=>boolean;close:()=>void;scope:Parameters<typeof ModelPicker>[0]["scope"];start:()=>unknown;bind:(node:ViewRef)=>void;collapse?:()=>unknown;register:(guard:(escape?:boolean)=>Promise<boolean>)=>void;popup?:boolean}){
+function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:boolean;height:number;touch:boolean;active:()=>boolean;writable:()=>boolean;close:()=>void;scope:Parameters<typeof ModelPicker>[0]["scope"];start:()=>unknown;bind:(node:ViewRef)=>void;collapse?:()=>unknown;register:(guard:(escape?:boolean)=>Promise<boolean>,ready:()=>boolean)=>void;popup?:boolean}){
  const {state,model}=p,t=(key:string,parts?:readonly(string|number)[])=>labels(p.zh,key,parts);
  const edit=signal<NameEdit|undefined>(undefined),nameText=signal(""),failure=signal<"rejected"|"conflict"|"unknown"|undefined>(undefined),saving=signal(false),notice=signal(""),exporting=signal(false);
  function editName(next:NameEdit,text:string){nameText.set(text);failure.set(undefined);edit.set(next);}
@@ -416,7 +416,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
   if(state.busy()||saving()||composing)return false;
   if(escape&&edit()){cancelName();return false;}
   return saveName();
- });
+ },()=>!alive||!p.active()||!saving()&&!composing&&!edit());
  function InlineName(){
   const current=edit();
   if(!current)return <></>;
@@ -620,6 +620,7 @@ export function AssistantChat(p:ChatProps){
  const initialComposerLayout=signal(false);
  const history=signal(false),composing=signal(false),focused=signal(false),refs=signal<Reference[]>([]),error=signal(""),marker=signal<{kind:"ref"|"cmd";scope:string;sessionId:string;token?:InputMarker}|undefined>(undefined);
  const historyData=historyModel(state,()=>p.visible()&&(showSidebar()||history()));
+ let historyReady=()=>true;
  let inlineHistoryGuard:((escape?:boolean)=>Promise<boolean>)|undefined,popupHistoryGuard:((escape?:boolean)=>Promise<boolean>)|undefined;
  const allowHistoryLeave=async()=>await (history()?popupHistoryGuard?.():inlineHistoryGuard?.())!==false;
  const reviewChoices=signal<Record<string,ReviewChoice>>({});
@@ -635,7 +636,7 @@ export function AssistantChat(p:ChatProps){
  let searchEpoch=0,lastHandoff=0,nearEnd=true,input:InputRef,approval:ViewRef,meterButton:ViewRef,scroll:ScrollRef,searchTimer:ReturnType<typeof setTimeout>;
  let feedTop=0,feedSpace=0,firstFeedRow:{id:string;node:ViewRef}|undefined,olderAnchor:{id:string;node:ViewRef;top:number}|undefined;
  cleanup(()=>clearTimeout(searchTimer));
- p.guard?.(async()=>await allowHistoryLeave()&&await state.leave());
+ p.guard?.(async()=>await allowHistoryLeave()&&await state.leave(),()=>!history()&&!composing()&&historyReady()&&state.canLeave());
  const focus=(offset?:number)=>requestAnimationFrame(()=>{input?.focus();if(offset!==undefined)input?.setSelection(offset,offset);});
  function clearMarker(){marker.set(undefined);searchEpoch++;refs.set([]);query.set("");page.set({});}
  function closeMarker(){clearMarker();if(ownsMarkerLayer&&layers.top()?.key===markerLayer)return layers.dismiss("programmatic");}
@@ -982,7 +983,7 @@ export function AssistantChat(p:ChatProps){
  return <View class="flex-1 flex-row" testID="assistant-chat" onLayout={event=>pane.set(event.bounds.size.width)} style={{backgroundColor:theme().surface,minWidth:0}}>
   {inlineHistory()&&<View style={{display:showSidebar()?"flex":"none",width:sidebarWidth(),borderRightWidth:1,borderColor:theme()["border-soft"]}}>
    <History state={state} model={historyData} zh={zh()} height={height()} touch={touch()} active={()=>p.visible()&&showSidebar()} writable={p.writable} scope={modelScope}
-    close={()=>{nearEnd=true;focus();}} start={startConversation} bind={node=>firstHistory=node} collapse={()=>toggleSidebar(false)} register={guard=>inlineHistoryGuard=guard}/>
+    close={()=>{nearEnd=true;focus();}} start={startConversation} bind={node=>firstHistory=node} collapse={()=>toggleSidebar(false)} register={(guard,ready)=>{inlineHistoryGuard=guard;historyReady=ready;}}/>
    <View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeConversations")} width={sidebarWidth()} container={paneWidth()} min={200} max={360} onResize={sidebarWidth.set} onCommit={sidebarWidth.set}/></View>
   </View>}
   <View class="flex-1" style={{minWidth:0}}>

@@ -22,12 +22,18 @@ impl Drop for Surface {
 }
 #[derive(Default)]
 pub(super) struct Views {
-    generation: i64,
+    pub(super) generation: i64,
     mounted: BTreeMap<String, Arc<Surface>>,
 }
 impl Views {
     pub fn surface(&self, key: &str) -> Option<Arc<Surface>> {
         self.mounted.get(key).cloned()
+    }
+    pub(super) fn controls(&self, ctx: &Context, ids: &[Value]) -> Vec<Arc<Surface>> {
+        ids.iter()
+            .filter_map(|id| self.surface(id.as_str()?))
+            .filter(|view| view.client == ctx.view_client && view.binding.live())
+            .collect()
     }
     pub fn len(&self) -> usize {
         self.mounted.len()
@@ -36,6 +42,7 @@ impl Views {
         self.retire("")
     }
     pub fn retire(&mut self, key: &str) {
+        self.generation += 1;
         self.mounted.retain(|_, s| {
             if key.is_empty() || s.binding.key() == key {
                 s.alive.store(false, Ordering::Release);
@@ -47,6 +54,11 @@ impl Views {
     }
 }
 impl Surface {
+    pub(super) fn control(&self) -> Value {
+        let navigating = self.navigation.lock().unwrap().is_some();
+        let dialog = !self.dialogs.lock().unwrap().is_empty();
+        json!({"surfaceId": self.description["surfaceId"], "navigating": navigating, "dialog": dialog})
+    }
     fn describe(&self, h: &Host) -> Value {
         let mut d = self.description.clone();
         d["accessGeneration"] = json!(h.accounts.generation());
@@ -111,7 +123,9 @@ impl Host {
     pub fn close_view_client(&self, client: &str) {
         self.hub.lock().unwrap().release_client(client);
         self.wake.notify_all();
-        self.views.lock().unwrap().mounted.retain(|_, view| {
+        let mut views = self.views.lock().unwrap();
+        views.generation += 1;
+        views.mounted.retain(|_, view| {
             if view.client.as_deref() == Some(client) {
                 view.alive.store(false, Ordering::Release);
                 false
@@ -389,7 +403,7 @@ impl Host {
                 reply,
             });
         }
-        self.changed();
+        self.controls_changed();
         let until = Instant::now() + Duration::from_secs(5);
         let unavailable = Error("plugin_ui_unavailable");
         while Instant::now() < until
@@ -445,7 +459,9 @@ impl Host {
             "platform.views.close" => {
                 require(shape(v, "surfaceId", ""), INVALID)?;
                 lease.alive.store(false, Ordering::Release);
-                self.views.lock().unwrap().mounted.remove(surface);
+                let mut views = self.views.lock().unwrap();
+                views.generation += 1;
+                views.mounted.remove(surface);
                 return Ok(CallEffect::result(&true));
             }
             "platform.views.describe" | "platform.views.discover" => {

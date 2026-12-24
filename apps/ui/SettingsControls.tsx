@@ -7,7 +7,7 @@ import {appearanceTokens as theme,type attachAppearance} from "./native-appearan
 import {layers,presentLayer} from "./LayerHost";
 import {translate} from "./language";
 import type {HostSeed} from "./Startup";
-import type {Locale,Workbench,Preferences} from "./workbench";
+import {sessionProjection,type Locale,type Workbench,type Preferences} from "./workbench";
 import type {WorkspaceRecovery} from "./WorkspaceRecovery";
 
 export type SettingsScope={
@@ -121,7 +121,9 @@ export function draft(scope:SettingsScope,key:string,dirty:()=>boolean){
  cleanup(()=>{if(scope.pending.get(key)===dirty)scope.pending.delete(key);});
 }
 export function guarded<T>(scope:SettingsScope,key:string,read:()=>Promise<T>,initial:T){
- const value=signal<T>(initial),phase=signal<"loading"|"ready"|"unknown"|"checked"|"failed">("loading");
+ const mirror=["window","zoom","notifications","status"].includes(key)?sessionProjection<T>("preferences",scope.current().context+"/"+key):undefined;
+ const cached=mirror?.peek();
+ const value=signal<T>(cached??initial),phase=signal<"loading"|"ready"|"unknown"|"checked"|"failed">(cached===undefined?"loading":"ready");
  let checked=initial,alive=true;
  cleanup(()=>{alive=false;});
  const refresh=async()=>{
@@ -131,15 +133,16 @@ export function guarded<T>(scope:SettingsScope,key:string,read:()=>Promise<T>,in
    const result=await read();
    if(!alive)return;
    if(uncertain){checked=result;phase.set("checked");}
-   else{value.set(result);phase.set("ready");}
+   else{mirror?.save(result);value.set(result);phase.set("ready");}
   }catch{phase.set(uncertain?"unknown":"failed");}
  };
- void refresh();
+ if(cached===undefined||key==="status")void refresh();
  const busy=signal(false);
  async function write(action:()=>Promise<unknown>){
   if(phase()!=="ready"||scope.writing.has(key))return;
   scope.writing.add(key);busy.set(true);
-  try{await action();value.set(await read());}
+  mirror?.forget();
+  try{await action();const saved=await read();mirror?.save(saved);value.set(saved);}
   catch{phase.set("unknown");}
   finally{busy.set(false);scope.writing.delete(key);}
  }

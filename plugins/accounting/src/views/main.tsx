@@ -36,7 +36,7 @@ export function AccountingView(p:ViewProps){
  effect(()=>protect(dirty()));cleanup(()=>protect(false));
  p.session.bind(async target=>{
   if(target.create){if(dirty())throw Error("cancelled");forms.showEntry();}
- },async()=>!dirty(),async()=>dirty());
+ },async()=>!dirty(),async()=>dirty(),()=>!dirty());
  const canRecover=computed(()=>p.available&&!p.readOnly);
  effect(()=>{
   if(!canRecover())return;
@@ -65,6 +65,7 @@ export function AccountingView(p:ViewProps){
   return refreshEntries(scope,async()=>{if(scope===selected()&&ctx.active())await fetchEntries(scope,cursor);});
  }
  async function fetchEntries(scope:string,cursor?:string){
+  const mirror=p.session.projection<Page<Entry>>("entries",scope);
   const ticket=++counter;
   loading.set(true);failed.set(false);
   try{
@@ -74,7 +75,10 @@ export function AccountingView(p:ViewProps){
     page.items.push(...next.items);page.nextCursor=next.nextCursor;
     if(!next.items.length)break;
    }
-   if(ticket===counter)loaded.set({scope,page:cursor?{...page,items:[...current()?.items??[],...page.items]}:page});
+   if(ticket===counter){
+    const displayed=cursor?{...page,items:[...current()?.items??[],...page.items]}:page;
+    loaded.set({scope,page:displayed});mirror.save(displayed);
+   }
   }catch{if(ticket===counter){failed.set(true);tell("unableToReadTransactions");}}
   finally{if(ticket===counter)loading.set(false);}
  }
@@ -82,7 +86,9 @@ export function AccountingView(p:ViewProps){
   ctx.revision();
   if(!p.available){loaded.set(null);accounts.set([]);return;}
   if(!ctx.active()||tab()!=="transactions")return;
-  void query(selected());
+  const scope=selected(),cached=p.session.projection<Page<Entry>>("entries",scope).peek();
+  if(cached)loaded.set({scope,page:cached});
+  void query(scope);
   cleanup(()=>{counter++;});
  });
  function actions(){

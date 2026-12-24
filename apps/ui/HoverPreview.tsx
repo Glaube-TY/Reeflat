@@ -17,7 +17,7 @@ export function hoverPreview<T>(session:ViewSession,render:(target:T,protect:Pre
   if(!layers.snapshot().some(entry=>entry.key===key))return true;
   return layers.top()?.key===key&&await layers.dismiss("programmatic");
  }
- const unregister=session.protect(dismiss);
+ const unregister=session.protect(dismiss,()=>{if(layers.snapshot().some(entry=>entry.key===key))return false;cancel();return true;});
  cleanup(()=>{alive=false;unregister();void dismiss();});
  function leave(){
   cancel();

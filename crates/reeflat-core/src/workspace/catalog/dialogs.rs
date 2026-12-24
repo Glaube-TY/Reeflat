@@ -252,7 +252,7 @@ impl Host {
             prompt: draft.prompt.as_value().clone(),
             phase: Phase::Waiting,
         });
-        self.changed();
+        self.controls_changed();
         Ok(json!({"requestId":request}))
     }
     pub(super) fn dialog_transport(
@@ -287,7 +287,7 @@ impl Host {
         let value = if action == "ack" {
             require(matches!(presentation.phase, Phase::Completed(_)), CONFLICT)?;
             shown.remove(index);
-            self.changed();
+            self.controls_changed();
             Value::Null
         } else if let Phase::Completed(code) = &presentation.phase {
             require(
@@ -426,7 +426,7 @@ impl Host {
             item.phase =
                 Phase::Completed(outcome.err().map_or(String::new(), |error| error.0.into()));
         }
-        self.changed();
+        self.controls_changed();
         true
     }
     fn finish_dialog(&self, callback: &DialogDelivery, phase: &str) -> Result<()> {

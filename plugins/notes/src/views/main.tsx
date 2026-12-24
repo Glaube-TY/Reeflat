@@ -111,7 +111,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
     });
    }
   }else if(target.create&&!await create())throw Error("create_failed");
- },leave,back);
+ },leave,back,()=>!resources.busy()&&!tagIME&&!action()&&!merging()&&!tagging()&&draft.canLeave());
  function first(row:NoteRow){
   if(!requested&&!current()&&!draft.reading()&&!p.surface().navigation?.detail&&!p.surface().navigation?.create){
    requested=true;void draft.select(row.fileId);

@@ -4,7 +4,7 @@ import type {ViewSession,Surface} from "./view-host";
 
 mount(()=>{
  const surface=signal({mount:"desktop",trustedBuiltin:true,readOnly:false,contentRevision:1} as Surface),scans=signal(0);
- const session={bind(){},async operation(key:string){
+ const session={bind(){},projection:()=>({peek:()=>undefined,save(){}}),async operation(key:string){
   if(key==="pending"){
    await Promise.resolve();
    scans.set(scans()+1);

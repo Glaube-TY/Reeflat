@@ -26,7 +26,7 @@ export function LauncherView(p:ViewProps){
  let root:ViewRef,rootFocused=false,cursor:ResourceCursor|undefined,prefs:{value:Record<string,unknown>;state:string}|undefined;
  let capabilities:string[]=[],controller=new AbortController(),live=true,deferred=false;
  const writable=()=>live&&p.available&&!p.readOnly;
- const release=p.session.protect(async()=>!busy());
+ const release=p.session.protect(async()=>!busy(),()=>!busy());
  cleanup(()=>{live=false;controller.abort();release();});
  function settings(value:unknown){
   if(!resourceObject(value)||typeof value.state!=="string"||!resourceObject(value.value))throw Error();

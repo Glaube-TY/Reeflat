@@ -6,7 +6,7 @@ import {Icon,ring,Button} from "./ShellControls";
 import {SettingSwitch} from "./SettingsControls";
 import {translate,type Language} from "./language";
 import {appearanceTokens as theme} from "./native-appearance";
-import {invoke,type Plugin} from "./workbench";
+import {authorization,invoke,type Plugin} from "./workbench";
 import {entries} from "./mobile-home";
 import {searchBatch,restoreSearchFocus,exhausted,matchEntries,type SearchItem,type SearchRoute,type SearchGroup,type SearchSource} from "./mobile-search";
 
@@ -30,13 +30,16 @@ export function MobileSearch(p:{locale:Language;records:Plugin[];favorites:strin
  const identify=({pluginKey,sourceKey,state}:SearchSource)=>({pluginKey,sourceKey,state});
  const groups=signal<Record<string,SearchGroup>>({});
  let batch:ReturnType<typeof searchBatch>|undefined,field:ViewRef,scroll:ScrollRef,alive=true;
- let prior="",alternate="",currentSources:SearchSource[]=[];
+ let identity="",prior="",alternate="",currentSources:SearchSource[]=[];
  const nodes=new Map<string,ViewRef>();
  function remember(id:string){prior=id;alternate=id.split("#")[0];}
  function restore(){requestAnimationFrame(()=>{if(alive&&p.visible)restoreSearchFocus(prior,alternate,nodes,field);});}
  effect(()=>{
   const query=term(),paused=composing(),locale=p.locale;
   currentSources=sources().filter(source=>source.enabled).map(identify);
+  const next=JSON.stringify([authorization(),currentSources,query,paused,locale]);
+  if(next===identity)return;
+  identity=next;
   batch?.close();batch=undefined;groups.set({});expanded.set(false);failed.set(false);
   scroll?.scrollTo({y:0,animated:false});nodes.clear();prior="";alternate="";
   if(query&&!paused)batch=searchBatch(currentSources,query,locale,(request,abort)=>invoke("platform.search.query",request,abort),(source,group)=>groups.set({...groups(),[key(source)]:group}));

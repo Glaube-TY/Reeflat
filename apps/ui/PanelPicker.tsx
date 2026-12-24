@@ -6,14 +6,14 @@ import {Button,Icon,ring,run} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
 import {permits,readPlugins,type Plugin,type Declaration,type Member,type Locale} from "./workbench";
 
-export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plugin:Plugin,view:Declaration,drop?:Point)=>Promise<void>,origin?:ViewRef){
+export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plugin:Plugin,view:Declaration,drop?:Point)=>Promise<void>,origin?:ViewRef,catalog:Plugin[]=[]){
  const zh=locale==="zh",third=signal(false),query=signal(""),active=signal<Plugin|null>(null);
- const rows=signal<Plugin[]>([]),failed=signal(false),focused=signal(false);
+ const rows=signal<Plugin[]>(catalog),failed=signal(false),focused=signal(false);
  const width=()=>Math.min(20*parseFloat(theme()["type-font-size"]),windowSize().width-32);
  let palette:ViewRef;
  let focusSearch:()=>void=()=>{};
  const load=()=>readPlugins().then(list=>{rows.set(list);failed.set(false);}).catch(()=>failed.set(true));
- void load();
+ if(!catalog.length)void load();
  const choose=async(plugin:Plugin,view?:Declaration,drop?:Point)=>{
   if(!view){active.set(plugin);return;}
   if(await layers.dismiss("programmatic"))await add(plugin,view,drop);

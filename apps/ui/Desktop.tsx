@@ -30,7 +30,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const displayed=signal<string|null>(null),entering=signal(""),requested=signal("");
  const queue=navigationQueue();
  type Place={id:string;used:number;presented?:boolean;actions?:BoardActions;node?:ViewRef;ready:Promise<void>;mounted:()=>void};
- const seats=Array.from({length:3},()=>signal<Place|undefined>(undefined));
+ const seats=Array.from({length:8},()=>signal<Place|undefined>(undefined));
  let clock=0,alive=true,selecting=0;
  const places=()=>seats.flatMap(seat=>seat()?[seat()!]:[]);
  const find=(id:string|null)=>places().find(place=>place.id===id);
@@ -39,10 +39,11 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  function prepare(id:string){
   const existing=find(id);
   if(existing)return existing;
-  const available=places().filter(place=>place.id!==displayed()&&!place.actions?.protected()).sort((a,b)=>a.used-b.used);
+  const available=places().filter(place=>place.id!==displayed()&&place.id!==entering()&&place.actions?.canSwitch()).sort((a,b)=>a.used-b.used);
   const victims=new Set<Place>();
   let used=places().reduce((sum,place)=>sum+count(place.id),0);
-  while(places().length-victims.size>=3||used+count(id)>16){
+  const incoming=count(id),maximum=Math.max(15,incoming+count(displayed()??""));
+  while(places().length-victims.size>=seats.length||used+incoming>Math.min(16,maximum)){
    const oldest=available.shift();
    if(!oldest)throw Error("view_unavailable");
    victims.add(oldest);used-=count(oldest.id);
@@ -73,46 +74,51 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   const board=front();
   return !board||await board.leave();
  }
+ function present(place:Place){
+  editing.set(false);
+  if(displayed()!==place.id)deliveries.set([]);
+  place.presented=true;place.used=++clock;
+  displayed.set(place.id);entering.set("");requested.set("");
+ }
  function select(workspaceId:string,prepared=false,pure=false){
   const context=current().context;
-  requested.set(workspaceId);
+  const immediate=()=>{
+   const source=front();
+   const place=find(workspaceId);
+   if(place?.presented&&place.actions?.ready()&&validTarget(current(),workspaceId)&&!editing()&&!layers.top()&&source?.canSwitch())present(place);
+   else requested.set(workspaceId);
+  };
   return queue.schedule(pure,async (latest,obsolete)=>{
    selecting++;
    try{
     const valid=()=>alive&&latest()&&current().context===context&&validTarget(current(),workspaceId);
     if(!valid())throw Error("conflict");
-    if(displayed()!==workspaceId&&!prepared&&!await leave())throw Error("cancelled");
+    const source=front();
+    if(displayed()!==workspaceId&&!prepared&&source&&!source.canSwitch()&&!await source.leave())throw Error("cancelled");
+    if(source!==front()&&displayed()!==workspaceId)return;
     if(!valid())return;
     const place=prepare(workspaceId);
-    const show=()=>{
-     if(!valid()||find(workspaceId)!==place)return;
-     editing.set(false);
-     if(displayed()!==workspaceId)deliveries.set([]);
-     place.presented=true;place.used=++clock;displayed.set(workspaceId);entering.set("");
-    };
     const hot=place.presented&&place.actions?.ready();
     if(!hot)entering.set(workspaceId);
-    const confirmation=confirmSelection(snapshots,workspaceId,context,latest);
-    const confirmed=Promise.race([confirmation,obsolete]);
-    if(hot&&displayed()!==workspaceId){
-     await Promise.race([confirmed,new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))]);
-     show();
-    }
-    await confirmed;
+    if(hot&&displayed()!==workspaceId)present(place);
+    await confirmSelection(snapshots,workspaceId,context,latest);
     if(!valid())return;
     if(displayed()!==workspaceId){
      if(!hot)await Promise.race([place.ready,obsolete]);
      if(!valid())return;
      if(!place.actions?.ready())throw Error("view_unavailable");
      if(!hot&&place.node)await Promise.race([place.node.measure(),obsolete]);
-     show();
+     if(valid()&&find(workspaceId)===place)present(place);
     }
     if(valid()&&layers.top()?.key==="workspace-popover")await layers.dismiss("programmatic");
    }catch(error){
     if(alive&&latest()){
-     await snapshots.reload().catch(()=>{});
+     const actual=await snapshots.reload().catch(()=>null);
      if(!latest())return;
-     reconcile();
+     if(!actual||actual.context!==context)throw error;
+     const confirmed=find(current().activeWorkspaceId);
+     if(confirmed?.presented&&confirmed.actions?.ready()&&validTarget(current(),confirmed.id)&&front()?.canSwitch())present(confirmed);
+     else if(!displayed()||!validTarget(current(),displayed()!))reconcile();
      throw error;
     }
    }finally{
@@ -124,7 +130,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
     }
     if(latest())requested.set("");
    }
-  });
+  },immediate);
  }
  async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,baseline=current(),requestId?:string){
   if(!append&&!await leave())throw Error("cancelled");
@@ -221,7 +227,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  effect(()=>{assistant.changes();ready();untracked(()=>void refreshBadge());});
  const closeAssistant=()=>layers.top()?.key==="assistant-drawer"?layers.dismiss("programmatic"):Promise.resolve(!layerOpen("assistant-drawer"));
  function openAssistant(toggle=true){
-  if(!ready()||editing()||!current().activeWorkspaceId)return false;
+  if(!ready()||editing()||!displayed())return false;
   if(layerOpen("assistant-drawer")){if(toggle&&layers.top()?.key==="assistant-drawer")void closeAssistant();return true;}
   if(layers.top())return false;
   leaving=async()=>true;
@@ -233,9 +239,9 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  async function toExisting(moduleKey:string,detail?:{operationKey:string;entityId:string},focus=false,create=false){
   const panels=current().panels.filter(panel=>panel.moduleKey===moduleKey&&panel.viewKey==="main");
-  const existing=panels.find(panel=>panel.workspaceId===current().activeWorkspaceId)??panels[0];
+  const existing=panels.find(panel=>panel.workspaceId===displayed())??panels[0];
   if(!existing&&!create)throw Error("main_view_required");
-  if(existing&&existing.workspaceId!==current().activeWorkspaceId){
+  if(existing&&existing.workspaceId!==displayed()){
    await select(existing.workspaceId);
    if(current().activeWorkspaceId!==existing.workspaceId)throw Error("cancelled");
    if(displayed()!==existing.workspaceId)throw Error("cancelled");
@@ -246,7 +252,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  async function openPanel(){if(await closeAssistant())await toExisting("assistant",undefined,false,true);}
  const navigation:AssistantNavigation={
-  identity:()=>current().context+"/"+(current().activeWorkspaceId??""),
+  identity:()=>current().context+"/"+(displayed()??""),
   appearance:props.appearance,touch:narrow,handoff:()=>deliveries()[0],
   consume:value=>deliveries.set(deliveries().filter(row=>row.serial!==value)),
   async share(item){
@@ -280,7 +286,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return <View ref={node=>origin=node} role="button" focusable accessibilityLabel={row.name} focusVisibleStyle={ring()} class="justify-center"
    style={{height:32,paddingHorizontal:11,borderWidth:1,borderColor:requested()===row.id?theme().accent:selected()?theme().border:"transparent",borderRadius:6,backgroundColor:selected()?theme()["sidebar-selected-bg"]:"transparent",boxShadow:selected()?theme()["card-shadow"]:undefined}}
    hoverStyle={{backgroundColor:selected()?theme()["sidebar-selected-bg"]:theme()["row-hover-bg"]}}
-   onPress={()=>{if(!dragging)run(()=>select(row.id,false,true));}}
+   onPress={()=>{if(!dragging)run(select(row.id,false,true));}}
    onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()},{label:t("rename"),press:()=>begin(row)},{label:t("removeWorkspace"),press:remove}],global(),props.locale,origin)}
    onKeyDown={event=>{if(event.modifiers.alt&&["ArrowUp","ArrowDown"].includes(event.key))run(()=>reorder(index,index+(event.key==="ArrowUp"?-1:1)));}}
    onTouchStart={event=>{start=event.pageY;dragging=false;}}
@@ -338,7 +344,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    const workspaceId=place.id,visible=()=>displayed()===workspaceId;
    const owner:AssistantNavigation={...navigation,identity:()=>current().context+"/"+workspaceId,handoff:()=>visible()?navigation.handoff():undefined};
    const preparing=()=>entering()===workspaceId;
-   return <View ref={node=>place.node=node} class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,display:visible()||preparing()?"flex":"none",opacity:visible()?1:0,pointerEvents:visible()?"auto":"none"}}>
+   return <View ref={node=>place.node=node} class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",opacity:preparing()&&!visible()?0:1,pointerEvents:visible()?"auto":"none"}}>
     <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={place.mounted} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={change}/>
    </View>;
   });

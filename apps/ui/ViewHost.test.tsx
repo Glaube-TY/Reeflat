@@ -1,7 +1,7 @@
 import {createLayerRegistry} from "./layers";
 import {expect,open,test} from "nsh/test";
-import {admitNavigation,navigationQueue} from "./workbench";
-import {summaryPage,invalidatePages,pageKey,pageValue,editorProtection,deliverTo,connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,type Surface} from "./view-host";
+import {admitNavigation,navigationQueue,sessionProjection,clearProjections} from "./workbench";
+import {pendingChanges,controlMonitor,surfaceIds,checkControls,summaryPage,invalidatePages,pageKey,pageValue,editorProtection,deliverTo,connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,type Surface} from "./view-host";
 import {hasView} from "./PluginView";
 import {summaryList} from "./shared-controls";
 import {light,dark} from "./kestrel";
@@ -9,6 +9,44 @@ import {storeLauncherIcon} from "./view-resources";
 import {DialogSession} from "./dialog-session";
 
 const mounted:Surface={moduleKey:"tasks",viewKey:"main",mount:"mobilePrimary",surfaceId:"a",sessionId:"s",generation:1,contentRevision:1,readOnly:false,trustedBuiltin:true};
+
+test("工作区几何按身份同步命中，清理后拒绝迟到的回填",()=>{
+ const slot=sessionProjection<number>("layout","workspace/panel");
+ slot.save(12);
+ expect(sessionProjection<number>("layout","workspace/panel").peek()).toBe(12);
+ expect(sessionProjection<number>("layout","other/panel").peek()).toBe(undefined);
+ clearProjections();slot.save(15);
+ expect(sessionProjection<number>("layout","workspace/panel").peek()).toBe(undefined);
+});
+
+test("同步离开需要所有保护器明确放行，异步保护不得跳过",async()=>{
+ const source={...mounted,viewScope:"local"};
+ const panel=connectView(source,"zh",0,async()=>source,()=>{});
+ expect(panel.canSwitch()).toBe(true);
+ let permitted=false;
+ panel.bind(async()=>{},async()=>permitted);
+ expect(panel.canSwitch()).toBe(false);
+ panel.bind(async()=>{},async()=>permitted,undefined,()=>permitted);
+ permitted=true;
+ const remove=panel.protect(async()=>false);
+ expect(panel.canSwitch()).toBe(false);
+ expect(await panel.leave()).toBe(false);
+ remove();expect(panel.canSwitch()).toBe(true);
+ panel.composition(true);expect(panel.canSwitch()).toBe(false);
+ panel.close();expect(panel.canSwitch()).toBe(false);
+});
+
+test("首屏同步读取隔离查询和内容代次，旧回包无法复活",()=>{
+ const source={...mounted,viewScope:"one",accessGeneration:1};
+ const panel=connectView(source,"zh",0,async()=>source,()=>{});
+ const query=panel.projection<{items:string[]}>("list","week");
+ query.save({items:["one"]});
+ expect(query.peek()?.items).toEqual(["one"]);
+ expect(panel.projection("list","month").peek()).toBe(undefined);
+ invalidatePages("tasks");query.save({items:["obsolete"]});
+ expect(panel.projection("list","week").peek()).toBe(undefined);
+ panel.close();
+});
 
 test("最后一次纯选择生效，返回原目标保留，深链各执行一次",async()=>{
  const queue=navigationQueue(),calls:string[]=[];
@@ -33,6 +71,21 @@ test("只重投未入队的导航请求，不重放业务写入和未知结果",
   await admitNavigation(operation,()=>{attempts++;return Promise.reject(reason);}).catch(error=>expect(error).toBe(reason));
   expect(attempts).toBe(operation==="platform.views.close"?4:1);
  }
+});
+
+test("热目标同栈显示，异步确认只提交最新选择，副作用是屏障",async()=>{
+ const queue=navigationQueue(),shown:string[]=[],confirmed:string[]=[];
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>release=resolve);
+ const select=(id:string)=>queue.schedule(true,async current=>{await gate;if(current())confirmed.push(id);},()=>shown.push(id));
+ const pending=[select("B"),select("C"),select("A")];
+ expect(shown).toEqual(["B","C","A"]);
+ release();await Promise.all(pending);
+ expect(confirmed).toEqual(["A"]);
+ const write=queue.schedule(false,async()=>{await gate;confirmed.push("write");});
+ const final=select("D");
+ expect(shown).toEqual(["B","C","A"]);
+ await Promise.all([write,final]);expect(confirmed).toEqual(["A","write","D"]);
 });
 
 test("新选择不等待旧回执，确认任务仍按序执行",async()=>{
@@ -106,6 +159,48 @@ test("站点图标不可用时复用回退状态，失效后重新读取",async(
  expect(calls).toBe(2);next.close();invalidatePages();
 });
 
+test("按域分发、合并序号和隐藏积压，撤权控制不随内容挂起",async()=>{
+ const calls:string[]=[],received:number[]=[],other:string[]=[];
+ const old=globalThis.requestAnimationFrame;
+ let paint!:(time:number)=>void;
+ globalThis.requestAnimationFrame=callback=>{paint=callback;return 1;};
+ const create=(moduleKey:string)=>{
+  const surface={...mounted,surfaceId:moduleKey,moduleKey,accessGeneration:2};
+  return registerViewSession(surface,"zh",0,async()=>surface,()=>{},async<T,>()=>{calls.push(moduleKey);return surface as T;});
+ };
+ const task=create("tasks"),note=create("notes");
+ try{
+  await new Promise(resolve=>setTimeout(resolve,1));
+  calls.length=0;
+  task.onDomainChange(changes=>received.push(...changes.map(row=>row.revision*10+row.serverSeq)),"task");
+  note.onDomainChange(()=>other.push("wrong"));
+  const monitor=controlMonitor(),first=monitor();
+  expect(first.ids).toEqual(["tasks","notes"]);
+  first.accept("a",first.ids.map(surfaceId=>({surfaceId,navigating:false,dialog:false})),2);
+  const idle=monitor();
+  expect(idle.ids).toEqual([]);
+  expect(idle.accept("a",[],2)).toBe(false);
+  expect(monitor().accept("b",[],2)).toBe(true);
+  expect(monitor().ids).toEqual(first.ids);
+  task.visible(false);
+  const event={domain:"tasks",type:"task",entityId:"x",revision:2,serverSeq:7,origin:"sync"};
+  await pollViews([event]);
+  await pollViews([{...event,revision:3,serverSeq:0,origin:"local"}]);
+  expect(calls).toEqual([]);expect(received).toEqual([]);
+  task.visible(true);expect(received).toEqual([]);
+  paint(16);expect(received).toEqual([]);paint(32);
+  expect(received).toEqual([37]);expect(calls).toEqual(["tasks"]);
+  expect(other).toEqual([]);
+  note.visible(false);
+  checkControls(surfaceIds(),[{surfaceId:"tasks",dialog:false,navigating:false}],2);
+  expect(calls).toEqual(["tasks","notes"]);
+  const buffer=pendingChanges();
+  for(let index=0;index<100;index++)buffer.add({...event,entityId:String(index),revision:index});
+  expect(buffer.drain()).toEqual([{...event,revision:99,type:"",entityId:""}]);
+ }finally{task.close();note.close();globalThis.requestAnimationFrame=old;}
+ expect(surfaceIds()).toEqual([]);
+});
+
 test("隐藏面板合并变更，重新显示后核对最新版本",async()=>{
  let revision=1;
  const updates:number[]=[],events:string[][]=[];
@@ -113,7 +208,7 @@ test("隐藏面板合并变更，重新显示后核对最新版本",async()=>{
  panel.watchSources(domains=>events.push([...domains]));
  panel.visible(false);
  for(revision=2;revision<=3;revision++){
-  panel.changed(new Set(["tasks"]),false);
+  panel.changed([{domain:"tasks",type:"task",entityId:"x",revision,serverSeq:0,origin:"local"}],false);
   await panel.refresh();
  }
  expect(updates).toEqual([]);expect(events).toEqual([]);
@@ -123,7 +218,7 @@ test("隐藏面板合并变更，重新显示后核对最新版本",async()=>{
   globalThis.requestAnimationFrame=callback=>{paint=callback;return 1;};
   panel.visible(true);
   expect(updates).toEqual([]);
-  paint(16);
+  paint(16);expect(updates).toEqual([]);paint(32);
   expect(updates).toEqual([3]);expect(events).toEqual([["tasks"]]);
  }finally{globalThis.requestAnimationFrame=original;panel.close();}
 });

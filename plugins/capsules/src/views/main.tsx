@@ -35,6 +35,7 @@ export function CapsulesView(p:ViewProps){
  const matches=()=>rows()?.filter(row=>[row.preview,row.source,source(row.source),domain(row.sourceUrl),row.sourceTitle].some(s=>s?.toLowerCase().includes(query().trim().toLowerCase())));
  let sequence=0,request=0,origin="",filter:ViewRef,timer:ReturnType<typeof setTimeout>;
  const message=(text:string,failure=false)=>{clearTimeout(timer);failed.set(failure);notice.set(text);timer=setTimeout(()=>notice.set(""),3000);};
+ const archivePage=(archived:boolean)=>p.session.projection<Awaited<ReturnType<typeof client.list>>>("capsules",String(archived));
  const enqueue=revalidation(),cold=coldIndicator(()=>!rows()&&!error());
  function load(more=false){
   const mode=archived();
@@ -42,6 +43,7 @@ export function CapsulesView(p:ViewProps){
  }
  async function fetchPage(more:boolean){
   if(!ctx.active||more&&(paging()||!page()?.nextCursor))return;
+  const mirror=archivePage(archived());
   const ticket=++sequence,prior=more?page():undefined;
   error.set("");paging.set(more);
   try{
@@ -51,7 +53,10 @@ export function CapsulesView(p:ViewProps){
     result.items.push(...next.items);result.nextCursor=next.nextCursor;
     if(!next.items.length)break;
    }
-   if(sequence===ticket)page.set({...result,items:[...prior?.items??[],...result.items]});
+   if(sequence===ticket){
+    const next={...result,items:[...prior?.items??[],...result.items]};
+    page.set(next);mirror.save(next);
+   }
   }catch(cause){
    if(sequence!==ticket)return;
    if(more&&(cause as {code:string}).code==="conflict"){void load();return;}
@@ -65,7 +70,7 @@ export function CapsulesView(p:ViewProps){
  function selection(enable=false){selecting.set(enable);marked.set([]);}
  function tab(index:number){
   if(review()||!!index===archived())return;
-  request++;reading.set(false);selection();detail.set(undefined);page.set(undefined);archived.set(!!index);
+  request++;reading.set(false);selection();detail.set(undefined);page.set(archivePage(!!index).peek());archived.set(!!index);
  }
  async function inspect(id:string){
   const ticket=++request;
@@ -102,7 +107,7 @@ export function CapsulesView(p:ViewProps){
   await clientSource(entityId);
   if(!await inspect(entityId))throw Error("not_found");
   origin=entityId;review.set(undefined);
- },leave,back);
+ },leave,back,()=>!quick.dirty()&&!review());
  async function clientSource(id:string){
   try{await p.session.operation("open-source-capsule",{id});}
   catch(cause){error.set(t("unableToReadTheOriginalMaterial"));throw cause;}
