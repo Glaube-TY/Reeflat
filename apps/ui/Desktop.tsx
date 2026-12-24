@@ -5,7 +5,7 @@ import {translate} from "./language";
 import {Board,type BoardActions} from "./Canvas";
 import {Titlebar,type HostSeed} from "./Startup";
 import {openSettings} from "./SettingsWindow";
-import {WorkspaceRecoveryPanel,type WorkspaceRecovery} from "./WorkspaceRecovery";
+import {RecoveryBadge,watchRecovery,type WorkspaceRecovery} from "./WorkspaceRecovery";
 import type {SettingsScope} from "./SettingsControls";
 import {SidebarSeparator} from "./SharedControls";
 import {Button,confirmAction,contextMenu,ring,run} from "./ShellControls";
@@ -15,14 +15,14 @@ import {AssistantChat} from "../../plugins/assistant/src/AssistantChat";
 import type {Confirmation,Reference} from "../../plugins/assistant/src/types";
 import {badgeColors,type NoticeRoute} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
-import {allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
+import {workbenchReceiver,type Receiver,serialize,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
-export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
+export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
- const current=signal(props.initial),editing=signal(host.params.action==="edit"),fullscreen=signal(false);
- const width=signal(192),draft=signal<Workspace|null>(null),name=signal(""),drop=signal(-1);
+ const snapshots=props.snapshots??workbenchReceiver(props.initial),current=snapshots.current,editing=signal(host.params.action==="edit"),fullscreen=signal(false);
+ const width=signal(192),draft=signal<(Workspace&{targetId?:string;requestId?:string;baseline:Workbench})|null>(null),name=signal(""),drop=signal(-1);
  const narrow=computed(()=>windowSize().width<=600),hidden=computed(()=>narrow()||!current().preferences.workspaceSidebarVisible);
  const sidebarWidth=computed(()=>Math.min(Math.max(120,width()),480,Math.floor(windowSize().width*.55)));
  const top=()=>props.seed.desktop&&!fullscreen()?34:0;
@@ -39,40 +39,68 @@ export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:
   if(board&&!await board.leave())return;
   const preferences=current().preferences;
   await transact(current(),"preferences",{preferences:{...preferences,id:preferences.id??await allocate(),workspaceSidebarVisible:!preferences.workspaceSidebarVisible}},await allocate(),props.recovery);
-  current.set(await readWorkbench());
+  await snapshots.reload();
   if(layers.top()?.key==="workspace-popover")await layers.dismiss("programmatic");
  }
- async function select(workspaceId:string){
-  const {context,selectionState,activeWorkspaceId}=current();
-  if(workspaceId!==activeWorkspaceId){
-   if(board&&!await board.leave())return;
-   await invoke("platform.workspaces.select",{workspaceId,selectionState,context});
-   editing.set(false);deliveries.set([]);current.set(await readWorkbench());
+ async function select(workspaceId:string,prepared=false){
+  if(workspaceId!==current().activeWorkspaceId){
+   if(!prepared&&board&&!await board.leave())throw Error("cancelled");
+   const {context}=current();
+   await serialize(context,async()=>{
+    const latest=await readWorkbench();
+    if(context!==latest.context||!latest.workspaces.some(row=>row.id===workspaceId&&!row.conflicted))throw Error("conflict");
+    await invoke("platform.workspaces.select",{workspaceId,selectionState:latest.selectionState,context});
+    editing.set(false);deliveries.set([]);await snapshots.reload();
+   });
   }
   if(layers.top()?.key==="workspace-popover")await layers.dismiss("programmatic");
  }
- async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>){
-  if(!append&&board&&!await board.leave())return;
-  await transact(current(),"change",fields,await allocate(),props.recovery);
-  try{await after?.();}finally{
-   const next=await readWorkbench();
+ async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,baseline=current(),requestId?:string){
+  if(!append&&board&&!await board.leave())throw Error("cancelled");
+  await transact(baseline,"change",fields,requestId??await allocate(),props.recovery);
+  try{
+   await after?.();
+   const ticket=snapshots.begin(),next=await readWorkbench();
+   if(next.context!==baseline.context)throw Error("workspace_changed");
    const member=next.panels.find(panel=>panel.panelId===("panelId" in fields?fields.panelId:""));
-   if(append&&member&&next.activeWorkspaceId===current().activeWorkspaceId){
+   if(append&&member&&next.activeWorkspaceId===current().activeWorkspaceId&&JSON.stringify(next.panels.filter(panel=>panel!==member))===JSON.stringify(current().panels)){
     Object.assign(current(),next);await append(member);
-   }else current.set(next);
+   }else snapshots.accept(next,ticket);
+  }catch{
+   await snapshots.reload().catch(()=>{});
+   throw Error("saved_refresh_failed");
   }
+ }
+ let submitting=false;
+ if(props.recovery){
+  props.recovery.resolved=id=>{if(draft()?.requestId===id)draft.set(null);};
+  watchRecovery({current,recovery:props.recovery,locale:()=>props.locale,mobile:false,reload:async()=>{await snapshots.reload();}});
  }
  function begin(workspace?:Workspace){
-  composing=false;workspaceNameFocused=false;name.set(workspace?.name??"");draft.set(workspace??{id:"",name:""});
+  if(submitting||draft())return;
+  composing=false;workspaceNameFocused=false;name.set(workspace?.name??"");
+  draft.set({id:workspace?.id??"",name:workspace?.name??"",baseline:current()});
  }
  async function submit(){
-  const row=draft();if(!row||composing)return;
-  const next=name().trim();draft.set(null);
-  if(!next||next===row.name)return;
-  const workspaceId=row.id||await allocate();
-  try{await change({action:row.id?"rename":"create",workspaceId,name:next});}
-  catch(reason){if(!draft()){name.set(next);draft.set(row);}throw reason;}
-  if(!row.id)await select(workspaceId);
+  const row=draft();
+  if(!row||composing||submitting)return;
+  const raw=name(),next=raw.trim();
+  if(!next||next===row.name){draft.set(null);return;}
+  submitting=true;
+  try{
+   row.targetId??=row.id||await allocate();
+   row.requestId??=await allocate();
+   if(row!==draft()||name()!==raw||composing)return;
+   await change({action:row.id?"rename":"create",workspaceId:row.targetId,name:next},undefined,undefined,row.baseline,row.requestId);
+   draft.set(null);
+   if(!row.id)try{await select(row.targetId,true);}catch{throw Error("created_not_selected");}
+  }catch(reason){
+   if(reason instanceof Error&&reason.message==="saved_refresh_failed")draft.set(null);
+   if(props.recovery?.entries(current()).some(item=>item.requestId===row.requestId)){
+    draft.set(null);return;
+   }
+   throw reason;
+  }finally{submitting=false;}
  }
  function reorder(index:number,to:number){
   const order=rows().map(row=>row.id);
@@ -83,15 +111,14 @@ export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:
  function settings(initial="general"){
   openSettings({seed:props.seed,locale:()=>props.locale,appearance:props.appearance,current,change,recovery:props.recovery,
    reload:async()=>{
-    const next=await readWorkbench();
-    if(JSON.stringify(next)!==JSON.stringify(current()))current.set(next);
+    await snapshots.reload();
     saved=await invoke<Sidebar>("platform.ui.sidebars.read");
    },
    preferences:async patch=>{
     const previous=current().preferences;
     const preferences={...previous,id:previous.id??await allocate(),...patch};
     await transact(current(),"preferences",{preferences},await allocate(),props.recovery);
-    current.set(await readWorkbench());
+    await snapshots.reload();
    }
   },top(),()=>settingsButton?.focus(),initial);
  }
@@ -167,8 +194,8 @@ export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:
   if(workspace&&!composing&&!workspaceNameFocused&&!props.recovery?.blocked(current(),"change",{workspaceId:workspace.id}))run(submit);
  }
  function editor(){
-  return <View style={{height:32,borderRadius:6,borderWidth:1,borderColor:theme()["input-focus-border"],backgroundColor:theme()["input-bg"],paddingHorizontal:8}} onKeyDown={event=>{if(event.key==="Escape"&&!composing&&!event.isComposing)draft.set(null);}}>
-   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={t("workspaceName")} value={name()} maxLength={1024} onChange={event=>name.set(event.value)}
+  return <View style={{height:32,borderRadius:6,borderWidth:1,borderColor:theme()["input-focus-border"],backgroundColor:theme()["input-bg"],paddingHorizontal:8}} onKeyDown={event=>{if(event.key==="Escape"&&!submitting&&!composing&&!event.isComposing)draft.set(null);}}>
+   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={t("workspaceName")} value={name()} maxLength={1024} onChange={event=>{if(!submitting)name.set(event.value);}}
     onCompositionChange={event=>{composing=event.composing;if(!composing&&!workspaceNameFocused){const workspace=draft();requestAnimationFrame(()=>{if(draft()===workspace)finishBlurredName();});}}}
     onSubmit={()=>run(submit)} onFocus={()=>workspaceNameFocused=true} onBlur={()=>{workspaceNameFocused=false;finishBlurredName();}} style={{height:30,fontSize:14,color:theme().text}}/>
   </View>;
@@ -204,7 +231,7 @@ export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:
     </View>
    </Scroll>
    <View class="flex-row items-center" style={{paddingTop:8,gap:4,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
-    <Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={()=>settings()}/>
+    <View><Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={()=>settings()}/><RecoveryBadge recovery={props.recovery} current={current}/></View>
     <View>
      <Button variant="icon" label={t("notifications")} icon="reeflat-bell" bind={node=>bell=node} press={()=>notices()}/>
      {props.unread>0&&<View testID="unread-badge" class="absolute items-center" style={{top:-5,right:props.unread>9?-7:-5,paddingHorizontal:6,height:19,borderRadius:6,borderWidth:1,borderColor:theme()["tag-border"],backgroundColor:badgeColors(theme()).backgroundColor,pointerEvents:"none"}}><Text style={{fontSize:11.2,color:badgeColors(theme()).color}}>{props.unread>9?"9+":props.unread}</Text></View>}
@@ -218,8 +245,8 @@ export function Desktop(props:{recovery?:WorkspaceRecovery;registerNotice:(open:
  const popup=()=>{if(!layers.top())presentLayer({key:"workspace-popover",kind:"popover",placement:"sidebar",titlebar:top(),content:()=>sidebar(true)});};
  return <View class="flex-1" style={{backgroundColor:theme().canvas}}>
   {props.seed.desktop&&<Titlebar name={props.seed.spaceName||"Reeflat"} locale={props.locale} assistant={ready()?()=>openAssistant():undefined} assistantBadge={badge()} assistantBind={node=>assistantButton=node} fullscreen={fullscreen.set}/>}
-  <WorkspaceRecoveryPanel recovery={props.recovery} current={current} locale={()=>props.locale} adopted={current.set}/>
-  <View class="flex-1 flex-row">
+
+  <View testID="workspace-frame" class="flex-1 flex-row">
    {!hidden()&&sidebar(false)}
    {current().activeWorkspaceId?<Board assistant={navigation} attach={actions=>board=actions} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={editing()} setEdit={editing.set} change={change}/>:<View class="flex-1 items-center justify-center"><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
    {hidden()?<View class="absolute" style={{width:8,top:0,bottom:0,left:0}} onPress={popup} onMouseEnter={popup}/>:

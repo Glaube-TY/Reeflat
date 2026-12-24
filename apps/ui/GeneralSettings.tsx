@@ -2,7 +2,7 @@ import {View,signal,effect,lifecycle} from "nsh";
 import {Button,confirmAction} from "./ShellControls";
 import {Group,Warning,localTime,Label,Row,Segments,SettingSelect,Toggle,dialog,closeDialog,guarded,message,native,type Page} from "./SettingsControls";
 import {invoke} from "./workbench";
-import {WorkspaceRecoveryPanel} from "./WorkspaceRecovery";
+import {RecoveryEntry} from "./WorkspaceRecovery";
 
 interface WindowPreferences {minimizeToTray:boolean;startupBehavior:string;state:string;login:{supported:boolean}}
 const zoomLevels=[80,90,100,110,125,150];
@@ -53,7 +53,7 @@ export function General(props:Page){
  const manage=()=>dialog(scope,"manage-panels",t("workbench.manageWorkspacePanels"),560,()=> <>{panels().map(panel=>
   <Row inset title={panel.moduleKey+" · "+panel.viewKey}><Button variant="text" label={t("settings.remove")} press={()=>confirmAction(scope.locale(),t("workbench.removePanel")+" · "+panel.moduleKey,t("settings.remove"),()=>scope.change({action:"removePanel",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/></Row>)}</>);
  return <>
- <WorkspaceRecoveryPanel preferences recovery={scope.recovery} current={scope.current} locale={scope.locale} adopted={()=>void scope.reload()}/>
+ <RecoveryEntry scope={scope}/>
  <Group title={t("workbench.appearanceAndLanguage")}>
   <SettingSelect first locale={scope.locale()} title={t("workbench.language")} options={[t("settings.languageFollowSystem"),"简体中文","English"]} selected={["system","zh","en"].indexOf(appearance.preference())} change={index=>appearance.writeLanguage((["system","zh","en"] as const)[index])}/>
   {scope.seed.mobile?<SettingSelect locale={scope.locale()} title={t("workbench.appearance")} options={[t("settings.languageFollowSystem"),t("workbench.light"),t("workbench.dark")]} selected={["system","light","dark"].indexOf(appearance.mode())} change={index=>appearance.writeMode((["system","light","dark"] as const)[index])}/>:<Row title={t("workbench.appearance")}><Segments options={[t("settings.languageFollowSystem"),t("workbench.light"),t("workbench.dark")]} selected={["system","light","dark"].indexOf(appearance.mode())} change={index=>appearance.writeMode((["system","light","dark"] as const)[index])}/></Row>}

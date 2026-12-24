@@ -20,7 +20,7 @@ impl Projection {
             save_graph(db, &key, &json!({"Writer":writer,"Readers":self.heads}))?;
         }
         if !self.skip {
-            materialize(db, base, unit, true)?;
+            materialize(db, base, unit, true, false)?;
         }
         Ok(if self.conflict {
             "conflict"

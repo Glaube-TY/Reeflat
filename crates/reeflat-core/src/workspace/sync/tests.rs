@@ -1391,7 +1391,7 @@ fn parallel_windows() -> Result<()> {
 }
 
 #[test]
-fn workbench_replication() -> Result<()> {
+fn rename_echo_then_create() -> Result<()> {
     use crate::workspace::catalog::{Host, Options, builtin_packages};
     let _fixtures = crate::workspace::tests::SERVICE_FIXTURES
         .each_ref()
@@ -1566,19 +1566,30 @@ fn workbench_replication() -> Result<()> {
     )]);
     let mut preferences = result["preferences"].clone();
     preferences["globalThemeKey"] = json!("reeflat-default");
-    let mut cursor = serde_json::from_value(page["latestSeq"].clone())?;
+    let mut before_echo = None;
+    let mut cursor: Sequence = serde_json::from_value(page["latestSeq"].clone())?;
     for (operation, mut input) in [
         ("preferences", json!({"preferences":preferences})),
         (
             "change",
             json!({"action":"rename","workspaceId":workspace,"name":"revised"}),
         ),
+        (
+            "change",
+            json!({"action":"create","workspaceId":id()?,"name":"Reading"}),
+        ),
+        (
+            "change",
+            json!({"action":"removePanel","workspaceId":workspace,"panelId":panel}),
+        ),
         ("change", json!({"action":"remove","workspaceId":workspace})),
     ] {
         input["requestId"] = json!(id()?);
         input["context"] = json!(second_host.context());
         if operation == "change" {
-            input["state"] = b.read_workbench()?["state"].clone();
+            input["state"] = before_echo
+                .take()
+                .unwrap_or(b.read_workbench()?["state"].clone());
         }
         let packet = json!({"format":1,"id":"return","operationId":format!("platform.workspaces.{operation}"),"input":input});
         let response = json!(
@@ -1589,11 +1600,61 @@ fn workbench_replication() -> Result<()> {
         assert_eq!(response["ok"], true, "{response}");
         let batches = b.pending_batches(&epoch)?;
         assert_eq!(batches.len(), 1);
+        let baseline = b.read_workbench()?["state"].clone();
+        let remote = a.read_workbench()?["state"].clone();
         let reply = hub.push(text(&second, "lease"), &[&batches[0]], now() * 1000)?;
         b.acknowledge(&epoch, &reply[0])?;
+        assert_eq!(baseline, b.read_workbench()?["state"]);
         let page = hub.pull(text(&second, "lease"), cursor, 16, at)?;
         b.apply_page(&epoch, &page, &authors)?;
         cursor = serde_json::from_value(page["latestSeq"].clone())?;
+        if operation == "change" {
+            assert_ne!(remote, a.read_workbench()?["state"]);
+            assert_eq!(baseline, b.read_workbench()?["state"]);
+            assert_eq!(b.watermark(&epoch)?.2, cursor.0);
+            if input["action"] == "rename" {
+                before_echo = Some(baseline);
+                let stores = b.inner.lock().unwrap();
+                let tx = stores.db[1].unchecked_transaction()?;
+                let state = || crate::workspace::preferences::workbench_state(&stores.g, &tx);
+                let batch: Batch = serde_json::from_slice(&batches[0])?;
+                let mut concurrent = batch.units[0].clone();
+                concurrent.transaction.id = id()?;
+                concurrent.transaction.request_id = id()?;
+                concurrent.transaction.writer_id = g.device_id.clone();
+                concurrent.changes[0].fields.get_mut("name").unwrap().value = json!("another name");
+                let before = state()?;
+                let (_, reply) =
+                    engine::project_unit(&tx, &stores.path, &concurrent, None).expect("concurrent");
+                assert_eq!(reply["state"], "conflict");
+                let conflicted = state()?;
+                assert_ne!(before, conflicted);
+                let mut resolve = batch.units[0].clone();
+                let head = resolve.transaction.id.clone();
+                resolve.transaction.id = id()?;
+                resolve.transaction.request_id = id()?;
+                for dep in &mut resolve.transaction.dependencies {
+                    if dep.write {
+                        dep.head = head.clone();
+                        dep.readers = vec![concurrent.transaction.id.clone()];
+                    }
+                }
+                resolve.changes[0].base_revision = Some(serde_json::from_value(
+                    reply["entities"][0]["revision"].clone(),
+                )?);
+                let (_, reply) =
+                    engine::project_unit(&tx, &stores.path, &resolve, None).expect("resolve");
+                assert_eq!(reply["state"], "accepted");
+                let conflicts: Vec<u8> = tx.query_row(
+                    "SELECT conflicts FROM sync_entity_clock WHERE entity_id=?",
+                    [&workspace],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(serde_json::from_slice::<Value>(&conflicts)?, json!([]));
+                assert_ne!(conflicted, state()?);
+                tx.rollback()?;
+            }
+        }
         let received = a.read_workbench()?;
         assert_eq!(received["preferences"]["globalThemeKey"], "reeflat-default");
         assert_eq!(received["preferences"]["revision"], 2);

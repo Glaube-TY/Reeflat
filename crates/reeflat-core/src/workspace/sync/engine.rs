@@ -221,7 +221,7 @@ struct Entry {
     units: Vec<Committed>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-struct Committed {
+pub(super) struct Committed {
     original: Unit,
     kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -370,7 +370,7 @@ fn store_entity(db: &Connection, v: &Value) -> Result<()> {
     )?;
     Ok(())
 }
-fn project_unit(
+pub(super) fn project_unit(
     db: &Connection,
     path: &Path,
     unit: &Unit,
@@ -378,6 +378,12 @@ fn project_unit(
 ) -> Result<(Committed, Value)> {
     let mobile = managed::mobile::candidate(db, path, unit)?;
     let mut conflict = validate_dependencies(db, unit)?;
+    let mut local_echo = unit.changes.iter().any(|change| {
+        change.domain == "platform"
+            && matches!(change.kind.as_str(), "workspace" | "workspace-panel")
+    }) && db
+        .prepare("SELECT 1 FROM store_generation WHERE device_id=? AND role='state'")?
+        .exists([&unit.transaction.writer_id])?;
     if let Some(choice) = &unit.file_resolution {
         require(!conflict, CONFLICT)?;
         managed::verify_choice(db, choice, unit)?;
@@ -387,6 +393,7 @@ fn project_unit(
     let mut versions = vec![];
     for c in &unit.changes {
         let mut v = read_entity(db, &c.domain, &c.kind, &c.entity_id)?;
+        local_echo &= v["conflicts"] == json!([]);
         let prior: Sequence = serde_json::from_value(v["revision"].clone())?;
         let divergent = if let Some(projection) = &mobile {
             projection.conflict && c.kind == "managed-file"
@@ -473,7 +480,7 @@ fn project_unit(
     let state = if let Some(projection) = mobile {
         projection.apply(db, path, unit)?
     } else {
-        managed::materialize(db, path, unit, false)?;
+        managed::materialize(db, path, unit, false, local_echo && ids.is_empty())?;
         if ids.is_empty() {
             "accepted"
         } else {

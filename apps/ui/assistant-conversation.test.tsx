@@ -143,7 +143,7 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
   command:(packet:unknown)=>{
    const {id,operationId:name,input}=JSON.parse(String(packet));calls.push({name,input});
    const base:Record<string,unknown>={
-    "system.status":{},"platform.workspaces.read":workbench,"platform.plugins.list":{items:[{key:"assistant",name:{zh:"助理",en:"Assistant"},installed:true,bundled:true,enabled:true,trustedBuiltin:true,registered:true,available:true,views:[{key:"main",title:{zh:"助理",en:"Assistant"},hosts:["desktopCanvas"],available:true}]}]},
+    "system.status":{},"platform.workspaces.pending":[],"platform.workspaces.read":workbench,"platform.plugins.list":{items:[{key:"assistant",name:{zh:"助理",en:"Assistant"},installed:true,bundled:true,enabled:true,trustedBuiltin:true,registered:true,available:true,views:[{key:"main",title:{zh:"助理",en:"Assistant"},hosts:["desktopCanvas"],available:true}]}]},
     "platform.safety.read":{},"platform.ui.sidebars.read":{widths:{}},"platform.notifications.list":{items:[],unreadCount:0},
     "platform.agent.settings.read":{enabled,state:1,context:"ctx",selection:{providerId:"model",modelId:"synthetic"},plugins:[]},
     "platform.agent.models.list":[{id:"model",name:"Synthetic",modelId:"synthetic",models:[{id:"synthetic"}]}],

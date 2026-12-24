@@ -10,7 +10,12 @@ export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
 export const ring=()=>({outlineWidth:1,outlineOffset:-1,outlineColor:theme().accent});
 export function run(action:Action){
- Promise.resolve().then(action).catch(reason=>feedback.show(reason instanceof Error?reason.message:"operation_failed",{tone:"error",duration:5000}));
+ Promise.resolve().then(action).catch(reason=>{
+  const code=reason instanceof Error?reason.message:"operation_failed";
+  if(code==="cancelled")return;
+  const safe=["view_unavailable","plugin_outcome_unknown","unknown","main_view_required","created_not_selected","saved_refresh_failed","conflict","protected_input"].includes(code)?code:"operation_failed";
+  feedback.show(safe,{tone:"error",key:"action-"+safe,duration:5000});
+ });
 }
 export function Icon(props:{name:string;size?:number;color?:string;builtin?:boolean}){
  const source=()=>props.builtin?icons:semanticIcons();

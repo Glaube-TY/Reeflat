@@ -319,8 +319,15 @@ test("600 宽度使用横向设置导航",async()=>{
 test("已挂载的设置在异步恢复后显示原待确认偏好",async()=>{
  const {app,writes}=await settingsApp(1280,"",true);
  try{
+  await app.waitFor("text:工作区更改 · 1");
+  expect(app.shows("text:原更改仍未确认，输入已保留。")).toBe(false);
+  await app.press("id:feedback-action");
   await app.waitFor("text:原更改仍未确认，输入已保留。");
-  expect(app.shows("id:使用已保存工作区状态")).toBe(false);
+  expect(app.shows("id:采用已保存状态")).toBe(false);
+  expect(app.shows("id:放弃输入")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitUntil(()=>!app.shows("id:workspace-review"));
+  expect(app.shows("id:settings-tab-general")).toBe(true);
   expect(writes).toHaveLength(0);
  }finally{app.dispose();}
 });

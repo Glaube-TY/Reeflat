@@ -1,15 +1,15 @@
-import {host} from "nsh";
+import {host,signal} from "nsh";
 import {OperationError} from "../../packages/contracts/src/index";
 import type {Geometry,PanelLayout} from "./layout";
 
 export type Locale="zh"|"en";
 export type Names=Record<Locale,string>;
-export interface Member {workspaceId:string;panelId:string;moduleKey:string;viewKey:string}
+export interface Member {conflicted?:boolean;workspaceId:string;panelId:string;moduleKey:string;viewKey:string}
 export interface Selection {activeWorkspaceId:string|null;selectionState:string}
 export interface Preferences {id:string|null;revision:number;globalThemeKey:string;workspaceSidebarVisible:boolean;panelHeadersVisible:boolean}
 export interface Workbench extends Selection {
  context:string;state:string;preferences:Preferences;
- workspaces:{id:string;name:string}[];panels:Member[];
+ preferencesConflicted?:boolean;workspaces:{id:string;name:string;conflicted?:boolean}[];panels:Member[];
 }
 export type SearchSourceInfo={key:string;state:string;fields:string[];enabled:boolean;defaultEnabled:boolean};
 export interface Declaration {role?:string;targetViewKey?:string;bento?:{defaultSize?:"W"|"S";sizes:string[];options?:{key:string;maxLength?:number;label?:Names}[];primaryViewKey?:string};key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
@@ -65,12 +65,80 @@ export function permits(plugin:Plugin,view:Declaration,panels:Member[]){
  return (plugin.maxInstances==null||local.length<plugin.maxInstances)&&(view.maxInstances==null||local.filter(p=>p.viewKey===view.key).length<view.maxInstances);
 }
 export type WorkbenchRecovery={
+ protect?:(current:Workbench,operation:"change"|"preferences",requestId:string,input:object)=>void;
  before:(current:Workbench,operation:"change"|"preferences",input:object)=>Promise<void>;
  refresh:(current:Workbench)=>Promise<void>;
 };
-export async function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery){
- await recovery?.before(current,operation,payload);
- const fields=operation==="change"?{state:current.state,...payload}:payload;
+export function workbenchReceiver(initial:Workbench){
+ const visible=signal(initial);
+ let serial=0,backgroundSerial=0;
+ function accept(next:Workbench,ticket:number,background=false){
+  const prior=visible();
+  if(ticket!==serial||next.context!==prior.context||next.preferences.revision<prior.preferences.revision)return false;
+  const shape=({state,selectionState,...view}:Workbench)=>JSON.stringify(view);
+  if(shape(next)===shape(prior)){
+   prior.state=next.state;
+   prior.selectionState=next.selectionState;
+  }else if(!background)visible.set(next);
+  else return false;
+  return true;
+ }
+ async function reload(background=false){
+  const ticket=background?serial:++serial,round=++backgroundSerial,next=await readWorkbench();
+  if(!background||round===backgroundSerial){
+   accept(next,ticket,background);
+   if(background&&ticket===serial&&next.context===visible().context)return next;
+  }
+  return visible();
+ }
+ return {current:visible,begin:()=>++serial,accept,reload};
+}
+export type Receiver=ReturnType<typeof workbenchReceiver>;
+
+const commits=new Map<string,Promise<void>>();
+export function serialize<T>(context:string,execute:()=>Promise<T>){
+ const command=(commits.get(context)??Promise.resolve()).then(execute);
+ const done=command.then(()=>{},()=>{});
+ commits.set(context,done);
+ void done.then(()=>{if(commits.get(context)===done)commits.delete(context);});
+ return command;
+}
+export function verifyBaseline(original:Workbench,latest:Workbench,operation:"change"|"preferences",payload:object,plugins:Plugin[]=[]){
+ if(["state","context","requestId"].some(key=>key in payload))throw Error("invalid_argument");
+ if(latest.context!==original.context)throw Error("workspace_changed");
+ const same=(left:unknown,right:unknown)=>JSON.stringify(left)===JSON.stringify(right);
+ if(operation==="preferences"){
+  const patch=(payload as {preferences?:Preferences}).preferences;
+  if(!patch||patch.revision!==latest.preferences.revision||latest.preferences.id&&latest.preferences.id!==patch.id||latest.preferencesConflicted||!same(latest.preferences,original.preferences))throw Error("conflict");
+  return;
+ }
+ const {action,workspaceId,panelId}=payload as {action:string;workspaceId:string;panelId?:string};
+ if(latest.workspaces.some(w=>w.conflicted)||latest.panels.some(p=>p.conflicted))throw Error("conflict");
+ if(action==="create"){
+  if(!workspaceId||latest.workspaces.some(w=>w.id===workspaceId))throw Error("conflict");
+ }else if(action==="reorder"){
+  if(!same(original.workspaces,latest.workspaces))throw Error("conflict");
+ }else{
+  const target=(snapshot:Workbench)=>snapshot.workspaces.find(w=>w.id===workspaceId);
+  const members=(snapshot:Workbench)=>snapshot.panels.filter(p=>p.workspaceId===workspaceId);
+  if(!target(latest)||!same(target(original),target(latest))||!same(members(original),members(latest)))throw Error("conflict");
+  if(action==="createPanel"){
+   const {moduleKey,viewKey}=payload as Pick<Member,"moduleKey"|"viewKey">;
+   const plugin=plugins.find(row=>row.key===moduleKey);
+   const view=plugin?.views.find(row=>row.key===viewKey);
+   if(!plugin||!view||!permits(plugin,view,members(latest)))throw Error("view_unavailable");
+   if(!panelId||latest.panels.length>=2048||latest.panels.some(p=>p.panelId===panelId))throw Error("conflict");
+  }
+  if(action==="removePanel"&&!members(latest).some(p=>p.panelId===panelId))throw Error("conflict");
+ }
+}
+export function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery){
+ return serialize(current.context,async()=>{
+  await recovery?.before(current,operation,payload);
+  const plugins="action" in payload&&payload.action==="createPanel"?await readPlugins():[];
+  const latest=await readWorkbench();
+  verifyBaseline(current,latest,operation,payload,plugins);
+  const fields=operation==="change"?{...payload,state:latest.state}:payload;
  const input={requestId,context:current.context,...fields};
  const receipt={context:current.context,requestId};
  let result:unknown;
@@ -78,14 +146,15 @@ export async function transact(current:Workbench,operation:"change"|"preferences
  catch(reason){
   const status=await invoke<{outcome:string;result:unknown}|null>("platform.workspaces.outcome",receipt).catch(()=>null);
   if(status?.outcome!=="confirmed"){
+   if(status?.outcome==="unknown"||!status&&(!(reason instanceof OperationError)||reason.code==="unknown"))recovery?.protect?.(current,operation,requestId,payload);
    if(recovery)await recovery.refresh(current);
-   else if(status?.outcome==="rejected")await invoke("platform.workspaces.forget",receipt).catch(()=>{});
    throw reason;
   }
   result=status.result;
  }
  await invoke("platform.workspaces.forget",receipt).catch(()=>recovery?.refresh(current));
  return result;
+ });
 }
 export const fallbackLayout=(index:number):PanelLayout=>({x:index%2===0?.06:.52,y:.08+(Math.floor(index/2)%3)*.28,width:.42,height:.24,zIndex:index,locked:false,viewConfigJson:"{}"});
 export function initialLayout(index:number,width=.42,height=.24):PanelLayout{

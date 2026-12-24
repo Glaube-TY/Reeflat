@@ -1,6 +1,7 @@
-import {test,expect} from "nsh/test";
+import {test,expect,open} from "nsh/test";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
-import type {Workbench} from "./workbench";
+import {serialize,verifyBaseline,workbenchReceiver,type Workbench} from "./workbench";
+import {actionFailureText} from "./feedback-copy";
 
 const original="01000000-0000-7000-8000-000000000001";
 const workspaceId="01000000-0000-7000-8000-000000000002";
@@ -58,4 +59,129 @@ test("重新核对已成功的原请求后显式采纳，不发送原写入",asy
  expect(calls).toEqual(["platform.workspaces.pending","platform.workspaces.outcome"]);
  expect((await recovery.adopt(workbench,recovery.entries(workbench)[0])).workspaces[0].name).toBe("Confirmed");
  expect(calls).toEqual(["platform.workspaces.pending","platform.workspaces.outcome","platform.workspaces.outcome","platform.workspaces.forget"]);
+});
+
+test("旧响应与异上下文无效，仅令牌变化保留挂载对象",()=>{
+ const visible={...workbench},receiver=workbenchReceiver(visible);
+ const old=receiver.begin(),latest=receiver.begin();
+ expect(receiver.accept({...visible,state:"updated",selectionState:"second"},latest)).toBe(true);
+ expect(receiver.current()===visible).toBe(true);
+ expect(receiver.accept(workbench,old)).toBe(false);
+ expect(receiver.accept({...workbench,context:"other"},receiver.begin())).toBe(false);
+ expect(visible.state).toBe("updated");
+ expect(visible.selectionState).toBe("second");
+});
+
+test("写前重读允许等值推进，拒绝目标、成员、权限和信封变化",()=>{
+ const rename={workspaceId,action:"rename",name:"Draft"};
+ const accepts=(latest:Workbench,payload:object=rename)=>{
+  try{verifyBaseline(workbench,latest,"change",payload);return true;}catch{return false;}
+ };
+ expect(accepts({...workbench,state:"next"})).toBe(true);
+ for(const field of ["state","context","requestId"])expect(accepts(workbench,{...rename,[field]:"override"})).toBe(false);
+ for(const patch of [{context:"other"},{workspaces:[]},{workspaces:[{id:workspaceId,name:"Saved",conflicted:true}]},{workspaces:[{id:workspaceId,name:"Remote"}]},{panels:[{workspaceId,panelId:"p",moduleKey:"notes",viewKey:"main"}]}])expect(accepts({...workbench,...patch})).toBe(false);
+ expect(accepts(workbench,{action:"createPanel",workspaceId,panelId:"new",moduleKey:"disabled",viewKey:"main"})).toBe(false);
+ for(const locale of ["en","zh"] as const)expect(actionFailureText(locale,"private/path?secret=abc")).toBe(actionFailureText(locale,"operation_failed"));
+});
+
+test("同一上下文串行，拒绝不阻塞后续命令，回包不明只能核对",async()=>{
+ const order:number[]=[];
+ const first=serialize("ctx",async()=>{order.push(1);await Promise.resolve();order.push(2);throw Error("conflict");});
+ const second=serialize("ctx",async()=>{order.push(3);});
+ await Promise.all([first.catch(()=>{}),second]);
+ expect(order).toEqual([1,2,3]);
+ const recovery=createWorkspaceRecovery(async<T,>(operation:string)=>(operation.endsWith(".pending")?[]:null) as T);
+ await recovery.refresh(workbench);
+ recovery.protect(workbench,"change",original,{workspaceId,name:"Raw"});
+ await recovery.refresh(workbench);
+ expect(recovery.blocked(workbench,"change",{workspaceId})).toBe(true);
+ expect(recovery.entries(workbench)[0].outcome).toBe("unknown");
+ expect(await recovery.adopt(workbench,recovery.entries(workbench)[0]).then(()=>false,()=>true)).toBe(true);
+});
+
+test("空列表、一条和一百二十八条长文本恢复项下壳体、设置、导航偏移为零",async()=>{
+ for(const platform of ["windows","web","android"] as const){
+  const mobile=platform==="android",desktop=platform==="windows";
+  const bounds:string[]=[];
+  for(const count of [0,1,128]){
+   const pending=Array.from({length:count},(_,index)=>({requestId:"01000000-0000-7000-8000-"+String(index).padStart(12,"0"),createdAt:index,operation:"workspace",outcome:"rejected"}));
+   const writes:string[]=[];
+   const app=await open("./App.tsx",{width:mobile?400:1000,height:800,platform,colorScheme:count===128?"dark":"light",host:{handlers:{
+    ready:()=>JSON.stringify({mobile,android:mobile,desktop,browser:platform==="web",spaceName:"Example",language:"zh",mode:count===128?"dark":"light"}),
+    "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+    command:(packet:unknown)=>{
+     const {id,operationId,input}=JSON.parse(String(packet));
+     const title={zh:"笔记",en:"Notes"};
+     const results:Record<string,unknown>={
+      "system.status":{},"platform.workspaces.read":workbench,
+      "platform.workspaces.pending":pending,
+      "platform.workspaces.outcome":{...pending.find(row=>row.requestId===input?.requestId),error:"conflict",input:{action:"create",workspaceId:original,name:"中文 Draft ".repeat(80)}},
+      "platform.ui.sidebars.read":{widths:{}},
+      "platform.settings.shared.read":{state:"saved",value:{schema:1,icons:[],cards:[],tabs:["notes/main"]}},
+      "platform.plugins.list":{items:[{key:"notes",name:title,installed:true,enabled:true,registered:true,trustedBuiltin:true,bundled:true,views:[{key:"main",title,role:"primary",hosts:["mobilePage"]}]}]}
+     };
+     if(operationId.endsWith(".forget")||operationId==="platform.workspaces.change")writes.push(operationId);
+     return JSON.stringify({ok:true,id,result:results[operationId]??{items:[],unreadCount:0}});
+    }
+   }}});
+   try{
+    const targets=mobile?["label:设置","id:mobile-tabs"]:["id:workspace-frame","id:设置","text:Saved",...(desktop?["text:Example"]:[])];
+    const measure=(selector:string)=>{
+     const {x,y,width,height}=app.layout(selector)!;
+     return [x,y,width,height];
+    };
+    for(const target of targets)await app.waitFor(target);
+    if(count){
+     await app.waitFor("id:feedback-action");
+     const button=app.layout("id:feedback-action")!;
+     expect(button.height>=44&&(mobile?button.y+button.height<=744:button.y>=Number(desktop)*34)).toBe(true);
+    }
+    const shell=targets.map(measure);
+    if(count){
+     await app.press("id:feedback-action");
+     await app.waitFor("id:workspace-review");
+     expect(targets.map(measure)).toEqual(shell);
+     await app.keyboard.press("escape");
+     await app.waitUntil(()=>!app.shows("id:workspace-review"));
+    }
+    await app.press(targets[mobile?0:1]);
+    if(mobile){await app.waitFor("text:通用");await app.press("text:通用");}
+    await app.waitFor("id:review-changes");
+    bounds.push(JSON.stringify([shell,measure("id:review-changes")]));
+    expect(writes).toHaveLength(0);
+   }finally{app.dispose();}
+  }
+  expect(new Set(bounds).size).toBe(1);
+ }
+});
+
+test("窗口失焦和连续提交只创建一次，选择失败时保留已创建工作区",async()=>{
+ let allocated=0,created=false,selections=0;
+ const changes:{name:string;state:string;workspaceId:string;requestId:string}[]=[];
+ const app=await open("./App.tsx",{width:1000,height:720,platform:"windows",host:{handlers:{
+  ready:()=>JSON.stringify({desktop:true,language:"zh",spaceName:"Example"}),
+  "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  command:(packet:unknown)=>{
+   const {operationId,id,input}=JSON.parse(String(packet));
+   let result:unknown={items:[],unreadCount:0};
+   if(operationId==="platform.ui.sidebars.read")result={widths:{}};
+   if(operationId==="platform.workspaces.pending")result=[];
+   if(operationId==="identity.allocate")result="01000000-0000-7000-8000-"+String(100+ ++allocated).padStart(12,"0");
+   if(operationId==="platform.workspaces.read")result={...workbench,state:created?"saved":allocated?"advanced":"original",workspaces:created?[...workbench.workspaces,{id:changes[0].workspaceId,name:"阅读"}]:workbench.workspaces};
+   if(operationId==="platform.workspaces.change"){created=true;changes.push(input);}
+   if(operationId==="platform.workspaces.select"){selections++;return JSON.stringify({ok:false,id,code:"conflict"});}
+   return JSON.stringify({ok:true,id,result});
+  }
+ }}});
+ try{
+  await app.waitFor("id:新建工作区");await app.press("id:新建工作区");
+  await app.waitFor("label:工作区名称");await app.type("label:工作区名称","阅读");
+  await app.keyboard.press("enter");await app.keyboard.press("enter");
+  await app.waitFor("text:工作区已创建。请从侧栏切换。");
+  expect(app.shows("text:阅读")).toBe(true);
+  expect(changes).toHaveLength(1);
+  expect(changes[0].state).toBe("advanced");
+  expect(changes[0].requestId===changes[0].workspaceId).toBe(false);
+  expect(selections).toBe(1);
+ }finally{app.dispose();}
 });

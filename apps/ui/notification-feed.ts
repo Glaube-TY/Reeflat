@@ -77,8 +77,14 @@ export function instantFeedback(changed:()=>void, clock=Date.now, schedule=setTi
       if(!text.trim()||text.length>1024)throw new Error("invalid_notification");
       let item=options.key?entries.find(entry=>entry.options.key===options.key):undefined;
       if(!item){
-        if(entries.length>=32)throw new Error("notification_limit");
-        item={id:++counter,text,options,remaining:0,hover:false,focused:false};entries.push(item);
+        const priority=options.key==="workspace-review";
+        if(priority&&entries.length>=32){
+          const oldest=entries.find(entry=>!entry.options.action&&entry.options.tone!=="progress");
+          if(oldest)close(oldest.id);
+        }
+        if(entries.length>=32)return 0;
+        item={id:++counter,text,options,remaining:0,hover:false,focused:false};
+        if(priority)entries.unshift(item);else entries.push(item);
       }
       pause(item);item.text=text;item.options={...item.options,...options};
       const duration=item.options.duration??(item.options.tone==="error"||item.options.tone==="progress"?0:4000);
@@ -89,7 +95,7 @@ export function instantFeedback(changed:()=>void, clock=Date.now, schedule=setTi
     pause(id:number,source:"hover"|"focused",active:boolean) {
       const item=entries.find(entry=>entry.id===id);if(item){item[source]=active;render(false);}
     },
-    visible:()=>entries.slice(0,3).map(entry=>({id:entry.id,text:entry.text,tone:entry.options.tone??"info",remaining:entry.remaining,action:entry.options.action})),
+    visible:()=>entries.slice(0,3).map(entry=>({id:entry.id,key:entry.options.key,text:entry.text,tone:entry.options.tone??"info",remaining:entry.remaining,action:entry.options.action})),
     dispose(){for(const entry of entries)pause(entry);entries.length=0;}
   };
 }

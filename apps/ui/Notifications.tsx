@@ -1,4 +1,4 @@
-import {Image,Text,View,Scroll,signal,cleanup,effect,windowSize,type ViewRef} from "nsh";
+import {Image,Text,safeAreaInsets,keyboardFrame,View,Scroll,signal,cleanup,effect,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
@@ -18,14 +18,15 @@ export function clockLabel(locale:Language,stamp:number){
  const pad=(value:number)=>String(value).padStart(2,"0");
  return locale==="zh"?date.getMonth()+1+"月"+date.getDate()+"日 "+pad(date.getHours())+":"+pad(date.getMinutes()):new Intl.DateTimeFormat("en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(date);
 }
-export function FeedbackHost(props:{locale:Language;titlebar?:number}){
+export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boolean}){
+ const safe=safeAreaInsets();
  const visible=()=>{feedbackEpoch();return feedback.visible();};
- return <View class="absolute" style={{pointerEvents:"box-none",top:(props.titlebar??0)+16,right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),windowSize().width-32)}}>
+ return <View class="absolute" style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),windowSize().width-32)}}>
  {visible().map(entry=><View class="flex-row items-center" onMouseEnter={()=>feedback.pause(entry.id,"hover",true)} onMouseLeave={()=>feedback.pause(entry.id,"hover",false)}
   style={{boxShadow:tokens()["toast-shadow"],backgroundColor:entry.tone==="error"?tokens()["danger-soft"]:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),paddingVertical:12,paddingHorizontal:16,gap:12}}>
-  <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.tone==="error"?actionFailureText(props.locale,entry.text):entry.text}</Text>
-  {entry.action&&<View role="button" focusable accessibilityLabel={entry.action.label} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>{feedback.close(entry.id);entry.action?.run();}}><Text style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.action.label}</Text></View>}
-  <View class="items-center justify-center" style={{width:32,height:32,borderRadius:6}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} role="button" focusable accessibilityLabel={translate(props.locale,"ui.dismiss")} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>feedback.close(entry.id)}>
+  <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.key?.startsWith("action-")?actionFailureText(props.locale,entry.text):entry.text}</Text>
+  {entry.action&&<View testID="feedback-action" role="button" focusable style={{minWidth:44,minHeight:44,justifyContent:"center"}} accessibilityLabel={entry.action.label} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>{feedback.close(entry.id);entry.action?.run();}}><Text style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.action.label}</Text></View>}
+  <View class="items-center justify-center" style={{width:props.mobile?44:32,height:props.mobile?44:32,borderRadius:6}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} role="button" focusable accessibilityLabel={translate(props.locale,"ui.dismiss")} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>feedback.close(entry.id)}>
    <Image src={semanticIcons()["reeflat-close"]} style={{width:16,height:16,tintColor:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}/>
   </View>
  </View>)}</View>;

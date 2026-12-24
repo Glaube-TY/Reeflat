@@ -7,7 +7,7 @@ import {layers,layersVisible} from "./LayerHost";
 import {presentNotificationCenter} from "./Notifications";
 import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
-import {readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
+import {workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
 import {native,type SettingsScope} from "./SettingsControls";
 import {assistantDestination,shareSurface,shareWorkspace,type AssistantNavigation} from "./assistant";
 import type {Reference} from "../../plugins/assistant/src/types";
@@ -16,11 +16,11 @@ import {MobileBento,openSurface,closeSurface,type Summary} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
 import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
 import {MobileSearch} from "./MobileSearch";
-import {WorkspaceRecoveryPanel,type WorkspaceRecovery} from "./WorkspaceRecovery";
+import {RecoveryBadge,watchRecovery,type WorkspaceRecovery} from "./WorkspaceRecovery";
 import type {NoticeRoute} from "./notification-feed";
 import type {SearchRoute} from "./mobile-search";
 
-type Props={recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
+type Props={snapshots?:Receiver;recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;refreshSequence:number;appearance:SettingsScope["appearance"];seed:SettingsScope["seed"];initial:Workbench;plugins:Plugin[];locale:Language;unread:number;apply:(current:Workbench)=>void;refreshNotices:()=>Promise<void>};
 function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>void;extensions:()=>void}){
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
@@ -38,7 +38,7 @@ function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>
 }
 export function MobileWorkbench(p:Props){
  const t=(key:string)=>translate(p.locale,key),safe=safeAreaInsets();
- const available=signal(false),current=signal(p.initial),records=signal(p.plugins),home=signal<HomeSnapshot>({state:"",value:mobileHome});
+ const available=signal(false),snapshots=p.snapshots??workbenchReceiver(p.initial),current=snapshots.current,records=signal(p.plugins),home=signal<HomeSnapshot>({state:"",value:mobileHome});
  const searchMounted=signal(false),libraryMounted=signal(false);
  const trail=signal<string[]>([]),visited=viewSequence<string>(pageView),target=signal(""),sync=signal(""),issue=signal("");
  const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!layersVisible();
@@ -51,14 +51,16 @@ export function MobileWorkbench(p:Props){
  const offset=signal(0),height=signal(windowSize().height),distance=signal(0),refreshing=signal(false),keyboard=signal(false);
  let alive=true,opening=false,request=0,round=0,release:ReturnType<typeof setTimeout>,tabBack:()=>void,bell:ViewRef,origin:ViewRef;
  const protectedCards=()=>[...cards.values()].some(card=>card.protected());
- function apply(next:Workbench){
+ if(p.recovery)watchRecovery({current,recovery:p.recovery,locale:()=>p.locale,mobile:true,reload});
+ function apply(next:Workbench,ticket:number){
   if(!alive||next.context!==current().context||next.preferences.revision<current().preferences.revision)return;
-  current.set(next);p.apply(next);
+  if(snapshots.accept(next,ticket))p.apply(next);
  }
  async function reload(){
+  const ticket=snapshots.begin();
   const [workbench,rows]=await Promise.all([readWorkbench(),readCatalog()]);
   if(!alive||workbench.context!==current().context)return;
-  apply(workbench);
+  apply(workbench,ticket);
   if(JSON.stringify(rows)!==JSON.stringify(records()))records.set(rows);
  }
  async function snapshot(){
@@ -273,13 +275,13 @@ export function MobileWorkbench(p:Props){
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.refresh")} onFocus={()=>keyboard.set(true)} onBlur={()=>keyboard.set(false)} onPress={refresh} class="items-center justify-center" style={{position:"absolute",top:8,left:(windowSize().width-82)/2,height:36,width:82,zIndex:2,borderRadius:6,pointerEvents:focus()?"auto":"none",opacity:focus()?1:0}}>
  <Text style={{fontSize:13,color:theme().accent}}>{t("mobileHome.refresh")}</Text></View>
  <View class="flex-row items-center" style={{height:48,marginHorizontal:-8}}>
- <Tool icon="reeflat-settings" dot={available()} label={t("workbench.settings")+(available()?" · "+t("settings.updateBadge"):"")} press={()=>settings()}/>
+ <View><Tool icon="reeflat-settings" dot={available()} label={t("workbench.settings")+(available()?" · "+t("settings.updateBadge"):"")} press={()=>settings()}/><RecoveryBadge current={current} recovery={p.recovery}/></View>
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("workbench.mobileSearch")} onPress={()=>open("search")} class="flex-row items-center" style={{flex:1,height:40,marginHorizontal:count()===5?8:4,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,opacity:focus()||reduceMotion()&&pull()?0:1,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
  <Icon name="reeflat-search" size={20} color={theme()["text-secondary"]}/><Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:14,color:theme()["text-secondary"]}}>{t("workbench.mobileSearch")}</Text></View>
  <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()||"sync.syncStatus")} dot={!!sync()} press={()=>settings("sync")}/>
  <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={notices}/>
  </View>
- <WorkspaceRecoveryPanel recovery={p.recovery} current={current} locale={()=>p.locale} adopted={next=>{current.set(next);p.apply(next);}}/>
+
  {attention()&&<Edit/>}
  <View class="flex-row flex-wrap" style={{marginTop:Math.max(12,Math.min(20,windowSize().height*.025)),marginBottom:Math.max(16,Math.min(24,windowSize().height*.03)),rowGap:16}}>
  {[...icons(),undefined].map(entry=>{
@@ -300,7 +302,7 @@ export function MobileWorkbench(p:Props){
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}
  {selected()==="editor"&&<MobileHomeEditor initial={home()} locale={p.locale} records={records()} back={finish} register={register} done={next=>{request++;home.set(next);issue.set("");finish();}}/>}
- {!secondary()&&!!tabs().length&&<View class="flex-row" style={{height:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
+ {!secondary()&&!!tabs().length&&<View testID="mobile-tabs" class="flex-row" style={{height:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
  {[undefined,...tabs()].map(entry=>{
   const route=entry?.route??"",label=()=>entry?.view.title[p.locale]??t("workbench.mobileHome"),color=()=>theme()[selected()===route?"mobile-nav-active-text":"mobile-nav-text"];
   return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onPress={()=>open(route,undefined,true)} class="items-center justify-center" style={{flex:1,paddingBottom:3}}>

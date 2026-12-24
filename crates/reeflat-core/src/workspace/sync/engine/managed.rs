@@ -315,7 +315,13 @@ fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     }
     Ok(row)
 }
-pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: bool) -> Result<()> {
+pub(super) fn materialize(
+    db: &Connection,
+    base: &Path,
+    unit: &Unit,
+    mobile: bool,
+    local_echo: bool,
+) -> Result<()> {
     for change in unit.changes.iter().filter(|c| {
         c.domain == "platform"
             && matches!(
@@ -323,7 +329,7 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
                 "workspace" | "workspace-panel" | "user-preferences"
             )
     }) {
-        project_workbench(db, &change.kind, &change.entity_id)?;
+        project_workbench(db, &change.kind, &change.entity_id, local_echo)?;
     }
     for change in unit.changes.iter().filter(|c| c.domain != "platform") {
         let state = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
@@ -798,9 +804,15 @@ impl Stores {
     }
 }
 
-fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
+fn project_workbench(db: &Connection, kind: &str, key: &str, local_echo: bool) -> Result<()> {
     let entity = read_entity(db, "platform", kind, key)?;
     if entity["conflicts"] != json!([]) {
+        if kind != "user-preferences" {
+            db.execute(
+                "UPDATE domain_query_states SET revision=revision+1 WHERE domain_key='platform'",
+                [],
+            )?;
+        }
         return Ok(());
     }
     let row = fields(db, kind, key)?;
@@ -814,6 +826,7 @@ fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
         INVALID,
     )?;
     let owner=db.query_row("SELECT entity_type_key FROM entity_ownerships WHERE entity_id=? AND owner_domain_key='platform' AND purged_at IS NULL",[key],|r|r.get::<_,String>(0)).optional()?;
+    let compare_projection = local_echo && owner.is_some();
     if let Some(old) = owner {
         require(old == kind, CONFLICT)?
     } else {
@@ -846,6 +859,9 @@ fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
                     && (0..=wire::SAFE).contains(&position),
                 INVALID,
             )?;
+            if compare_projection && db.prepare("SELECT 1 FROM workspaces WHERE workspace_id=? AND name=? AND sort_order=? AND created_at=? AND updated_at=? AND deleted_at IS ?")?.exists(params![key,name,position,created,updated,removed])? {
+                return Ok(());
+            }
             db.execute("INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET name=excluded.name,sort_order=excluded.sort_order,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at",params![key,name,position,created,updated,removed])?;
         }
         "workspace-panel" => {
@@ -856,6 +872,9 @@ fn project_workbench(db: &Connection, kind: &str, key: &str) -> Result<()> {
                 is_id(parent) && plugin_key(module) && plugin_key(view),
                 INVALID,
             )?;
+            if compare_projection && db.prepare("SELECT 1 FROM workspace_panels WHERE panel_id=? AND workspace_id=? AND module_key=? AND view_key=? AND created_at=? AND updated_at=? AND deleted_at IS ?")?.exists(params![key,parent,module,view,created,updated,removed])? {
+                return Ok(());
+            }
             require(db.execute("INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,?) ON CONFLICT(panel_id) DO UPDATE SET updated_at=excluded.updated_at,deleted_at=excluded.deleted_at WHERE workspace_id=excluded.workspace_id AND module_key=excluded.module_key AND view_key=excluded.view_key",params![key,parent,module,view,created,updated,removed])?==1,CONFLICT)?;
         }
         _ => return Err(INVALID),

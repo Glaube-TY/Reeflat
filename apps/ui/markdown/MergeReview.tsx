@@ -17,7 +17,7 @@ export function TextMergeReview(props:{base:string;local:string;remote:string;lo
  async function apply(){
    const body=draft();if(body===null||working()||composing()||props.canApply===false)return;
    working.set(true);error.set("");
-   try{await props.onApply(body);}catch(failure){error.set(failure instanceof Error?failure.message:String(failure));}finally{working.set(false);}
+   try{await props.onApply(body);}catch{error.set(translate(props.locale,"workbench.actionUnconfirmed"));}finally{working.set(false);}
  }
  return <View role="group" style={{gap:12}} accessibilityLabel={phrase("mergeChanges")}>
    <Text style={{fontSize:16,fontWeight:600,color:theme().text}}>{phrase("mergeChanges")}</Text>

@@ -1575,7 +1575,7 @@ fn desktop_workbench() -> Result<()> {
     Ok(())
 }
 #[test]
-fn retained_workspace_scope_and_result() -> Result<()> {
+fn unknown_cannot_forget() -> Result<()> {
     let (parent, _proof, root) = super::super::tests::create()?;
     let root = Arc::new(root);
     let settings = parent.path().join("retained-workspace-settings");
@@ -1643,6 +1643,33 @@ fn retained_workspace_scope_and_result() -> Result<()> {
         json!({"context":context,"requestId":confirmed,"state":starting["state"],"action":"create","workspaceId":distinct,"name":"Independent workspace"}),
     );
     assert_eq!(outcome(&confirmed)["outcome"], "confirmed");
+    let mut duplicate = json!({"context":context,"requestId":confirmed,"state":starting["state"],"action":"create","workspaceId":distinct,"name":"Independent workspace"});
+    assert_eq!(
+        call(&api, "platform.workspaces.change", duplicate.clone()),
+        outcome(&confirmed)["result"]
+    );
+    duplicate["name"] = json!("Other");
+    assert!(
+        invoke("platform.workspaces.change", duplicate)
+            .error
+            .is_some()
+    );
+    let stale = id()?;
+    assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":stale,"state":starting["state"],"action":"create","workspaceId":id()?,"name":"Reading"})).error.is_some());
+    assert_eq!(outcome(&stale)["error"], "conflict");
+    assert_eq!(
+        root.read_workbench()?["workspaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        !root.inner.lock().unwrap().db[1]
+            .prepare("SELECT 1 FROM sync_outbox WHERE request_id=?")?
+            .exists([&stale])?
+    );
+    assert!(forget(&stale).error.is_none());
     assert!(forget(&confirmed).error.is_none());
     let rejected = id()?;
     assert!(invoke("platform.workspaces.change",json!({"context":context,"requestId":rejected,"state":starting["state"],"action":"rename","workspaceId":distinct,"name":"Rejected stale name"})).error.is_some());
