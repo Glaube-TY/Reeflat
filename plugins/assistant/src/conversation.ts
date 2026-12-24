@@ -1,7 +1,7 @@
 import {signal,cleanup,effect,untracked} from "nsh";
 import {allocate} from "../../../apps/ui/workbench";
 import {editorProtection} from "../../../apps/ui/view-host";
-import {assistant} from "../../../apps/ui/assistant";
+import {assistant,assistantRead} from "../../../apps/ui/assistant";
 import {selectAvailableModel} from "./ModelPicker";
 import type {ApprovalMode,ChatAttachment,Confirmation,ContextMarker,ConversationGroup,Message,Model,ModelSelection,Reference,RunEvents,Session,SessionSummary,Settings,Snapshot} from "./types";
 
@@ -101,9 +101,11 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   if(!local(row))return;
   sessions.set([row,...sessions().filter(item=>item.id!==row.id)]);
  }
- async function list(){
+ let configured=-1,attempt=0;
+ const domain=()=>scope.split("/")[0]!;
+ async function list(shared=false){
   const initialScope=scope;
-  const [rows,folders]=await Promise.all([request<SessionSummary[]>("sessions.list"),request<ConversationGroup[]>("groups.list")]);
+  const [rows,folders]=await Promise.all([shared?assistantRead<SessionSummary[]>(domain(),"sessions.list"):request<SessionSummary[]>("sessions.list"),shared?assistantRead<ConversationGroup[]>(domain(),"groups.list"):request<ConversationGroup[]>("groups.list")]);
   if(alive&&scope===initialScope){sessions.set(rows.filter(local));groups.set(folders);}
  }
  function adoptApprovals(rows:Confirmation[],sessionId:string){
@@ -154,9 +156,12 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   pollTimer=setTimeout(()=>void tick(),180);
  }
  async function configure(){
+  const version=assistant.configuration();
+  if(version===configured)return;
   const expected=scope;
-  const [value,profiles]=await Promise.all([request<Settings>("settings.read"),request<Model[]>("models.list")]);
-  if(!alive||expected!==scope)return;
+  const [value,profiles]=await Promise.all([assistantRead<Settings>(domain(),"settings.read"),assistantRead<Model[]>(domain(),"models.list")]);
+  if(!alive||expected!==scope||version!==assistant.configuration())return;
+  configured=version;
   configuration.set(value);models.set(profiles);
   if(!value.enabled){pollEpoch++;clearTimeout(pollTimer);}
  }
@@ -185,13 +190,21 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
  async function initialize(){
   if(!alive||!view.visible()||!view.identity())return;
   scope=view.identity();currentScope=scope;initialized=true;
+  const ticket=++attempt,owner=scope;
   try{
-   const [, ,blank,waiting]=await Promise.all([configure(),list(),request<Draft>("draft.read",{id:""}),request<Confirmation[]>("confirmations.list")]);
+   const [, ,blank,waiting]=await Promise.all([configure(),list(true),request<Draft>("draft.read",{id:""}),assistantRead<Confirmation[]>(domain(),"confirmations.list")]);
+   if(disposed()||ticket!==attempt||view.identity()!==owner)return;
+   if(!view.visible()){initialized=false;return;}
    const choosePending=!view.hasHandoff?.()?waiting.find(row=>row.status==="pending"&&local(row)&&sessions().some(session=>session.id===row.sessionId&&!session.archived))?.sessionId:undefined;
    const latest=!blank.text&&!blank.references.length&&!blank.attachments?.length?sessions().filter(row=>!row.archived).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0]?.id:undefined;
-   await restore(choosePending??latest??"");
+   const chosen=choosePending??latest;
+   if(chosen)await restore(chosen);
+   else{
+    adopt(blank);adoptApprovals(waiting,"");selected.set(undefined);run.set(undefined);
+    unconfirmed.set(undefined);problem.set("");loading.set(false);
+   }
   }
-  catch(error){if(alive){report(error);loading.set(false);}}
+  catch(error){if(!disposed()&&ticket===attempt){report(error);loading.set(false);}}
  }
  function update(next:Partial<Pick<Draft,"text"|"references"|"selection"|"attachments">>){
   if(!view.writable()||loading()||busy()||selected()?.archived||unconfirmed())return;

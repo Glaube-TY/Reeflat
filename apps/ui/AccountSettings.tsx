@@ -1,4 +1,4 @@
-import {Text,View,signal,cleanup,type ViewRef} from "nsh";
+import {Text,View,signal,cleanup,effect,type ViewRef} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Group,localTime,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
@@ -85,9 +85,14 @@ export function Account(props:Page){
   }catch{if(ticket===scan()){scan.set(null);error.set(t("account.unknown"));}}
   finally{polling=false;}
  }
- const timer=setInterval(()=>{if(retry())retry.set(retry()-1);if(redeemWait())redeemWait.set(redeemWait()-1);void poll();},1000);
- cleanup(()=>{active=false;clearInterval(timer);scan.set(null);});
- void perform(refresh);
+ effect(()=>{
+  if(scope.active()!=="account")return;
+  const timer=setInterval(()=>{if(retry())retry.set(retry()-1);if(redeemWait())redeemWait.set(redeemWait()-1);void poll();},1000);
+  cleanup(()=>clearInterval(timer));
+ });
+ cleanup(()=>{active=false;scan.set(null);});
+ busy.set(true);
+ void refresh().catch(()=>{if(active)error.set(t("account.unknown"));}).finally(()=>{if(active)busy.set(false);});
  function reject(key:string,text:string){invalid.set(key);error.set(text);inputs.get(key)?.focus();}
  const bind=(key:string)=>(node:ViewRef)=>inputs.set(key,node);
  const problem=(key:string)=>invalid()===key?error():"";

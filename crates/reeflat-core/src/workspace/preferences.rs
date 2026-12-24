@@ -463,6 +463,12 @@ impl Root {
                     .exists([w])?,
                 Error("not_found"),
             )?;
+            require(
+                !stores.db[1]
+                    .prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='workspace' AND entity_id=? AND length(conflicts)>4")?
+                    .exists([w])?,
+                CONFLICT,
+            )?;
             require(expected == stamp(&body)?, CONFLICT)?;
             if active.as_deref() != Some(w) {
                 active = Some(w.into());

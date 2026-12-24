@@ -16,9 +16,12 @@ fn journal_entries_and_device_draft() -> Result<()> {
             .join("files/journal/.local/draft.json");
         assert!(path.is_file());
         assert!(!domains(&host.root)?.iter().any(|key| key == "journal"));
+        let revision = host.content_revision("journal");
         assert_eq!(send("draft", json!({}))?, draft);
+        assert_eq!(host.content_revision("journal"), revision);
         assert_eq!(send("recover-draft", json!({}))?, draft);
         send("clear-draft", json!({"entryId":entry}))?;
+        assert!(host.content_revision("journal") > revision);
         assert!(send("draft", json!({}))?.is_null());
         assert!(!path.exists());
         let transfer = id()?;

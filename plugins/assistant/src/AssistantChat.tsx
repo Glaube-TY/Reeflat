@@ -70,7 +70,7 @@ async function nativeFile(uri:string){
  }catch{throw Error("invalid_attachment");}
 }
 
-type ChatProps={locale:"zh"|"en";navigation:AssistantNavigation;visible:()=>boolean;writable:()=>boolean;guard?:(callback:()=>Promise<boolean>)=>void;drawer?:boolean;focus?:boolean};
+type ChatProps={loading?:(value:boolean)=>void;locale:"zh"|"en";navigation:AssistantNavigation;visible:()=>boolean;writable:()=>boolean;guard?:(callback:()=>Promise<boolean>)=>void;drawer?:boolean;focus?:boolean};
 type Controller=ReturnType<typeof conversation>;
 type OpenReference=(item:Reference,returnFocus?:()=>void)=>void;
 
@@ -611,6 +611,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
 export function AssistantChat(p:ChatProps){
  const zh=()=>p.locale==="zh",t=(key:string,values?:readonly (string|number)[])=>labels(zh(),key,values);
  const state=conversation({visible:p.visible,writable:p.writable,identity:p.navigation.identity,hasHandoff:()=>!!p.navigation.handoff(),updated:assistant.changed});
+ effect(()=>p.loading?.(state.loading()));
  const pane=signal(0),sidebar=signal(true),sidebarWidth=signal(244);
  const paneWidth=()=>pane()||windowSize().width,narrow=()=>paneWidth()<=520,touch=()=>p.navigation.touch()||paneWidth()<=600,height=()=>touch()?44:32;
  const inlineHistory=()=>!p.drawer&&pane()>680,showSidebar=()=>inlineHistory()&&sidebar();

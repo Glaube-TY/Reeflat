@@ -30,5 +30,17 @@ debug-assertions = false
 opt-level = 3
 debug-assertions = false
 
+[profile.dev.package.nsh-core]
+opt-level = 2
+
+[profile.dev.package.nsh-engine]
+opt-level = 2
+
+[profile.dev.package.nsh-js]
+opt-level = 2
+
+[profile.dev.package.nsh-platform-windows]
+opt-level = 2
+
 [profile.dev.package.reeflat-runner]
 opt-level = 3

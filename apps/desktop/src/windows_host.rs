@@ -492,6 +492,7 @@ struct Window {
     view: Option<Surface>,
     requests: SyncSender<HostCall>,
     navigation: SyncSender<HostCall>,
+    thumbnails: SyncSender<HostCall>,
     updater: Arc<crate::updates::Updates>,
     update_requests: SyncSender<(&'static str, HostCall)>,
     controls: settings::Settings,
@@ -542,13 +543,14 @@ impl Window {
             ]));
             let queue = self.requests.clone();
             let navigation = self.navigation.clone();
+            let thumbnails = self.thumbnails.clone();
             let parent = self.parent.0 as usize;
             channel.handle("window.control", move |call| window_control(parent, call));
             channel.handle("command", move |call| {
-                let target = if call.data().as_str().is_some_and(opens_capsule_note) {
-                    &navigation
-                } else {
-                    &queue
+                let target = match call.data().as_str().map(command_queue) {
+                    Some(CommandQueue::Navigation) => &navigation,
+                    Some(CommandQueue::Thumbnail) => &thumbnails,
+                    _ => &queue,
                 };
                 enqueue(target, call);
             });
@@ -705,11 +707,24 @@ fn answer_update(updater: &crate::updates::Updates, action: &str, call: HostCall
     };
     call.resolve(result.to_string().into());
 }
-fn opens_capsule_note(packet: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(packet).is_ok_and(|frame| {
-        frame["operationId"] == "platform.views.invoke"
-            && frame["input"]["operationId"] == "capsules/open-note"
-    })
+#[derive(Debug, PartialEq)]
+enum CommandQueue {
+    Serial,
+    Navigation,
+    Thumbnail,
+}
+
+fn command_queue(packet: &str) -> CommandQueue {
+    if let Ok(frame) = serde_json::from_str::<serde_json::Value>(packet)
+        && frame["operationId"] == "platform.views.invoke"
+    {
+        match frame["input"]["operationId"].as_str() {
+            Some("capsules/open-note") => return CommandQueue::Navigation,
+            Some("launcher/icon" | "files/icon") => return CommandQueue::Thumbnail,
+            _ => {}
+        }
+    }
+    CommandQueue::Serial
 }
 
 fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
@@ -1181,12 +1196,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tray = Tray::attach(parent, tray_name).ok();
     let (sender, requests) = sync_channel::<HostCall>(8);
     let (navigation, focus) = sync_channel::<HostCall>(0);
+    let (thumbnails, icons) = sync_channel::<HostCall>(4);
     let scan = Arc::new(std::sync::Mutex::new(None));
-    let start_worker = |requests: std::sync::mpsc::Receiver<HostCall>| {
+    let start_worker = |requests: std::sync::mpsc::Receiver<HostCall>, read_only| {
         let service = host.clone();
         let session = scan.clone();
         std::thread::spawn(move || {
-            let ctx = Context::default();
+            let mut ctx = Context::default();
+            ctx.read_only = read_only;
 
             for request in requests {
                 if let Some(packet) = request.data().as_str() {
@@ -1209,8 +1226,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    let worker = start_worker(requests);
-    let navigator = start_worker(focus);
+    let worker = start_worker(requests, false);
+    let navigator = start_worker(focus, false);
+    let thumbnail_worker = start_worker(icons, true);
     let http = reeflat_sync::listen_local(host.clone());
     let (update_requests, pending) = sync_channel::<(&'static str, HostCall)>(1);
     let controller = updater.clone();
@@ -1252,6 +1270,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         view: None,
         requests: sender,
         navigation,
+        thumbnails,
         directory: profile.join("view").join(&generation.space_id),
     };
     let initial = click
@@ -1483,6 +1502,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     http.shutdown();
     transfer.join().map_err(|_| "transfer failed")?;
     let commands = worker.join();
+    thumbnail_worker.join().map_err(|_| "icon worker failed")?;
     navigator.join().map_err(|_| "navigation worker failed")?;
     commands.map_err(|_| "worker failed")?;
     crate::system::cancel_interaction();
@@ -1647,22 +1667,33 @@ mod navigation_tests {
     use super::*;
 
     #[test]
-    fn only_capsule_note_invocation_leaves_the_command_queue() {
+    fn separate_thumbnail_reads_and_capsule_navigation_only() {
         let packet = |action: &str, operation: &str| {
             serde_json::json!({"operationId":action,"input":{"operationId":operation}}).to_string()
         };
         let invoke = "platform.views.invoke";
         let open = "capsules/open-note";
-        assert!(opens_capsule_note(&packet(invoke, open)));
+        assert_eq!(
+            command_queue(&packet(invoke, open)),
+            CommandQueue::Navigation
+        );
+        for icon in ["launcher/icon", "files/icon"] {
+            assert_eq!(
+                command_queue(&packet(invoke, icon)),
+                CommandQueue::Thumbnail
+            );
+        }
         for invalid in [
             packet("platform.views.interact", open),
             packet("platform.views.navigation.claim", open),
             packet(invoke, "capsules/open-link"),
+            packet(invoke, "launcher/set-icon"),
+            packet("platform.views.interact", "files/icon"),
             packet(invoke, "capsules/open-note "),
             packet(invoke, "notes/open-source-note"),
             "{".into(),
         ] {
-            assert!(!opens_capsule_note(&invalid));
+            assert_eq!(command_queue(&invalid), CommandQueue::Serial);
         }
     }
 

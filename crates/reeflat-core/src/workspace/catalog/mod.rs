@@ -562,6 +562,10 @@ impl Host {
                             response.may_write |= write;
                             if response.may_write
                                 && response.error.is_none()
+                                && !matches!(
+                                    name.as_str(),
+                                    "files.pending" | "files.upload.state" | "files.upload.read"
+                                )
                                 && (name == "platform.plugins.configuration.write"
                                     || matches!(
                                         name.split_once('.').map(|v| v.0),

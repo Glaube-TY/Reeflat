@@ -1,10 +1,11 @@
 import {View,Scroll,Text,cleanup,signal,computed,effect,type ScrollRef,type ViewRef} from "nsh";
+import {ViewOwner} from "../../../apps/ui/view-host";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {ring} from "../../../apps/ui/ShellControls";
 import {blend,dayLabel,dayNumber,dateInput,monthStart,monthWeeks,months,weekdays} from "../../../apps/ui/date-grid";
 import {calendarDate} from "../../journal/src/dates.js";
 import {dayKey,addDays} from "./dates.js";
-import {entryText,hour,slots,type Period,type RecordItem} from "./calendar";
+import {entryText,hour,initialTimelineOffset,slots,type Period,type RecordItem} from "./calendar";
 
 type Grid={width:number;height:number;touch:boolean;locale:"zh"|"en";span:Period;days:Map<string,RecordItem[]>;show:(day:Date,node:ViewRef)=>void};
 const muted=()=>theme()["text-muted"];
@@ -104,8 +105,13 @@ export function MonthView(p:Grid&{year:boolean}){
  </View></Scroll>;
 }
 export function Timeline(p:Grid&{week:boolean}){
- const now=signal(new Date()),timer=setInterval(()=>now.set(new Date()),60000);
- cleanup(()=>clearInterval(timer));
+ const now=signal(new Date()),owner=ViewOwner();
+ effect(()=>{
+  if(owner&&!owner.foreground())return;
+  now.set(new Date());
+  const timer=setInterval(()=>now.set(new Date()),60000);
+  cleanup(()=>clearInterval(timer));
+ });
  const axis=52,minimum=p.touch?56:46;
  const days=computed(()=>indexes(p.week?7:1).map(index=>{
   const date=addDays(p.span.start,index),items=p.days.get(dayKey(date))??[];
@@ -115,29 +121,33 @@ export function Timeline(p:Grid&{week:boolean}){
  const width=()=>Math.max((p.width-axis)/days().length,p.week?58:0,...days().map(day=>Math.max(1,...day.blocks.map(block=>block.count))*minimum+6));
  const full=()=>axis+width()*days().length;
  const showSource=()=>!p.week||p.width>1440;
- let horizontal:ScrollRef,vertical:ScrollRef,x=0,y=7*hour;
+ const headingHeight=58,headingBorder=1,allDayBorder=3;
+ const allDayHeight=()=>Math.max(p.touch?44:0,lines()*21+16);
+ const viewport=p.height-headingHeight-headingBorder-(lines()?allDayHeight()+allDayBorder:0);
+ const initialOffset=initialTimelineOffset(viewport);
+ let horizontal:ScrollRef,vertical:ScrollRef,x=0,y=owner?.offset(initialOffset)??initialOffset;
  function reveal(index:number,top?:number){
   const left=axis+width()*index;
   if(left<x||left+width()>x+p.width)horizontal?.scrollTo({x:Math.max(0,left-axis),animated:false});
   if(top!==undefined&&(top<y||top+minimum>y+p.height-170))vertical?.scrollTo({y:Math.max(0,top-60),animated:false});
  }
- function column(day:ReturnType<typeof days>[number],index:number,part:"heading"|"all"|"time"){
+ function column(day:ReturnType<typeof days>[number],index:number,part:"heading"|"all"|"backdrop"|"time"){
   const date=day.date,weekdayIndex=(date.getDay()+6)%7,current=()=>dayKey(date)===dayKey(now());
   const label=()=>dayLabel(dayNumber(date),p.locale);
   let origin:ViewRef;
   const style=()=>({width:width(),borderRightWidth:1,borderColor:border(),backgroundColor:tint(current(),weekdayIndex)});
   if(part==="heading")return <View ref={node=>origin=node} focusable role="button" accessibilityLabel={label()} focusVisibleStyle={ring()} onFocus={()=>reveal(index)} onPress={()=>p.show(date,origin)}
-   class="items-center justify-center" style={{...style(),height:58,gap:4,backgroundColor:theme().surface}}>
+   class="items-center justify-center" style={{...style(),height:headingHeight,gap:4,backgroundColor:theme().surface}}>
    <Text style={{color:muted(),fontSize:small,fontWeight:600}}>{weekday(weekdayIndex,p.locale==="zh")}</Text>
    <NumberBadge size={28} large value={date.getDate()} today={current()}/>
   </View>;
   if(part==="all")return <View ref={node=>origin=node} focusable role="button" accessibilityLabel={[label(),...day.all.map(item=>item.title)].join(" · ")}
-   focusVisibleStyle={ring()} onFocus={()=>reveal(index)} onPress={()=>p.show(date,origin)} style={{...style(),minHeight:Math.max(p.touch?44:0,lines()*21+16),paddingTop:day.all.length>2?44:0}}>
+   focusVisibleStyle={ring()} onFocus={()=>reveal(index)} onPress={()=>p.show(date,origin)} style={{...style(),minHeight:allDayHeight(),paddingTop:day.all.length>2?44:0}}>
 
    {day.all.length>2&&<Text style={{color:theme().text,fontSize:small}}>+{day.all.length-2}</Text>}
   </View>;
-  return <View ref={node=>origin=node} focusable={false} onPress={()=>p.show(date,origin)} style={{...style(),height:24*hour}}>
-   {indexes(48).map(row=><View style={{height:hour/2,borderTopWidth:1,borderColor:row%2?blend(border(),theme().surface,.54):border()}}/>)}
+  if(part==="backdrop")return <View style={{width:width(),height:24*hour,backgroundColor:tint(current(),weekdayIndex)}}/>;
+  return <View ref={node=>origin=node} focusable={false} onPress={()=>p.show(date,origin)} style={{width:width(),height:24*hour,borderRightWidth:1,borderColor:border()}}>
    {day.blocks.map(block=>{
     let trigger:ViewRef;
     const slot=()=>(width()-6)/block.count;
@@ -154,17 +164,23 @@ export function Timeline(p:Grid&{week:boolean}){
  }
  return <Scroll horizontal ref={node=>horizontal=node} onScroll={event=>x=event.offset.x} style={{flex:1}}>
   <View style={{width:full(),height:p.height}}>
-   <View class="flex-row" style={{borderBottomWidth:1,borderColor:border()}}><View style={{width:axis}}/>{days().map((day,i)=>column(day,i,"heading"))}</View>
-   {lines()>0&&<View class="flex-row" style={{borderBottomWidth:3,borderColor:border()}}>
+   <View class="flex-row" style={{borderBottomWidth:headingBorder,borderColor:border()}}><View style={{width:axis}}/>{days().map((day,i)=>column(day,i,"heading"))}</View>
+   {lines()>0&&<View class="flex-row" style={{borderBottomWidth:allDayBorder,borderColor:border()}}>
     <View class="justify-center items-center" style={{width:axis}}><Text style={{color:theme().text,fontSize:small}}>{p.locale==="zh"?"全天":"all-day"}</Text></View>
     {days().map((day,i)=>column(day,i,"all"))}
     {segments(days().map(day=>day.all)).map(bar=><View style={{position:"absolute",pointerEvents:"none",left:axis+width()*bar.index+4,width:width()*bar.span-8,top:bar.line*22+4}}>
      <Card item={bar.item} height={19} source={showSource()}/>
     </View>)}
    </View>}
-   <Scroll ref={node=>{vertical=node;requestAnimationFrame(()=>node?.scrollTo({y,animated:false}));}} onScroll={event=>y=event.offset.y} style={{flex:1}}>
+   <Scroll ref={node=>vertical=node} contentOffset={{y}} onScroll={event=>{y=event.offset.y;owner?.scrolled(y);}} style={{flex:1}}>
     <View class="flex-row" style={{width:full()}}>
      <View style={{width:axis}}>{indexes(24).map(i=><Text style={{fontSize:small,color:muted(),height:hour,paddingLeft:12,borderTopWidth:1,borderColor:border()}}>{String(i).padStart(2,"0")}:00</Text>)}</View>
+     <View style={{position:"absolute",pointerEvents:"none",left:axis,top:0,right:0}}>
+      <View class="flex-row">{days().map((day,i)=>column(day,i,"backdrop"))}</View>
+      <View style={{position:"absolute",left:0,top:0,right:0}}>
+       {indexes(48).map(row=><View style={{height:hour/2,borderTopWidth:1,borderColor:row%2?blend(border(),theme().surface,.54):border()}}/>)}
+      </View>
+     </View>
      {days().map((day,i)=>column(day,i,"time"))}
     </View>
    </Scroll>

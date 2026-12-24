@@ -7,7 +7,7 @@ import {layers,layersVisible} from "./LayerHost";
 import {presentNotificationCenter} from "./Notifications";
 import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
-import {workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
+import {navigationQueue,workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
 import {native,type SettingsScope} from "./SettingsControls";
 import {assistantDestination,shareSurface,shareWorkspace,type AssistantNavigation} from "./assistant";
 import type {Reference} from "../../plugins/assistant/src/types";
@@ -49,7 +49,9 @@ export function MobileWorkbench(p:Props){
  const width=()=>homeWidth(windowSize().width),count=()=>columns(width());
  const icons=()=>home().value.icons.flatMap(route=>find(route)??[]).slice(0,count()*2-1);
  const offset=signal(0),height=signal(windowSize().height),distance=signal(0),refreshing=signal(false),keyboard=signal(false);
- let alive=true,opening=false,request=0,round=0,release:ReturnType<typeof setTimeout>,tabBack:()=>void,bell:ViewRef,origin:ViewRef;
+ const routes=navigationQueue(),pressedTab=signal<string|undefined>(undefined);
+ let tabTicket=0;
+ let alive=true,request=0,round=0,release:ReturnType<typeof setTimeout>,tabBack:()=>void,bell:ViewRef,origin:ViewRef;
  const protectedCards=()=>[...cards.values()].some(card=>card.protected());
  if(p.recovery)watchRecovery({current,recovery:p.recovery,locale:()=>p.locale,mobile:true,reload});
  function apply(next:Workbench,ticket:number){
@@ -95,7 +97,7 @@ export function MobileWorkbench(p:Props){
  const referenceFocus=new WeakMap<string[],()=>void>();
  let shareSerial=0,sharing=false;
  const navigation:AssistantNavigation={
-  identity:()=>current().context+"/"+(current().activeWorkspaceId??""),
+  identity:()=>current().context+"/mobile",
   appearance:p.appearance,touch:()=>true,handoff:()=>deliveries().find(row=>row.workspace===shareWorkspace(current())),
   consume:value=>deliveries.set(deliveries().filter(row=>row.serial!==value)),
   async share(item){
@@ -135,7 +137,7 @@ export function MobileWorkbench(p:Props){
   openSettings:()=>settings("agent"),
  };
  function pageView(route:string){
-  return <View style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
+  return <View accessibilityElementsHidden={selected()!==route} style={{flex:1,display:hidden(selected()===route),backgroundColor:theme().surface}}>
  <PluginView assistant={navigation} initial={mounted.get(route)} locale={p.locale} reach={reach} components={showComponents} visible={selected()===route} active={selected()===route} returnFromDetail={async()=>{if(selected()===route&&await leaveViews([mounted.get(route)!]))finish();}}/>
  </View>;
  }
@@ -158,34 +160,40 @@ export function MobileWorkbench(p:Props){
  }
  function back(){
   if(layers.escapeKey(false,false))return;
-  if(opening)return;
-  if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected()))run(async()=>{
+  run(()=>routes.schedule(false,async()=>{
+  if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected())){
    const route=selected(),surface=mounted.get(route)!;
    if(!await backWithin(surface)&&await leaveViews([surface])&&selected()===route)finish();
-  });else finish();
+  }else finish();
+  }));
  }
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
  const extensions=()=>settings("extensions");
- async function visitRoute(route:string,root=false,handoff?:Handoff,rememberOrigin=false){
-  if(opening||!alive)throw Error("view_unavailable");
-  opening=true;
-  try{
+ async function visitRoute(route:string,root=false,handoff?:Handoff,rememberOrigin=false,pure=false){
+  let shown:string[]|undefined;
+  await routes.schedule(pure,async (latest,obsolete)=>{
+   if(!alive)throw Error("view_unavailable");
    const origin=trail(),previous=mounted.get(selected());
    if(handoff&&(!previous||!sameSurface(previous,handoff.source)))throw Error("cancelled");
    if(!handoff&&previous&&route!==selected()&&!await leaveViews([previous]))throw Error("cancelled");
+   if(root&&pure&&route!==selected()&&(!route||mounted.has(route))){
+    await Promise.race([obsolete,new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))]);
+   }
+   if(!latest()||origin!==trail())return;
    if(route.includes("/")&&!mounted.has(route)){
     const entry=find(route);
     if(!entry)throw Error("not_found");
     const surface=await openSurface(entry);
-    if(!alive){await closeSurface(surface);throw Error("cancelled");}
+    if(!latest()||!alive||origin!==trail()){await closeSurface(surface);return;}
     mounted.set(route,surface);
     visited.append(route);
    }
    const next=root?(route?[route]:[]):rememberOrigin&&origin.at(-1)!==route?[...origin,route]:visit(origin,route);
    const show=()=>{if(alive&&origin===trail()){navigate(next);return next;}};
-   if(handoff)handoff.stage(show);else return show();
-  }finally{opening=false;}
+   if(handoff)handoff.stage(show);else shown=show();
+  });
+  return shown;
  }
  const reach:Reach=async(target,handoff)=>{
   if(!hasView(target))throw Error("view_unavailable");
@@ -193,7 +201,12 @@ export function MobileWorkbench(p:Props){
   return deliverTo(target);
  };
  function open(route:string,result?:SearchRoute,root=false){
-  if(!opening)run(async()=>{if(result)await reach(result);else await visitRoute(route,root);});
+  const ticket=++tabTicket;
+  pressedTab.set(root?route:undefined);
+  run(async()=>{
+   try{if(result)await reach(result);else await visitRoute(route,root,undefined,false,true);}
+   finally{if(alive&&ticket===tabTicket)pressedTab.set(undefined);}
+  });
  }
  const showComponents=()=>open("library");
  function edit(){
@@ -253,7 +266,7 @@ export function MobileWorkbench(p:Props){
    void Promise.resolve().then(()=>{if(!alive)return;void snapshot();void status();void updateBadge().catch(()=>{});});
   }else reset();
  });
- cleanup(()=>{alive=false;round++;clearTimeout(release);clearInterval(statusPoll);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
+ cleanup(()=>{alive=false;routes.dispose();round++;clearTimeout(release);clearInterval(statusPoll);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
  const hidden=(show:boolean)=>show?"flex" as const:"none" as const;
  const attention=()=>!!issue();
  function Edit(){
@@ -306,8 +319,9 @@ export function MobileWorkbench(p:Props){
  {!secondary()&&!!tabs().length&&<View testID="mobile-tabs" class="flex-row" style={{height:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
  {[undefined,...tabs()].map(entry=>{
   const route=entry?.route??"",label=()=>entry?.view.title[p.locale]??t("workbench.mobileHome"),color=()=>theme()[selected()===route?"mobile-nav-active-text":"mobile-nav-text"];
-  return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onPress={()=>open(route,undefined,true)} class="items-center justify-center" style={{flex:1,paddingBottom:3}}>
-  <View class="items-center justify-center" style={{height:28,width:48,borderRadius:14,backgroundColor:selected()===route?theme()["mobile-nav-active-bg"]:"transparent"}}><Icon name={entry?.view.iconKey??"reeflat-grid-3x3"} color={color()} size={22}/></View>
+  return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onTouchStart={()=>pressedTab.set(route)} onTouchCancel={()=>pressedTab.set(undefined)} onTouchEnd={()=>pressedTab.set(undefined)}
+   onPress={()=>open(route,undefined,true)} class="items-center justify-center" style={{flex:1,paddingBottom:3}}>
+  <View class="items-center justify-center" style={{height:28,width:48,borderRadius:14,backgroundColor:pressedTab()===route?theme()["accent-soft"]:selected()===route?theme()["mobile-nav-active-bg"]:"transparent"}}><Icon name={entry?.view.iconKey??"reeflat-grid-3x3"} color={color()} size={22}/></View>
   <Text style={{fontSize:12,lineHeight:18,color:color()}}>{label()}</Text></View>;
  })}
  </View>}

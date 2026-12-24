@@ -49,6 +49,7 @@ impl Views {
 impl Surface {
     fn describe(&self, h: &Host) -> Value {
         let mut d = self.description.clone();
+        d["accessGeneration"] = json!(h.accounts.generation());
         d["contentRevision"] = json!(h.content_revision(self.binding.key()));
         if let Some(ticket) = &*self.navigation.lock().unwrap() {
             d["navigation"] = ticket.request.clone()
@@ -249,6 +250,29 @@ impl Host {
                 d[name] = value.clone()
             }
         }
+        d["deviceInspections"] = json!(
+            b.package
+                .operations
+                .keys()
+                .filter(|key| b.inspects_device_state(key))
+                .collect::<Vec<_>>()
+        );
+        d["readOperations"] = json!(
+            b.package
+                .operations
+                .values()
+                .filter(|op| op.descriptor.domain_operation_key == "read")
+                .map(|op| &op.descriptor.operation_key)
+                .collect::<Vec<_>>()
+        );
+        d["viewScope"] = json!(digest(canonical(&json!([
+            self.context,
+            b.installation,
+            b.revision,
+            b.package.digest(),
+            ctx.read_only,
+            ctx.view_client,
+        ]))?));
         let caps = self.client_capabilities(ctx);
         if !caps.is_empty() {
             d["clientCapabilities"] = json!(caps)

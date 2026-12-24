@@ -1,6 +1,7 @@
 import {translate} from "./language";
 import type {NoticeRoute} from "./notification-feed";
-import {pollViews,retirementChannel} from "./view-host";
+import {assistant} from "./assistant";
+import {invalidatePages,pollViews,retirementChannel} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
@@ -12,7 +13,7 @@ import {Desktop} from "./Desktop";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
 import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
 import {Button,shellTitlebar} from "./ShellControls";
-import {workbenchReceiver,type Receiver,acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
+import {authorization,workbenchReceiver,type Receiver,acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
 
 type Reminder = {jobId:string, status:string, fireAt:number, payload:{title:{zh:string,en:string}}};
 
@@ -22,6 +23,11 @@ function StartupScreen() {
   const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
   const shared=signal<Workbench["preferences"]|undefined>(undefined);
   const recovery=createWorkspaceRecovery();
+  effect(()=>{
+    authorization();session();
+    invalidatePages();assistant.reset();
+    cleanup(()=>{invalidatePages();assistant.reset();});
+  });
   let snapshots:Receiver|undefined;
   let context="",request=0,subscription="",afterSequence=0,checking=false;
   function applyWorkbench(current:Workbench){

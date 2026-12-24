@@ -1,5 +1,5 @@
 import {signal} from "nsh";
-import {invoke,type Plugin,type Workbench} from "./workbench";
+import {invoke,authorization,type Plugin,type Workbench} from "./workbench";
 import {sameSurface,type Surface} from "./view-host";
 import type {Reference} from "../../plugins/assistant/src/types";
 
@@ -21,10 +21,27 @@ export function shareSurface(expected:Surface,actual:Surface){
 }
 const changes=signal(0),configuration=signal(0);
 type ConversationOperation="sessions.create"|"sessions.read"|"sessions.reply-version"|"sessions.search"|"sessions.change"|"sessions.fork"|"sessions.delete"|"sessions.approval"|"groups.list"|"groups.create"|"groups.update"|"groups.delete"|"references.search"|"draft.read"|"draft.save"|"draft.attach"|"run.start"|"run.events"|"run.cancel"|"context.read"|"context.compact"|"confirmations.list"|"confirmations.decide"|"confirmations.check";
+const directory=new Map<string,Promise<unknown>>();
+let directoryScope="";
+export function assistantRead<T>(scope:string,operation:"settings.read"|"models.list"|"sessions.list"|"groups.list"|"confirmations.list"){
+ const owner=JSON.stringify([scope,authorization()]);
+ if(directoryScope!==owner){directoryScope=owner;directory.clear();}
+ const version=operation==="settings.read"||operation==="models.list"?configuration():changes();
+ const key=operation+"/"+version;
+ let pending=directory.get(key);
+ if(!pending){
+  pending=assistant.request<T>(operation);
+  directory.set(key,pending);
+  const issued=pending;
+  void pending.catch(()=>{if(directory.get(key)===issued)directory.delete(key);});
+ }
+ return pending as Promise<T>;
+}
 export const assistant={
  request:<Result>(operation:AssistantOperation|ConversationOperation,input:object={})=>invoke<Result>("platform.agent."+operation,input),
- changed:()=>changes.set(changes()+1),
- configurationChanged:()=>configuration.set(configuration()+1),
+ changed:()=>{directory.clear();changes.set(changes()+1);},
+ configurationChanged:()=>{directory.clear();configuration.set(configuration()+1);},
+ reset:()=>directory.clear(),
  changes,configuration
 };
 export function activeCredentials<T extends {external?:boolean;expiresAt?:number}>(sessions:T[],now:number){

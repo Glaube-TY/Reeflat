@@ -1,4 +1,5 @@
 import {View,Text,Image,Scroll,signal,effect,cleanup,type ScrollRef,type ViewRef,type GestureResponderEvent} from "nsh";
+import {ViewOwner} from "./view-host";
 import {Input} from "nsh/base";
 import {Button,ring} from "./ShellControls";
 import type {JSX} from "nsh/jsx-runtime";
@@ -59,20 +60,25 @@ export function IconPicker(props:{label:string;value?:string;disabled?:boolean;o
  return <View ref={node=>anchor=node} role="button" focusable accessibilityLabel={props.label} disabled={props.disabled} onPress={()=>void open()}><Text>{props.label}</Text></View>;
 }
 export function VirtualList<Row>(props:{rows:readonly Row[];footer?:()=>JSX.Element;onEnd?:()=>void;bind?:(scroll:(index:number)=>void)=>void;identify:(row:Row)=>string;render:(row:Row,index:number)=>JSX.Element}){
- const viewport=signal({top:0,height:0}),revision=signal(0),sizes=new Map<string,number>();
+ const owner=ViewOwner();
+ let anchor=owner?.offset()??0;
+ const viewport=signal({top:anchor,height:0}),revision=signal(0),sizes=new Map<string,number>();
  const range=()=>{revision();const box=viewport();return listWindow(props.rows.map(props.identify),sizes,box.top,box.height);};
  let scroll:ScrollRef;
  effect(()=>{
   if(!props.footer)return;
   const {top,height}=viewport();
+  if(owner&&!owner.foreground())return;
   if(height&&top+height+80>=range().offsets.at(-1)!){
    const frame=requestAnimationFrame(()=>props.onEnd?.());
    return ()=>cancelAnimationFrame(frame);
   }
  });
  props.bind?.(index=>{const offsets=range().offsets,{height,top}=viewport();if(index>=0&&index+1<offsets.length&&(offsets[index]<top||offsets[index+1]>top+height))scroll?.scrollTo({y:Math.max(0,offsets[index]-height/2),animated:false});});
- return <Scroll ref={node=>scroll=node} class="flex-1" onLayout={event=>{const old=viewport(),height=event.bounds.size.height;if(height!==old.height)viewport.set({...old,height});}}
-  onScroll={event=>{const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});if(!props.footer&&event.offset.y+old.height>=range().offsets.at(-1)!-8)props.onEnd?.();}}>
+ return <Scroll ref={node=>scroll=node} contentOffset={{y:anchor}} class="flex-1" onLayout={event=>{const old=viewport(),height=event.bounds.size.height;if(!height)return;
+   if(anchor&&props.rows.length){scroll?.scrollTo({y:anchor,animated:false});anchor=0;}
+   if(height!==old.height)viewport.set({...old,height});}}
+  onScroll={event=>{if(anchor||owner&&!owner.foreground())return;owner?.scrolled(event.offset.y);const old=viewport();if(old.top!==event.offset.y)viewport.set({...old,top:event.offset.y});if(!props.footer&&event.offset.y+old.height>=range().offsets.at(-1)!-8)props.onEnd?.();}}>
  <View style={{height:range().top}}/>{props.rows.slice(range().first,range().end).map((row,offset)=><View onLayout={event=>{const key=props.identify(row),height=event.bounds.size.height;if(height>0&&sizes.get(key)!==height){sizes.set(key,height);revision.set(revision()+1);}}}>{props.render(row,range().first+offset)}</View>)}<View style={{height:range().bottom}}/>{props.footer?.()}
  </Scroll>;
 }

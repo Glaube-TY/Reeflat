@@ -22,6 +22,17 @@ test("首页读取期间相同布局不误报编辑，实际变动仍保护草�
  expect(layoutUpdate(current,changed,false)).toBe("apply");
  expect(layoutUpdate(current,{...current,conflict:{heads:[],fingerprint:"c",branches:[]}},true)).toBe("deferred");
 });
+test("桌面首批三块并行，其余排队",async()=>{
+ const queue=openingQueue(3);
+ let running=0,maximum=0;
+ await Promise.all([1,2,3,4].map(()=>new Promise<void>(resolve=>queue(async()=>{
+  maximum=Math.max(maximum,++running);
+  await Promise.resolve();
+  running--;resolve();
+ }))));
+ expect(maximum).toBe(3);
+});
+
 test("卡片打开与摘要刷新并发、保护及恢复错峰",async()=>{
  const queue=openingQueue(),after:(()=>void)[]=[];
  let active=0,maximum=0;

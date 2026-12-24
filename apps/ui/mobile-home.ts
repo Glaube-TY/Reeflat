@@ -62,11 +62,11 @@ export function layoutUpdate(previous:HomeSnapshot,next:HomeSnapshot,protectedIn
  return protectedInput?"deferred":"apply";
 }
 export const mayRelease=(visible:boolean,protectedInput:boolean,elapsed:number)=>!visible&&!protectedInput&&elapsed>=releaseAfter;
-export function openingQueue(){
+export function openingQueue(limit:2|3=2){
  let count=0;
  const jobs:(()=>Promise<void>)[]=[];
  function pump(){
-  while(count<2&&jobs.length){
+  while(count<limit&&jobs.length){
    const job=jobs.shift()!;
    count++;
    void job().finally(()=>{count--;pump();});

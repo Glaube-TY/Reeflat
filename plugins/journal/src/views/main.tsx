@@ -136,10 +136,10 @@ export function JournalView(p:ViewProps){
   if(moving())return;
   moving.set(true);
   try{
-   const value=retained()??(recover?await client.recoverDraft()??await client.readDraft():await client.readDraft());
+   const [blank,value]=recover?[undefined,retained()??await client.recoverDraft()??await client.readDraft()]:await Promise.all([blankEntry(today),retained()??client.readDraft()]);
    if(!alive)return;
    if(recover&&value){retained.set(null);select(value.day);replace(value,true);enter();}
-   else{retained.set(value);replace(draftFrom(await blankEntry(today)));}
+   else{retained.set(value);replace(draftFrom(blank??await blankEntry(today)));}
    draftReady.set(true);draftError.set(false);
   }catch{draftError.set(true);message(t("journal.cannotReadTheDraft"));}
   finally{moving.set(false);}

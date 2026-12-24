@@ -39,13 +39,14 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  function select(key:string){
   if(key===selected()){focus();return;}
   const switchPage=()=>{
-   if(!keep(selected()))mountedTabs[tabs.findIndex(([id])=>id===selected())].set(false);
    mountedTabs[tabs.findIndex(([id])=>id===key)].set(true);
    selected.set(key);
-   requestAnimationFrame(()=>{focus();if(compact())strip?.scrollTo({x:Math.max(0,tabs.findIndex(([id])=>id===key)*108-size()/2+60),animated:false});});
+   requestAnimationFrame(()=>{if(selected()!==key)return;focus();if(compact())strip?.scrollTo({x:Math.max(0,tabs.findIndex(([id])=>id===key)*108-size()/2+60),animated:false});});
   };
-  if(!keep(selected())&&scope.writing.size)return;
-  if(dirty(false))protect(switchPage);else switchPage();
+  if(dirty(false)&&!scope.writing.size)protect(()=>{
+   mountedTabs[tabs.findIndex(([id])=>id===selected())].set(false);
+   switchPage();
+  });else switchPage();
  }
  function beforeClose(){
   if(scope.writing.size)return false;
@@ -84,7 +85,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  }
  function Panel(props:{index:number}){
   const index=props.index,Component=pages[index],mounted=mountedTabs[index],key=tabs[index][0];
-  return <View role="tabpanel" style={{display:selected()===key?"flex":"none",flex:1}}><Scroll>
+  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}><Scroll>
    <View style={{width:size()-2-(compact()?0:width()),paddingHorizontal:compact()?16:28,paddingVertical:compact()?12:16,gap:compact()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll></View>;
  }

@@ -7,5 +7,5 @@ export function AssistantView(props:ViewProps){
  if(!nav)return <Text role="status">{props.locale==="zh"?"助理对话暂不可用":"Assistant chat unavailable"}</Text>;
  let leave=async()=>true;
  props.session.bind(async()=>{},()=>leave());
- return <AssistantChat locale={props.locale} navigation={{...nav,openPanel:undefined}} visible={()=>!!props.visible&&!!props.active} writable={()=>props.available&&!props.readOnly&&!!props.active&&!!props.visible} guard={action=>leave=action}/>;
+ return <AssistantChat loading={props.session.loading} locale={props.locale} navigation={{...nav,openPanel:undefined}} visible={()=>!!props.visible&&!!props.active} writable={()=>props.available&&!props.readOnly&&!!props.active&&!!props.visible} guard={action=>leave=action}/>;
 }

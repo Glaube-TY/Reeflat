@@ -1,8 +1,14 @@
 import {test,expect} from "nsh/test";
-import {byDay,period,slots,read,generation,sources,heading,type RecordItem} from "../../plugins/calendar/src/calendar";
+import {byDay,period,slots,initialTimelineOffset,read,generation,sources,heading,type RecordItem} from "../../plugins/calendar/src/calendar";
 import {previewReminder,utcDate} from "./Dialog";
 import type {ViewSession} from "./view-host";
 import type {invoke} from "./workbench";
+
+test("日历首次滚动受可用高度限制",()=>{
+ expect(initialTimelineOffset(550)).toBe(280);
+ expect(initialTimelineOffset(740)).toBe(220);
+ expect(initialTimelineOffset(1020)).toBe(0);
+});
 
 type Call=ViewSession["operation"];
 const monday=new Date(2026,11,21);

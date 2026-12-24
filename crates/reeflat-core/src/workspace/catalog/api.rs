@@ -1,4 +1,15 @@
 use super::*;
+
+impl Binding {
+    pub(super) fn inspects_device_state(&self, operation: &str) -> bool {
+        self.builtin
+            && matches!(
+                (self.key(), operation),
+                ("journal", "draft") | ("accounting", "pending")
+            )
+    }
+}
+
 impl Host {
     pub(super) fn operation(
         self: &Arc<Self>,
@@ -66,7 +77,7 @@ impl Host {
         }
         let mut response = CallEffect::result(&result);
         response.may_write = write;
-        if write {
+        if write && !b.inspects_device_state(key) {
             self.invalidate(b.key())
         }
         Ok(response)

@@ -4,6 +4,7 @@ import {PluginAppIcon} from "./PluginAppIcon";
 import {DocumentIcon} from "./DocumentIcon";
 import {hoverPreview,type PreviewProtection} from "./HoverPreview";
 import {OperationError} from "../../packages/contracts/src/index";
+import {summaryPage} from "./view-host";
 import type {ViewProps} from "./PluginView";
 import {Button,contextMenu,Icon,ring,run,type Item} from "./ShellControls";
 import {summaryList,type SummaryItem,type SummaryPage} from "./shared-controls";
@@ -18,19 +19,23 @@ export function SummaryList(p:{host:ViewProps;title:string;locale:Language;empty
  let identity="",revision=0,controller:AbortController|undefined,menu:ViewRef,origin:ViewRef;
  const list=summaryList(()=>state.set(++revision),error=>error instanceof OperationError&&error.code==="conflict");
  const page=()=>{state();return list.state();};
- async function reload(){
+ let observed="";
+ async function reload(force=true){
   const {sessionId,generation,workspaceId,viewKey}=p.host.surface();
   const scope=JSON.stringify([sessionId,generation,workspaceId,viewKey,p.locale,p.scope]);
-  void p.version;
+  const next=JSON.stringify([scope,p.version,p.host.available]);
   if(!p.visible&&p.host.available)return false;
+  if(!force&&observed===next&&list.state().phase!=="failed")return true;
+  observed=next;
   if(!p.host.available||scope!==identity){controller?.abort();identity=scope;}
   await list.refresh(scope,p.host.available,()=>{
    controller=new AbortController();
-   return p.load(controller.signal);
+   const signal=controller.signal;
+   return summaryPage(p.host.surface(),JSON.stringify([p.locale,p.scope,p.version]),force,()=>p.load(signal));
   });
   return !controller?.signal.aborted&&list.state().phase==="ready";
  }
- effect(()=>{void reload();});
+ effect(()=>{void reload(false);});
  cleanup(p.host.session.summary(reload));
  cleanup(()=>{controller?.abort();list.dispose();});
  async function options(){

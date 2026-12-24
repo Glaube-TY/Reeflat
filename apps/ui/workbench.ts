@@ -16,17 +16,31 @@ export interface Declaration {role?:string;targetViewKey?:string;bento?:{default
 export interface Plugin {installationId?:string;revision?:number;context?:string;issue?:string;appIcon?:string;defaultViewKey?:string;searchSources?:SearchSourceInfo[];key:string;name:Names;installed:boolean;bundled:boolean;enabled:boolean;trustedBuiltin:boolean;registered:boolean;available?:boolean;views:Declaration[];maxInstances?:number|null}
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
+export const authorization=signal(0);
 let sequence=0;
 const readers:(()=>void)[]=[];
 let reading=0;
 const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||
  operation==="platform.ui.sidebars.read"||operation.startsWith("platform.agent.")&&/\.(list|read)$/.test(operation);
+export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>){
+ for(let attempt=0;;attempt++){
+  try{return await submit();}
+  catch(reason){
+   if(attempt>=3||(reason!=="Busy"&&(!(reason instanceof Error)||reason.message!=="Busy"))||
+    !["platform.workspaces.select","platform.workspaces.layout.read","platform.views.open","platform.views.close"].includes(operation))throw reason;
+   await new Promise<void>(resolve=>setTimeout(resolve,8<<attempt));
+  }
+ }
+}
 async function requestPacket(operation:string,packet:string,abort?:AbortSignal){
- if(!backgroundRead(operation))return host.call<string>("command",packet);
+ const submit=async()=>{
+  if(abort?.aborted)throw Error("cancelled");
+  return host.call<string>("command",packet);
+ };
+ if(!backgroundRead(operation))return admitNavigation(operation,submit);
  if(reading===2)await new Promise<void>(resume=>readers.push(resume));else reading++;
  try{
-  if(abort?.aborted)throw Error("cancelled");
-  return await host.call<string>("command",packet);
+  return await admitNavigation(operation,submit);
  }finally{
   const resume=readers.shift();
   if(resume)resume();else reading--;
@@ -39,6 +53,8 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  if(abort?.aborted)throw Error("cancelled");
  abort?.addEventListener("abort",cancel);
  try{
+ const boundary=/^platform\.(account\.(?!(?:status|methods|profile\.read|devices\.read|grants\.read|login\.limit\.status)$)|sync\.(bind|unbind|reset|connect|disconnect)|plugins\.(enable|disable|install|remove|update|permissions))/.test(operationId);
+ if(boundary)authorization.set(authorization()+1);
  const answer=JSON.parse(await requestPacket(operationId,packet,abort));
  if(operationId==="platform.views.invoke"&&answer.id===id&&answer.code!=="unknown"&&answer.code!=="plugin_outcome_unknown"&&Array.isArray(answer.systemReceipts)){
   for(const {installationId,requestId} of answer.systemReceipts){
@@ -46,6 +62,7 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
    catch{throw new OperationError("plugin_outcome_unknown");}
   }
  }
+ if(boundary)authorization.set(authorization()+1);
  if(!answer.ok)throw new OperationError(answer.code,answer.result);
  return answer.result;
  }finally{abort?.removeEventListener("abort",cancel);}
@@ -112,6 +129,57 @@ export function workbenchReceiver(initial:Workbench){
  return {current:visible,begin:()=>++serial,accept,reload};
 }
 export type Receiver=ReturnType<typeof workbenchReceiver>;
+
+export function navigationQueue(){
+ type Job={pure:boolean;ticket:number;run:(current:()=>boolean,obsolete:Promise<void>)=>Promise<void>;finish:()=>void;fail:(reason:unknown)=>void};
+ const waiting:Job[]=[];
+ let sequence=0,running=false,disposed=false,requested=0;
+ let supersede:(()=>void)|undefined;
+ async function drain(){
+  if(running)return;
+  running=true;
+  while(waiting.length){
+   const job=waiting.shift()!;
+   try{
+    if(disposed)throw Error("cancelled");
+    const obsolete=new Promise<void>(resolve=>{if(job.pure)supersede=resolve;});
+    await job.run(()=>!disposed&&(!job.pure||job.ticket===requested),obsolete);
+    job.finish();
+   }catch(reason){job.fail(reason);}finally{supersede=undefined;}
+  }
+  running=false;
+ }
+ function schedule(pure:boolean,run:Job["run"]){
+  const ticket=++sequence;
+  if(pure){
+   requested=ticket;supersede?.();
+   if(waiting.at(-1)?.pure)waiting.pop()!.finish();
+  }
+  return new Promise<void>((finish,fail)=>{
+   waiting.push({ticket,pure,run,finish,fail});
+   void drain();
+  });
+ }
+ return {schedule,dispose:()=>{disposed=true;supersede?.();}};
+}
+export function validTarget(snapshot:Workbench,id:string){
+ return snapshot.workspaces.some(row=>row.id===id&&!row.conflicted);
+}
+export async function confirmSelection(snapshots:Receiver,workspaceId:string,context:string,current:()=>boolean){
+ await serialize(context,async()=>{
+  if(!current())return;
+  const before=snapshots.current();
+  if(context!==before.context||!validTarget(before,workspaceId))throw Error("conflict");
+  if(before.activeWorkspaceId===workspaceId)return;
+  const ticket=snapshots.begin();
+  const result=await invoke<Selection&{workbenchState:string}>("platform.workspaces.select",{workspaceId,selectionState:before.selectionState,context});
+  if(result.activeWorkspaceId!==workspaceId||context!==snapshots.current().context)throw Error("workspace_changed");
+  if(result.workbenchState!==before.state||!snapshots.accept({...before,activeWorkspaceId:workspaceId,selectionState:result.selectionState},ticket)){
+   const actual=await snapshots.reload();
+   if(actual.activeWorkspaceId!==workspaceId||!validTarget(actual,workspaceId))throw Error("conflict");
+  }
+ });
+}
 
 const commits=new Map<string,Promise<void>>();
 export function serialize<T>(context:string,execute:()=>Promise<T>){

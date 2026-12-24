@@ -96,6 +96,9 @@ export function byDay(records:RecordItem[],span:Period){
  return days;
 }
 export const hour=40;
+export function initialTimelineOffset(viewport:number){
+ return Math.min(7*hour,Math.max(0,24*hour-viewport));
+}
 export function slots(items:RecordItem[],day:Date,touch:boolean){
  const minutes=(date:Date)=>date<day?0:date>=addDays(day,1)?1440:date.getHours()*60+date.getMinutes();
  const blocks=items.filter(item=>item.start.length!==10).map(item=>{

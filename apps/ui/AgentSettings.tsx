@@ -67,7 +67,10 @@ export function AgentSettings(props:Page){
   try{
    const [configuration,profiles,rows]=await Promise.all([assistant.request<Settings>("settings.read"),assistant.request<Model[]>("models.list"),assistant.request<Memory[]>("memory.list")]);
    if(generation!==current)return;
-   settings.set(configuration);models.set(profiles);memories.set(rows);error.set("");assistant.configurationChanged();
+   const prior=settings();
+   const changed=prior&&(prior.context!==configuration.context||prior.state!==configuration.state||models().length!==profiles.length||profiles.some((model,index)=>model.id!==models()[index]?.id||model.revision!==models()[index]?.revision));
+   settings.set(configuration);models.set(profiles);memories.set(rows);error.set("");
+   if(changed)assistant.configurationChanged();
   }catch{if(current===generation)error.set(t("settings.cannotReadAssistantSettings"));}
  }
  void reload();

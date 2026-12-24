@@ -712,6 +712,10 @@ fn independent_services_and_revocation() -> Result<()> {
     );
     assert_ne!(reopened["surfaceId"], view["surfaceId"]);
     assert_ne!(reopened["generation"], view["generation"]);
+    assert_eq!(reopened["viewScope"], view["viewScope"]);
+    assert!(view["viewScope"].as_str().is_some_and(valid_digest));
+    assert!(array(&view, "readOperations").contains(&json!("read")));
+    assert!(view["accessGeneration"].is_u64());
     let surface = &reopened["surfaceId"];
     h.suspend_views();
     assert!(
@@ -1352,6 +1356,8 @@ fn desktop_workbench() -> Result<()> {
         json!({"context":host.context(),"workspaceId":workspace,"selectionState":initial["selectionState"]}),
     );
     assert_eq!(selected["activeWorkspaceId"], *workspace);
+    assert_eq!(selected["workbenchState"], initial["state"]);
+    assert_eq!(selected["selectionState"], read()["selectionState"]);
     assert_eq!(read()["activeWorkspaceId"], *workspace);
     let blocked = json!({"pluginKey":"welcome","operation":"read","offset":0});
     assert!(

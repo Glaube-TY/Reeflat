@@ -1,15 +1,17 @@
-import {invoke,type Locale,type Names} from "./workbench";
+import {authorization,invoke,type Locale,type Names} from "./workbench";
+import {resourceImage,type SummaryPage} from "./shared-controls";
 import {presentViewDialog} from "./Dialog";
 import {contextMenu,type Item} from "./ShellControls";
 import type {Point} from "./layers";
-import {host,type ViewRef} from "nsh";
+import {context,host,signal,type ViewRef} from "nsh";
 
 export type Destination={moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string};focus?:boolean;create?:boolean};
-export type Surface={surfaceId:string;sessionId:string;generation:number;moduleKey:string;viewKey:string;trustedBuiltin:boolean;mount:"desktop"|"mobilePrimary"|"mobileBento";cardId?:string;workspaceId?:string;panelId?:string;dialogRequestId?:string;contentRevision:number;navigation?:Destination&{id:string};readOnly:boolean};
+export type Surface={viewScope?:string;accessGeneration?:number;readOperations?:string[];deviceInspections?:string[];surfaceId:string;sessionId:string;generation:number;moduleKey:string;viewKey:string;trustedBuiltin:boolean;mount:"desktop"|"mobilePrimary"|"mobileBento";cardId?:string;workspaceId?:string;panelId?:string;dialogRequestId?:string;contentRevision:number;navigation?:Destination&{id:string};readOnly:boolean};
 type Deliver=(target:Destination)=>Promise<void>;
 type Retire=()=>Promise<boolean>;
 export type Handoff={source:Surface;stage:(show:()=>void)=>void};
 export type Reach=(target:Destination,handoff?:Handoff)=>Promise<Surface>;
+export const ViewOwner=context<ViewSession|undefined>(undefined);
 const live=new Map<string,ViewSession>();
 const waiting:(()=>void)[]=[];
 let running=0;
@@ -21,13 +23,67 @@ async function dispatchView<T>(send:()=>Promise<T>){
   if(resume)resume();else running--;
  }
 }
-const dirtyEditors=new Set<symbol>();
+const dirtyEditors=new Map<symbol,Surface|undefined>();
+const listeners=new Set<()=>void>();
+const publishReady=()=>{for(const notify of [...listeners])notify();};
+export function whenReady<T>(read:()=>T|undefined){
+ const found=read();
+ if(found!==undefined)return Promise.resolve(found);
+ return new Promise<T>((resolve,reject)=>{
+  const timeout=setTimeout(()=>{listeners.delete(check);reject(Error("view_unavailable"));},4500);
+  function check(){
+   const value=read();
+   if(value!==undefined){clearTimeout(timeout);listeners.delete(check);resolve(value);}
+  }
+  listeners.add(check);
+ });
+}
+const firstPages=new Map<string,{module:string;value:string;savedAt:number}>();
+const anchors=new Map<string,number>();
+const icons=new Map<string,string|null>();
+const revisions=new Map<string,number>();
+const versionOf=(key:string)=>pageGeneration+"/"+(revisions.get(key)??0);
+const restricted=/draft|password|secret|credential|authorization|cookie|token|base64|attachment|outcome|pending|ticket|privatekey|api[-_]?key|verification|body-read|binary|transfer|^(?:read|entry|open|launch|rebuild|export)$|(?:^|-)open-|^open-|^get-file|^download|^resource/i;
+export function pageValue(value:unknown){
+ if(!value||typeof value!=="object")return;
+ const encoded=JSON.stringify(value);
+ if(encoded.length<=65536&&!/"[^"]*(?:password|secret|credential|authorization|cookie|token|base64|privatekey|api[-_]?key|verificationcode|filebytes|filecontent|rawfile|attachmentbytes)[^"]*"\s*:/i.test(encoded))return encoded;
+}
+let pageGeneration=0;
+export function invalidatePages(module?:string,broadcast=true){
+ if(!module){pageGeneration++;firstPages.clear();anchors.clear();icons.clear();revisions.clear();return;}
+ revisions.set(module,(revisions.get(module)??0)+1);
+ if(module==="launcher"||module==="files")icons.clear();
+ for(const [id,page] of firstPages)if(page.module===module||broadcast&&page.module==="calendar"&&["tasks","journal","notes"].includes(module))firstPages.delete(id);
+}
+function rememberPage(key:string,module:string,value:string){
+ if(firstPages.size>=384)firstPages.delete(firstPages.keys().next().value!);
+ firstPages.set(key,{module,value,savedAt:Date.now()});
+}
+export async function summaryPage(surface:Surface,scope:string,force:boolean,load:()=>Promise<SummaryPage>){
+ if(!surface.trustedBuiltin||!surface.viewScope)return load();
+ const epoch=versionOf(surface.moduleKey),access=authorization();
+ const key=JSON.stringify(["summary",access,surface.moduleKey,surface.viewScope,surface.accessGeneration,surface.readOnly,surface.mount,surface.workspaceId,surface.panelId,surface.cardId,surface.viewKey,surface.contentRevision,scope]);
+ const hit=firstPages.get(key);
+ if(!force&&hit&&Date.now()>=hit.savedAt&&Date.now()-hit.savedAt<60000)return JSON.parse(hit.value) as SummaryPage;
+ const result=await load();
+ if(!result.next&&epoch===versionOf(surface.moduleKey)&&access===authorization()){
+  const encoded=pageValue(result);
+  if(encoded)rememberPage(key,surface.moduleKey,encoded);
+ }
+ return result;
+}
+export function pageKey(surface:Surface,operation:string,input:unknown){
+ const key=operation.slice(surface.moduleKey.length+1);
+ if(!surface.trustedBuiltin||!surface.viewScope||!surface.readOperations?.includes(key)||restricted.test(key)||!pageValue(input))return;
+ return JSON.stringify([authorization(),surface.accessGeneration,surface.viewScope,surface.mount,surface.workspaceId,surface.panelId,surface.cardId,surface.viewKey,surface.readOnly,surface.contentRevision,operation,input]);
+}
 let browser=false;
-export function editorProtection(){
+export function editorProtection(owner=ViewOwner()?.surface()){
  const token=Symbol();
  return (dirty:boolean)=>{
   const before=dirtyEditors.size>0;
-  if(dirty)dirtyEditors.add(token);else dirtyEditors.delete(token);
+  if(dirty)dirtyEditors.set(token,owner);else dirtyEditors.delete(token);
   if(browser&&before!==(dirtyEditors.size>0))void host.call("window.retire",dirtyEditors.size>0).catch(()=>{});
  };
 }
@@ -55,6 +111,8 @@ export function retirementChannel(web:boolean){
 const current=(s:Surface)=>live.get(s.surfaceId);
 let polling=false;
 export async function pollViews(domains=new Set<string>(),reconcile=false){
+ if(reconcile)invalidatePages();
+ else for(const domain of domains)invalidatePages(domain);
  for(const session of live.values())session.changed(domains,reconcile);
  if(polling)return;
  polling=true;
@@ -76,24 +134,51 @@ export function navigationReceipt(s:Surface){
  return s.mount==="desktop"?{panelId:s.panelId}:{targetSurfaceId:s.surfaceId,targetGeneration:s.generation};
 }
 export async function deliverTo(target:Destination,workspaceId?:string){
- const until=Date.now()+4500;
- do{
-  for(const session of live.values()){
-   const s=session.surface();
-   if(s.trustedBuiltin&&s.moduleKey===target.moduleKey&&s.viewKey===target.viewKey&&
-     (workspaceId?s.mount==="desktop"&&s.workspaceId===workspaceId:s.mount==="mobilePrimary")){
-     await session.deliver(target);return s;
-   }
-  }
-  await new Promise(resolve=>setTimeout(resolve,25));
- }while(Date.now()<until);
- throw Error("view_unavailable");
+ const session=await whenReady(()=>[...live.values()].find(candidate=>{
+  const s=candidate.surface();
+  return candidate.bound()&&s.trustedBuiltin&&s.moduleKey===target.moduleKey&&s.viewKey===target.viewKey&&
+   (workspaceId?s.mount==="desktop"&&s.workspaceId===workspaceId:s.mount==="mobilePrimary");
+ }));
+ const surface=session.surface();
+ await session.deliver(target);
+ return surface;
 }
 type Menu={id:string;items:{key:string;title:Names;disabled:boolean;group?:string}[]};
 export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:Reach,update:(s:Surface)=>void,command=invoke,showDialog=presentViewDialog){
  const {moduleKey}=initial;
  let {surfaceId,generation}=initial;
  const protections=new Set<Retire>();
+ const requests=new Map<string,Promise<unknown>>();
+ const resumedReads=new Set<string>();
+ const recentReads=new Set<string>();
+ const owner=JSON.stringify([authorization(),initial.viewScope,initial.accessGeneration,initial.moduleKey,initial.viewKey,initial.workspaceId,initial.panelId,initial.cardId]);
+ let composing=false,writes=0;
+ const visible=signal(true);
+ let foreground=true,changed=false,first=true,resuming=false,waitingForContent=false;
+ const pendingDomains=new Set<string>();
+ let deferred:Surface|undefined,activation=0;
+ function resume(){
+  const ticket=++activation;
+  resuming=true;
+  for(const key of recentReads)if(firstPages.has(key))resumedReads.add(key);
+  recentReads.clear();
+  requestAnimationFrame(()=>{
+   if(!active||!foreground||ticket!==activation)return;
+   resuming=false;
+   if(deferred){deferred=undefined;update(surface);}
+   if(pendingDomains.size||changed){
+    sources?.(new Set(pendingDomains),changed);pendingDomains.clear();changed=false;
+   }
+  });
+ }
+ function settled(){
+  if(!operations&&!waitingForContent){
+   if(!first)return;
+   first=false;
+   publishReady();
+  }
+ }
+ function checkReady(){if(first)setTimeout(settled,0);}
  let dialogResult:{requestId:string;done:(confirmed:boolean)=>void}|undefined;
  let sources:((domains:Set<string>,reconcile:boolean)=>void)|undefined,operations=0;
  let refreshSummary:(()=>Promise<boolean>)|undefined;
@@ -142,7 +227,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    try{next=await request<Surface>("describe");}
    catch(error){
     if(active&&error instanceof Error&&["forbidden","unauthorized","permission_denied","revoked"].includes(error.message)){
-     surface={...surface,trustedBuiltin:false,readOnly:true};update(surface);
+     invalidatePages();surface={...surface,trustedBuiltin:false,readOnly:true};update(surface);
     }
     if(!active||!(error instanceof Error)||error.message!=="not_found"||claimed||!await leave())throw error;
     const {viewKey,mount,workspaceId,panelId,cardId}=surface;
@@ -163,8 +248,14 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     const sibling=session.surface();
     return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
    })))next={...next,contentRevision:previous.contentRevision};
+   const boundary=previous.viewScope!==next.viewScope||previous.accessGeneration!==next.accessGeneration||previous.trustedBuiltin!==next.trustedBuiltin||previous.readOnly!==next.readOnly;
+   if(boundary){invalidatePages();resumedReads.clear();recentReads.clear();}
+   else if(previous.contentRevision!==next.contentRevision)invalidatePages(moduleKey);
    surface=next;
-   if(previous.trustedBuiltin!==next.trustedBuiltin||previous.contentRevision!==next.contentRevision||previous.dialogRequestId!==next.dialogRequestId||previous.readOnly!==next.readOnly)update(next);
+   if(boundary||previous.dialogRequestId!==next.dialogRequestId){deferred=undefined;update(next);}
+   else if(previous.contentRevision!==next.contentRevision){
+    if(foreground&&!resuming)update(next);else deferred=next;
+   }
    if(next.navigation)await navigate(next.navigation);
    const head=next.dialogRequestId;
    if(active&&head)showDialog(next,locale,undefined,titlebar,{
@@ -186,11 +277,52 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   }finally{refreshing=false;if(dirty){dirty=false;void refresh().catch(()=>{});}}
  }
  async function operation<T>(key:string,input:unknown={},interaction=false){
-  operations++;
   const interactive=interaction&&surface.mount==="mobileBento";
+  const businessRead=!interactive&&(surface.readOperations?.includes(key)||surface.deviceInspections?.includes(key));
+  const thumbnail=businessRead&&key==="icon"&&(moduleKey==="launcher"||moduleKey==="files");
+  if(!thumbnail)operations++;
+  if(!businessRead)writes++;
   try{
    const source=surface;
-   const result=await request<T>(interactive?"interact":"invoke",{operationId:moduleKey+"/"+key,input,...(interactive?{generation}:{})});
+   const operationId=moduleKey+"/"+key;
+   const cacheKey=interactive?undefined:pageKey(source,operationId,input);
+   if(!foreground&&cacheKey&&!first)throw Error("cancelled");
+   const icon=!!cacheKey&&thumbnail;
+   if(icon&&icons.has(cacheKey!)){
+    const pngBase64=icons.get(cacheKey!);
+    return (pngBase64?{pngBase64}:null) as T;
+   }
+   if(cacheKey&&recentReads.size<32)recentReads.add(cacheKey);
+   const hit=cacheKey&&firstPages.get(cacheKey);
+   const resumed=cacheKey&&resumedReads.delete(cacheKey);
+   if(hit&&(first||resuming||resumed))return JSON.parse(hit.value) as T;
+   const requestKey=cacheKey&&versionOf(moduleKey)+cacheKey;
+   const pending=requestKey&&requests.get(requestKey);
+   if(pending)return await pending as T;
+   if(!businessRead)invalidatePages(moduleKey,false);
+   const version=versionOf(moduleKey);
+   const access=authorization();
+   const response=request<T>(interactive?"interact":"invoke",{operationId,input,...(interactive?{generation}:{})}).then(result=>{
+    if(cacheKey&&(access!==authorization()||source.viewScope!==surface.viewScope||source.accessGeneration!==surface.accessGeneration||!surface.trustedBuiltin||source.readOnly!==surface.readOnly))throw Error("forbidden");
+    return result;
+   });
+   if(requestKey)requests.set(requestKey,response);
+   const result=await response.catch(reason=>{
+    if(icon&&cacheKey&&reason?.code==="capability_unavailable"&&version===versionOf(moduleKey)&&access===authorization()){
+     if(icons.size>=160)icons.delete(icons.keys().next().value!);
+     icons.set(cacheKey,null);
+    }
+    throw reason;
+   }).finally(()=>{if(requestKey)requests.delete(requestKey);});
+   if(cacheKey&&version===versionOf(moduleKey)&&source.contentRevision===surface.contentRevision&&surface.trustedBuiltin&&source.readOnly===surface.readOnly){
+    if(icon){
+     const image=resourceImage(result);
+     if(icons.size>=160)icons.delete(icons.keys().next().value!);
+     icons.set(cacheKey,image?.split(",")[1]??null);
+    }
+    const encoded=pageValue(result);
+    if(encoded)rememberPage(cacheKey,moduleKey,encoded);
+   }
    if(moduleKey==="launcher"&&key==="launch"&&(result as {state?:string}|null)?.state==="client-required"){
     const {uri}=result as {uri?:string};
     if(!source.trustedBuiltin||source.viewKey!=="main"||source.readOnly||source.mount==="mobileBento"||typeof uri!=="string"||!/^https?:\/\/[^/\\\s?#]/i.test(uri)||/[\\\s\u0000-\u001f]/.test(uri))throw Error("forbidden");
@@ -200,7 +332,11 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    }
    return result;
   }
-  finally{operations--;if(!operations)void refresh().catch(()=>{});}
+  finally{
+   if(!thumbnail)operations--;
+   if(!businessRead){writes--;void refresh().catch(()=>{});}
+   if(!operations)checkReady();
+  }
  }
  async function menu(keys:string[],input:object,point:Point,origin?:ViewRef){
   const {id,items}=await request<Menu>("menu.open",{keys,input});
@@ -222,16 +358,32 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   return active&&surface.dialogRequestId===requestId&&!submitting&&await canRetire();
  }
  const session={surface:()=>surface,refresh,operation,menu,reach,leave,prepareWindowClose,
-  changed(domains:Set<string>,reconcile:boolean){sources?.(domains,reconcile);},
+  bound:()=>active&&!!deliver,
+  ready:()=>active&&!first,
+  loading(value:boolean){waitingForContent=value;if(!value)checkReady();},
+  offset:(initial=0)=>anchors.get(owner)??initial,
+  foreground:visible,
+  scrolled(y:number){if(foreground&&active)anchors.set(owner,y);},
+  visible(value:boolean){
+   if(value&&!foreground)resume();
+   if(!value&&foreground){activation++;resuming=false;resumedReads.clear();}
+   foreground=value;visible.set(value);
+  },
+  changed(domains:Set<string>,reconcile:boolean){
+   if(!sources||!domains.size&&!reconcile)return;
+   if(foreground&&!resuming)sources(domains,reconcile);
+   else{for(const domain of domains)pendingDomains.add(domain);changed||=reconcile;}
+  },
   watchSources(receive:(domains:Set<string>,reconcile:boolean)=>void){sources=receive;return ()=>{sources=undefined;};},
-  protected:()=>!!(operations||claimed||submitting||surface.dialogRequestId||dirtyEditors.size),
+  composition(value:boolean){composing=value;},
+  protected:()=>!!(composing||writes||claimed||submitting||surface.dialogRequestId||[...dirtyEditors.values()].some(owner=>owner&&sameSurface(owner,surface))),
   afterDialog(requestId:string,done:(confirmed:boolean)=>void){dialogResult={requestId,done};},
   protect(guard:Retire){protections.add(guard);return ()=>{protections.delete(guard);};},
   summary(reload:()=>Promise<boolean>){refreshSummary=reload;return ()=>{if(refreshSummary===reload)refreshSummary=undefined;};},
   reloadSummary:()=>refreshSummary?.()??Promise.resolve(true),
   openDetail:(viewKey:string,operationKey:string,input:{id:string},focus=false,provider=moduleKey)=>reach({moduleKey:provider,viewKey,focus,detail:{operationKey,entityId:input.id}}),
   back:async()=>false,
-  bind(onTarget:Deliver,beforeLeave:Retire,back?:()=>Promise<boolean>){deliver=onTarget;retire=beforeLeave;if(back)session.back=back;},
+  bind(onTarget:Deliver,beforeLeave:Retire,back?:()=>Promise<boolean>){deliver=onTarget;retire=beforeLeave;if(back)session.back=back;publishReady();},
   async deliver(target:Destination){
    if(!active||!deliver)throw Error("view_unavailable");
    await deliver(target);
@@ -242,12 +394,15 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  return session;
 }
 export type ViewSession=ReturnType<typeof connectView>;
+export const composition=(surface:Surface,active:boolean)=>current(surface)?.composition(active);
+export const contentReady=(surface:Surface)=>current(surface)?.ready()??false;
 export const protectedView=(surface:Surface)=>current(surface)?.protected()??true;
 export const refreshCard=(surface:Surface)=>current(surface)?.reloadSummary()??Promise.resolve(false);
 export const backWithin=(surface:Surface)=>current(surface)?.back()??Promise.resolve(false);
 export function registerViewSession(...args:Parameters<typeof connectView>){
  const session=connectView(...args);
  live.set(args[0].surfaceId,session);
+ session.loading(false);publishReady();
  void session.refresh().catch(()=>{});
  return session;
 }

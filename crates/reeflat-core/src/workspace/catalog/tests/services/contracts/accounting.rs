@@ -61,7 +61,9 @@ fn accounting_balances_and_schedules() -> Result<()> {
             send("outcome", json!({"requestId":entry["requestId"]}))?["outcome"],
             "confirmed"
         );
+        let revision = host.content_revision("accounting");
         assert_eq!(send("pending", json!({}))?, json!([]));
+        assert_eq!(host.content_revision("accounting"), revision);
         let entries = send("entries", json!({"month":"2026-04"}))?;
         entry["expectedRevision"] = json!(1);
         entry["expectedVersionId"] = entries["items"][0]["versionId"].clone();

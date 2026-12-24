@@ -110,6 +110,7 @@ struct Client {
 pub(super) struct Accounts {
     client: Option<Client>,
     access: Mutex<Option<SyncAccess>>,
+    generation: AtomicU64,
 }
 impl Host {
     pub(super) fn sync_guard(&self, operation: &str) -> AccountResult<Option<broker::Current>> {
@@ -170,6 +171,7 @@ impl Accounts {
         let accounts = Self {
             client,
             access: Mutex::default(),
+            generation: AtomicU64::default(),
         };
         if let Some(c) = &accounts.client
             && let Ok(s) = c.session()
@@ -181,6 +183,9 @@ impl Accounts {
     #[cfg(test)]
     pub(super) fn test_account(&self, account: &str) {
         self.update(&json!({"account":{"accountId":account}}));
+    }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
     pub(super) fn invalidate(&self) {
         self.update(&Value::Null)
@@ -196,6 +201,7 @@ impl Accounts {
         {
             return;
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(old) = access.take() {
             old.valid.store(false, Ordering::Release)
         }

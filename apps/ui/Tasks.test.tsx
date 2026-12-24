@@ -1,6 +1,6 @@
 import {createTasksClient} from "../../plugins/tasks/src/client";
 import {todayTime} from "../../plugins/tasks/src/views/today";
-import {recurrenceZone} from "../../plugins/tasks/src/views/main";
+import {needsTaskRefresh,recurrenceZone} from "../../plugins/tasks/src/views/main";
 import {expect,test} from "nsh/test";
 import {resetSelection,selectRange,deadlineDraft} from "../../plugins/tasks/src/Batch";
 import {taskError,taskMoment} from "../../plugins/tasks/src/Details";
@@ -85,4 +85,11 @@ test("宿主附件摘要与八千一百九十二字节边界往返",async()=>{
  expect(recurrenceZone("Asia/Shanghai")).toBe("china");
  expect(recurrenceZone("America/New_York")).toBe("us-eastern");
  expect(recurrenceZone("unavailable")).toBe("utc");
+});
+
+test("任务同版本返回保留已呈现列表，首次、变化和失败允许刷新",()=>{
+ expect(needsTaskRefresh(undefined,0,false)).toBe(true);
+ expect(needsTaskRefresh(2,2,false)).toBe(false);
+ expect(needsTaskRefresh(2,3,false)).toBe(true);
+ expect(needsTaskRefresh(2,2,true)).toBe(true);
 });

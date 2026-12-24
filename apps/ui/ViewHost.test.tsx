@@ -1,6 +1,7 @@
 import {createLayerRegistry} from "./layers";
 import {expect,open,test} from "nsh/test";
-import {connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,type Surface} from "./view-host";
+import {admitNavigation,navigationQueue} from "./workbench";
+import {summaryPage,invalidatePages,pageKey,pageValue,editorProtection,deliverTo,connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,type Surface} from "./view-host";
 import {hasView} from "./PluginView";
 import {summaryList} from "./shared-controls";
 import {light,dark} from "./kestrel";
@@ -8,6 +9,124 @@ import {storeLauncherIcon} from "./view-resources";
 import {DialogSession} from "./dialog-session";
 
 const mounted:Surface={moduleKey:"tasks",viewKey:"main",mount:"mobilePrimary",surfaceId:"a",sessionId:"s",generation:1,contentRevision:1,readOnly:false,trustedBuiltin:true};
+
+test("最后一次纯选择生效，返回原目标保留，深链各执行一次",async()=>{
+ const queue=navigationQueue(),calls:string[]=[];
+ let resume!:()=>void;
+ const start=new Promise<void>(resolve=>resume=resolve);
+ const first=queue.schedule(true,async current=>{await start;if(current())calls.push("B");});
+ const visit=(name:string,pure=true)=>queue.schedule(pure,async current=>{if(current())calls.push(name);});
+ const pending=[first,visit("C"),visit("A")];
+ resume();await Promise.all(pending);
+ expect(calls).toEqual(["A"]);
+ await Promise.all([visit("write",false),visit("confirm",false),visit("D"),visit("E")]);
+ expect(calls).toEqual(["A","write","confirm","E"]);
+});
+
+test("只重投未入队的导航请求，不重放业务写入和未知结果",async()=>{
+ let attempts=0;
+ const select=()=>++attempts===1?Promise.reject(Error("Busy")):Promise.resolve("ready");
+ expect(await admitNavigation("platform.workspaces.select",select)).toBe("ready");
+ expect(attempts).toBe(2);
+ for(const [operation,reason] of [["platform.views.invoke","Busy"],["platform.workspaces.select","unknown"],["platform.views.close","Busy"]]){
+  attempts=0;
+  await admitNavigation(operation,()=>{attempts++;return Promise.reject(reason);}).catch(error=>expect(error).toBe(reason));
+  expect(attempts).toBe(operation==="platform.views.close"?4:1);
+ }
+});
+
+test("新选择不等待旧回执，确认任务仍按序执行",async()=>{
+ const queue=navigationQueue(),visible:string[]=[];
+ let release!:()=>void;
+ const slow=new Promise<void>(resolve=>release=resolve);
+ const stale=queue.schedule(true,async(current,obsolete)=>{
+  await Promise.race([slow,obsolete]);
+  if(current())visible.push("old");
+ });
+ await queue.schedule(true,async()=>{visible.push("new");});
+ release();await stale;
+ expect(visible).toEqual(["new"]);
+});
+
+test("面板交付由目标绑定唤醒，编辑保护仅归所有者",async()=>{
+ const a=registerViewSession(mounted,"zh",0,async()=>mounted,()=>{},async<T,>()=>mounted as T);
+ const task={...mounted,surfaceId:"b",moduleKey:"journal"};
+ const b=registerViewSession(task,"zh",0,async()=>task,()=>{},async<T,>()=>task as T);
+ const protect=editorProtection(mounted);
+ protect(true);
+ expect(a.protected()).toBe(true);expect(b.protected()).toBe(false);
+ const delivery=deliverTo({moduleKey:"journal",viewKey:"main"});
+ b.bind(async()=>{},async()=>true);
+ expect((await delivery).surfaceId).toBe("b");
+ protect(false);expect(a.protected()).toBe(false);a.close();b.close();
+});
+
+test("宿主按声明去重首屏读取，分离授权、安装、版本与写入",async()=>{
+ invalidatePages();
+ const source={...mounted,moduleKey:"example",viewScope:"installation",accessGeneration:1,readOperations:["rows","draft"]};
+ const key=pageKey(source,"example/rows",{});
+ expect(!!key).toBe(true);
+ for(const change of [{contentRevision:3},{viewScope:"next"},{accessGeneration:2},{readOnly:true},{trustedBuiltin:false}])expect(pageKey({...source,...change},"example/rows",{})===key).toBe(false);
+ expect(pageKey(source,"example/save",{})).toBe(undefined);
+ expect(pageKey(source,"example/draft",{})).toBe(undefined);
+ expect(pageValue({contentBase64:""})).toBe(undefined);
+ let calls=0;
+ const open=()=>connectView({...source},"zh",0,async()=>source,()=>{},async<T,>(op:string)=>op.endsWith("invoke")?{items:[++calls]} as T:source as T);
+ const a=open();await Promise.all([a.operation("rows"),a.operation("rows")]);a.close();
+ const b=open();expect(await b.operation("rows")).toEqual({items:[1]});
+ await b.operation("save");await b.operation("save");expect(calls).toBe(3);
+ invalidatePages();await b.operation("rows");expect(calls).toBe(4);b.close();
+});
+
+test("摘要重挂复用完整首屏，手动刷新、换权、内容广播强制核对",async()=>{
+ const source={...mounted,viewScope:"installation",accessGeneration:2};
+ let count=0;
+ const load=async()=>({items:[{id:"1",title:String(++count)}]});
+ for(const force of [false,false,true])await summaryPage(source,"today",force,load);
+ expect(count).toBe(2);
+ await summaryPage({...source,accessGeneration:3},"today",false,load);
+ invalidatePages("tasks");await summaryPage(source,"today",false,load);
+ expect(count).toBe(4);
+ invalidatePages();
+});
+
+test("站点图标不可用时复用回退状态，失效后重新读取",async()=>{
+ invalidatePages();
+ const source={...mounted,moduleKey:"launcher",viewScope:"active",readOperations:["icon"]};
+ let calls=0;
+ const open=()=>connectView(source,"zh",0,async()=>source,()=>{},async<T,>(key:string)=>{
+  if(key.endsWith("invoke")){calls++;throw {code:"capability_unavailable"};}
+  return source as T;
+ });
+ const icon={source:"custom",id:"a"};
+ const first=open();
+ await first.operation("icon",icon).catch(()=>{});first.close();
+ const next=open();expect(await next.operation("icon",icon)).toBe(null);expect(calls).toBe(1);
+ invalidatePages("launcher");await next.operation("icon",icon).catch(()=>{});
+ expect(calls).toBe(2);next.close();invalidatePages();
+});
+
+test("隐藏面板合并变更，重新显示后核对最新版本",async()=>{
+ let revision=1;
+ const updates:number[]=[],events:string[][]=[];
+ const panel=connectView(mounted,"zh",0,async()=>mounted,next=>updates.push(next.contentRevision),async<T,>()=>({...mounted,contentRevision:revision}) as T);
+ panel.watchSources(domains=>events.push([...domains]));
+ panel.visible(false);
+ for(revision=2;revision<=3;revision++){
+  panel.changed(new Set(["tasks"]),false);
+  await panel.refresh();
+ }
+ expect(updates).toEqual([]);expect(events).toEqual([]);
+ const original=globalThis.requestAnimationFrame;
+ let paint!:(time:number)=>void;
+ try{
+  globalThis.requestAnimationFrame=callback=>{paint=callback;return 1;};
+  panel.visible(true);
+  expect(updates).toEqual([]);
+  paint(16);
+  expect(updates).toEqual([3]);expect(events).toEqual([["tasks"]]);
+ }finally{globalThis.requestAnimationFrame=original;panel.close();}
+});
 
 test("启动器按内容摘要复用，同步校验版本，删除后重写",async()=>{
  const calls:string[]=[];

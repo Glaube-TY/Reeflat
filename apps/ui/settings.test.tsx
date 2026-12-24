@@ -132,6 +132,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     return JSON.stringify({ok:true,result});
    }
    if(operationId==="platform.local-api.read")device.push("read");
+   if(initial==="seats-active"&&operationId==="platform.account.profile.read")device.push("profile");
    if(operationId==="platform.local-api.configure")writes.push(input);
    return JSON.stringify({ok:true,result:results[operationId]??{items:[],unreadCount:0}});
   }
@@ -140,6 +141,19 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("账号加载中可立即切走，页签往返不会重读账号",async()=>{
+ const {app,device}=await settingsApp(1280,"seats-active");
+ try{
+  await app.press("id:settings-tab-account");
+  await app.press("id:settings-tab-network");
+  await app.waitFor("id:服务端口");
+  await app.press("id:settings-tab-account");
+  await app.waitFor("text:已占用的安装席位：2");
+  await app.press("id:settings-tab-general");
+  await app.press("id:settings-tab-account");
+  expect(device.filter(key=>key==="profile")).toEqual(["profile"]);
+ }finally{app.dispose();}
+});
 test("满额接替与已登录释放分别列最近活动，确认前不变更安装",async()=>{
  const timestamp=localTime("2026-12-12T09:32:16Z","zh");
  const rows=["fixture-first-A0001234","fixture-next-A0001234"];

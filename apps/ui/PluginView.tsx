@@ -8,7 +8,7 @@ import {CapsulesView} from "../../plugins/capsules/src/views/main";
 import {TasksView} from "../../plugins/tasks/src/views/main";
 import {TodayTasks} from "../../plugins/tasks/src/views/today";
 import type {JSX} from "nsh/jsx-runtime";
-import {Text,signal,cleanup,computed,untracked,type Signal} from "nsh";
+import {Text,signal,effect,cleanup,computed,untracked,type Signal} from "nsh";
 import {Welcome} from "../../plugins/welcome/src/views/main";
 import {NotesView} from "../../plugins/notes/src/views/main";
 import {RecentNotes} from "../../plugins/notes/src/views/recent";
@@ -17,7 +17,7 @@ import {TopicNotes} from "../../plugins/notes/src/views/topic";
 import type {Item} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
-import {registerViewSession,type Surface,type Reach,type Destination,type ViewSession} from "./view-host";
+import {ViewOwner,registerViewSession,type Surface,type Reach,type Destination,type ViewSession} from "./view-host";
 
 type Context={locale:Language;assistant?:import("./assistant").AssistantNavigation;app?:import("./workbench").Plugin;components:()=>void;options?:Record<string,string>;visible?:boolean;active?:boolean;panelHeadersVisible?:boolean;workspaceMenu?:()=>Item[];bentoSize?:"S"|"W";returnFromDetail?:()=>Promise<void>};
 export type ViewProps=Context&{surface:()=>Surface;session:ViewSession;available:boolean;readOnly:boolean;contentRevision:number;openPrimary?:()=>Promise<void>;syncPolicy?:"local"|"hub-authoritative"};
@@ -65,13 +65,20 @@ export function PluginView(p:Context&{initial?:Surface;reach:Reach;titlebar?:num
  const surface=signal({...initial});
  const session=registerViewSession(initial,p.locale,p.titlebar??0,p.reach,surface.set);
  cleanup(()=>session.close());
+ const visible=computed(()=>{
+  const shown=p.visible!==false;
+  session.visible(shown);
+  return shown;
+ });
+ effect(()=>{visible();});
+ const active=computed(()=>visible()&&p.active!==false);
  const render=registry.get(initial.moduleKey+"/"+initial.viewKey);
  if(!render)return unavailable();
- const lease=computed(()=>surface().trustedBuiltin?surface().sessionId+"-"+surface().generation:"");
+ const lease=computed(()=>surface().trustedBuiltin?JSON.stringify([surface().sessionId,surface().generation,surface().viewScope,surface().accessGeneration,surface().readOnly]):"");
  const content=()=>render({surface,session,components:p.components,get options(){return p.options;},get locale(){return p.locale;},
-  get visible(){return p.visible??true;},get active(){return p.active??true;},get available(){return surface().trustedBuiltin;},
+  get visible(){return visible();},get active(){return active();},get available(){return surface().trustedBuiltin;},
   get readOnly(){return surface().readOnly;},get contentRevision(){return surface().contentRevision;},
   get panelHeadersVisible(){return p.panelHeadersVisible;},get bentoSize(){return p.bentoSize;},app:p.app,workspaceMenu:p.workspaceMenu,
   assistant:p.assistant,returnFromDetail:p.returnFromDetail,openPrimary:initial.mount==="mobileBento"?async()=>{await p.reach({moduleKey:initial.moduleKey,viewKey:"main"});}:undefined});
- return <>{lease()?untracked(content):unavailable()}</>;
+ return <ViewOwner.Provider value={session}>{lease()?untracked(content):unavailable()}</ViewOwner.Provider>;
 }
