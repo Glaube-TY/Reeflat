@@ -486,7 +486,59 @@ impl Host {
         }
     }
 }
+impl Root {
+    pub(crate) fn committed(&self, changes: &[Value]) {
+        if changes.is_empty() {
+            return;
+        }
+        let hosts = {
+            let mut listeners = self.listeners.lock().unwrap();
+            listeners.retain(|weak| weak.strong_count() > 0);
+            listeners
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        for host in hosts {
+            host.notify_content(changes, "sync")
+        }
+    }
+}
 impl Host {
+    pub(crate) fn content_revision(&self, domain: &str) -> u64 {
+        self.content
+            .lock()
+            .unwrap()
+            .get(domain)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(super) fn invalidate(&self, domain: &str) {
+        self.notify_content(&[json!({"domain":domain})], "local")
+    }
+    fn notify_content(&self, changes: &[Value], origin: &str) {
+        let mut versions = self.content.lock().unwrap();
+        let mut events = Vec::new();
+        for change in changes {
+            let domain = string(change, "domain");
+            if !plugin_key(domain) {
+                continue;
+            }
+            let version = versions.entry(domain.to_owned()).or_default();
+            *version += 1;
+            let entity = string(change, "entityId");
+            let kind = if entity.is_empty() {
+                "query.changed"
+            } else {
+                "entity.changed"
+            };
+            events.push(json!({"kind":kind,"spaceId":self.space,"domain":domain,"type":string(change,"type"),"entityId":entity,"revision":*version,"queryVersion":version.to_string(),"origin":origin,"requestId":string(change,"requestId"),"serverSeq":change["serverSeq"].as_u64().unwrap_or_default()}));
+        }
+        drop(versions);
+        if !events.is_empty() {
+            let _ = self.publish_entities(&events);
+        }
+    }
     pub fn publish_entities(&self, changes: &[Value]) -> Result<()> {
         for event in changes {
             require(

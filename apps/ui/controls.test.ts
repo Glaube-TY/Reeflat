@@ -2,6 +2,39 @@ import {test,expect} from "nsh/test";
 import {categoryStatistics,trendStatistics,currencyDecimal} from "./summary-statistics";
 import {resourceTile,resourceDisplay} from "./shared-controls";
 import {notificationCenter,instantFeedback,type Notice,type NoticeInvoke} from "./notification-feed";
+test("已展开摘要静默核对时保留第二页，切换范围拒绝迟到页",async()=>{
+ const list=summaryList(()=>{});
+ const row=(id:string)=>({id,title:id});
+ const page=(version:string)=>({items:[row("1"+version)],next:async()=>({items:[row("2"+version)]})});
+ await list.refresh("a",true,async()=>page("a"));
+ await list.more();
+ let release!:()=>void;
+ const pending=list.refresh("a",true,async()=>{
+  await new Promise<void>(resolve=>{release=resolve;});
+  return page("b");
+ });
+ expect(list.state().rows).toEqual([row("1a"),row("2a")]);
+ release();await pending;
+ expect(list.state().rows).toEqual([row("1b"),row("2b")]);
+ const stale=list.refresh("a",true,async()=>{await new Promise<void>(resolve=>{release=resolve;});return page("c");});
+ await list.refresh("b",true,async()=>page("d"));
+ release();await stale;
+ expect(list.state().rows).toEqual([row("1d")]);
+});
+test("同一范围的连续失效只追加一次，权限丢失立刻隔离",async()=>{
+ const list=summaryList(()=>{});
+ const page=(id:string)=>({items:[{id,title:id}]});
+ await list.refresh("scope",true,async()=>page("first"));
+ let respond!:(value:ReturnType<typeof page>)=>void,calls=0;
+ const first=list.refresh("scope",true,()=>new Promise(resolve=>{calls++;respond=resolve;}));
+ const updates=Array.from({length:12},(_,index)=>list.refresh("scope",true,async()=>{calls++;return page(String(index));}));
+ expect(list.state().phase).toBe("ready");
+ expect(list.state().rows).toEqual(page("first").items);
+ respond(page("obsolete"));await Promise.all([first,...updates]);
+ expect(calls).toBe(2);expect(list.state().rows).toEqual(page("11").items);
+ await list.refresh("scope",false,async()=>page("forbidden"));
+ expect(list.state().rows).toEqual([]);
+});
 import {paletteColors,resourceIconPixels,resourceImage,sidebarSize,listWindow,horizontalSwipe,summaryList} from "./shared-controls";
 import {documentImage,applicationImage} from "./document-images";
 test("三份通知列表独立翻页，重复条目不追加，已读和来源路由不当成即时反馈",async()=>{

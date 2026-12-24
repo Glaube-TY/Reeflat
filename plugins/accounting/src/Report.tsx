@@ -1,4 +1,5 @@
 import {View,Text,signal,effect,cleanup,type Signal} from "nsh";
+import {revalidation,coldIndicator} from "../../../apps/ui/shared-controls";
 import {CategoryChart} from "../../../apps/ui/CategoryChart";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {allPages,summarize} from "./client";
@@ -11,15 +12,16 @@ export function Report(p:{ctx:Ledger;month:string}){
  const {ctx}=p,{t}=ctx,today=localDay();
  const expanded=new Map<Currency,Signal<boolean>>();
  const loaded=signal<ReportPage|null>(null),failed=signal(false);
+ const refresh=revalidation(),cold=coldIndicator(()=>loaded()?.month!==p.month&&!failed());
  effect(()=>{
   const month=p.month;
   ctx.revision();
   if(!ctx.active())return;
   let live=true;cleanup(()=>live=false);
   failed.set(false);
-  void Promise.all([allPages<Entry>(ctx.invoke,"entries",{month},()=>live),allPages<Budget>(ctx.invoke,"budgets",{month},()=>live)])
+  void refresh(month,()=>Promise.all([allPages<Entry>(ctx.invoke,"entries",{month},()=>live),allPages<Budget>(ctx.invoke,"budgets",{month},()=>live)])
    .then(([rows,budgets])=>{if(live)loaded.set({month,budgets,...summarize(rows,false)});})
-   .catch(()=>{if(live){failed.set(true);ctx.tell("unableToReadTheReport");}});
+   .catch(()=>{if(live){failed.set(true);ctx.tell("unableToReadTheReport");}}));
  });
  function render(page:ReportPage){
   const {month,totals,budgets}=page;
@@ -48,5 +50,5 @@ export function Report(p:{ctx:Ledger;month:string}){
    <BudgetList ctx={ctx} rows={budgets} month={month} totals={totals}/>
   </View>;
  }
- return <View>{loaded()?.month===p.month?render(loaded()!):failed()?<Action ctx={ctx} label={t("reload")} press={ctx.reload}/>:<Text style={secondary()}>{t("loadingReport")}</Text>}</View>;
+ return <View>{loaded()?.month===p.month?render(loaded()!):failed()?<Action ctx={ctx} label={t("reload")} press={ctx.reload}/>:cold()?<Text style={secondary()}>{t("loadingReport")}</Text>:null}</View>;
 }

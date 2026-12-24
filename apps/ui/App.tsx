@@ -34,22 +34,38 @@ function StartupScreen() {
     const current=await (snapshots?.reload(true)??readWorkbench());
     if(ticket===request)applyWorkbench(current);
   }
+  let checkedAt=0;
+  type Events={subscriptionId:string;sequence:number;kind:string;value?:{domain:string;type:string}[]};
   async function updates(){
-    void pollViews();
     if(checking||!context||!active)return;
     checking=true;
+    const domains=new Set<string>();
+    let reconcile=Date.now()-checkedAt>=60000,resubscribed=false;
     try{
-      const result=subscription?await command<{sequence:number;kind:string}>("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0}):await command<{sequence:number;kind:string;subscriptionId:string}>("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
-      if("subscriptionId" in result)subscription=String(result.subscriptionId);
-      afterSequence=result.sequence;
-      if(!active&&subscription)await command("platform.events.close",{subscriptionId:subscription});
-    }catch(error){
-      if(error instanceof Error&&["not_found","forbidden","invalid_argument","cancelled"].includes(error.message)){
-        subscription="";afterSequence=0;
+      for(let batch=0;active&&batch<12;batch++){
+        const result:Events=subscription?await command("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0}):await command("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
+        subscription=result.subscriptionId;
+        afterSequence=result.sequence;
+        if(result.kind==="idle")break;
+        if(result.kind==="snapshot"){reconcile=true;resubscribed=checkedAt!==0;continue;}
+        for(const event of result.value??[])if(event.domain!=="platform"||!event.type||["workspace","workspace-panel","user-preferences"].includes(event.type))domains.add(event.domain);
+        if((result.value?.length??0)<24)break;
       }
+    }catch{
+      const expired=subscription;
+      subscription="";afterSequence=0;
+      if(expired)void command("platform.events.close",{subscriptionId:expired}).catch(()=>{});
+    }finally{checking=false;}
+    if(!active){
+      if(subscription)await command("platform.events.close",{subscriptionId:subscription});
+      return;
     }
-    finally{checking=false;}
-    if(active)await refreshTheme();
+    void pollViews(domains,resubscribed);
+    if(reconcile||domains.has("platform")){
+      await refreshTheme();
+      checkedAt=Date.now();
+      if(seed().mobile)homeRefresh.set(homeRefresh()+1);
+    }
   }
   const unread=signal(0),homeRefresh=signal(0);
   const packages=signal<ThemePackage[]>([]);
@@ -93,7 +109,7 @@ function StartupScreen() {
     await pulse();
   }
   let refresh: ReturnType<typeof setTimeout>;
-  effect(()=>{if(lifecycle()==="active"&&context)void Promise.resolve().then(refreshTheme).catch(()=>{});});
+  effect(()=>{if(lifecycle()==="active"&&context)void Promise.resolve().then(updates).catch(()=>{});});
   effect(()=>{if(seed().android)void host.call("surface.appearance",JSON.stringify({color:tokens().canvas,dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
   cleanup(()=>{active=false;if(subscription&&!checking)void command("platform.events.close",{subscriptionId:subscription}).catch(()=>{});appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
@@ -104,7 +120,6 @@ function StartupScreen() {
     return reply.result;
   }
   async function readPending() {
-    if(!initial&&seed().mobile&&lifecycle()==="active")homeRefresh.set(homeRefresh()+1);
     void updates().catch(()=>{});
     try {
       const page = await invoke("list",{feed:"pending",limit:10});

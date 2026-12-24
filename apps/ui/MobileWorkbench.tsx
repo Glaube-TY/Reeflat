@@ -11,7 +11,7 @@ import {workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,trans
 import {native,type SettingsScope} from "./SettingsControls";
 import {assistantDestination,shareSurface,shareWorkspace,type AssistantNavigation} from "./assistant";
 import type {Reference} from "../../plugins/assistant/src/types";
-import {entries,readHome,mobileHome,visit,homeWidth,columns,pullDistance,eligiblePull,refreshCards,type HomeSnapshot} from "./mobile-home";
+import {entries,readHome,mobileHome,layoutUpdate,visit,homeWidth,columns,pullDistance,eligiblePull,refreshCards,type HomeSnapshot} from "./mobile-home";
 import {MobileBento,openSurface,closeSurface,type Summary} from "./MobileBento";
 import {MobileHomeEditor} from "./MobileHomeEditor";
 import {Divider,Header,Tool,MobileSettings,inset} from "./MobileSettings";
@@ -68,8 +68,9 @@ export function MobileWorkbench(p:Props){
   try{
    const next=await readHome();
    if(!alive||ticket!==request)return;
-   if(selected()==="editor"||protectedCards()){issue.set("deferred");return;}
-   if(next.state!==home().state||!!next.conflict!==!!home().conflict)home.set(next);
+   const decision=layoutUpdate(home(),next,selected()==="editor"||protectedCards());
+   if(decision==="deferred"){issue.set(decision);return;}
+   if(decision==="apply")home.set(next);
    issue.set(next.conflict?"conflict":"");
   }catch{if(alive&&ticket===request)issue.set("loadFailed");}
  }

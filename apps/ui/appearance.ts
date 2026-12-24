@@ -63,16 +63,19 @@ export function resolveTokens(mode: Mode, system: "light" | "dark", overrides: P
 }
 
 export function themeSession(publish: (snapshot: ReturnType<typeof compose>) => void) {
-  let epoch = 0;
+  let epoch = 0, identity = "";
   return async (selected:string, packages: readonly ThemePackage[], mode:Mode, system:"light"|"dark", safeMode:boolean) => {
-    const revision = ++epoch;
     const current = selected !== defaultTheme && !safeMode ? packages.find(row => row.key === selected && row.installed && row.enabled && row.registered && row.available !== false && !row.issue) : undefined;
+    const next=JSON.stringify([selected,current?.installationId,current?.revision,mode,system,safeMode]);
+    if(next===identity)return;
+    identity=next;
+    const revision=++epoch;
     try {
       const assets = await current?.load(mode,system);
       const snapshot = compose(selected,mode,system,current,assets);
       if (revision === epoch) publish(snapshot);
     } catch {
-      if (revision === epoch) publish(compose(selected,mode,system));
+      if (revision === epoch) {identity="";publish(compose(selected,mode,system));}
     }
   };
 }

@@ -13,7 +13,7 @@ export function LoadMore(props:{label:string;disabled?:boolean;busy:boolean;onPr
 export function SummaryCard(props:{title:string;locale:Language;available:boolean;visible:boolean;readOnly:boolean;version:string;scope:string;load:()=>Promise<SummaryPage>;open:(id:string)=>Promise<unknown>;empty:string;limit?:number}){
  const tick=signal(0),failure=signal(false),busy=signal(false);const page=summaryList(()=>tick.set(tick()+1));
  const t=(key:string)=>translate(props.locale,key);
- effect(()=>{if(props.visible)void page.refresh(props.scope+"/"+props.version+"/"+String(props.readOnly),props.available,props.load);});
+ effect(()=>{void props.version;if(props.visible||!props.available)void page.refresh(JSON.stringify([props.scope,props.locale,props.readOnly]),props.available,props.load);});
  cleanup(()=>page.dispose());
  const state=()=>{tick();return page.state();};
  async function open(item:SummaryItem){if(busy()||!props.available)return;busy.set(true);failure.set(false);try{await props.open(item.id);}catch{failure.set(true);}finally{busy.set(false);}}

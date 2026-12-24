@@ -26,7 +26,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const narrow=computed(()=>windowSize().width<=600),hidden=computed(()=>narrow()||!current().preferences.workspaceSidebarVisible);
  const sidebarWidth=computed(()=>Math.min(Math.max(120,width()),480,Math.floor(windowSize().width*.55)));
  const top=()=>props.seed.desktop&&!fullscreen()?34:0;
- const rows=()=>current().workspaces;
+ const rows=computed(()=>current().workspaces);
+ const boardKey=computed(()=>current().activeWorkspaceId);
  let board:BoardActions|undefined;
  let saved:Sidebar,composing=false,workspaceNameFocused=false,settingsButton:ViewRef,assistantButton:ViewRef;
  run(async()=>{saved=await invoke<Sidebar>("platform.ui.sidebars.read");width.set(saved.widths[sidebarKey]??192);});
@@ -248,7 +249,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
 
   <View testID="workspace-frame" class="flex-1 flex-row">
    {!hidden()&&sidebar(false)}
-   {current().activeWorkspaceId?<Board assistant={navigation} attach={actions=>board=actions} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={editing()} setEdit={editing.set} change={change}/>:<View class="flex-1 items-center justify-center"><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
+   {boardKey()?<Board assistant={navigation} attach={actions=>board=actions} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={editing()} setEdit={editing.set} change={change}/>:<View class="flex-1 items-center justify-center"><Button label={t("newWorkspace")} press={()=>begin()}/></View>}
    {hidden()?<View class="absolute" style={{width:8,top:0,bottom:0,left:0}} onPress={popup} onMouseEnter={popup}/>:
     <View class="absolute flex-row" style={{left:sidebarWidth()-4,width:8,top:0,bottom:0}}>
      <SidebarSeparator name={sidebarKey} width={sidebarWidth()} min={120} max={Math.min(480,Math.floor(windowSize().width*.55))} container={windowSize().width} onResize={width.set} onCommit={commitWidth}/>

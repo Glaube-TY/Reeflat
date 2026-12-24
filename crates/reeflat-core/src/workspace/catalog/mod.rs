@@ -170,6 +170,7 @@ pub struct Host {
     safety: Mutex<lifecycle::Safety>,
     hub: Mutex<Hub>,
     wake: Condvar,
+    content: Mutex<BTreeMap<String, u64>>,
     revision: AtomicU64,
     reminders: Mutex<notifications::Reminders>,
     views: Mutex<Views>,
@@ -334,6 +335,7 @@ impl Host {
             safety: Mutex::new(safety),
             hub: Mutex::default(),
             wake: Condvar::new(),
+            content: Mutex::default(),
             revision: AtomicU64::new(1),
             reminders: Mutex::default(),
             views: Mutex::default(),
@@ -344,6 +346,11 @@ impl Host {
         host.recover_notifications()?;
         host.register()?;
         host.load()?;
+        host.root
+            .listeners
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&host));
         host.start_worker()?;
         host.connect()?;
         Ok(host)
@@ -561,7 +568,16 @@ impl Host {
                                         Some("config" | "files" | "data" | "jobs")
                                     ))
                             {
-                                h.changed()
+                                if let Ok(source) = caller(ctx) {
+                                    h.invalidate(source.binding.key())
+                                } else if name == "platform.plugins.configuration.write" {
+                                    h.invalidate(string(
+                                        &argument(bytes).unwrap_or_default(),
+                                        "key",
+                                    ))
+                                } else {
+                                    h.changed()
+                                }
                             }
                             response
                         }

@@ -362,7 +362,7 @@ impl Host {
         stores.changed();
         drop(stores);
         if result.is_ok() {
-            self.changed()
+            self.invalidate("platform")
         }
         result
     }

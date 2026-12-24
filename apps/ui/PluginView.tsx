@@ -67,9 +67,11 @@ export function PluginView(p:Context&{initial?:Surface;reach:Reach;titlebar?:num
  cleanup(()=>session.close());
  const render=registry.get(initial.moduleKey+"/"+initial.viewKey);
  if(!render)return unavailable();
- return render({surface,session,components:p.components,get options(){return p.options;},get locale(){return p.locale;},
+ const lease=computed(()=>surface().trustedBuiltin?surface().sessionId+"-"+surface().generation:"");
+ const content=()=>render({surface,session,components:p.components,get options(){return p.options;},get locale(){return p.locale;},
   get visible(){return p.visible??true;},get active(){return p.active??true;},get available(){return surface().trustedBuiltin;},
   get readOnly(){return surface().readOnly;},get contentRevision(){return surface().contentRevision;},
   get panelHeadersVisible(){return p.panelHeadersVisible;},get bentoSize(){return p.bentoSize;},app:p.app,workspaceMenu:p.workspaceMenu,
   assistant:p.assistant,returnFromDetail:p.returnFromDetail,openPrimary:initial.mount==="mobileBento"?async()=>{await p.reach({moduleKey:initial.moduleKey,viewKey:"main"});}:undefined});
+ return <>{lease()?untracked(content):unavailable()}</>;
 }

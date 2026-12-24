@@ -48,7 +48,7 @@ export function General(props:Page){
   const previous=notifications.value();
   return invoke("platform.notifications.configure",{enabled:previous.enabled,showPreview:previous.showPreview,state:previous.state,[key]:enabled});
  });
- const preferences=guarded(scope,"display",async()=>{await scope.reload();return scope.current().preferences;},scope.current().preferences);
+ const preferences=guarded(scope,"display",async()=>scope.current().preferences,scope.current().preferences);
  const panels=()=>scope.current().panels.filter(panel=>panel.workspaceId===scope.current().activeWorkspaceId);
  const manage=()=>dialog(scope,"manage-panels",t("workbench.manageWorkspacePanels"),560,()=> <>{panels().map(panel=>
   <Row inset title={panel.moduleKey+" · "+panel.viewKey}><Button variant="text" label={t("settings.remove")} press={()=>confirmAction(scope.locale(),t("workbench.removePanel")+" · "+panel.moduleKey,t("settings.remove"),()=>scope.change({action:"removePanel",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/></Row>)}</>);

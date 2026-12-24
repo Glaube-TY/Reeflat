@@ -428,11 +428,13 @@ impl SyncHub {
             let tx = s.db[1].unchecked_transaction()?;
             s.check_peer(&self.epoch, device)?;
             let mut stop = false;
+            let mut changes = Vec::new();
             for (index, (_, batch, hash)) in remaining[..take].iter().enumerate() {
                 tx.execute_batch("SAVEPOINT sync_item")?;
                 let receipt = match commit(&s, &path, &g.space_id, device, batch, hash) {
-                    Ok(value) => {
+                    Ok((value, committed)) => {
                         tx.execute_batch("RELEASE sync_item")?;
+                        changes.extend(committed);
                         value
                     }
                     Err(error) => {
@@ -473,6 +475,7 @@ impl SyncHub {
             tx.commit()?;
             s.changed();
             drop(s);
+            self.root.committed(&changes);
             let longest = held.max(publish.elapsed());
             let total = start.elapsed();
             let next = control.observe(longest.max(total), take);
@@ -582,7 +585,7 @@ fn commit(
     device: &str,
     b: &Batch,
     hash: &str,
-) -> Result<Value> {
+) -> Result<(Value, Vec<Value>)> {
     let db = &s.db[1];
     if let Some((old, receipt)) = db
         .query_row(
@@ -593,7 +596,7 @@ fn commit(
         .optional()?
     {
         require(old == hash, CONFLICT)?;
-        return parse(&receipt);
+        return Ok((parse(&receipt)?, vec![]));
     }
     s.check_sync_write(&b.epoch)?;
     let seq=Sequence(db.query_row("UPDATE sync_cursor SET latest_seq=latest_seq+1 WHERE space_id=? AND epoch=? RETURNING latest_seq",[space,&b.epoch],|r|r.get(0))?);
@@ -606,6 +609,15 @@ fn commit(
                 open_file(&object(path, &blob.sha256)?)?.metadata()?.len() == blob.bytes.0 as u64,
                 MISSING,
             )?
+        }
+        for check in u.changes.iter().filter(|change| u.pending_check(change)) {
+            let row = read_entity(db, &check.domain, &check.kind, &check.entity_id)?;
+            require(
+                row["deleted"] == false
+                    && row["conflicts"] == json!([])
+                    && row["fields"]["reeflatCollectionSchema"]["value"].is_string(),
+                DENY,
+            )?;
         }
         let (unit, result) = project_unit(db, path, u, None)?;
         results.push(result);
@@ -628,7 +640,13 @@ fn commit(
         "INSERT INTO hub_sync_receipts VALUES(?,?,?,?,?)",
         params![device, b.request_id, hash, encode(&receipt)?, seq.0],
     )?;
-    Ok(receipt)
+    let changes = entry
+        .units
+        .iter()
+        .flat_map(|unit| &unit.original.changes)
+        .map(|change| change.invalidation(&b.request_id, seq.0))
+        .collect();
+    Ok((receipt, changes))
 }
 pub type StreamPack = Box<dyn FnOnce(&mut dyn Write) -> Result<()> + Send>;
 pub struct Response {

@@ -1,4 +1,5 @@
 import {View,Text,Scroll,signal,computed,effect,cleanup,platform,lifecycle,untracked,type ViewRef} from "nsh";
+import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import {Input} from "nsh/base";
 import {translate,type MessageKey} from "../../i18n/messages.mts";
 import {assetDataURL} from "../../../../sdk/plugin/assets-client";
@@ -46,20 +47,32 @@ export function TasksView(p:ViewProps){
  const request=():TaskQuery=>({collection:collection(),query:query(),...collectionWindow(collection(),clock()),...filters(),...group()?{group:group()}:{}});
  function clear(multi=false){selection.set(resetSelection());selecting.set(multi);}
  function leaveDetail(){titleRange=undefined;detail.set("");selected.set(null);flush=async()=>true;dirty=false;updateProtection();}
- async function load(append=false){
+ const enqueue=revalidation(),cold=coldIndicator(()=>!page()&&reading());
+ function load(append=false){
+  if(append&&reading())return;
+  const identity=prior;
+  return enqueue(identity,async()=>{if(live&&identity===prior)await fetchTasks(append);});
+ }
+ async function fetchTasks(append:boolean){
   if(!p.active||!p.available||api.uncertain||busy()||append&&(reading()||!page()?.nextCursor))return;
   const turn=++sequence,params=request(),previous=rows(),cursor=append?page()?.nextCursor:null;
   reading.set(true);
   try{
    const next=await api.page({...params,...cursor?{cursor}:{}});
    if(turn!==sequence||!live)return;
+   while(!cursor&&next.nextCursor&&next.items.length<previous.length){
+    const more=await api.page({...params,cursor:next.nextCursor});
+    if(turn!==sequence||!live)return;
+    next.items.push(...more.items);next.nextCursor=more.nextCursor;
+    if(!more.items.length)break;
+   }
    const items=cursor?[...previous,...next.items]:next.items;
    if(new Set(items.map(row=>row.taskId)).size!==items.length)throw Error("conflict");
    page.set({...next,items});failed.set(false);
    const old=selection(),valid=(id:string)=>items.some(row=>row.taskId===id&&!row.seriesId);
    if(old.rangeStart&&!valid(old.rangeStart)||[...old.checked].some(id=>!valid(id)))selection.set({checked:new Set([...old.checked].filter(valid)),rangeStart:valid(old.rangeStart)?old.rangeStart:""});
    const id=detail();
-   if(id){const value=await api.read(id,true);if(turn===sequence&&live&&detail()===id)selected.set(value);}
+   if(id&&!dirty){const value=await api.read(id,true);if(turn===sequence&&live&&!dirty&&detail()===id)selected.set(value);}
   }catch(error){
    if(turn!==sequence||!live)return;
    if(cursor&&(error as {code?:string}).code==="conflict")return void load();
@@ -67,9 +80,10 @@ export function TasksView(p:ViewProps){
   }finally{if(turn===sequence)reading.set(false);}
  }
  effect(()=>{
-  if(!p.active||!p.available||lifecycle()!=="active")return;
-  const params=JSON.stringify(request());ctx.version;
-  untracked(()=>{if(params!==prior){prior=params;clear();page.set(undefined);}void load();});
+  if(!p.available){sequence++;prior="";page.set(undefined);selected.set(null);clear();return;}
+  if(!p.active||touch&&lifecycle()!=="active"&&prior)return;
+  const params=JSON.stringify([request(),p.locale]);ctx.version;
+  untracked(()=>{if(params!==prior){prior=params;sequence++;clear();page.set(undefined);}void load();});
  });
  effect(()=>{
   if(!p.active||lifecycle()!=="active")return;
@@ -315,7 +329,7 @@ export function TasksView(p:ViewProps){
    {selecting()&&<BatchTools ctx={ctx} rows={selectedRows()} trash={collection()==="trash"} apply={batch} exit={()=>clear()}/>}
    {failed()&&<Action ctx={ctx} label={t("reloadTasks")} press={()=>load()}/>}
    <View class="flex-1" style={{paddingHorizontal:8}}>
-    {!rows().length?<Text style={{paddingHorizontal:8,paddingVertical:16,color:muted()}}>{t(reading()?"loadingTasks":"noTasks")}</Text>:
+    {!rows().length?<Text style={{paddingHorizontal:8,paddingVertical:16,color:muted()}}>{page()?t("noTasks"):cold()?t("loadingTasks"):""}</Text>:
      <VirtualList rows={rows()} identify={row=>row.taskId} render={entry} onEnd={()=>{if(!failed())void load(true);}}
       footer={()=>page()?.nextCursor?<Action ctx={ctx} label={t("moreTasks")} disabled={reading()} press={()=>load(true)}/>:null}/> }
    </View>

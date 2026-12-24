@@ -237,6 +237,7 @@ impl Root {
             inner,
             gate,
             stop,
+            listeners: Mutex::default(),
             worker: Some(worker),
         })
     }

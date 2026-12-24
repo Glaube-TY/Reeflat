@@ -4,7 +4,7 @@ import type {Point} from "../../../../apps/ui/layers";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {ring,type Item} from "../../../../apps/ui/ShellControls";
-import {resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
+import {revalidation,resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
 import {ResourceList,resourceMenu,displayActions,sortResources,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
 import {pickLauncherIcon,storeLauncherIcon} from "../../../../apps/ui/view-resources";
 import {resourceRead,resourceObject} from "../../../../sdk/plugin/resource-client";
@@ -35,7 +35,9 @@ export function LauncherView(p:ViewProps){
   if(mode!==source()){selected.set("");cursor?.reset();source.set(mode);}
   display.set(presentation);
  }
- async function reload(){
+ const refresh=revalidation();
+ function reload(){return refresh(source(),readShortcuts);}
+ async function readShortcuts(){
   if(!live||!p.available)return;
   if(busy()){deferred=true;return;}
   controller.abort();controller=new AbortController();
@@ -57,7 +59,8 @@ export function LauncherView(p:ViewProps){
  }
  effect(()=>{
   void p.contentRevision;
-  if(p.available)untracked(()=>void reload());else controller.abort();
+  if(!p.available){controller.abort();prefs=undefined;page.set(undefined);selected.set("");}
+  else if(p.active!==false&&p.visible!==false)untracked(()=>void reload());
  });
  async function work(task:()=>Promise<void>,failure="actionUnconfirmedCheckTheCurrentList"){
   if(busy()||!writable())return;

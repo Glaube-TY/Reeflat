@@ -57,6 +57,10 @@ export const eligiblePull=(dx:number,dy:number,top:number,touches:number,blocked
 export const pullPhase=(dy:number)=>pullDistance(dy)>=56?"armed":"pulling";
 export const retryDelay=(index:number)=>Math.min(index,3)*42;
 export const releaseAfter=5000;
+export function layoutUpdate(previous:HomeSnapshot,next:HomeSnapshot,protectedInput:boolean){
+ if(previous.state===next.state&&previous.conflict?.fingerprint===next.conflict?.fingerprint)return "unchanged";
+ return protectedInput?"deferred":"apply";
+}
 export const mayRelease=(visible:boolean,protectedInput:boolean,elapsed:number)=>!visible&&!protectedInput&&elapsed>=releaseAfter;
 export function openingQueue(){
  let count=0;

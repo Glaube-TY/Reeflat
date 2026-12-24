@@ -1,3 +1,13 @@
+import {cleanup,effect,signal} from "nsh";
+export function coldIndicator(waiting:()=>boolean){
+ const delayed=signal(false);
+ effect(()=>{
+  if(!waiting()){delayed.set(false);return;}
+  const timer=setTimeout(()=>delayed.set(true),180);
+  cleanup(()=>clearTimeout(timer));
+ });
+ return delayed;
+}
 export function paletteColors(palette:string){
  return [...new Set(palette.trim().split(/\s+/).filter(value=>/^#[\da-f]{6}$/i.test(value)).map(value=>value.toLowerCase()).slice(0,16))];
 }
@@ -41,7 +51,26 @@ export function horizontalSwipe(report:(direction:"left"|"right")=>void,clock=Da
 }
 export interface SummaryItem {id:string;title:string;detail?:string;due?:"today"|"overdue";icon?:string|null}
 export interface SummaryPage {items:SummaryItem[];next?:()=>Promise<SummaryPage>}
+export function revalidation(){
+ let flight:Promise<void>|undefined,scope="",trailing:(()=>Promise<void>)|undefined;
+ return (key:string,read:()=>Promise<void>)=>{
+  if(flight&&key===scope){trailing=read;return flight;}
+  scope=key;trailing=undefined;
+  const drain=async()=>{
+   let next:(()=>Promise<void>)|undefined=read;
+   while(next){
+    await next();
+    if(flight!==pending)return;
+    next=trailing;trailing=undefined;
+   }
+  };
+  const pending:Promise<void>=drain().finally(()=>{if(flight===pending)flight=undefined;});
+  flight=pending;
+  return pending;
+ };
+}
 export function summaryList(notify:()=>void,conflict?:(reason:unknown)=>boolean){
+ const enqueue=revalidation();
  let first:()=>Promise<SummaryPage>;
  let epoch=0,scope="",rows:SummaryItem[]=[],next:SummaryPage["next"],phase:"idle"|"loading"|"ready"|"failed"="idle",paging=false;
  function state(){return {rows,more:!!next,phase,paging};}
@@ -51,12 +80,29 @@ export function summaryList(notify:()=>void,conflict?:(reason:unknown)=>boolean)
    rows=append?[...rows,...incoming]:incoming;next=page.next;phase="ready";
   }catch(reason){
    if(ticket!==epoch)return;
-   if(append&&conflict?.(reason)){next=undefined;rows=[];return await load(++epoch,first,false);}
+   if(append&&conflict?.(reason)){next=undefined;return await load(++epoch,first,false);}
    phase="failed";
   }finally{if(ticket===epoch){paging=false;notify();}}
  }
  return {state,async refresh(key:string,available:boolean,request:()=>Promise<SummaryPage>){
   first=request;
-  const ticket=++epoch;if(scope!==key||!available){rows=[];next=undefined;}scope=key;paging=false;phase=available?"loading":"idle";notify();if(available)await load(ticket,request,false);
- },async more(){if(!next||paging)return;paging=true;notify();await load(epoch,next,true);},dispose(){epoch++;rows=[];next=undefined;}};
+  const ticket=++epoch;
+  if(scope!==key||!available){rows=[];next=undefined;phase="idle";notify();}
+  scope=key;paging=false;
+  if(!available)return;
+  const limit=rows.length;
+  await enqueue(key,async()=>{
+   if(ticket!==epoch)return;
+   const timer=setTimeout(()=>{if(ticket===epoch&&phase==="idle"){phase="loading";notify();}},180);
+   try{await load(ticket,async()=>{
+    const page=await request();
+    while(ticket===epoch&&page.items.length<limit&&page.next){
+     const more=await page.next();
+     page.items.push(...more.items);page.next=more.next;
+     if(!more.items.length)break;
+    }
+    return page;
+   },false);}finally{clearTimeout(timer);}
+  });
+ },async more(){if(!next||paging)return;paging=true;notify();const ticket=epoch,request=next;await enqueue(scope,async()=>{if(ticket===epoch)await load(ticket,request,true);});},dispose(){epoch++;rows=[];next=undefined;}};
 }

@@ -17,6 +17,21 @@ export interface Plugin {installationId?:string;revision?:number;context?:string
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
 let sequence=0;
+const readers:(()=>void)[]=[];
+let reading=0;
+const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||
+ operation==="platform.ui.sidebars.read"||operation.startsWith("platform.agent.")&&/\.(list|read)$/.test(operation);
+async function requestPacket(operation:string,packet:string,abort?:AbortSignal){
+ if(!backgroundRead(operation))return host.call<string>("command",packet);
+ if(reading===2)await new Promise<void>(resume=>readers.push(resume));else reading++;
+ try{
+  if(abort?.aborted)throw Error("cancelled");
+  return await host.call<string>("command",packet);
+ }finally{
+  const resume=readers.shift();
+  if(resume)resume();else reading--;
+ }
+}
 export async function invoke<T>(operationId:string,input:object={},abort?:AbortSignal):Promise<T>{
  const id=abort?await invoke<string>("identity.allocate"):"shell"+ ++sequence;
  const packet=JSON.stringify({format:1,id,operationId,input});
@@ -24,7 +39,7 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  if(abort?.aborted)throw Error("cancelled");
  abort?.addEventListener("abort",cancel);
  try{
- const answer=JSON.parse(await host.call<string>("command",packet));
+ const answer=JSON.parse(await requestPacket(operationId,packet,abort));
  if(operationId==="platform.views.invoke"&&answer.id===id&&answer.code!=="unknown"&&answer.code!=="plugin_outcome_unknown"&&Array.isArray(answer.systemReceipts)){
   for(const {installationId,requestId} of answer.systemReceipts){
    try{await invoke("platform.system.actions.observe",{installationId,requestIds:[requestId],allowUnknown:false});}
@@ -75,12 +90,15 @@ export function workbenchReceiver(initial:Workbench){
  function accept(next:Workbench,ticket:number,background=false){
   const prior=visible();
   if(ticket!==serial||next.context!==prior.context||next.preferences.revision<prior.preferences.revision)return false;
-  const shape=({state,selectionState,...view}:Workbench)=>JSON.stringify(view);
-  if(shape(next)===shape(prior)){
+  const retain=<T>(before:T,after:T)=>JSON.stringify(before)===JSON.stringify(after)?before:after;
+  next.preferences=retain(prior.preferences,next.preferences);
+  next.workspaces=retain(prior.workspaces,next.workspaces);
+  next.panels=retain(prior.panels,next.panels);
+  if(background&&prior.activeWorkspaceId!==next.activeWorkspaceId)return false;
+  if(prior.activeWorkspaceId===next.activeWorkspaceId&&prior.panels===next.panels&&prior.workspaces===next.workspaces&&prior.preferences===next.preferences&&prior.preferencesConflicted===next.preferencesConflicted){
    prior.state=next.state;
    prior.selectionState=next.selectionState;
-  }else if(!background)visible.set(next);
-  else return false;
+  }else visible.set(next);
   return true;
  }
  async function reload(background=false){

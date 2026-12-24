@@ -340,8 +340,12 @@ impl Screen {
                 );
                 ShowWindow(*button, SW_SHOW);
             }
-            if visible && IsWindowVisible(self.window) == 0 {
-                ShowWindow(self.window, SW_SHOWNORMAL);
+            if IsWindowVisible(self.window) == 0 {
+                if visible {
+                    ShowWindow(self.window, SW_SHOWNORMAL);
+                } else if awaits_sync_choice(state["stage"].as_str().unwrap_or_default()) {
+                    ShowWindow(self.window, SW_SHOWNOACTIVATE);
+                }
             }
         }
     }
@@ -377,6 +381,10 @@ impl Drop for Screen {
             DeleteObject(self.background);
         }
     }
+}
+
+fn awaits_sync_choice(stage: &str) -> bool {
+    matches!(stage, "syncFailed" | "joinFailed")
 }
 
 fn sync_buttons(state: &Value) -> [&'static str; 3] {
@@ -652,7 +660,10 @@ pub fn dispatch(
             if !pending
                 && !recovery
                 && (pulse.elapsed() > Duration::from_secs(15)
-                    || !ready && stage != "publish" && changed.elapsed() > Duration::from_secs(45))
+                    || !ready
+                        && stage != "publish"
+                        && !awaits_sync_choice(&stage)
+                        && changed.elapsed() > Duration::from_secs(45))
             {
                 reason = "stalled";
                 recovery = true;
@@ -849,6 +860,9 @@ fn apply(host: &reeflat_core::workspace::catalog::Host, input: &str) -> Option<S
 }
 #[test]
 fn safe_start_choices() {
+    assert!(awaits_sync_choice("joinFailed"));
+    assert!(awaits_sync_choice("syncFailed"));
+    assert!(!awaits_sync_choice("sync"));
     assert_eq!(
         sync_buttons(&json!({"actions":["retry","choose","close"]})),
         ["retry", "choose", "close"]

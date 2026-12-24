@@ -634,6 +634,32 @@ fn independent_services_and_revocation() -> Result<()> {
     let change = call(&api, "platform.events.next", poll.clone());
     assert_eq!(change["value"], json!([event]));
     assert_eq!(call(&api, "platform.events.next", poll), change);
+    let previous = h.content_revision("provider");
+    h.changed();
+    assert_eq!(h.content_revision("provider"), previous);
+    let unrelated = h.content_revision("consumer");
+    let changes = (0..257)
+        .map(|i| json!({"domain":"provider","type":"item","entityId":i.to_string()}))
+        .collect::<Vec<_>>();
+    h.root.committed(&changes[..25]);
+    let next = |cursor: &Value| {
+        call(
+            &api,
+            "platform.events.next",
+            json!({"subscriptionId":stream["subscriptionId"],"afterSequence":cursor["sequence"],"waitMs":0}),
+        )
+    };
+    let full = next(&change);
+    assert_eq!(full["value"].as_array().unwrap().len(), 24);
+    let tail = next(&full);
+    assert_eq!(tail["value"].as_array().unwrap().len(), 1);
+    h.root.committed(&changes);
+    let compact = next(&tail);
+    assert_eq!(compact["value"][0]["kind"], "query.changed");
+    assert_eq!(compact["value"].as_array().unwrap().len(), 1);
+    assert_eq!(next(&compact)["kind"], "idle");
+    assert_eq!(h.content_revision("consumer"), unrelated);
+    assert!(h.content_revision("provider") > previous);
     call(
         &api,
         "platform.events.close",

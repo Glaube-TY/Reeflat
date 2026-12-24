@@ -1,5 +1,5 @@
 import {test,expect,open} from "nsh/test";
-import {type HomeLayout,columns,homeWidth,mobileHome,homeSizeError,homeRequest,openingQueue,retryDelay,refreshCards,mayRelease,leavePage,visit,pullDistance,pullPhase,eligiblePull} from "./mobile-home";
+import {type HomeLayout,columns,homeWidth,mobileHome,homeSizeError,homeRequest,openingQueue,retryDelay,refreshCards,layoutUpdate,mayRelease,leavePage,visit,pullDistance,pullPhase,eligiblePull} from "./mobile-home";
 import {matchEntries,restoreSearchFocus,searchBatch,debounceMs,roundBudgetMs,requestTimeoutMs,type SearchGroup} from "./mobile-search";
 import {acceptsTheme} from "./workbench";
 
@@ -14,6 +14,14 @@ test("首页内宽断点、布局容量、共享冲突",()=>{
  expect(()=>homeRequest(snapshot,{...mobileHome,tabs:mobileHome.icons},"r")).toThrow("invalid_argument");
 });
 
+test("首页读取期间相同布局不误报编辑，实际变动仍保护草稿",()=>{
+ const current={value:mobileHome,state:"one"};
+ const changed={...current,state:"two"};
+ expect(layoutUpdate(current,{...current},true)).toBe("unchanged");
+ expect(layoutUpdate(current,changed,true)).toBe("deferred");
+ expect(layoutUpdate(current,changed,false)).toBe("apply");
+ expect(layoutUpdate(current,{...current,conflict:{heads:[],fingerprint:"c",branches:[]}},true)).toBe("deferred");
+});
 test("卡片打开与摘要刷新并发、保护及恢复错峰",async()=>{
  const queue=openingQueue(),after:(()=>void)[]=[];
  let active=0,maximum=0;

@@ -1042,11 +1042,13 @@ fn managed_roundtrip() -> Result<()> {
         a.signing_identity()?.verifying_key().to_bytes().to_vec(),
     )]);
     let page = hub.pull(text(&welcome, "lease"), Sequence(0), 32, ms)?;
+    let peer = shared(b.clone(), &parent.path().join("second-settings"))?;
     assert!(b.apply_page(&epoch, &page, &authors).is_err());
+    assert_eq!(peer.content_revision("platform"), 0);
     assert_eq!(b.watermark(&epoch)?.2, 0);
     b.store_sync_object(&blob, &bytes[..])?;
     assert_eq!(b.apply_page(&epoch, &page, &authors)?.len(), 3);
-    let peer = shared(b.clone(), &parent.path().join("second-settings"))?;
+    assert!(peer.content_revision("platform") > 0);
     assert_eq!(read(&peer)?, selected);
     let mut wire = vec![];
     let cut = hub.cold_pack(text(&third, "lease"), ms, &mut wire)?;
@@ -1679,6 +1681,67 @@ fn rename_echo_then_create() -> Result<()> {
     );
     println!(
         "A to B kestrel-web, B to A reeflat-default. Local widths 0.55 and 0.85, sidebars 192 and 280"
+    );
+    let call = |name: &str, input: Value| -> Result<Value> {
+        let packet = json!({"format":1,"id":"record","operationId":name,"input":input});
+        let response = json!(
+            second_host
+                .api()
+                .handle_frame(&Default::default(), &encode(&packet)?)
+        );
+        assert_eq!(response["ok"], true, "{name} {response}");
+        Ok(response["result"].clone())
+    };
+    let bench = b.read_workbench()?;
+    let workspace = &bench["workspaces"][0]["id"];
+    let panel = id()?;
+    call(
+        "platform.workspaces.change",
+        json!({"context":second_host.context(),"state":bench["state"],"action":"createPanel","panelId":panel,"workspaceId":workspace,"moduleKey":"tasks","viewKey":"main","requestId":id()?}),
+    )?;
+    let view = call(
+        "platform.views.open",
+        json!({"mount":"desktop","key":"tasks","viewKey":"main","workspaceId":workspace,"panelId":panel,"dialogs":false}),
+    )?;
+    let send = |op: &str, input: Value| {
+        call(
+            "platform.views.invoke",
+            json!({"operationId":format!("tasks/{op}"),"surfaceId":view["surfaceId"],"input":input}),
+        )
+    };
+    let parent = id()?;
+    for (title, task, related) in [
+        ("Reading", parent.clone(), Value::Null),
+        ("Review", id()?, json!(parent)),
+    ] {
+        send(
+            "create",
+            json!({"taskId":task,"requestId":id()?,"values":{"title":title,"statusKey":"open","priorityKey":null,"startAt":null,"dueAt":"2035-06-01T12:00:00.000Z","sortKey":100,"parentId":related}}),
+        )?;
+    }
+    let reminder = id()?;
+    send(
+        "write-reminder",
+        json!({"requestId":id()?,"reminderId":reminder,"action":"create","ownerKind":"task","ownerId":parent,"expectedRevision":0,"values":{"anchorKind":"due","offsetSecondsBefore":3600,"enabled":true}}),
+    )?;
+    let batches = b.pending_batches(&epoch)?;
+    let frames = batches.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let before = host.content_revision("tasks");
+    let replies = hub.push(text(&second, "lease"), &frames, now() * 1000)?;
+    assert_eq!(replies.len(), frames.len());
+    for receipt in &replies {
+        assert_eq!(receipt["results"][0]["state"], "accepted");
+        b.acknowledge(&epoch, receipt)?;
+    }
+    assert!(host.content_revision("tasks") > before);
+    assert_eq!(host.content_revision("calendar"), 0);
+    let page = hub.pull(text(&second, "lease"), cursor, 16, now() * 1000)?;
+    b.apply_page(&epoch, &page, &authors)?;
+    assert!(b.pending_batches(&epoch)?.is_empty());
+    assert_eq!(a.entity("tasks", "task", &parent)?["conflicts"], json!([]));
+    assert_eq!(
+        a.entity("tasks", "reminder", &reminder)?["fields"]["taskId"]["value"],
+        parent
     );
     second_host.close();
     host.close();

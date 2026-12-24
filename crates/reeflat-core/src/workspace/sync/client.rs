@@ -434,11 +434,14 @@ impl HubClient {
                 }
             }
             active()?;
-            root.apply_page(epoch, &page, &authors)?;
+            let committed = root.apply_page(epoch, &page, &authors)?;
             if page["hasMore"] != true {
                 return require(pushing, Error("sync_switch_pending"));
             }
-            require(root.watermark(epoch)?.2 > after, MISSING)?;
+            require(
+                !committed.is_empty() && root.watermark(epoch)?.2 > after,
+                MISSING,
+            )?;
         }
     }
 }

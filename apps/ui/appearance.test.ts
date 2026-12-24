@@ -18,7 +18,7 @@ test("原 CSS 级联依赖在系统、显式模式与包覆盖后解析", () => 
 test("样式、图标、组合、加载失败与安全模式保持选中键", async () => {
   const snapshots: {selected:string;resolved:string;revision?:string;tokens:Record<keyof typeof light,string>;icons:typeof icons}[] = [];
   const switchTo = themeSession(snapshot => snapshots.push(snapshot));
-  const row = (load: ThemePackage["load"]):ThemePackage => ({key:"package",installationId:"installation",revision:"7",registered:true,available:true,enabled:true,installed:true,load});
+  const row = (load: ThemePackage["load"]):ThemePackage => ({key:"package",installationId:"installation"+snapshots.length,revision:"7",registered:true,available:true,enabled:true,installed:true,load});
   for (const [style,icon] of [[true,false],[false,true],[true,true]]) {
     await switchTo("package",[row(async()=>({style:style?{accent:"#123456"}:undefined,icons:icon?{"reeflat-add":icons["reeflat-close"]}:undefined}))],"light","light",false);
     const current=snapshots.at(-1)!;
@@ -31,6 +31,16 @@ test("样式、图标、组合、加载失败与安全模式保持选中键", as
   let read=false;
   await switchTo("package",[row(async()=>{read=true;return {};})],"system","dark",true);
   expect(read).toBe(false); expect(snapshots.at(-1)!.tokens.accent).toBe(dark.accent);
+});
+
+test("空闲与开关设置不重复加载同一主题",async()=>{
+ const snapshots:Snapshot[]=[];
+ const apply=themeSession(value=>snapshots.push(value));
+ const row:ThemePackage={key:"test",installationId:"one",revision:"1",registered:true,installed:true,enabled:true,load:async()=>({})};
+ for(let iteration=0;iteration<15;iteration++)await apply("test",[{...row}],"system","light",false);
+ expect(snapshots.length).toBe(1);
+ await apply("test",[{...row,revision:"2"}],"system","light",false);
+ expect(snapshots.length).toBe(2);
 });
 
 test("本机资源桥锁住同一修订并逐个回退图标与样式",async()=>{

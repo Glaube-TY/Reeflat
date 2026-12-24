@@ -652,8 +652,7 @@ impl RelayStream<'_> {
             require(transaction(&tx, &u.transaction.id)?.is_none(), FORK)?;
             project_unit(&tx, &path, u, None)?;
             for c in &u.changes {
-                events
-                    .push(json!({"type":"entity.changed","domain":c.domain,"entityId":c.entity_id}))
+                events.push(c.invalidation(&batch.request_id, 0))
             }
         }
         let head = heads
@@ -666,6 +665,8 @@ impl RelayStream<'_> {
         save_graph(&tx, &name, &json!(heads))?;
         tx.commit()?;
         s.changed();
+        drop(s);
+        root.committed(&events);
         Ok(events)
     }
 }

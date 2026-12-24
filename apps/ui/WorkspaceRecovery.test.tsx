@@ -70,6 +70,12 @@ test("旧响应与异上下文无效，仅令牌变化保留挂载对象",()=>{
  expect(receiver.accept({...workbench,context:"other"},receiver.begin())).toBe(false);
  expect(visible.state).toBe("updated");
  expect(visible.selectionState).toBe("second");
+ const renamed=JSON.parse(JSON.stringify(visible));
+ renamed.workspaces[0].name="Reading";
+ expect(receiver.accept(renamed,receiver.begin(),true)).toBe(true);
+ expect(receiver.current().panels===visible.panels).toBe(true);
+ expect(receiver.current().preferences===visible.preferences).toBe(true);
+ expect(receiver.current().workspaces[0].name).toBe("Reading");
 });
 
 test("写前重读允许等值推进，拒绝目标、成员、权限和信封变化",()=>{

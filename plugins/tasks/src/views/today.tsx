@@ -10,7 +10,7 @@ export function todayTime(due:Date,zh:boolean){
  return (zh?hour:hour%12||12)+":"+String(due.getMinutes()).padStart(2,"0")+(zh?"":hour<12?" AM":" PM");
 }
 export function TodayTasks(p:ViewProps){
- const t=labels(p.locale==="zh"),day=signal(localDay()),visible=()=>!!p.visible&&p.available&&lifecycle()==="active";
+ const t=labels(p.locale==="zh"),day=signal(localDay()),visible=()=>!!p.visible&&p.available&&(p.surface().mount==="desktop"||lifecycle()==="active");
  effect(()=>{
   if(!visible())return;
   let timer:ReturnType<typeof setTimeout>;
@@ -30,5 +30,5 @@ export function TodayTasks(p:ViewProps){
   })};
  }
  return <SummaryList host={p} locale={p.locale} visible={visible()} title={t("tasksToday")} icon="reeflat-tasks" mobile={p.surface().mount==="mobileBento"} openPrimary={p.openPrimary}
-  version={p.contentRevision+"/"+day()} empty={t("noTasksToday")} load={load} onOpen={async id=>{await p.session.openDetail("main","open-task",{id});}}/>;
+  scope={String(day())} version={String(p.contentRevision)} empty={t("noTasksToday")} load={load} onOpen={async id=>{await p.session.openDetail("main","open-task",{id});}}/>;
 }

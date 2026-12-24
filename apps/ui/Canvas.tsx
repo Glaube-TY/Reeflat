@@ -1,9 +1,10 @@
-import {Canvas,Text,computed,effect,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
+import {Canvas,Text,computed,effect,untracked,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "nsh/base";
-import {PluginView,hasView,viewSequence} from "./PluginView";
+import {PluginView,hasView} from "./PluginView";
 import {feedback} from "./Notifications";
+import {openingQueue} from "./mobile-home";
 import {deliverTo,leaveViews,type Reach,type Surface} from "./view-host";
 import {Button,confirmAction,contextMenu,ring,run,type Item} from "./ShellControls";
 import {presentPicker} from "./PanelPicker";
@@ -69,8 +70,24 @@ export function Board(props:BoardProps){
  const zh=()=>props.locale==="zh";
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
  const workspaceId=props.current.activeWorkspaceId!,context=props.current.context;
- const members=props.current.panels.filter(member=>member.workspaceId===workspaceId);
- const views=viewSequence<Panel>(panelView),panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
+ let members=props.current.panels.filter(member=>member.workspaceId===workspaceId);
+ const pool=Array.from({length:16},()=>signal<Panel|undefined>(undefined));
+ const rendered=pool.map(slot=>computed(()=>{
+  const panel=slot();
+  return panel&&untracked(()=>panelView(panel));
+ }));
+ const slots=new Map<string,Signal<Panel|undefined>>(),enqueue=openingQueue();
+ function reserve(id:string){
+  const used=new Set(slots.values()),slot=pool.find(row=>!used.has(row));
+  if(!slot)throw Error("view_unavailable");
+  slots.set(id,slot);
+  return slot;
+ }
+ const key=(member:Member)=>{
+  const plugin=props.plugins.find(row=>row.key===member.moduleKey);
+  return JSON.stringify([member.panelId,member.moduleKey,member.viewKey,plugin?.installationId,plugin?.revision]);
+ };
+ const panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
  const guides=signal<LayoutUpdate|null>(null),size=signal({width:1,height:1}),epoch=signal(0);
  const history=layoutJournal<Layouts>();
  const surfaces:Surface[]=[];
@@ -99,14 +116,41 @@ export function Board(props:BoardProps){
   }
   return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
  }
- run(async()=>{
+ async function attach(member:Member,index:number,slot:Signal<Panel|undefined>){
+  const id=key(member);
   await closingPanels;
-  const list:Panel[]=[];
-  for(const member of members){
-   if(!active)return;
-   list.push(await open(member,list.length));
+  if(!active||slots.get(id)!==slot)return;
+  const panel=await open(member,index);
+  if(!active)return;
+  if(slots.get(id)!==slot){
+   if(panel.surface){surfaces.splice(surfaces.indexOf(panel.surface),1);await close(panel.surface.surfaceId);}
+   return;
   }
-  if(active){panels.set(list);list.forEach(views.append);}
+  panels.set([...panels(),panel]);slot.set(panel);
+ }
+ effect(()=>{
+  const next=props.current.panels.filter(member=>member.workspaceId===workspaceId);
+  const ids=new Set(next.map(key));
+  untracked(()=>{
+   members=next;
+   for(const [id,slot] of slots){
+    if(ids.has(id))continue;
+    const removed=slot();
+    slot.set(undefined);slots.delete(id);
+    panels.set(panels().filter(panel=>panel!==removed));
+    if(removed?.surface){
+     const surface=removed.surface;
+     surfaces.splice(surfaces.indexOf(surface),1);
+     closingPanels=closingPanels.then(async()=>{await close(surface.surfaceId);});
+    }
+   }
+   for(const [index,member] of next.slice(0,16).entries()){
+    const id=key(member);
+    if(slots.has(id))continue;
+    const slot=reserve(id);
+    enqueue(async()=>{try{await attach(member,index,slot);}catch(reason){if(active&&slots.get(id)===slot)run(()=>{throw reason;});}});
+   }
+  });
  });
  const snapshot=():Layouts=>Object.fromEntries(panels().map(panel=>[panel.panelId,panel.box()]));
  async function persist(next:Layouts){
@@ -149,9 +193,8 @@ export function Board(props:BoardProps){
   if(!status.layout)await invoke("platform.workspaces.layout.write",{workspaceId,panelId,context,layoutState:status.layoutState,layout});
   },navigating?async member=>{
    if(!active)return;
-   const panel=await open(member,members.length);
-   if(!active)return;
-   members.push(member);panels.set([...panels(),panel]);views.append(panel);
+   const slot=reserve(key(member));
+   members.push(member);await attach(member,members.length-1,slot);
   }:undefined);
  }
  const reach:Reach=async target=>{
@@ -186,7 +229,7 @@ export function Board(props:BoardProps){
   const unlocked=computed(()=>!box().locked),pointerMask=signal(false),feedbackDirection=signal("");
   let hideTimer:ReturnType<typeof setTimeout>;
   cleanup(()=>clearTimeout(hideTimer));
-  const flush=()=>members.length===1&&full(box());
+  const flush=()=>panels().length===1&&full(box());
   const inset=()=>flush()?0:4;
   const offset=(side:"left"|"right"|"top"|"bottom")=>{
    const {x,y,width,height}=box();
@@ -275,7 +318,7 @@ export function Board(props:BoardProps){
  }
  return <View class="flex-1" style={{backgroundColor:theme().canvas}} onLayout={event=>size.set(event.bounds.size)}>
   <View class="absolute" style={{left:0,top:0,bottom:0,right:0}} onPress={()=>chosen.set("")} onContextMenu={event=>contextMenu("canvas",event.pagePosition,[],menu(),props.locale)}/>
-  {views.render()}
+  {rendered.map(cell=>cell())}
   {guides()?.verticalGuide!==undefined&&<View class="absolute" style={{left:guides()!.verticalGuide!*size().width,width:1,top:0,bottom:0,backgroundColor:theme().accent}}/>}
   {guides()?.horizontalGuide!==undefined&&<View class="absolute" style={{top:guides()!.horizontalGuide!*size().height,height:1,left:0,right:0,backgroundColor:theme().accent}}/>}
   {props.edit&&<>

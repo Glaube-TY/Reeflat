@@ -88,7 +88,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
    <View style={{width:size()-2-(compact()?0:width()),paddingHorizontal:compact()?16:28,paddingVertical:compact()?12:16,gap:compact()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll></View>;
  }
- presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>run(async()=>{try{await scope.reload();}finally{requestAnimationFrame(restore);}}),
+ presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
  content:()=><View role="dialog" style={{flexDirection:compact()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:10,overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border}}>
   {compact()?<Scroll horizontal ref={node=>strip=node} style={{height:53,flexGrow:0,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>{navigation()}</Scroll>:
   <View style={{width:width(),borderRightWidth:1,borderColor:theme()["border-soft"]}}>

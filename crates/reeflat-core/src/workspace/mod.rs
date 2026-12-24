@@ -292,6 +292,7 @@ fn directory_snapshot(
     Ok(result)
 }
 pub struct Root {
+    listeners: Mutex<Vec<std::sync::Weak<catalog::Host>>>,
     inner: Arc<Mutex<Stores>>,
     pub gate: UpdateGate,
     stop: std::sync::mpsc::Sender<()>,

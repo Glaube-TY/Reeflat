@@ -82,7 +82,7 @@ export function DatedNotes(p:ViewProps,kind:Kind){
  }
  const open=async(id:string)=>{await p.session.openDetail("main","open-source-note",{id},true);};
  return <SummaryList host={p} locale={p.locale} title={t(favorite?"favoriteNotes":topic?"topicNotes":"recentNotes")} icon={favorite?"reeflat-bookmark":topic?"reeflat-tag":"reeflat-notes"}
-  visible={!!p.visible&&p.available&&ready()} mobile={mobile} openPrimary={p.openPrimary} version={p.contentRevision+"/"+JSON.stringify(preferences())}
+  visible={!!p.visible&&p.available&&ready()} mobile={mobile} openPrimary={p.openPrimary} scope={JSON.stringify(preferences())} version={String(p.contentRevision)}
   empty={t(favorite?mobile?"noFavoriteNotes":"rightClickANoteInTheDocumentTree":invalid()?"invalidTopicFolder":!topic?"noNotesYet":configured()?"noMatchingNotes":"setFiltersToShowNotes")}
   load={load} onOpen={open} menu={topic&&mobile?undefined:menu}
   controls={topic&&!mobile?()=><TopicFilters locale={p.locale} settings={preferences} save={choose} bind={open=>filters=open} disabled={disabled()}/>:undefined}

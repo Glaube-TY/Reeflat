@@ -65,6 +65,18 @@ pub struct Change {
     pub blobs: Vec<Blob>,
 }
 impl Change {
+    fn invalidation(&self, request: &str, sequence: i64) -> Value {
+        let domain = if self.domain == "platform" && self.kind == "managed-file" {
+            self.fields
+                .get("moduleKey")
+                .and_then(|field| field.value.as_str())
+                .filter(|key| plugin_key(key))
+                .unwrap_or(&self.domain)
+        } else {
+            &self.domain
+        };
+        json!({"type":self.kind,"domain":domain,"entityId":self.entity_id,"requestId":request,"serverSeq":sequence})
+    }
     fn key(&self) -> String {
         format!("{}:{}/{}", self.domain, self.kind, self.entity_id)
     }
@@ -83,6 +95,26 @@ pub struct Unit {
     pub file_resolution: Option<Value>,
 }
 impl Unit {
+    fn pending_check(&self, change: &Change) -> bool {
+        change.domain != "platform"
+            && change.domain == self.rule
+            && change.op == "upsert"
+            && change.base_revision.is_none()
+            && change.fields.is_empty()
+            && change.patch.is_none()
+            && change.blobs.is_empty()
+            && self.changes.iter().any(|row| {
+                row.domain == change.domain
+                    && row
+                        .fields
+                        .get("reeflatCollectionSchema")
+                        .is_some_and(|field| field.value.is_string())
+                    && row
+                        .fields
+                        .values()
+                        .any(|field| field.value == change.entity_id)
+            })
+    }
     fn signed_records(&self) -> bool {
         if self.workspace_clear.is_some() || self.file_resolution.is_some() {
             return false;
@@ -101,6 +133,7 @@ impl Unit {
             }
             if c.domain == owner {
                 return c.base_revision.is_some()
+                    || self.pending_check(c)
                     || c.fields
                         .get("reeflatCollectionSchema")
                         .is_some_and(|f| f.value.is_string());
@@ -395,11 +428,29 @@ pub(super) fn project_unit(
         let mut v = read_entity(db, &c.domain, &c.kind, &c.entity_id)?;
         local_echo &= v["conflicts"] == json!([]);
         let prior: Sequence = serde_json::from_value(v["revision"].clone())?;
+        let same_parent = conflict
+            && c.domain != "platform"
+            && c.op == "upsert"
+            && c.base_revision.is_none()
+            && c.fields.contains_key("reeflatCollectionSchema")
+            && v["conflicts"] == json!([])
+            && c.fields.len() == v["fields"].as_object().ok_or(BAD)?.len()
+            && c.fields.iter().all(|(name, field)| {
+                v["fields"][name]["value"] == field.value
+                    && v["fields"][name]["clock"][2] == unit.transaction.writer_id
+            })
+            && committed.is_none_or(|entry| {
+                entry
+                    .changes
+                    .iter()
+                    .all(|row| row["entityId"] != c.entity_id || row["conflicts"] == json!([]))
+            });
         let divergent = if let Some(projection) = &mobile {
             projection.conflict && c.kind == "managed-file"
         } else {
             v["deleted"] == true && c.op != "restore"
                 || conflict
+                    && !same_parent
                     && c.fields
                         .iter()
                         .any(|(name, field)| v["fields"][name]["clock"] != json!(field.base))
@@ -522,6 +573,15 @@ impl Root {
         let batch = s.signed_batch(epoch, generation, request, changes, file_resolution)?;
         db.commit()?;
         s.changed();
+        drop(s);
+        self.committed(
+            &batch
+                .units
+                .iter()
+                .flat_map(|unit| &unit.changes)
+                .map(|change| change.invalidation(request, 0))
+                .collect::<Vec<_>>(),
+        );
         Ok(batch)
     }
 }
@@ -745,7 +805,7 @@ fn replay(
         }
         project_unit(db, path, u, Some(unit))?;
         for c in &u.changes {
-            events.push(json!({"type":"entity.changed","domain":c.domain,"entityId":c.entity_id}))
+            events.push(c.invalidation(&entry.request_id, entry.seq.0))
         }
     }
     db.execute(
@@ -812,6 +872,8 @@ impl Root {
         db.execute("INSERT OR REPLACE INTO sync_cursor(space_id,epoch,last_applied_seq,latest_seq,visible_seq,floor_seq,last_confirmed_at) VALUES(?,?,?,?,?,?,?)",params![space,epoch,after,latest.0,after,floor.0,now()])?;
         db.commit()?;
         s.changed();
+        drop(s);
+        self.committed(&events);
         Ok(events)
     }
 }

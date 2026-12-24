@@ -52,6 +52,51 @@ test("组件选择器按游标读取插件，过滤不可用和非桌面组件�
  expect(result.length).toBe(1);expect(result[0].views.length).toBe(1);
  expect(permits(result[0],result[0].views[0],[{moduleKey:"example",viewKey:"one",panelId:"a",workspaceId:"w"}])).toBe(false);
 });
+test("并排面板独立挂载，十次打开设置不重读工作台或内容",async()=>{
+ const calls:string[]=[];
+ const panels=["tasks","calendar","tasks"].map((moduleKey,index)=>({workspaceId:"w",panelId:String(index),moduleKey,viewKey:index===2?"today":"main"}));
+ const surfaces=new Map<string,unknown>();
+ const app=await open("./App.tsx",{width:1260,height:820,platform:"windows",host:{handlers:{
+  ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:true,language:"zh",mode:"light"}),
+  "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  command:(packet:unknown)=>{
+   const {operationId:op,input,id}=JSON.parse(String(packet));
+   calls.push(input.operationId??op);
+   let result:unknown={items:[],totalCount:0,nextCursor:null,unreadCount:0};
+   if(op==="platform.workspaces.read")result={context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{revision:1,workspaceSidebarVisible:true,panelHeadersVisible:true},panels};
+   if(op==="platform.plugins.list")result={items:["tasks","calendar"].map(key=>({key,installed:true,enabled:true,registered:true,views:panels.filter(p=>p.moduleKey===key).map(p=>({key:p.viewKey,title:{zh:key,en:key},hosts:["desktopCanvas"]}))}))};
+   if(op==="platform.ui.sidebars.read")result={widths:{}};
+   if(op==="platform.workspaces.layout.read")result={layout:{...initialLayout(0,.32,1),x:Number(input.panelId)/3,y:0}};
+   if(op==="platform.views.open"){
+    result={...panels[Number(input.panelId)],surfaceId:input.panelId,sessionId:"view"+input.panelId,generation:1,trustedBuiltin:true,readOnly:false,mount:"desktop",contentRevision:1};
+    surfaces.set(input.panelId,result);
+   }
+   if(op==="platform.views.describe")result=surfaces.get(input.surfaceId);
+   if(input.operationId==="tasks/preferences")result={state:"s",value:{}};
+   if(op.startsWith("platform.events."))result={subscriptionId:"stream",sequence:0,kind:op.endsWith("subscribe")?"snapshot":"idle",value:[]};
+   return JSON.stringify({ok:true,id,result});
+  }
+ }}});
+ try{
+  const count=(key:string)=>calls.filter(op=>op===key).length;
+  await app.waitUntil(()=>count("tasks/query")>=2&&count("calendar/events")>=1);
+  const before=count("platform.workspaces.read");
+  for(let index=0;index<10;index++){
+   await app.press("id:设置");
+   await app.waitFor("id:settings-tab-general");
+   await app.keyboard.press("escape");
+   await app.waitUntil(()=>!app.shows("id:settings-tab-general"));
+  }
+  expect(count("platform.workspaces.read")).toBe(before);
+  expect(count("platform.workspaces.layout.read")).toBe(3);
+  expect(count("platform.views.open")).toBe(3);
+  expect(count("platform.views.close")).toBe(0);
+  expect(count("tasks/preferences")).toBe(1);
+  expect(count("tasks/query")).toBe(2);
+  expect(count("calendar/events")).toBe(1);
+ }finally{app.dispose();}
+});
+
 test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何居中",async()=>{
  const calls:string[]=[];
  const app=await open("./App.tsx",{width:1280,height:800,colorScheme:"light",platform:"windows",host:{handlers:{

@@ -50,7 +50,7 @@ impl Host {
                     .record_session(b.key(), &b.installation, true, true, b.as_ref())?;
             let result = session.execute(&format!("data.{action}"), &encode(&value)?)?;
             if write {
-                self.changed()
+                self.invalidate(b.key())
             }
             return Ok(CallEffect::result(&result));
         }
@@ -67,7 +67,7 @@ impl Host {
         let mut response = CallEffect::result(&result);
         response.may_write = write;
         if write {
-            self.changed()
+            self.invalidate(b.key())
         }
         Ok(response)
     }

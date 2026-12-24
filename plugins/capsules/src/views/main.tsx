@@ -1,4 +1,5 @@
 import {View,Scroll,Text,signal,effect,cleanup,untracked,type ViewRef} from "nsh";
+import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import {Input} from "nsh/base";
 import {translate} from "../../i18n/messages.mts";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
@@ -34,12 +35,22 @@ export function CapsulesView(p:ViewProps){
  const matches=()=>rows()?.filter(row=>[row.preview,row.source,source(row.source),domain(row.sourceUrl),row.sourceTitle].some(s=>s?.toLowerCase().includes(query().trim().toLowerCase())));
  let sequence=0,request=0,origin="",filter:ViewRef,timer:ReturnType<typeof setTimeout>;
  const message=(text:string,failure=false)=>{clearTimeout(timer);failed.set(failure);notice.set(text);timer=setTimeout(()=>notice.set(""),3000);};
- async function load(more=false){
+ const enqueue=revalidation(),cold=coldIndicator(()=>!rows()&&!error());
+ function load(more=false){
+  const mode=archived();
+  return enqueue(String(mode),async()=>{if(mode===archived())await fetchPage(more);});
+ }
+ async function fetchPage(more:boolean){
   if(!ctx.active||more&&(paging()||!page()?.nextCursor))return;
   const ticket=++sequence,prior=more?page():undefined;
   error.set("");paging.set(more);
   try{
    const result=await client.list(archived(),prior?.nextCursor??undefined);
+   while(!more&&sequence===ticket&&result.nextCursor&&result.items.length<(page()?.items.length??0)){
+    const next=await client.list(archived(),result.nextCursor);
+    result.items.push(...next.items);result.nextCursor=next.nextCursor;
+    if(!next.items.length)break;
+   }
    if(sequence===ticket)page.set({...result,items:[...prior?.items??[],...result.items]});
   }catch(cause){
    if(sequence!==ticket)return;
@@ -48,7 +59,7 @@ export function CapsulesView(p:ViewProps){
   }finally{if(ticket===sequence)paging.set(false);}
  }
  const quick=capture(ctx,()=>width()<=600,()=>!!review(),()=>{message(t("captured"));void load();});
- effect(()=>{p.contentRevision;archived();if(ctx.active)untracked(()=>void load());else sequence++;});
+ effect(()=>{p.contentRevision;archived();if(!p.available){sequence++;page.set(undefined);detail.set(undefined);return;}if(ctx.active)untracked(()=>void load());else sequence++;});
  effect(()=>protect(quick.dirty()||!!review()?.dirty()));
  cleanup(()=>{sequence++;request++;protect(false);clearTimeout(timer);});
  function selection(enable=false){selecting.set(enable);marked.set([]);}
@@ -210,7 +221,7 @@ export function CapsulesView(p:ViewProps){
      <Button variant="primary" height={bar} disabled={!marked().length||!!review()||reading()||ctx.readOnly} label={t("mergeOrganize",marked().length)} press={()=>organize(marked())}/>
     </View>}
     {!!error()&&<View class="flex-row items-center"><Text style={{color:theme().danger}}>{error()}</Text><Button variant="text" label={t("retry")} height={bar} press={()=>load()}/></View>}
-    {(!rows()&&!error()||matches()?.length===0)&&<Text role="status" style={{color:small().color,textAlign:"center",padding:20}}>{t(!rows()?"loading":query().trim()?"noFilterMatches":archived()?"noArchivedMaterial":"inboxIsEmpty")}</Text>}
+    {(cold()||matches()?.length===0)&&<Text role="status" style={{color:small().color,textAlign:"center",padding:20}}>{t(!rows()?"loading":query().trim()?"noFilterMatches":archived()?"noArchivedMaterial":"inboxIsEmpty")}</Text>}
     <View class="flex-row" style={{flexWrap:"wrap",gap:12}} onLayout={event=>gridWidth.set(event.bounds.size.width)}>{grid()}</View>
     {!!page()?.nextCursor&&<Button variant="text" height={bar} label={t("moreMaterial")} disabled={paging()||!!review()} press={()=>load(true)}/>}
    </View></View></Scroll>

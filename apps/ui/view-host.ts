@@ -54,7 +54,8 @@ export function retirementChannel(web:boolean){
 }
 const current=(s:Surface)=>live.get(s.surfaceId);
 let polling=false;
-export async function pollViews(){
+export async function pollViews(domains=new Set<string>(),reconcile=false){
+ for(const session of live.values())session.changed(domains,reconcile);
  if(polling)return;
  polling=true;
  try{
@@ -94,6 +95,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  let {surfaceId,generation}=initial;
  const protections=new Set<Retire>();
  let dialogResult:{requestId:string;done:(confirmed:boolean)=>void}|undefined;
+ let sources:((domains:Set<string>,reconcile:boolean)=>void)|undefined,operations=0;
  let refreshSummary:(()=>Promise<boolean>)|undefined;
  let dialogClose:{requestId:string;save:Retire}|undefined;
  let submitting="",answered="",showTarget:(()=>void)|undefined;
@@ -139,6 +141,9 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    let next:Surface;
    try{next=await request<Surface>("describe");}
    catch(error){
+    if(active&&error instanceof Error&&["forbidden","unauthorized","permission_denied","revoked"].includes(error.message)){
+     surface={...surface,trustedBuiltin:false,readOnly:true};update(surface);
+    }
     if(!active||!(error instanceof Error)||error.message!=="not_found"||claimed||!await leave())throw error;
     const {viewKey,mount,workspaceId,panelId,cardId}=surface;
     const fields=mount==="desktop"?{key:moduleKey,workspaceId,panelId}:{pluginKey:moduleKey,cardId};
@@ -159,7 +164,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
    })))next={...next,contentRevision:previous.contentRevision};
    surface=next;
-   if(previous.contentRevision!==next.contentRevision||previous.dialogRequestId!==next.dialogRequestId||previous.readOnly!==next.readOnly)update(next);
+   if(previous.trustedBuiltin!==next.trustedBuiltin||previous.contentRevision!==next.contentRevision||previous.dialogRequestId!==next.dialogRequestId||previous.readOnly!==next.readOnly)update(next);
    if(next.navigation)await navigate(next.navigation);
    const head=next.dialogRequestId;
    if(active&&head)showDialog(next,locale,undefined,titlebar,{
@@ -181,6 +186,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   }finally{refreshing=false;if(dirty){dirty=false;void refresh().catch(()=>{});}}
  }
  async function operation<T>(key:string,input:unknown={},interaction=false){
+  operations++;
   const interactive=interaction&&surface.mount==="mobileBento";
   try{
    const source=surface;
@@ -194,7 +200,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    }
    return result;
   }
-  finally{void refresh().catch(()=>{});}
+  finally{operations--;if(!operations)void refresh().catch(()=>{});}
  }
  async function menu(keys:string[],input:object,point:Point,origin?:ViewRef){
   const {id,items}=await request<Menu>("menu.open",{keys,input});
@@ -216,6 +222,9 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
   return active&&surface.dialogRequestId===requestId&&!submitting&&await canRetire();
  }
  const session={surface:()=>surface,refresh,operation,menu,reach,leave,prepareWindowClose,
+  changed(domains:Set<string>,reconcile:boolean){sources?.(domains,reconcile);},
+  watchSources(receive:(domains:Set<string>,reconcile:boolean)=>void){sources=receive;return ()=>{sources=undefined;};},
+  protected:()=>!!(operations||claimed||submitting||surface.dialogRequestId||dirtyEditors.size),
   afterDialog(requestId:string,done:(confirmed:boolean)=>void){dialogResult={requestId,done};},
   protect(guard:Retire){protections.add(guard);return ()=>{protections.delete(guard);};},
   summary(reload:()=>Promise<boolean>){refreshSummary=reload;return ()=>{if(refreshSummary===reload)refreshSummary=undefined;};},
@@ -233,6 +242,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
  return session;
 }
 export type ViewSession=ReturnType<typeof connectView>;
+export const protectedView=(surface:Surface)=>current(surface)?.protected()??true;
 export const refreshCard=(surface:Surface)=>current(surface)?.reloadSummary()??Promise.resolve(false);
 export const backWithin=(surface:Surface)=>current(surface)?.back()??Promise.resolve(false);
 export function registerViewSession(...args:Parameters<typeof connectView>){

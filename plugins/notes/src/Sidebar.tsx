@@ -27,29 +27,41 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  const size=()=>p.touch?44:32,rowHeight=()=>p.touch?44:30;
  const invalidate=()=>revision.set(untracked(revision)+1);
  cleanup(()=>{clearTimeout(timer);reader.abort();locating++;});
- async function load(key:string,more=false){
+ const pending=new Set<string>();
+ async function readBranch<T>(request:(cursor?:string)=>Promise<{items:T[];nextCursor:string|null}>,cursor:string|undefined,limit:number,abort:AbortSignal){
+  const page=await request(cursor);
+  while(!abort.aborted&&page.nextCursor&&page.items.length<limit){
+   const next=await request(page.nextCursor);
+   page.items.push(...next.items);page.nextCursor=next.nextCursor;
+   if(!next.items.length)break;
+  }
+  return page;
+ }
+ async function load(key:string,more=false,refresh=false){
   const before=branches.get(key);
-  if(before?.busy||before&&!before.error&&(!more||!before.next))return;
-  const branch=before??{items:[]},cursor=branch.next??undefined,abort=reader.signal;
+  if(before?.busy){if(refresh)pending.add(key);return;}
+  if(!refresh&&before&&!before.error&&(!more||!before.next))return;
+  const branch=before??{items:[]},cursor=refresh?undefined:branch.next??undefined,abort=reader.signal;
   branches.set(key,branch);branch.busy=true;branch.error=false;invalidate();
   try{
    if(key==="tags"){
-    const page=await p.api.tags(query(),cursor,undefined,abort);
+    const page=await readBranch<NoteTag>(next=>p.api.tags(query(),next,undefined,abort),cursor,refresh?branch.tags?.length??0:0,abort);
     if(abort.aborted)return;
-    branch.tags=[...branch.tags??[],...page.items];branch.next=page.nextCursor;
+    branch.tags=refresh?page.items:[...branch.tags??[],...page.items];branch.next=page.nextCursor;
    }else{
-    const page=key.startsWith("#")?await p.api.collection({kind:"tag",tag:key.slice(1)},cursor,undefined,abort):
-     key==="search"?await p.api.collection({kind:"search",query:query()},cursor,undefined,abort):await p.api.children(key||null,cursor,undefined,abort);
+    const page=await readBranch<NoteRow>(next=>key.startsWith("#")?p.api.collection({kind:"tag",tag:key.slice(1)},next,undefined,abort):
+     key==="search"?p.api.collection({kind:"search",query:query()},next,undefined,abort):p.api.children(key||null,next,undefined,abort),cursor,refresh?branch.items.length:0,abort);
     if(abort.aborted)return;
-    branch.items.push(...page.items);branch.next=page.nextCursor;
-    if(!key&&!cursor&&page.items.length)p.first(page.items[0]);
+    if(refresh)branch.items=page.items;else branch.items.push(...page.items);
+    branch.next=page.nextCursor;
+    if(!refresh&&!key&&!cursor&&page.items.length)p.first(page.items[0]);
    }
   }catch{if(!abort.aborted)branch.error=true;}
-  finally{branch.busy=false;if(!abort.aborted)invalidate();}
+  finally{branch.busy=false;if(!abort.aborted){invalidate();if(pending.delete(key))void load(key,false,true);}}
  }
  const root=()=>tab()==="tags"?"tags":query()?"search":"";
  function reset(){
-  reader.abort();reader=new AbortController();branches.clear();nodes.clear();invalidate();failed.set(false);
+  reader.abort();reader=new AbortController();pending.clear();branches.clear();nodes.clear();invalidate();failed.set(false);
   if(tab()==="outline"){p.query(query());return;}
   void load(root()).then(()=>{for(const key of expanded())if(key.startsWith("#")===(tab()==="tags")&&!reader.signal.aborted)void load(key);});
  }
@@ -120,7 +132,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  effect(()=>{
   if(!p.visible)return;
   const version=p.version;
-  untracked(()=>{if(version!==last){last=version;reset();void p.api.readSettings().then(value=>{if(value.revision>=(settings()?.revision??0))settings.set(value);},()=>{});}});
+  untracked(()=>{if(version!==last){last=version;if(!branches.size)reset();else for(const key of branches.keys())if(key===root()||expanded().has(key))void load(key,false,true);void p.api.readSettings().then(value=>{if(value.revision>=(settings()?.revision??0))settings.set(value);},()=>{});}});
  });
  effect(()=>{if(p.id&&settings()?.values.auto_reveal)untracked(()=>void reveal());});
  function navigate(index:number,direction:number){

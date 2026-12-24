@@ -1,4 +1,5 @@
 import {View,Text,Scroll,signal,computed,effect,cleanup,untracked} from "nsh";
+import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {feedback} from "../../../../apps/ui/Notifications";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
@@ -42,11 +43,12 @@ export function AccountingView(p:ViewProps){
   let active=true;cleanup(()=>active=false);
   void writes.recover(()=>active).catch(()=>{if(active)tell("unableToReadTheSaveStatus");});
  });
+ const refreshAccounts=revalidation(),refreshEntries=revalidation();
  effect(()=>{
   ctx.revision();
   if(!ctx.active())return;
   let live=true;cleanup(()=>live=false);
-  void allPages<Account>(invoke,"accounts",{},()=>live).then(rows=>{if(live)accounts.set(rows);}).catch(()=>{if(live)tell("unableToReadAccounts");});
+  void refreshAccounts("accounts",()=>allPages<Account>(invoke,"accounts",{},()=>live).then(rows=>{if(live)accounts.set(rows);}).catch(()=>{if(live)tell("unableToReadAccounts");}));
  });
  effect(()=>{
   const text=filter().trim(),timer=setTimeout(()=>category.set(text),150);
@@ -58,17 +60,27 @@ export function AccountingView(p:ViewProps){
  const loaded=signal<{scope:string;page:Page<Entry>}|null>(null),loading=signal(false),failed=signal(false);
  const current=computed(()=>loaded()?.scope===selected()?loaded()?.page:undefined);
  let counter=0;
- async function query(scope:string,cursor?:string){
+ const cold=coldIndicator(()=>loading()&&!current());
+ function query(scope:string,cursor?:string){
+  return refreshEntries(scope,async()=>{if(scope===selected()&&ctx.active())await fetchEntries(scope,cursor);});
+ }
+ async function fetchEntries(scope:string,cursor?:string){
   const ticket=++counter;
   loading.set(true);failed.set(false);
   try{
    const page=await invoke<Page<Entry>>("entries",{...JSON.parse(scope),...(cursor?{cursor}:{})});
+   while(!cursor&&ticket===counter&&page.nextCursor&&page.items.length<(current()?.items.length??0)){
+    const next=await invoke<Page<Entry>>("entries",{...JSON.parse(scope),cursor:page.nextCursor});
+    page.items.push(...next.items);page.nextCursor=next.nextCursor;
+    if(!next.items.length)break;
+   }
    if(ticket===counter)loaded.set({scope,page:cursor?{...page,items:[...current()?.items??[],...page.items]}:page});
   }catch{if(ticket===counter){failed.set(true);tell("unableToReadTransactions");}}
   finally{if(ticket===counter)loading.set(false);}
  }
  effect(()=>{
   ctx.revision();
+  if(!p.available){loaded.set(null);accounts.set([]);return;}
   if(!ctx.active()||tab()!=="transactions")return;
   void query(selected());
   cleanup(()=>{counter++;});
@@ -133,7 +145,7 @@ export function AccountingView(p:ViewProps){
     amount={(row.kind==="expense"?"−":row.kind==="income"||row.kind==="refund"?"+":"")+decimal(row.amountMinor,row.currency)+" "+row.currency}
     color={row.kind==="expense"?theme().danger:row.kind==="income"||row.kind==="refund"?theme().success:theme().text} open={()=>forms.showEntry(row)}/>)}
    {!!current()?.nextCursor&&<Action ctx={ctx} label={t("moreTransactions")} disabled={loading()} press={()=>query(selected(),current()?.nextCursor??undefined)}/>}
-   {!current()?.items.length&&(loading()?<Text style={secondary()}>{t("loadingTransactions")}</Text>:failed()?<Action ctx={ctx} label={t("reload")} press={()=>query(selected())}/>:
+   {!current()?.items.length&&(loading()&&!current()?cold()?<Text style={secondary()}>{t("loadingTransactions")}</Text>:null:failed()?<Action ctx={ctx} label={t("reload")} press={()=>query(selected())}/>:
     <Empty label={t(from()||until()?"noTransactionsInThisDateRange":"noTransactionsThisMonth")}/>)}
   </>;
  }

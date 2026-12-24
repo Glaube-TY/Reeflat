@@ -1,4 +1,5 @@
 import {View,Text,Scroll,signal,computed,cleanup,effect,untracked,windowSize,keyboardFrame,type ViewRef} from "nsh";
+import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import type {JSX} from "nsh/jsx-runtime";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -39,30 +40,44 @@ export function CalendarView(p:ViewProps){
    return {source,items:[],failed:true};
   }
  }
+ const refreshGrid=revalidation(),details=revalidation(),cold=coldIndicator(()=>loading()&&!rows().length);
+ let periodKey="",detailKey="";
+ if(p.session.watchSources)cleanup(p.session.watchSources((domains,reconcile)=>{
+  if(active()&&(reconcile||shown().some(source=>source.key!==own.key&&domains.has(source.key))))reload();
+ }));
  effect(()=>{
   const current=gridRequest(),range=span(),summary=mode()==="year";
-  retry();p.contentRevision;p.locale;
-  available.set([]);entries.set([]);
+  const key=JSON.stringify([range,summary,p.locale]);
+  retry();p.contentRevision;hidden();
+  if(!p.available||periodKey!==key){
+   periodKey=key;entries.set([]);
+   if(!p.available)available.set([]);
+  }
   if(!active())return;
-  void untracked(async()=>{
+  untracked(()=>void refreshGrid(key,async()=>{
+   if(!current())return;
    const local=load(own,range,current);
    let list:Source[]=[];
    try{list=await sources(call,current);}
    catch{if(current())fail(t("unableToRead")+t("calendarSources2"),"sources");}
    if(!current())return;
-   available.set([own,...list]);
-   const groups=await Promise.all([local,...list.map(source=>load(source,range,current,summary))]);
-   if(current())entries.set(groups.filter(group=>available().some(source=>source.key===group.source.key)));
-  });
+   const groups=await Promise.all([local,...list.filter(source=>!hidden().has(source.key)).map(source=>load(source,range,current,summary))]);
+   if(!current())return;
+   const denied=new Set(groups.filter(group=>group.failed&&!available().some(item=>item.key===group.source.key)).map(group=>group.source.key));
+   available.set([own,...list.filter(source=>!denied.has(source.key))]);
+   entries.set(groups.filter(group=>!denied.has(group.source.key)).map(group=>group.failed?entries().find(previous=>previous.source.key===group.source.key)??group:group));
+  }));
  });
  effect(()=>{
   const current=dayRequest(),day=detail(),list=shown();
-  rows.set([]);loading.set(!!day);
-  if(!day||!active()||!available().length)return;
-  void untracked(async()=>{
+  const key=JSON.stringify([day,p.locale,list.map(source=>source.key)]);
+  if(!p.available||key!==detailKey){rows.set([]);detailKey=key;}
+  if(!day||!active()||!list.length)return;
+  loading.set(true);
+  untracked(()=>void details(key,async()=>{
    const result=await Promise.all(list.map(source=>load(source,period("day",day),current)));
    if(current()){rows.set(result);loading.set(false);}
-  });
+  }));
  });
  cleanup(()=>{mounted=false;gridRequest();dayRequest();if(layers.top()?.key.startsWith("calendar-"))void layers.dismiss("programmatic");});
  async function open(key:string,input:object){
@@ -121,7 +136,7 @@ export function CalendarView(p:ViewProps){
     {items.sort((a,b)=>+dateValue(a.start)-+dateValue(b.start)||a.title.localeCompare(b.title)).map(item=>itemRow(item,source.key===own.key))}
     {failed&&<Button variant="text" label={t("retry")} height={touch?44:32} press={reload}/>}
    </View>)}
-   {(loading()||!rows().some(row=>row.failed||row.items.length))&&<Text role="status" style={{color:muted(),fontSize:12.13}}>{t(loading()?"loading":"noItems")}</Text>}
+   {(cold()||!loading()&&!rows().some(row=>row.failed||row.items.length))&&<Text role="status" style={{color:muted(),fontSize:12.13}}>{t(loading()?"loading":"noItems")}</Text>}
   </>,true);
  }
  function filters(){
@@ -154,8 +169,9 @@ export function CalendarView(p:ViewProps){
   pop("modes",picker,132,close=><>{modes.map(key=><Button variant="ghost" height={touch?48:36} selected={mode()===key} label={t("mode."+key)} press={()=>{mode.set(key);close();}}/>)}</>);
  }
  const hit=()=>touch?48:compact()?44:32;
+ const measured=computed(()=>height()>0);
  const grid={get width(){return width();},get height(){return height();},touch,get locale(){return p.locale;},get span(){return span();},get days(){return days();},show};
- return <View class="flex-1" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>width.set(event.bounds.size.width)}>
+ return <View class="flex-1" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>{if(event.bounds.size.width>0)width.set(event.bounds.size.width);}}>
   <View class="flex-row items-center" style={{paddingHorizontal:compact()?8:16,paddingVertical:compact()?4:8,gap:compact()?4:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,fontSize:compact()?16.38:20.53,color:theme().text}}>{heading(mode(),span(),p.locale,touch)}</Text>
    <View class="flex-row items-center" style={{gap:4,padding:compact()?0:2,borderWidth:compact()?0:1,borderColor:theme()["border-soft"],backgroundColor:compact()?"transparent":theme()["surface-soft"],borderRadius:8}}>
@@ -177,8 +193,8 @@ export function CalendarView(p:ViewProps){
    </View>}
    {wide()?<Button variant="primary" label={t("newEvent")} icon="reeflat-add" disabled={locked()} height={touch?48:36} press={()=>void create().catch(()=>{})}/>:<View role="button" focusable focusVisibleStyle={ring()} disabled={locked()} accessibilityLabel={t("newEvent")} onPress={()=>void create().catch(()=>{})} style={{width:hit(),height:hit(),borderRadius:8,backgroundColor:locked()?theme()["button-disabled-bg"]:theme()["button-primary-bg"]}} class="items-center justify-center"><Icon name="reeflat-add" color={theme()["button-primary-text"]}/></View>}
   </View>
-  <View class="flex-1" style={{overflow:"hidden"}} onLayout={event=>height.set(event.bounds.size.height)}>
-   {height()>0&&(mode()==="month"||mode()==="year"?<MonthView {...grid} year={mode()==="year"}/>:<Timeline {...grid} week={mode()==="week"}/>)}
+  <View class="flex-1" style={{overflow:"hidden"}} onLayout={event=>{if(event.bounds.size.height>0)height.set(event.bounds.size.height);}}>
+   {measured()&&(mode()==="month"||mode()==="year"?<MonthView {...grid} year={mode()==="year"}/>:<Timeline {...grid} week={mode()==="week"}/>)}
   </View>
  </View>;
 }

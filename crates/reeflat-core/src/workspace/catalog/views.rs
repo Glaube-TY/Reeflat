@@ -49,7 +49,7 @@ impl Views {
 impl Surface {
     fn describe(&self, h: &Host) -> Value {
         let mut d = self.description.clone();
-        d["contentRevision"] = json!(h.revision.load(Ordering::Acquire));
+        d["contentRevision"] = json!(h.content_revision(self.binding.key()));
         if let Some(ticket) = &*self.navigation.lock().unwrap() {
             d["navigation"] = ticket.request.clone()
         }

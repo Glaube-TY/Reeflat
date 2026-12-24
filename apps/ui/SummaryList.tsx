@@ -10,19 +10,25 @@ import {summaryList,type SummaryItem,type SummaryPage} from "./shared-controls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 
-export function SummaryList(p:{host:ViewProps;title:string;locale:Language;empty:string;visible:boolean;version:string;mobile:boolean;icon:string;
+export function SummaryList(p:{host:ViewProps;title:string;locale:Language;empty:string;visible:boolean;scope:string;version:string;mobile:boolean;icon:string;
  load:(abort:AbortSignal)=>Promise<SummaryPage>;onOpen:(id:string)=>Promise<void>;openPrimary?:()=>Promise<void>;
  menu?:()=>Item[];renderPreview?:(row:SummaryItem,protect:PreviewProtection)=>JSX.Element;controls?:()=>JSX.Element}){
  const state=signal(0),hover=p.renderPreview?hoverPreview(p.host.session,p.renderPreview):undefined;
  const dismiss=()=>hover?.dismiss()??true;
- let revision=0,controller:AbortController|undefined,menu:ViewRef,origin:ViewRef;
+ let identity="",revision=0,controller:AbortController|undefined,menu:ViewRef,origin:ViewRef;
  const list=summaryList(()=>state.set(++revision),error=>error instanceof OperationError&&error.code==="conflict");
  const page=()=>{state();return list.state();};
  async function reload(){
-  controller?.abort();controller=new AbortController();
-  const abort=controller.signal;
-  await list.refresh(p.version,p.visible,()=>p.load(abort));
-  return !abort.aborted&&list.state().phase==="ready";
+  const {sessionId,generation,workspaceId,viewKey}=p.host.surface();
+  const scope=JSON.stringify([sessionId,generation,workspaceId,viewKey,p.locale,p.scope]);
+  void p.version;
+  if(!p.visible&&p.host.available)return false;
+  if(!p.host.available||scope!==identity){controller?.abort();identity=scope;}
+  await list.refresh(scope,p.host.available,()=>{
+   controller=new AbortController();
+   return p.load(controller.signal);
+  });
+  return !controller?.signal.aborted&&list.state().phase==="ready";
  }
  effect(()=>{void reload();});
  cleanup(p.host.session.summary(reload));

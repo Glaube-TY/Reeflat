@@ -1,4 +1,5 @@
 import {Text,Scroll,View,signal,effect,cleanup,untracked,computed,type ScrollRef,type ViewRef} from "nsh";
+import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import {Input} from "nsh/base";
 import {translate} from "../../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -91,7 +92,12 @@ export function JournalView(p:ViewProps){
   });
  }
  const read=(cursor?:string)=>tool()==="search"?client.find(query(),cursor):client.entries(tool()==="trash"?{deleted:true}:tool()==="memories"?{anniversary:day()%10000,before:day()}:{day:day()},cursor);
- async function load(more=false){
+ const enqueue=revalidation(),cold=coldIndicator(()=>loading()&&!page());
+ function load(more=false){
+  const scope=key();
+  return enqueue(scope,async()=>{if(scope===key()&&active())await fetchEntries(more);});
+ }
+ async function fetchEntries(more:boolean){
   const serial=++generation,previous=readKey===key()?page():undefined;
   readKey=key();loading.set(true);readError.set(false);
   if(!previous)page.set(undefined);
@@ -99,7 +105,7 @@ export function JournalView(p:ViewProps){
    const first=await read(more?previous?.nextCursor??undefined:undefined);
    if(serial!==generation)return;
    const result=more?{...first,items:[...previous?.items??[],...first.items]}:first;
-   while(daily()&&result.nextCursor&&(result.items.length<(previous?.items.length??0)||lastSaved&&!result.items.some(row=>row.entryId===lastSaved))){
+   while(result.nextCursor&&(result.items.length<(previous?.items.length??0)||daily()&&lastSaved&&!result.items.some(row=>row.entryId===lastSaved))){
     const next=await read(result.nextCursor);
     if(serial!==generation)return;
     result.items.push(...next.items);result.nextCursor=next.nextCursor;
@@ -114,7 +120,7 @@ export function JournalView(p:ViewProps){
  effect(()=>{
   key();token();
   if(active()&&(tool()||daily())&&(tool()!=="search"||query()))untracked(()=>void load());
-  else{generation++;loading.set(false);readError.set(false);if(tool()==="search")page.set(undefined);}
+  else{generation++;loading.set(false);readError.set(false);if(!p.available||tool()==="search")page.set(undefined);}
  });
  const share=(entry:Entry)=>p.available&&entry.revision?p.assistant?.share({pluginKey:"journal",entityId:entry.entryId,title:dateInput(entry.day)+" "+t("journal.journal")})??Promise.resolve():Promise.resolve();
  function replace(value:Draft,recovered=false){
@@ -311,7 +317,7 @@ export function JournalView(p:ViewProps){
    {overview()&&narrow()&&<>{entries(visibleDates().get(day())??[])}
     {!!monthPage()&&!monthPage()!.cursor&&!monthPage()!.failed&&!visibleDates().get(day())&&feedback(t(filter()?"journal.noEntriesMatchTheMoodFilter":"journal.noEntriesForThisDay"))}</>}
    {(daily()||!!tool())&&<>{results()}{!!page()?.nextCursor&&<Button variant="text" height={bar} label={t("journal.moreEntries2")} disabled={loading()} press={()=>load(true)}/>}</>}
-   {(loading()&&!page()?.items.length||(stream()||overview())&&(!lastPage()||lastPage()?.cursor)&&!lastPage()?.failed)&&feedback(t(tool()==="search"?"journal.searching":"journal.loadingEntries"))}
+   {(cold()||(stream()||overview())&&(!lastPage()||lastPage()?.cursor)&&!lastPage()?.failed)&&feedback(t(tool()==="search"?"journal.searching":"journal.loadingEntries"))}
    {(readError()||scope().some(value=>cache.pages().get(value)?.failed))&&<View class="flex-row items-center">{feedback(t("journal.readingIncomplete"))}<Button height={bar} label={t("journal.retry")} variant="text" press={refresh}/></View>}
   </View>;
  }

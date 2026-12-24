@@ -2,7 +2,7 @@ import {View,Text,signal,effect,cleanup} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {PluginView} from "./PluginView";
-import {sameSurface,refreshCard,type Reach,type Surface} from "./view-host";
+import {sameSurface,protectedView,refreshCard,type Reach,type Surface} from "./view-host";
 import {Button} from "./ShellControls";
 import {invoke,type Plugin} from "./workbench";
 import {cardEntry,entries,openingQueue,mayRelease,releaseAfter,retryDelay,type HomeLayout,type Entry,type HomeCard} from "./mobile-home";
@@ -28,7 +28,7 @@ export function MobileBento(p:{layout:HomeLayout;records:Plugin[];locale:Languag
    current.dialogRequestId=next.dialogRequestId;
    return !next.dialogRequestId;
   }
-  const summary={visible,protected:()=>!!surface?.dialogRequestId,refresh:async()=>await refresh()&&!!surface&&visible()&&await refreshCard(surface)};
+  const summary={visible,protected:()=>!!surface&&(!!surface.dialogRequestId||protectedView(surface)),refresh:async()=>await refresh()&&!!surface&&visible()&&await refreshCard(surface)};
   if(entry)p.cards.set(card.id,summary);
   async function mount(){
    if(!entry||!alive||!visible()||opening)return;
@@ -43,7 +43,7 @@ export function MobileBento(p:{layout:HomeLayout;records:Plugin[];locale:Languag
   }
   async function release(){
    if(!surface||!alive||visible())return;
-   if(!await refresh().catch(()=>false)||!alive||!mayRelease(visible(),summary.protected(),Date.now()-hiddenAt))return;
+   if(!await refresh().catch(()=>false)||!alive||!mayRelease(visible(),summary.protected(),Date.now()-hiddenAt)){if(alive&&!visible())schedule();return;}
    closing=true;
    const prior=surface;surface=undefined;mounted.set(undefined);
    await closeSurface(prior);closing=false;

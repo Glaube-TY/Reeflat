@@ -5,7 +5,7 @@ import {Input} from "nsh/base";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {Icon,ring} from "../../../../apps/ui/ShellControls";
-import {resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
+import {coldIndicator,resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
 import {ResourceList,ResourceTool,resourceMenu,displayActions,sortResources,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
 import {resourceRead,resourceObject} from "../../../../sdk/plugin/resource-client";
 import {translate} from "../../i18n/messages.mts";
@@ -94,13 +94,14 @@ export function FilesView(p:ViewProps){
    if(!visible().some(row=>row.id===selected()))selected.set("");
   }catch{if(!snapshot.aborted){clear();error.set(t("theActionIsUnconfirmedCheckTheFolderBefore"));}}
  }
+ const cold=coldIndicator(()=>busy()&&!page());
  function reload(){if(busy())deferred=true;else void work(refresh);}
  effect(()=>{
-  const available=p.available;void p.contentRevision;
+  const available=p.available;void p.contentRevision;void p.active;void p.visible;
   untracked(()=>{
    if(!available){controller.abort();prefs=undefined;clear();return;}
    if(controller.signal.aborted)controller=new AbortController();
-   reload();
+   if(p.active!==false&&p.visible!==false)reload();
   });
  });
  async function fetchBranch(path:string){
@@ -209,7 +210,7 @@ export function FilesView(p:ViewProps){
    tree={tree()} display={display()} bind={value=>cursor=value} menu={itemMenu} activate={activate} expandLabel={open=>t(open?"collapse":"expand")} icon={(id,pixelSize)=>resourceRead(invoke,"icon",{id,pixelSize},controller.signal)}/>:
    <View class="items-center justify-center" style={{minHeight:56}}>
     {p.available&&page()&&!page()!.bound?action(t("chooseFolder2"),()=>bind("choose"),busy()||p.readOnly):
-     <Text style={{fontSize:12.133,color:theme()["text-secondary"]}}>{!p.available?t("unavailable"):busy()?t("loading"):page()?t("noFilesFound"):""}</Text>}
+     <Text style={{fontSize:12.133,color:theme()["text-secondary"]}}>{!p.available?t("unavailable"):cold()?t("loading"):busy()?"":page()?t("noFilesFound"):""}</Text>}
    </View>}
  </View>;
 }
