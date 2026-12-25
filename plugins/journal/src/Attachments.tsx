@@ -6,7 +6,7 @@ import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {anchored} from "../../../apps/ui/DateControls";
 import {Button,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {layers,presentLayer} from "../../../apps/ui/LayerHost";
-import {saveAttachment} from "../../../apps/ui/view-resources";
+import {exportAttachment} from "../../../apps/ui/view-resources";
 import type {JournalClient,Translate} from "./client";
 import clip from "../../../apps/ui/journal-attachment.svg";
 
@@ -76,7 +76,7 @@ export function journalResources(client:JournalClient,t:Translate,touch:boolean,
   const links=[...new Map(assets().map(asset=>[asset.id,asset])).values()];
   let trigger:ViewRef;
   const id=signal(selected??links[0]?.id??""),saving=signal(false),error=signal(""),saved=signal(false);
-  const file=signal<{bytes:Uint8Array;name:string;preview:string}|undefined>(undefined),size=touch?48:36;
+  const file=signal<{id:string;revision:number;name:string;preview:string}|undefined>(undefined),size=touch?48:36;
   presentLayer({key:"journal-attachments",kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose:()=>!saving(),content:()=>{
    let serial=0;
    cleanup(()=>serial++);
@@ -86,14 +86,14 @@ export function journalResources(client:JournalClient,t:Translate,touch:boolean,
     if(!asset)return;
     void client.attachment(asset).then(async meta=>{
      const result=await client.readAttachment(asset,meta.revision);
-     if(serial===ticket)file.set({bytes:result.bytes,name:meta.name,preview:imageTypes.has(result.mime)?assetDataURL(result.bytes,result.mime):""});
+     if(serial===ticket)file.set({id:asset,revision:meta.revision,name:meta.name,preview:imageTypes.has(result.mime)?assetDataURL(result.bytes,result.mime):""});
     }).catch(()=>{if(serial===ticket)error.set(t("journal.attachmentCouldNotBeRead"));});
    });
    async function save(){
     const original=file();
     if(!original||saving())return;
     saving.set(true);saved.set(false);error.set("");
-    try{saved.set(await saveAttachment(original.name,original.bytes)===true);}
+    try{saved.set(await exportAttachment(original.name,client.exportAsset(original.id,original.revision))===true);}
     catch{error.set(t("journal.attachmentCouldNotBeSaved"));}finally{saving.set(false);}
    }
    return <View role="dialog" style={{width:Math.min(476,windowSize().width-32),maxHeight:windowSize().height-84,padding:16,gap:12,borderWidth:1,borderColor:theme().border,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>

@@ -44,5 +44,6 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 libc = "0.2"
 
 [dev-dependencies]
+rusqlite = { version = "0.37", features = ["trace"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tempfile.workspace = true

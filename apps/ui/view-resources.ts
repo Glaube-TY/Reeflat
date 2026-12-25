@@ -1,12 +1,16 @@
 import {host,platform,signal,Picker} from "nsh";
-import {assetDataURL,type AssetRuntime} from "../../sdk/plugin/assets-client";
+import {assetDataURL,type AttachmentSelection,type AssetRuntime} from "../../sdk/plugin/assets-client";
 import {native} from "./SettingsControls";
 import {allocate,invoke,type Sidebar} from "./workbench";
 
 export {allocate};
 export const assetRuntime:AssetRuntime={
  allocateId:allocate,
- sha256:platform.os==="windows"?bytes=>native<string>("attachment.digest",{contentBase64:base64(bytes)}):undefined
+ async preview(ticket,image){
+  const {contentBase64}=await attachmentAction<{contentBase64:string}>("attachment.preview",{ticket,image});
+  return Uint8Array.from(atob(contentBase64),c=>c.charCodeAt(0));
+ },
+ paste:bytes=>attachmentAction<Omit<AttachmentSelection,"name">>("attachment.paste",{contentBase64:base64(bytes)})
 };
 const base64=(bytes:Uint8Array)=>assetDataURL(bytes,"application/octet-stream").split(",")[1];
 export function safeAttachmentName(name:string){
@@ -42,9 +46,25 @@ export async function pickLauncherIcon(){
  if(!bytes.length||bytes.length>1048576)throw Error("invalid_argument");
  return native<LauncherIcon>("launcher.icon",{name:picked.name,contentBase64:base64(bytes)});
 }
+async function attachmentAction<T>(action:string,input:unknown){
+ return JSON.parse(await host.call<string>(action,JSON.stringify(input),{timeout:0})) as T;
+}
 export async function pickAttachments(){
- const selected=await Picker.pickFiles({multiple:true,maxSize:1048576});
- return selected.map(item=>{if(!item.file)throw Error("picker_required");return item.file;});
+ const result=await attachmentAction<false|AttachmentSelection|AttachmentSelection[]>("attachment.pick",{});
+ const files=result?Array.isArray(result)?result:[result]:[];
+ for(const file of files){
+  if("required" in file&&"available" in file)throw new Error("space "+file.required+" "+file.available);
+  if(!file.ticket||!file.hash||!file.name||!/^[1-9][0-9]{0,18}$/.test(file.size))throw Error("invalid_attachment");
+ }
+ return files;
+}
+export async function openAttachment(name:string,grant:Promise<{ticket:string}>){
+ const {ticket}=await grant;
+ return attachmentAction<boolean>("attachment.open",{ticket,name:safeAttachmentName(name)});
+}
+export async function exportAttachment(name:string,grant:Promise<{ticket:string}>){
+ const {ticket}=await grant;
+ return attachmentAction<boolean|"started">("application.save",{kind:"attachment",ticket,name:safeAttachmentName(name)});
 }
 export function sideWidth(key:string,initial:number,min:number,max:number,ratio:number,container:()=>number){
  const clamp=(n:number)=>Math.max(min,Math.min(max,n)),size=signal(initial);

@@ -101,6 +101,9 @@ impl Host {
             params![scope, key, canonical(value)?, now()],
         )?;
         tx.commit().map_err(|_| UNKNOWN)?;
+        if matches!(key, "sync-v1-binding" | "s3-relay") {
+            s.refresh_publication()?;
+        }
         s.changed();
         Ok(())
     }

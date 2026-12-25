@@ -36,7 +36,9 @@ struct Branches {
 }
 impl Session<'_> {
     pub(super) fn has_conflict(&self, s: &Stores, file: &str) -> Result<bool> {
-        Ok(s.db[1].prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=? AND json_array_length(CAST(conflicts AS TEXT))>0")?.exists([file])?)
+        Ok(s.db[1]
+            .prepare_cached("SELECT 1 FROM file_conflicts WHERE file_id=?")?
+            .exists([file])?)
     }
     fn branches(&self, s: &Stores, c: &Control) -> Result<Branches> {
         let db = &s.db[1];
@@ -255,7 +257,7 @@ impl Session<'_> {
             c.version = tx.into();
             c.request = tx.into();
             c.content_hash = hash.clone();
-            c.size = bytes.len();
+            c.size = bytes.len() as u64;
             c.content_deleted = false;
             c.expected_revision = number(row, "revision") - 1;
             bytes

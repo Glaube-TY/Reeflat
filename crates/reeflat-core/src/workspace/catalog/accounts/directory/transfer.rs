@@ -298,6 +298,7 @@ impl Host {
         let tx = stores.db[0].transaction()?;
         tx.execute("DELETE FROM app_settings WHERE scope=? AND setting_key IN ('sync-v1-binding','sync-mode-switch')",[format!("device:{}",self.device)])?;
         tx.commit()?;
+        stores.refresh_publication()?;
         stores.changed();
         drop(stores);
         self.channel.lock().unwrap().take();

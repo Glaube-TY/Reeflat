@@ -305,10 +305,12 @@
       "key": "asset-begin",
       "agent": {"safety":"routine","useResult":true},
       "domainOperationKey": "write",
-      "description": "导入或按 SHA-256 复用资源。单文件 1 MiB；图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件自行写入限 1 MiB。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "ticket": {"type": "string"},
+          "length": {"type": "string"},
           "assetId": {"type": "string"},
           "requestId": {"type": "string"},
           "metadataRequestId": {"type": "string"},
@@ -327,7 +329,6 @@
           "hash",
           "name",
           "extension",
-          "totalBytes",
           "metadataId"
         ],
         "additionalProperties": false
@@ -411,6 +412,7 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "attachment": {"type": "string"},
           "assetId": {"type": "string"},
           "revision": {"type": "integer"},
           "offset": {"type": "integer"}

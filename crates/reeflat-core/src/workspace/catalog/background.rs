@@ -548,6 +548,7 @@ impl Host {
     }
     fn notify_content(&self, changes: &[Value], origin: &str) {
         if origin == "local"
+            && self.replication_mounted()
             && let Some(worker) = self.replication.lock().unwrap().as_ref()
         {
             worker.thread().unpark();

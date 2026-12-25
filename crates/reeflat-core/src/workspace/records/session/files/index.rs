@@ -72,7 +72,7 @@ impl Session<'_> {
                 .is_none_or(|token| token == "" || token == &state),
             CONFLICT,
         )?;
-        let mut rows=s.db[1].prepare("SELECT f.file_id, EXISTS(SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file' AND c.entity_id=f.file_id AND json_array_length(CAST(c.conflicts AS TEXT))>0) FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o ON o.object_id=v.object_id WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND o.mime=?")?;
+        let mut rows=s.db[1].prepare("SELECT f.file_id, EXISTS(SELECT 1 FROM file_conflicts c WHERE c.file_id=f.file_id) FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o ON o.object_id=v.object_id WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND o.mime=?")?;
         let mut files = vec![];
         for row in rows.query_map(
             params![self.module, string(v, "fileExtension"), string(v, "mime")],
@@ -272,26 +272,11 @@ impl Session<'_> {
     }
 
     pub(super) fn file_state(&self, s: &Stores) -> Result<String> {
-        let db = &s.db[1];
-        let mut stmt=db.prepare("SELECT f.file_id,f.revision,v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision WHERE f.module_key=? ORDER BY f.file_id")?;
-        let mut values = stmt
-            .query_map([&self.module], |r| {
-                Ok(json!([
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?
-                ]))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stmt=db.prepare("SELECT 'sha256:'||lower(hex(substr(c.conflicts,1,32))),c.entity_id FROM sync_entity_clock c JOIN managed_files f ON f.file_id=c.entity_id WHERE c.domain='platform' AND c.type='managed-file' AND length(c.conflicts)>4 AND f.module_key=? ORDER BY c.entity_id")?;
-        let conflicts = stmt
-            .query_map([&self.module], |r| {
-                Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?]))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !conflicts.is_empty() {
-            values.push(json!(conflicts))
-        }
+        let values: i64 = s.db[1].query_row(
+            "SELECT coalesce((SELECT revision FROM file_catalog_revisions WHERE module_key=?),0)",
+            [&self.module],
+            |row| row.get(0),
+        )?;
         body(&State {
             module: &self.module,
             fingerprint: hash(&values)?,
@@ -506,70 +491,155 @@ impl Session<'_> {
         } else {
             String::new()
         };
-        let order = if recent && v["sortBy"] == "created" {
-            "created_at DESC,file_id DESC"
-        } else if recent || v["newestUpdated"] == true || v["newestDeleted"] == true {
-            "updated_at DESC,file_id DESC"
+        if !lookup.is_empty() {
+            let logical:Option<String>=s.db[1].query_row("SELECT file_id FROM managed_files WHERE module_key=? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)",params![self.module,lookup],|row|row.get(0)).optional()?;
+            let file = if logical.is_none() && v["logicalOnly"] != true {
+                s.db[3].query_row("SELECT file_id FROM plugin_file_projections WHERE module_key=? AND lower(json_extract(CAST(descriptor AS TEXT),'$.location'))=lower(?)",params![self.module,lookup],|row|row.get(0)).optional()?
+            } else {
+                logical
+            };
+            if let Some(file) = file
+                && let Some(c) = self.current_file(s, &file)?
+                && (!c.content_deleted || c.path().eq_ignore_ascii_case(&lookup))
+            {
+                require(!self.has_conflict(s, &file)?, CONFLICT)?;
+                return Ok(c.metadata());
+            }
+            return Ok(Value::Null);
+        }
+        require(
+            limit > 0 && number(v, "offset") >= 0 && number(v, "offset") <= 50,
+            ARG,
+        )?;
+        let descending = recent || v["newestUpdated"] == true || v["newestDeleted"] == true;
+        let column = if recent && v["sortBy"] == "created" {
+            "created_at"
+        } else if descending {
+            "updated_at"
         } else if !prefix.is_empty() {
-            "logical_path,file_id"
+            "logical_path"
         } else {
-            "created_at,file_id"
+            "created_at"
         };
-        let search = string(v, "bodyQuery");
+        let search = string(v, "bodyQuery").to_lowercase();
         if !search.is_empty() {
             require(self.module == "notes", DENY)?;
             require(
                 ext == "md" && v["newestUpdated"] == true && search.len() <= 1024,
                 ARG,
-            )?
-        }
-        for file in ids(
-            &s.db[1],
-            &format!(
-                "SELECT file_id FROM managed_files WHERE module_key=? AND ((deleted_at IS NOT NULL)=? OR ?) ORDER BY {order}"
-            ),
-            params![self.module, v["deleted"] == true, !lookup.is_empty()],
-        )? {
-            let c = self.current_file(s, &file)?.ok_or(BAD)?;
-            if !ext.is_empty() && ext != c.extension
-                || !prefix.is_empty() && !c.path().starts_with(&format!("{prefix}/"))
-            {
-                continue;
-            }
-            if !lookup.is_empty() {
-                if c.path().eq_ignore_ascii_case(&lookup)
-                    || !c.content_deleted
-                        && v["logicalOnly"] != true
-                        && location(&s.db[3], &c)?.eq_ignore_ascii_case(&lookup)
-                {
-                    require(!self.has_conflict(s, &file)?, CONFLICT)?;
-                    return Ok(c.metadata());
-                }
-                continue;
-            }
-            if !search.is_empty()
-                && !String::from_utf8_lossy(&c.bytes(s)?)
-                    .to_lowercase()
-                    .contains(&search.to_lowercase())
-            {
-                continue;
-            }
-            let (created, updated): (i64, i64) = s.db[1].query_row(
-                "SELECT created_at,updated_at FROM managed_files WHERE file_id=?",
-                [&file],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let at = stamp(created)?;
+        }
+        let mut query = v.clone();
+        query.as_object_mut().ok_or(ARG)?.remove("cursor");
+        let assets = prefix == "metadata/assets";
+        let scope = hash(&(&self.module, (!assets).then_some(&state), query))?;
+        let mut filter = if v["deleted"] == true {
+            String::from("module_key=? AND deleted_at IS NOT NULL")
+        } else {
+            String::from("module_key=? AND deleted_at IS NULL")
+        };
+        use rusqlite::types::Value as SqlValue;
+        let mut values = vec![SqlValue::Text(self.module.clone())];
+        if !ext.is_empty() {
+            filter.push_str(" AND file_extension=?");
+            values.push(SqlValue::Text(ext.into()));
+        }
+        if !prefix.is_empty() {
+            filter.push_str(" AND logical_path>=? AND logical_path<?");
+            values.extend([
+                SqlValue::Text(format!("{prefix}/")),
+                SqlValue::Text(format!("{prefix}0")),
+            ]);
+        }
+        let filtered =
+            !search.is_empty() || v["createdFrom"].is_string() || v["createdUntil"].is_string();
+        let mut total = 0usize;
+        let mut skip = number(v, "offset") as usize;
+        let mut counting = filtered && !recent;
+        let (direction, comparison) = if descending {
+            ("DESC", "<")
+        } else {
+            ("ASC", ">")
+        };
+        if let Some(token) = v["cursor"].as_str() {
+            let (proof, position, file, count, conflicted): (String, Value, String, usize, usize) =
+                serde_json::from_slice(&URL_SAFE.decode(token).map_err(|_| ARG)?)
+                    .map_err(|_| ARG)?;
+            require(
+                proof == scope
+                    && is_id(&file)
+                    && if column == "logical_path" {
+                        position.is_string()
+                    } else {
+                        position.is_i64()
+                    },
+                CONFLICT,
+            )?;
+            filter.push_str(&format!(" AND ({column},file_id){comparison}(?,?)"));
+            values.push(if let Some(path) = position.as_str() {
+                SqlValue::Text(path.into())
+            } else {
+                SqlValue::Integer(position.as_i64().ok_or(ARG)?)
+            });
+            values.push(SqlValue::Text(file));
+            total = count;
+            conflicts = conflicted;
+            counting = false;
+            skip = 0;
+        } else if !filtered && !recent && !assets {
+            let sql = format!(
+                "SELECT count(*),count(c.file_id) FROM managed_files f LEFT JOIN file_conflicts c USING(file_id) WHERE {filter}"
+            );
+            (total, conflicts) =
+                s.db[1].query_row(&sql, rusqlite::params_from_iter(&values), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        }
+        let mut sql = format!(
+            "SELECT file_id,created_at,updated_at,{column} FROM managed_files WHERE {filter} ORDER BY {column} {direction},file_id {direction}"
+        );
+        if !filtered {
+            sql.push_str(" LIMIT ?");
+            values.push(SqlValue::Integer((limit + 1 + skip) as i64));
+        }
+        let mut statement = s.db[1].prepare_cached(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(&values))?;
+        let mut last = None;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let file: String = row.get(0)?;
+            let at = stamp(row.get(1)?)?;
             if v["createdFrom"].as_str().is_some_and(|t| t > at.as_str())
                 || v["createdUntil"].as_str().is_some_and(|t| t <= at.as_str())
             {
                 continue;
             }
-            if self.has_conflict(s, &file)? {
-                conflicts += 1
+            let c = self.current_file(s, &file)?.ok_or(BAD)?;
+            if !search.is_empty()
+                && (c.is_attachment()
+                    || !String::from_utf8_lossy(&c.bytes(s)?)
+                        .to_lowercase()
+                        .contains(&search))
+            {
+                continue;
+            }
+            if counting {
+                total += 1;
+                conflicts += usize::from(self.has_conflict(s, &file)?);
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if items.len() == limit {
+                more = true;
+                if counting {
+                    continue;
+                }
+                break;
             }
             if recent {
-                let mut entry = json!({"fileId":file,"path":c.path(),"createdAt":at,"updatedAt":stamp(updated)?});
+                let mut entry = json!({"fileId":file,"path":c.path(),"createdAt":at,"updatedAt":stamp(row.get(2)?)?});
                 if v["includeDisplay"] == true {
                     let mut source = json!({"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash});
                     if let Some(d) = self.display(s, &c, false)? {
@@ -577,30 +647,38 @@ impl Session<'_> {
                     }
                     entry["source"] = source
                 }
-                items.push(entry)
+                items.push(entry);
             } else {
                 let mut item = c.metadata();
                 if v["createdFrom"].is_string() || v["createdUntil"].is_string() {
                     item["createdAt"] = json!(at)
                 }
-
-                items.push(item)
+                items.push(item);
+                let position = if column == "logical_path" {
+                    json!(row.get::<_, String>(3)?)
+                } else {
+                    json!(row.get::<_, i64>(3)?)
+                };
+                last = Some((position, file));
             }
         }
-        if op == "files.lookup" {
-            return Ok(Value::Null);
+        if recent {
+            return Ok(Value::Array(items));
         }
-        let mut result = page(items, v, &state, limit)?;
-        match op {
-            "files.recent" => Ok(result["items"].take()),
-            _ => {
-                result["state"] = json!(state);
-                if conflicts != 0 {
-                    result["conflictCount"] = json!(conflicts)
-                }
-                Ok(result)
-            }
+        let next = if more {
+            let (position, file) = last.ok_or(BAD)?;
+            Some(URL_SAFE.encode(encode(&(scope, position, file, total, conflicts))?))
+        } else {
+            None
+        };
+        let mut result = json!({"items":items,"state":state,"nextCursor":next});
+        if !assets {
+            result["totalCount"] = json!(total);
         }
+        if conflicts != 0 {
+            result["conflictCount"] = json!(conflicts);
+        }
+        Ok(result)
     }
 }
 impl Session<'_> {

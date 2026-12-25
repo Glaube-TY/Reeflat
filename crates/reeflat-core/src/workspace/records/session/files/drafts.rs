@@ -6,7 +6,7 @@ pub(super) struct Draft {
     pub upload: bool,
 }
 pub(super) fn progress(c: &Control, revision: i64, received: usize) -> Value {
-    let mut v = json!({"status":"uploading","requestId":c.request,"fileId":c.file,"path":c.path(),"expectedRevision":c.expected_revision,"totalBytes":c.size,"receivedBytes":received,"revision":revision,"ready":received==c.size});
+    let mut v = json!({"status":"uploading","requestId":c.request,"fileId":c.file,"path":c.path(),"expectedRevision":c.expected_revision,"totalBytes":c.size,"receivedBytes":received,"revision":revision,"ready":received as u64==c.size});
     if c.expected_state.is_some() {
         v["expectedState"] = json!(c.expected_state)
     }
@@ -139,7 +139,7 @@ impl Session<'_> {
         control.expected_state = input["expectedState"].as_str().map(str::to_owned);
         control.mime = input["mime"].as_str().map(str::to_owned);
         control.extension = input["fileExtension"].as_str().unwrap_or("txt").into();
-        control.size = bytes.len();
+        control.size = bytes.len() as u64;
         control.content_hash = digest(&bytes);
         control.verify()?;
         let revision = i64::from(!bytes.is_empty());
@@ -174,7 +174,7 @@ impl Session<'_> {
         require(current(), DENY)?;
         tx.commit().map_err(|_| UNKNOWN)?;
         require(current(), UNKNOWN)?;
-        let mut result = progress(&control, revision, control.size);
+        let mut result = progress(&control, revision, control.size as usize);
         result["contentHash"] = json!(control.content_hash);
         Ok(result)
     }
@@ -214,7 +214,7 @@ impl Session<'_> {
         }
         Ok(draft)
     }
-    fn new_control(&self, s: &Stores, v: &Value) -> Result<Control> {
+    pub(super) fn new_control(&self, s: &Stores, v: &Value) -> Result<Control> {
         let file = string(v, "fileId");
         let prior = self.current_file(s, file)?;
         let revision = number(v, "expectedRevision");
@@ -248,7 +248,7 @@ impl Session<'_> {
             expected_state: v["expectedState"].as_str().map(str::to_owned),
             expected_revision: revision,
             content_hash: digest([]),
-            size: number(v, "totalBytes") as usize,
+            size: number(v, "totalBytes") as u64,
             content_deleted: false,
         })
     }
@@ -284,12 +284,13 @@ impl Session<'_> {
             prior.content_deleted = false;
             prior.version = id()?;
             prior.object = id()?;
-            prior.size = bytes.len();
+            prior.size = bytes.len() as u64;
             prior.content_hash = digest(&bytes);
             prior.expected_revision += 1;
             prior.expected_state = v["expectedState"].as_str().map(str::to_owned);
             (prior, bytes)
         };
+        require(!c.is_attachment() || c.size <= 1 << 20, LIMIT)?;
         c.verify()?;
         if let Some(d) = self.draft(s, request, true)? {
             let old = d.control;
@@ -316,6 +317,9 @@ impl Session<'_> {
     fn upload_operation(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
         let request = string(v, "requestId");
         if op == "files.upload.begin" {
+            if v["attachment"].is_object() {
+                return self.publish_attachment(s, v);
+            }
             return self.prepare_upload(s, op, v);
         }
         if matches!(op, "files.upload.state" | "files.upload.commit")
@@ -343,7 +347,7 @@ impl Session<'_> {
                 let frame = frame(v)?;
                 require(
                     number(v, "offset") as usize == d.bytes.len()
-                        && d.bytes.len() + frame.len() <= c.size,
+                        && (d.bytes.len() + frame.len()) as u64 <= c.size,
                     CONFLICT,
                 )?;
                 d.bytes.extend(frame);
@@ -360,7 +364,7 @@ impl Session<'_> {
                 Ok(result)
             }
             "files.upload.commit" => {
-                require(d.bytes.len() == c.size, CONFLICT)?;
+                require(d.bytes.len() as u64 == c.size, CONFLICT)?;
                 self.publish(s, c, &d.bytes)
             }
             "files.upload.discard" => {
@@ -414,7 +418,7 @@ impl Session<'_> {
             let bytes = frame(v)?;
             let mut c = self.new_control(s, v)?;
             c.content_hash = digest(&bytes);
-            c.size = bytes.len();
+            c.size = bytes.len() as u64;
             let ack = self.publish(s, &c, &bytes)?;
             if let Some(name) = v["presentationPath"].as_str() {
                 self.relocate(s, &c, name)?
@@ -478,6 +482,14 @@ impl Session<'_> {
                     v["revision"].as_i64().is_none_or(|n| n == c.revision()),
                     CONFLICT,
                 )?;
+                if op == "files.read.chunk" && v["attachment"].is_string() {
+                    let info = self.attachment_info(s, &c, string(v, "attachment"))?;
+                    if let Some(ticket) = v["reuseTicket"].as_str() {
+                        require(v["attachment"] == "head", ARG)?;
+                        s.release_duplicate(ticket, &c.content_hash, c.size)?;
+                    }
+                    return Ok(info);
+                }
                 let bytes = c.bytes(s)?;
                 if op == "files.materialize" {
                     if let Some(name) = v["path"].as_str() {
@@ -576,12 +588,13 @@ impl Session<'_> {
                         fs::set_permissions(&path, permissions)?;
                     }
                     require(
-                        recovery::hash_file(&path)? == (c.size as u64, c.content_hash.clone()),
+                        recovery::hash_file(&path)? == (c.size, c.content_hash.clone()),
                         BAD,
                     )?;
                     self.check(true)?;
                     pin.verify()?;
-                    self.authority.open(&path, &c.content_hash, c.size)?;
+                    self.authority
+                        .open(&path, &c.content_hash, c.size as usize)?;
                     return Ok(Value::Null);
                 }
                 let mut info = c.metadata();

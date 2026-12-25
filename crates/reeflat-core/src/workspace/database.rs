@@ -1,3 +1,12 @@
+pub(super) fn payload(db: &Connection, object: &str) -> Result<Option<Vec<u8>>> {
+    Ok(db
+        .query_row(
+            "SELECT content FROM file_payloads WHERE object_id=?",
+            [object],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
 use super::*;
 const SQL: [&str; 4] = [
     include_str!("core.sql"),
@@ -7,11 +16,11 @@ const SQL: [&str; 4] = [
 ];
 const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
-    "ac087d3cd25f4780e0b243c89baf1ef11f3d1f17f49e07e86cd655fd946ddf8f",
+    "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0",
     "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512",
     "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d",
 ];
-pub(super) const STATE: &str = "ac087d3cd25f4780e0b243c89baf1ef11f3d1f17f49e07e86cd655fd946ddf8f";
+pub(super) const STATE: &str = "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
 pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
     use rusqlite::types::ValueRef;
     let mut stmt = db.prepare(query)?;

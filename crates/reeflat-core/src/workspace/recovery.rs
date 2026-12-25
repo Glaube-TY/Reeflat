@@ -188,11 +188,17 @@ fn valid_relative(name: &str) -> bool {
 pub(super) fn references(path: &Path, state: &Connection) -> Result<()> {
     for item in rows(
         state,
-        "SELECT relative_path,content_hash,size FROM file_objects UNION ALL SELECT '.platform/attachments/'||sha256,sha256,bytes FROM sparse_objects",
+        "SELECT relative_path,content_hash,size,object_id FROM file_objects UNION ALL SELECT '.platform/attachments/'||sha256,sha256,bytes,NULL FROM sparse_objects",
     )? {
         let relative = item["relative_path"].as_str().ok_or(BAD)?;
         require(valid_relative(relative), UNSAFE)?;
-        let (bytes, hash) = hash_file(&path.join("files").join(relative))?;
+        let (bytes, hash) = if let Some(object) = item["object_id"].as_str()
+            && let Some(content) = database::payload(state, object)?
+        {
+            (content.len() as u64, digest(content))
+        } else {
+            hash_file(&path.join("files").join(relative))?
+        };
         require(item["size"] == bytes && item["content_hash"] == hash, BAD)?;
     }
     Ok(())

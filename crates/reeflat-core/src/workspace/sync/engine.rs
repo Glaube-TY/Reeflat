@@ -668,8 +668,15 @@ impl Root {
     }
 }
 impl Stores {
+    pub(in crate::workspace) fn refresh_publication(&mut self) -> Result<()> {
+        self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
+        Ok(())
+    }
     fn publication_binding(&self) -> Result<Option<Value>> {
-        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
+        if !self.publication_configured {
+            return Ok(None);
+        }
+        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
         Ok(Some(serde_json::from_str(&raw)?))
     }
     pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {

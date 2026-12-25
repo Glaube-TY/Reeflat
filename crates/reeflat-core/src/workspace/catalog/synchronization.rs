@@ -584,8 +584,17 @@ impl Host {
         ctx: &Context,
         work: impl FnOnce(&Self, &str) -> Result<()>,
     ) -> Result<sync::StartupSnapshot> {
-        let binding = self.setting(BINDING)?.unwrap_or_default();
-        let relay = self.setting(RELAY)?.unwrap_or_default();
+        let configured = self.root.inner.lock().unwrap().publication_configured;
+        let binding = if configured {
+            self.setting(BINDING)?.unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        let relay = if configured {
+            self.setting(RELAY)?.unwrap_or_default()
+        } else {
+            Value::Null
+        };
         let client = binding["role"] == "client" && binding["paused"] != true;
         let required = relay["phase"] == "join" && relay["paused"] != true
             || client && empty(&self.root.inner.lock().unwrap())?;
@@ -598,32 +607,37 @@ impl Host {
             gate.begin(required, timestamp_ms());
             gate.state.attempt.clone()
         };
-        let result = std::thread::scope(|scope| {
-            let (stop, rx) = std::sync::mpsc::channel::<()>();
-            scope.spawn(move || {
-                while rx.recv_timeout(Duration::from_millis(250))
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    let mut guard = self.startup.lock().unwrap();
-                    guard.tick(timestamp_ms());
-                    if guard.state.stage == "failed" {
-                        break;
-                    }
-                }
-            });
-            let outcome = if self.root.offline()
-                || self.options.force_safe
-                || !client && relay["phase"] != "join"
-            {
-                if required { Err(UNAVAILABLE) } else { Ok(()) }
-            } else if self.sync_access().is_err() {
-                Err(DENIED)
+        let result =
+            if !required && (!client && relay["phase"] != "join" || self.sync_access().is_err()) {
+                if client { Err(DENIED) } else { Ok(()) }
             } else {
-                work(self, &attempt)
+                std::thread::scope(|scope| {
+                    let (stop, rx) = std::sync::mpsc::channel::<()>();
+                    scope.spawn(move || {
+                        while rx.recv_timeout(Duration::from_millis(250))
+                            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            let mut guard = self.startup.lock().unwrap();
+                            guard.tick(timestamp_ms());
+                            if guard.state.stage == "failed" {
+                                break;
+                            }
+                        }
+                    });
+                    let outcome = if self.root.offline()
+                        || self.options.force_safe
+                        || !client && relay["phase"] != "join"
+                    {
+                        if required { Err(UNAVAILABLE) } else { Ok(()) }
+                    } else if self.sync_access().is_err() {
+                        Err(DENIED)
+                    } else {
+                        work(self, &attempt)
+                    };
+                    drop(stop);
+                    outcome
+                })
             };
-            drop(stop);
-            outcome
-        });
         self.root.gate.drain(ctx)?;
         let decision = (|| {
             let mut gate = self.startup.lock().unwrap();
@@ -822,7 +836,22 @@ impl Host {
             },
         )
     }
+    pub fn start_local(&self) -> Option<sync::StartupSnapshot> {
+        if self.root.inner.lock().unwrap().publication_configured {
+            return None;
+        }
+        let mut gate = self.startup.lock().unwrap();
+        gate.state.stage = "ready".into();
+        gate.state.progress = 100;
+        gate.state.upstream = "local".into();
+        gate.state.actions = vec!["restart".into(), "safe".into(), "close".into()];
+        self.replication_started.store(true, Ordering::Release);
+        Some(gate.state.clone())
+    }
     pub fn start_replication(self: &Arc<Self>) -> Result<sync::StartupSnapshot> {
+        if let Some(snapshot) = self.start_local() {
+            return Ok(snapshot);
+        }
         let ctx = Context::default();
         let snapshot = self.startup_sync(&ctx, |service, attempt| {
             service.startup_progress(attempt, "sync", 0, 0)?;
@@ -834,29 +863,104 @@ impl Host {
         }
         Ok(snapshot)
     }
+    pub fn replication_mounted(&self) -> bool {
+        self.mounted.load(Ordering::Acquire)
+    }
+    pub fn on_listener_change(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.listener_changed.lock().unwrap() = Some(wake);
+    }
+    pub(super) fn listener_changed(&self) {
+        if let Some(wake) = self.listener_changed.lock().unwrap().clone() {
+            wake()
+        }
+    }
+    fn eligible(&self) -> Result<bool> {
+        if self.options.force_safe
+            || self.closed.load(Ordering::Acquire)
+            || self.root.offline()
+            || !self.root.inner.lock().unwrap().publication_configured
+        {
+            return Ok(false);
+        }
+        let Ok(access) = self.sync_access() else {
+            return Ok(false);
+        };
+        let binding = self.setting(BINDING)?.unwrap_or_default();
+        let role = if binding.is_object() {
+            binding
+        } else {
+            self.setting(RELAY)?.unwrap_or_default()
+        };
+        Ok(
+            (matches!(role["role"].as_str(), Some("receiver" | "hub" | "client"))
+                || role["phase"] == "ready")
+                && role["paused"] != true
+                && role["revoked"] != true
+                && role["accountId"]
+                    .as_str()
+                    .is_none_or(|id| id == access.account_id),
+        )
+    }
     fn start_replication_worker(self: &Arc<Self>) -> Result<()> {
-        if !self.options.force_safe && !self.root.offline() {
-            let mut slot = self.replication.lock().unwrap();
-            require(
-                slot.is_none() && !self.closed.load(Ordering::Acquire),
-                CONFLICT,
-            )?;
-            let owner = Arc::downgrade(self);
-            *slot = Some(
-                std::thread::Builder::new()
-                    .name("workspace-sync".into())
-                    .spawn(move || {
-                        loop {
-                            std::thread::park_timeout(Duration::from_secs(10));
-                            let Some(host) = owner.upgrade() else { return };
-                            if host.closed.load(Ordering::Acquire) {
-                                return;
-                            }
+        self.replication_started.store(true, Ordering::Release);
+        self.reconcile_replication()
+    }
+    pub(super) fn reconcile_replication(self: &Arc<Self>) -> Result<()> {
+        if !self.replication_started.load(Ordering::Acquire)
+            || (!self.replication_mounted()
+                && !self.root.inner.lock().unwrap().publication_configured)
+        {
+            return Ok(());
+        }
+        let mut slot = self.replication.lock().unwrap();
+        let want = self.eligible()?;
+        if want == self.replication_mounted() {
+            return Ok(());
+        }
+        if !want {
+            self.mounted.store(false, Ordering::Release);
+            let worker = slot.take();
+            drop(slot);
+            self.listener_changed();
+            if let Some(worker) = worker {
+                worker.thread().unpark();
+                if worker.thread().id() != std::thread::current().id() {
+                    let _ = worker.join();
+                }
+            }
+            return Ok(());
+        }
+        let owner = Arc::downgrade(self);
+        *slot = Some(
+            std::thread::Builder::new()
+                .name("workspace-sync".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::park_timeout(Duration::from_secs(10));
+                        let Some(host) = owner.upgrade() else { return };
+                        if host.closed.load(Ordering::Acquire)
+                            || !host.replication_mounted()
+                            || host
+                                .replication
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_none_or(|worker| {
+                                    worker.thread().id() != std::thread::current().id()
+                                })
+                        {
+                            return;
+                        }
+                        if host.eligible().unwrap_or(false) {
                             let _ = host.synchronize_once(&Context::default());
                         }
-                    })?,
-            );
-        }
+                        let _ = host.reconcile_replication();
+                    }
+                })?,
+        );
+        self.mounted.store(true, Ordering::Release);
+        drop(slot);
+        self.listener_changed();
         Ok(())
     }
 }

@@ -269,6 +269,7 @@ impl Host {
         put(&db, &scope, "sync-mode-generation", &json!(epoch))?;
         put(&db, &scope, SWITCH, &Value::Null)?;
         db.commit()?;
+        s.publication_configured = matches!(target.as_str(), "hub" | "s3");
         s.changed();
         drop(s);
         self.relay_status(&relay)

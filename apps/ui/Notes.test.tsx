@@ -9,13 +9,36 @@ import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient,isKnownRejection} from "../../plugins/notes/src/client";
 import {connectView,type Surface} from "./view-host";
 
+test("宿主附件在资源库保留原始长度并按授权导出",async()=>{
+ const length="4294967297",selection={ticket:"grant",name:"table.csv",size:length,hash:"a".repeat(64)};
+ const calls:string[]=[];
+ const assets=createAssetClient(async<T,>(operation:string,input:unknown)=>{
+  calls.push(operation);
+  const item={assetId:"issued",hash:selection.hash,size:length,status:"ready"};
+  if(operation==="asset-begin"){
+   expect((input as {length:string}).length).toBe(length);
+   return {status:"reused",asset:item} as T;
+  }
+  if(operation==="asset-list")return {items:[item],nextCursor:null} as T;
+  return {fileId:"issued",ticket:"export",revision:1} as T;
+ });
+ await assets.importAsset(selection);
+ const [file]=(await assets.assetList()).items;
+ expect(file.size).toBe(length);
+ expect((await assets.exportAsset(file.assetId)).ticket).toBe("export");
+ expect(calls.join(",")).toBe("asset-begin,asset-list,asset-read");
+});
+
 test("附件复用前核对本地字节摘要",async()=>{
  const expected="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
  const assets=createAssetClient(async<T,>(operation:string,input:unknown)=>{
   expect(operation).toBe("asset-begin");
   expect((input as {hash:string}).hash).toBe(expected);
-  return {status:"reused",asset:{hash:expected}} as T;
- });
+  return {status:"reused",asset:{hash:expected,size:"3"}} as T;
+ },{allocateId:async()=>newReeflatId(),paste:async bytes=>{
+  expect(new TextDecoder().decode(bytes)).toBe("abc");
+  return {ticket:"paste",hash:expected,size:"3"};
+ }});
  const file={name:"sheet.csv",size:3,arrayBuffer:async()=>new Uint8Array([97,98,99]).buffer} as File;
  expect((await assets.importAsset(file)).hash).toBe(expected);
 });

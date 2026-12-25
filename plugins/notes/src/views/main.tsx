@@ -16,6 +16,7 @@ import type {Point} from "../../../../apps/ui/layers";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createNotesClient,type NoteRow,type OpenNote} from "../client";
 import {noteDraft} from "../draft";
+import {assetRuntime} from "../../../../apps/ui/view-resources";
 import {noteResources,NoteReferences} from "../Resources";
 import {NoteAction} from "../Actions";
 import {NotesSidebar} from "../Sidebar";
@@ -24,10 +25,7 @@ import {noteMerge} from "../Merge.tsx";
 type Compact={id:string;protect:PreviewProtection;open:(id:string)=>Promise<void>};
 export function NotesView(p:ViewProps&{compact?:Compact}){
  const compact=p.compact,zh=p.locale==="zh",t=(key:string,args?:string[])=>translate(p.locale,"notes."+key,args);
- const api=createNotesClient(p.session.operation,p.syncPolicy??"local",{
-  allocateId:allocate,
-  sha256:platform.os==="windows"?bytes=>native<string>("attachment.digest",{contentBase64:assetDataURL(bytes,"application/octet-stream").split(",")[1]}):undefined
- });
+ const api=createNotesClient(p.session.operation,p.syncPolicy??"local",assetRuntime);
  const width=signal(0),sidebar=signal(244),navigation=signal(false),documentWidth=signal(0),version=signal(0);
  const action=signal<"move"|"delete"|null>(null),merging=signal(false),tagging=signal(false),tag=signal(""),tagError=signal("");
  const tagHover=signal(false),modes=signal<(()=>JSX.Element)|undefined>(undefined),outline=signal<(()=>JSX.Element)|undefined>(undefined),query=signal("");
@@ -40,7 +38,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const visible=()=>p.visible!==false&&p.available;
  const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||!!draft.attempt()||draft.merge();
  const editor=signal<MarkdownHandle|null>(null),documentFocus=signal(false);
- const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch);
+ const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch,()=>[editor(),...(editor()?.position()??[])]);
  let titleInput:InputRef,tagField:ViewRef,documentPane:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
  let titleSelection:{fileId:string;value:string;range:{start:number;end:number}}|undefined,titleFocused=false;
  let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false,saved:Sidebar|undefined;
@@ -173,7 +171,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  function status(){
   return <View class="flex-row items-center" style={{flexShrink:1,gap:8}}>
    <Text role="status" style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
-    {resources.error()||draft.problem()||(p.readOnly?t("readOnly"):draft.status())}
+    {resources.error()||draft.problem()||resources.progress()||(p.readOnly?t("readOnly"):draft.status())}
    </Text>
    {draft.deleted()?<Button variant="text" label={t("saveDraftAsNewNote")} press={()=>create(null,current()!)}/>:draft.merge()?<Button variant="text" label={t("mergeChanges")} press={merge}/>:
     draft.failedCreation()?<Button variant="text" label={t("retryCreate")} press={()=>create(current()?.note.fields.parentId as string|null??null,current()!)}/>:

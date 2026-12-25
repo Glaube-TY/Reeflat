@@ -51,7 +51,15 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
         };
         runtime.block_on(async move {
             #[cfg(windows)]
+            let wake = Arc::new(tokio::sync::Notify::new());
+            #[cfg(windows)]
+            {
+                let changed = wake.clone();
+                host.on_listener_change(Arc::new(move || changed.notify_one()));
+            }
+            #[cfg(windows)]
             let remote = tokio::spawn(crate::remote::serve(
+                wake.clone(),
                 host.clone(),
                 shutdown.clone(),
                 status.clone(),
@@ -121,7 +129,10 @@ pub fn listen_local(host: Arc<Host>) -> Listener {
                 }
             }
             #[cfg(windows)]
-            let _ = remote.await;
+            {
+                wake.notify_one();
+                let _ = remote.await;
+            }
         });
     });
     Listener {

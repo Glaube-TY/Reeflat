@@ -16,6 +16,10 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.link",
     "application.open-logs",
     "application.save",
+    "attachment.pick",
+    "attachment.paste",
+    "attachment.preview",
+    "attachment.open",
     "attachment.digest",
     "launcher.icon",
     "difference.upload",
@@ -62,13 +66,58 @@ pub(super) fn filter(operation: &str, reply: &mut Value, scan: &Mutex<Option<Str
     }
 }
 impl Settings {
+    fn open_attachment(&self, input: &Value) -> Result<Value, &'static str> {
+        let name = attachment_name(input)?;
+        let mut source = self
+            .host
+            .take_attachment(input["ticket"].as_str().ok_or("invalid_argument")?)
+            .map_err(|error| error.0)?;
+        if !source.can_open(name) {
+            return Err("forbidden");
+        }
+        let failure = "storage_error";
+        let folder = self
+            .profile
+            .join("open")
+            .join(reeflat_contract::ordered_id().map_err(|_| failure)?);
+        std::fs::create_dir_all(&folder).map_err(|_| failure)?;
+        let path = folder.join(name);
+        let mut output = std::fs::File::create_new(&path).map_err(|_| failure)?;
+        source.copy_verified(&mut output).map_err(|error| error.0)?;
+        drop(output);
+        crate::system::launch(path.as_os_str()).map_err(|error| error.0)?;
+        Ok(json!(true))
+    }
+    fn pick_attachment(&self, parent: usize) -> Result<Value, &'static str> {
+        let Some(path) = choose(parent, true, false, Some(""))? else {
+            return Ok(json!(false));
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .map_err(|_| "storage_error")?;
+        let size = file.metadata().map_err(|_| "storage_error")?.len();
+        let mut result = self
+            .host
+            .attachment_writer(Some(size))
+            .and_then(|writer| writer.import(file))
+            .map_err(|error| error.0)?;
+        result["name"] = json!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid_argument")?
+        );
+        Ok(result)
+    }
     pub fn answer(&self, action: &str, parent: usize, call: HostCall) {
         let input = call
             .data()
             .as_str()
             .filter(|raw| {
                 raw.len()
-                    <= if action == "attachment.digest" {
+                    <= if matches!(action, "attachment.digest" | "attachment.paste") {
                         1_398_124
                     } else {
                         24 * 1024 * 1024
@@ -76,11 +125,19 @@ impl Settings {
             })
             .and_then(|raw| reeflat_contract::wire::decode_value(raw.as_bytes()).ok());
         if let Some(v) = input.as_ref()
-            && (action == "difference.upload"
+            && (action == "attachment.open"
+                || action == "attachment.preview"
+                || action == "attachment.paste"
+                || action == "attachment.pick"
+                || action == "difference.upload"
                 || action == "application.save"
                     && matches!(v["kind"].as_str(), Some("difference" | "attachment")))
         {
             let upload = action == "difference.upload";
+            let external = action == "attachment.open";
+            let preview = action == "attachment.preview";
+            let pick = action == "attachment.pick";
+            let paste = action == "attachment.paste";
             let attachment = !upload && v["kind"] == "attachment";
             let key = v["id"].as_str().unwrap_or_default().to_owned();
             let mut state = self.transfer.lock().unwrap();
@@ -92,8 +149,24 @@ impl Settings {
             drop(state);
             let controls = self.clone();
             std::thread::spawn(move || {
-                let result = if attachment {
-                    save_attachment(parent, input.as_ref().unwrap())
+                let result = if external {
+                    controls.open_attachment(input.as_ref().unwrap())
+                } else if preview {
+                    let v = input.as_ref().unwrap();
+                    controls
+                        .host
+                        .take_attachment(v["ticket"].as_str().unwrap_or_default())
+                        .and_then(|reader| reader.preview(v["image"] == true))
+                        .map_err(|error| error.0)
+                } else if paste {
+                    controls
+                        .host
+                        .paste_attachment(input.as_ref().unwrap())
+                        .map_err(|error| error.0)
+                } else if pick {
+                    controls.pick_attachment(parent)
+                } else if attachment {
+                    save_attachment(&controls.host, parent, input.as_ref().unwrap())
                 } else {
                     controls.transfer(parent, upload, &key)
                 };
@@ -268,9 +341,14 @@ impl Settings {
     }
 }
 fn attachment_bytes(input: &Value) -> Result<(&str, Vec<u8>), &'static str> {
+    Ok((
+        attachment_name(input)?,
+        attachment_content(input["contentBase64"].as_str().ok_or("invalid_argument")?)?,
+    ))
+}
+fn attachment_name(input: &Value) -> Result<&str, &'static str> {
     let invalid = "invalid_argument";
     let name = input["name"].as_str().ok_or(invalid)?;
-    let encoded = input["contentBase64"].as_str().ok_or(invalid)?;
     let stem = name
         .split('.')
         .next()
@@ -295,7 +373,7 @@ fn attachment_bytes(input: &Value) -> Result<(&str, Vec<u8>), &'static str> {
     {
         return Err(invalid);
     }
-    Ok((name, attachment_content(encoded)?))
+    Ok(name)
 }
 fn attachment_digest(input: &Value) -> Result<Value, &'static str> {
     let fields = input
@@ -324,12 +402,35 @@ fn attachment_content(encoded: &str) -> Result<Vec<u8>, &'static str> {
     }
     Ok(bytes)
 }
-fn save_attachment(parent: usize, input: &Value) -> Result<Value, &'static str> {
-    let (name, bytes) = attachment_bytes(input)?;
+fn save_attachment(host: &Host, parent: usize, input: &Value) -> Result<Value, &'static str> {
+    let name = attachment_name(input)?;
     let Some(path) = choose(parent, false, false, Some(name))? else {
         return Ok(json!(false));
     };
-    std::fs::write(path, bytes).map_err(|_| "storage_error")?;
+    let failure = "storage_error";
+    let stage = path.with_file_name(format!(
+        ".{}.part",
+        reeflat_contract::ordered_id().map_err(|_| failure)?
+    ));
+    let mut output = std::fs::File::create_new(&stage).map_err(|_| failure)?;
+    let result = (move || {
+        if let Some(ticket) = input["ticket"].as_str() {
+            host.take_attachment(ticket)
+                .and_then(|mut reader| reader.copy_verified(&mut output))
+                .map_err(|error| error.0)?;
+        } else {
+            use std::io::Write;
+            output
+                .write_all(&attachment_bytes(input)?.1)
+                .map_err(|_| failure)?;
+        }
+        output.sync_all().map_err(|_| failure)
+    })()
+    .and_then(|_| std::fs::rename(&stage, &path).map_err(|_| failure));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&stage);
+    }
+    result?;
     Ok(json!(true))
 }
 fn choose(

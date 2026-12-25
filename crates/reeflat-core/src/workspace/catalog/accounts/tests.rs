@@ -112,6 +112,7 @@ fn account_binding_vectors() {
 }
 #[derive(Default)]
 struct Service {
+    calls: std::sync::atomic::AtomicUsize,
     replies: Mutex<VecDeque<(String, u16, Value)>>,
     requests: Mutex<Vec<String>>,
 }
@@ -128,6 +129,7 @@ impl Service {
 }
 impl AccountTransport for Service {
     fn send(&self, r: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let (path, status, reply) = self
             .replies
             .lock()
@@ -257,6 +259,182 @@ fn proof_reply(h: &Host, kid: &str) -> Value {
 fn bind(service: &Service) {
     service.ok("account", info());
     service.ok("devices", json!({"bound":true}))
+}
+#[test]
+fn reversible_replication() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    host.start_replication()?;
+    assert!(!host.replication_mounted());
+    let transitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = transitions.clone();
+    host.on_listener_change(Arc::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    let second = id()?;
+    let mut previous = None;
+    let mut retired = Vec::new();
+    for cycle in 0..50 {
+        let account = if cycle % 2 == 0 { SPACE } else { &second };
+        let mut reply = login();
+        reply["account"]["accountId"] = json!(account);
+        service.ok("login", reply);
+        call(&host, "login", credentials());
+        host.reconcile_replication()?;
+        assert!(!host.replication_mounted());
+        let access = host.sync_access().unwrap();
+        assert_eq!(access.account_id, account);
+        let active =
+            json!({"accountId":access.account_id,"role":"client","epoch":id()?,"paused":false});
+        host.save("sync-v1-binding", previous.as_ref(), &active)?;
+        host.reconcile_replication()?;
+        assert!(host.replication_mounted());
+        previous = Some(active);
+        if cycle % 2 == 0 {
+            let mut paused = previous.clone().unwrap();
+            paused["paused"] = json!(true);
+            host.save("sync-v1-binding", previous.as_ref(), &paused)?;
+            previous = Some(paused);
+            host.reconcile_replication()?;
+            assert!(!host.replication_mounted());
+        }
+        service.ok("logout", json!({"revoked":true}));
+        call(&host, "logout", json!({}));
+        assert!(!access.current() && !host.replication_mounted());
+        assert!(host.replication.lock().unwrap().is_none());
+        retired.push(access);
+        assert!(retired.iter().all(|session| !session.current()));
+        assert_eq!(transitions.load(Ordering::Relaxed), 2 * (cycle + 1));
+    }
+    println!("accounts=2 cycles=50 transitions=100 retired=50");
+    host.save("sync-v1-binding", previous.as_ref(), &Value::Null)?;
+    assert!(!host.root.inner.lock().unwrap().publication_configured);
+    local(&host.root, parent.path(), "unmounted")?;
+    host.close();
+    assert_eq!(transitions.load(Ordering::Relaxed), 100);
+    Ok(())
+}
+#[test]
+#[ignore]
+fn local_reference() -> Result<()> {
+    idle_and_writes(&["bare"])
+}
+#[test]
+#[ignore]
+fn local_idle_and_writes() -> Result<()> {
+    idle_and_writes(&["guest", "ineligible", "local"])
+}
+fn idle_and_writes(kinds: &[&str]) -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    static MEASUREMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _measurement = MEASUREMENT.lock().unwrap();
+    static QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static SYNC: AtomicUsize = AtomicUsize::new(0);
+    fn count(sql: &str) {
+        QUERIES.fetch_add(1, Ordering::Relaxed);
+        if [
+            "sync_outbox",
+            "sync_entity_clock",
+            "hub_sync_checkpoint",
+            "sync-v1-binding",
+            "s3-relay",
+            "sync_inbox",
+        ]
+        .iter()
+        .any(|key| sql.contains(key))
+        {
+            SYNC.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut spaces = Vec::new();
+    for &kind in kinds {
+        let (parent, proof, root) = create()?;
+        let service = Arc::new(Service::default());
+        let (host, root) = if kind == "bare" {
+            root.inner.lock().unwrap().publication_configured = false;
+            (None, Arc::new(root))
+        } else {
+            let host = start(root, &parent.path().join("settings"), service.clone())?;
+            if kind != "guest" {
+                let mut session = login();
+                if kind == "ineligible" {
+                    session["entitlements"] = json!([]);
+                }
+                service.ok("login", session);
+                call(&host, "login", credentials());
+                assert_eq!(host.sync_access().is_ok(), kind == "local");
+            }
+            (Some(host.clone()), host.root.clone())
+        };
+        for db in &mut root.inner.lock().unwrap().db {
+            use rusqlite::trace::{TraceEvent, TraceEventCodes};
+            db.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        count(sql)
+                    }
+                }),
+            );
+        }
+        if let Some(h) = &host {
+            h.start_replication()?;
+            assert!(!h.replication_mounted())
+        }
+        spaces.push((parent, proof, host, root, service, kind));
+    }
+    let listeners = Arc::new(AtomicUsize::new(0));
+    for (_, _, host, _, _, _) in &spaces {
+        if let Some(host) = host {
+            let count = listeners.clone();
+            host.on_listener_change(Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+    }
+    let started = std::time::Instant::now();
+    std::thread::sleep(Duration::from_secs(60));
+    println!(
+        "idle_ms={} sql={} sync={}",
+        started.elapsed().as_millis(),
+        QUERIES.load(Ordering::Relaxed),
+        SYNC.load(Ordering::Relaxed)
+    );
+    for (_parent, _proof, host, root, service, kind) in spaces {
+        let session = root.record_session("notes", DEVICE, true, true, &Local)?;
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            let key = id()?;
+            let create = id()?;
+            let update = id()?;
+            session.execute("data.create",&encode(&json!({"requestId":create,"typeKey":"entries","entityId":key,"values":{"title":kind}}))?)?;
+            session.execute("data.update",&encode(&json!({"requestId":update,"typeKey":"entries","entityId":key,"expectedRevision":1,"values":{"title":"updated"}}))?)?;
+            for request in [create, update] {
+                session.execute("data.forget", &encode(&json!({"requestId":request}))?)?;
+            }
+        }
+        if let Some(h) = host {
+            assert!(!h.replication_mounted() && h.replication.lock().unwrap().is_none());
+            h.close();
+        }
+        let requests = service.calls.load(Ordering::Relaxed);
+        assert_eq!(
+            requests,
+            usize::from(matches!(kind, "ineligible" | "local"))
+        );
+        println!(
+            "{kind} writes=200 elapsed_ms={} account={} sql={} sync={}",
+            started.elapsed().as_millis(),
+            requests,
+            QUERIES.swap(0, Ordering::Relaxed),
+            SYNC.load(Ordering::Relaxed)
+        );
+    }
+    assert_eq!(SYNC.load(Ordering::Relaxed), 0);
+    assert_eq!(listeners.load(Ordering::Relaxed), 0);
+    println!("listener_changes=0 mounted=0");
+    Ok(())
 }
 #[test]
 fn broker_account_lifecycle() -> Result<()> {
@@ -660,7 +838,8 @@ fn sync_directory_and_modes() -> Result<()> {
         (local.stage.as_str(), local.upstream.as_str()),
         ("ready", "deferred")
     );
-    assert!(h.replication.lock().unwrap().is_some());
+    assert!(h.replication.lock().unwrap().is_none());
+    assert!(!h.replication_mounted());
     assert_eq!(read("sync.status.read")["protocol"], 2);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
     assert_eq!(read("sync.relay.mode-review")["mode"], "none");

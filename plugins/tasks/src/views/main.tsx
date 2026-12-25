@@ -1,13 +1,12 @@
-import {View,Text,Scroll,signal,computed,effect,cleanup,platform,lifecycle,untracked,type ViewRef} from "nsh";
+import {View,Text,Scroll,signal,computed,effect,cleanup,lifecycle,untracked,type ViewRef} from "nsh";
 import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import {Input} from "nsh/base";
 import {translate,type MessageKey} from "../../i18n/messages.mts";
-import {assetDataURL} from "../../../../sdk/plugin/assets-client";
+import {assetRuntime} from "../../../../apps/ui/view-resources";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {SidebarSeparator,VirtualList} from "../../../../apps/ui/SharedControls";
 import {Icon,contextMenu,ring,run,type Item} from "../../../../apps/ui/ShellControls";
-import {native} from "../../../../apps/ui/SettingsControls";
-import {invoke,allocate,type Sidebar} from "../../../../apps/ui/workbench";
+import {invoke,type Sidebar} from "../../../../apps/ui/workbench";
 import {editorProtection} from "../../../../apps/ui/view-host";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createTasksClient,isTaskRow,type TaskPage,type TaskRow,type TaskPreferences,type taskValues} from "../client";
@@ -30,7 +29,7 @@ export function needsTaskRefresh(rendered:number|undefined,version:number,failed
  return failed||rendered!==version;
 }
 export function TasksView(p:ViewProps){
- const api=createTasksClient(p.session.operation,{allocateId:allocate,sha256:platform.os==="windows"?bytes=>native<string>("attachment.digest",{contentBase64:assetDataURL(bytes,"application/octet-stream").split(",")[1]}):undefined});
+ const api=createTasksClient(p.session.operation,assetRuntime);
  const zh=p.locale==="zh",t=labels(zh),touch=p.surface().mount!=="desktop",collection=signal<TaskCollection>("all"),navigation=signal(false),expanded=signal(false),scope=signal("");
  const sidebar=signal(244),width=signal(0),compact=()=>width()<=600,side=()=>compact()?width():Math.min(sidebar(),width()*.45),pane=()=>width()-(compact()?0:side());
  const search=signal(""),query=signal(""),filters=signal<TaskFilters>({}),group=signal<TaskQuery["group"]>(undefined),clock=signal(new Date()),revision=signal(0);

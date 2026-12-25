@@ -775,6 +775,10 @@ pub fn await_startup(
     host: &std::sync::Arc<reeflat_core::workspace::catalog::Host>,
     incoming: &mpsc::Receiver<String>,
 ) -> io::Result<bool> {
+    if let Some(local) = host.start_local() {
+        report(&format!("boot {}", json!(local)));
+        return Ok(true);
+    }
     let mut snapshot = Value::Null;
     loop {
         let mut outcome = None;

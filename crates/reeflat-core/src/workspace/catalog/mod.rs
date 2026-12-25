@@ -183,6 +183,9 @@ pub struct Host {
     dialog_deliveries: Mutex<std::collections::VecDeque<Arc<dialogs::DialogDelivery>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     replication: Mutex<Option<std::thread::JoinHandle<()>>>,
+    replication_started: AtomicBool,
+    mounted: AtomicBool,
+    listener_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 struct Binding {
     owner: Weak<Host>,
@@ -283,6 +286,23 @@ impl records::Authority for Binding {
     }
 }
 impl Host {
+    pub fn attachment_writer(&self, length: Option<u64>) -> Result<AttachmentWriter> {
+        self.root.attachment_writer(length)
+    }
+    pub fn paste_attachment(&self, input: &Value) -> Result<Value> {
+        use base64::Engine;
+        let content = input["contentBase64"].as_str().ok_or(INVALID)?;
+        require(!content.is_empty() && content.len() <= 1_398_104, INVALID)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|_| INVALID)?;
+        require(bytes.len() <= 1 << 20, INVALID)?;
+        self.attachment_writer(Some(bytes.len() as u64))?
+            .import(bytes.as_slice())
+    }
+    pub fn take_attachment(&self, ticket: &str) -> Result<AttachmentReader> {
+        self.root.take_attachment(ticket)
+    }
     pub fn new(root: Arc<Root>, options: Options, builtins: Vec<Package>) -> Result<Arc<Self>> {
         Self::with_account(root, options, builtins, None)
     }
@@ -353,6 +373,9 @@ impl Host {
             dialog_deliveries: Mutex::default(),
             worker: Mutex::default(),
             replication: Mutex::default(),
+            replication_started: AtomicBool::default(),
+            mounted: AtomicBool::default(),
+            listener_changed: Mutex::default(),
         });
         host.recover_notifications()?;
         host.register()?;
@@ -362,6 +385,7 @@ impl Host {
             .lock()
             .unwrap()
             .push(Arc::downgrade(&host));
+        host.root.inner.lock().unwrap().refresh_publication()?;
         host.start_worker()?;
         host.connect()?;
         Ok(host)
@@ -545,7 +569,9 @@ impl Host {
                     };
                     let bytes = input.map_or(&[][..], |v| v.get().as_bytes());
                     if let Some(operation) = name.strip_prefix("platform.account.") {
-                        return h.accounts.invoke(&h, ctx, operation, bytes);
+                        let response = h.accounts.invoke(&h, ctx, operation, bytes);
+                        let _ = h.reconcile_replication();
+                        return response;
                     }
                     let guard = match h.sync_guard(&name) {
                         Ok(guard) => guard,
@@ -558,7 +584,14 @@ impl Host {
                     } else {
                         ctx
                     };
-                    match h.route(ctx, &name, bytes) {
+                    let result = h.route(ctx, &name, bytes);
+                    if write && name.starts_with("platform.sync.") {
+                        let _ = h.reconcile_replication();
+                    }
+                    if write && name.starts_with("platform.local-api.") {
+                        h.listener_changed();
+                    }
+                    match result {
                         Ok(mut response) => {
                             if let Some(check) = guard {
                                 let delegated = response.current.take();
@@ -738,7 +771,15 @@ impl Host {
             return;
         }
         self.providers.stop_runs();
-        if let Some(thread) = self.replication.lock().unwrap().take()
+        let thread = {
+            let mut slot = self.replication.lock().unwrap();
+            self.mounted.store(false, Ordering::Release);
+            slot.take()
+        };
+        if thread.is_some() {
+            self.listener_changed();
+        }
+        if let Some(thread) = thread
             && thread.thread().id() != std::thread::current().id()
         {
             thread.thread().unpark();

@@ -22,7 +22,7 @@ const modeNames={source:"markdown.sourceMode",live:"markdown.livePreview",previe
 type Action={label:string;checked?:boolean;icon?:keyof typeof icons;disabled?:boolean;run:()=>void};
 let nextMenuNumber=0;
 
-export type MarkdownHandle={mode:()=>EditorMode;insert:(text:string)=>boolean;foldOutline:(folded:boolean)=>void;navigate:(from:number)=>void};
+export type MarkdownHandle={position:()=>readonly unknown[];mode:()=>EditorMode;insert:(text:string)=>boolean;foldOutline:(folded:boolean)=>void;navigate:(from:number)=>void};
 export type EditorTools={resetToken?:string|number;embedded?:boolean;touch?:boolean;readingInset?:number;bind?:(actions:MarkdownHandle)=>void;
  headerControls?:()=>JSX.Element;tools?:()=>JSX.Element;status?:()=>JSX.Element;
  count?:(value:number)=>JSX.Element;modeTarget?:(render:()=>JSX.Element)=>void;outlineTarget?:(render:()=>JSX.Element)=>void;
@@ -297,7 +297,7 @@ function EditorDocument(props:SharedEditorProps) {
     activate(from);selection.set({anchor:from,head:from});props.onOutlineNavigate?.();
     requestAnimationFrame(()=>{if(mode()!=="live")focusEditor?.scrollToPosition(treePosition(source(),from),{block:"start"});focusEditor?.focus();});
   }
-  props.bind?.({mode,navigate,insert(text){
+  props.bind?.({mode,navigate,position:()=>[source(),selection().anchor,selection().head,composition()],insert(text){
     if(!editable()||content.composing)return false;
     const {anchor,head}=selection();
     apply(replaceSource(source(),Math.min(anchor,head),Math.max(anchor,head),text));return true;

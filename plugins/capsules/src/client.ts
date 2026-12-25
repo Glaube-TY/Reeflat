@@ -72,6 +72,7 @@ export function capsuleClient(invoke: Invoke) {
     openLink: (uri: string) => call('open-link', {uri}),
     importAsset: assets.importAsset,
     readAsset: assets.readAsset,
+    exportAsset: assets.exportAsset,
     async noteTargets(query: string, signal: AbortSignal, cursor?: string) {
       let continuation: string | undefined;
       let completed = -1;

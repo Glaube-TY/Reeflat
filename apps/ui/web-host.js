@@ -6,6 +6,65 @@ function protectDraft(event){
   event.preventDefault();
   event.returnValue=true;
 }
+async function attachmentRequest(path,body,media){
+  await ensureClient();
+  const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":media,"X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
+  if(path==="upload")return new Promise((resolve,reject)=>{
+    const request=new XMLHttpRequest(),status=document.createElement("output");
+    request.open("POST","/api/attachments/upload");
+    for(const [name,value] of Object.entries(headers))request.setRequestHeader(name,value);
+    request.responseType="json";
+    status.style.cssText="position:fixed;bottom:40px;right:24px;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui;color:white;background:#245a98";
+    status.role="status";
+    const start=performance.now();
+    let last=start;
+    request.upload.onprogress=event=>{
+      const now=performance.now();
+      if(now-last<300)return;
+      last=now;
+      status.textContent=(event.loaded/1048576).toFixed(1)+" / "+((body.size??body.byteLength)/1048576).toFixed(1)+" MiB · "+(event.loaded/1048576*1000/(now-start)).toFixed(1)+" MiB/s";
+      if(!status.isConnected)document.body.append(status);
+    };
+    request.onloadend=()=>{
+      status.remove();
+      if(request.response&&(request.status===200||request.status===507))resolve(request.response);
+      else reject(Error("attachment_unavailable"));
+    };
+    request.send(body);
+  });
+  const response=await fetch("/api/attachments/"+path,{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body});
+  if(!response.ok&&response.status!==507)throw Error("attachment_unavailable");
+  return response.json();
+}
+function chooseAttachments(){
+  return new Promise((resolve,reject)=>{
+    const input=document.createElement("input");
+    input.type="file";input.multiple=true;
+    input.oncancel=()=>resolve("false");
+    input.onchange=async()=>{
+      try{
+        const files=[];
+        for(const file of input.files){
+          if(!Number.isSafeInteger(file.size)||file.size<=0)throw Error("invalid_attachment");
+          const capacity=await attachmentRequest("capacity",String(file.size),"text/plain");
+          if(capacity.required)return resolve(JSON.stringify(capacity));
+          const receipt=await attachmentRequest("upload",file,"application/octet-stream");
+          files.push({...receipt,name:file.name});
+        }
+        resolve(JSON.stringify(files));
+      }catch(error){reject(error);}
+    };
+    input.click();
+  });
+}
+async function saveAuthorized(packet){
+  const grant=await attachmentRequest("grant",packet,"application/json");
+  const form=document.createElement("form"),field=document.createElement("input");
+  form.action="/api/attachments/download";form.method="post";
+  field.type="hidden";field.name="ticket";field.value=grant.ticket;
+  form.append(field);document.body.append(form);
+  try{form.submit();return '"started"';}finally{form.remove();}
+}
 let downloading=false;
 async function downloadAttachment(packet){
   if(downloading)throw Error("busy");
@@ -482,7 +541,16 @@ export async function createHost(player) {
       setTimeout(()=>location.reload(),500);
       return true;
     }
-    if(name==="application.save")return downloadAttachment(packet);
+    if(name==="attachment.preview")return JSON.stringify(await attachmentRequest("preview",packet,"application/json"));
+    if(name==="attachment.paste"){
+      const content=JSON.parse(packet).contentBase64;
+      if(typeof content!=="string"||!content||content.length>1398104)throw Error("invalid_attachment");
+      const bytes=Uint8Array.from(atob(content),c=>c.charCodeAt(0));
+      if(bytes.length>1048576)throw Error("invalid_attachment");
+      return JSON.stringify(await attachmentRequest("upload",bytes,"application/octet-stream"));
+    }
+    if(name==="attachment.pick")return chooseAttachments();
+    if(name==="application.save")return JSON.parse(packet).ticket?saveAuthorized(packet):downloadAttachment(packet);
     if(name==="navigation.guard"){
       guard=mobile&&packet===true;
       if(!unwinding){

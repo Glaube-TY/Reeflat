@@ -34,6 +34,9 @@ fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: I
     if private_address() != Some(address) || network(host) != *config {
         return false;
     }
+    if !host.replication_mounted() {
+        return hub.is_none() && config["remoteEnabled"] == true;
+    }
     match (hub, host.authority().ok().flatten()) {
         (None, None) => config["remoteEnabled"] == true || host.hub_candidate(),
         (Some(active), Some(current)) => Arc::ptr_eq(active, &current),
@@ -41,17 +44,30 @@ fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: I
     }
 }
 pub(super) async fn serve(
+    wake: Arc<tokio::sync::Notify>,
     host: Arc<Host>,
     shutdown: Arc<AtomicBool>,
     status: crate::BindingStatus,
 ) {
     while !shutdown.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mounted = host.replication_mounted();
         host.set_hub_address(String::new());
         status.set("remote", json!(null));
         let config = network(&host);
         let remote = config["remoteEnabled"] == true;
-        let hub = host.authority().ok().flatten();
+        if !remote && !mounted {
+            wake.notified().await;
+            continue;
+        }
+        tokio::select! {
+            _=tokio::time::sleep(Duration::from_secs(1))=>{},
+            _=wake.notified()=>continue,
+        }
+        let hub = if mounted {
+            host.authority().ok().flatten()
+        } else {
+            None
+        };
         if !remote && hub.is_none() && !host.hub_candidate() {
             continue;
         }

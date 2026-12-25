@@ -1,4 +1,5 @@
 use super::*;
+mod attachments;
 mod conflicts;
 mod drafts;
 mod index;
@@ -118,7 +119,7 @@ struct Control {
     expected_state: Option<String>,
     expected_revision: i64,
     content_hash: String,
-    size: usize,
+    size: u64,
     content_deleted: bool,
 }
 impl Control {
@@ -157,9 +158,12 @@ impl Control {
     }
     fn bytes(&self, s: &Stores) -> Result<Vec<u8>> {
         require(is_id(&self.object) && leaf(&self.module_key), BAD)?;
-        let bytes = read(&s.path.join("files").join(self.relative_object()), 4 << 20)?;
+        let bytes = match database::payload(&s.db[1], &self.object)? {
+            Some(bytes) => bytes,
+            None => read(&s.path.join("files").join(self.relative_object()), 4 << 20)?,
+        };
         require(
-            bytes.len() == self.size && digest(&bytes) == self.content_hash,
+            bytes.len() as u64 == self.size && digest(&bytes) == self.content_hash,
             BAD,
         )?;
         Ok(bytes)
@@ -186,7 +190,9 @@ impl Control {
         valid_path(&self.path())?;
         require(
             self.size
-                <= if self.module_key == "notes" && self.extension == "md" {
+                <= if self.is_attachment() {
+                    i64::MAX as u64
+                } else if self.module_key == "notes" && self.extension == "md" {
                     4 << 20
                 } else {
                     1 << 20
@@ -384,7 +390,7 @@ impl Session<'_> {
         let path = base.join(location(&s.db[3], c)?);
         let old = prior.map(|_| path.clone());
         let matches = |path: &Path, control: &Control| -> Result<bool> {
-            Ok(recovery::hash_file(path)? == (control.size as u64, control.content_hash.clone()))
+            Ok(recovery::hash_file(path)? == (control.size, control.content_hash.clone()))
         };
         if present(&path)? {
             require((prior.is_some()||s.db[3].prepare("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=?")?.exists(params![self.module,c.file])?)&&(matches(&path,c)?||old.as_ref()==Some(&path)&&matches(&path,prior.ok_or(EXTERNAL)?)?),EXTERNAL)?
@@ -429,7 +435,7 @@ impl Session<'_> {
     fn publish(&self, s: &Stores, c: &Control, bytes: &[u8]) -> Result<Value> {
         c.verify()?;
         require(
-            c.size == bytes.len() && digest(bytes) == c.content_hash,
+            c.size == bytes.len() as u64 && digest(bytes) == c.content_hash,
             BAD,
         )?;
         let db = &s.db[1];
@@ -459,61 +465,7 @@ impl Session<'_> {
         write_new(&path, bytes)?;
         projection(runtime, &self.installation, c, "preparing", prior.as_ref())?;
         let tx = db.unchecked_transaction()?;
-        let time = now();
-        let deleted = c.content_deleted.then_some(time);
-        for (uuid, kind) in [
-            (&c.file, "managed-file"),
-            (&c.version, "managed-file-version"),
-            (&c.object, "file-object"),
-        ] {
-            if uuid == &c.file && prior.is_some() {
-                continue;
-            }
-            require(tx.execute("INSERT OR IGNORE INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",params![uuid,kind])?==1,CONFLICT)?
-        }
-        tx.execute(
-            "INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)",
-            params![
-                c.object,
-                c.content_hash,
-                c.relative_object(),
-                c.size,
-                c.mime,
-                time,
-                time
-            ],
-        )?;
-        require(tx.execute("INSERT INTO managed_files VALUES(1,?,?,NULL,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=revision+1,updated_at=excluded.updated_at,deleted_at=?,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND revision=? AND file_extension=excluded.file_extension",params![time,time,c.file,self.module,c.extension,c.relative_path,deleted,c.expected_revision])?==1,CONFLICT)?;
-        let previous = prior.as_ref().map(|p| &p.version);
-        tx.execute(
-            "INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)",
-            params![
-                c.revision(),
-                time,
-                time,
-                c.version,
-                c.file,
-                c.object,
-                previous,
-                c.request,
-                digest(&control),
-                c.expected_state,
-                c.content_deleted
-            ],
-        )?;
-        let proof = json!({"outcome":"confirmed","workspace":null,"preferences":null,"revisions":null,"error":null,"fileVersion":{"control":c,"created":time,"previous":previous}});
-        tx.execute(
-            "INSERT INTO local_command_receipts VALUES(?,?,?,?,?,?)",
-            params![
-                s.g.device_id,
-                c.request,
-                self.module,
-                fingerprint,
-                canonical(&proof)?,
-                time
-            ],
-        )?;
-        self.check(true)?;
+        self.record_version(s, c, prior.as_ref(), &control, &fingerprint, None)?;
         s.queue_file(&c.request)?;
         tx.commit()?;
         self.checkpoint("committed")?;
@@ -583,8 +535,7 @@ impl Session<'_> {
         backup::ensure_dir(target.parent().ok_or(UNSAFE)?)?;
         let after = Pin::new(target.parent().ok_or(UNSAFE)?)?;
         require(
-            recovery::hash_file(&source)? == (c.size as u64, c.content_hash.clone())
-                && !present(&target)?,
+            recovery::hash_file(&source)? == (c.size, c.content_hash.clone()) && !present(&target)?,
             EXTERNAL,
         )?;
         let update = |phase: &str, location: &str, next: &str| -> Result<()> {

@@ -736,6 +736,62 @@ impl Platform for AttachmentViewer {
     }
 }
 #[test]
+fn native_attachment_receipts() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let invoke = |op: &str, input: Value| view_call(api, &notes, &format!("notes/{op}"), input);
+        assert!(host.attachment_writer(Some(u64::MAX))?.shortage().is_some());
+        assert!(
+            host.attachment_writer(Some(9))?
+                .import(&b"short"[..])
+                .is_err()
+        );
+        for size in [8193, 65536, 65537, 5 << 20] {
+            let source = vec![42u8; size];
+            let stage = host
+                .attachment_writer(Some(size as u64))?
+                .import(source.as_slice())?;
+            let asset = id()?;
+            let request = json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"test.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]});
+            let saved = invoke("asset-begin", request.clone())?;
+            assert_eq!(saved["asset"]["hash"], digest(&source));
+            assert_eq!(
+                invoke("asset-begin", request.clone())?["asset"]["assetId"],
+                asset
+            );
+            let duplicate = host
+                .attachment_writer(Some(size as u64))?
+                .import(source.as_slice())?;
+            let mut repeated = request;
+            repeated["ticket"] = duplicate["ticket"].clone();
+            repeated["requestId"] = json!(id()?);
+            assert_eq!(invoke("asset-begin", repeated)?["asset"]["assetId"], asset);
+            assert!(
+                host.root
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .incoming(string(&duplicate, "ticket"))
+                    .is_err()
+            );
+            let meta = invoke("asset-read", json!({"assetId":asset,"attachment":"export"}))?;
+            let ticket = string(&meta, "ticket");
+            let mut reader = host.take_attachment(ticket)?;
+            assert!(host.take_attachment(ticket).is_err());
+            let mut output = vec![];
+            reader.copy_verified(&mut output)?;
+            assert_eq!(output, source);
+        }
+        assert_eq!(
+            invoke("asset-list", json!({}))?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        Ok(())
+    })
+}
+#[test]
 fn attachment_chunks_and_reconciliation() -> Result<()> {
     let viewer = Arc::new(AttachmentViewer(AtomicU64::new(0)));
     with_platform(Some(viewer.clone()), |host, api, notes, _| {

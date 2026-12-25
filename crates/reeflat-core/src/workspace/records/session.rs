@@ -115,7 +115,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "files.upload.begin" => (
             true,
-            "fileId requestId expectedRevision totalBytes ?expectedState ?fileExtension ?path ?mime",
+            "fileId requestId expectedRevision totalBytes ?expectedState ?fileExtension ?path ?mime ?attachment",
         ),
         "files.upload.append" => (true, "requestId revision offset ?text ?contentBase64"),
         "files.upload.state" => (true, "requestId"),
@@ -144,7 +144,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "files.read" => (false, "fileId ?revision ?encoding ?deleted"),
         "files.read.chunk" => (
             false,
-            "fileId ?revision ?encoding ?deleted ?seek ?offset ?maxTextBytes",
+            "fileId ?revision ?encoding ?deleted ?seek ?offset ?maxTextBytes ?attachment ?reuseTicket",
         ),
         "files.write" => (
             true,
@@ -210,8 +210,14 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         }
         require(
             match k.as_str() {
-                "entityId" | "fileId" | "requestId" | "versionId" | "attachmentId"
-                | "transactionId" | "expectedVersionId" | "predecessor" => {
+                "totalBytes" if v["attachment"].is_object() => item.as_str().is_some_and(|n| {
+                    n.parse::<u64>().is_ok_and(|size| {
+                        size > 0 && size <= i64::MAX as u64 && size.to_string() == n
+                    })
+                }),
+                "attachment" if operation == "files.upload.begin" => item.is_object(),
+                "reuseTicket" | "entityId" | "fileId" | "requestId" | "versionId"
+                | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
                 }
                 "revision" | "expectedRevision" | "offset" | "totalBytes" | "ascendingWindow" => {

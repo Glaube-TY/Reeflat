@@ -1,4 +1,4 @@
-import {View,Text,Image,Scroll,Picker,signal,effect,cleanup,windowSize,type ViewRef} from "nsh";
+import {View,Text,Image,Scroll,platform,signal,effect,cleanup,windowSize,type ViewRef} from "nsh";
 import type {TextViewImage} from "nsh/base";
 import type {JSX} from "nsh/jsx-runtime";
 import {assetDataURL,AssetImportError,type Asset,type ResolvedReference} from "./assets";
@@ -6,7 +6,9 @@ import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow} from "./client";
 import {layers,presentLayer} from "../../../apps/ui/LayerHost";
 import {Button,shellTitlebar,Icon} from "../../../apps/ui/ShellControls";
-import {Field,native} from "../../../apps/ui/SettingsControls";
+import {pickAttachments,exportAttachment,openAttachment} from "../../../apps/ui/view-resources";
+import type {ImportFile} from "../../../sdk/plugin/assets-client";
+import {Field} from "../../../apps/ui/SettingsControls";
 import {isWebLink} from "../../../apps/ui/markdown/references";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 
@@ -35,8 +37,9 @@ export function noteDialog(title:string,width:number,body:()=>JSX.Element,canClo
  return close;
 }
 let sequence=0;
-export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,insert:(source:string)=>boolean,disabled:()=>boolean,open:(id:string)=>Promise<void>,touch:()=>boolean){
+export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,insert:(source:string)=>boolean,disabled:()=>boolean,open:(id:string)=>Promise<void>,touch:()=>boolean,position:()=>readonly unknown[]){
  const t=(name:string)=>translate(locale,"notes."+name),zh=locale==="zh";
+ const progress=signal(""),importing=signal(false),pending=signal<string[]>([]);
  const cache=imageCache(api),busy=signal(false),error=signal(""),failures=signal<AssetImportError[]>([]);
  let alive=true;
  effect(()=>{id();cache.clear();error.set("");});
@@ -52,18 +55,33 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
   return <View>{source()?<Image src={source()} accessibilityLabel={info.alt} style={{width:240,height:150,objectFit:"contain"}}/>:<Text style={{color:theme()["text-secondary"]}}>{info.alt??""}</Text>}</View>;
  }
  function fallback(asset:ResolvedReference){
-  const state=signal(""),saving=signal(false);
+  const state=signal(""),saving=signal(false),preview=signal(""),thumbnail=signal("");
+  if(asset.mime?.startsWith("image/")||/\.(csv|txt|tsv|md)$/i.test(asset.title)){
+   void api.readAsset(asset.id,asset.revision).then(file=>{
+    if(file.mime.startsWith("image/"))thumbnail.set(assetDataURL(file.bytes,file.mime));
+    else preview.set(new TextDecoder().decode(file.bytes).split(/\r?\n/).slice(0,8).map(line=>line.slice(0,90)).join("\n"));
+   }).catch(()=>state.set(zh?"无法预览，可另存原件":"Preview unavailable"));
+  }
+  async function external(){
+   if(saving())return;
+   saving.set(true);
+   try{await openAttachment(asset.title,api.exportAsset(asset.id,asset.revision));}
+   catch{state.set(t("couldNotConfirmOpeningThisAttachmentInIts"));}
+   finally{saving.set(false);}
+  }
   async function save(){
    if(saving())return;
    saving.set(true);
    try{
-    const {bytes,mime}=await api.readAsset(asset.id,asset.revision);
-    const result=await native<unknown>("application.save",{kind:"attachment",name:asset.title,contentBase64:assetDataURL(bytes,mime).split(",")[1]});
+    const result=await exportAttachment(asset.title,api.exportAsset(asset.id,asset.revision));
     state.set(result===true?(zh?"已保存":"Saved"):result==="started"?(zh?"已发起下载":"Download started"):result===false?(zh?"已取消":"Canceled"):t("cannotReadTheAttachmentTryAgainLater"));
    }catch{state.set(t("cannotReadTheAttachmentTryAgainLater"));}finally{saving.set(false);}
   }
   noteDialog(t("openAttachment"),420,()=><><Text style={{color:theme().text}}>{asset.title}</Text>
-   <Text style={{color:theme()["text-secondary"]}}>{state()||t("couldNotConfirmOpeningThisAttachmentInIts")}</Text>
+   {!!thumbnail()&&<Image src={thumbnail()} accessibilityLabel={asset.title} style={{height:180,width:280,objectFit:"contain"}}/>}
+   {!!preview()&&<Text style={{color:theme().text,numberOfLines:8}}>{preview()}</Text>}
+   {!!state()&&<Text style={{color:theme()["text-secondary"]}}>{state()}</Text>}
+   {platform.os!=="web"&&<Button label={zh?"用其他应用打开":"Open with"} disabled={saving()} press={external}/>}
    <Button label={t("saveAs")} disabled={saving()} press={save}/></>,()=>!saving());
  }
  async function link(uri:string,wiki=false){
@@ -73,33 +91,40 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    const target=await api.resolveReference(fileId,wiki?{wiki:uri}:{href:uri});
    if(!alive||fileId!==id())return;
    if(target.kind==="note")return await open(target.id);
-   try{await api.openAsset(target.id,target.revision);}catch{if(alive&&fileId===id())fallback(target);}
+   fallback(target);
   }catch{error.set(t("cannotReadReferences"));}
  }
- async function upload(files:File[],inline:boolean,retry?:AssetImportError){
-  if(busy()||disabled())return;
-  const fileId=id();
-  busy.set(true);error.set("");
+ async function upload(files:ImportFile[]|undefined,inline:boolean,retry?:AssetImportError){
+  if(importing()||busy()||disabled())return;
+  const fileId=id(),snapshot=position();
+  const samePosition=()=>alive&&id()===fileId&&position().every((value,index)=>snapshot[index]===value)&&!disabled();
+  importing.set(true);error.set("");progress.set("");
+  const timer=setTimeout(()=>progress.set(zh?"正在导入":"Importing"),250);
   try{
-   const snippets:string[]=[];
-   for(const file of files){
-    if(file.size<1||file.size>1048576)throw Error("size");
+   const selected=files??await pickAttachments();
+   if(!selected.length)return;
+   const snippets:string[]=[],saved:string[]=[];
+   for(const file of selected){
     const asset=await api.importAsset(file,retry?.identity);
+    saved.push(asset.assetId);
+    pending.set([...new Set([...pending(),asset.assetId])]);
     if(retry)failures.set(failures().filter(item=>item!==retry));
-    if(inline)snippets.push((await api.resolveReference(fileId,{kind:"asset",targetId:asset.assetId})).markdown);
+    if(inline&&samePosition())snippets.push((await api.resolveReference(fileId,{kind:"asset",targetId:asset.assetId})).markdown);
    }
-   if(inline&&snippets.length&&(!alive||fileId!==id()||!insert(snippets.join("\n"))))error.set(t("couldNotInsertYourInputIsKept"));
+   if(inline&&snippets.length===saved.length&&samePosition()&&insert(snippets.join("\n")))pending.set(pending().filter(key=>!saved.includes(key)));
+   const location=platform.os==="web"?(zh?"已保存到中枢":"Saved to hub"):(zh?"已保存到本机":"Saved locally");
+   progress.set(location+(saved.some(key=>pending().includes(key))?(zh?" · 资源库待插入":" · Ready to insert"):""));
   }catch(reason){
    if(reason instanceof AssetImportError&&!retry)failures.set([...failures(),reason]);
-   error.set(t(reason instanceof AssetImportError?"importRemainsUnconfirmedTheOriginalFileAndRequest":"maximum1MibPerFile"));
-  }finally{busy.set(false);}
- }
- async function pick(inline:boolean){
-  try{
-   const selected=await Picker.pickFiles({multiple:true,maxSize:1048576});
-   await upload(selected.flatMap(item=>item.file?[item.file]:[]),inline);
-   if(selected.some(item=>!item.file))error.set(t("maximum1MibPerFile"));
-  }catch{error.set(t("cannotReadResourcesTryAgain"));}
+   const space=reason instanceof Error&&reason.message.match(/^space (\d+) (\d+)$/);
+   progress.set("");
+   if(space&&alive){
+    const title=zh?"空间不足":"Not enough space";
+    const detail=zh?"需要 "+space[1]+" 字节\n可用 "+space[2]+" 字节":"Required "+space[1]+" bytes\nAvailable "+space[2]+" bytes";
+    error.set(title);
+    noteDialog(title,360,()=><Text style={{color:theme().text}}>{detail}</Text>,()=>true);
+   }else error.set(t(reason instanceof AssetImportError?"importRemainsUnconfirmedTheOriginalFileAndRequest":"cannotReadResourcesTryAgain"));
+  }finally{clearTimeout(timer);importing.set(false);}
  }
  function library(assets:boolean){
   const rows=signal<(Asset|NoteRow)[]>([]),query=signal(""),loading=signal(false),next=signal<string|null>(null),message=signal("");
@@ -129,19 +154,21 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    try{
     const reference=await api.resolveReference(id(),"assetId" in row?{kind:"asset",targetId:row.assetId}:{kind:"note",targetId:row.fileId});
     if(!insert(reference.markdown))throw Error("unavailable");
+    if("assetId" in row){pending.set(pending().filter(key=>key!==row.assetId));progress.set("");}
     busy.set(false);await close();
    }catch{message.set(t("couldNotInsertYourInputIsKept"));}finally{busy.set(false);}
   }
   const close=noteDialog(t(assets?"imagesAndAttachments":"insertWikilink"),480,()=><>
    <Field search label={t(assets?"searchResources":"searchReferenceNotes")} placeholder={t(assets?"searchResourceNames":"searchTitlesOrText")} value={query()} set={text=>{query.set(text);clearTimeout(timer);serial++;timer=setTimeout(()=>void load(),200);}}/>
-   {assets&&<><Button label={t("importFiles")} disabled={busy()||disabled()} press={async()=>{await pick(false);await load();}}/>
-    <Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||t("maximum1MibPerFile")}</Text>
+   {assets&&<><Button label={t("importFiles")} disabled={busy()||importing()||disabled()} press={async()=>{await close();await upload(undefined,true);}}/>
+    <Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||progress()}</Text>
     {failures().map(item=><Button label={item.file.name+" · "+t("checkAndContinueImport")} disabled={busy()} press={async()=>{await upload([item.file],false,item);await load();}}/>)}</>}
    <Scroll style={{height:Math.min(280,windowSize().height*.38,Math.max(40,rows().length*40+(next()?36:0)))}}>
     {rows().map(row=><View role="button" focusable class="flex-row items-center" style={{gap:8,minHeight:40,paddingHorizontal:8}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}
       onPress={()=>{if(!("assetId" in row)||row.status==="ready")void add(row);else void recover(row);}}>
      <Icon name={"assetId" in row&&row.mime.startsWith("image/")?"reeflat-image":"reeflat-notes"}/>
-     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{"assetId" in row?row.name+(row.status==="pending"?" · "+t("importPending")+" · "+t("checkStatus"):" · "+Math.ceil(row.size/1024)+" KiB"):row.title}</Text></View>)}
+     {"assetId" in row&&row.status==="ready"&&<Button variant="text" label={zh?"查看":"View"} press={async()=>{await close();fallback({...row,id:row.assetId,kind:"asset",title:row.name,href:"",markdown:""});}}/>}
+     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{"assetId" in row?row.name+(pending().includes(row.assetId)?(zh?" · 待插入":" · Ready to insert"):"")+(row.status==="pending"?" · "+t("importPending")+" · "+t("checkStatus"):" · "+Math.ceil(Number(row.size)/1024)+" KiB"):row.title}</Text></View>)}
     {loading()||!rows().length?<Text style={{color:theme()["text-secondary"]}}>{t(loading()?"loading":assets?"noMatchingResources":"noMatchingNotes")}</Text>:null}
     {next()&&<Button label={t("loadMore")} press={()=>load(true)}/>}
    </Scroll>
@@ -159,7 +186,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
   const from=id(),page=await api.collection({kind:"link-targets",query});
   return Promise.all(page.items.map(async row=>({label:row.path??row.title,target:(await api.resolveReference(from,{kind:"note",targetId:row.fileId})).wiki!})));
  }
- return {link,image,tools,files,completions,busy,error};
+ return {link,image,tools,files,completions,busy,error,progress};
 }
 
 export function NoteReferences(p:{api:NotesClient;fileId:string;locale:"zh"|"en";touch:boolean;open:(id:string)=>Promise<void>;hover:(id:string,node:ViewRef)=>void;leave:()=>void}){

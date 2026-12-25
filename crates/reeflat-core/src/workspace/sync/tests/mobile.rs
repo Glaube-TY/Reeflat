@@ -212,6 +212,7 @@ fn scenario(reverse: bool, equal: bool) -> Result<()> {
             "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
             params![format!("device:{device}"), canonical(&binding)?, now()],
         )?;
+        a.inner.lock().unwrap().refresh_publication()?;
         let request = id()?;
         let resolution = serde_json::value::to_raw_value(
             &json!({"key":"mobile-home","value":snapshot["conflict"]["branches"][0]["value"],"state":snapshot["state"],"resolution":{"heads":snapshot["conflict"]["heads"],"fingerprint":snapshot["state"]},"requestId":request}),

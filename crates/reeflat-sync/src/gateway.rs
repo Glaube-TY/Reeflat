@@ -32,6 +32,8 @@ pub struct Gateway {
 pub(crate) struct Server {
     pub(crate) clients: Mutex<BTreeMap<String, crate::clients::Lease>>,
     pub(crate) config: Gateway,
+    downloads: Mutex<BTreeMap<String, Download>>,
+    transfers: Arc<Semaphore>,
     sessions: Mutex<BTreeMap<String, Instant>>,
     attempts: Mutex<(Instant, u8)>,
     agents: agent::Agents,
@@ -52,6 +54,8 @@ impl Gateway {
                 agents: agent::Agents::new(desktop),
                 config: self,
                 clients: Mutex::default(),
+                downloads: Mutex::default(),
+                transfers: Arc::new(Semaphore::new(3)),
                 sessions: Mutex::default(),
                 attempts: Mutex::new((Instant::now(), 0)),
                 normal: Arc::new(Semaphore::new(8)),
@@ -218,6 +222,196 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             header::HeaderValue::from_static("nosniff"),
         );
         return response;
+    }
+    if path.starts_with("/api/attachments/") {
+        if parts.method != "POST" || field("origin") != cfg.origin || parts.uri.query().is_some() {
+            return reject(403);
+        }
+        let Ok(slot) = server.transfers.clone().try_acquire_owned() else {
+            return busy("1");
+        };
+        let host = cfg.host.as_ref().unwrap().clone();
+        let media = field("content-type");
+        if path == "/api/attachments/download" && media == "application/x-www-form-urlencoded" {
+            let Ok(raw) = to_bytes(body, 128).await else {
+                return reject(400);
+            };
+            let Ok(ticket) = std::str::from_utf8(&raw) else {
+                return reject(400);
+            };
+            let Some(access) = server
+                .downloads
+                .lock()
+                .unwrap()
+                .remove(ticket.strip_prefix("ticket=").unwrap_or_default())
+            else {
+                return reject(403);
+            };
+            if access.created.elapsed() > Duration::from_secs(45)
+                || !server.authenticated(&access.owner)
+                || server.bind_client(&access.owner, &access.client).is_none()
+            {
+                return reject(403);
+            }
+            let Ok(mut reader) = host.take_attachment(&access.ticket) else {
+                return reject(410);
+            };
+            let size = reader.size;
+            let (tx, rx) = mpsc::channel(4);
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let mut output = Chunks(tx);
+                if reader.copy_verified(&mut output).is_err() {
+                    let _ = output
+                        .0
+                        .blocking_send(Err(io::ErrorKind::InvalidData.into()));
+                }
+            });
+            return Response::builder()
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, size)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename*=UTF-8''{}", access.filename),
+                )
+                .body(Body::from_stream(ReceiverStream::new(rx)))
+                .unwrap();
+        }
+        let client = field(crate::clients::HEADER);
+        if !server.authenticated(bearer)
+            || server.bind_client(bearer, client).is_none()
+            || field("x-reeflat-context") != host.context()
+        {
+            return reject(403);
+        }
+        if matches!(path, "/api/attachments/grant" | "/api/attachments/preview")
+            && media == "application/json"
+        {
+            let Ok(raw) = to_bytes(body, 2048).await else {
+                return reject(400);
+            };
+            let Ok(input) = wire::decode_value(&raw) else {
+                return reject(400);
+            };
+            let Some(ticket) = input["ticket"]
+                .as_str()
+                .filter(|id| reeflat_contract::identity::is_id(id))
+            else {
+                return reject(400);
+            };
+            if path == "/api/attachments/preview" {
+                let Ok(source) = host.take_attachment(ticket) else {
+                    return reject(410);
+                };
+                return tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    source
+                        .preview(input["image"] == true)
+                        .map(|value| Json(value).into_response())
+                        .unwrap_or_else(|_| reject(422))
+                })
+                .await
+                .unwrap_or_else(|_| reject(500));
+            }
+            let Some(name) = input["name"].as_str().filter(|n| {
+                !n.is_empty()
+                    && n.len() <= 512
+                    && !n.contains(['/', '\\'])
+                    && !n.chars().any(char::is_control)
+            }) else {
+                return reject(400);
+            };
+            let filename = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            let Ok(key) = reeflat_contract::ordered_id() else {
+                return reject(500);
+            };
+            let mut grants = server.downloads.lock().unwrap();
+            grants.retain(|_, grant| grant.created.elapsed() < Duration::from_secs(45));
+            if grants.len() >= 128 {
+                return busy("1");
+            }
+            grants.insert(
+                key.clone(),
+                Download {
+                    created: Instant::now(),
+                    ticket: ticket.to_owned(),
+                    owner: bearer.to_owned(),
+                    client: client.to_owned(),
+                    filename,
+                },
+            );
+            return Json(json!({"ticket":key})).into_response();
+        }
+        if path == "/api/attachments/capacity" && media == "text/plain" {
+            let Ok(bytes) = to_bytes(body, 19).await else {
+                return reject(400);
+            };
+            let Some(size) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                return reject(400);
+            };
+            let Ok(writer) = host.attachment_writer(Some(size)) else {
+                return reject(400);
+            };
+            return Json(writer.shortage().unwrap_or_else(|| json!({}))).into_response();
+        }
+        if path != "/api/attachments/upload" || media != "application/octet-stream" {
+            return reject(415);
+        }
+        let Ok(size) = field("content-length").parse::<u64>() else {
+            return reject(411);
+        };
+        let Ok(mut writer) = host.attachment_writer(Some(size)) else {
+            return reject(400);
+        };
+        if let Some(detail) = writer.shortage() {
+            return (StatusCode::INSUFFICIENT_STORAGE, Json(detail)).into_response();
+        }
+        let (tx, mut rx) = mpsc::channel::<Option<Bytes>>(4);
+        let pending = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            while let Some(part) = rx.blocking_recv() {
+                match part {
+                    Some(bytes) => {
+                        if writer.append(&bytes).is_err() {
+                            return reject(507);
+                        }
+                    }
+                    None => {
+                        return writer
+                            .finish()
+                            .map(|value| Json(value).into_response())
+                            .unwrap_or_else(|_| reject(409));
+                    }
+                }
+            }
+            reject(400)
+        });
+        use tokio_stream::StreamExt;
+        let mut stream = body.into_data_stream();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    if tx.send(Some(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if !server.authenticated(bearer) || server.bind_client(bearer, client).is_none()
+                    {
+                        return reject(403);
+                    }
+                    let _ = tx.send(None).await;
+                    break;
+                }
+                _ => return reject(400),
+            }
+        }
+        return pending.await.unwrap_or_else(|_| reject(500));
     }
     let stream = path == "/api/agent/events";
     let client_path = path == "/api/views/client";
@@ -517,6 +711,13 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     })
     .await
     .unwrap_or_else(|_| reject(500))
+}
+struct Download {
+    owner: String,
+    client: String,
+    created: Instant,
+    ticket: String,
+    filename: String,
 }
 struct Chunks(mpsc::Sender<io::Result<Bytes>>);
 impl Write for Chunks {

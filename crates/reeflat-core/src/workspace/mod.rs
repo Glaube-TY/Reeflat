@@ -12,7 +12,9 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+mod attachments;
 mod paths;
+pub use attachments::{AttachmentReader, AttachmentWriter};
 use paths::*;
 mod application;
 mod backup;
@@ -342,6 +344,8 @@ pub struct Root {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 struct Stores {
+    attachments: attachments::Grants,
+    publication_configured: bool,
     db: [Connection; 4],
     path: PathBuf,
     g: Generation,
@@ -509,6 +513,8 @@ impl Root {
             .collect::<Result<_>>()?;
         let db = database::connections(&dir, false)?;
         let mut stores = Stores {
+            attachments: Default::default(),
+            publication_configured: true,
             db,
             path: path.into(),
             offline: present(&path.join(RECOVERY))?,

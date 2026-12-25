@@ -7,7 +7,7 @@ import {Segments} from "../../../../apps/ui/SettingsControls";
 import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {editorProtection} from "../../../../apps/ui/view-host";
-import {sideWidth,saveAttachment} from "../../../../apps/ui/view-resources";
+import {sideWidth,exportAttachment} from "../../../../apps/ui/view-resources";
 import {months,timeLabel,blend} from "../../../../apps/ui/date-grid";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {capture,card,toolbar,field,small,type Context} from "../Capture";
@@ -142,7 +142,7 @@ export function CapsulesView(p:ViewProps){
  async function download(asset:Material["attachments"][number]){
   if(saving())return;
   saving.set(true);
-  try{await saveAttachment(asset.name,(await client.readAsset(asset.assetId)).bytes);}
+  try{await exportAttachment(asset.name,client.exportAsset(asset.assetId));}
   catch{message(t("unableToReadTheAttachment"));}finally{saving.set(false);}
  }
  function detailBody(item:Material){

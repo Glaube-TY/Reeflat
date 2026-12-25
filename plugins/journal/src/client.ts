@@ -127,13 +127,13 @@ export function journalClient(invoke: Invoke) {
   }
   return call<Page<Entry>>('find', {query, ...(cursor ? {cursor} : {})});
  }
- async function importAttachment(file: File, original?: AssetImportError) {
+ async function importAttachment(file: import("../../../sdk/plugin/assets-client").ImportFile, original?: AssetImportError) {
   const asset = await assets.importAsset(file, original?.identity);
   return referenceMarkdown(asset.assetId, asset.name, 'attachments/' + asset.assetId + '.' + asset.extension, asset.mime.startsWith('image/'));
  }
  return {
   entries, monthDays, importAttachment, find,
-  importAsset: (file: File, original?: AssetImportError) => assets.importAsset(file, original?.identity),
+  importAsset: (file: import("../../../sdk/plugin/assets-client").ImportFile, original?: AssetImportError) => assets.importAsset(file, original?.identity),
   entry,
   save: ({entryId, revision, versionId, day, minutes, body, mood}: Entry, requestId: string) =>
    writeBody<{revision: number; versionId: string}>('save-entry', {entryId, revision, versionId, day, minutes, body, mood, requestId}),
@@ -149,6 +149,7 @@ export function journalClient(invoke: Invoke) {
   clearDraft: (entryId: string) => call('clear-draft', {entryId}),
   attachment: (assetId: string) => call<{name: string; extension: string; mime: string; revision: number; size: number}>('attachment', {assetId}),
   readAttachment: assets.readAsset,
+  exportAsset: assets.exportAsset,
  };
 }
 export type JournalClient = ReturnType<typeof journalClient>;

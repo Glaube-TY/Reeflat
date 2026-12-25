@@ -113,8 +113,11 @@ impl Root {
                     row.get::<_, String>(4)? == path && (0..=MAX_OBJECT as i64).contains(&size),
                     CONFLICT,
                 )?;
-                let actual =
-                    recovery::hash_file(&s.path.join("files").join(path)).map_err(|_| CONFLICT)?;
+                let actual = match database::payload(db, &object)? {
+                    Some(bytes) => (bytes.len() as u64, digest(bytes)),
+                    None => recovery::hash_file(&s.path.join("files").join(path))
+                        .map_err(|_| CONFLICT)?,
+                };
                 require(actual == (size as u64, row.get(6)?), CONFLICT)?;
             }
             require(rows.next()?.is_none(), CONFLICT)?;
@@ -349,16 +352,25 @@ impl Stores {
             sha256: hash.clone(),
             bytes: Sequence(row.get(17)?),
         };
-        let mut source = open_file(&s.path.join("files").join(&path))?;
-        require(source.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
+        let mut source: Box<dyn Read> = if let Some(bytes) = database::payload(db, &object_id)? {
+            require(bytes.len() as i64 == b.bytes.0, INTEGRITY)?;
+            Box::new(std::io::Cursor::new(bytes))
+        } else {
+            let file = open_file(&s.path.join("files").join(&path))?;
+            require(file.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
+            Box::new(file)
+        };
         let mut file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
-        if owner == "notes" && file_row["fileExtension"] == "md" {
+        if owner == "notes"
+            && file_row["fileExtension"] == "md"
+            && !text(&file_row, "path").starts_with("attachments/")
+        {
             let mut contents = Vec::new();
             require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
             std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
-            std::io::Seek::rewind(&mut source)?;
             require(digest(&contents) == hash, INTEGRITY)?;
             note_revisions(&mut file_row, &contents);
+            source = Box::new(std::io::Cursor::new(contents));
         }
         let mut version_row = json!({"fileId":file,"objectId":object_id,"versionId":version,"previousVersionId":value(10)?,"requestDigest":value(11)?,"expectedState":value(12)?,"contentDeleted":value(13)?,"createdAt":value(8)?,"updatedAt":value(8)?,"deletedAt":null,"revision":value(7)?,"requestId":request});
         if historical && retired_version(db, text(&version_row, "previousVersionId"))? {

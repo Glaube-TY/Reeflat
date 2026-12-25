@@ -42,12 +42,13 @@ impl Pair {
             &client.prepare_sync_identity()?,
         )?;
         for (r, role) in [(&root, "hub"), (&client, "client")] {
-            let s = r.inner.lock().unwrap();
+            let mut s = r.inner.lock().unwrap();
             let binding = json!({"role":role,"epoch":epoch,"serverKey":hub.server_key()});
             s.db[0].execute(
                 "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,1)",
                 params![format!("device:{}", s.g.device_id), canonical(&binding)?],
             )?;
+            s.refresh_publication()?;
             s.db[1].execute(
                 "INSERT OR IGNORE INTO sync_cursor(space_id,epoch) VALUES(?,?)",
                 [&s.g.space_id, &epoch],

@@ -65,23 +65,24 @@ test("异步分配前锁住正文，分配失败释放，请求失联只核对�
 });
 test("宿主附件摘要与八千一百九十二字节边界往返",async()=>{
  const payload=new Uint8Array(8193);payload[8192]=17;
- let ids=0,digests=0;
- const chunks:string[]=[];
+ let ids=0;
+ const calls:string[]=[];
  const api=createTasksClient(async(operation,input)=>{
-  const part=input as {offset:number;contentBase64:string;requestId:string;revision:number};
-  const progress={fileId:"id1",requestId:"id3",totalBytes:8193,status:"uploading"};
-  if(operation==="asset-begin")return {status:"uploading",asset:{assetId:"id1"},progress:{...progress,revision:1,receivedBytes:0,ready:false}};
-  if(operation==="asset-append"){
-   chunks.push(part.contentBase64);
-   return {...progress,receivedBytes:part.offset+atob(part.contentBase64).length,revision:part.revision+1,ready:chunks.length===2};
+  calls.push(operation);
+  if(operation==="asset-begin"){
+   expect((input as {ticket:string}).ticket).toBe("clipboard");
+   return {status:"reused",asset:{assetId:"id1",hash:"verified",size:"8193"}};
   }
-  if(operation==="asset-commit")return {status:"ready",asset:{assetId:"id1",hash:"verified"}};
-  if(operation==="asset-read")return {fileId:"id1",revision:1,mime:"text/plain",contentHash:"verified",size:8193,offset:part.offset,contentBase64:chunks[part.offset?1:0],nextOffset:part.offset?null:8192};
+  if(operation==="asset-read")return {fileId:"id1",ticket:"export",revision:1,mime:"text/plain"};
   throw Error(operation);
- },{allocateId:async()=>"id"+ ++ids,sha256:async bytes=>{digests++;return bytes.length===8193&&bytes[8192]===17?"verified":"incorrect";}});
+ },{allocateId:async()=>"id"+ ++ids,paste:async bytes=>{
+  expect(bytes[8192]).toBe(17);
+  return {size:String(bytes.length),hash:"verified",ticket:"clipboard"};
+ },preview:async ticket=>{expect(ticket).toBe("export");return payload;}});
  const asset=await api.assets.importAsset({name:"task.txt",size:8193,arrayBuffer:async()=>payload.buffer} as File);
  expect((await api.assets.readAsset(asset.assetId)).bytes[8192]).toBe(17);
- expect([ids,digests,...chunks.map(chunk=>atob(chunk).length)]).toEqual([4,2,8192,1]);
+ expect(ids).toBe(4);
+ expect(calls).toEqual(["asset-begin","asset-read"]);
  expect(recurrenceZone("Asia/Shanghai")).toBe("china");
  expect(recurrenceZone("America/New_York")).toBe("us-eastern");
  expect(recurrenceZone("unavailable")).toBe("utc");

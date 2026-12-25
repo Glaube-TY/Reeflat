@@ -235,12 +235,11 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
  }
 
 
- async function importFiles(files?:File[],original?:AssetImportError){
+ async function importFiles(files?:import("../../../sdk/plugin/assets-client").ImportFile[],original?:AssetImportError){
   if(blocked()||composing())return;
   busy.set(true);uploading.set(true);attachmentError.set(null);message.set("");
   try{
    for(const file of files??await pickAttachments()){
-    if(!file.size||file.size>1048576){message.set(t("journal.chooseAttachmentsUpTo1Mb"));continue;}
     const link="\n"+await client.importAttachment(file,original)+"\n";
     if(p.jot||!editor?.insert(link))change({body:item().body+link});
     if(p.jot)expanded.set(true);

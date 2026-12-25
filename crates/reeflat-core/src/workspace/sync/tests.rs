@@ -1601,6 +1601,7 @@ fn rename_echo_then_create() -> Result<()> {
             now()
         ],
     )?;
+    a.inner.lock().unwrap().refresh_publication()?;
     let workspace = id()?;
     let panel = id()?;
     for (operation, mut input) in [
@@ -1702,6 +1703,7 @@ fn rename_echo_then_create() -> Result<()> {
         "INSERT OR REPLACE INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
         params![format!("device:{peer}"), canonical(&peer_binding)?, now()],
     )?;
+    b.inner.lock().unwrap().refresh_publication()?;
     b.accept_seal(
         &epoch,
         &hub.server_key(),

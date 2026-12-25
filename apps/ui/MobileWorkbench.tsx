@@ -86,7 +86,6 @@ export function MobileWorkbench(p:Props){
   }catch{if(alive)sync.set("sync.statusUnavailable");}
   finally{readingStatus=false;}
  }
- const statusPoll=p.seed.browser?setInterval(()=>{if(onHome()&&!refreshing())void status();},3000):undefined;
  const options:Parameters<typeof MobileSettings>[0]["options"]={appearance:p.appearance,seed:p.seed,locale:()=>p.locale,current,reload,recovery:p.recovery,
   change:async fields=>{await transact(current(),"change",fields,await allocate(),p.recovery);await reload();},
   preferences:async patch=>{
@@ -266,7 +265,7 @@ export function MobileWorkbench(p:Props){
    void Promise.resolve().then(()=>{if(!alive)return;void snapshot();void status();void updateBadge().catch(()=>{});});
   }else reset();
  });
- cleanup(()=>{alive=false;routes.dispose();round++;clearTimeout(release);clearInterval(statusPoll);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
+ cleanup(()=>{alive=false;routes.dispose();round++;clearTimeout(release);unsubscribe();for(const surface of mounted.values())void closeSurface(surface);});
  const hidden=(show:boolean)=>show?"flex" as const:"none" as const;
  const attention=()=>!!issue();
  function Edit(){

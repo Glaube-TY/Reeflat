@@ -3,12 +3,12 @@ import {Input} from "nsh/base";
 import {Button,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {allocate,pickAttachments} from "../../../apps/ui/view-resources";
-import {AssetImportError,type ImportIdentity} from "../../../sdk/plugin/assets-client";
+import {AssetImportError,type ImportIdentity,type ImportFile} from "../../../sdk/plugin/assets-client";
 import {isRejected,type CapsuleClient,type CaptureInput,type Locale} from "./client";
 import {attachmentLimit,fitsBody,isSourceUrl} from "./limits";
 
 export type Context={client:CapsuleClient;locale:Locale;t:(key:string,...args:(number|string)[])=>string;touch:boolean;readOnly:boolean;active:boolean};
-type Attachment={file:File;assetId?:string;transfer?:ImportIdentity};
+type Attachment={file:ImportFile;assetId?:string;transfer?:ImportIdentity};
 export const card=()=>({borderWidth:1,borderColor:theme()["border-soft"],borderRadius:10,backgroundColor:theme().surface});
 export const small=()=>({fontSize:12,color:theme()["text-muted"],flexShrink:1});
 export const field=(height:number)=>({height,fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"],paddingHorizontal:10,borderRadius:6,borderWidth:1,borderColor:theme()["input-border"],backgroundColor:theme()["input-bg"]});
@@ -34,9 +34,9 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
   if(!await discard(ctx,t("discardThisCapture")+" "+t("thisMaterialHasNotBeenSaved"),t("discard")))return false;
   reset();return true;
  }
- function add(list:File[],invalid=false){
+ function add(list:ImportFile[],invalid=false){
   if(disabled())return;
-  if(invalid||list.some(file=>file.size<1||file.size>1048576)||list.length+files().length>attachmentLimit){error.set(t("upTo8Attachments1MibEach"));return;}
+  if(invalid||list.some(file=>!file.size)||list.length+files().length>attachmentLimit){error.set(t("upTo8Attachments1MibEach"));return;}
   files.set([...files(),...list.map(file=>({file}))]);error.set("");
  }
  async function pick(){

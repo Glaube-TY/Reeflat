@@ -461,6 +461,121 @@ fn cold_index_probe_continuation() -> Result<()> {
     assert!(last.get("nextAfter").is_none());
     Ok(())
 }
+fn publish_table(root: &Arc<Root>, rows: &Session<'_>, contents: &str) -> Result<(String, String)> {
+    let grant = root
+        .attachment_writer(Some(contents.len() as u64))?
+        .import(contents.as_bytes())?;
+    let file = id()?;
+    let hash = grant["hash"].as_str().ok_or(BAD)?;
+    let path = format!("attachments/{}/{file}.csv", &hash[..2]);
+    let status = call(
+        rows,
+        "files.upload.begin",
+        json!({"fileId":file,"requestId":id()?,"expectedRevision":0,"totalBytes":grant["size"],"fileExtension":"csv","path":path,"mime":"application/octet-stream","attachment":{"name":"table.csv","ticket":grant["ticket"],"hash":hash,"metadataId":id()?,"metadataRequestId":id()?}}),
+    )?;
+    assert_eq!(status["status"], "committed");
+    Ok((file, path))
+}
+#[test]
+fn independent_attachment_writers() -> Result<()> {
+    let (_parent, _proof, root) = create()?;
+    let root = Arc::new(root);
+    root.inner.lock().unwrap().refresh_publication()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let writers: Vec<_> = (0..2)
+            .map(|writer| {
+                let root = &root;
+                scope.spawn(move || -> Result<()> {
+                    let rows = session(root)?;
+                    for item in 0..16 {
+                        publish_table(root, &rows, &format!("table,{writer},{item}"))?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    let rows = session(&root)?;
+    let mut query = json!({"fileExtension":"csv","limit":5});
+    let mut found = std::collections::BTreeSet::new();
+    loop {
+        let page = call(&rows, "files.list", query.clone())?;
+        assert_eq!(page["totalCount"], 32);
+        for item in page["items"].as_array().ok_or(BAD)? {
+            assert!(found.insert(item["fileId"].as_str().ok_or(BAD)?.to_owned()));
+        }
+        if page["nextCursor"].is_null() {
+            break;
+        }
+        query["cursor"] = page["nextCursor"].clone();
+    }
+    assert_eq!(found.len(), 32);
+    Ok(())
+}
+#[test]
+#[ignore]
+fn packed_file_growth() -> Result<()> {
+    let (_parent, _proof, root) = create()?;
+    let root = Arc::new(root);
+    root.inner.lock().unwrap().publication_configured = false;
+    let rows = session(&root)?;
+    let now = std::time::Instant::now();
+    let mut last = 0;
+    for i in 1..=10000 {
+        let contents = format!("index,{i}");
+        let (file, path) = publish_table(&root, &rows, &contents)?;
+        if i % 1000 == 0 {
+            let current = now.elapsed().as_millis();
+            let query = std::time::Instant::now();
+            assert_eq!(
+                call(
+                    &rows,
+                    "files.lookup",
+                    json!({"path":path,"logicalOnly":true})
+                )?["fileId"],
+                file
+            );
+            let elapsed = query.elapsed().as_micros();
+            let s = root.inner.lock().unwrap();
+            let mut stmt=s.db[1].prepare("SELECT file_id FROM managed_files WHERE module_key=? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?;
+            assert_eq!(
+                stmt.query_row(params!["notes", path], |r| r.get::<_, String>(0))?,
+                file
+            );
+            use rusqlite::StatementStatus;
+            let scan = stmt.get_status(StatementStatus::FullscanStep);
+            assert_eq!(scan, 0);
+            println!(
+                "files={i} elapsed_ms={current} batch_ms={} lookup_us={elapsed} scan={scan} steps={}",
+                current - last,
+                stmt.get_status(StatementStatus::VmStep)
+            );
+            last = current;
+        }
+    }
+    let first = call(
+        &rows,
+        "files.list",
+        json!({"pathPrefix":"metadata/assets","limit":5}),
+    )?;
+    let next = call(
+        &rows,
+        "files.list",
+        json!({"pathPrefix":"metadata/assets","limit":5,"cursor":first["nextCursor"]}),
+    )?;
+    assert_ne!(first["items"][0]["fileId"], next["items"][0]["fileId"]);
+    let stores = root.inner.lock().unwrap();
+    assert_eq!(
+        stores.db[1].query_row("SELECT count(*) FROM file_payloads", [], |r| r
+            .get::<_, i64>(0))?,
+        20000
+    );
+    Ok(())
+}
 #[test]
 fn files_upload_edit_index_and_fence() -> Result<()> {
     let (parent, secrets, root) = create()?;

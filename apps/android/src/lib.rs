@@ -219,6 +219,35 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
             }
             "info"=>Some(json!({"version":reeflat_contract::APP_VERSION,"arch":std::env::consts::ARCH,"system":"android",
                 "licenses":[["QuickJS",include_str!("../../../crates/reeflat-runner/LICENSE.quickjs")],["fastSchema",include_str!("../../../crates/reeflat-runner/LICENSE.fastSchema")],["Emoji",include_str!("../../ui/messages/EMOJI_LICENSES.txt")]]}).to_string()),
+            "paste"=>{
+                if payload.len()>1_398_124{return None;}
+                let host=mobile.host.clone();
+                drop(active);
+                Some(host.paste_attachment(&serde_json::from_str(&payload).ok()?).ok()?.to_string())
+            }
+            "preview"=>{
+                let input:Value=serde_json::from_str(&payload).ok()?;
+                let reader=mobile.host.take_attachment(input["ticket"].as_str()?).ok()?;
+                drop(active);
+                Some(reader.preview(input["image"]==true).ok()?.to_string())
+            }
+            "attachment"=>{
+                use std::os::fd::BorrowedFd;
+                let request:Value=serde_json::from_str(&payload).ok()?;
+                let fd=i32::try_from(request["descriptor"].as_u64()?).ok()?;
+                let mut file=std::fs::File::from(unsafe{BorrowedFd::borrow_raw(fd)}.try_clone_to_owned().ok()?);
+                let host=mobile.host.clone();
+                drop(active);
+                if let Some(ticket)=request["ticket"].as_str(){
+                    let mut reader=host.take_attachment(ticket).ok()?;
+                    if let Some(name)=request["open"].as_str()&&!reader.can_open(name){return None}
+                    reader.copy_verified(&mut file).ok()?;
+                    if file.metadata().ok()?.is_file(){file.sync_all().ok()?}
+                    Some("true".into())
+                }else{
+                    Some(host.attachment_writer(request["size"].as_u64()).ok()?.import(file).ok()?.to_string())
+                }
+            }
             "import"|"export"=>{
                 let request:Value=serde_json::from_str(&payload).ok()?;
                 let path=Path::new(request["file"].as_str()?);
