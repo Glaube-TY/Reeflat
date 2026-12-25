@@ -496,6 +496,9 @@ impl Session<'_> {
                         self.check_location(s, file, name)?
                     }
 
+                    if c.module_key == "notes" && c.extension == "md" {
+                        self.reconcile_projection(s, &c)?;
+                    }
                     self.materialize(s, &c, Some(&c), &bytes, false)?;
                     if let Some(name) = v["path"].as_str() {
                         self.relocate(s, &c, name)?
@@ -651,12 +654,14 @@ impl Session<'_> {
     }
 }
 impl Session<'_> {
-    fn reconcile_setting_projection(&self, s: &Stores, current: &Control) -> Result<()> {
-        let Some((descriptor,hash))=s.db[3].query_row("SELECT descriptor,descriptor_hash FROM plugin_file_projections WHERE module_key='platform' AND file_id=? AND phase='ready'",[&current.file],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(())};
+    pub(super) fn reconcile_projection(&self, s: &Stores, current: &Control) -> Result<()> {
+        let Some((descriptor,hash))=s.db[3].query_row("SELECT descriptor,descriptor_hash FROM plugin_file_projections WHERE module_key=? AND file_id=? AND phase='ready'",params![self.module,current.file],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(())};
         require(digest(&descriptor) == hash, BAD)?;
         let saved: Value = serde_json::from_str(&descriptor)?;
         let baseline = &saved["baseline"];
-        require(saved["location"] == current.relative_path, BAD)?;
+        if self.module == "platform" {
+            require(saved["location"] == current.relative_path, BAD)?;
+        }
         if baseline["versionId"] == current.version {
             return Ok(());
         }
@@ -790,7 +795,7 @@ impl Session<'_> {
         if (memory || key == "mobile-home")
             && let Some(current) = &prior
         {
-            self.reconcile_setting_projection(&s, current)?;
+            self.reconcile_projection(&s, current)?;
         }
         if memory && value.is_null() && prior.is_none() {
             return Ok(json!({"value":null,"state":expected}));

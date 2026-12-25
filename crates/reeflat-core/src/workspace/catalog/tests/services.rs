@@ -222,17 +222,17 @@ pub(in crate::workspace::catalog) fn view_call(
     operation: &str,
     input: Value,
 ) -> Result<Value> {
-    let result = unpack(api.invoke(
+    let outcome = api.invoke(
         &Context::default(),
         "platform.views.invoke",
         Some(&raw(
             &json!({"surfaceId":view["surfaceId"],"operationId":operation,"input":input}),
         )?),
-    ));
-    if let Err(error) = &result {
+    );
+    if let Some(error) = &outcome.error {
         eprintln!("{operation}: {error:?}");
     }
-    result
+    unpack(outcome)
 }
 #[test]
 fn cold_index_builtin_notes() -> Result<()> {
@@ -710,6 +710,75 @@ fn first_rename_without_device_reference_history() -> Result<()> {
     })
 }
 
+#[test]
+fn edit_after_remote_revision_protects_external_changes() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let file = id()?;
+        let saved = view_call(
+            api,
+            &notes,
+            "notes/create",
+            json!({"noteId":file,"requestId":id()?,"title":"Before","body":"original","tags":[]}),
+        )?;
+        let (directory, descriptor) = {
+            let stores = host.root.inner.lock().unwrap();
+            stores.db[0].execute(
+                "INSERT INTO app_settings VALUES(?,'sync-v1-binding','null',?)",
+                params![
+                    format!("device:{}", stores.g.device_id),
+                    crate::workspace::now()
+                ],
+            )?;
+            (
+                stores.path.join("files/notes"),
+                stores.db[3].query_row(
+                    "SELECT descriptor FROM plugin_file_projections WHERE file_id=?",
+                    [&file],
+                    |row| row.get::<_, String>(0),
+                )?,
+            )
+        };
+        let descriptor_value: Value = serde_json::from_str(&descriptor)?;
+        let path = directory.join(string(&descriptor_value, "location"));
+        let original = std::fs::read(&path)?;
+        let write = |prior: &Value, source: &str| {
+            view_call(
+                api,
+                &notes,
+                "notes/replace",
+                json!({"fileId":file,"requestId":id()?,"expectedRevision":prior["revision"],"expectedVersionId":prior["versionId"],"source":source}),
+            )
+        };
+        let missing = id()?;
+        let remote = string(&saved, "source").replace(
+            "original",
+            &format!("remote [link](../attachments/ab/{missing}.csv \"rf-asset:{missing}\")"),
+        );
+        let changed = write(&saved, &remote)?;
+        host.root.inner.lock().unwrap().db[3].execute("UPDATE plugin_file_projections SET descriptor=?,descriptor_hash=?,byte_count=? WHERE file_id=?",params![descriptor,digest(&descriptor),descriptor.len(),file])?;
+        let next = remote.replace("remote", "edited");
+        std::fs::write(&path, b"external")?;
+        assert_eq!(write(&changed, &next), Err(Error("external_change")));
+        assert_eq!(std::fs::read(&path)?, b"external");
+        std::fs::write(&path, original)?;
+        assert_eq!(write(&changed, &next)?["revision"], 3);
+        assert_eq!(std::fs::read_to_string(path)?, next);
+        let mut publish = json!({"fileId":file,"revision":3});
+        for _ in 0..8 {
+            let progress = view_call(api, &notes, "notes/publish", publish.clone())?;
+            if progress["status"] == "ready" {
+                assert_eq!(
+                    view_call(api, &notes, "notes/read", json!({"fileId":file}))?["text"],
+                    next
+                );
+                return Ok(());
+            }
+            publish["continuation"] = progress["loading"]["cursor"].clone();
+        }
+        panic!("Unresolved attachment prevented publication")
+    })
+}
+
 struct AttachmentViewer(AtomicU64);
 impl Platform for AttachmentViewer {
     fn supports(&self, operation: &str) -> bool {
@@ -753,6 +822,7 @@ fn native_attachment_receipts() -> Result<()> {
             let asset = id()?;
             let request = json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"test.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]});
             let saved = invoke("asset-begin", request.clone())?;
+            assert_eq!(saved["asset"]["localOnly"], false);
             assert_eq!(saved["asset"]["hash"], digest(&source));
             assert_eq!(
                 invoke("asset-begin", request.clone())?["asset"]["assetId"],
@@ -788,6 +858,31 @@ fn native_attachment_receipts() -> Result<()> {
                 .len(),
             4
         );
+        Ok(())
+    })
+}
+#[test]
+fn attachment_sync_boundary() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let invoke = |op: &str, input: Value| view_call(api, &notes, &format!("notes/{op}"), input);
+        let limit = crate::workspace::sync::MAX_OBJECT as u64;
+        let size = limit + 1;
+        let mut source = std::io::Read::take(std::io::repeat(42), size);
+        let stage = host.attachment_writer(Some(size))?.import(&mut source)?;
+        let asset = id()?;
+        host.root.inner.lock().unwrap().publication_configured = true;
+        let saved = invoke(
+            "asset-begin",
+            json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"large.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]}),
+        )?;
+        assert_eq!(saved["asset"]["localOnly"], true);
+        for enabled in [true, false] {
+            host.root.inner.lock().unwrap().publication_configured = enabled;
+            let list = invoke("asset-list", json!({}))?;
+            assert_eq!(list["items"][0]["localOnly"], enabled);
+            let detail = invoke("asset-read", json!({"assetId":asset,"attachment":"head"}))?;
+            assert_eq!(detail["localOnly"] == true, enabled);
+        }
         Ok(())
     })
 }

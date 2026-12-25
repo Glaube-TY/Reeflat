@@ -454,6 +454,13 @@ impl Session<'_> {
             CONFLICT,
         )?;
         require(!db.prepare("SELECT 1 FROM managed_files WHERE module_key=? AND file_id<>? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?.exists(params![self.module,c.file,c.path()])?,CONFLICT)?;
+        if c.module_key == "notes"
+            && c.extension == "md"
+            && let Some(current) = &prior
+            && !current.content_deleted
+        {
+            self.reconcile_projection(s, current)?;
+        }
         self.materialize(s, c, prior.as_ref(), bytes, true)?;
         let control = canonical(&c.value())?;
         let fingerprint = database::fingerprint(&self.installation, &self.module, &control)?;

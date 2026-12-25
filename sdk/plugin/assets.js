@@ -11,7 +11,7 @@ function validAsset(asset){return !!asset&&referenceTitle('rf-asset:'+asset.asse
 async function assetByHash(hash){if(!/^[0-9a-f]{64}$/.test(hash))rejectOperation('invalid_argument');const value=await loadData(assetMetadataPath(hash));if(value===null)return null;if(!validAsset(value)||value.hash!==hash)rejectOperation('invalid_argument');if(assetCache.size>=512)assetCache.delete(assetCache.keys().next().value);assetCache.set(value.assetId,value);return value;}
 async function assetRecord(id,hash){let value=hash?await assetByHash(hash):assetCache.get(id);if(!value&&!hash){const file=await readFileChunk(id,{offset:0,attachment:'head'});value=await assetByHash(file.contentHash);}if(!value||value.assetId!==id)rejectOperation('not_found');return value;}
 function checkAssetFile(asset,file){if(file.fileId!==asset.assetId||file.contentHash!==asset.hash||String(file.size)!==String(asset.size)||file.fileExtension!==asset.extension||file.mime!==asset.mime||file.deleted)rejectOperation('conflict');}
-async function currentAsset(asset,reuseTicket){const file=await readFileChunk(asset.assetId,{offset:0,attachment:'head',...(reuseTicket?{reuseTicket}:{})});checkAssetFile(asset,file);return {...assetValues(asset),revision:file.revision};}
+async function currentAsset(asset,reuseTicket){const file=await readFileChunk(asset.assetId,{offset:0,attachment:'head',...(reuseTicket?{reuseTicket}:{})});checkAssetFile(asset,file);return {...assetValues(asset),revision:file.revision,localOnly:file.localOnly===true};}
 function signature(base64){const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',bytes=[];let value=0,bits=0;for(const char of base64.slice(0,48)){if(char==='=')break;const digit=alphabet.indexOf(char);if(digit<0)rejectOperation('invalid_argument');value=(value<<6)|digit;bits+=6;if(bits>=8){bits-=8;bytes.push((value>>bits)&255);}}return bytes;}
 function imageSignature(mime,bytes){return mime==='image/png'?bytes.slice(0,8).join(',')==='137,80,78,71,13,10,26,10':mime==='image/jpeg'?bytes[0]===255&&bytes[1]===216&&bytes[2]===255:mime==='image/gif'?String.fromCharCode(...bytes.slice(0,6)).match(/^GIF8[79]a$/):mime==='image/webp'?String.fromCharCode(...bytes.slice(0,4))==='RIFF'&&String.fromCharCode(...bytes.slice(8,12))==='WEBP':true;}
 function registerAssets(register){
@@ -26,7 +26,7 @@ function registerAssets(register){
     const result=await beginFileWrite({fileId:assetId,requestId,expectedRevision:0,totalBytes,path:assetPath(asset),fileExtension:extension,mime:asset.mime,attachment:{ticket,name,hash,metadataId,metadataRequestId}});
     if(result.status!=='committed')rejectOperation('plugin_outcome_unknown');
     checkAssetFile(asset,result);
-    return {status:'reused',asset:{...assetValues(asset),revision:result.revision}};
+    return {status:'reused',asset:{...assetValues(asset),revision:result.revision,localOnly:result.localOnly===true}};
    }
    const previous=await writeTextFile({fileId:metadataId,requestId:metadataRequestId,expectedRevision:0,path:assetMetadataPath(hash),fileExtension:'json',mime:metadataMime,text:JSON.stringify(asset)});if(previous.status!=='committed')rejectOperation('plugin_outcome_unknown');
    await materializeFile(metadataId,{revision:previous.revision,path:assetMetadataPath(hash)});asset=await assetByHash(hash);if(!asset)rejectOperation('plugin_outcome_unknown');

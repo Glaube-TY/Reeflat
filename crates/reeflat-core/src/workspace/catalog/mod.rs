@@ -121,6 +121,8 @@ fn unpack(effect: CallEffect) -> Result<Value> {
             "cancelled" => Error("cancelled"),
             "plugin_outcome_unknown" => Error("plugin_outcome_unknown"),
             "execution_failed" => Error("execution_failed"),
+            "execution_limit" => Error("execution_limit"),
+            "external_change" => CHANGED,
             _ => UNAVAILABLE,
         });
     }

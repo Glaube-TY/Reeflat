@@ -1,6 +1,6 @@
 import {newReeflatId} from '@reeflat/contracts';
-export interface Asset {assetId:string;metadataId:string;name:string;hash:string;mime:string;extension:string;size:string|number;width:number;height:number;revision:number;status?:'ready'|'pending'}
-export interface ResolvedReference {kind:'note'|'asset';id:string;title:string;revision:number;href:string;markdown:string;mime?:string;wiki?:string;assetId?:string;size?:number|string;hash?:string}
+export interface Asset {localOnly?:boolean;assetId:string;metadataId:string;name:string;hash:string;mime:string;extension:string;size:string|number;width:number;height:number;revision:number;status?:'ready'|'pending'}
+export interface ResolvedReference {localOnly?:boolean;kind:'note'|'asset';id:string;title:string;revision:number;href:string;markdown:string;mime?:string;wiki?:string;assetId?:string;size?:number|string;hash?:string}
 export interface ImportIdentity {assetId:string;metadataId:string;requestId:string;metadataRequestId:string}
 export class AssetImportError extends Error {constructor(readonly file:ImportFile,readonly identity:ImportIdentity,readonly cause:unknown){super('Import unconfirmed');}}
 type Call=<T>(operation:string,input:unknown)=>Promise<T>;

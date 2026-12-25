@@ -3,7 +3,7 @@ import {Input} from "nsh/base";
 import {Button,ring,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {DateInput,TimeInput,anchored} from "../../../apps/ui/DateControls";
-import {allocate,pickAttachments} from "../../../apps/ui/view-resources";
+import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
 import {Editor,type MarkdownHandle} from "../../../apps/ui/markdown/Editor";
 import {AttachmentIcon,journalResources} from "./Attachments";
 import {dateInput,timeLabel} from "./dates.js";
@@ -239,14 +239,14 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
   if(blocked()||composing())return;
   busy.set(true);uploading.set(true);attachmentError.set(null);message.set("");
   try{
-   for(const file of files??await pickAttachments()){
+   for(const file of files??await pickAttachments(p.locale)){
     const link="\n"+await client.importAttachment(file,original)+"\n";
     if(p.jot||!editor?.insert(link))change({body:item().body+link});
     if(p.jot)expanded.set(true);
    }
   }catch(cause){
    if(cause instanceof AssetImportError)attachmentError.set(cause);
-   message.set(t("journal.attachmentNotSavedTheSelectedFileIsKept"));
+   message.set(cause instanceof InsufficientSpace?cause.message:t("journal.attachmentNotSavedTheSelectedFileIsKept"));
   }finally{busy.set(false);uploading.set(false);schedule();}
  }
  async function submitJot(){

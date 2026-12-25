@@ -41,7 +41,18 @@ export async function referenceLocation(input,tree){
 const referenceCache=new Map();let referenceCacheUnits=0;
 async function referenceEdits(node,paths,readSource,before){
  let cached=referenceCache.get(node.fileId);if(cached?.revision!==node.revision){const source=await readSource(node.fileId,node.revision),note=parseNote(source,node.fileId);cached={revision:node.revision,bodyStart:note.bodyStart,refs:markdownReferences(note.body)};const size=cached.refs.reduce((sum,reference)=>sum+reference.href.length+64,0);if(referenceCache.has(node.fileId)){referenceCacheUnits-=referenceCache.get(node.fileId).units;referenceCache.delete(node.fileId);}if(size<=32768){while(referenceCache.size>=512||referenceCacheUnits+size>131072){const oldest=referenceCache.keys().next().value;referenceCacheUnits-=referenceCache.get(oldest).units;referenceCache.delete(oldest);}cached.units=size;referenceCache.set(node.fileId,cached);referenceCacheUnits+=size;}}
- const changes=[];for(const reference of cached.refs){let href;if(reference.kind==='note')href=rewrittenWikiTarget(node.fileId,reference.href,paths,before);else{const asset=await assetRecord(reference.id);if(asset)href=relativeReference(paths.get(node.fileId),assetPath(asset));}if(href&&href!==reference.href)changes.push({from:cached.bodyStart+reference.from,to:cached.bodyStart+reference.to,text:href});}
+ const changes=[];
+ for(const reference of cached.refs){
+  let href;
+  if(reference.kind==='note')href=rewrittenWikiTarget(node.fileId,reference.href,paths,before);
+  else{
+   let asset;
+   try{asset=await assetRecord(reference.id);}
+   catch(error){if(error?.code==='not_found')continue;throw error;}
+   href=relativeReference(paths.get(node.fileId),assetPath(asset));
+  }
+  if(href&&href!==reference.href)changes.push({from:cached.bodyStart+reference.from,to:cached.bodyStart+reference.to,text:href});
+ }
  if(!changes.length)return [];const source=await readSource(node.fileId,node.revision);return changes.map(edit=>({start:utf8Length(source.slice(0,edit.from)),end:utf8Length(source.slice(0,edit.to)),text:edit.text}));
 }
 

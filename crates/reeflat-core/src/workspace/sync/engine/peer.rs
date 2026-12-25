@@ -654,7 +654,7 @@ impl RelayStream<'_> {
                 continue;
             }
             for c in &u.changes {
-                events.push(c.invalidation(&batch.request_id, 0))
+                events.push(c.invalidation(&tx, &batch.request_id, 0)?)
             }
         }
         let head = heads

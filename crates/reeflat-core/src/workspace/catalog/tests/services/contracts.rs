@@ -199,7 +199,9 @@ fn domains(root: &Root) -> Result<Vec<String>> {
 
 #[test]
 fn builtin_activation_and_cold_resume() -> Result<()> {
-    let _fixture = service_fixture();
+    let _fixtures = crate::workspace::tests::SERVICE_FIXTURES
+        .each_ref()
+        .map(|slot| slot.lock().unwrap_or_else(|error| error.into_inner()));
     let (parent, proof, mut root) = crate::workspace::tests::create()?;
     let generation = root.generation();
     let settings = parent.path().join("settings");

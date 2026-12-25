@@ -6,7 +6,7 @@ import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow} from "./client";
 import {layers,presentLayer} from "../../../apps/ui/LayerHost";
 import {Button,shellTitlebar,Icon} from "../../../apps/ui/ShellControls";
-import {pickAttachments,exportAttachment,openAttachment} from "../../../apps/ui/view-resources";
+import {InsufficientSpace,formatCapacity,pickAttachments,exportAttachment,openAttachment} from "../../../apps/ui/view-resources";
 import type {ImportFile} from "../../../sdk/plugin/assets-client";
 import {Field} from "../../../apps/ui/SettingsControls";
 import {isWebLink} from "../../../apps/ui/markdown/references";
@@ -41,6 +41,9 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
  const t=(name:string)=>translate(locale,"notes."+name),zh=locale==="zh";
  const progress=signal(""),importing=signal(false),pending=signal<string[]>([]);
  const cache=imageCache(api),busy=signal(false),error=signal(""),failures=signal<AssetImportError[]>([]);
+ const localOnly=platform.os==="web"?(zh?"仅中枢 · 暂未同步":"Hub only · Not synced"):(zh?"仅本机 · 暂未同步":"Local only · Not synced");
+ const keepOriginal=zh?"请保留原件，其他设备没有备份。":"Keep the original. Other devices have no backup.";
+ const recent=signal<Asset[]>([]);
  let alive=true;
  effect(()=>{id();cache.clear();error.set("");});
  cleanup(()=>{alive=false;cache.clear();});
@@ -78,6 +81,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    }catch{state.set(t("cannotReadTheAttachmentTryAgainLater"));}finally{saving.set(false);}
   }
   noteDialog(t("openAttachment"),420,()=><><Text style={{color:theme().text}}>{asset.title}</Text>
+   {asset.localOnly&&<Text style={{color:theme().text}}>{localOnly+"\n"+keepOriginal}</Text>}
    {!!thumbnail()&&<Image src={thumbnail()} accessibilityLabel={asset.title} style={{height:180,width:280,objectFit:"contain"}}/>}
    {!!preview()&&<Text style={{color:theme().text,numberOfLines:8}}>{preview()}</Text>}
    {!!state()&&<Text style={{color:theme()["text-secondary"]}}>{state()}</Text>}
@@ -101,33 +105,40 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
   importing.set(true);error.set("");progress.set("");
   const timer=setTimeout(()=>progress.set(zh?"正在导入":"Importing"),250);
   try{
-   const selected=files??await pickAttachments();
+   const selected=files??await pickAttachments(locale);
    if(!selected.length)return;
-   const snippets:string[]=[],saved:string[]=[];
+   const snippets:string[]=[],saved:string[]=[],unsynced:string[]=[];
    for(const file of selected){
     const asset=await api.importAsset(file,retry?.identity);
     saved.push(asset.assetId);
+    if(asset.localOnly)unsynced.push(asset.name);
+    recent.set([{...asset,status:"ready" as const},...recent().filter(row=>row.assetId!==asset.assetId)].slice(0,32));
     pending.set([...new Set([...pending(),asset.assetId])]);
     if(retry)failures.set(failures().filter(item=>item!==retry));
     if(inline&&samePosition())snippets.push((await api.resolveReference(fileId,{kind:"asset",targetId:asset.assetId})).markdown);
    }
    if(inline&&snippets.length===saved.length&&samePosition()&&insert(snippets.join("\n")))pending.set(pending().filter(key=>!saved.includes(key)));
    const location=platform.os==="web"?(zh?"已保存到中枢":"Saved to hub"):(zh?"已保存到本机":"Saved locally");
-   progress.set(location+(saved.some(key=>pending().includes(key))?(zh?" · 资源库待插入":" · Ready to insert"):""));
+   const feedback=unsynced.length?localOnly+" · "+keepOriginal+(selected.length>1?" "+unsynced.join("、"):""):location;
+   progress.set(feedback+(saved.some(key=>pending().includes(key))?(zh?" · 资源库待插入":" · Ready to insert"):""));
   }catch(reason){
    if(reason instanceof AssetImportError&&!retry)failures.set([...failures(),reason]);
-   const space=reason instanceof Error&&reason.message.match(/^space (\d+) (\d+)$/);
    progress.set("");
-   if(space&&alive){
+   if(reason instanceof InsufficientSpace&&alive){
     const title=zh?"空间不足":"Not enough space";
-    const detail=zh?"需要 "+space[1]+" 字节\n可用 "+space[2]+" 字节":"Required "+space[1]+" bytes\nAvailable "+space[2]+" bytes";
     error.set(title);
-    noteDialog(title,360,()=><Text style={{color:theme().text}}>{detail}</Text>,()=>true);
+    noteDialog(title,360,()=><Text style={{color:theme().text}}>{reason.message}</Text>,()=>true);
    }else error.set(t(reason instanceof AssetImportError?"importRemainsUnconfirmedTheOriginalFileAndRequest":"cannotReadResourcesTryAgain"));
   }finally{clearTimeout(timer);importing.set(false);}
  }
  function library(assets:boolean){
   const rows=signal<(Asset|NoteRow)[]>([]),query=signal(""),loading=signal(false),next=signal<string|null>(null),message=signal("");
+  function visibleRows(){
+   if(!assets||!pending().length)return rows();
+   const needle=query().trim().toLowerCase(),added=recent().filter(row=>pending().includes(row.assetId)&&row.name.toLowerCase().includes(needle));
+   const ids=new Set(added.map(row=>row.assetId));
+   return [...added,...rows().filter(row=>!("assetId" in row)||!ids.has(row.assetId))];
+  }
   let serial=0,timer:ReturnType<typeof setTimeout>;
   async function load(more=false){
    const ticket=++serial,cursor=more?next()??undefined:undefined,needle=query().trim();
@@ -163,13 +174,15 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    {assets&&<><Button label={t("importFiles")} disabled={busy()||importing()||disabled()} press={async()=>{await close();await upload(undefined,true);}}/>
     <Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||progress()}</Text>
     {failures().map(item=><Button label={item.file.name+" · "+t("checkAndContinueImport")} disabled={busy()} press={async()=>{await upload([item.file],false,item);await load();}}/>)}</>}
-   <Scroll style={{height:Math.min(280,windowSize().height*.38,Math.max(40,rows().length*40+(next()?36:0)))}}>
-    {rows().map(row=><View role="button" focusable class="flex-row items-center" style={{gap:8,minHeight:40,paddingHorizontal:8}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}
+   <Scroll style={{height:Math.min(280,windowSize().height*.38,Math.max(40,visibleRows().length*56+(next()?36:0)))}}>
+    {visibleRows().map(row=><View role="button" focusable class="flex-row items-center" style={{gap:8,minHeight:40,paddingHorizontal:8}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}
       onPress={()=>{if(!("assetId" in row)||row.status==="ready")void add(row);else void recover(row);}}>
      <Icon name={"assetId" in row&&row.mime.startsWith("image/")?"reeflat-image":"reeflat-notes"}/>
      {"assetId" in row&&row.status==="ready"&&<Button variant="text" label={zh?"查看":"View"} press={async()=>{await close();fallback({...row,id:row.assetId,kind:"asset",title:row.name,href:"",markdown:""});}}/>}
-     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{"assetId" in row?row.name+(pending().includes(row.assetId)?(zh?" · 待插入":" · Ready to insert"):"")+(row.status==="pending"?" · "+t("importPending")+" · "+t("checkStatus"):" · "+Math.ceil(Number(row.size)/1024)+" KiB"):row.title}</Text></View>)}
-    {loading()||!rows().length?<Text style={{color:theme()["text-secondary"]}}>{t(loading()?"loading":assets?"noMatchingResources":"noMatchingNotes")}</Text>:null}
+     <View style={{flex:1,paddingVertical:4}}><Text style={{numberOfLines:1,textOverflow:"ellipsis",color:theme().text}}>{"assetId" in row?row.name+(pending().includes(row.assetId)?(zh?" · 待插入":" · Ready to insert"):"")+(row.status==="pending"?" · "+t("importPending")+" · "+t("checkStatus"):" · "+formatCapacity(row.size)):row.title}</Text>
+      {"assetId" in row&&row.localOnly&&<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{localOnly}</Text>}
+     </View></View>)}
+    {loading()||!visibleRows().length?<Text style={{color:theme()["text-secondary"]}}>{t(loading()?"loading":assets?"noMatchingResources":"noMatchingNotes")}</Text>:null}
     {next()&&<Button label={t("loadMore")} press={()=>load(true)}/>}
    </Scroll>
    {!!message()&&<Button variant="text" label={message()+" · "+t("readAgain")} press={()=>load()}/>}

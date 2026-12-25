@@ -14,7 +14,7 @@ async function attachmentRequest(path,body,media){
     request.open("POST","/api/attachments/upload");
     for(const [name,value] of Object.entries(headers))request.setRequestHeader(name,value);
     request.responseType="json";
-    status.style.cssText="position:fixed;bottom:40px;right:24px;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui;color:white;background:#245a98";
+    status.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);max-width:85vw;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui;color:white;background:#245a98";
     status.role="status";
     const start=performance.now();
     let last=start;
@@ -49,6 +49,7 @@ function chooseAttachments(){
           const capacity=await attachmentRequest("capacity",String(file.size),"text/plain");
           if(capacity.required)return resolve(JSON.stringify(capacity));
           const receipt=await attachmentRequest("upload",file,"application/octet-stream");
+          if(receipt.required)return resolve(JSON.stringify(receipt));
           files.push({...receipt,name:file.name});
         }
         resolve(JSON.stringify(files));

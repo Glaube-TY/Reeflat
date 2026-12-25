@@ -2,7 +2,7 @@ import {View,Text,signal,type ViewRef} from "nsh";
 import {Input} from "nsh/base";
 import {Button,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {allocate,pickAttachments} from "../../../apps/ui/view-resources";
+import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
 import {AssetImportError,type ImportIdentity,type ImportFile} from "../../../sdk/plugin/assets-client";
 import {isRejected,type CapsuleClient,type CaptureInput,type Locale} from "./client";
 import {attachmentLimit,fitsBody,isSourceUrl} from "./limits";
@@ -42,8 +42,8 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
  async function pick(){
   if(disabled())return;
   busy.set(true);
-  try{const list=await pickAttachments();busy.set(false);add(list);}
-  catch{error.set(t("upTo8Attachments1MibEach"));}finally{busy.set(false);}
+  try{const list=await pickAttachments(ctx.locale);busy.set(false);add(list);}
+  catch(reason){error.set(reason instanceof InsufficientSpace?reason.message:t("upTo8Attachments1MibEach"));}finally{busy.set(false);}
  }
  async function save(){
   if(blocked()||composing()||!attempt()&&(!hasInput()||!valid()))return;

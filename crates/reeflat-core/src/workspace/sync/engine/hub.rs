@@ -650,12 +650,9 @@ fn commit(
         let echo = result.as_object_mut().ok_or(BAD)?.remove("echo") == Some(json!(true));
         results.push(result);
         if !echo {
-            events.extend(
-                unit.original
-                    .changes
-                    .iter()
-                    .map(|change| change.invalidation(&b.request_id, seq.0)),
-            );
+            for change in &unit.original.changes {
+                events.push(change.invalidation(db, &b.request_id, seq.0)?);
+            }
         }
         units.push(unit)
     }

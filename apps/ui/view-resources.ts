@@ -49,11 +49,21 @@ export async function pickLauncherIcon(){
 async function attachmentAction<T>(action:string,input:unknown){
  return JSON.parse(await host.call<string>(action,JSON.stringify(input),{timeout:0})) as T;
 }
-export async function pickAttachments(){
+export function formatCapacity(bytes:string|number){
+ const units=["B","KiB","MiB","GiB","TiB","PiB","EiB"];
+ let value=Number(bytes),index=0;
+ while(value>=1024&&index<units.length-1){value/=1024;index++;}
+ return value.toFixed(index?1:0)+" "+units[index];
+}
+export class InsufficientSpace extends Error {}
+export async function pickAttachments(locale:"zh"|"en"){
  const result=await attachmentAction<false|AttachmentSelection|AttachmentSelection[]>("attachment.pick",{});
  const files=result?Array.isArray(result)?result:[result]:[];
  for(const file of files){
-  if("required" in file&&"available" in file)throw new Error("space "+file.required+" "+file.available);
+  if("required" in file&&"available" in file){
+   const required=formatCapacity(String(file.required)),available=formatCapacity(String(file.available));
+   throw new InsufficientSpace(locale==="zh"?"需要 "+required+"，可用 "+available:"Required "+required+", available "+available);
+  }
   if(!file.ticket||!file.hash||!file.name||!/^[1-9][0-9]{0,18}$/.test(file.size))throw Error("invalid_attachment");
  }
  return files;

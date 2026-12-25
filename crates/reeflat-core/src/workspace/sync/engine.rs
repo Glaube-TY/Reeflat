@@ -64,18 +64,43 @@ pub struct Change {
     pub clock: Option<(Sequence, u16)>,
     pub blobs: Vec<Blob>,
 }
+#[test]
+fn managed_delta_uses_projected_owner() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE managed_files(file_id TEXT PRIMARY KEY,module_key TEXT);INSERT INTO managed_files VALUES('file','notes');")?;
+    let change: Change = serde_json::from_value(
+        json!({"domain":"platform","type":"managed-file","entityId":"file","op":"update","fields":{},"blobs":[]}),
+    )?;
+    assert_eq!(change.invalidation(&db, "request", 1)?["domain"], "notes");
+    Ok(())
+}
 impl Change {
-    fn invalidation(&self, request: &str, sequence: i64) -> Value {
-        let domain = if self.domain == "platform" && self.kind == "managed-file" {
-            self.fields
+    fn invalidation(&self, db: &Connection, request: &str, sequence: i64) -> Result<Value> {
+        let owner = if self.domain == "platform" && self.kind == "managed-file" {
+            match self
+                .fields
                 .get("moduleKey")
                 .and_then(|field| field.value.as_str())
-                .filter(|key| plugin_key(key))
-                .unwrap_or(&self.domain)
+            {
+                Some(key) => Some(key.to_owned()),
+                None => db
+                    .query_row(
+                        "SELECT module_key FROM managed_files WHERE file_id=?",
+                        [&self.entity_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            }
         } else {
-            &self.domain
+            None
         };
-        json!({"type":self.kind,"domain":domain,"entityId":self.entity_id,"requestId":request,"serverSeq":sequence})
+        let domain = owner
+            .as_deref()
+            .filter(|key| plugin_key(key))
+            .unwrap_or(&self.domain);
+        Ok(
+            json!({"type":self.kind,"domain":domain,"entityId":self.entity_id,"requestId":request,"serverSeq":sequence}),
+        )
     }
     fn key(&self) -> String {
         format!("{}:{}/{}", self.domain, self.kind, self.entity_id)
@@ -653,17 +678,16 @@ impl Root {
         let db = s.db[1].unchecked_transaction()?;
         let batch =
             s.sign_and_queue(epoch, generation, request, changes, file_resolution, false)?;
+        let events = batch
+            .units
+            .iter()
+            .flat_map(|unit| &unit.changes)
+            .map(|change| change.invalidation(&db, request, 0))
+            .collect::<Result<Vec<_>>>()?;
         db.commit()?;
         s.changed();
         drop(s);
-        self.committed(
-            &batch
-                .units
-                .iter()
-                .flat_map(|unit| &unit.changes)
-                .map(|change| change.invalidation(request, 0))
-                .collect::<Vec<_>>(),
-        );
+        self.committed(&events);
         Ok(batch)
     }
 }
@@ -985,7 +1009,7 @@ fn replay(
             continue;
         }
         for c in &u.changes {
-            events.push(c.invalidation(&entry.request_id, entry.seq.0))
+            events.push(c.invalidation(db, &entry.request_id, entry.seq.0)?)
         }
     }
     db.execute(

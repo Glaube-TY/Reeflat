@@ -371,7 +371,9 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         if let Some(detail) = writer.shortage() {
             return (StatusCode::INSUFFICIENT_STORAGE, Json(detail)).into_response();
         }
-        let (tx, mut rx) = mpsc::channel::<Option<Bytes>>(4);
+        const WRITE_SIZE: usize = 256 * 1024;
+        let (tx, mut rx) = mpsc::channel::<Option<Vec<u8>>>(8);
+        let mut buffer = Vec::with_capacity(WRITE_SIZE);
         let pending = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             while let Some(part) = rx.blocking_recv() {
@@ -396,11 +398,23 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         loop {
             match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
                 Ok(Some(Ok(bytes))) => {
-                    if tx.send(Some(bytes)).await.is_err() {
-                        break;
+                    let mut remaining = &bytes[..];
+                    while !remaining.is_empty() {
+                        let count = remaining.len().min(WRITE_SIZE - buffer.len());
+                        buffer.extend_from_slice(&remaining[..count]);
+                        remaining = &remaining[count..];
+                        if buffer.len() == WRITE_SIZE {
+                            if tx.send(Some(buffer)).await.is_err() {
+                                return pending.await.unwrap_or_else(|_| reject(500));
+                            }
+                            buffer = Vec::with_capacity(WRITE_SIZE);
+                        }
                     }
                 }
                 Ok(None) => {
+                    if !buffer.is_empty() && tx.send(Some(buffer)).await.is_err() {
+                        break;
+                    }
                     if !server.authenticated(bearer) || server.bind_client(bearer, client).is_none()
                     {
                         return reject(403);

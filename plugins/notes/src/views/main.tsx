@@ -170,7 +170,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const inset=()=>width()<=680?12:reading()?Math.max(65,(documentWidth()-780)/2):20;
  function status(){
   return <View class="flex-row items-center" style={{flexShrink:1,gap:8}}>
-   <Text role="status" style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
+   <Text role="status" style={{numberOfLines:resources.progress()?2:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
     {resources.error()||draft.problem()||resources.progress()||(p.readOnly?t("readOnly"):draft.status())}
    </Text>
    {draft.deleted()?<Button variant="text" label={t("saveDraftAsNewNote")} press={()=>create(null,current()!)}/>:draft.merge()?<Button variant="text" label={t("mergeChanges")} press={merge}/>:
@@ -203,7 +203,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
     onFocus={()=>titleFocused=true} onBlur={()=>titleFocused=false}
     onSelectionChange={({start,end})=>{if(titleFocused&&visible()&&id()&&!draft.composing()&&!draft.deleted())titleSelection={fileId:id(),value:title(),range:{start,end}};}}
     onChange={event=>draft.change({title:event.value})} onCompositionChange={event=>event.composing?draft.composing.set(true):draft.resume()} onSubmit={()=>void draft.save()}
-    style={{flex:1,padding:0,borderWidth:0,height:40,fontSize:width()<=680?26:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
+    style={{flex:1,minWidth:0,padding:0,paddingRight:4,borderWidth:0,height:40,fontSize:width()<=680?26:documentWidth()<500?22:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
   </View>;
  return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
   <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
