@@ -181,7 +181,10 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host")) {
         if !cfg.hub_enabled
             || parts.method != "POST"
-            || !matches!(path, "/api/sync/header" | "/api/sync/sealed")
+            || !matches!(
+                path,
+                "/api/sync/header" | "/api/sync/sealed" | "/api/sync/transfer"
+            )
             || headers.contains_key("origin")
             || !cfg
                 .host
@@ -352,13 +355,18 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             let target = uri.path_and_query().unwrap().as_str();
             let response = if let Some(host) = host {
                 if method != "POST"
-                    || !matches!(target, "/api/sync/sealed" | "/api/sync/header")
+                    || !matches!(
+                        target,
+                        "/api/sync/sealed" | "/api/sync/header" | "/api/sync/transfer"
+                    )
                     || !auth.is_empty()
                 {
                     return reject(426);
                 }
                 let Ok(response) = (if target == "/api/sync/header" {
                     host.sealed_header(&raw)
+                } else if target == "/api/sync/transfer" {
+                    host.receive_space(&raw)
                 } else {
                     host.sealed_request(&raw, ms)
                 }) else {

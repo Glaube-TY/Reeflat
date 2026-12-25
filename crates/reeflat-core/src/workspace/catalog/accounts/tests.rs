@@ -167,13 +167,21 @@ impl AccountTransport for Service {
     }
 }
 fn start(root: Root, settings: &Path, service: Arc<Service>) -> Result<Arc<Host>> {
+    start_on(root, settings, service, "windows")
+}
+fn start_on(
+    root: Root,
+    settings: &Path,
+    service: Arc<Service>,
+    backend: &str,
+) -> Result<Arc<Host>> {
     fs::create_dir_all(settings)?;
     Host::with_account(
         Arc::new(root),
         Options {
             settings: settings.into(),
             installation: DEVICE.into(),
-            backend: "windows".into(),
+            backend: backend.into(),
             frontend: "desktop".into(),
             capabilities: vec![],
             platform: None,
@@ -182,6 +190,20 @@ fn start(root: Root, settings: &Path, service: Arc<Service>) -> Result<Arc<Host>
         vec![],
         Some(service),
     )
+}
+pub(super) fn migration_host(root: Root, settings: &Path) -> Result<Arc<Host>> {
+    migration_endpoint(root, settings, "windows")
+}
+pub(super) fn migration_endpoint(root: Root, settings: &Path, backend: &str) -> Result<Arc<Host>> {
+    let service = Arc::new(Service::default());
+    let host = start_on(root, settings, service.clone(), backend)?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let mut history = KeyHistory::default();
+    history.rotate(serde_json::from_value(ring(KEY))?).unwrap();
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    vault.save(KEYS, "", &vault.load(KEYS, "")?, json!(history), None)?;
+    Ok(host)
 }
 fn invoke(h: &Host, name: &str, mut input: Value) -> AccountResult<Value> {
     input["context"] = json!(h.context);

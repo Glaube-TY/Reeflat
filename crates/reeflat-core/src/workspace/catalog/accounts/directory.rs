@@ -1,6 +1,8 @@
 use super::super::synchronization::timestamp_ms;
 use super::*;
 use sync::{Channel, SyncKey, hub_origin};
+mod transfer;
+use transfer::{apply_import, check_import};
 
 const SECRET: &str = "sync-secret";
 const BINDING: &str = "sync-v1-binding";
@@ -73,7 +75,7 @@ fn open_route(
         header["epoch"] == location["epoch"] && header["summary"].is_object(),
         BAD,
     )?;
-    let route = json!({"accountId":account,"deviceId":device,"role":"client","displayName":item["displayName"],"address":client.address,"remoteAddress":client.remote_address,"serverKey":client.server_key,"spaceId":header["spaceId"],"epoch":header["epoch"],"summary":header["summary"]});
+    let route = json!({"waiting":header["waiting"],"stamp":header["stamp"],"accountId":account,"deviceId":device,"role":"client","displayName":item["displayName"],"address":client.address,"remoteAddress":client.remote_address,"serverKey":client.server_key,"spaceId":header["spaceId"],"epoch":header["epoch"],"summary":header["summary"]});
     validate_route(&route)?;
     Ok((route, key))
 }
@@ -209,20 +211,8 @@ impl Host {
             }
             if active["hubId"] != *device {
                 let secret = self.local_secret(account)?;
-                let (mut route, key) =
+                let (mut route, _) =
                     self.preview_hub(ctx, "", Some(SyncKey::import(string(&secret, "key"))?))?;
-                if active["recipient"] == *device
-                    && active["replacedEpoch"] == epoch
-                    && route["epoch"] != epoch
-                {
-                    let review = id()?;
-                    let stores = self.root.inner.lock().unwrap();
-                    route["localStamp"] = json!(stores.db[1].total_changes());
-                    route["wasBlank"] = json!(false);
-                    drop(stores);
-                    *self.preview.lock().unwrap() = Some((route, key, review.clone()));
-                    return self.join_directory(ctx, &json!({"action":"receive","review":review}));
-                }
                 require(
                     route["spaceId"] == self.space
                         && route["epoch"] == epoch
@@ -263,13 +253,6 @@ impl Host {
             return Ok(Value::Null);
         };
         self.advertise(ctx, &route)?;
-        if selection["phase"] == "active"
-            && selection["recipient"] == *device
-            && selection["epoch"] == epoch
-        {
-            self.sync_client(ctx, binding, false)?;
-            return self.handover(ctx,&json!({"action":"switch","target":device,"generation":selection["generation"],"offline":false}));
-        }
         if selection["hubId"] != *device || selection["epoch"] != epoch {
             return Ok(Value::Null);
         }
@@ -410,7 +393,7 @@ impl Host {
             Err(_) => Value::Null,
         };
         Ok(
-            json!({"configured":!secret.is_null(),"revoked":binding["revoked"]==true,"blank":binding.is_null()&&super::super::synchronization::mode::empty(&self.root.inner.lock().unwrap())?,"role":binding["role"],"remoteAddress":string(&secret,"remoteAddress"),"active":self.channel.lock().unwrap().as_ref().is_some_and(|c|c.deadline>Instant::now())}),
+            json!({"changed":binding["spaceChanged"]==true,"configured":!secret.is_null(),"revoked":binding["revoked"]==true,"blank":binding.is_null()&&super::super::synchronization::mode::empty(&self.root.inner.lock().unwrap())?,"role":binding["role"],"remoteAddress":string(&secret,"remoteAddress"),"active":binding["spaceChanged"]!=true&&self.channel.lock().unwrap().as_ref().is_some_and(|c|c.deadline>Instant::now())}),
         )
     }
     pub(in crate::workspace::catalog) fn configure_sync(
@@ -521,6 +504,18 @@ impl Host {
             self.sync_credentials(ctx, false)?;
         }
         let mut selection = self.hub_request(ctx, "hub/selection", None)?["selection"].take();
+        if selection["phase"] == "active"
+            && selection["hubId"] == *device
+            && selection["epoch"] != binding["epoch"]
+            && binding["replaces"] == selection["generation"]
+        {
+            selection = self.hub_request(
+                ctx,
+                "hub/selection?handover=replace",
+                Some(json!({"previous":selection["generation"],"generation":id()?,"hubId":device})),
+            )?["selection"]
+                .take();
+        }
         if selection.is_null() {
             selection = self.hub_request(
                 ctx,
@@ -549,10 +544,22 @@ impl Host {
         self.install_channel(&active["active"], key, &route)
     }
     pub fn sealed_header(&self, challenge: &[u8]) -> Result<sync::Response> {
-        require(challenge.len() == 32 && self.authority()?.is_some(), DENIED)?;
-        let channel = self.channel.lock().unwrap().clone().ok_or(EXPIRED)?;
-        channel.scope("header")?;
+        require(challenge.len() == 32, DENIED)?;
         let binding = self.setting(BINDING)?.ok_or(DENIED)?;
+        let waiting = binding["role"] == "receiver";
+        let key = if waiting {
+            let access = self.sync_access().map_err(failure)?;
+            require(binding["accountId"] == access.account_id, DENIED)?;
+            Arc::new(SyncKey::import(string(
+                &self.local_secret(&access.account_id)?,
+                "key",
+            ))?)
+        } else {
+            require(self.authority()?.is_some(), DENIED)?;
+            let channel = self.channel.lock().unwrap().clone().ok_or(EXPIRED)?;
+            channel.scope("header")?;
+            channel.key.clone()
+        };
         let account = string(&binding, "accountId");
         let scope = encode(&(
             "header",
@@ -564,9 +571,9 @@ impl Host {
         let s = self.root.inner.lock().unwrap();
         s.check()?;
         let summary = space_summary(&s)?;
-        let body = channel.key.seal(
+        let body = key.seal(
             &scope,
-            &encode(&json!({"spaceId":self.space,"epoch":binding["epoch"],"summary":summary}))?,
+            &encode(&json!({"waiting":waiting,"stamp":s.db[1].total_changes(),"spaceId":self.space,"epoch":binding["epoch"],"summary":summary}))?,
         )?;
         Ok(sync::Response {
             status: 200,
@@ -584,15 +591,27 @@ impl Host {
         let access = self.sync_access().map_err(failure)?;
         let selection = self.hub_request(ctx, "hub/selection", None)?;
         let active = &selection["active"];
-        require(active.is_object(), Error("hub_not_found"))?;
         let devices = self.sync_credentials(ctx, true)?;
-        let row = devices
-            .as_array()
-            .and_then(|items| items.iter().find(|d| d["id"] == active["hubId"]))
-            .ok_or(UNAVAILABLE)?;
+        let own = &self.vault()?.installation;
+        let mut candidates = devices.as_array().ok_or(BAD)?.iter().filter(|row| {
+            if active.is_object() {
+                row["id"] == active["hubId"]
+            } else {
+                row["location"]["capability"] == "hub" && row["id"] != *own
+            }
+        });
+        let row = candidates.next().ok_or(Error("hub_not_found"))?;
+        require(candidates.next().is_none(), CONFLICT)?;
         let (mut route, key) = open_route(row, &access.account_id, password, saved)?;
         route["generation"] = active["generation"].clone();
-        self.install_channel(active, SyncKey::import(&key.export())?, &route)?;
+        require(
+            if active.is_object() {
+                route["waiting"] != true && active["hubIdentity"] == identity(&route)?
+            } else {
+                route["waiting"] == true
+            },
+            CONFLICT,
+        )?;
         Ok((route, key))
     }
     pub(in crate::workspace::catalog) fn resolve_directory(
@@ -602,14 +621,15 @@ impl Host {
     ) -> Result<Value> {
         let account = string(binding, "accountId");
         let secret = self.local_secret(account)?;
-        let (route, _) =
+        let state = self.hub_request(ctx, "hub/selection", None)?;
+        let active = &state["active"];
+        if active.is_object() && active["epoch"] != binding["epoch"] {
+            self.channel.lock().unwrap().take();
+            return Err(Error("hub_space_changed"));
+        }
+        let (route, key) =
             self.preview_hub(ctx, "", Some(SyncKey::import(string(&secret, "key"))?))?;
-        require(
-            route["epoch"] == binding["epoch"]
-                && route["spaceId"] == self.space
-                && route["accountId"] == *account,
-            CONFLICT,
-        )?;
+        self.install_matching_channel(binding, active, &route, key)?;
         let mut next = binding.clone();
         for field in [
             "address",
@@ -681,7 +701,11 @@ impl Host {
             matches!(
                 self.options.backend.as_str(),
                 "android" | "windows" | "docker"
-            ) && (self.setting(BINDING)?.is_none() || v["action"] == "receive"),
+            ) && self.setting(BINDING)?.is_none_or(|binding| {
+                binding["spaceChanged"] == true
+                    && binding["revoked"] != true
+                    && matches!(string(v, "action"), "preview" | "merge" | "replace")
+            }),
             DENIED,
         )?;
         let client = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
@@ -704,11 +728,21 @@ impl Host {
         let mut choice = self.preview.lock().unwrap();
         if v["action"] == "preview" {
             choice.take();
-            let (mut route, key) = self.preview_hub(ctx, string(v, "password"), None)?;
+            let changed = self.setting(BINDING)?.is_some();
+            let saved = if changed {
+                Some(SyncKey::import(string(
+                    &self.local_secret(account)?,
+                    "key",
+                ))?)
+            } else {
+                None
+            };
+            let (mut route, key) = self.preview_hub(ctx, string(v, "password"), saved)?;
+            require(!blank || route["waiting"] != true, Error("hub_not_found"))?;
             route["localStamp"] = json!(stamp);
             route["wasBlank"] = json!(blank);
             let review = id()?;
-            let result = json!({"name":route["displayName"],"summary":route["summary"],"review":review,"local":local,"blank":blank,"same":route["spaceId"]==self.space,"canPublish":matches!(self.options.backend.as_str(),"windows"|"docker")});
+            let result = json!({"name":route["displayName"],"summary":route["summary"],"review":review,"local":local,"blank":blank,"same":route["spaceId"]==self.space,"canPublish":!changed && matches!(self.options.backend.as_str(),"windows"|"docker")});
             *choice = Some((route, key, review));
             return Ok(result);
         }
@@ -724,60 +758,32 @@ impl Host {
         let state = self.hub_request(ctx, "hub/selection", None)?;
         require(
             state["active"]["generation"] == route["generation"]
-                && state["active"]["hubId"] == route["deviceId"],
+                && (state["active"]["hubId"] == route["deviceId"]
+                    || state["active"].is_null() && route["waiting"] == true),
             CONFLICT,
         )?;
-        if action == "receive" {
-            let current = self.setting(BINDING)?.ok_or(CONFLICT)?;
-            require(
-                state["active"]["recipient"] == self.vault()?.installation
-                    && state["active"]["replacedEpoch"] == current["epoch"]
-                    && current["role"] == "hub",
-                DENIED,
-            )?;
-        } else if action == "publish" {
+        let published;
+        let route = if action == "publish" {
             require(
                 !blank
                     && matches!(self.options.backend.as_str(), "windows" | "docker")
                     && route["spaceId"] != self.space,
                 DENIED,
             )?;
-            let (latest, _) = self.preview_hub(ctx, "", Some(SyncKey::import(&key.export())?))?;
-            require(
-                latest["generation"] == route["generation"]
-                    && latest["summary"] == route["summary"],
-                CONFLICT,
-            )?;
-            self.root.preflight_workbench_baseline()?;
-            self.store_key(key, account, "")?;
-            self.activate_hosted_hub()?;
-            let binding = self.setting(BINDING)?.ok_or(CONFLICT)?;
-            for _ in 0..40 {
-                if !self.hub_address.lock().unwrap().is_empty() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let candidate = self.candidate_route(&binding)?;
-            self.advertise(ctx, &candidate)?;
-            let selected=self.hub_request(ctx,"hub/selection?handover=replace",Some(json!({"previous":route["generation"],"generation":id()?,"hubId":self.vault()?.installation})))?;
-            require(
-                selected["selection"]["recipient"] == route["deviceId"],
-                CONFLICT,
-            )?;
-            self.publish_directory(ctx, &binding)?;
-            choice.take();
-            return Ok(json!({"published":true}));
+            published = self.push_space(ctx, route, key, stamp)?;
+            &published
         } else {
             require(
-                if blank {
-                    action == "join"
-                } else {
-                    matches!(action, "merge" | "replace") && route["spaceId"] != self.space
-                },
+                route["waiting"] != true
+                    && if blank {
+                        action == "join"
+                    } else {
+                        matches!(action, "merge" | "replace") && route["spaceId"] != self.space
+                    },
                 INVALID,
             )?;
-        }
+            route
+        };
         let mut route = route.clone();
         route.as_object_mut().ok_or(BAD)?.remove("localStamp");
         route.as_object_mut().ok_or(BAD)?.remove("wasBlank");
@@ -820,45 +826,18 @@ impl Host {
             host.save(BINDING, None, route)?;
             host.sync_client(ctx, route, false)?;
             if action == "merge" {
-                self.root.preflight_workbench_baseline()?;
-                let batches = self.root.inner.lock().unwrap().migration_batches(space)?;
+                let batches = self.import_batches(space)?;
                 let binding = host.setting(BINDING)?.ok_or(CONFLICT)?;
-                let epoch = string(&binding, "epoch");
-                let member = string(&binding, "memberGeneration");
+                check_import(&root, &batches)?;
                 for (_, changes) in &batches {
-                    for change in changes {
-                        require(
-                            root.entity(&change.domain, &change.kind, &change.entity_id)?["revision"]
-                                == "0",
-                            CONFLICT,
-                        )?;
-                        for blob in &change.blobs {
-                            root.store_sync_object(blob, self.root.sync_object(blob)?)?;
-                        }
+                    for blob in changes.iter().flat_map(|change| &change.blobs) {
+                        root.store_sync_object(blob, self.root.sync_object(blob)?)?;
                     }
                 }
-                for (request, mut changes) in batches {
+                apply_import(&root, &binding, batches, || {
                     ctx.check_current().map_err(|_| DENIED)?;
-                    for change in &mut changes {
-                        let previous =
-                            root.entity(&change.domain, &change.kind, &change.entity_id)?;
-                        if previous["revision"] != "0" {
-                            require(
-                                change.kind == "managed-file" && change.domain == "platform",
-                                CONFLICT,
-                            )?;
-                            change.base_revision =
-                                Some(serde_json::from_value(previous["revision"].clone())?);
-                            for (field, value) in &mut change.fields {
-                                if let Some(clock) = previous["fields"][field].get("clock") {
-                                    value.base = Some(serde_json::from_value(clock.clone())?)
-                                }
-                            }
-                        }
-                    }
-                    root.enqueue(epoch, member, &request, changes)?;
-                    host.sync_client(ctx, &binding, false)?;
-                }
+                    host.sync_client(ctx, &binding, false)
+                })?;
             }
             {
                 let stores = root.inner.lock().unwrap();
@@ -901,45 +880,50 @@ impl Host {
                 && super::super::synchronization::mode::empty(&stores)? == blank,
             Error("space_not_empty"),
         )?;
-        let next = generation.directory(&parent);
-        require(!present(&next)?, CONFLICT)?;
-        let db = database::connections(&generation.directory(&stage.path), false)?;
-        for object in database::rows(
-            &db[1],
-            "SELECT relative_path FROM file_objects UNION SELECT '.platform/attachments/'||sha256 AS relative_path FROM sparse_objects",
-        )? {
-            let relative = string(&object, "relative_path");
-            require(relative.split('/').all(leaf), UNSAFE)?;
-            let path = parent.join("files").join(relative);
-            let folder = path.parent().ok_or(UNSAFE)?;
-            backup::ensure_dir(folder)?;
-            let pin = Pin::new(folder)?;
-            if !present(&path)? {
-                fs::rename(stage.path.join("files").join(relative), &path)?;
-            }
-            pin.sync()?;
-        }
-        for file in entries(&stage.path.join("files/.platform/transfers"))? {
-            let Some(hash) = file
-                .file_name()
-                .and_then(|p| p.to_str())
-                .filter(|h| valid_digest(h))
-            else {
-                continue;
-            };
-            let dest = parent.join("files/.platform/transfers").join(hash);
-            if !present(&dest)? {
-                fs::rename(&file, &dest)?;
-            }
-            require(recovery::hash_file(&dest)?.1 == hash, CONFLICT)?;
-        }
-        recovery::references(&parent, &db[1])?;
-        drop(db);
-        publish_join(&mut stores, &stage.path, generation)?;
+        commit_candidate(&mut stores, &stage, generation)?;
         if self.options.backend == "windows" {
             WorkspaceIndex::open(&self.options.settings)?.remember(&parent, &stores.g.space_id)?;
         }
         choice.take();
         Ok(json!({"joined":true}))
     }
+}
+fn commit_candidate(stores: &mut Stores, stage: &Staging, generation: Generation) -> Result<()> {
+    let parent = stores.path.clone();
+    let next = generation.directory(&parent);
+    require(!present(&next)?, CONFLICT)?;
+    let db = database::connections(&generation.directory(&stage.path), false)?;
+    for object in database::rows(
+        &db[1],
+        "SELECT relative_path FROM file_objects UNION SELECT '.platform/attachments/'||sha256 AS relative_path FROM sparse_objects",
+    )? {
+        let relative = string(&object, "relative_path");
+        require(relative.split('/').all(leaf), UNSAFE)?;
+        let path = parent.join("files").join(relative);
+        let folder = path.parent().ok_or(UNSAFE)?;
+        backup::ensure_dir(folder)?;
+        let pin = Pin::new(folder)?;
+        if !present(&path)? {
+            fs::rename(stage.path.join("files").join(relative), &path)?;
+        }
+        pin.sync()?;
+    }
+    for file in entries(&stage.path.join("files/.platform/transfers"))? {
+        let Some(hash) = file
+            .file_name()
+            .and_then(|p| p.to_str())
+            .filter(|h| valid_digest(h))
+        else {
+            continue;
+        };
+        let dest = parent.join("files/.platform/transfers").join(hash);
+        if !present(&dest)? {
+            fs::rename(&file, &dest)?;
+        }
+        require(recovery::hash_file(&dest)?.1 == hash, CONFLICT)?;
+    }
+    recovery::references(&parent, &db[1])?;
+    drop(db);
+    publish_join(stores, &stage.path, generation)?;
+    Ok(())
 }

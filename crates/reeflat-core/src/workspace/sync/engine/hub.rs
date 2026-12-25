@@ -719,7 +719,8 @@ impl Root {
             binding.is_null()
                 || binding["role"] == "client"
                     && server_fingerprint(s.sync_key()?.verifying_key().as_bytes()) == pin
-                || binding["role"] == "hub" && binding["serverKey"] == pin,
+                || (binding["role"] == "hub" || binding["role"] == "receiver")
+                    && binding["serverKey"] == pin,
             CONFLICT,
         )
     }

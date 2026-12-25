@@ -4,24 +4,27 @@ fn relative(owner: &str, object: &str) -> Result<String> {
     require(plugin_key(owner) && leaf(owner) && is_id(object), UNSAFE)?;
     Ok(format!("{owner}/.reeflat/versions/{object}"))
 }
-fn row_change(
-    db: &Connection,
+fn row_change<'a>(
+    db: impl Into<Option<&'a Connection>>,
     kind: &str,
     key: &str,
     row: Value,
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    capture(db, ("platform", kind, key), row, clock, blobs)
+    capture(db.into(), ("platform", kind, key), row, clock, blobs)
 }
 fn capture(
-    db: &Connection,
+    db: Option<&Connection>,
     (domain, kind, key): (&str, &str, &str),
     row: Value,
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    let current = visible_entity(db, domain, kind, key)?;
+    let current = match db {
+        Some(db) => visible_entity(db, domain, kind, key)?,
+        None => json!({"revision":"0"}),
+    };
     let revision: Sequence = serde_json::from_value(current["revision"].clone())?;
     let mut fields = BTreeMap::new();
     for (field, value) in row.as_object().ok_or(BAD)? {
@@ -189,7 +192,7 @@ impl Root {
                 epoch,
                 &generation,
                 request,
-                s.version_changes(request, true)?,
+                s.version_changes(request, true, false)?,
                 None,
             )?;
         }
@@ -269,7 +272,13 @@ impl Stores {
             )?;
             blobs.push(blob);
         }
-        let mut record = capture(db, (owner, kind, entity), row, clock, blobs)?;
+        let mut record = capture(
+            (command["operation"] != "create").then_some(db),
+            (owner, kind, entity),
+            row,
+            clock,
+            blobs,
+        )?;
         match text(command, "operation") {
             "delete" => {
                 record.fields.clear();
@@ -290,7 +299,7 @@ impl Stores {
         }
         let mut result = vec![record];
         if command["operation"] == "create" {
-            result.push(row_change(db,"entity-ownership",entity,json!({"entityId":entity,"dataClass":"module","ownerDomainKey":owner,"entityTypeKey":kind,"deletedAt":null,"purgedAt":null}),clock,vec![])?);
+            result.push(row_change(None,"entity-ownership",entity,json!({"entityId":entity,"dataClass":"module","ownerDomainKey":owner,"entityTypeKey":kind,"deletedAt":null,"purgedAt":null}),clock,vec![])?);
         }
         Ok(result)
     }
@@ -307,9 +316,14 @@ impl Stores {
         Ok(())
     }
     fn file_changes(&self, request: &str) -> Result<Vec<Change>> {
-        self.version_changes(request, false)
+        self.version_changes(request, false, false)
     }
-    fn version_changes(&self, request: &str, historical: bool) -> Result<Vec<Change>> {
+    fn version_changes(
+        &self,
+        request: &str,
+        historical: bool,
+        snapshot: bool,
+    ) -> Result<Vec<Change>> {
         let s = self;
         let db = &s.db[1];
         let mut stmt=db.prepare("SELECT f.file_id,f.module_key,f.file_extension,f.logical_path,f.created_at,CASE WHEN v.revision=f.revision THEN f.updated_at ELSE v.created_at END,CASE WHEN v.revision=f.revision THEN f.deleted_at WHEN v.content_deleted=1 THEN v.created_at ELSE NULL END,v.revision,v.created_at,v.version_id,v.previous_version_id,v.request_digest,v.expected_state,v.content_deleted,o.object_id,o.content_hash,o.relative_path,o.size,o.mime,o.created_at,o.updated_at,o.deleted_at FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id AND (f.revision=v.revision OR ?2 AND v.revision<f.revision) JOIN file_objects o USING(object_id) WHERE v.request_id=?1")?;
@@ -354,16 +368,23 @@ impl Stores {
         let stamp = (Sequence(elapsed().as_millis() as i64), 0);
         let changes = vec![
             row_change(
-                db,
+                (!snapshot).then_some(db),
                 "file-object",
                 &object_id,
                 object_row,
                 stamp,
                 vec![b.clone()],
             )?,
-            row_change(db, "managed-file", &file, file_row, stamp, vec![])?,
             row_change(
-                db,
+                (!snapshot).then_some(db),
+                "managed-file",
+                &file,
+                file_row,
+                stamp,
+                vec![],
+            )?,
+            row_change(
+                (!snapshot).then_some(db),
                 "managed-file-version",
                 &version,
                 version_row,
@@ -1098,7 +1119,7 @@ impl Stores {
         let Some((epoch, generation)) = self.publication()? else {
             return Ok(());
         };
-        let changes = self.workbench_changes(request, changed, input)?;
+        let changes = self.workbench_changes(request, changed, input, false)?;
         if !changes.is_empty() {
             self.signed_batch(&epoch, &generation, request, changes, None)?;
         }
@@ -1109,6 +1130,7 @@ impl Stores {
         request: &str,
         changed: &[(&str, String)],
         input: Option<&Value>,
+        snapshot: bool,
     ) -> Result<Vec<Change>> {
         let db = &self.db[1];
         let mut changes = Vec::new();
@@ -1147,7 +1169,7 @@ impl Stores {
                 }
             }
             let mut change = row_change(
-                db,
+                (!snapshot).then_some(db),
                 kind,
                 key,
                 row,
@@ -1191,7 +1213,7 @@ impl Stores {
             let mut stmt = db.prepare(sql)?;
             for key in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 let request = id()?;
-                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None)?;
+                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None, true)?;
                 for change in &mut changes {
                     if let Some(placement) = change.fields.get_mut("placement")
                         && placement.value["logicalSeq"] != 0
@@ -1209,7 +1231,7 @@ impl Stores {
         let mut files=db.prepare("SELECT v.request_id FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE f.module_key<>'platform' ORDER BY file_id,v.revision")?;
         for request in files.query_map([], |r| r.get::<_, String>(0))? {
             let request = request?;
-            let changes = self.version_changes(&request, true)?;
+            let changes = self.version_changes(&request, true, true)?;
             batches.push((request, changes));
         }
         let mut records=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE r.deleted=0 ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id")?;

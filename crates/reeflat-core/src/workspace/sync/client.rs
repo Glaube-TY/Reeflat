@@ -118,6 +118,11 @@ pub struct HubClient {
     pub remote_address: String,
 }
 impl HubClient {
+    pub(crate) fn transfer(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        let (status, reply) = self.send(&self.address, "/api/sync/transfer", "", Some(packet))?;
+        require(status == 200 && reply.len() < 16384, CONFLICT)?;
+        Ok(reply)
+    }
     pub(crate) fn header(&mut self, challenge: &[u8]) -> Result<Vec<u8>> {
         let send = |address| self.send(address, "/api/sync/header", "", Some(challenge));
         let (status, packet) = match send(&self.address) {
@@ -256,7 +261,13 @@ impl HubClient {
             .find_map(|a| TcpStream::connect_timeout(&a, timeout).ok())
             .ok_or(DOWN)?;
         socket.set_write_timeout(Some(timeout))?;
-        socket.set_read_timeout(Some(Duration::from_secs(8)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(
+            if target == "/api/sync/transfer" {
+                90
+            } else {
+                8
+            },
+        )))?;
         if u.scheme() == "http" {
             return Self::exchange_stream(socket, &u, target, bearer, body);
         }
@@ -292,7 +303,7 @@ impl HubClient {
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>)> {
         let object = blob_path(target);
-        let sealed = target == "/api/sync/sealed";
+        let sealed = matches!(target, "/api/sync/sealed" | "/api/sync/transfer");
         let maximum = if sealed {
             MAX_OBJECT + 65536
         } else if object {

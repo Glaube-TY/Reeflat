@@ -12,7 +12,7 @@ pub(in crate::workspace::catalog) fn empty(s: &Stores) -> Result<bool> {
     for (db, query) in [
         (
             &s.db[0],
-            "SELECT count(*) FROM app_settings WHERE setting_key='sync-mode-switch' OR setting_key='sync-v1-binding' AND json_extract(value_json,'$.role')<>'client' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready'",
+            "SELECT count(*) FROM app_settings WHERE setting_key='sync-mode-switch' OR setting_key='sync-v1-binding' AND json_extract(value_json,'$.role') NOT IN ('client','receiver') OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready'",
         ),
         (
             &s.db[1],

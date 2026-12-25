@@ -190,12 +190,13 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
   </TextMergeReview>
  {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
 }
-function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void;onResumed?:()=>void}){
+function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void;onResumed?:()=>void;onChanged?:(changed:boolean)=>void;onDetached?:()=>void}){
  const scope=props.scope,zh=()=>scope.locale()==="zh",call=client(scope);
- const current=guarded<{role:string;configured:boolean;active:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string}>(scope,"hosting",()=>call("hosting.read"),{role:"",configured:false,active:false,remoteAddress:""});
+ const current=guarded<{role:string;configured:boolean;active:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string}>(scope,"hosting",()=>call("hosting.read"),{role:"",configured:false,active:false,remoteAddress:""});
  const password=signal(""),previous=signal(""),remote=signal<string|null>(null),busy=signal(false),error=signal("");
  const clientMode=()=>current.value().role==="client",canHost=()=>!scope.seed.android;
  effect(()=>{
+  props.onChanged?.(!!current.value().changed);
   if(current.value().revoked){props.onRevoked?.();return;}
   if(!clientMode()||scope.active()!=="sync")return;
   const timer=setInterval(()=>{if(!busy())void current.refresh();},1500);
@@ -210,6 +211,10 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
   if(busy())return;
   busy.set(true);error.set("");
   try{
+   if(action==="detach"||action==="receiveHosting"){
+    await call("hosting.activate",action==="detach"?{action}:{action,password:password(),remoteAddress:(remote()??"").trim()});
+    password.set("");await current.refresh();if(action==="detach")props.onDetached?.();return;
+   }
    if(action==="resume"){
     await call("hosting.activate",{action});
     await current.refresh();props.onResumed?.();
@@ -221,7 +226,6 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
    }
    if(action!=="host"){
     await call("hosting.activate",{action,review:preview()!.review});
-    if(action==="publish"){preview.set(null);await current.refresh();return;}
     await native("lifecycle.startup",{safe:false});
     return;
    }
@@ -229,12 +233,12 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
    remote.set(null);await current.refresh();
   }catch(reason){
    const code=String(reason);
-   error.set(code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
+   error.set(code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
   }finally{password.set("");previous.set("");busy.set(false);}
  };
  return <Group title={zh()?"数据中枢":"Data hub"}>
   <Row first title={zh()?"本机同步密码":"Local sync password"} detail={current.value().configured?(zh()?"已配置":"Configured"):(zh()?"未配置":"Not configured")}>
-   {current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
+   {!current.value().changed&&current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
   </Row>
   {current.value().revoked&&<Label danger text={zh()?"当前设备已从账号中移除，同步已暂停，本地数据不受影响":"Device removed. Sync paused. Local data is safe."}/>}
   {props.eligible&&current.value().revoked&&clientMode()&&<>
@@ -248,15 +252,20 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
     {!preview()!.blank&&<Label text={(zh()?"本机 · ":"Local · ")+summary(preview()!.local)}/>}
     {preview()!.blank||preview()!.same?<Button height={44} variant="primary" label={busy()?(zh()?"正在同步…":"Syncing…"):(zh()?"确认加入":"Join")} disabled={busy()} press={()=>save("join")}/>:<>
      {!emptyHub()&&<Button height={44} variant="primary" label={zh()?"合并到一起":"Merge both spaces"} disabled={busy()} press={()=>save("merge")}/>}
-     {preview()!.canPublish&&<Button height={44} variant={emptyHub()?"primary":"text"} label={emptyHub()?(zh()?"将本机空间托管到此中枢":"Host this space here"):(zh()?"以本机替换中枢":"Replace hub with local")} disabled={busy()} press={()=>emptyHub()?save("publish"):replace(true)}/>}
+     {preview()!.canPublish&&<Button height={44} variant={emptyHub()?"primary":undefined} label={emptyHub()?(zh()?"将本机空间托管到此中枢":"Host this space here"):(zh()?"以本机替换中枢":"Replace hub with local")} disabled={busy()} press={()=>emptyHub()?save("publish"):replace(true)}/>}
      {!emptyHub()&&<Button height={44} label={zh()?"以中枢替换本机":"Replace local with hub"} disabled={busy()} press={()=>replace(false)}/>}
     </>}
     <Button height={44} label={zh()?"取消":"Cancel"} disabled={busy()} press={()=>{preview.set(null);error.set("");}}/>
-   </>:<>
+   </>:current.value().changed?<>
+    <Label danger text={zh()?"中枢已换为其他数据空间。同步已暂停，本机原有数据已完整保留。":"The hub now hosts another space. Sync is paused. All local data is preserved."}/>
+    <Button height={44} variant="primary" label={zh()?"查看新中枢并选择处理":"Review the new hub"} disabled={busy()} press={()=>save("preview")}/>
+    <Button height={44} label={zh()?"断开同步，仅保留本地":"Disconnect and keep local data"} disabled={busy()} press={()=>save("detach")}/>
+   </>:current.value().role==="receiver"?<Label text={zh()?"正在等待另一台设备托管数据空间":"Waiting for a space from another device"}/>:<>
    {canHost()&&!clientMode()&&current.value().configured&&<Field label={zh()?"当前同步密码":"Current sync password"} autoCorrect={false} secret value={previous()} set={previous.set} limit={512}/>}
    <Field label={current.value().configured?(zh()?"修改同步密码":"Change sync password"):(zh()?"设置同步密码（至少 8 位）":"Sync password (8 or more characters)")} autoCorrect={false} secret value={password()} set={password.set} limit={512}/>
    {canHost()&&<Field label={zh()?"对外访问地址（可选）":"Public address (optional)"} autoCorrect={false} value={remote()??current.value().remoteAddress} set={remote.set} limit={512}/>}
    {!current.value().role&&<Button height={44} variant="primary" label={current.value().blank?(zh()?"开启同步并加入已有空间":"Enable sync and join"):(zh()?"选择已有中枢":"Use existing hub")} disabled={busy()||current.disabled()||!password()} press={()=>save("preview")}/>}
+   {scope.seed.browser&&current.value().blank&&!current.value().role&&<Button height={44} label={zh()?"接收其他设备的数据空间":"Receive a space from another device"} disabled={busy()||password().length<8} press={()=>save("receiveHosting")}/>}
    {(canHost()||clientMode())&&<Button height={44} variant={!current.value().role?"text":"primary"} disabled={busy()||current.disabled()||(!current.value().configured||!!password()||scope.seed.android)&&password().length<8} press={()=>save()} label={canHost()&&!clientMode()&&!current.value().active?(zh()?"设为中枢":"Set as hub"):(zh()?"保存同步设置":"Save sync settings")}/>}
    </>}
    {!!error()&&<Label text={error()} danger/>}
@@ -270,7 +279,7 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
  const read=()=>call<Relay>("relay.read");
  const relay=guarded<Relay>(scope,"relay",read,{paused:false,administrator:false,acceleration:false});
  const hub=guarded<Hub>(scope,"hub",()=>call("connection.read"),{role:"local",paused:false});
- const revoked=signal(false),selected=signal(""),mode=()=>relay.value().mode||"none",target=()=>selected()||mode();
+ const changed=signal(false),revoked=signal(false),selected=signal(""),mode=()=>relay.value().mode||"none",target=()=>selected()||mode();
  const fields=signal<Record<string,string>>({}),problem=signal(""),refs=new Map<string,ViewRef>(),advanced=signal(false),virtual=signal<boolean|null>(null);
  const location=()=>relay.value().location;
  const value=(key:string)=>fields()[key]??String(location()?.[key as keyof Location]??(key==="region"?"us-east-1":""));
@@ -355,12 +364,12 @@ function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
   <Row first title={t("sync.modeLabel")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Segments syncMobile={mobile} options={[t("sync.modeDisabled"),t("sync.dataHub"),t("sync.relayTitle")]} selected={modes.indexOf(target())} change={index=>selected.set(modes[index])}/></Row>
   {target()==="none"&&<Row title={t("sync.syncStatus")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}><Pill flat={mobile} text={t("sync.modeLocalOnly")}/></Row>}
   {target()==="hub"&&<>
-   {hub.value().role==="client"&&!revoked()&&<>
+   {hub.value().role==="client"&&!revoked()&&!changed()&&<>
     <Toggle title={zh()?"暂停同步":"Pause sync"} checked={hub.value().paused} disabled={hub.disabled()} change={paused=>request("connection.pause",{paused})}/>
-    <Button label={t("settings.syncNow")} disabled={!props.eligible||hub.disabled()||hub.value().paused} press={()=>request("connection.check")}/>
+    <View style={{paddingBottom:16}}><Button label={t("settings.syncNow")} disabled={!props.eligible||hub.disabled()||hub.value().paused} press={()=>request("connection.check")}/></View>
    </>}
    {hub.value().role==="hub"&&<Button label={zh()?"同步成员":"Members"} press={()=>members(false)}/>}
-   <Hosting scope={scope} eligible={props.eligible} onRevoked={()=>revoked.set(true)} onResumed={()=>{revoked.set(false);void hub.refresh();}}/>
+   <Hosting scope={scope} eligible={props.eligible} onChanged={changed.set} onDetached={()=>{selected.set("none");void hub.refresh();void relay.refresh();}} onRevoked={()=>revoked.set(true)} onResumed={()=>{revoked.set(false);void hub.refresh();}}/>
    {hub.feedback()}
   </>}
   {target()==="s3"&&<>
@@ -428,7 +437,7 @@ export function Synchronization(props:Page){
  const conflicts=guarded<{items:Conflict[]}>(scope,"conflicts",()=>scope.seed.browser&&!mobile?Promise.resolve({items:[]}):call("conflicts.list"),{items:[]});
  return <View style={{gap:mobile?20:16}}>
   <Group title={t("sync.overview")} titleInset={mobile?4:undefined}>
-   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):"Sync v2"} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
+   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):(scope.locale()==="zh"?"同步状态":"Sync status")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
     {overview.phase()==="failed"&&<Button variant="text" label={t("sync.retry")} press={overview.refresh}/>}
     <Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("sync.maintenance")} press={()=>maintenance(scope)}/>
    </Row>

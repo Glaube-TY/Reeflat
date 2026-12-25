@@ -166,6 +166,14 @@ impl Host {
                     )?;
                     return self.handover(ctx, &v);
                 }
+                if v["action"] == "receiveHosting" {
+                    require(
+                        shape(&v, "context action password remoteAddress", ""),
+                        INVALID,
+                    )?;
+                    let _guard = self.publishing.lock().unwrap();
+                    return self.prepare_receiver(ctx, &v);
+                }
                 require(shape(&v, "context action", "password review"), INVALID)?;
                 if v["action"] == "resume" {
                     require(shape(&v, "context action", ""), INVALID)?;
@@ -187,8 +195,10 @@ impl Host {
                     }
                     return self.hosting_status();
                 }
-                require(v["action"] != "receive", DENIED)?;
                 let _guard = self.publishing.lock().unwrap();
+                if v["action"] == "detach" {
+                    return self.detach_changed_space();
+                }
                 return self.join_directory(ctx, &v);
             } else {
                 require(
@@ -305,6 +315,9 @@ impl Host {
                 let mut next = old.clone().ok_or(MISSING)?;
                 require(next["role"] == "client", MISSING)?;
                 require(next["revoked"] != true, Error("device_revoked"))?;
+                if next["spaceChanged"] == true {
+                    return self.connection_status();
+                }
                 if op == "connection.pause" {
                     next["paused"] = json!(v["paused"].as_bool().ok_or(INVALID)?);
                     self.save(BINDING, old.as_ref(), &next)?
@@ -621,7 +634,14 @@ impl Host {
             if gate.state.stage == "failed" {
                 return Err(UNAVAILABLE);
             }
-            let offline = matches!(result, Err(UNAVAILABLE | DENIED)) && !required;
+            let offline = matches!(
+                result,
+                Err(UNAVAILABLE
+                    | DENIED
+                    | Error("peer_unreachable")
+                    | Error("hub_lease_expired")
+                    | Error("hub_space_changed"))
+            ) && !required;
             if offline {
                 gate.state.upstream = "deferred".into()
             }
@@ -676,6 +696,18 @@ impl Host {
         }
         let _guard = self.publishing.lock().unwrap();
         let outcome = self.synchronize_active(ctx);
+        if outcome == Err(Error("hub_space_changed")) {
+            self.channel.lock().unwrap().take();
+            if let Some(binding) = self.setting(BINDING)?
+                && binding["role"] == "client"
+            {
+                let mut paused = binding.clone();
+                paused["spaceChanged"] = json!(true);
+                paused["paused"] = json!(true);
+                self.save(BINDING, Some(&binding), &paused)?;
+                return Ok(());
+            }
+        }
         if outcome == Err(Error("device_revoked"))
             && let Some(binding) = self.setting(BINDING)?
         {
@@ -702,6 +734,9 @@ impl Host {
                 .map(|_| ());
         }
         let binding = self.setting(BINDING)?.unwrap_or_default();
+        if binding["role"] == "receiver" {
+            return self.refresh_receiver(ctx, &binding);
+        }
         require(binding["paused"] != true, UNAVAILABLE)?;
         if binding.is_object()
             && matches!(self.options.backend.as_str(), "windows" | "docker")
@@ -925,6 +960,11 @@ impl Host {
         }
         if self.setting(BINDING)?.is_none() {
             self.sync_credentials(&Context::default(), false)?;
+        }
+        self.prepare_hosted_candidate()
+    }
+    pub(super) fn prepare_hosted_candidate(&self) -> Result<String> {
+        if self.setting(BINDING)?.is_none() {
             let plan = match self.setting("sync-mode-switch")? {
                 Some(p) if p["target"] == "hub" && p["stage"] != "" => p["id"].clone(),
                 _ => self.mode("mode-preflight", &json!({"mode":"hub"}))?["planId"].clone(),
