@@ -988,6 +988,41 @@ fn shared(root: Arc<Root>, path: &Path) -> Result<Arc<catalog::Host>> {
     )
 }
 #[test]
+fn merge_preserves_placement_but_uses_destination_list() -> Result<()> {
+    let (dir, _proof, root) = create()?;
+    let root = Arc::new(root);
+    let host = shared(root.clone(), &dir.path().join("settings"))?;
+    let workspace = id()?;
+    let input = json!({"action":"create","name":"Harbor","workspaceId":workspace,"context":host.context(),"requestId":id()?,"state":root.read_workbench()?["state"]});
+    let packet = json!({"format":1,"id":"placement","operationId":"platform.workspaces.change","input":input});
+    let reply = json!(
+        host.api()
+            .handle_frame(&Default::default(), &encode(&packet)?)
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (_target_dir, _target_proof, target) = create()?;
+    let target = target.inner.lock().unwrap();
+    let source = root.inner.lock().unwrap();
+    let original = position::placement(&source.db[1], &workspace)?;
+    let destination = &target.g.space_id;
+    let batches = source.migration_batches(destination)?;
+    let change = batches
+        .iter()
+        .flat_map(|(_, changes)| changes)
+        .find(|change| change.entity_id == workspace)
+        .ok_or(MISSING)?;
+    let placement = &change.fields["placement"].value;
+    let mut expected = original.clone();
+    expected["listGeneration"] = json!(destination);
+    assert_eq!(placement, &expected);
+    assert_eq!(position::placement(&source.db[1], &workspace)?, original);
+    let accept =
+        |value| position::accept(&target.db[1], destination, &workspace, value, &Value::Null);
+    assert_eq!(accept(&original), Err(INVALID));
+    assert!(accept(placement)?);
+    Ok(())
+}
+#[test]
 fn baseline_requires_intact_objects_and_verified_retirement() -> Result<()> {
     let (dir, _proof, root) = create()?;
     let root = Arc::new(root);

@@ -1171,7 +1171,10 @@ impl Stores {
         }
         Ok(changes)
     }
-    pub(in crate::workspace) fn migration_batches(&self) -> Result<Vec<(String, Vec<Change>)>> {
+    pub(in crate::workspace) fn migration_batches(
+        &self,
+        destination: &str,
+    ) -> Result<Vec<(String, Vec<Change>)>> {
         self.check()?;
         let db = &self.db[1];
         let mut batches = Vec::new();
@@ -1188,7 +1191,18 @@ impl Stores {
             let mut stmt = db.prepare(sql)?;
             for key in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 let request = id()?;
-                let changes = self.workbench_changes(&request, &[(kind, key?)], None)?;
+                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None)?;
+                for change in &mut changes {
+                    if let Some(placement) = change.fields.get_mut("placement")
+                        && placement.value["logicalSeq"] != 0
+                    {
+                        require(
+                            placement.value["listGeneration"] == self.g.space_id,
+                            INVALID,
+                        )?;
+                        placement.value["listGeneration"] = json!(destination);
+                    }
+                }
                 batches.push((request, changes));
             }
         }

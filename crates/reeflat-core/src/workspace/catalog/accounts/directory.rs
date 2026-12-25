@@ -821,7 +821,7 @@ impl Host {
             host.sync_client(ctx, route, false)?;
             if action == "merge" {
                 self.root.preflight_workbench_baseline()?;
-                let batches = self.root.inner.lock().unwrap().migration_batches()?;
+                let batches = self.root.inner.lock().unwrap().migration_batches(space)?;
                 let binding = host.setting(BINDING)?.ok_or(CONFLICT)?;
                 let epoch = string(&binding, "epoch");
                 let member = string(&binding, "memberGeneration");
