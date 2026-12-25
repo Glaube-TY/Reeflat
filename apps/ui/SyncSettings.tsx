@@ -445,6 +445,9 @@ export function Synchronization(props:Page){
    {metrics.map(key=><View style={{width:metricSize(),gap:4}}>
     <Label small text={t("sync."+key)}/><Label bold text={String(overview.value()[key]??"…")}/>
    </View>)}</View>}
+   {!overview.disabled()&&overview.value().attachmentLimit>0&&<View style={{paddingHorizontal:inset(),paddingBottom:16}}>
+    <Warning text={scope.locale()==="zh"?"超过 "+overview.value().attachmentLimit/1048576+" MiB 的附件暂不同步。请保留原件。":"Attachments over "+overview.value().attachmentLimit/1048576+" MiB do not sync yet. Keep the originals."}/>
+   </View>}
   </Group>
   <Group title={t("sync.reeflatAccount")} titleInset={mobile?4:undefined}>
    <Row first title={t(account.value().signedIn?"account.signedIn":"account.signedOut")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("account.accountLink")} trailingIcon={mobile?undefined:"reeflat-chevron-right"} press={()=>scope.select("account")}/></Row>{account.feedback()}

@@ -822,7 +822,6 @@ fn native_attachment_receipts() -> Result<()> {
             let asset = id()?;
             let request = json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"test.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]});
             let saved = invoke("asset-begin", request.clone())?;
-            assert_eq!(saved["asset"]["localOnly"], false);
             assert_eq!(saved["asset"]["hash"], digest(&source));
             assert_eq!(
                 invoke("asset-begin", request.clone())?["asset"]["assetId"],
@@ -875,13 +874,22 @@ fn attachment_sync_boundary() -> Result<()> {
             "asset-begin",
             json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"large.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]}),
         )?;
-        assert_eq!(saved["asset"]["localOnly"], true);
+        assert_eq!(saved["asset"]["assetId"], asset);
+        assert_eq!(saved["asset"].as_object().unwrap().len(), 10);
+        let mut configured = None;
         for enabled in [true, false] {
             host.root.inner.lock().unwrap().publication_configured = enabled;
             let list = invoke("asset-list", json!({}))?;
-            assert_eq!(list["items"][0]["localOnly"], enabled);
+            assert_eq!(list["items"][0]["assetId"], asset);
             let detail = invoke("asset-read", json!({"assetId":asset,"attachment":"head"}))?;
-            assert_eq!(detail["localOnly"] == true, enabled);
+            let snapshot = (list, detail);
+            if let Some(previous) = &configured {
+                assert_eq!(&snapshot, previous);
+            } else {
+                configured = Some(snapshot);
+            }
+            let status = synchronization::mode::progress(&host.root.inner.lock().unwrap())?;
+            assert_eq!(status["attachmentLimit"], if enabled { limit } else { 0 });
         }
         Ok(())
     })

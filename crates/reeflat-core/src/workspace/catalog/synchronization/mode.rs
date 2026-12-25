@@ -87,7 +87,7 @@ pub(in crate::workspace::catalog) fn progress(s: &Stores) -> Result<Value> {
         "SELECT coalesce(sum(latest_seq-visible_seq),0) FROM sync_cursor",
     )?;
     Ok(
-        json!({"protocol":2,"received":received,"pendingMaterialization":pending,"materialized":received-pending,"conflicts":r["conflicts"],"validationFailed":0,"pendingSend":number(&r,"pending")+number(&r,"unknown"),"pendingReceive":incoming,"owners":[]}),
+        json!({"protocol":2,"attachmentLimit":if s.publication_configured {crate::workspace::sync::MAX_OBJECT} else {0},"received":received,"pendingMaterialization":pending,"materialized":received-pending,"conflicts":r["conflicts"],"validationFailed":0,"pendingSend":number(&r,"pending")+number(&r,"unknown"),"pendingReceive":incoming,"owners":[]}),
     )
 }
 fn put(db: &Connection, scope: &str, key: &str, v: &Value) -> Result<()> {

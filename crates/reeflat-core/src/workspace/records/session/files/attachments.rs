@@ -10,12 +10,6 @@ fn asset_type(module: &str) -> Option<&'static str> {
     }
 }
 impl Control {
-    fn attachment_status(&self, stores: &Stores, mut result: Value) -> Value {
-        if stores.publication_configured && self.size > sync::MAX_OBJECT as u64 {
-            result["localOnly"] = json!(true);
-        }
-        result
-    }
     pub(super) fn is_attachment(&self) -> bool {
         if asset_type(&self.module_key).is_none() || !valid_digest(&self.content_hash) {
             return false;
@@ -134,7 +128,7 @@ impl Session<'_> {
             "head" => {}
             _ => return Err(ARG),
         }
-        Ok(c.attachment_status(s, result))
+        Ok(result)
     }
     pub(super) fn publish_attachment(&self, s: &Stores, v: &Value) -> Result<Value> {
         let kind = asset_type(&self.module).ok_or(DENY)?;
@@ -220,6 +214,6 @@ impl Session<'_> {
         }
         self.check(true)?;
         tx.commit()?;
-        Ok(c.attachment_status(s, c.committed()))
+        Ok(c.committed())
     }
 }
