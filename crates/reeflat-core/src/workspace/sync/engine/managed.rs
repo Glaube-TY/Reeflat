@@ -5,24 +5,30 @@ fn relative(owner: &str, object: &str) -> Result<String> {
     Ok(format!("{owner}/.reeflat/versions/{object}"))
 }
 fn row_change<'a>(
-    db: impl Into<Option<&'a Connection>>,
+    projection: impl Into<Option<(&'a Connection, &'a str)>>,
     kind: &str,
     key: &str,
     row: Value,
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    capture(db.into(), ("platform", kind, key), row, clock, blobs)
+    capture(
+        projection.into(),
+        ("platform", kind, key),
+        row,
+        clock,
+        blobs,
+    )
 }
 fn capture(
-    db: Option<&Connection>,
+    projection: Option<(&Connection, &str)>,
     (domain, kind, key): (&str, &str, &str),
     row: Value,
     clock: (Sequence, u16),
     blobs: Vec<Blob>,
 ) -> Result<Change> {
-    let current = match db {
-        Some(db) => visible_entity(db, domain, kind, key)?,
+    let current = match projection {
+        Some((db, epoch)) => visible_entity(db, epoch, domain, kind, key)?,
         None => json!({"revision":"0"}),
     };
     let revision: Sequence = serde_json::from_value(current["revision"].clone())?;
@@ -59,6 +65,78 @@ fn capture(
 }
 fn retired_version(db: &Connection, version: &str) -> Result<bool> {
     Ok(is_id(version) && db.prepare("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND entity_type_key='managed-file-version' AND purged_at IS NOT NULL")?.exists([version])?)
+}
+fn baseline_workbench_row(
+    db: &Connection,
+    request: &str,
+    kind: &str,
+    id: &str,
+    boundary: i64,
+) -> Result<Value> {
+    let prior=db.query_row("SELECT prior_json FROM local_commit_edits WHERE commit_seq>? AND entity_kind=? AND entity_id=? ORDER BY edit_seq LIMIT 1",params![boundary,kind,id],|r|r.get::<_,Option<String>>(0)).optional()?;
+    let Some(prior) = prior else {
+        return Stores::workbench_rows(db, request, &[(kind, id.to_owned())], None)?
+            .into_iter()
+            .next()
+            .ok_or(BAD);
+    };
+    let raw: Value = serde_json::from_str(&prior.ok_or(CONFLICT)?)?;
+    let row = match kind {
+        "workspace" => {
+            let position=db.query_row("SELECT json_object('key',m.position,'logicalSeq',m.logical_seq,'writerGen',m.writer_gen,'opId',m.op_id,'leftId',m.left_id,'rightId',m.right_id,'listGeneration',m.list_generation) FROM workspace_moves m WHERE m.workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?2 AND e.entity_kind='workspace-move' AND e.entity_id=m.op_id) ORDER BY m.logical_seq DESC,m.writer_gen DESC,m.op_id DESC LIMIT 1",params![id,boundary],|r|r.get::<_,String>(0)).optional()?.map(|raw|serde_json::from_str::<Value>(&raw)).transpose()?.unwrap_or(json!({"key":raw["position"],"logicalSeq":0,"opId":id,"writerGen":id}));
+            json!({"name":raw["name"],"created":raw["created_at"],"updated":raw["updated_at"],"removed":raw["deleted_at"],"placement":position})
+        }
+        "workspace-panel" => {
+            json!({"workspaceId":raw["workspace_id"],"moduleKey":raw["module_key"],"viewKey":raw["view_key"],"created":raw["created_at"],"updated":raw["updated_at"],"removed":raw["deleted_at"]})
+        }
+        "user-preferences" => {
+            json!({"revision":raw["revision"],"globalThemeKey":raw["global_theme_key"],"workspaceSidebarVisible":raw["workspace_sidebar_visible"],"panelHeadersVisible":raw["panel_headers_visible"],"created":raw["created_at"],"updated":raw["updated_at"]})
+        }
+        _ => return Err(INVALID),
+    };
+    Ok(json!({"kind":kind,"entityId":id,"row":row}))
+}
+
+struct BaselineRecord {
+    owner: String,
+    kind: String,
+    entity: String,
+    prior: Option<Value>,
+}
+
+fn baseline_record(db: &Connection, boundary: i64) -> Result<Option<BaselineRecord>> {
+    let mut stmt=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id,r.deleted FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE NOT EXISTS(SELECT 1 FROM sync_entity_clock e WHERE e.domain=c.plugin_key AND e.type=c.type_key AND e.entity_id=r.entity_id) ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id")?;
+    let mut candidates = stmt.query([])?;
+    while let Some(row) = candidates.next()? {
+        let owner: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let entity: String = row.get(2)?;
+        let deleted: bool = row.get(3)?;
+        let prior=db.query_row("SELECT e.prior_json FROM local_commit_edits e JOIN local_commits c USING(commit_seq) WHERE e.commit_seq>?1 AND e.entity_kind='record-values' AND e.entity_id=?2 AND c.owner_domain_key=?3 ORDER BY e.edit_seq LIMIT 1",params![boundary,entity,owner],|r|r.get::<_,Option<String>>(0)).optional()?;
+        match prior {
+            None if !deleted => {
+                return Ok(Some(BaselineRecord {
+                    owner,
+                    kind,
+                    entity,
+                    prior: None,
+                }));
+            }
+            Some(Some(raw)) => {
+                let value: Value = serde_json::from_str(&raw)?;
+                if value["deletedAt"].is_null() {
+                    return Ok(Some(BaselineRecord {
+                        owner,
+                        kind,
+                        entity,
+                        prior: Some(value),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 impl Root {
     pub(in crate::workspace) fn preflight_workbench_baseline(&self) -> Result<bool> {
@@ -144,6 +222,8 @@ impl Root {
                 && s.publication()?.is_some(),
             CONFLICT,
         )?;
+        let boundary = s.history_boundary(epoch)?;
+        s.set_baseline_active(epoch, true)?;
         let latest = if binding["role"] == "hub" {
             None
         } else {
@@ -168,51 +248,71 @@ impl Root {
             return Ok(true);
         }
         let tx = db.unchecked_transaction()?;
-        let mut changed = Vec::new();
-        for (kind, sql) in [
-            ("workspace", "SELECT workspace_id FROM workspaces"),
-            ("workspace-panel", "SELECT panel_id FROM workspace_panels"),
+        for (kind, table, column) in [
+            ("workspace", "workspaces", "workspace_id"),
+            ("workspace-panel", "workspace_panels", "panel_id"),
             (
                 "user-preferences",
-                "SELECT preference_id FROM platform_user_preferences",
+                "platform_user_preferences",
+                "preference_id",
             ),
         ] {
-            let mut rows=tx.prepare(&format!("{sql} EXCEPT SELECT entity_id FROM sync_entity_clock WHERE domain='platform' AND type=? ORDER BY 1 LIMIT 32"))?;
-            for key in rows.query_map([kind], |row| row.get::<_, String>(0))? {
-                changed.push((kind, key?));
-            }
+            let query = format!(
+                "SELECT t.{column} FROM {table} t WHERE NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?1 AND e.entity_kind=?2 AND e.entity_id=t.{column} AND e.prior_json IS NULL) EXCEPT SELECT entity_id FROM sync_entity_clock WHERE domain='platform' AND type=?2 ORDER BY 1 LIMIT 32"
+            );
+            let mut rows = tx.prepare(&query)?;
+            let keys = rows
+                .query_map(params![boundary, kind], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(rows);
-            if !changed.is_empty() {
-                s.queue_workbench(&id()?, &changed, None)?;
+            if !keys.is_empty() {
+                let request = id()?;
+                let snapshots = keys
+                    .iter()
+                    .map(|key| baseline_workbench_row(&tx, &request, kind, key, boundary))
+                    .collect::<Result<Vec<_>>>()?;
+                let changes = Stores::workbench_changes_from_rows(&tx, Some(epoch), snapshots)?;
+                let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
+                if !changes.is_empty() {
+                    s.signed_batch(epoch, &generation, &request, changes, None)?;
+                }
                 tx.commit()?;
                 return Ok(true);
             }
         }
-        let request:Option<String>=tx.query_row("SELECT request_id FROM managed_file_versions v WHERE NOT EXISTS (SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) ORDER BY file_id,revision LIMIT 1",[],|r|r.get(0)).optional()?;
+        let request:Option<String>=tx.query_row("SELECT request_id FROM managed_file_versions v WHERE NOT EXISTS (SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) AND NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>? AND e.entity_kind='managed-file-version' AND e.entity_id=v.version_id) ORDER BY file_id,revision LIMIT 1",[boundary],|r|r.get(0)).optional()?;
         if let Some(request) = &request {
             let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
             s.signed_batch(
                 epoch,
                 &generation,
                 request,
-                s.version_changes(request, true, false)?,
+                s.version_changes(request, true, Some(epoch))?,
                 None,
             )?;
         }
-        if request.is_none() {
-            let record:Option<(String,String,String)>=tx.query_row("SELECT c.plugin_key,c.type_key,r.entity_id FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE r.deleted=0 AND NOT EXISTS(SELECT 1 FROM sync_entity_clock e WHERE e.domain=c.plugin_key AND e.type=c.type_key AND e.entity_id=r.entity_id) ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            if let Some((owner, kind, entity)) = record {
-                let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
-                let changes = s.record_snapshot(
-                    &owner,
-                    &json!({"entityId":entity,"typeKey":kind,"operation":"create"}),
-                )?;
-                s.signed_batch(epoch, &generation, &id()?, changes, None)?;
-                tx.commit()?;
-                return Ok(true);
-            }
+        if request.is_none()
+            && let Some(BaselineRecord {
+                owner,
+                kind,
+                entity,
+                prior,
+            }) = baseline_record(&tx, boundary)?
+        {
+            let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
+            let command = json!({"entityId":entity,"typeKey":kind,"operation":"create"});
+            let changes = match prior {
+                Some(row) => s.record_changes(Some(epoch), &owner, &command, row)?,
+                None => s.record_snapshot(Some(epoch), &owner, &command)?,
+            };
+            s.signed_batch(epoch, &generation, &id()?, changes, None)?;
+            tx.commit()?;
+            return Ok(true);
         }
         tx.commit()?;
+        if request.is_none() {
+            s.set_baseline_active(epoch, false)?;
+        }
         Ok(request.is_some())
     }
     pub(crate) fn mobile_baseline(&self, epoch: &str) -> Result<Option<String>> {
@@ -235,19 +335,41 @@ impl Root {
             return Ok(serde_json::from_slice(&raw)?);
         }
         s.check_sync_write(epoch)?;
-        let changes = s.file_changes(request)?;
+        let origin = s.g.clone();
+        let base = s.path.clone();
         drop(s);
-        self.enqueue(epoch, generation, request, changes)
+        let mut material = {
+            let db = database::read_state(&base, &origin)?;
+            let read = db.unchecked_transaction()?;
+            database::verify_generation(&read, 1, &origin)?;
+            VersionMaterial::read(&read, request, false)?
+        };
+        material.stage(&base)?;
+        self.queue_prepared(epoch, generation, request, None, move |s| {
+            require(s.g == origin, CONFLICT)?;
+            require(s.db[1].prepare("SELECT 1 FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id AND f.revision=v.revision WHERE v.request_id=? AND v.version_id=? AND v.object_id=? AND v.request_digest=?")?.exists(params![request,text(&material.version,"versionId"),text(&material.object,"objectId"),text(&material.version,"requestDigest")])?, CONFLICT)?;
+            material.changes(&s.db[1], Some(epoch))
+        })
     }
 }
 impl Stores {
     pub(in crate::workspace) fn record_changes(
         &self,
+        epoch: Option<&str>,
         owner: &str,
         command: &Value,
         row: Value,
     ) -> Result<Vec<Change>> {
-        let db = &self.db[1];
+        stage_record_asset(&self.path, command, &row)?;
+        Self::record_changes_prepared(&self.db[1], epoch, owner, command, row)
+    }
+    pub(super) fn record_changes_prepared(
+        db: &Connection,
+        epoch: Option<&str>,
+        owner: &str,
+        command: &Value,
+        row: Value,
+    ) -> Result<Vec<Change>> {
         let entity = text(command, "entityId");
         let kind = text(command, "typeKey");
         let clock = (Sequence(elapsed().as_millis() as i64), 0);
@@ -263,20 +385,12 @@ impl Stores {
                 sha256: manifest.sha256,
                 bytes: Sequence(manifest.bytes),
             };
-            import_object(
-                &self.path,
-                &blob,
-                open_file(
-                    &self
-                        .path
-                        .join("files/.platform/attachments")
-                        .join(&blob.sha256),
-                )?,
-            )?;
             blobs.push(blob);
         }
         let mut record = capture(
-            (command["operation"] != "create").then_some(db),
+            epoch
+                .filter(|_| command["operation"] != "create")
+                .map(|epoch| (db, epoch)),
             (owner, kind, entity),
             row,
             clock,
@@ -306,29 +420,46 @@ impl Stores {
         }
         Ok(result)
     }
-    pub(in crate::workspace) fn queue_file(&self, request: &str) -> Result<()> {
-        if let Some((epoch, generation)) = self.publication()? {
-            self.signed_batch(
-                &epoch,
-                &generation,
-                request,
-                self.file_changes(request)?,
-                None,
-            )?;
-        }
-        Ok(())
-    }
-    fn file_changes(&self, request: &str) -> Result<Vec<Change>> {
-        self.version_changes(request, false, false)
-    }
     fn version_changes(
         &self,
         request: &str,
         historical: bool,
-        snapshot: bool,
+        epoch: Option<&str>,
     ) -> Result<Vec<Change>> {
-        let s = self;
-        let db = &s.db[1];
+        let mut material = VersionMaterial::read(&self.db[1], request, historical)?;
+        material.stage(&self.path)?;
+        material.changes(&self.db[1], epoch)
+    }
+}
+pub(super) fn stage_record_asset(base: &Path, command: &Value, row: &Value) -> Result<()> {
+    if command["typeKey"] == "reeflat-attachments" {
+        let manifest: reeflat_contract::foundation::Manifest =
+            serde_json::from_value(row["manifest"].clone())?;
+        require(
+            manifest.validate().is_ok() && manifest.attachment_id == text(command, "entityId"),
+            INVALID,
+        )?;
+        let blob = Blob {
+            sha256: manifest.sha256,
+            bytes: Sequence(manifest.bytes),
+        };
+        import_object(
+            base,
+            &blob,
+            open_file(&base.join("files/.platform/attachments").join(&blob.sha256))?,
+        )?;
+    }
+    Ok(())
+}
+pub(super) struct VersionMaterial {
+    file: Value,
+    version: Value,
+    object: Value,
+    blob: Blob,
+    payload: Option<Vec<u8>>,
+}
+impl VersionMaterial {
+    pub(super) fn read(db: &Connection, request: &str, historical: bool) -> Result<Self> {
         let mut stmt=db.prepare("SELECT f.file_id,f.module_key,f.file_extension,f.logical_path,f.created_at,CASE WHEN v.revision=f.revision THEN f.updated_at ELSE v.created_at END,CASE WHEN v.revision=f.revision THEN f.deleted_at WHEN v.content_deleted=1 THEN v.created_at ELSE NULL END,v.revision,v.created_at,v.version_id,v.previous_version_id,v.request_digest,v.expected_state,v.content_deleted,o.object_id,o.content_hash,o.relative_path,o.size,o.mime,o.created_at,o.updated_at,o.deleted_at FROM managed_file_versions v JOIN managed_files f ON f.file_id=v.file_id AND (f.revision=v.revision OR ?2 AND v.revision<f.revision) JOIN file_objects o USING(object_id) WHERE v.request_id=?1")?;
         let mut rows = stmt.query(params![request, historical])?;
         let row = rows.next()?.ok_or(MISSING)?;
@@ -352,62 +483,79 @@ impl Stores {
             sha256: hash.clone(),
             bytes: Sequence(row.get(17)?),
         };
-        let mut source: Box<dyn Read> = if let Some(bytes) = database::payload(db, &object_id)? {
-            require(bytes.len() as i64 == b.bytes.0, INTEGRITY)?;
-            Box::new(std::io::Cursor::new(bytes))
-        } else {
-            let file = open_file(&s.path.join("files").join(&path))?;
-            require(file.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
-            Box::new(file)
-        };
-        let mut file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
-        if owner == "notes"
-            && file_row["fileExtension"] == "md"
-            && !text(&file_row, "path").starts_with("attachments/")
-        {
-            let mut contents = Vec::new();
-            require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
-            std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
-            require(digest(&contents) == hash, INTEGRITY)?;
-            note_revisions(&mut file_row, &contents);
-            source = Box::new(std::io::Cursor::new(contents));
-        }
+        let file_row = json!({"body":b,"fileId":file,"moduleKey":owner,"fileExtension":value(2)?,"path":value(3)?,"createdAt":value(4)?,"updatedAt":value(5)?,"deletedAt":value(6)?,"revision":value(7)?});
         let mut version_row = json!({"fileId":file,"objectId":object_id,"versionId":version,"previousVersionId":value(10)?,"requestDigest":value(11)?,"expectedState":value(12)?,"contentDeleted":value(13)?,"createdAt":value(8)?,"updatedAt":value(8)?,"deletedAt":null,"revision":value(7)?,"requestId":request});
         if historical && retired_version(db, text(&version_row, "previousVersionId"))? {
             version_row["retiredParent"] = json!(true);
         }
         let object_row = json!({"objectId":object_id,"contentHash":hash,"relativePath":path,"size":value(17)?,"mime":value(18)?,"createdAt":value(19)?,"updatedAt":value(20)?,"deletedAt":value(21)?});
+        let payload = database::payload(db, &object_id)?;
+        Ok(Self {
+            file: file_row,
+            version: version_row,
+            object: object_row,
+            blob: b,
+            payload,
+        })
+    }
+    pub(super) fn size(&self) -> i64 {
+        self.blob.bytes.0
+    }
+
+    pub(super) fn stage(&mut self, base: &Path) -> Result<()> {
+        let b = &self.blob;
+        let mut source: Box<dyn Read> = if let Some(bytes) = self.payload.take() {
+            require(bytes.len() as i64 == b.bytes.0, INTEGRITY)?;
+            Box::new(std::io::Cursor::new(bytes))
+        } else {
+            let file = open_file(&base.join("files").join(text(&self.object, "relativePath")))?;
+            require(file.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
+            Box::new(file)
+        };
+        if self.file["moduleKey"] == "notes"
+            && self.file["fileExtension"] == "md"
+            && !text(&self.file, "path").starts_with("attachments/")
+        {
+            let mut contents = Vec::new();
+            require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
+            std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
+            require(digest(&contents) == b.sha256, INTEGRITY)?;
+            note_revisions(&mut self.file, &contents);
+            source = Box::new(std::io::Cursor::new(contents));
+        }
+        import_object(base, b, source)
+    }
+    pub(super) fn changes(self, db: &Connection, epoch: Option<&str>) -> Result<Vec<Change>> {
+        let file = text(&self.file, "fileId").to_owned();
+        let version = text(&self.version, "versionId").to_owned();
+        let object_id = text(&self.object, "objectId").to_owned();
         let stamp = (Sequence(elapsed().as_millis() as i64), 0);
-        let changes = vec![
+        Ok(vec![
             row_change(
-                (!snapshot).then_some(db),
+                epoch.map(|epoch| (db, epoch)),
                 "file-object",
                 &object_id,
-                object_row,
+                self.object,
                 stamp,
-                vec![b.clone()],
+                vec![self.blob],
             )?,
             row_change(
-                (!snapshot).then_some(db),
+                epoch.map(|epoch| (db, epoch)),
                 "managed-file",
                 &file,
-                file_row,
+                self.file,
                 stamp,
                 vec![],
             )?,
             row_change(
-                (!snapshot).then_some(db),
+                epoch.map(|epoch| (db, epoch)),
                 "managed-file-version",
                 &version,
-                version_row,
+                self.version,
                 stamp,
                 vec![],
             )?,
-        ];
-        drop(rows);
-        drop(stmt);
-        import_object(&s.path, &b, source)?;
-        Ok(changes)
+        ])
     }
 }
 fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
@@ -541,12 +689,13 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
         let fingerprint = digest(canonical(&control)?);
         require(v["requestDigest"] == fingerprint, INTEGRITY)?;
         if db
-            .prepare("SELECT 1 FROM managed_file_versions WHERE version_id=? AND request_digest=?")?
+            .prepare("SELECT 1 FROM managed_file_versions WHERE version_id=?1 AND request_digest=?2 UNION ALL SELECT 1 FROM managed_file_branches WHERE version_id=?1 AND request_digest=?2")?
             .exists([version, &fingerprint])?
         {
             continue;
         }
         let starts_history = v["retiredParent"] == true;
+        let mut replaced_branch = false;
         let (rev, prior, fingerprint) = if starts_history {
             let previous = text(&v, "previousVersionId");
             require(
@@ -575,10 +724,10 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
             )
         } else {
             if rev > 1 {
-                reconcile_local_version(db, base, file, rev, &v)?;
+                replaced_branch = preserve_local_branch(db, base, file, rev, &v)?;
             }
             let prior: Option<String> = db
-            .query_row("SELECT v.version_id FROM managed_files f JOIN managed_file_versions v ON f.file_id=v.file_id AND f.revision=v.revision WHERE f.file_id=? AND f.module_key=? AND f.revision=?", params![file, owner, rev - 1], |r| r.get(0))
+            .query_row("SELECT v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id WHERE f.file_id=? AND f.module_key=? AND v.revision=? AND (f.revision=v.revision OR ?4 AND f.revision=v.revision+1)", params![file, owner, rev - 1,replaced_branch], |r| r.get(0))
             .optional()?;
             require(
                 v["previousVersionId"] == json!(prior) && prior.is_some() == (rev > 1),
@@ -613,8 +762,8 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
         )?;
         require(
             db.execute(
-                "INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND revision=excluded.revision-1 AND file_extension=excluded.file_extension",
-                params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name],
+                "INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND (revision=excluded.revision-1 OR ?9 AND revision=excluded.revision) AND file_extension=excluded.file_extension",
+                params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name,replaced_branch],
             )? == 1,
             CONFLICT,
         )?;
@@ -649,20 +798,20 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
     }
     Ok(())
 }
-fn reconcile_local_version(
+fn preserve_local_branch(
     db: &Connection,
     base: &Path,
     file: &str,
     revision: i64,
     incoming: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     let local = db.query_row(
         "SELECT v.version_id,v.object_id,v.previous_version_id,o.content_hash,o.size,q.body FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) JOIN sync_outbox q ON q.request_id=v.request_id JOIN sync_pending p ON p.local_order=q.local_order AND p.epoch=q.epoch WHERE f.file_id=? AND f.revision=? AND p.entity_key='platform:managed-file/'||f.file_id AND q.status='terminal' AND q.server_seq IS NOT NULL",
         params![file, revision],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, Blob { sha256: r.get(3)?, bytes: Sequence(r.get(4)?) }, r.get::<_, Vec<u8>>(5)?)),
     ).optional()?;
     let Some((version, object, parent, blob, encoded)) = local else {
-        return Ok(());
+        return Ok(false);
     };
     let queued: Batch = serde_json::from_slice(&encoded)?;
     require(
@@ -679,17 +828,32 @@ fn reconcile_local_version(
         CONFLICT,
     )?;
     verify_object(base, &blob)?;
-    db.execute(
-        "DELETE FROM managed_file_versions WHERE version_id=?",
-        [&version],
+    let actual = if let Some(bytes) = database::payload(db, &object)? {
+        (bytes.len() as u64, digest(&bytes))
+    } else {
+        let relative: String = db.query_row(
+            "SELECT relative_path FROM file_objects WHERE object_id=?",
+            [&object],
+            |r| r.get(0),
+        )?;
+        require(relative.split('/').all(leaf), UNSAFE)?;
+        recovery::hash_file(&base.join("files").join(relative))?
+    };
+    require(
+        actual == (blob.bytes.0 as u64, blob.sha256.clone()),
+        INTEGRITY,
     )?;
-    db.execute("DELETE FROM file_objects WHERE object_id=?", [&object])?;
-    require(db.execute("UPDATE entity_ownerships SET purged_at=? WHERE entity_id IN (?,?) AND purged_at IS NULL",params![now(),version,object])?==2,INTEGRITY)?;
-    db.execute(
-        "UPDATE managed_files SET revision=revision-1 WHERE file_id=?",
-        [file],
+    let successor = text(incoming, "versionId");
+    require(is_id(successor) && successor != version, INTEGRITY)?;
+    require(db.execute("INSERT INTO managed_file_branches SELECT v.*,? FROM managed_file_versions v WHERE version_id=?",params![successor,version])?==1,INTEGRITY)?;
+    require(
+        db.execute(
+            "DELETE FROM managed_file_versions WHERE version_id=?",
+            [&version],
+        )? == 1,
+        INTEGRITY,
     )?;
-    Ok(())
+    Ok(true)
 }
 pub(in crate::workspace::sync) fn branch_summary(entity: &Value) -> Result<Value> {
     let id = text(entity, "entityId");
@@ -1056,7 +1220,7 @@ impl Root {
         let current = read_entity(db, "platform", "managed-file", file)?;
         let stamp = (Sequence(elapsed().as_millis() as i64), 0);
         let mut change = row_change(
-            db,
+            (db, epoch),
             "managed-file",
             file,
             json!({}),
@@ -1090,7 +1254,7 @@ impl Root {
             let reference = json!({"objectId":object,"contentHash":blob.sha256,"relativePath":relative(&owner,&object)?,"size":blob.bytes.0,"mime":mime,"createdAt":time,"updatedAt":time,"deletedAt":null});
             changes[0].fields.extend(
                 row_change(
-                    db,
+                    (db, epoch),
                     "managed-file",
                     file,
                     json!({"revision":rev+1,"updatedAt":time,"deletedAt":null}),
@@ -1100,7 +1264,7 @@ impl Root {
                 .fields,
             );
             changes.push(row_change(
-                db,
+                (db, epoch),
                 "file-object",
                 &object,
                 reference,
@@ -1108,7 +1272,7 @@ impl Root {
                 vec![blob],
             )?);
             changes.push(row_change(
-                db,
+                (db, epoch),
                 "managed-file-version",
                 &version,
                 row,
@@ -1122,40 +1286,29 @@ impl Root {
 }
 
 impl Stores {
-    pub(in crate::workspace) fn queue_workbench(
-        &self,
-        request: &str,
-        changed: &[(&str, String)],
-        input: Option<&Value>,
-    ) -> Result<()> {
-        let Some((epoch, generation)) = self.publication()? else {
-            return Ok(());
-        };
-        let changes = self.workbench_changes(request, changed, input, false)?;
-        if !changes.is_empty() {
-            self.signed_batch(&epoch, &generation, request, changes, None)?;
-        }
-        Ok(())
-    }
     fn workbench_changes(
         &self,
         request: &str,
         changed: &[(&str, String)],
         input: Option<&Value>,
-        snapshot: bool,
+        epoch: Option<&str>,
     ) -> Result<Vec<Change>> {
-        let db = &self.db[1];
-        let mut changes = Vec::new();
+        Self::workbench_changes_from_rows(
+            &self.db[1],
+            epoch,
+            Self::workbench_rows(&self.db[1], request, changed, input)?,
+        )
+    }
+    pub(in crate::workspace) fn workbench_rows(
+        db: &Connection,
+        request: &str,
+        changed: &[(&str, String)],
+        input: Option<&Value>,
+    ) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
         for (kind, key) in changed {
             if *kind == "panel-clear" {
-                changes.push(row_change(
-                    db,
-                    kind,
-                    request,
-                    serde_json::from_str(key)?,
-                    (Sequence(elapsed().as_millis() as i64), 0),
-                    vec![],
-                )?);
+                rows.push(json!({"kind":kind,"entityId":request,"row":serde_json::from_str::<Value>(key)?}));
                 continue;
             }
             let query = match *kind {
@@ -1180,25 +1333,37 @@ impl Stores {
                     row["name"] = input["name"].clone();
                 }
             }
+            let observed = input
+                .filter(|v| *kind == "workspace" && v["action"] == "rename")
+                .map(|v| v["observedName"].clone())
+                .unwrap_or(Value::Null);
+            rows.push(json!({"kind":kind,"entityId":key,"row":row,"observedName":observed}));
+        }
+        Ok(rows)
+    }
+    pub(super) fn workbench_changes_from_rows(
+        db: &Connection,
+        epoch: Option<&str>,
+        rows: Vec<Value>,
+    ) -> Result<Vec<Change>> {
+        let mut changes = Vec::new();
+        for row in rows {
             let mut change = row_change(
-                (!snapshot).then_some(db),
-                kind,
-                key,
-                row,
+                epoch.map(|epoch| (db, epoch)),
+                text(&row, "kind"),
+                text(&row, "entityId"),
+                row["row"].clone(),
                 (Sequence(elapsed().as_millis() as i64), 0),
                 vec![],
             )?;
-            if *kind == "workspace"
-                && let Some(input) = input
-                && input["action"] == "rename"
-                && input["observedName"].is_string()
-            {
-                change.patch = Some(json!({"observedName":input["observedName"]}));
+            if row["observedName"].is_string() {
+                change.patch = Some(json!({"observedName":row["observedName"]}));
             }
-            if change
-                .fields
-                .keys()
-                .any(|name| !derived(&change, name) || name == "placement")
+            if change.kind == "panel-clear"
+                || change
+                    .fields
+                    .keys()
+                    .any(|name| !derived(&change, name) || name == "placement")
             {
                 changes.push(change)
             }
@@ -1225,7 +1390,7 @@ impl Stores {
             let mut stmt = db.prepare(sql)?;
             for key in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 let request = id()?;
-                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None, true)?;
+                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None, None)?;
                 for change in &mut changes {
                     if let Some(placement) = change.fields.get_mut("placement")
                         && placement.value["logicalSeq"] != 0
@@ -1243,7 +1408,7 @@ impl Stores {
         let mut files=db.prepare("SELECT v.request_id FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE f.module_key<>'platform' ORDER BY file_id,v.revision")?;
         for request in files.query_map([], |r| r.get::<_, String>(0))? {
             let request = request?;
-            let changes = self.version_changes(&request, true, true)?;
+            let changes = self.version_changes(&request, true, None)?;
             batches.push((request, changes));
         }
         let mut records=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE r.deleted=0 ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id")?;
@@ -1251,7 +1416,7 @@ impl Stores {
         while let Some(row) = rows.next()? {
             let owner: String = row.get(0)?;
             let command = json!({"operation":"create","typeKey":row.get::<_,String>(1)?,"entityId":row.get::<_,String>(2)?});
-            batches.push((id()?, self.record_snapshot(&owner, &command)?));
+            batches.push((id()?, self.record_snapshot(None, &owner, &command)?));
         }
         require(!batches.is_empty(), CONFLICT)?;
         Ok(batches)

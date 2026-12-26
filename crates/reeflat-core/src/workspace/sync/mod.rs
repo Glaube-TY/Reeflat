@@ -77,19 +77,35 @@ impl Root {
         s.sync_key()
     }
 }
-impl Stores {
-    pub(super) fn sync_key(&self) -> Result<SigningKey> {
-        let s = self;
-        let (public,kind,sealed):(Vec<u8>,String,Vec<u8>)=s.db[0].query_row("SELECT signing_public_key,signing_protector,signing_secret FROM local_device_identity WHERE singleton_key='local'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        require(kind == s.secrets.kind(), DENY)?;
-        let scope = format!(
-            "sync-signing:{}:{}:{}",
-            s.g.core_id, s.g.space_id, s.g.device_id
-        );
-        let mut seed = s.secrets.unprotect(&scope, &sealed)?;
+pub(super) struct SigningMaterial {
+    public: Vec<u8>,
+    protector: String,
+    sealed: Vec<u8>,
+}
+impl SigningMaterial {
+    pub(super) fn read(db: &Connection) -> Result<Self> {
+        let (public,protector,sealed)=db.query_row("SELECT signing_public_key,signing_protector,signing_secret FROM local_device_identity WHERE singleton_key='local'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok(Self {
+            public,
+            protector,
+            sealed,
+        })
+    }
+    pub(super) fn open(self, g: &Generation, secrets: &dyn SecretProtector) -> Result<SigningKey> {
+        require(self.protector == secrets.kind(), DENY)?;
+        let scope = format!("sync-signing:{}:{}:{}", g.core_id, g.space_id, g.device_id);
+        let mut seed = secrets.unprotect(&scope, &self.sealed)?;
         let key = SigningKey::from_bytes(seed.as_slice().try_into().map_err(|_| BAD)?);
         seed.fill(0);
-        require(key.verifying_key().to_bytes().as_slice() == public, DENY)?;
+        require(
+            key.verifying_key().to_bytes().as_slice() == self.public,
+            DENY,
+        )?;
         Ok(key)
+    }
+}
+impl Stores {
+    pub(super) fn sync_key(&self) -> Result<SigningKey> {
+        SigningMaterial::read(&self.db[0])?.open(&self.g, self.secrets.as_ref())
     }
 }

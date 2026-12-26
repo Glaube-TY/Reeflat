@@ -290,7 +290,14 @@ impl Session<'_> {
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
         let (write, request) = arguments(operation, input)?;
         self.check(write)?;
+        #[cfg(test)]
+        let wait = std::time::Instant::now();
         let mut stores = self.root.inner.lock().unwrap();
+        #[cfg(test)]
+        let _held = {
+            crate::workspace::tests::save_timing::record(0, wait.elapsed());
+            crate::workspace::tests::save_timing::Held(std::time::Instant::now())
+        };
         stores.check()?;
         let result = if operation.starts_with("data.") {
             self.records(&stores, operation, &request)

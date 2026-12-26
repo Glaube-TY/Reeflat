@@ -12,7 +12,7 @@ import {translate} from "./language";
 import {panelOpenFailure} from "./feedback-copy";
 import {resizePoints,resizeSpring} from "./resize-motion";
 import {geometry,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
-import {sessionProjection,allocate,dragSession,fallbackLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
+import {sessionProjection,allocate,dragSession,panelInitialLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
 
 interface Panel extends Member {box:Signal<PanelLayout>;state:string;plugin?:Plugin;view?:Declaration;surface?:Surface}
 type Layouts=Record<string,PanelLayout>;
@@ -145,7 +145,7 @@ export function Board(props:BoardProps){
     else{surfaces.push(mounted);surface=mounted;}
    }catch(reason){if(active)feedback.show(panelOpenFailure(props.locale,view.title[props.locale],reason),{tone:"error"});}
   }
-  return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(snapshot.layout??fallbackLayout(index))};
+  return {...member,plugin,view,surface,state:snapshot.layoutState,box:signal(panelInitialLayout(index,snapshot.layout,view))};
  }
  async function attach(member:Member,index:number,slot:Signal<Panel|undefined>){
   const id=key(member);

@@ -14,6 +14,26 @@ pub(super) struct Member {
     #[serde(default)]
     platform: String,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct WriteApproval<'a> {
+    pub remote: &'a dyn Fn() -> Result<()>,
+    pub order: Option<&'a Mutex<()>>,
+    pub current: &'a dyn Fn() -> Result<()>,
+}
+impl<'a> WriteApproval<'a> {
+    pub(in crate::workspace::sync) fn direct(remote: &'a dyn Fn() -> Result<()>) -> Self {
+        Self {
+            remote,
+            order: None,
+            current: &|| Ok(()),
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecisionSource {
+    Peer,
+    LocalQueue,
+}
 pub struct SyncHub {
     pub(super) root: Arc<Root>,
     pub(super) epoch: String,
@@ -323,13 +343,16 @@ impl SyncHub {
         require(binding["epoch"] == *epoch && binding["role"] == "hub", DENY)?;
         let generation = s.administrator(epoch)?;
         if s.db[1]
-            .prepare("SELECT 1 FROM hub_sync_log WHERE published=0")?
-            .exists([])?
+            .prepare(
+                "SELECT 1 FROM sync_cursor WHERE space_id=? AND epoch=? AND visible_seq<latest_seq",
+            )?
+            .exists([&s.g.space_id, epoch])?
         {
             flush_state(&s.g.directory(&s.path))?;
             let tx = s.db[1].unchecked_transaction()?;
-            publish_log(&tx, epoch)?;
+            let complete = publish_log(&tx, &s.g.space_id, epoch)?;
             tx.commit()?;
+            require(complete, PENDING)?;
         }
         let d = s.mutate_decision(epoch, "hub", |d, counts| s.seal(d, counts, ""))?;
         require(d["stage"] == "active", PENDING)?;
@@ -360,25 +383,68 @@ impl SyncHub {
         self.metrics.lock().unwrap().clone()
     }
     pub fn push(&self, token: &str, frames: &[&[u8]], ms: i64) -> Result<Vec<Value>> {
-        self.push_checked(token, frames, ms, &|| Ok(()))
+        self.push_checked(token, frames, ms, WriteApproval::direct(&|| Ok(())))
     }
     pub(in crate::workspace::sync) fn push_checked(
         &self,
         token: &str,
         frames: &[&[u8]],
         ms: i64,
-        confirm: &dyn Fn() -> Result<()>,
+        approval: WriteApproval<'_>,
+    ) -> Result<Vec<Value>> {
+        self.decide(token, frames, ms, approval, DecisionSource::Peer)
+    }
+    pub(crate) fn consume_local(
+        &self,
+        token: &str,
+        authorize: &dyn Fn() -> Result<()>,
+        ms: i64,
+    ) -> Result<usize> {
+        authorize()?;
+        let page = self.root.pending_batches(&self.epoch)?;
+        if page.is_empty() {
+            return Ok(0);
+        }
+        let candidates: Vec<&[u8]> = page.iter().map(Vec::as_slice).collect();
+        let approval = WriteApproval {
+            remote: authorize,
+            order: None,
+            current: authorize,
+        };
+        Ok(self
+            .decide(token, &candidates, ms, approval, DecisionSource::LocalQueue)?
+            .len())
+    }
+    fn decide(
+        &self,
+        token: &str,
+        frames: &[&[u8]],
+        ms: i64,
+        approval: WriteApproval<'_>,
+        source: DecisionSource,
     ) -> Result<Vec<Value>> {
         require(
             (1..=64).contains(&frames.len())
                 && frames.iter().map(|f| f.len() + 4).sum::<usize>() < ENVELOPE,
             LIMIT,
         )?;
-        let mut controls = self.writer.lock().unwrap();
-        let grant = self.grant(token, ms)?;
+        let arrival = Instant::now();
+        let request_time =
+            || ms.saturating_add(i64::try_from(arrival.elapsed().as_millis()).unwrap_or(i64::MAX));
+        let grant = self.grant(token, request_time())?;
         let device = text(&grant, "deviceId");
         let s = self.root.inner.lock().unwrap();
         let base = s.path.clone();
+        let origin = s.g.clone();
+        let authority = s.sync_binding()?;
+        if source == DecisionSource::LocalQueue {
+            require(
+                authority["role"] == "hub"
+                    && authority["epoch"] == self.epoch
+                    && origin.device_id == device,
+                DENY,
+            )?;
+        }
         let key = public(
             &member(&s.db[0], &self.epoch, device)?
                 .ok_or(DENY)?
@@ -429,23 +495,45 @@ impl SyncHub {
         let mut remaining = batches.as_slice();
         while let Some((file, _, _)) = remaining.first() {
             let start = Instant::now();
-            let control = &mut controls[usize::from(*file)];
             let tree = format!("op/notes/tree/{}", digest("null"));
             let cold = remaining[0].1.units.iter().all(|u| {
                 u.rule == "notes" && u.transaction.dependencies.iter().any(|d| d.key == tree)
             });
             let mut take = remaining
                 .iter()
-                .take(control.size(*file, cold))
+                .take(self.writer.lock().unwrap()[usize::from(*file)].size(*file, cold))
                 .take_while(|(f, _, _)| f == file)
                 .count();
-            self.grant(token, ms)?;
-            let s = self.root.inner.lock().unwrap();
+            let mut attempts = 0;
+            let (_publication, mut controls, s, approved) = loop {
+                attempts += 1;
+                let consumed = self.root.drain_history(&self.epoch)?;
+                (approval.remote)()?;
+                let approved = Instant::now();
+                let publication = approval.order.map(|order| order.lock().unwrap());
+                (approval.current)()?;
+                let controls = self.writer.lock().unwrap();
+                self.grant(token, request_time())?;
+                let s = self.root.inner.lock().unwrap();
+                s.check()?;
+                require(s.g == origin && s.sync_binding()? == authority, CONFLICT)?;
+                require(
+                    device == s.g.device_id || !s.baseline_has_local_edits(&self.epoch)?,
+                    PENDING,
+                )?;
+                if approved.elapsed() <= Duration::from_millis(100)
+                    && Root::history_drained(&s, consumed).is_ok()
+                {
+                    break (publication, controls, s, approved);
+                }
+                require(attempts < 3, PENDING)?;
+            };
             let lock_start = Instant::now();
-            s.check()?;
             let active = member(&s.db[0], &self.epoch, device)?.ok_or(DENY)?;
             require(
-                !active.revoked && active.generation == grant["generation"],
+                !active.revoked
+                    && active.generation == grant["generation"]
+                    && public(&active.public_key)? == key,
                 REVOKED,
             )?;
             let g = s.g.clone();
@@ -456,8 +544,15 @@ impl SyncHub {
             let mut changes = Vec::new();
             for (index, (_, batch, hash)) in remaining[..take].iter().enumerate() {
                 tx.execute_batch("SAVEPOINT sync_item")?;
+                if source == DecisionSource::LocalQueue {
+                    require(tx.prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=? AND body_sha256=? AND status IN ('queued','sent')")?.exists(params![self.epoch,batch.request_id,hash])?, CONFLICT)?;
+                }
                 let receipt = match commit(&s, &path, &g.space_id, device, batch, hash) {
                     Ok((value, committed)) => {
+                        if source == DecisionSource::LocalQueue {
+                            let seq: Sequence = serde_json::from_value(value["serverSeq"].clone())?;
+                            require(tx.execute("UPDATE sync_outbox SET status='terminal',server_seq=? WHERE epoch=? AND request_id=? AND body_sha256=? AND (server_seq IS NULL OR server_seq=?)",params![seq.0,self.epoch,batch.request_id,hash,seq.0])? == 1, CONFLICT)?;
+                        }
                         tx.execute_batch("RELEASE sync_item")?;
                         changes.extend(committed);
                         value
@@ -485,7 +580,17 @@ impl SyncHub {
                     break;
                 }
             }
-            confirm()?;
+            (approval.current)()?;
+            require(
+                approval.order.is_none() || approved.elapsed() <= Duration::from_millis(100),
+                PENDING,
+            )?;
+            require(
+                grant["expires"]
+                    .as_i64()
+                    .is_some_and(|expires| expires > request_time()),
+                AUTH,
+            )?;
             tx.commit()?;
             let held = lock_start.elapsed();
             drop(s);
@@ -497,14 +602,15 @@ impl SyncHub {
             s.check()?;
             require(g == s.g, CONFLICT)?;
             let tx = s.db[1].transaction()?;
-            publish_log(&tx, &self.epoch)?;
+            let complete = publish_log(&tx, &g.space_id, &self.epoch)?;
             tx.commit()?;
+            require(complete, PENDING)?;
             s.changed();
             drop(s);
             self.root.committed(&changes);
             let longest = held.max(publish.elapsed());
             let total = start.elapsed();
-            let next = control.observe(longest.max(total), take);
+            let next = controls[usize::from(*file)].observe(longest.max(total), take);
             let mut metrics = self.metrics.lock().unwrap();
             if metrics.len() >= 256 {
                 metrics.remove(0);
@@ -596,12 +702,92 @@ fn flush_state(directory: &Path) -> Result<()> {
     OpenOptions::new().write(true).open(path)?.sync_all()?;
     Ok(())
 }
-fn publish_log(tx: &Connection, epoch: &str) -> Result<()> {
-    tx.execute("UPDATE hub_sync_log SET published=1 WHERE published=0", [])?;
-    tx.execute(
-        "UPDATE sync_cursor SET visible_seq=latest_seq WHERE epoch=?",
-        [epoch],
+fn publish_log(tx: &Connection, space: &str, epoch: &str) -> Result<bool> {
+    let (visible, latest): (i64, i64) = tx.query_row(
+        "SELECT visible_seq,latest_seq FROM sync_cursor WHERE space_id=? AND epoch=?",
+        [space, epoch],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let mut end = visible;
+    {
+        let mut query = tx.prepare(
+            "SELECT server_seq FROM hub_sync_log WHERE server_seq>? AND server_seq<=? ORDER BY server_seq",
+        )?;
+        let mut rows = query.query(params![visible, latest])?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            if end.checked_add(1) != Some(seq) {
+                break;
+            }
+            end = seq;
+        }
+    }
+    if end != visible {
+        tx.execute("UPDATE hub_sync_log SET published=1 WHERE published=0 AND server_seq>? AND server_seq<=?", params![visible,end])?;
+        require(tx.execute("UPDATE sync_cursor SET visible_seq=? WHERE space_id=? AND epoch=? AND visible_seq=?", params![end,space,epoch,visible])? == 1, CONFLICT)?;
+    }
+    Ok(end == latest)
+}
+#[cfg(test)]
+#[test]
+fn recovery_publishes_only_contiguous_durable_decisions() -> Result<()> {
+    let (_space, _proof, root) = crate::workspace::tests::create()?;
+    let path: std::path::PathBuf;
+    {
+        let s = root.inner.lock().unwrap();
+        let db = &s.db[1];
+        path = std::path::PathBuf::from(db.path().ok_or(BAD)?);
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO sync_cursor(space_id,epoch,latest_seq) VALUES('test','first',3)",
+            [],
+        )?;
+        for (seq, id) in [(1, "op-a"), (2, "op-b"), (3, "op-c")] {
+            tx.execute(
+                "INSERT INTO hub_sync_receipts VALUES('writer',?,'digest',X'7B7D',?)",
+                params![id, seq],
+            )?;
+            if seq != 2 {
+                tx.execute(
+                    "INSERT INTO hub_sync_log VALUES(?,'writer',?,X'7B7D',0,1)",
+                    params![seq, id],
+                )?;
+            }
+        }
+        tx.commit()?;
+    }
+    drop(root);
+    let mut reopened = Connection::open(&path)?;
+    let tx = reopened.transaction()?;
+    assert!(!publish_log(&tx, "test", "first")?);
+    tx.commit()?;
+    assert_eq!(cursor(&reopened, "test", "first")?.0, 1);
+    assert_eq!(
+        reopened.query_row(
+            "SELECT count(*) FROM hub_sync_log WHERE published=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    let tx = reopened.transaction()?;
+    tx.execute(
+        "INSERT INTO hub_sync_log VALUES(2,'writer','op-b',X'7B7D',0,1)",
+        [],
+    )?;
+    assert!(publish_log(&tx, "test", "first")?);
+    tx.commit()?;
+    drop(reopened);
+    let reopened = Connection::open(path)?;
+    assert_eq!(cursor(&reopened, "test", "first")?.0, 3);
+    assert_eq!(
+        reopened.query_row(
+            "SELECT count(*) FROM hub_sync_log WHERE published=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        3
+    );
     Ok(())
 }
 fn commit(
@@ -749,7 +935,7 @@ impl SyncHub {
             authorization,
             body,
             if transport_allowed {
-                Some(&|| Ok(()))
+                Some(WriteApproval::direct(&|| Ok(())))
             } else {
                 None
             },
@@ -762,7 +948,7 @@ impl SyncHub {
         target: &str,
         authorization: &str,
         body: &[u8],
-        confirm: Option<&dyn Fn() -> Result<()>>,
+        confirm: Option<WriteApproval<'_>>,
         ms: i64,
     ) -> Response {
         self.route(method, target, authorization, body, confirm, ms)
@@ -793,7 +979,7 @@ impl SyncHub {
         target: &str,
         authorization: &str,
         body: &[u8],
-        confirm: Option<&dyn Fn() -> Result<()>>,
+        confirm: Option<WriteApproval<'_>>,
         ms: i64,
     ) -> Result<Response> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));

@@ -423,6 +423,12 @@ fn idle_and_writes(kinds: &[&str]) -> Result<()> {
             requests,
             usize::from(matches!(kind, "ineligible" | "local"))
         );
+        {
+            let stores = root.inner.lock().unwrap();
+            assert!(!present(
+                &stores.g.directory(&stores.path).join("sync.sqlite")
+            )?);
+        }
         println!(
             "{kind} writes=200 elapsed_ms={} account={} sql={} sync={}",
             started.elapsed().as_millis(),
@@ -970,9 +976,22 @@ fn sync_directory_and_modes() -> Result<()> {
             json!({"key":name,"state":previous["state"],"value":true,"requestId":id().unwrap()}),
         )
         .unwrap();
-        assert_eq!(read("sync.relay.mode-review")["pending"], 1);
+        let progress = read("sync.relay.mode-review");
+        assert_eq!(progress["pending"], 1);
+        assert_eq!(progress["unprepared"], 1);
+        {
+            let stores = h.root.inner.lock().unwrap();
+            let frozen: i64 = stores.db[1].query_row(
+                "SELECT count(*) FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent')",
+                [string(&progress, "epoch")],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(frozen, 0);
+        }
         read("sync.relay.check");
-        assert_eq!(read("sync.relay.mode-review")["pending"], 0);
+        let progress = read("sync.relay.mode-review");
+        assert_eq!(progress["pending"], 0);
+        assert_eq!(progress["unprepared"], 0);
         assert_eq!(read("sync.relay.mode-review")["unknown"], 0);
     };
     send_setting("first-relay");
@@ -1380,5 +1399,50 @@ fn proof_reservation_and_renewal_fences() -> Result<()> {
     assert!(h.sync_access().is_err());
     assert!(s.replies.lock().unwrap().is_empty());
     h.close();
+    Ok(())
+}
+
+#[test]
+fn online_handover_does_not_select_an_unreachable_candidate() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let own = host
+        .accounts
+        .client
+        .as_ref()
+        .ok_or(BAD)?
+        .vault
+        .installation
+        .clone();
+    let epoch = id()?;
+    let target = B64.encode([29; 32]);
+    let server_key = digest("candidate-test-pin");
+    let generation = id()?;
+    let current =
+        json!({"accountId":SPACE,"epoch":epoch,"role":"hub","serverKey":digest("source-test-pin")});
+    host.save("sync-v1-binding", None, &current)?;
+    host.store_key(&sync::SyncKey::derive("fixture-route", None)?, SPACE, "")?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let active = json!({"hubId":own,"epoch":epoch,"generation":generation,"term":1,"phase":"active","leaseUntil":reeflat_contract::now_ms()+30000});
+    service.ok("hub/selection", json!({"active":active,"selection":active}));
+    service.ok("hub/devices", json!({"devices":[{
+        "id":target,"platform":"windows","displayName":"Candidate","lastSeenAt":date(now()),"online":true,
+        "location":{"format":"2","capability":"hub","epoch":epoch,"identity":digest(encode(&(epoch.as_str(),server_key.as_str()))?),"serverKey":server_key,"address":format!("https://127.0.0.1:{port}"),"remoteAddress":""}
+    }]}));
+    let before = service.calls.load(Ordering::Relaxed);
+    let result = host.handover(
+        &Context::default(),
+        &json!({"action":"switch","generation":generation,"target":target,"offline":false}),
+    );
+    assert_eq!(result, Err(Error("peer_unreachable")));
+    assert_eq!(service.calls.load(Ordering::Relaxed) - before, 2);
+    assert!(service.replies.lock().unwrap().is_empty());
+    assert_eq!(host.setting("sync-v1-binding")?, Some(current));
+    host.close();
     Ok(())
 }

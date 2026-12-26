@@ -35,8 +35,8 @@ export function sharedDraft(source: string) {
   let focused = false;
   let canRedo = false;
   function settle() {
-    if (focused || composing || pending === undefined) return;
-    if ((canRedo || local !== base) && local !== pending) return;
+    if (pending === undefined) return;
+    if (local !== pending && (focused || composing || canRedo || local !== base)) return;
     const replacement = local === pending ? undefined : pending;
     base = local = pending;
     pending = undefined;

@@ -1,5 +1,5 @@
 use super::*;
-use database::{rows, verify};
+use database::{rows, verify_known as verify};
 const MAX: u64 = 512 << 20;
 const HEADER: &[u8] = b"reeflat-workspace\0";
 pub(super) fn state_admission(
@@ -354,6 +354,12 @@ fn query_domains_match_typed_declarations() -> Result<()> {
 
 pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()> {
     validate_domains(db)?;
+    let branches = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_file_branches'")?
+        .exists([])?;
+    if branches {
+        require(!db.prepare("SELECT 1 FROM managed_file_branches b LEFT JOIN entity_ownerships v ON v.entity_id=b.version_id LEFT JOIN entity_ownerships o ON o.entity_id=b.object_id WHERE v.entity_type_key IS NOT 'managed-file-version' OR v.purged_at IS NOT NULL OR o.entity_type_key IS NOT 'file-object' OR o.purged_at IS NOT NULL OR EXISTS(SELECT 1 FROM managed_file_versions WHERE version_id=b.version_id) OR NOT EXISTS(SELECT 1 FROM managed_file_versions WHERE file_id=b.file_id AND revision=b.revision-1 AND version_id=b.previous_version_id UNION ALL SELECT 1 FROM managed_file_branches WHERE file_id=b.file_id AND revision=b.revision-1 AND version_id=b.previous_version_id) OR NOT EXISTS(SELECT 1 FROM managed_file_versions WHERE file_id=b.file_id AND revision=b.revision AND version_id=b.replaced_by_version_id UNION ALL SELECT 1 FROM managed_file_branches WHERE file_id=b.file_id AND revision=b.revision AND version_id=b.replaced_by_version_id)")?.exists([])?,BAD)?;
+    }
     for query in [
         "SELECT 1 FROM managed_files f WHERE f.revision<1 OR NOT EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision=f.revision AND v.created_at=f.updated_at AND f.deleted_at IS CASE WHEN v.content_deleted THEN v.created_at ELSE NULL END) OR EXISTS(SELECT 1 FROM managed_file_versions v WHERE v.file_id=f.file_id AND v.revision>f.revision)",
         "SELECT 1 FROM managed_file_versions v LEFT JOIN managed_file_versions p ON v.previous_version_id=p.version_id WHERE (v.revision=1 AND v.previous_version_id IS NOT NULL) OR (v.revision>1 AND ((p.version_id IS NULL AND NOT EXISTS(SELECT 1 FROM entity_ownerships WHERE entity_id=v.previous_version_id AND entity_type_key='managed-file-version' AND purged_at IS NOT NULL)) OR (p.version_id IS NOT NULL AND (p.file_id!=v.file_id OR p.revision!=v.revision-1 OR p.created_at>v.created_at))))",
@@ -414,7 +420,8 @@ pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()
                 .ok_or(BAD)?;
             let object = control.get("ObjectID").and_then(Value::as_str).ok_or(BAD)?;
             require(control.get("RequestID") == Some(&row["request_id"]), BAD)?;
-            if !db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=?1 AND file_id=?2 AND version_id=?3 AND object_id=?4 UNION ALL SELECT 1 FROM entity_ownerships v JOIN entity_ownerships o ON o.entity_id=?4 WHERE v.entity_id=?3 AND v.entity_type_key='managed-file-version' AND o.entity_type_key='file-object' AND v.purged_at IS NOT NULL AND o.purged_at IS NOT NULL AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)")?.exists(params![request,file,version,object])? {
+            let archived=branches && db.prepare("SELECT 1 FROM managed_file_branches WHERE request_id=? AND file_id=? AND version_id=? AND object_id=?")?.exists(params![request,file,version,object])?;
+            if !archived && !db.prepare("SELECT 1 FROM managed_file_versions WHERE request_id=?1 AND file_id=?2 AND version_id=?3 AND object_id=?4 UNION ALL SELECT 1 FROM entity_ownerships v JOIN entity_ownerships o ON o.entity_id=?4 WHERE v.entity_id=?3 AND v.entity_type_key='managed-file-version' AND o.entity_type_key='file-object' AND v.purged_at IS NOT NULL AND o.purged_at IS NOT NULL AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)")?.exists(params![request,file,version,object])? {
                 let sha = control.get("ContentHash").and_then(Value::as_str).ok_or(BAD)?;
                 let size = control.get("Size").and_then(Value::as_u64).ok_or(BAD)?;
                 require(valid_digest(sha) && db.prepare(
@@ -592,18 +599,35 @@ struct Clean {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snapshot_pending: bool,
 }
-fn scope(path: &Path) -> String {
+fn scope_with_state(path: &Path, state_schema: &str) -> String {
     format!(
         "reeflat-workspace-clean-admission:1:{}:{}",
         digest(path.to_string_lossy().as_bytes()),
-        digest(concat!(
-            env!("CARGO_PKG_VERSION"),
-            include_str!("core.sql"),
-            include_str!("state.sql"),
-            include_str!("index.sql"),
-            include_str!("runtime.sql")
-        ))
+        digest(
+            [
+                env!("CARGO_PKG_VERSION"),
+                include_str!("core.sql"),
+                state_schema,
+                include_str!("index.sql"),
+                include_str!("runtime.sql")
+            ]
+            .concat()
+        )
     )
+}
+
+fn scope(path: &Path) -> String {
+    scope_with_state(path, include_str!("state.sql"))
+}
+
+fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Result<Clean> {
+    let raw = secrets.unprotect(&scope(path), sealed).or_else(|_| {
+        secrets.unprotect(
+            &scope_with_state(path, database::previous_state_sql()),
+            sealed,
+        )
+    })?;
+    wire::decode(&raw).map_err(|_| GROUP)
 }
 fn clean(path: &Path, g: &Generation, raw: &[u8]) -> Result<Clean> {
     let mut proof = Clean {
@@ -652,8 +676,7 @@ pub(super) fn snapshot_pending(path: &Path, g: &Generation, secrets: &dyn Secret
     let check = || -> Result<bool> {
         let encoded = read(&path.join(CLEAN), 4096 + HEADER.len() as u64)?;
         let sealed = encoded.strip_prefix(HEADER).ok_or(GROUP)?;
-        let proof: Clean =
-            wire::decode(&secrets.unprotect(&scope(path), sealed)?).map_err(|_| GROUP)?;
+        let proof = clean_proof(path, secrets, sealed)?;
         let actual = clean(path, g, &read(&path.join("reeflat.json"), 4096)?)?;
         Ok(proof.snapshot_pending
             || proof.space_id != g.space_id
@@ -690,8 +713,7 @@ pub(super) fn recover_manifest(
     }
     let encoded = read(&path.join(CLEAN), 4096 + HEADER.len() as u64).map_err(|_| GROUP)?;
     let sealed = encoded.strip_prefix(HEADER).ok_or(GROUP)?;
-    let proof: Clean = wire::decode(&secrets.unprotect(&scope(path), sealed).map_err(|_| GROUP)?)
-        .map_err(|_| GROUP)?;
+    let proof = clean_proof(path, secrets, sealed).map_err(|_| GROUP)?;
     let raw = STANDARD.decode(&proof.original).map_err(|_| GROUP)?;
     let g = Generation::decode(&raw, secrets)?;
     layout(path, &g)?;

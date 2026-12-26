@@ -16,11 +16,14 @@ const SQL: [&str; 4] = [
 ];
 const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
-    "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0",
+    "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df",
     "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512",
     "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d",
 ];
-pub(super) const STATE: &str = "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
+pub(super) const STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
+pub(super) const PREVIOUS_STATE: &str =
+    "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
+const HISTORY_START: &str = "CREATE TABLE local_commits (";
 pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
     use rusqlite::types::ValueRef;
     let mut stmt = db.prepare(query)?;
@@ -279,28 +282,119 @@ fn install_mobile(
     )?;
     Ok(())
 }
+pub(super) fn read_state(base: &Path, g: &Generation) -> Result<Connection> {
+    read_role(base, g, 1)
+}
+
+pub(super) fn read_role(base: &Path, g: &Generation, role: usize) -> Result<Connection> {
+    let path = g.directory(base).join(format!("{}.sqlite", ROLES[role]));
+    open_file(&path)?;
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA query_only=ON;PRAGMA busy_timeout=250;")?;
+    Ok(db)
+}
+pub(super) fn verify_generation(db: &Connection, i: usize, g: &Generation) -> Result<()> {
+    let ok:bool=db.query_row("SELECT count(*)=1 AND count(*) FILTER(WHERE role=? AND space_id=? AND device_id=? AND generation=? AND store_group_id=? AND core_id=? AND state_id=? AND committed=1)=1 FROM store_generation",params![ROLES[i],g.space_id,g.device_id,g.generation,g.store_group_id,g.core_id,g.state_id],|r|r.get(0))?;
+    require(ok, GROUP)
+}
+pub(super) fn previous_state_sql() -> &'static str {
+    let boundary = SQL[1].find(HISTORY_START).expect("local history schema");
+    &SQL[1][..boundary]
+}
+
 pub(super) fn verify(db: &Connection, i: usize, g: &Generation) -> Result<()> {
+    verify_schema(db, i, g, false)
+}
+
+pub(super) fn verify_known(db: &Connection, i: usize, g: &Generation) -> Result<()> {
+    verify_schema(db, i, g, true)
+}
+
+fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let fingerprint = digest(canonical(&shape(db)?)?);
+    let state = if previous && i == 1 && fingerprint == PREVIOUS_STATE {
+        PREVIOUS_STATE
+    } else {
+        STATE
+    };
     require(
-        version == 1 && digest(canonical(&shape(db)?)?) == HASHES[i],
+        version == 1 && fingerprint == if i == 1 { state } else { HASHES[i] },
         BAD,
     )?;
+    let index_state = if previous
+        && i == 2
+        && db
+            .prepare("SELECT 1 FROM index_metadata WHERE source_shape_fingerprint=?")?
+            .exists([PREVIOUS_STATE])?
+    {
+        PREVIOUS_STATE
+    } else {
+        STATE
+    };
     require(
         db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok"
             && rows(db, "PRAGMA foreign_key_check")?.is_empty(),
         BAD,
     )?;
-    let ok:bool=db.query_row("SELECT count(*)=1 AND count(*) FILTER(WHERE role=? AND space_id=? AND device_id=? AND generation=? AND store_group_id=? AND core_id=? AND state_id=? AND committed=1)=1 FROM store_generation",params![ROLES[i],g.space_id,g.device_id,g.generation,g.store_group_id,g.core_id,g.state_id],|r|r.get(0))?;
-    require(ok, GROUP)?;
+    verify_generation(db, i, g)?;
     let valid:bool=match i{
  0=>db.query_row("SELECT count(*)=1 AND database_id=? AND metadata_key='core' AND (SELECT count(*)=1 AND data_space_id=? AND device_id=? AND singleton_key='local' AND created_at BETWEEN 0 AND 253402300799 AND ((signing_public_key IS NULL AND signing_protector IS NULL AND signing_secret IS NULL) OR (typeof(signing_public_key)='blob' AND length(signing_public_key)=32 AND signing_protector IN ('windows-dpapi','aes256-gcm','android-keystore') AND typeof(signing_secret)='blob' AND length(signing_secret) BETWEEN 60 AND 16384)) FROM local_device_identity) FROM core_metadata",params![g.core_id,g.space_id,g.device_id],|r|r.get(0))?,
- 1=>db.query_row("SELECT count(*)=1 AND database_id=? AND metadata_key='state' AND shared_state_schema_version=1 AND (SELECT count(*)=1 AND singleton_key='shared-state' AND schema_shape_fingerprint=? AND module_descriptions_json='{}' FROM shared_state_schema_identity) FROM state_metadata",params![g.state_id,STATE],|r|r.get(0))?,
- 2=>db.query_row("SELECT count(*)=1 AND metadata_key='index' AND source_state_database_id=? AND source_shape_fingerprint=? AND index_schema_version=1 AND status='bound' FROM index_metadata",params![g.state_id,STATE],|r|r.get(0))?,
+ 1=>db.query_row("SELECT count(*)=1 AND database_id=? AND metadata_key='state' AND shared_state_schema_version=1 AND (SELECT count(*)=1 AND singleton_key='shared-state' AND schema_shape_fingerprint=? AND module_descriptions_json='{}' FROM shared_state_schema_identity) FROM state_metadata",params![g.state_id,state],|r|r.get(0))?,
+ 2=>db.query_row("SELECT count(*)=1 AND metadata_key='index' AND source_state_database_id=? AND source_shape_fingerprint=? AND index_schema_version=1 AND status='bound' FROM index_metadata",params![g.state_id,index_state],|r|r.get(0))?,
  _=>db.query_row("SELECT count(*)=1 AND metadata_key='runtime' AND source_state_database_id=? AND runtime_schema_version=1 AND status='ready' FROM runtime_metadata",[&g.state_id],|r|r.get(0))?
  };
     require(valid, BAD)?;
     if i == 0 {
         preferences::validate_layouts(db, g)?
     }
+    if i == 1 && state == STATE {
+        require(
+            !db.prepare("SELECT 1 FROM local_commits c LEFT JOIN local_command_receipts r ON r.device_id=c.device_id AND r.request_id=c.request_id AND r.owner_domain_key=c.owner_domain_key WHERE c.finished<>1 OR c.device_id<>? OR r.request_id IS NULL OR json_extract(r.result_json,'$.outcome') IS NOT 'confirmed'")?
+                .exists([&g.device_id])?,
+            BAD,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
+    require(!db.prepare("SELECT 1 FROM (SELECT type,entity_id,json_array_length(CAST(conflicts AS TEXT)) FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','user-preferences') EXCEPT SELECT entity_kind,entity_id,conflict_count FROM workbench_merge_status) UNION ALL SELECT 1 FROM (SELECT entity_kind,entity_id,conflict_count FROM workbench_merge_status EXCEPT SELECT type,entity_id,json_array_length(CAST(conflicts AS TEXT)) FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','user-preferences'))")?.exists([])?,BAD)?;
+    Ok(())
+}
+
+pub(super) fn upgrade_history(dir: &Path, g: &Generation) -> Result<()> {
+    let mut state = connect(dir, 1, false)?;
+    let mut index = connect(dir, 2, false)?;
+    verify_known(&state, 1, g)?;
+    verify_known(&index, 2, g)?;
+    if digest(canonical(&shape(&state)?)?) == PREVIOUS_STATE {
+        let tx = state.transaction()?;
+        verify_known(&tx, 1, g)?;
+        let boundary = previous_state_sql().len();
+        tx.execute_batch(&SQL[1][boundary..])?;
+        tx.execute("INSERT INTO workbench_merge_status SELECT type,entity_id,json_array_length(CAST(conflicts AS TEXT)) FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','user-preferences')",[])?;
+        verify_merge_projection(&tx)?;
+        require(tx.execute("UPDATE shared_state_schema_identity SET schema_shape_fingerprint=? WHERE schema_shape_fingerprint=?", [STATE,PREVIOUS_STATE])? == 1, BAD)?;
+        verify(&tx, 1, g)?;
+        tx.commit()?;
+    }
+    if index
+        .prepare("SELECT 1 FROM index_metadata WHERE source_shape_fingerprint=?")?
+        .exists([PREVIOUS_STATE])?
+    {
+        let tx = index.transaction()?;
+        require(tx.execute("UPDATE index_metadata SET source_shape_fingerprint=? WHERE source_shape_fingerprint=?", [STATE, PREVIOUS_STATE])? == 1, BAD)?;
+        tx.execute("UPDATE domain_search_metadata SET source_shape_fingerprint=? WHERE source_state_database_id=? AND source_shape_fingerprint=?", params![STATE,g.state_id,PREVIOUS_STATE])?;
+        verify(&tx, 2, g)?;
+        tx.commit()?;
+    }
+    verify(&state, 1, g)?;
+    verify(&index, 2, g)?;
     Ok(())
 }

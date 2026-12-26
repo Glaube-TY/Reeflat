@@ -13,9 +13,11 @@ use std::{
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-fn private_address() -> Option<Ipv4Addr> {
+fn private_address(peer: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    socket
+        .connect((peer.unwrap_or(Ipv4Addr::new(192, 0, 2, 1)), 9))
+        .ok()?;
     match socket.local_addr().ok()?.ip() {
         std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip),
         _ => None,
@@ -31,7 +33,12 @@ fn network(host: &Host) -> Value {
         .take()
 }
 fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: Ipv4Addr) -> bool {
-    if private_address() != Some(address) || network(host) != *config {
+    let peer = if host.replication_mounted() {
+        host.hub_route_peer()
+    } else {
+        None
+    };
+    if private_address(peer) != Some(address) || network(host) != *config {
         return false;
     }
     if !host.replication_mounted() {
@@ -71,7 +78,8 @@ pub(super) async fn serve(
         if !remote && hub.is_none() && !host.hub_candidate() {
             continue;
         }
-        let Some(address) = private_address() else {
+        let peer = if mounted { host.hub_route_peer() } else { None };
+        let Some(address) = private_address(peer) else {
             status.set("remote", json!({"error":"network_unavailable"}));
             continue;
         };

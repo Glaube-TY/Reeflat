@@ -86,11 +86,12 @@ function EditorDocument(props:SharedEditorProps) {
       return {text:source().slice(from,to),from,to};
     }
     const span=activeSpan();return span?{text:span.source,from:span.from,to:span.to}:{text:source(),from:0,to:source().length};};
-  effect(()=>{
-    const incoming=props.source;
-    const next=draft.receive(incoming);
-    if(next!==undefined&&next!==source()){if(props.embedded)editing.set(next.trim()?undefined:{from:0,tail:0});source.set(next);}
-  });
+  function acceptSource(next:string|undefined){
+    if(next===undefined)return;
+    if(props.embedded)editing.set(next.trim()?undefined:{from:0,tail:0});
+    source.set(next);
+  }
+  effect(()=>acceptSource(draft.receive(props.source)));
   effect(()=>{
     const visible=visibleSource();
     currentSpan={from:visible.from,to:visible.to};
@@ -179,8 +180,8 @@ function EditorDocument(props:SharedEditorProps) {
        props.onFiles(files.map(item=>new File([new Uint8Array(item.data)],item.name,{type:item.mime})),!files.length&&!!uris.length,!!tooLarge.length);
       }}
       onChange={capture} onSelectionChange={syncSelection} onScroll={event=>synchronize("source",()=>movedSource(event.offset.y))} onFocus={()=>draft.focus(true)}
-      onBlur={()=>{const next=draft.focus(false);if(next!==undefined)source.set(next);}}
-      onCompositionChange={event=>{composition.set(event.composing);props.onCompositionChange?.(event.composing);if(!event.composing)capture();const next=draft.composition(event.composing);if(next!==undefined)source.set(next);}}/>;
+      onBlur={()=>acceptSource(draft.focus(false))}
+      onCompositionChange={event=>{composition.set(event.composing);props.onCompositionChange?.(event.composing);if(!event.composing)capture();acceptSource(draft.composition(event.composing));}}/>;
   }
   function preview(value:string,base=0){
     const snapshot=source();

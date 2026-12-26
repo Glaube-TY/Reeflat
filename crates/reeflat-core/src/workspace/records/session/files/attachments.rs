@@ -180,6 +180,13 @@ impl Session<'_> {
         }
         let db = &s.db[1];
         let tx = db.unchecked_transaction()?;
+        local_history::begin(
+            &tx,
+            &s.g.device_id,
+            &c.request,
+            &self.module,
+            &json!({"files":[description.value(),c.value()]}),
+        )?;
         for entry in [&description, &c] {
             require(!tx.prepare_cached("SELECT 1 FROM managed_files WHERE module_key=? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?.exists(params![self.module,entry.relative_path])?,CONFLICT)?;
         }
@@ -208,11 +215,8 @@ impl Session<'_> {
             let fingerprint = database::fingerprint(&self.installation, &self.module, &control)?;
             self.record_version(s, entry, None, &control, &fingerprint, contents)?;
         }
-        if c.size <= sync::MAX_OBJECT as u64 {
-            s.queue_file(&description.request)?;
-            s.queue_file(&c.request)?;
-        }
         self.check(true)?;
+        local_history::finish(&tx)?;
         tx.commit()?;
         Ok(c.committed())
     }

@@ -245,6 +245,101 @@ fn signed_local_echo_skips_business_writes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn slow_confirmation_does_not_delay_local_commits() -> Result<()> {
+    struct LocalWriter;
+    impl records::Authority for LocalWriter {
+        fn current(&self) -> bool {
+            true
+        }
+    }
+    let (_directory, _protection, root) = create()?;
+    let root = Arc::new(root);
+    let epoch = id()?;
+    let account = id()?;
+    let at = now() * 1000;
+    let hub = SyncHub::new(
+        root.clone(),
+        epoch.clone(),
+        account.clone(),
+        ISSUER.into(),
+        keys(),
+    )?;
+    let probe = root.signed_probe(
+        &hub.server_key(),
+        Some(&epoch),
+        &ticket(&root, &account, at)?,
+        Some(json!({"platform":1,"content":1})),
+    )?;
+    let welcome = hub.handshake(&probe, false, true, at)?;
+    let lease = text(&welcome, "lease");
+    let batch = encode(&root.enqueue(
+        &epoch,
+        text(&welcome["maintenance"], "memberGeneration"),
+        &id()?,
+        vec![edit(&id()?, "draft", vec![])],
+    )?)?;
+    let release = std::sync::Barrier::new(4);
+    let checking = std::sync::atomic::AtomicBool::new(false);
+    let elapsed = std::thread::scope(|group| -> Result<Vec<[u128; 5]>> {
+        let mut workers = Vec::new();
+        for module in ["notes", "tasks", "journal"] {
+            let root = &root;
+            let release = &release;
+            let checking = &checking;
+            workers.push(group.spawn(move || -> Result<Vec<[u128;5]>> {
+                let plugin = root.record_session(module, &id()?, true, true, &LocalWriter)?;
+                release.wait();
+                let mut samples = Vec::new();
+                for _ in 0..12 {
+                    let entity = id()?;
+                    let request = json!({"entityId":entity,"requestId":id()?,"typeKey":"entries","values":{"title":"saved"}});
+                    let start = std::time::Instant::now();
+                    let (receipt, spans) = crate::workspace::tests::save_timing::measure(|| plugin.execute("data.create", &encode(&request)?))?;
+                    samples.push([start.elapsed().as_micros(),spans[0],spans[1],spans[2],u128::from(checking.load(std::sync::atomic::Ordering::Acquire))]);
+                    let read = plugin.execute("data.get", &encode(&json!({"typeKey":"entries","entityId":entity}))?)?;
+                    assert_eq!(read["entityId"], entity);
+                    assert_eq!(read["title"], "saved");
+                    assert_eq!(receipt["revision"], 1);
+                }
+                assert!(samples.iter().any(|s| s[4] == 1));
+                Ok(samples)
+            }));
+        }
+        let denied = || {
+            checking.store(true, std::sync::atomic::Ordering::Release);
+            release.wait();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            checking.store(false, std::sync::atomic::Ordering::Release);
+            Err(Error("device_revoked"))
+        };
+        let refused = hub.push_checked(lease, &[&batch], at, WriteApproval::direct(&denied));
+        assert_eq!(refused, Err(Error("device_revoked")));
+        let mut latencies = Vec::new();
+        for worker in workers {
+            latencies.extend(worker.join().unwrap()?);
+        }
+        Ok(latencies)
+    })?;
+    assert_eq!(elapsed.len(), 36);
+    let mut metrics = json!({});
+    for (n, label) in ["saveUs", "rootWaitUs", "rootHeldUs", "transactionUs"]
+        .iter()
+        .enumerate()
+    {
+        let mut samples = elapsed.iter().map(|s| s[n]).collect::<Vec<_>>();
+        samples.sort_unstable();
+        assert!(samples[35] < 2_000_000);
+        metrics[*label] = json!({"p50":samples[17],"p95":samples[34],"max":samples[35]});
+    }
+    assert!(elapsed.iter().all(|s| s[2] >= s[3] && s[3] > 0));
+    println!(
+        "{}",
+        json!({"metrics":metrics,"samples":elapsed,"during":elapsed.iter().filter(|s|s[4]==1).count(),"verifiedSaves":36,"visibleSqliteBusy":0,"revoked":true})
+    );
+    assert_eq!(hub.pull(lease, Sequence(0), 16, at)?["latestSeq"], "0");
+    Ok(())
+}
+#[test]
 fn three_devices() -> Result<()> {
     let (dir, proof, root) = create()?;
     let a = Arc::new(root);
@@ -360,7 +455,12 @@ fn three_devices() -> Result<()> {
     let other = text(&second, "lease");
     let before = hub.pull(lease, Sequence(0), 16, at)?;
     assert_eq!(
-        hub.push_checked(lease, &[&left], at, &|| Err(Error("device_revoked"))),
+        hub.push_checked(
+            lease,
+            &[&left],
+            at,
+            WriteApproval::direct(&|| Err(Error("device_revoked")))
+        ),
         Err(Error("device_revoked"))
     );
     assert_eq!(hub.pull(lease, Sequence(0), 16, at)?, before);
@@ -403,6 +503,21 @@ fn three_devices() -> Result<()> {
             .is_err()
     );
     assert_eq!(b.watermark(&epoch)?.2, 0);
+    let held_cache = {
+        let s = b.inner.lock().unwrap();
+        assert!(s.db[1].prepare("SELECT 1 FROM sync_cursor WHERE epoch=? AND pending_entry IS NOT NULL AND held_entries IS NULL")?.exists([&epoch])?);
+        s.g.directory(&s.path).join("sync.sqlite")
+    };
+    fs::remove_file(&held_cache)?;
+    assert!(
+        b.replay_held(&epoch, &authors, &BTreeSet::from(["content".into()]))?
+            .is_empty()
+    );
+    assert_eq!(b.watermark(&epoch)?.2, 0);
+    assert!(
+        b.receive_page(&epoch, &page, &authors, &BTreeSet::new())
+            .is_err()
+    );
     assert_eq!(
         b.replay_held(&epoch, &authors, &BTreeSet::from(["content".into()]))?
             .len(),
@@ -1264,6 +1379,16 @@ fn managed_roundtrip() -> Result<()> {
     {
         let replica = b.inner.lock().unwrap();
         recovery::closure(&replica.path, &replica.db[1], &replica.g)?;
+        let branch=replica.db[1].query_row("SELECT b.version_id,b.object_id,b.previous_version_id,b.replaced_by_version_id,o.content_hash,o.size,o.relative_path FROM managed_file_branches b JOIN file_objects o USING(object_id) WHERE b.request_id=?",[&right.request_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,u64>(5)?,row.get::<_,String>(6)?)))?;
+        assert_ne!(branch.0, branch.3);
+        assert_eq!(branch.4, remote.sha256);
+        let actual = if let Some(payload) = database::payload(&replica.db[1], &branch.1)? {
+            (payload.len() as u64, digest(payload))
+        } else {
+            recovery::hash_file(&replica.path.join("files").join(&branch.6))?
+        };
+        assert_eq!(actual, (branch.5, branch.4));
+        assert_eq!(replica.db[1].query_row("SELECT count(*) FROM entity_ownerships WHERE entity_id IN (?,?) AND purged_at IS NULL",params![branch.0,branch.1],|row|row.get::<_,i64>(0))?,2);
     }
     assert_eq!(
         summary["items"][0]["fingerprint"],

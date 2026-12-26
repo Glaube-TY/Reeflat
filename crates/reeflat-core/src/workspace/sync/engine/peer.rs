@@ -642,8 +642,10 @@ impl RelayStream<'_> {
         let Some(batch) = self.next(root, &heads, ms, direct)? else {
             return Ok(vec![]);
         };
+        let consumed = root.drain_history(&self.trust.scope.mode_epoch)?;
         let mut s = root.inner.lock().unwrap();
         s.check()?;
+        Root::history_drained(&s, consumed)?;
         require(s.g == generation, CONFLICT)?;
         let tx = s.db[1].transaction()?;
         require(snapshot(&tx)? == heads, CONFLICT)?;

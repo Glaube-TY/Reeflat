@@ -118,6 +118,12 @@ pub struct HubClient {
     pub remote_address: String,
 }
 impl HubClient {
+    pub(crate) fn reachability(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        let (status, reply) =
+            self.send(&self.address, "/api/sync/reachability", "", Some(packet))?;
+        require(status == 200 && reply.len() <= 4096, DOWN)?;
+        Ok(reply)
+    }
     pub(crate) fn transfer(&self, packet: &[u8]) -> Result<Vec<u8>> {
         let (status, reply) = self.send(&self.address, "/api/sync/transfer", "", Some(packet))?;
         require(status == 200 && reply.len() < 16384, CONFLICT)?;

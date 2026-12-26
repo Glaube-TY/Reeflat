@@ -201,7 +201,11 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         return reject(403);
     }
     let sync = path.starts_with("/api/sync/");
-    if sync && (!cfg.hub_enabled || cfg.hub.is_none() && cfg.host.is_none())
+    let reachability = path == "/api/sync/reachability"
+        && cfg.host.as_ref().is_some_and(|host| {
+            host.replication_mounted() && (host.hub_candidate() || cfg.hub_enabled)
+        });
+    if sync && !reachability && (!cfg.hub_enabled || cfg.hub.is_none() && cfg.host.is_none())
         || !sync && (!cfg.api_enabled || cfg.host.is_none())
     {
         return reject(404);
@@ -539,6 +543,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     };
     let limit = if login {
         2048
+    } else if path == "/api/sync/reachability" {
+        4096
     } else if stream || path == "/api/events" {
         16384
     } else if sync {
@@ -565,7 +571,10 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 if method != "POST"
                     || !matches!(
                         target,
-                        "/api/sync/sealed" | "/api/sync/header" | "/api/sync/transfer"
+                        "/api/sync/sealed"
+                            | "/api/sync/header"
+                            | "/api/sync/transfer"
+                            | "/api/sync/reachability"
                     )
                     || !auth.is_empty()
                 {
@@ -573,6 +582,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 }
                 let Ok(response) = (if target == "/api/sync/header" {
                     host.sealed_header(&raw)
+                } else if target == "/api/sync/reachability" {
+                    host.sealed_reachability(&raw)
                 } else if target == "/api/sync/transfer" {
                     host.receive_space(&raw)
                 } else {

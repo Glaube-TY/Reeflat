@@ -123,7 +123,13 @@ function StartupScreen() {
     await pulse();
   }
   let refresh: ReturnType<typeof setTimeout>;
-  effect(()=>{if(lifecycle()==="active"&&context)void Promise.resolve().then(updates).catch(()=>{});});
+  effect(()=>{
+    if(lifecycle()!=="active"||!session())return;
+    const refreshViews=()=>void updates().catch(()=>{});
+    void Promise.resolve().then(refreshViews);
+    const timer=setInterval(refreshViews,400);
+    cleanup(()=>clearInterval(timer));
+  });
   effect(()=>{if(seed().android)void host.call("surface.appearance",JSON.stringify({color:tokens().canvas,dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
   cleanup(()=>{active=false;if(subscription&&!checking)void command("platform.events.close",{subscriptionId:subscription}).catch(()=>{});appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
@@ -134,7 +140,7 @@ function StartupScreen() {
     return reply.result;
   }
   async function readPending() {
-    void updates().catch(()=>{});
+    if(lifecycle()!=="active")void updates().catch(()=>{});
     try {
       const page = await invoke("list",{feed:"pending",limit:10});
       const pending = page.items as Reminder[];

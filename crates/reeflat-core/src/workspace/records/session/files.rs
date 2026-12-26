@@ -472,8 +472,9 @@ impl Session<'_> {
         write_new(&path, bytes)?;
         projection(runtime, &self.installation, c, "preparing", prior.as_ref())?;
         let tx = db.unchecked_transaction()?;
+        local_history::begin(&tx, &s.g.device_id, &c.request, &self.module, &c.value())?;
         self.record_version(s, c, prior.as_ref(), &control, &fingerprint, None)?;
-        s.queue_file(&c.request)?;
+        local_history::finish(&tx)?;
         tx.commit()?;
         self.checkpoint("committed")?;
         projection(runtime, &self.installation, c, "published", prior.as_ref())?;

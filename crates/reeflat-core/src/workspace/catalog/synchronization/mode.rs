@@ -67,7 +67,11 @@ fn review(s: &Stores) -> Result<Value> {
 }
 fn settled(r: &Value, seal: bool) -> Result<()> {
     require(
-        r["drafts"] == 0 && r["unknown"] == 0 && r["conflicts"] == 0 && (seal || r["pending"] == 0),
+        r["drafts"] == 0
+            && r["unknown"] == 0
+            && r["conflicts"] == 0
+            && r["unprepared"] == 0
+            && (seal || r["pending"] == 0),
         UNSETTLED,
     )
 }
@@ -245,7 +249,15 @@ impl Host {
             )?;
             settled(&review(&s)?, false)?;
         }
+        let boundary = local_history::latest(&s.db[1])?;
+        let history_scope = s.history_scope();
         let db = s.db[0].transaction()?;
+        if matches!(target.as_str(), "hub" | "s3") {
+            db.execute(
+                "INSERT INTO app_settings VALUES(?,?,?,?)",
+                params![history_scope, epoch, boundary.to_string(), now()],
+            )?;
+        }
         let binding = if target == "hub" {
             let pin = match self.hosted_pin.get() {
                 Some(pin) => pin.clone(),

@@ -2,12 +2,13 @@ import {Text,View,signal,cleanup,effect,type ViewRef} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Group,localTime,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
-import {invoke} from "./workbench";
+import {invoke,type Locale} from "./workbench";
 
 export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
 type HubSeat={currentHub?:boolean;online?:boolean};
 type Device=HubSeat&{installationId:string;deviceId:string;label:string;platform:string;current:boolean;lastActiveAt:string};
-type Devices={installations:Device[];workspaceDevices:Device[];sessions:Device[]};
+type AccountSession={installationId:string|null;current:boolean;lastActiveAt:string};
+type Devices={installations:Device[];workspaceDevices:Device[];sessions:AccountSession[]};
 type Challenge={devices:(HubSeat&{id:string;displayName:string;platform:string;lastSeenAt:string})[];pendingDeviceId?:string};
 type History={grants:{entitlementKey:string;endsAt:string;status:string}[];redemptions:{redeemedAt:string;entitlementKey:string}[]};
 type Methods={actions:Record<string,boolean>;identities:{identityId:string;provider:string;label:string;canUnbind:boolean}[]};
@@ -19,6 +20,12 @@ export function installationCode(installationId:string,peers:string[]){
  let length=8;
  while(length<installationId.length&&peers.some(peer=>peer!==installationId&&peer.endsWith(installationId.slice(-length))))length+=4;
  return installationId.slice(-length);
+}
+export function currentSessionDetail(sessions:AccountSession[],installations:Pick<Device,"installationId"|"label"|"platform">[],locale:Locale,signedIn:string){
+ const current=sessions.find(session=>session.current);
+ if(!current)return undefined;
+ const installation=installations.find(device=>device.installationId===current.installationId);
+ return [installation?.label||installation?.platform||signedIn,localTime(current.lastActiveAt,locale)].join(" · ");
 }
 export function Account(props:Page){
  const scope=props.scope;
@@ -237,7 +244,7 @@ export function Account(props:Page){
     {history()?.grants.map(grant=><Row title={t(grant.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={[grant.status,grant.endsAt&&localTime(grant.endsAt,scope.locale())].filter(Boolean).join(" · ")}/>)}
    </Group>
    <Group title={t("account.devices")}>
-    {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform||t("account.unknown")}/></Row>)}
+    {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={(key==="sessions"?currentSessionDetail(devices()?.sessions??[],devices()?.installations??[],scope.locale(),t("account.signedIn")):devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform)||t("account.unknown")}/></Row>)}
     {devices()&&<Row title={t("account.installationCount",devices()!.installations.length)}/>}
     {hubs()?.pending&&<Label text={zh()?"正在核对数据并切换中枢…":"Verifying the new hub…"}/>}
     {devices()?.installations.map(device=>{
@@ -246,7 +253,7 @@ export function Account(props:Page){
     })}
     <Row title={t("account.activeSessions",devices()?.sessions.length??0)}/>
     <Button label={t("sync.signOut")} press={()=>confirm(t("sync.signOut"),account()?.account?.emailLabel??"Reeflat",t("account.signOutConfirm"),"logout")}/>
-    {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):session.installationId} detail={localTime(session.lastActiveAt,scope.locale())}/>)}
+    {devices()?.sessions.map(session=><Row title={session.current?t("account.currentSession"):devices()?.installations.find(device=>device.installationId===session.installationId)?.label||t("account.unknown")} detail={localTime(session.lastActiveAt,scope.locale())}/>)}
     {devices()?.workspaceDevices.map(device=><Row title={device.label||device.platform} detail={[device.platform,localTime(device.lastActiveAt,scope.locale())].filter(Boolean).join(" · ")}>{!device.current&&<Button label={t("account.revokeBinding")} press={()=>confirm(t("account.revokeBinding"),device.label,t("account.revokeBindingConfirm"),"workspace-device.revoke",{deviceId:device.deviceId})}/>}</Row>)}
    </Group>
    {(account()?.redemptionAvailable||!!history()?.redemptions.length)&&<Group title={t("account.redemption")}>

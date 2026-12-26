@@ -336,6 +336,7 @@ impl Host {
             Ok(())
         };
         let tx = state.unchecked_transaction()?;
+        local_history::begin(&tx, &stores.g.device_id, request, "platform", input)?;
         let mut changed = Vec::new();
         let result = if op == "preferences" {
             set_preferences(&tx, input, &mut changed)
@@ -345,9 +346,16 @@ impl Host {
         match &result {
             Ok(value) => {
                 receipt[op] = value.clone();
-                if !changed.is_empty() {
-                    stores.queue_workbench(request, &changed, Some(input))?;
+                for row in Stores::workbench_rows(&tx, request, &changed, Some(input))? {
+                    local_history::append(
+                        &tx,
+                        "workbench-values",
+                        string(&row, "entityId"),
+                        None,
+                        &row,
+                    )?;
                 }
+                local_history::finish(&tx)?;
                 record(&tx, &receipt)?;
                 tx.commit()?;
             }
@@ -414,7 +422,7 @@ impl Host {
                         |r| r.get(0),
                     )?;
                     if observed != name {
-                        require(db.prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='workspace' AND entity_id=? AND json_array_length(CAST(conflicts AS TEXT))=0")?.exists([workspace])?,CONFLICT)?;
+                        require(db.prepare("SELECT 1 FROM workbench_merge_status WHERE entity_kind='workspace' AND entity_id=? AND conflict_count=0")?.exists([workspace])?,CONFLICT)?;
                         changed.push(("workspace", workspace.into()));
                         return Ok(
                             json!({"state":workbench_state(g,db)?,"workspaceId":workspace,"panelId":panel}),
@@ -522,7 +530,7 @@ fn set_preferences(
     v: &Value,
     changed: &mut Vec<(&'static str, String)>,
 ) -> Result<Value> {
-    require(!db.prepare("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='user-preferences' AND length(conflicts)>4")?.exists([])?,CONFLICT)?;
+    require(!db.prepare("SELECT 1 FROM workbench_merge_status WHERE entity_kind='user-preferences' AND conflict_count>0")?.exists([])?,CONFLICT)?;
     let key = string(v, "id");
     let revision = number(v, "revision");
     let theme = string(v, "globalThemeKey");

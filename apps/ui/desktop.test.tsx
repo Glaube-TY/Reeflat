@@ -1,5 +1,5 @@
 import {expect,open,test} from "nsh/test";
-import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
+import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
 import {moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
 import {light,dark} from "./kestrel";
 import {badgeColors} from "./notification-feed";
@@ -38,6 +38,16 @@ test("八向缩放边界、磁吸阈值、等比缩放、平铺与菜单权限�
  expect(tilePanels([{panelId:"p",geometry:panel}],{width:1088,height:766})?.[0].geometry).toEqual({x:0,y:0,width:1,height:1});
  for(const source of ["sidebar","panel","canvas"] as const)expect(menuGroups(source,1)).toEqual({workbench:true,more:true});
  expect(menuGroups("button",1)).toEqual({workbench:false,more:false});
+});
+test("跨端首次打开面板采用声明尺寸而不覆盖已有本机布局",()=>{
+ const view={preferredWidth:.75,preferredHeight:.88};
+ const first=panelInitialLayout(0,null,view);
+ expect(first.width).toBe(.75);
+ expect(first.height).toBe(.88);
+ expect(first.y+first.height<=1).toBe(true);
+ const custom={...initialLayout(2,.42,.24),locked:true};
+ expect(panelInitialLayout(2,custom,view)).toEqual(custom);
+ expect(panelInitialLayout(0,null)).toEqual(initialLayout(0));
 });
 test("组件选择器按游标读取插件，过滤不可用和非桌面组件并限制实例数",async()=>{
  const names={zh:"组件",en:"Component"};

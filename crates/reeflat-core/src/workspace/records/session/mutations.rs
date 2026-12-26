@@ -5,47 +5,57 @@ mod typed;
 impl Stores {
     pub(in crate::workspace) fn record_snapshot(
         &self,
+        epoch: Option<&str>,
         module: &str,
         command: &Value,
     ) -> Result<Vec<sync::Change>> {
         let writes = &self.db[1];
-        let entity = string(command, "entityId");
-        let key = string(command, "typeKey");
-        let row = load_row(writes, &collection(module, key), entity)?.ok_or(MISS)?;
-        let plan = typed::schema(writes, module, key)?;
-        let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
-        let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
-        payload[id_key] = json!(entity);
-        for (uuid, cell) in &row.cells {
-            let name: String = writes.query_row(
-                "SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",
-                [uuid],
-                |r| r.get(0),
-            )?;
-            payload[name] = if plan.is_some() {
-                typed::decode(cell)?
-            } else if cell.value.kind == Kind::Clear {
-                Value::Null
-            } else {
-                serde_json::from_str(&cell.value.scalar)?
-            };
-        }
-        payload["reeflatCollectionSchema"] = json!(match plan {
-            None => "open".to_string(),
-            Some(_) => {
-                let mut stmt=writes.prepare("SELECT declaration FROM record_collections WHERE plugin_key=? ORDER BY type_key")?;
-                let declarations = stmt
-                    .query_map([module], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let types = declarations
-                    .iter()
-                    .map(|raw| serde_json::from_str::<Value>(raw))
-                    .collect::<serde_json::Result<Vec<_>>>()?;
-                canonical(&json!({"format":1,"types":types}))?
-            }
-        });
-        self.record_changes(module, command, payload)
+        let snapshot = record_image(writes, module, command)?.ok_or(MISS)?;
+        self.record_changes(epoch, module, command, snapshot)
     }
+}
+
+fn record_image(writes: &Connection, module: &str, command: &Value) -> Result<Option<Value>> {
+    let entity = string(command, "entityId");
+    let key = string(command, "typeKey");
+    let Some(row) = load_row(writes, &collection(module, key), entity)? else {
+        return Ok(None);
+    };
+    let plan = typed::schema(writes, module, key)?;
+    let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
+    let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
+    payload[id_key] = json!(entity);
+    for (uuid, cell) in &row.cells {
+        let name: String = writes.query_row(
+            "SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",
+            [uuid],
+            |r| r.get(0),
+        )?;
+        payload[name] = if plan.is_some() {
+            typed::decode(cell)?
+        } else if cell.value.kind == Kind::Clear {
+            Value::Null
+        } else {
+            serde_json::from_str(&cell.value.scalar)?
+        };
+    }
+    payload["reeflatCollectionSchema"] = json!(match plan {
+        None => "open".to_string(),
+        Some(_) => {
+            let mut stmt = writes.prepare(
+                "SELECT declaration FROM record_collections WHERE plugin_key=? ORDER BY type_key",
+            )?;
+            let declarations = stmt
+                .query_map([module], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let types = declarations
+                .iter()
+                .map(|raw| serde_json::from_str::<Value>(raw))
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            canonical(&json!({"format":1,"types":types}))?
+        }
+    });
+    Ok(Some(payload))
 }
 fn valid_field(k: &str) -> bool {
     !k.is_empty()
@@ -512,25 +522,30 @@ impl Session<'_> {
  }
         require(runtime.execute("INSERT INTO plugin_data_write_intents SELECT ?,?,?,?,?,?,'unknown',NULL,NULL,NULL WHERE (SELECT count(*)<4096 AND coalesce(sum(body_size),0)+?<=8388608 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_data_write_intents)",params![request,self.installation,self.module,raw.len(),raw.as_bytes(),now(),raw.len(),self.installation,self.module])?==1,LIMIT)?;
         self.checkpoint("intent")?;
+        #[cfg(test)]
+        let write_start = std::time::Instant::now();
         let mut tx = db.unchecked_transaction()?;
         let commands = input["mutations"]
             .as_array()
             .map_or(std::slice::from_ref(&input), Vec::as_slice);
         let mut writes = tx.savepoint()?;
+        local_history::begin(&writes, &s.g.device_id, request, &self.module, &input)?;
         let result = commands
             .iter()
-            .map(|c| self.mutate(&writes, c))
+            .map(|c| {
+                let prior = record_image(&writes, &self.module, c)?;
+                let revision = self.mutate(&writes, c)?;
+                let value = record_image(&writes, &self.module, c)?.ok_or(MISS)?;
+                let mut refs = writes.prepare("SELECT target_type,target_id FROM plugin_record_references WHERE plugin_key=? AND type_key=? AND entity_id=? ORDER BY target_type,target_id")?;
+                let refs = refs.query_map(params![self.module,string(c,"typeKey"),string(c,"entityId")], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                local_history::append(&writes, "record-values", string(c,"entityId"), prior.as_ref(), &json!({"command":c,"value":value,"references":refs}))?;
+                Ok(revision)
+            })
             .collect::<Result<Vec<_>>>();
         let mut proof = json!({"outcome":"confirmed","workspace":null,"preferences":null,"error":null,"revisions":null});
         match result {
             Ok(revs) => {
-                if let Some((epoch, generation)) = s.publication()? {
-                    let mut changes = vec![];
-                    for command in commands {
-                        changes.extend(s.record_snapshot(&self.module, command)?);
-                    }
-                    s.signed_batch(&epoch, &generation, request, changes, None)?;
-                }
+                local_history::finish(&writes)?;
                 writes.commit()?;
                 proof["revisions"] = json!(revs)
             }
@@ -555,6 +570,8 @@ impl Session<'_> {
         )?;
         self.check(true)?;
         tx.commit()?;
+        #[cfg(test)]
+        crate::workspace::tests::save_timing::record(2, write_start.elapsed());
         self.checkpoint("committed")?;
         let batch = input.get("mutations").is_some();
         let revisions = if batch && !proof["revisions"].is_null() {

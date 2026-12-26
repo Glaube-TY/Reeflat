@@ -238,6 +238,7 @@ impl Root {
             gate,
             stop,
             listeners: Mutex::default(),
+            history_consumer: Mutex::default(),
             worker: Some(worker),
         })
     }

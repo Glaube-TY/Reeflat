@@ -268,6 +268,9 @@ export function initialLayout(index:number,width=.42,height=.24):PanelLayout{
  const base=fallbackLayout(index);
  return {...base,width,height,x:Math.min(base.x,1-width),y:Math.min(base.y,1-height)};
 }
+export function panelInitialLayout(index:number,layout:PanelLayout|null,view?:Pick<Declaration,"preferredWidth"|"preferredHeight">):PanelLayout{
+ return layout??initialLayout(index,view?.preferredWidth,view?.preferredHeight);
+}
 export function placedLayout(base:PanelLayout,point:{x:number;y:number}):PanelLayout{
  return {...base,x:Math.min(1-base.width,Math.max(0,point.x)),y:Math.min(1-base.height,Math.max(0,point.y))};
 }

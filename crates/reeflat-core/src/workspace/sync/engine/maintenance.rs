@@ -37,7 +37,7 @@ fn position_hash(db: &Connection, space: &str, epoch: &str, seq: i64) -> Result<
     Ok(hex(&hash.finalize()))
 }
 fn clean(v: &Value) -> bool {
-    v["pending"] == 0 && v["unknown"] == 0 && v["conflicts"] == 0
+    v["pending"] == v["unprepared"] && v["unknown"] == 0 && v["conflicts"] == 0
 }
 fn ready(d: &Value) -> bool {
     d["members"].as_array().is_some_and(|members| {
@@ -81,7 +81,10 @@ impl Stores {
     pub(in crate::workspace) fn sync_counts(&self, epoch: &str) -> Result<Value> {
         let (drafts,unknown):(i64,i64)=self.db[3].query_row("SELECT (SELECT count(*) FROM editor_recovery_drafts)+(SELECT count(*) FROM plugin_dialog_drafts WHERE phase='waiting'),(SELECT count(*) FROM plugin_data_write_intents WHERE outcome='unknown')+(SELECT count(*) FROM plugin_file_write_intents)+(SELECT count(*) FROM plugin_dialog_drafts WHERE phase IN ('submitting','unknown'))+(SELECT count(*) FROM platform_command_intents)",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let (pending,sent,conflicts):(i64,i64,i64)=self.db[1].query_row("SELECT (SELECT count(*) FROM sync_outbox WHERE epoch=?1 AND status IN ('queued','blocked')),(SELECT count(*) FROM sync_outbox WHERE epoch=?1 AND status='sent')+(SELECT count(*) FROM hub_sync_log WHERE published=0),(SELECT count(*) FROM sync_cursor WHERE epoch=?1 AND (pending_entry IS NOT NULL OR held_entries IS NOT NULL AND CAST(held_entries AS TEXT) NOT IN ('[]','null')))+(SELECT count(*) FROM sync_entity_clock WHERE json_array_length(CAST(conflicts AS TEXT))>0)",[epoch],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        Ok(json!({"drafts":drafts,"pending":pending,"unknown":unknown+sent,"conflicts":conflicts}))
+        let unprepared = self.unprepared_history(epoch)?;
+        Ok(
+            json!({"drafts":drafts,"pending":pending+unprepared,"unprepared":unprepared,"unknown":unknown+sent,"conflicts":conflicts}),
+        )
     }
     pub(in crate::workspace) fn check_sync_write(&self, epoch: &str) -> Result<()> {
         let b = self.sync_binding()?;
@@ -402,6 +405,9 @@ impl Root {
                 },
             BAD,
         )?;
+        if !retired {
+            s.ensure_history_boundary(epoch)?;
+        }
         let receipt = &seal["receipt"];
         if !receipt.is_null() {
             let seq: Sequence = serde_json::from_value(receipt["serverSeq"].clone())?;

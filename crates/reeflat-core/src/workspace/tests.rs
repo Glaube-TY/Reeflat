@@ -1,5 +1,32 @@
 use super::*;
 use reeflat_contract::broker::{Context, UpdateGate as Admission};
+pub(in crate::workspace) mod save_timing {
+    use super::Result;
+    use std::cell::Cell;
+    use std::time::Instant;
+    thread_local! {static SPANS: Cell<Option<[u128;3]>> = const { Cell::new(None) };}
+    pub(in crate::workspace) fn measure<T>(
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, [u128; 3])> {
+        SPANS.set(Some([0; 3]));
+        let value = work();
+        let spans = SPANS.take().unwrap();
+        Ok((value?, spans))
+    }
+    pub(in crate::workspace) fn record(index: usize, elapsed: std::time::Duration) {
+        if let Some(mut s) = SPANS.get() {
+            s[index] += elapsed.as_micros();
+            SPANS.set(Some(s));
+        }
+    }
+    pub(in crate::workspace) struct Held(pub(in crate::workspace) Instant);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            record(1, self.0.elapsed());
+        }
+    }
+}
+
 pub(super) static SERVICE_FIXTURES: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 #[derive(Default)]
 pub(super) struct Proof(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
@@ -80,7 +107,7 @@ fn database_schema_and_pragmas() -> Result<()> {
         tables += count;
         objects += master.len();
     }
-    assert_eq!((tables, objects), (86, 229));
+    assert_eq!((tables, objects), (90, 262));
     Ok(())
 }
 #[test]

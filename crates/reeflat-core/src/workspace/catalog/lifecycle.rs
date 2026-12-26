@@ -887,6 +887,14 @@ impl Host {
         Ok(if rescue { json!({"ok":true}) } else { record })
     }
     pub(super) fn manage(self: &Arc<Self>, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        let _extension = (!matches!(
+            op,
+            "platform.plugins.list"
+                | "platform.plugins.compatibility"
+                | "platform.extensions.trust.status"
+                | "platform.plugins.sync-status"
+        ))
+        .then(|| self.extension_control.lock().unwrap());
         let _guard = self.mutation.lock().unwrap();
         match op {
             "platform.plugins.list" => self.list(v),

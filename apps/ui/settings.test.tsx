@@ -3,7 +3,7 @@ import {activeCredentials} from "./assistant";
 import {requiresNewKey,validWindow} from "./ProviderManager";
 import {externalAgentAvailable} from "./ExternalAgentSettings";
 import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
-import {displayNameValid,installationCode} from "./AccountSettings";
+import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
 import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
 import {readConflictText} from "./SyncSettings";
@@ -50,6 +50,14 @@ test("同名安装的显示编号可辨认，排序不改变选择",()=>{
  expect(installationCode(first,[...visible].reverse())).toBe(installationCode(first,visible));
 });
 
+test("当前账号会话采用真实会话字段与匹配的安装标识",()=>{
+ const stamp="2026-12-12T09:32:16Z";
+ const sessions=[{installationId:"other",current:false,lastActiveAt:stamp},{installationId:"current",current:true,lastActiveAt:stamp}];
+ const installations=[{installationId:"current",label:"•••1234",platform:"windows"}];
+ expect(currentSessionDetail(sessions,installations,"zh","已登录")).toBe("•••1234 · "+localTime(stamp,"zh"));
+ expect(currentSessionDetail([{installationId:null,current:true,lastActiveAt:stamp}],[],"en","Signed in")).toBe("Signed in · "+localTime(stamp,"en"));
+ expect(currentSessionDetail(sessions.filter(session=>!session.current),installations,"zh","已登录")).toBe(undefined);
+});
 test("共享主题写回与本机偏好隔离",async()=>{
  const writes:string[]=[];
  const store=hostAppearanceStore(()=>({language:"en",mode:"light",theme:"reeflat-default"}),async value=>{writes.push(value);});

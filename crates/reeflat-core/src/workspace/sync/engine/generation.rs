@@ -263,32 +263,32 @@ impl Root {
         }
         let candidate = database::connect(&stage.path, 1, false)?;
         for row in candidate
-            .prepare("SELECT relative_path,content_hash,size FROM file_objects")?
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u64>(2)?,
-                ))
-            })?
+            .prepare("SELECT relative_path,0 FROM file_objects UNION ALL SELECT sha256,1 FROM sparse_objects")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
         {
-            let (relative, hash, size) = row?;
-            let parts = relative.split('/').collect::<Vec<_>>();
-            require(
-                parts.len() == 4
-                    && leaf(parts[0])
-                    && parts[1..3] == [".reeflat", "versions"]
-                    && is_id(parts[3]),
-                UNSAFE,
-            )?;
+            let (name, attachment) = row?;
+            let relative = if attachment {
+                require(hash_valid(&name), UNSAFE)?;
+                format!(".platform/attachments/{name}")
+            } else {
+                let parts = name.split('/').collect::<Vec<_>>();
+                require(
+                    parts.len() == 4
+                        && leaf(parts[0])
+                        && parts[1..3] == [".reeflat", "versions"]
+                        && is_id(parts[3]),
+                    UNSAFE,
+                )?;
+                name
+            };
             let dest = path.join("files").join(&relative);
             let src = scratch.path.join("files").join(&relative);
             if present(&src)? && !present(&dest)? {
                 backup::ensure_dir(dest.parent().ok_or(UNSAFE)?)?;
                 fs::rename(&src, &dest)?
             }
-            require(recovery::hash_file(&dest)? == (size, hash), INTEGRITY)?
         }
+        recovery::closure(&path, &candidate, &g)?;
         drop(candidate);
         let dir = g.directory(&path);
         fs::rename(&stage.path, &dir)?;

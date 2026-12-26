@@ -482,6 +482,18 @@ impl Session<'_> {
                     v["revision"].as_i64().is_none_or(|n| n == c.revision()),
                     CONFLICT,
                 )?;
+                if op == "files.read.chunk"
+                    && !v["attachment"].is_string()
+                    && c.mime.as_deref() == Some("application/json")
+                    && c.expected_state.is_none()
+                    && v["revision"].is_number()
+                {
+                    require(
+                        self.current_file(s, file)?
+                            .is_some_and(|head| head.revision() == c.revision()),
+                        MISS,
+                    )?;
+                }
                 if op == "files.read.chunk" && v["attachment"].is_string() {
                     let info = self.attachment_info(s, &c, string(v, "attachment"))?;
                     if let Some(ticket) = v["reuseTicket"].as_str() {

@@ -1,4 +1,10 @@
 use super::*;
+struct Writer;
+impl records::Authority for Writer {
+    fn current(&self) -> bool {
+        true
+    }
+}
 struct Pair {
     _dir: tempfile::TempDir,
     root: Arc<Root>,
@@ -74,7 +80,7 @@ impl Pair {
             &self.hub.server_key(),
             Some(&self.epoch),
             &ticket(&self.client, &self.account, now() * 1000)?,
-            Some(json!({"content":1})),
+            Some(json!({"platform":1,"content":1})),
         )
     }
     fn handshake(&self) -> Result<Value> {
@@ -170,6 +176,42 @@ fn maintenance_publish_before_seal_and_compact_only_active() -> Result<()> {
     p.change("activate", decision)?;
     p.hub.local_publication(stamp * 1000)?;
     assert_eq!(p.root.watermark(epoch)?, (1, 1, 0));
+    Ok(())
+}
+#[test]
+fn local_hub_decision_and_queue_receipt_share_the_same_commit() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    let binding = pair.root.inner.lock().unwrap().sync_binding()?;
+    assert!(pair.root.stage_workbench_baseline(&binding, &Value::Null)?);
+    let queued = pair.root.pending_batches(&pair.epoch)?;
+    assert!(!queued.is_empty());
+    let batch: Batch = serde_json::from_slice(&queued[0])?;
+    let hash = digest(&queued[0]);
+    let states = || -> Result<(String, i64, i64)> {
+        let s = pair.root.inner.lock().unwrap();
+        Ok(s.db[1].query_row("SELECT q.status,coalesce(q.server_seq,0),coalesce(r.server_seq,0) FROM sync_outbox q LEFT JOIN hub_sync_receipts r ON r.writer_id=? AND r.request_id=q.request_id AND r.body_sha256=q.body_sha256 WHERE q.epoch=? AND q.request_id=? AND q.body_sha256=?",params![s.g.device_id,pair.epoch,batch.request_id,hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+    };
+    let calls = std::cell::Cell::new(0);
+    let revoked_before_commit = || {
+        calls.set(calls.get() + 1);
+        require(calls.get() < 4, DENY)
+    };
+    assert_eq!(
+        pair.hub
+            .consume_local(&lease, &revoked_before_commit, now() * 1000),
+        Err(DENY)
+    );
+    assert!(calls.get() >= 4);
+    assert_eq!(states()?, ("queued".into(), 0, 0));
+    assert_eq!(pair.root.watermark(&pair.epoch)?.0, 0);
+    assert!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)? > 0);
+    let (status, local, decided) = states()?;
+    assert_eq!(status, "terminal");
+    assert_eq!(local, decided);
+    assert!(local > 0 && pair.root.watermark(&pair.epoch)?.0 >= local);
     Ok(())
 }
 #[test]
@@ -271,8 +313,8 @@ fn handover_preserves_the_cut_receipt_and_rejects_old_leases() -> Result<()> {
         .verifying_key()
         .to_bytes()
         .to_vec();
-    pair.client
-        .apply_page(epoch, &page, &BTreeMap::from([(device.clone(), key)]))?;
+    let authors = BTreeMap::from([(device.clone(), key)]);
+    pair.client.apply_page(epoch, &page, &authors)?;
     let cut = pair.root.inner.lock().unwrap().verified_cut(epoch)?;
     {
         let replica = pair.client.inner.lock().unwrap();
@@ -285,9 +327,47 @@ fn handover_preserves_the_cut_receipt_and_rejects_old_leases() -> Result<()> {
         let missing = replica.missing_history(epoch)?;
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].sha256, object.sha256);
+        replica.db[1].execute(
+            "UPDATE sync_cursor SET last_applied_seq=0,visible_seq=0 WHERE epoch=?",
+            [epoch],
+        )?;
+        replica.db[1].execute_batch("CREATE TEMP TRIGGER reject_duplicate BEFORE INSERT ON sync_entity_clock BEGIN SELECT RAISE(ABORT,'replayed entity'); END; CREATE TEMP TRIGGER reject_update BEFORE UPDATE ON sync_entity_clock BEGIN SELECT RAISE(ABORT,'reapplied entity'); END;")?;
     }
+    assert_eq!(pair.client.apply_page(epoch, &page, &authors), Err(MISSING));
+    assert_eq!(pair.client.watermark(epoch)?.2, 0);
     pair.client
         .store_sync_object(&object, pair.root.sync_object(&object)?)?;
+    let mut collision = page.clone();
+    collision["entries"][0]["units"][0]["kind"] = json!("changed");
+    assert_eq!(
+        pair.client.apply_page(epoch, &collision, &authors),
+        Err(CONFLICT)
+    );
+    assert_eq!(pair.client.watermark(epoch)?.2, 0);
+    assert!(pair.client.apply_page(epoch, &page, &authors)?.is_empty());
+    assert_eq!(pair.client.watermark(epoch)?.2, 1);
+    let mut stale = page.clone();
+    stale["entries"] = json!([]);
+    stale["latestSeq"] = json!("0");
+    assert_eq!(
+        pair.client.apply_page(epoch, &stale, &authors),
+        Err(CONFLICT)
+    );
+    assert_eq!(
+        pair.client
+            .receive_page(epoch, &stale, &authors, &BTreeSet::new()),
+        Err(CONFLICT)
+    );
+    stale["epoch"] = json!(id()?);
+    stale["latestSeq"] = json!("1");
+    assert_eq!(
+        pair.client.apply_page(epoch, &stale, &authors),
+        Err(INVALID)
+    );
+    assert_eq!(pair.client.watermark(epoch)?.2, 1);
+    println!(
+        "missing replay object and altered log rejected; exact receipt repaired cursor only; stale sequence and epoch refused"
+    );
     let pin = pair.client.hosted_server_key()?;
     {
         let replica = pair.client.inner.lock().unwrap();
@@ -617,5 +697,1041 @@ fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
     let imports = s.maintenance_review(&s.sync_binding()?, true)?["imports"].clone();
     assert_eq!(imports.as_array().unwrap().len(), 1);
     assert_eq!(imports[0]["count"], 1);
+    Ok(())
+}
+
+#[test]
+fn history_consumer_rebuilds_after_missing_cursor_and_corruption() -> Result<()> {
+    struct SigningFault {
+        proof: Arc<crate::workspace::tests::Proof>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl SecretProtector for SigningFault {
+        fn kind(&self) -> &str {
+            self.proof.kind()
+        }
+        fn protect(&self, scope: &str, plain: &[u8]) -> Result<Vec<u8>> {
+            self.proof.protect(scope, plain)
+        }
+        fn unprotect(&self, scope: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+            if scope.starts_with("sync-signing:")
+                && self.fail.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(DENY);
+            }
+            self.proof.unprotect(scope, sealed)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let proof = Arc::new(crate::workspace::tests::Proof::default());
+    let fault = Arc::new(SigningFault {
+        proof: proof.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+    });
+    let root = Arc::new(Root::open(
+        &dir.path().join("active"),
+        Intent::Create,
+        fault.clone(),
+    )?);
+    let pair = Pair::from_local(dir, proof, root)?;
+    let session = pair
+        .root
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    let entity = id()?;
+    let requests = [id()?, id()?, id()?, id()?];
+    let put = |index: usize, value: &str| -> Result<Value> {
+        let mut cmd = json!({"requestId":requests[index],"typeKey":"entries","entityId":entity,"values":{"title":value}});
+        if index > 0 {
+            cmd["expectedRevision"] = json!(index);
+        }
+        session.execute(
+            if index == 0 {
+                "data.create"
+            } else {
+                "data.update"
+            },
+            &encode(&cmd)?,
+        )
+    };
+    let path = {
+        let stores = pair.root.inner.lock().unwrap();
+        stores.g.directory(&stores.path).join("sync.sqlite")
+    };
+    for (index, value) in ["A", "B", "A"].into_iter().enumerate() {
+        put(index, value)?;
+    }
+    assert!(!present(&path)?);
+    {
+        let stores = pair.root.inner.lock().unwrap();
+        assert!(
+            !stores.db[1]
+                .prepare("SELECT 1 FROM sync_outbox WHERE request_id IN (?,?,?)")?
+                .exists(params![requests[0], requests[1], requests[2]])?
+        );
+        assert_eq!(stores.sync_counts(&pair.epoch)?["unprepared"], 3);
+    }
+    pair.handshake()?;
+    pair.handshake()?;
+    let queued = pair.root.pending_batches(&pair.epoch)?;
+    let batches = queued
+        .iter()
+        .map(|raw| serde_json::from_slice::<Batch>(raw))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(batches.len(), 3);
+    let mut parent = String::new();
+    for (index, batch) in batches.iter().enumerate() {
+        let unit = &batch.units[0];
+        assert_eq!(batch.request_id, requests[index]);
+        let change = unit
+            .changes
+            .iter()
+            .find(|c| c.entity_id == entity && c.domain == "notes")
+            .ok_or(BAD)?;
+        assert_eq!(
+            change.fields["title"].value,
+            if index == 1 { "B" } else { "A" }
+        );
+        let dependency = unit
+            .transaction
+            .dependencies
+            .iter()
+            .find(|d| d.key == format!("{}:{}/{}", change.domain, change.kind, change.entity_id))
+            .ok_or(BAD)?;
+        assert_eq!(dependency.head, parent);
+        parent = unit.transaction.id.clone();
+    }
+    assert!(present(&path)?);
+    fs::remove_file(&path)?;
+    assert_eq!(pair.root.pending_batches(&pair.epoch)?, queued);
+    fault.fail.store(true, std::sync::atomic::Ordering::Release);
+    put(3, "C")?;
+    assert_eq!(pair.root.pending_batches(&pair.epoch).err(), Some(DENY));
+    fault
+        .fail
+        .store(false, std::sync::atomic::Ordering::Release);
+    fs::write(&path, b"corrupt derived state")?;
+    let file = id()?;
+    let file_request = id()?;
+    session.execute("files.write",&encode(&json!({"fileId":file,"requestId":file_request,"expectedRevision":0,"text":"saved while consumer is unavailable"}))?)?;
+    let file_revision = session.execute("files.read", &encode(&json!({"fileId":file}))?)?;
+    assert_eq!(
+        file_revision["contentBase64"],
+        STANDARD.encode("saved while consumer is unavailable")
+    );
+    assert!(pair.root.pending_batches(&pair.epoch).is_err());
+    fs::remove_file(&path)?;
+    let all = pair.root.pending_batches(&pair.epoch)?;
+    assert_eq!(&all[..3], queued.as_slice());
+    assert_eq!(all.len(), 5);
+    {
+        let stores = pair.root.inner.lock().unwrap();
+        let counts = stores.sync_counts(&pair.epoch)?;
+        assert_eq!(counts["pending"], 5);
+        assert_eq!(counts["unprepared"], 0);
+        assert_eq!(
+            stores.db[1].query_row(
+                "SELECT count(*) FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND type='prepared-commit'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            5
+        );
+    }
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    assert_eq!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?, 5);
+    assert!(pair.root.pending_batches(&pair.epoch)?.is_empty());
+    let stored = session.execute(
+        "data.get",
+        &encode(&json!({"entityId":entity,"typeKey":"entries"}))?,
+    )?;
+    assert_eq!(stored["revision"], 4);
+    let stores = pair.root.inner.lock().unwrap();
+    assert_eq!(
+        stores.db[1].query_row(
+            "SELECT count(*) FROM sync_outbox WHERE epoch=? AND status='terminal'",
+            [&pair.epoch],
+            |r| r.get::<_, i64>(0)
+        )?,
+        5
+    );
+    Ok(())
+}
+
+#[test]
+fn all_local_operations_survive_deleted_corrupt_and_readonly_sync_state() -> Result<()> {
+    for fault in ["deleted", "corrupt", "readonly"] {
+        let (parent, proof, root) = crate::workspace::tests::create()?;
+        let pair = Pair::from_local(parent, proof.clone(), Arc::new(root))?;
+        pair.handshake()?;
+        assert_eq!(pair.handshake()?["maintenance"]["stage"], "active");
+        let root = pair.client.clone();
+        let g = root.generation();
+        let path = pair._dir.path().join("peer");
+        let sidecar = g.directory(&path).join("sync.sqlite");
+        let installation = id()?;
+        let existing = id()?;
+        let branch = id()?;
+        {
+            let session = root.record_session("notes", &installation, true, true, &Writer)?;
+            let saved=session.execute("files.write",&encode(&json!({"fileId":existing,"requestId":id()?,"expectedRevision":0,"text":"existing branch body"}))?)?;
+            let reference = json!({"baseSha256":saved["contentHash"],"sha256":saved["contentHash"],"bytes":"20"});
+            let conflict = json!({"id":branch,"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
+            let stores = root.inner.lock().unwrap();
+            stores.db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![existing,encode(&[conflict])?])?;
+        }
+        assert_eq!(root.pending_batches(&pair.epoch)?.len(), 1);
+        let original = sidecar.metadata()?.permissions();
+        match fault {
+            "deleted" => fs::remove_file(&sidecar)?,
+            "corrupt" => fs::write(&sidecar, b"invalid derived database")?,
+            "readonly" => {
+                let mut permissions = original.clone();
+                permissions.set_readonly(true);
+                fs::set_permissions(&sidecar, permissions)?;
+            }
+            _ => unreachable!(),
+        }
+        let before = if present(&sidecar)? {
+            Some(recovery::hash_file(&sidecar)?)
+        } else {
+            None
+        };
+        drop(root);
+        drop(pair.client);
+        let root = Root::open(
+            &path,
+            Intent::Resume {
+                expected: &g.space_id,
+            },
+            proof.clone(),
+        )?;
+        assert_eq!(root.generation(), g);
+        {
+            let session = root.record_session("notes", &installation, true, true, &Writer)?;
+            let call = |op: &str, input: Value| -> Result<Value> {
+                let result = session.execute(op, &encode(&input)?);
+                assert!(result.is_ok(), "{fault} {op}: {result:?}");
+                result
+            };
+            assert_eq!(
+                call("files.read", json!({"fileId":existing}))?["contentBase64"],
+                STANDARD.encode("existing branch body")
+            );
+            let note = id()?;
+            let record = id()?;
+            call(
+                "data.create",
+                json!({"requestId":id()?,"typeKey":"entries","entityId":record,"values":{"title":"created"}}),
+            )?;
+            call(
+                "files.write",
+                json!({"fileId":note,"requestId":id()?,"expectedRevision":0,"text":"first draft"}),
+            )?;
+            call(
+                "data.update",
+                json!({"requestId":id()?,"typeKey":"entries","entityId":record,"expectedRevision":1,"values":{"title":"edited"}}),
+            )?;
+            call(
+                "files.write",
+                json!({"fileId":note,"requestId":id()?,"expectedRevision":1,"text":"saved draft"}),
+            )?;
+            assert_eq!(
+                call("files.read", json!({"fileId":note}))?["contentBase64"],
+                STANDARD.encode("saved draft")
+            );
+            let attachment = id()?;
+            let version = id()?;
+            let object = id()?;
+            let bytes = b"attachment content";
+            call(
+                "data.attachment.write",
+                json!({"requestId":id()?,"expectedRevision":0,"manifest":{"attachmentId":attachment,"versionId":version,"objectId":object,"sha256":digest(bytes),"layout":"whole","bytes":bytes.len()},"offset":0,"name":"sample.txt","mime":"text/plain","contentBase64":STANDARD.encode(bytes)}),
+            )?;
+            let imported = call(
+                "data.attachment.read",
+                json!({"attachmentId":attachment,"versionId":version,"offset":0}),
+            )?;
+            assert_eq!(
+                digest(
+                    STANDARD
+                        .decode(text(&imported, "contentBase64"))
+                        .map_err(|_| BAD)?
+                ),
+                digest(bytes)
+            );
+            let undo =
+                call("files.read", json!({"fileId":note,"revision":1}))?["contentBase64"].clone();
+            call(
+                "files.write",
+                json!({"fileId":note,"requestId":id()?,"expectedRevision":2,"contentBase64":undo}),
+            )?;
+            assert_eq!(
+                call("files.read", json!({"fileId":note}))?["contentBase64"],
+                STANDARD.encode("first draft")
+            );
+            assert_eq!(
+                call("files.read", json!({"fileId":note,"revision":2}))?["contentBase64"],
+                STANDARD.encode("saved draft")
+            );
+            let list = call("files.conflicts.list", json!({}))?;
+            let item = list["items"]
+                .as_array()
+                .ok_or(BAD)?
+                .iter()
+                .find(|item| item["fileId"] == existing)
+                .ok_or(BAD)?;
+            let remote = call(
+                "files.conflicts.read",
+                json!({"fileId":existing,"fingerprint":item["fingerprint"],"transactionId":branch,"encoding":"utf8"}),
+            )?;
+            assert_eq!(remote["text"], "existing branch body");
+            call(
+                "data.delete",
+                json!({"requestId":id()?,"entityId":record,"typeKey":"entries","expectedRevision":2}),
+            )?;
+            call(
+                "data.restore",
+                json!({"requestId":id()?,"entityId":record,"typeKey":"entries","expectedRevision":3}),
+            )?;
+            assert_eq!(
+                call("data.get", json!({"typeKey":"entries","entityId":record}))?["title"],
+                "edited"
+            );
+        }
+        drop(root);
+        let after = if present(&sidecar)? {
+            Some(recovery::hash_file(&sidecar)?)
+        } else {
+            None
+        };
+        assert_eq!(
+            before, after,
+            "local operations changed damaged synchronization state: {fault}"
+        );
+        if fault == "readonly" {
+            fs::set_permissions(&sidecar, original)?;
+        }
+        println!("{fault}: eight local operations and unchanged derived state");
+    }
+    Ok(())
+}
+
+#[test]
+fn history_baseline_uses_original_values_before_local_catchup() -> Result<()> {
+    let (dir, proof, root) = create()?;
+    let root = Arc::new(root);
+    let existing = id()?;
+    {
+        let session = root.record_session("notes", &id()?, true, true, &Writer)?;
+        session.execute("data.create",&encode(&json!({"requestId":id()?,"typeKey":"entries","entityId":existing,"values":{"title":"original"}}))?)?;
+    }
+    let pair = Pair::from_local(dir, proof, root)?;
+    let later = id()?;
+    let change = id()?;
+    let create_after = id()?;
+    let session = pair
+        .root
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    session.execute("data.update",&encode(&json!({"requestId":change,"typeKey":"entries","entityId":existing,"expectedRevision":1,"values":{"title":"later"}}))?)?;
+    session.execute("data.create",&encode(&json!({"requestId":create_after,"typeKey":"entries","entityId":later,"values":{"title":"new"}}))?)?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    let binding = pair.root.inner.lock().unwrap().sync_binding()?;
+    let mut done = false;
+    for _ in 0..128 {
+        if !pair.root.stage_workbench_baseline(&binding, &Value::Null)? {
+            done = true;
+            break;
+        }
+        pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?;
+    }
+    assert!(done);
+    assert_eq!(
+        pair.root.entity("notes", "entries", &existing)?["fields"]["title"]["value"],
+        "original"
+    );
+    assert_eq!(
+        pair.root.entity("notes", "entries", &later)?["revision"],
+        "0"
+    );
+    assert_eq!(
+        session.execute(
+            "data.get",
+            &encode(&json!({"typeKey":"entries","entityId":existing}))?
+        )?["title"],
+        "later"
+    );
+    let pending = pair.root.pending_batches(&pair.epoch)?;
+    let ids = pending
+        .iter()
+        .map(|raw| serde_json::from_slice::<Batch>(raw).map(|batch| batch.request_id))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(ids, vec![change, create_after]);
+    assert_eq!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?, 2);
+    assert_eq!(
+        pair.root.entity("notes", "entries", &existing)?["fields"]["title"]["value"],
+        "later"
+    );
+    assert_eq!(
+        pair.root.entity("notes", "entries", &later)?["fields"]["title"]["value"],
+        "new"
+    );
+    Ok(())
+}
+
+#[test]
+fn durable_decision_survives_interrupted_publication_and_lost_reply() -> Result<()> {
+    let (dir, proof, root) = create()?;
+    let pair = Pair::from_local(dir, proof.clone(), Arc::new(root))?;
+    pair.handshake()?;
+    let welcome = pair.handshake()?;
+    let epoch = &pair.epoch;
+    let request = id()?;
+    let entity = id()?;
+    let original = pair.client.enqueue(
+        epoch,
+        &pair.generation,
+        &request,
+        vec![edit(&entity, "committed", vec![])],
+    )?;
+    let signed = encode(&original)?;
+    let hash = digest(&signed);
+    let pin = pair.hub.server_key();
+    let space = pair.root.generation().space_id;
+    {
+        let stores = pair.root.inner.lock().unwrap();
+        stores.db[1].execute_batch(
+            "CREATE TEMP TRIGGER stop_publication BEFORE UPDATE OF published ON hub_sync_log WHEN NEW.published=1 BEGIN SELECT RAISE(ABORT,'publication interrupted'); END;"
+        )?;
+    }
+    let sent = pair.client.push_pending(epoch, |window| {
+        let frames = frames(window)?;
+        assert_eq!(frames, vec![signed.as_slice()]);
+        assert!(
+            pair.hub
+                .push(text(&welcome, "lease"), &frames, now() * 1000)
+                .is_err()
+        );
+        Err(UNKNOWN)
+    });
+    assert_eq!(sent, Err(UNKNOWN));
+    assert_eq!(pair.root.watermark(epoch)?.0, 0);
+    {
+        let stores = pair.root.inner.lock().unwrap();
+        assert!(stores.db[1].prepare("SELECT 1 FROM hub_sync_log l JOIN hub_sync_receipts r USING(writer_id,request_id,server_seq) WHERE server_seq=1 AND published=0 AND request_id=? AND r.body_sha256=?")?.exists(params![request,hash])?);
+    }
+    drop(pair.hub);
+    drop(pair.root);
+    let root = Arc::new(Root::open(
+        &pair._dir.path().join("active"),
+        Intent::Resume { expected: &space },
+        proof,
+    )?);
+    let hub = SyncHub::with_server_key(
+        root.clone(),
+        epoch.clone(),
+        pair.account.clone(),
+        ISSUER.into(),
+        keys(),
+        pin.clone(),
+    )?;
+    hub.local_publication(now() * 1000)?;
+    assert_eq!(root.watermark(epoch)?.0, 1);
+    let probe = pair.client.signed_probe(
+        &pin,
+        Some(epoch),
+        &ticket(&pair.client, &pair.account, now() * 1000)?,
+        Some(json!({"content":1})),
+    )?;
+    assert_eq!(probe["position"]["requestId"], request);
+    assert_eq!(probe["position"]["requestHash"], hash);
+    let reply = hub.handshake(&probe, false, true, now() * 1000)?;
+    assert_eq!(reply["maintenance"]["receipt"]["requestId"], request);
+    pair.client.accept_seal(
+        epoch,
+        &pin,
+        &reply["maintenance"],
+        &probe["position"],
+        false,
+    )?;
+    assert!(pair.client.pending_batches(epoch)?.is_empty());
+    let stored: Vec<u8> = pair.client.inner.lock().unwrap().db[1].query_row(
+        "SELECT body FROM sync_outbox WHERE request_id=? AND status='terminal' AND server_seq=1",
+        [&request],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored, signed);
+    let mut collision = pair.client.enqueue(
+        epoch,
+        &pair.generation,
+        &id()?,
+        vec![edit(&id()?, "different", vec![])],
+    )?;
+    collision.request_id = request;
+    assert_eq!(
+        hub.push(text(&reply, "lease"), &[&encode(&collision)?], now() * 1000),
+        Err(CONFLICT)
+    );
+    assert_eq!(root.watermark(epoch)?.0, 1);
+    assert_eq!(
+        root.entity("content", "entry", &entity)?["fields"]["title"]["value"],
+        "committed"
+    );
+    println!(
+        "publication interrupted after durable decision; reopened seq=1, unchanged signed dependencies, queried original receipt; collision rejected"
+    );
+    Ok(())
+}
+
+fn authors(pair: &Pair) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut keys = BTreeMap::new();
+    for root in [&pair.client, &pair.root] {
+        keys.insert(
+            root.generation().device_id,
+            root.signing_identity()?.verifying_key().to_bytes().to_vec(),
+        );
+    }
+    Ok(keys)
+}
+fn copy_objects(from: &Root, to: &Root, frame: &[u8]) -> Result<Batch> {
+    let batch: Batch = serde_json::from_slice(frame)?;
+    for blob in batch
+        .units
+        .iter()
+        .flat_map(|u| &u.changes)
+        .flat_map(|c| &c.blobs)
+    {
+        to.store_sync_object(blob, from.sync_object(blob)?)?;
+    }
+    Ok(batch)
+}
+#[test]
+fn delayed_self_echo_recovers_from_local_history_after_missed_notification() -> Result<()> {
+    let (dir, proof, root) = create()?;
+    let mut pair = Pair::from_local(dir, proof.clone(), Arc::new(root))?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let installation = id()?;
+    let file = id()?;
+    let requests = [id()?, id()?, id()?];
+    {
+        let session = pair
+            .client
+            .record_session("notes", &installation, true, true, &Writer)?;
+        for (i, request) in requests.iter().enumerate() {
+            session.execute("files.write",&encode(&json!({"fileId":file,"expectedRevision":i,"requestId":request,"text":format!("A{}",i+1)}))?)?;
+        }
+        let stores = pair.client.inner.lock().unwrap();
+        assert_eq!(stores.sync_counts(&pair.epoch)?["unprepared"], 3);
+        assert!(
+            !stores.db[1]
+                .prepare("SELECT 1 FROM sync_outbox")?
+                .exists([])?
+        );
+    }
+    let space = pair.client.generation().space_id;
+    drop(pair.client);
+    pair.client = Arc::new(Root::open(
+        &pair._dir.path().join("peer"),
+        Intent::Resume { expected: &space },
+        proof,
+    )?);
+    let client = &pair.client;
+    let epoch = &pair.epoch;
+    let queued = client.pending_batches(epoch)?;
+    assert_eq!(queued.len(), 3);
+    let session = client.record_session("notes", &installation, true, true, &Writer)?;
+    let current = || session.execute("files.read", &encode(&json!({"fileId":file}))?);
+    let mut parent = String::new();
+    let mut replies = vec![];
+    let welcome = pair.handshake()?;
+    let lease = text(&welcome, "lease");
+    for (index, frame) in queued.iter().enumerate() {
+        let batch = copy_objects(client, &pair.root, frame)?;
+        assert_eq!(batch.request_id, requests[index]);
+        let tx = &batch.units[0].transaction;
+        let dep = tx
+            .dependencies
+            .iter()
+            .find(|d| d.key == format!("platform:managed-file/{file}"))
+            .ok_or(BAD)?;
+        assert_eq!(dep.head, parent);
+        parent = tx.id.clone();
+        replies.push(pair.hub.push(lease, &[frame], now() * 1000)?.remove(0));
+    }
+    let keys = authors(&pair)?;
+    for index in [2, 1, 0] {
+        client.acknowledge(epoch, &replies[index])?;
+        assert_eq!(current()?["contentBase64"], STANDARD.encode("A3"));
+    }
+    for after in 0..3 {
+        let page = pair.hub.pull(lease, Sequence(after), 1, now() * 1000)?;
+        assert!(client.apply_page(epoch, &page, &keys)?.is_empty());
+        assert_eq!(client.watermark(epoch)?.2, after + 1);
+        if after == 0 {
+            let mut rollback = page.clone();
+            rollback["entries"] = json!([]);
+            rollback["latestSeq"] = json!("2");
+            assert_eq!(
+                client.receive_page(epoch, &rollback, &keys, &BTreeSet::new()),
+                Err(CONFLICT)
+            );
+        }
+        assert_eq!(current()?["contentBase64"], STANDARD.encode("A3"));
+        assert_eq!(client.file_conflicts(&Value::Null)?["unresolved"], 0);
+    }
+    for replica in [client, &pair.root] {
+        let view = replica.record_session("notes", &installation, true, true, &Writer)?;
+        for revision in 1..=3 {
+            let body = view.execute(
+                "files.read",
+                &encode(&json!({"fileId":file,"revision":revision}))?,
+            )?;
+            assert_eq!(
+                body["contentBase64"],
+                STANDARD.encode(format!("A{revision}"))
+            );
+        }
+    }
+    assert!(client.pending_batches(epoch)?.is_empty());
+    println!(
+        "missed 3 wakeups, reopened and sent A1->A2->A3 once; acknowledgements A3,A2,A1 and late echoes left A3 visible; both histories intact"
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_note_and_sparse_attachment_recover_on_empty_peer() -> Result<()> {
+    let (dir, proof, root) = create()?;
+    let pair = Pair::from_local(dir, proof.clone(), Arc::new(root))?;
+    pair.handshake()?;
+    let welcome = pair.handshake()?;
+    let lease = text(&welcome, "lease");
+    let epoch = &pair.epoch;
+    let installation = id()?;
+    let view = pair
+        .client
+        .record_session("notes", &installation, true, true, &Writer)?;
+    let file = id()?;
+    let entity = id()?;
+    let attachment = id()?;
+    let version = id()?;
+    let payload = b"attachment\0image\xff";
+    view.execute("data.create",&encode(&json!({"requestId":id()?,"typeKey":"entries","entityId":entity,"values":{"title":"recovered record"}}))?)?;
+    view.execute("data.attachment.write",&encode(&json!({"requestId":id()?,"expectedRevision":0,"manifest":{"attachmentId":attachment,"versionId":version,"objectId":id()?,"sha256":digest(payload),"layout":"whole","bytes":payload.len()},"offset":0,"name":"recover.bin","mime":"application/octet-stream","contentBase64":STANDARD.encode(payload)}))?)?;
+    let write = |root: &Root, rev: i64, body: &str| -> Result<String> {
+        let request = id()?;
+        let session = root.record_session("notes", &installation, true, true, &Writer)?;
+        session.execute(
+            "files.write",
+            &encode(
+                &json!({"requestId":request,"fileId":file,"expectedRevision":rev,"text":body}),
+            )?,
+        )?;
+        Ok(request)
+    };
+    write(&pair.client, 0, "A1")?;
+    let second = write(&pair.client, 1, "A2")?;
+    let queued = pair.client.pending_batches(epoch)?;
+    assert_eq!(queued.len(), 4);
+    let mut parent = String::new();
+    for frame in &queued {
+        let batch = copy_objects(&pair.client, &pair.root, frame)?;
+        if batch.request_id == second {
+            parent = batch.units[0].transaction.id.clone();
+        }
+        let reply = pair.hub.push(lease, &[frame], now() * 1000)?.remove(0);
+        assert_eq!(reply["results"][0]["state"], "accepted");
+        pair.client.acknowledge(epoch, &reply)?;
+    }
+    assert!(hash_valid(&parent));
+    let keys = authors(&pair)?;
+    let initial = pair.hub.pull(lease, Sequence(0), 32, now() * 1000)?;
+    pair.client.apply_page(epoch, &initial, &keys)?;
+    let fork = write(&pair.client, 2, "A3")?;
+    let remote = write(&pair.root, 2, "R")?;
+    let mut pending = vec![];
+    for (source, receiver, request) in [
+        (&pair.root, &pair.client, &remote),
+        (&pair.client, &pair.root, &fork),
+    ] {
+        let mut frames = source.pending_batches(epoch)?;
+        assert_eq!(frames.len(), 1);
+        let frame = frames.remove(0);
+        let batch = copy_objects(source, receiver, &frame)?;
+        assert_eq!(&batch.request_id, request);
+        let dep = batch.units[0]
+            .transaction
+            .dependencies
+            .iter()
+            .find(|d| d.key == format!("platform:managed-file/{file}"))
+            .ok_or(BAD)?;
+        assert_eq!(dep.head, parent);
+        pending.push(frame);
+    }
+    let (_, local) = pair.hub.local_publication(now() * 1000)?;
+    assert_eq!(pair.hub.consume_local(&local, &|| Ok(()), now() * 1000)?, 1);
+    let reply = pair
+        .hub
+        .push(lease, &[&pending[1]], now() * 1000)?
+        .remove(0);
+    assert_eq!(reply["results"][0]["state"], "conflict");
+    pair.client.acknowledge(epoch, &reply)?;
+    let page = pair.hub.pull(lease, Sequence(4), 32, now() * 1000)?;
+    pair.client
+        .apply_page(epoch, &page, &keys)
+        .expect("replay R and concurrent A3");
+    {
+        let stores = pair.client.inner.lock().unwrap();
+        recovery::closure(&stores.path, &stores.db[1], &stores.g)?;
+        assert!(stores.db[1].prepare("SELECT 1 FROM managed_file_branches b JOIN file_objects o USING(object_id) JOIN managed_file_versions p ON p.version_id=b.previous_version_id JOIN managed_file_versions r ON r.version_id=b.replaced_by_version_id WHERE b.request_id=? AND p.request_id=? AND r.request_id=? AND o.content_hash=? AND p.revision=2 AND r.revision=b.revision")?.exists(params![fork,second,remote,digest("A3")])?);
+    }
+    println!("R and A3 share parent A2; preserved original A3 version and object on client");
+    let primary = pair.root.generation();
+    let destination = pair._dir.path().join("empty");
+    assert!(!present(&destination)?);
+    let blank = Root::open(
+        &destination,
+        Intent::Join {
+            space: &primary.space_id,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let ms = now() * 1000;
+    let recipient = pair.hub.handshake(
+        &blank.signed_probe(
+            &pair.hub.server_key(),
+            Some(epoch),
+            &ticket(&blank, &pair.account, ms)?,
+            Some(json!({"platform":1,"content":1})),
+        )?,
+        false,
+        true,
+        ms,
+    )?;
+    let mut wire = vec![];
+    let cut = pair
+        .hub
+        .cold_pack(text(&recipient, "lease"), ms, &mut wire)?;
+    let anchor = Anchor {
+        epoch,
+        hub: &primary.device_id,
+        generation: text(&recipient["maintenance"], "memberGeneration"),
+        key: &keys[&primary.device_id],
+    };
+    blank
+        .install_cold(&cut, anchor, wire.as_slice(), 1 << 24)
+        .expect("install nonempty cold pack");
+    println!("installed cold pack, reopening destination");
+    drop(blank);
+    let restored = Root::open(
+        &destination,
+        Intent::Resume {
+            expected: &primary.space_id,
+        },
+        proof,
+    )?;
+    let mut baseline = None;
+    for replica in [&*pair.root, &*pair.client, &restored] {
+        let session = replica.record_session("notes", &installation, true, true, &Writer)?;
+        let get = |op: &str, v: Value| session.execute(op, &encode(&v)?);
+        let record = get("data.get", json!({"typeKey":"entries","entityId":entity}))?;
+        assert_eq!(record["title"], "recovered record");
+        let record_hash = digest(encode(&record)?);
+        assert_eq!(
+            baseline.get_or_insert_with(|| record_hash.clone()),
+            &record_hash
+        );
+        let imported = get(
+            "data.attachment.read",
+            json!({"attachmentId":attachment,"versionId":version,"offset":0}),
+        )?;
+        assert_eq!(
+            digest(
+                STANDARD
+                    .decode(text(&imported, "contentBase64"))
+                    .map_err(|_| BAD)?
+            ),
+            digest(payload)
+        );
+        for (revision, expected) in [(1, "A1"), (2, "A2"), (3, "R")] {
+            let body = get("files.read", json!({"fileId":file,"revision":revision}))?;
+            assert_eq!(
+                digest(
+                    STANDARD
+                        .decode(text(&body, "contentBase64"))
+                        .map_err(|_| BAD)?
+                ),
+                digest(expected)
+            );
+        }
+        let conflicts = replica.file_conflicts(&Value::Null)?;
+        assert_eq!(conflicts["unresolved"], 1);
+        let item = &conflicts["items"][0];
+        let alternative = replica.file_choice(
+            &json!({"fileId":file,"conflictFingerprint":item["fingerprint"],"transactionId":fork}),
+        )?;
+        let mut bytes = vec![];
+        replica.sync_object(&alternative)?.read_to_end(&mut bytes)?;
+        assert_eq!(digest(&bytes), digest("A3"));
+        let stores = replica.inner.lock().unwrap();
+        assert!(
+            stores.db[1]
+                .prepare("SELECT 1 FROM sparse_records WHERE entity_id=?")?
+                .exists([&entity])?
+        );
+        recovery::closure(&stores.path, &stores.db[1], &stores.g)?;
+        println!(
+            "record={record_hash} attachment={} history={},{},{} branch={}",
+            digest(payload),
+            digest("A1"),
+            digest("A2"),
+            digest("R"),
+            digest(&bytes)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn previous_mobile_space_loads_workbench_and_catalog_with_confirmed_history() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let epoch = pair.epoch.clone();
+    let mut entities = Vec::new();
+    {
+        let session = pair
+            .root
+            .record_session("notes", &id()?, true, true, &Writer)?;
+        for value in ["one", "two", "three", "four", "five"] {
+            let entity = id()?;
+            session.execute("data.create", &encode(&json!({"requestId":id()?,"typeKey":"entries","entityId":entity,"values":{"title":value}}))?)?;
+            entities.push((entity, value));
+        }
+    }
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    assert_eq!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?, 5);
+    let g = pair.root.generation();
+    let (path, secrets) = {
+        let stores = pair.root.inner.lock().unwrap();
+        assert_eq!(
+            stores.db[1].query_row(
+                "SELECT count(*) FROM sync_outbox WHERE status='terminal'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            5
+        );
+        let member = stores.change_replica_role(&epoch, "client")?;
+        let mut binding = stores.sync_binding()?;
+        binding["role"] = json!("client");
+        binding["accountId"] = json!(pair.account);
+        binding["memberGeneration"] = json!(member);
+        stores.db[0].execute(
+            "UPDATE app_settings SET value_json=? WHERE scope=? AND setting_key='sync-v1-binding'",
+            params![canonical(&binding)?, format!("device:{}", g.device_id)],
+        )?;
+        (stores.path.clone(), stores.secrets.clone())
+    };
+    let Pair {
+        _dir: parent,
+        root,
+        client,
+        hub,
+        ..
+    } = pair;
+    drop(hub);
+    drop(client);
+    drop(root);
+    let directory = g.directory(&path);
+    {
+        let state = database::connect(&directory, 1, false)?;
+        let index = database::connect(&directory, 2, false)?;
+        for item in database::rows(
+            &state,
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND (name GLOB 'local_commit*' OR name GLOB 'local_edit_*' OR name GLOB 'workbench_merge_*')",
+        )? {
+            let name = item["name"].as_str().ok_or(BAD)?;
+            require(
+                name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                BAD,
+            )?;
+            state.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        }
+        state.execute_batch("DROP TABLE local_commit_edits; DROP TABLE local_commits; DROP TABLE managed_file_branches; DROP TABLE workbench_merge_status;")?;
+        state.execute(
+            "UPDATE shared_state_schema_identity SET schema_shape_fingerprint=?",
+            [database::PREVIOUS_STATE],
+        )?;
+        index.execute(
+            "UPDATE index_metadata SET source_shape_fingerprint=?",
+            [database::PREVIOUS_STATE],
+        )?;
+        index.execute("UPDATE domain_search_metadata SET source_shape_fingerprint=? WHERE source_state_database_id=?", params![database::PREVIOUS_STATE,g.state_id])?;
+        assert_eq!(
+            digest(canonical(&database::shape(&state)?)?),
+            database::PREVIOUS_STATE
+        );
+        database::verify_known(&state, 1, &g)?;
+    }
+    let root = Arc::new(Root::open(
+        &path,
+        Intent::Resume {
+            expected: &g.space_id,
+        },
+        secrets,
+    )?);
+    assert_eq!(root.generation(), g);
+    let settings = parent.path().join("mobile-settings");
+    fs::create_dir(&settings)?;
+    let host = catalog::Host::new(
+        root.clone(),
+        catalog::Options {
+            settings,
+            installation: id()?,
+            backend: "android".into(),
+            frontend: "mobile".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        catalog::builtin_packages()?,
+    )?;
+    let startup = host.start_replication()?;
+    assert_eq!(startup.stage, "ready", "{startup:?}");
+    assert_eq!(startup.upstream, "auth");
+    let seed = host.appearance_seed()?;
+    assert!(seed["theme"].is_string());
+    let api = host.api();
+    let call = |operation: &str, input: Value| -> Result<Value> {
+        let packet = json!({"format":1,"id":"mobile","operationId":operation,"input":input});
+        let result = json!(api.handle_frame(&Default::default(), &encode(&packet)?));
+        assert_eq!(result["ok"], true, "{operation}: {result}");
+        Ok(result["result"].clone())
+    };
+    call("system.status", json!({}))?;
+    let workbench = call("platform.workspaces.read", json!({}))?;
+    assert!(!workbench["workspaces"].as_array().ok_or(BAD)?.is_empty());
+    let mut cursor = Value::Null;
+    let mut count = 0;
+    loop {
+        let mut input = json!({"kind":"plugin","limit":16});
+        if cursor.is_string() {
+            input["cursor"] = cursor;
+        }
+        let page = call("platform.plugins.list", input)?;
+        count += page["items"].as_array().ok_or(BAD)?.len();
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() || cursor == "" {
+            break;
+        }
+        require(count < 128, BAD)?;
+    }
+    assert!(count >= 10);
+    let home = call(
+        "platform.settings.shared.read",
+        json!({"key":"mobile-home","defaultValue":null}),
+    )?;
+    assert!(!home["value"]["cards"].as_array().ok_or(BAD)?.is_empty());
+    for (entity, value) in entities {
+        let session = root.record_session("notes", &id()?, true, true, &Writer)?;
+        let result = session.execute(
+            "data.get",
+            &encode(&json!({"entityId":entity,"typeKey":"entries"}))?,
+        )?;
+        assert_eq!(result["title"], value);
+    }
+    {
+        let stores = root.inner.lock().unwrap();
+        database::verify(&stores.db[1], 1, &g)?;
+        assert_eq!(
+            stores.db[1].query_row(
+                "SELECT count(*) FROM sync_outbox WHERE status='terminal'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            5
+        );
+    }
+    host.close();
+
+    drop(host);
+    struct OldDirectory {
+        account: String,
+        epoch: String,
+    }
+    impl catalog::AccountTransport for OldDirectory {
+        fn send(
+            &self,
+            request: catalog::AccountRequest<'_>,
+        ) -> std::io::Result<catalog::AccountResponse> {
+            let stamp = |seconds| {
+                time::OffsetDateTime::from_unix_timestamp(seconds)
+                    .unwrap()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
+            };
+            let body = match request.path {
+                "/api/reeflat/login" => {
+                    json!({"account":{"accountId":self.account,"emailLabel":"","membership":"permanent","membershipState":"permanent","expiresAt":null},"entitlements":[SYNC_CAPABILITY],"redemptionAvailable":true,"accessToken":"fixture-access","refreshToken":"fixture-refresh","accessExpiresAt":stamp(now()+1000),"refreshExpiresAt":stamp(now()+2000)})
+                }
+                "/api/reeflat/hub/selection" => json!({"active":{"epoch":self.epoch}}),
+                _ => return Err(std::io::ErrorKind::NotConnected.into()),
+            };
+            Ok(catalog::AccountResponse {
+                status: 200,
+                bytes: encode(&body).unwrap(),
+                retry_after: None,
+            })
+        }
+    }
+    let binding = root.inner.lock().unwrap().sync_binding()?;
+    let settings = parent.path().join("old-account-mobile");
+    fs::create_dir(&settings)?;
+    let host = catalog::Host::with_account(
+        root.clone(),
+        catalog::Options {
+            settings,
+            installation: id()?,
+            backend: "android".into(),
+            frontend: "mobile".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        catalog::builtin_packages()?,
+        Some(Arc::new(OldDirectory {
+            account: text(&binding, "accountId").into(),
+            epoch: epoch.clone(),
+        })),
+    )?;
+    let input = serde_json::value::to_raw_value(
+        &json!({"context":host.context(),"email":"fixture","password":"fixture-password"}),
+    )?;
+    let login = host
+        .api()
+        .invoke(&Default::default(), "platform.account.login", Some(&input));
+    assert!(login.error.is_none(), "{:?}", login.error);
+    let startup = host.start_replication();
+    assert!(
+        startup.is_ok(),
+        "old mobile with unavailable synchronization key: {:?}",
+        host.startup_snapshot()
+    );
+    let startup = startup?;
+    assert_eq!(
+        (startup.stage.as_str(), startup.upstream.as_str()),
+        ("ready", "deferred")
+    );
+    assert!(host.appearance_seed()?["theme"].is_string());
+    let input = serde_json::value::to_raw_value(&json!({}))?;
+    for op in ["system.status", "platform.workspaces.read"] {
+        let reply = host.api().invoke(&Default::default(), op, Some(&input));
+        assert!(reply.error.is_none(), "{op}: {:?}", reply.error);
+    }
+    host.close();
     Ok(())
 }

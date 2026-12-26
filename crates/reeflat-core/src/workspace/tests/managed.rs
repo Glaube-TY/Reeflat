@@ -1199,7 +1199,7 @@ fn panel_removal_and_uninstall_detach_without_deleting_files() -> Result<()> {
     Ok(())
 }
 #[test]
-fn managed_writes_share_transaction_with_publication() -> Result<()> {
+fn managed_writes_commit_before_publication_and_keep_original_operations() -> Result<()> {
     let (_parent, _proof, root) = create()?;
     root.prepare_sync_identity()?;
     let epoch = id()?;
@@ -1222,6 +1222,25 @@ fn managed_writes_share_transaction_with_publication() -> Result<()> {
     call(&plugin, "data.create", request)?;
     call(&plugin, "files.write", write())?;
     call(&plugin, "files.write", write())?;
+    {
+        let stores = root.inner.lock().unwrap();
+        assert_eq!(
+            stores.db[1].query_row(
+                "SELECT count(*) FROM local_commits WHERE finished=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        assert!(
+            !stores.db[1]
+                .prepare("SELECT 1 FROM sync_outbox")?
+                .exists([])?
+        );
+        assert!(!present(
+            &stores.g.directory(&stores.path).join("sync.sqlite")
+        )?);
+    }
     let pending = root.pending_batches(&epoch)?;
     assert_eq!(pending.len(), 2);
     let records: sync::Batch = serde_json::from_slice(&pending[0])?;
@@ -1244,5 +1263,183 @@ fn managed_writes_share_transaction_with_publication() -> Result<()> {
     let files: sync::Batch = serde_json::from_slice(&pending[1])?;
     assert_eq!(files.units[0].changes.len(), 3);
     assert_eq!(files.units[0].transaction.member_generation, generation);
+    Ok(())
+}
+
+#[test]
+fn local_history_keeps_each_record_edit_and_rejected_group_is_absent() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let entity = id()?;
+    let requests = [id()?, id()?, id()?];
+    for (index, value) in ["A", "B", "A"].into_iter().enumerate() {
+        let operation = if index == 0 {
+            "data.create"
+        } else {
+            "data.update"
+        };
+        let mut input = json!({"requestId":requests[index],"typeKey":"entries","entityId":entity,"values":{"title":value}});
+        if index > 0 {
+            input["expectedRevision"] = json!(index);
+        }
+        call(&plugin, operation, input)?;
+    }
+    let invalid = id()?;
+    assert!(call(&plugin, "data.update", json!({"requestId":invalid,"typeKey":"entries","entityId":entity,"expectedRevision":1,"values":{"title":"wrong"}})).is_err());
+    let store = root.inner.lock().unwrap();
+    let db = &store.db[1];
+    let mut select = db.prepare("SELECT c.commit_seq,c.request_id,e.prior_json,e.result_json FROM local_commits c JOIN local_commit_edits e USING(commit_seq) WHERE e.entity_id=? AND e.entity_kind='record' AND finished=1 ORDER BY c.commit_seq,e.edit_seq")?;
+    let mut rows = select.query([&entity])?;
+    let mut prior_result = None;
+    let mut previous_sequence = 0;
+    for (index, request) in requests.iter().enumerate() {
+        let row = rows.next()?.ok_or(BAD)?;
+        let seq: i64 = row.get(0)?;
+        assert!(seq > previous_sequence);
+        assert_eq!(row.get::<_, String>(1)?, *request);
+        assert_eq!(row.get::<_, Option<String>>(2)?, prior_result);
+        let result = row.get::<_, String>(3)?;
+        let value: Value = serde_json::from_str(&result)?;
+        assert_eq!(value["revision"], (index + 1) as u64);
+        assert_eq!(value["deleted"], 0);
+        prior_result = Some(result);
+        previous_sequence = seq;
+    }
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    assert!(
+        !db.prepare("SELECT 1 FROM local_commits WHERE request_id=?")?
+            .exists([invalid])?
+    );
+    assert!(
+        db.execute(
+            "DELETE FROM local_commit_edits WHERE entity_id=?",
+            [&entity]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE local_commits SET command_json='null' WHERE request_id=?",
+            [&requests[0]]
+        )
+        .is_err()
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM local_commits WHERE finished=0")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn local_history_migrates_exact_previous_shape_and_keeps_records() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let entity = id()?;
+    let request = id()?;
+    {
+        let plugin = session(&root)?;
+        call(
+            &plugin,
+            "data.create",
+            json!({"requestId":request,"typeKey":"entries","entityId":entity,"values":{"title":"preserved"}}),
+        )?;
+    }
+    let g = root.generation();
+    let path = parent.path().join("active");
+    let directory = g.directory(&path);
+    drop(root);
+    let original_payload;
+    {
+        let state = database::connect(&directory, 1, false)?;
+        let index = database::connect(&directory, 2, false)?;
+        original_payload = state.query_row(
+            "SELECT payload FROM sparse_records WHERE entity_id=?",
+            [&entity],
+            |row| row.get::<_, String>(0),
+        )?;
+        let triggers = database::rows(
+            &state,
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'local_commit*' OR type='trigger' AND name GLOB 'local_edit_*' OR type='trigger' AND name GLOB 'workbench_merge_*'",
+        )?;
+        for item in triggers {
+            let name = item["name"].as_str().ok_or(BAD)?;
+            require(
+                name.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                BAD,
+            )?;
+            state.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        }
+        state.execute_batch("DROP TABLE local_commit_edits; DROP TABLE local_commits; DROP TABLE managed_file_branches; DROP TABLE workbench_merge_status;")?;
+        state.execute(
+            "UPDATE shared_state_schema_identity SET schema_shape_fingerprint=?",
+            [database::PREVIOUS_STATE],
+        )?;
+        index.execute(
+            "UPDATE index_metadata SET source_shape_fingerprint=?",
+            [database::PREVIOUS_STATE],
+        )?;
+        assert_eq!(
+            digest(canonical(&database::shape(&state)?)?),
+            database::PREVIOUS_STATE
+        );
+        database::verify_known(&state, 1, &g)?;
+        assert!(database::verify(&state, 1, &g).is_err());
+    }
+    let root = Root::open(
+        &path,
+        Intent::Resume {
+            expected: &g.space_id,
+        },
+        secrets.clone(),
+    )?;
+    assert_eq!(root.generation(), g);
+    {
+        let stores = root.inner.lock().unwrap();
+        let state = &stores.db[1];
+        database::verify(state, 1, &g)?;
+        database::verify(&stores.db[2], 2, &g)?;
+        assert_eq!(
+            state.query_row(
+                "SELECT payload FROM sparse_records WHERE entity_id=?",
+                [&entity],
+                |r| r.get::<_, String>(0)
+            )?,
+            original_payload
+        );
+        assert!(
+            state
+                .prepare("SELECT 1 FROM local_command_receipts WHERE request_id=?")?
+                .exists([&request])?
+        );
+        assert_eq!(
+            state.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+    }
+    {
+        let plugin = session(&root)?;
+        call(
+            &plugin,
+            "data.update",
+            json!({"requestId":id()?,"typeKey":"entries","entityId":entity,"expectedRevision":1,"values":{"title":"after upgrade"}}),
+        )?;
+    }
+    drop(root);
+    let again = Root::open(
+        &path,
+        Intent::Resume {
+            expected: &g.space_id,
+        },
+        secrets,
+    )?;
+    let stores = again.inner.lock().unwrap();
+    database::verify(&stores.db[1], 1, &g)?;
+    assert_eq!(
+        stores.db[1].query_row("SELECT count(*) FROM local_commits", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
     Ok(())
 }

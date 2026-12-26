@@ -20,6 +20,7 @@ mod application;
 mod backup;
 pub mod catalog;
 mod database;
+mod local_history;
 mod position;
 mod preferences;
 pub mod records;
@@ -338,6 +339,7 @@ fn directory_snapshot(
 }
 pub struct Root {
     listeners: Mutex<Vec<std::sync::Weak<catalog::Host>>>,
+    history_consumer: Mutex<()>,
     inner: Arc<Mutex<Stores>>,
     pub gate: UpdateGate,
     stop: std::sync::mpsc::Sender<()>,
@@ -499,6 +501,7 @@ impl Root {
                 write_new(&marker, bytes)?
             }
         }
+        database::upgrade_history(&g.directory(path), &g)?;
         recovery::state_admission(path, &g, secrets.as_ref())?;
         let pending = recovery::snapshot_pending(path, &g, secrets.as_ref());
         let clean = path.join(recovery::CLEAN);

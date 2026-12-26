@@ -92,7 +92,11 @@ impl Host {
                 "conflicts.version" | "conflicts.outcome" | "relay.mode-review"
             );
         require(read || !ctx.read_only, DENIED)?;
-        let _guard = self.mutation.lock().unwrap();
+        let _guard = if op.starts_with("settings.shared.") {
+            self.mutation.lock().unwrap()
+        } else {
+            self.extension_control.lock().unwrap()
+        };
         ctx.check_current().map_err(|_| DENIED)?;
         if let Some(kind) = op.strip_prefix("settings.shared.") {
             let change = kind == "change";
@@ -110,13 +114,6 @@ impl Host {
                 },
                 INVALID,
             )?;
-            if change && let Some(b) = self.setting(BINDING)? {
-                self.root
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .check_sync_write(string(&b, "epoch"))?;
-            }
             if key == "mobile-home" {
                 if change {
                     self.mobile_layout(&v["value"], true)?;
@@ -134,22 +131,6 @@ impl Host {
             )?;
             if key == "mobile-home" {
                 self.mobile_layout(&result["value"], false)?;
-            }
-            if change
-                && result["state"] != v["state"]
-                && let Some(binding) = self
-                    .setting(BINDING)?
-                    .or(self.setting(RELAY)?.filter(|r| r["phase"] == "ready"))
-            {
-                let epoch = string(&binding, "epoch");
-                if let Some(generation) = self.root.member_generation(epoch)?.or_else(|| {
-                    binding["memberGeneration"]
-                        .as_str()
-                        .or_else(|| binding["admission"]["member"]["generation"].as_str())
-                        .map(str::to_owned)
-                }) {
-                    self.root.enqueue_file(epoch, &generation, request)?;
-                }
             }
             return Ok(result);
         }
@@ -607,37 +588,41 @@ impl Host {
             gate.begin(required, timestamp_ms());
             gate.state.attempt.clone()
         };
-        let result =
-            if !required && (!client && relay["phase"] != "join" || self.sync_access().is_err()) {
-                if client { Err(DENIED) } else { Ok(()) }
-            } else {
-                std::thread::scope(|scope| {
-                    let (stop, rx) = std::sync::mpsc::channel::<()>();
-                    scope.spawn(move || {
-                        while rx.recv_timeout(Duration::from_millis(250))
-                            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        {
-                            let mut guard = self.startup.lock().unwrap();
-                            guard.tick(timestamp_ms());
-                            if guard.state.stage == "failed" {
-                                break;
-                            }
-                        }
-                    });
-                    let outcome = if self.root.offline()
-                        || self.options.force_safe
-                        || !client && relay["phase"] != "join"
+        let deferred_mobile =
+            self.options.backend == "android" && !required && client && self.sync_access().is_ok();
+        let result = if deferred_mobile {
+            Ok(())
+        } else if !required && (!client && relay["phase"] != "join" || self.sync_access().is_err())
+        {
+            if client { Err(DENIED) } else { Ok(()) }
+        } else {
+            std::thread::scope(|scope| {
+                let (stop, rx) = std::sync::mpsc::channel::<()>();
+                scope.spawn(move || {
+                    while rx.recv_timeout(Duration::from_millis(250))
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                     {
-                        if required { Err(UNAVAILABLE) } else { Ok(()) }
-                    } else if self.sync_access().is_err() {
-                        Err(DENIED)
-                    } else {
-                        work(self, &attempt)
-                    };
-                    drop(stop);
-                    outcome
-                })
-            };
+                        let mut guard = self.startup.lock().unwrap();
+                        guard.tick(timestamp_ms());
+                        if guard.state.stage == "failed" {
+                            break;
+                        }
+                    }
+                });
+                let outcome = if self.root.offline()
+                    || self.options.force_safe
+                    || !client && relay["phase"] != "join"
+                {
+                    if required { Err(UNAVAILABLE) } else { Ok(()) }
+                } else if self.sync_access().is_err() {
+                    Err(DENIED)
+                } else {
+                    work(self, &attempt)
+                };
+                drop(stop);
+                outcome
+            })
+        };
         self.root.gate.drain(ctx)?;
         let decision = (|| {
             let mut gate = self.startup.lock().unwrap();
@@ -648,33 +633,33 @@ impl Host {
             if gate.state.stage == "failed" {
                 return Err(UNAVAILABLE);
             }
-            let offline = matches!(
-                result,
-                Err(UNAVAILABLE
-                    | DENIED
-                    | Error("peer_unreachable")
-                    | Error("hub_lease_expired")
-                    | Error("hub_space_changed"))
-            ) && !required;
-            if offline {
+            let deferred = !required && (result.is_err() || deferred_mobile);
+            if deferred {
                 gate.state.upstream = "deferred".into()
             }
             if let Err(e) = result {
                 gate.state.error_category = e.0.into()
             }
             let verified = result.is_ok()
+                && !deferred_mobile
                 && !gate.cancelled()
                 && (!required || matches!(gate.state.stage.as_str(), "verify" | "publish"));
             let ready = gate.finish(timestamp_ms(), true, verified);
             if self.options.backend == "android" {
                 gate.state.actions.retain(|a| a != "choose")
             }
-            if offline {
-                gate.state.upstream = if result == Err(DENIED) {
-                    "auth".into()
-                } else {
-                    "offline".into()
+            if deferred {
+                gate.state.upstream = match result {
+                    Err(DENIED) => "auth",
+                    Err(
+                        UNAVAILABLE
+                        | Error("peer_unreachable")
+                        | Error("hub_lease_expired")
+                        | Error("hub_space_changed"),
+                    ) => "offline",
+                    _ => "deferred",
                 }
+                .into();
             }
             ready?;
             Ok(gate.state.clone())
@@ -771,16 +756,12 @@ impl Host {
         if let Some(request) = self.root.mobile_baseline(epoch)? {
             self.root.enqueue_file(epoch, &generation, &request)?;
         }
-        if self.root.pending_batches(epoch)?.is_empty() {
-            return Ok(());
-        }
         let account = self.sync_access().map_err(|_| DENIED)?;
-        self.root
-            .reconcile_pending(epoch, |query| server.receipt(&lease, query, timestamp_ms()))?;
-        self.root.push_pending(epoch, |window| {
-            require(account.current(), DENIED)?;
-            Ok(json!({"receipts":server.push(&lease,&sync::frames(window)?,timestamp_ms())?}))
-        })?;
+        server.consume_local(
+            &lease,
+            &|| require(account.current(), DENIED),
+            timestamp_ms(),
+        )?;
         Ok(())
     }
     pub(super) fn sync_client(
@@ -860,6 +841,12 @@ impl Host {
         })?;
         if snapshot.stage == "ready" {
             self.start_replication_worker()?;
+            if self.options.backend == "android"
+                && snapshot.upstream == "deferred"
+                && let Some(worker) = self.replication.lock().unwrap().as_ref()
+            {
+                worker.thread().unpark();
+            }
         }
         Ok(snapshot)
     }
@@ -995,9 +982,8 @@ impl Host {
         } else {
             format!("Bearer {bearer}")
         };
-        let publish =
-            matches!(path.as_str(), "/api/sync/push" | "/api/sync/push-window") || method == "PUT";
-        let _gate = publish.then(|| self.publishing.lock().unwrap());
+        let upload = method == "PUT" || path == "/api/sync/blob-window";
+        let publish = matches!(path.as_str(), "/api/sync/push" | "/api/sync/push-window") || upload;
         let writer = if path == "/api/sync/handshake" {
             argument(body)?
         } else {
@@ -1013,6 +999,7 @@ impl Host {
             u8::from(publish)
         );
         let admission = self.hub_request(&Context::default(), &query, None)?;
+        let admitted = std::time::Instant::now();
         let reply = if admission["admitted"] == false {
             sync::Response {
                 status: 403,
@@ -1023,7 +1010,33 @@ impl Host {
         } else {
             require(admission["admitted"] == true, DENIED)?;
             let confirm = self.writer_confirmation(query)?;
-            hub.serve_checked(method, &path, &auth, body, Some(&confirm), ms)
+            let access = self.sync_access().map_err(|_| DENIED)?;
+            let current = || {
+                require(access.current(), DENIED)?;
+                let active = self.channel.try_lock().map_err(|_| UNAVAILABLE)?;
+                require(
+                    active.as_ref().is_some_and(|active| {
+                        active.generation == channel.generation
+                            && active.term == channel.term
+                            && active.deadline > std::time::Instant::now()
+                    }),
+                    DENIED,
+                )
+            };
+            let _gate = upload.then(|| self.publishing.lock().unwrap());
+            if upload {
+                require(
+                    admitted.elapsed() <= std::time::Duration::from_millis(100),
+                    Error("sync_switch_pending"),
+                )?;
+                current()?;
+            }
+            let approval = sync::WriteApproval {
+                remote: &confirm,
+                order: Some(&self.publishing),
+                current: &current,
+            };
+            hub.serve_checked(method, &path, &auth, body, Some(approval), ms)
         };
         let mut result = reply.status.to_be_bytes().to_vec();
         result.extend(reply.body);

@@ -1,6 +1,7 @@
 use super::super::synchronization::timestamp_ms;
 use super::*;
 use sync::{Channel, SyncKey, hub_origin};
+mod reachability;
 mod transfer;
 use transfer::{apply_import, check_import};
 
@@ -150,6 +151,9 @@ impl Host {
             installation_id(target) && target != active["hubId"],
             INVALID,
         )?;
+        if !offline {
+            self.probe_before_selection(ctx, active, target)?;
+        }
         let mode = if offline { "offline" } else { "online" };
         let response = self.hub_request(
             ctx,
@@ -210,6 +214,9 @@ impl Host {
                 return Ok(Value::Null);
             }
             if active["hubId"] != *device {
+                if let Ok(route) = self.candidate_route(binding) {
+                    self.advertise(ctx, &route)?;
+                }
                 let secret = self.local_secret(account)?;
                 let (mut route, _) =
                     self.preview_hub(ctx, "", Some(SyncKey::import(string(&secret, "key"))?))?;
@@ -232,6 +239,7 @@ impl Host {
             }
             if selection["handover"] == "online" {
                 if selection["baseline"] == "" {
+                    self.probe_selected_peer(ctx, binding, selection)?;
                     self.flush_hosted(binding)?;
                     let cut = self.root.inner.lock().unwrap().verified_cut(epoch)?;
                     let staged = self.hub_request(
@@ -244,6 +252,7 @@ impl Host {
                 }
                 return Ok(json!({"frozen":true}));
             }
+            let _ = self.learn_hub_route(ctx, binding);
             return Ok(Value::Null);
         }
         if !matches!(self.options.backend.as_str(), "windows" | "docker") {
@@ -263,6 +272,7 @@ impl Host {
                     return Ok(Value::Null);
                 }
                 self.sync_client(ctx, binding, true)?;
+                self.probe_online_source(ctx, binding, selection, active)?;
             } else {
                 require(selection["handover"] == "offline", CONFLICT)?;
             }
@@ -273,6 +283,8 @@ impl Host {
             } else {
                 require(selection["baseline"] == cut, Error("sync_incomplete"))?;
             }
+            let current = self.setting(BINDING)?.ok_or(CONFLICT)?;
+            self.remember_hub_route(&current)?;
             let result = self.hub_request(ctx, "hub/selection/activate", Some(proof))?;
             require(
                 result["active"]["generation"] == selection["generation"],
@@ -287,6 +299,7 @@ impl Host {
                 && current["paused"] != true,
             CONFLICT,
         )?;
+        self.remember_hub_route(&current)?;
         self.root
             .inner
             .lock()
@@ -658,12 +671,12 @@ fn channel(active: &Value, key: SyncKey, route: &Value) -> Result<Channel> {
         CONFLICT,
     )?;
     let remaining = number(active, "leaseUntil").saturating_sub(timestamp_ms());
-    require((1..=45000).contains(&remaining), EXPIRED)?;
+    require((1..=75000).contains(&remaining), EXPIRED)?;
     Ok(Channel {
         key: Arc::new(key),
         generation: generation.into(),
         term,
-        deadline: Instant::now() + Duration::from_millis(remaining as u64),
+        deadline: Instant::now() + Duration::from_millis(remaining.min(45000) as u64),
     })
 }
 
@@ -686,6 +699,14 @@ fn route_is_bound_to_account_installation_and_active_generation() -> Result<()> 
     lease["term"] = json!(2);
     let next = channel(&lease, SyncKey::import(&key.export())?, &opened)?;
     assert!(next.key.open(&next.scope("request")?, &packet).is_err());
+    lease["leaseUntil"] = json!(timestamp_ms() + 46500);
+    let capped = channel(&lease, SyncKey::import(&key.export())?, &opened)?;
+    assert!(capped.deadline <= Instant::now() + Duration::from_secs(45));
+    lease["leaseUntil"] = json!(timestamp_ms() + 80000);
+    assert!(matches!(
+        channel(&lease, SyncKey::import(&key.export())?, &opened),
+        Err(EXPIRED)
+    ));
     lease["leaseUntil"] = json!(timestamp_ms() - 1);
     assert!(matches!(channel(&lease, key, &opened), Err(EXPIRED)));
     Ok(())
