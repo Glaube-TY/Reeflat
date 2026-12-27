@@ -828,13 +828,18 @@ async function notificationPlan(kind, input) {
   const items = [];
   for (const reminder of page.items) {
     if (!reminder.enabled) continue;
-    let current;
+    let owner;
+    try {
+      owner = await getRecord(kind, reminder[ownerField], {includeDeleted: true});
+    } catch (error) {
+      if (error?.code === 'not_found') continue;
+      throw error;
+    }
+    if (!owner || owner.deletedAt != null) continue;
+    let current = owner;
     if (kind === 'task') {
-      current = await getRecord('task', reminder.taskId);
-      if (current?.seriesId) continue;
+      if (owner.seriesId) continue;
     } else {
-      const series = await getRecord('series', reminder.seriesId);
-      if (!series) continue;
       const tasks = await listRecords('task', {limit: 2, filters: [
         eq('seriesId', reminder[ownerField]), eq('statusKey', 'open'),
       ]});

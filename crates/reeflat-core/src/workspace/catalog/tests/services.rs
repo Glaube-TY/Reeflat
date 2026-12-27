@@ -712,6 +712,51 @@ fn recurrence(month: u32, day: u32, hour: u32) -> Value {
 }
 
 #[test]
+fn reminder_owner_lookup_skips_only_missing_records() -> Result<()> {
+    let _guard = service_fixture();
+    let service = builtin_packages()?
+        .into_iter()
+        .find(|package| package.key() == "tasks")
+        .unwrap()
+        .service(true)?
+        .unwrap();
+    for (kind, operation) in [
+        ("task", "ordinary-notifications"),
+        ("series", "series-notifications"),
+    ] {
+        let owner = id()?;
+        let plan = |code: &str| {
+            service.invoke("operation", operation, &json!({}), |method, encoded| {
+                let envelope = match method {
+                    "data.list" => json!({"value":{"items":[{"enabled":true,format!("{kind}Id"):owner}],"nextCursor":"next"}}),
+                    "data.get" => {
+                        let query: Value = serde_json::from_str(encoded).unwrap();
+                        assert_eq!(query["typeKey"], kind);
+                        assert_eq!(query["entityId"], owner);
+                        assert_eq!(query["includeDeleted"], true);
+                        json!({"code":code})
+                    }
+                    _ => panic!("unexpected {method}"),
+                };
+                reeflat_runner::Reply {
+                    envelope,
+                    may_write: false,
+                }
+            })
+        };
+        assert_eq!(
+            plan("not_found"),
+            Ok(json!({"items":[],"nextCursor":"next"}))
+        );
+        assert_eq!(
+            plan("forbidden"),
+            Err(reeflat_runner::Rejection::Code("forbidden".into()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn recurring_notifications_and_calendar() -> Result<()> {
     with_services(|host, api, _, tasks| {
         let invoke =
@@ -752,9 +797,10 @@ fn recurring_notifications_and_calendar() -> Result<()> {
             "create-series",
             json!({"seriesId":kind,"phaseId":id()?,"taskId":instance,"title":"周期","priorityKey":null,"requestId":id()?,"recurrence":recurrence(3,7,2)}),
         )?;
+        let other = id()?;
         let mut task = String::new();
         for i in 0..4 {
-            task = id()?;
+            task = if i == 0 { other.clone() } else { id()? };
             invoke(
                 "create",
                 json!({"taskId":task,"requestId":id()?,"values":{"title":format!("计划{i}"),"priorityKey":null,"startAt":"2026-03-08T07:30:00.000Z","dueAt":null,"sortKey":i,"statusKey":"open"}}),
@@ -804,6 +850,41 @@ fn recurring_notifications_and_calendar() -> Result<()> {
             .len(),
             4
         );
+        invoke(
+            "write-reminder",
+            json!({"ownerKind":"task","ownerId":other,"reminderId":id()?,"requestId":id()?,"action":"create","expectedRevision":0,"values":{"anchorKind":"start","offsetSecondsBefore":60,"enabled":true}}),
+        )?;
+        let targets = |key| {
+            array(&source(key, json!({})), "items")
+                .iter()
+                .map(|item| item["target"]["entityId"].clone())
+                .collect::<Vec<_>>()
+        };
+        invoke(
+            "delete",
+            json!({"taskId":task,"expectedRevision":1,"requestId":id()?}),
+        )?;
+        assert_eq!(targets("ordinary-notifications"), [json!(other)]);
+        assert_eq!(targets("series-notifications"), [json!(next)]);
+        invoke(
+            "stop-series",
+            json!({"taskId":next,"expectedRevision":1,"expectedSeriesRevision":1,"requestId":id()?}),
+        )?;
+        assert!(targets("series-notifications").is_empty());
+        assert_eq!(targets("ordinary-notifications"), [json!(other)]);
+        invoke(
+            "restore",
+            json!({"taskId":task,"expectedRevision":2,"requestId":id()?}),
+        )?;
+        let restored = targets("ordinary-notifications");
+        assert_eq!(restored.len(), 2);
+        assert!(restored.contains(&json!(task)) && restored.contains(&json!(other)));
+        let resumed = id()?;
+        invoke(
+            "resume-series",
+            json!({"seriesId":kind,"expectedRevision":2,"nextTaskId":resumed,"nextPhaseId":id()?,"requestId":id()?}),
+        )?;
+        assert_eq!(targets("series-notifications"), [json!(resumed)]);
         Ok(())
     })
 }
