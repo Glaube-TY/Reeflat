@@ -10,8 +10,6 @@ pub(crate) use windows::{part_size, read_part, relocate_object};
 mod hub;
 mod maintenance;
 use maintenance::*;
-mod peer;
-pub use peer::*;
 mod generation;
 mod local_commit;
 pub(super) mod managed;
@@ -545,6 +543,7 @@ fn store_entity(db: &Connection, v: &Value) -> Result<()> {
         ])?;
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn project_unit(
     db: &Connection,
     path: &Path,
@@ -819,7 +818,7 @@ impl Stores {
     }
 
     pub(in crate::workspace) fn refresh_publication(&mut self) -> Result<()> {
-        self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
+        self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='bucket-binding' AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
         self.maintenance_guard = self
             .publication_configured
             .then_some(Self::allow_order_maintenance);
@@ -838,7 +837,7 @@ impl Stores {
         if !self.publication_configured {
             return Ok(None);
         }
-        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
+        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='bucket-binding' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
         Ok(Some(serde_json::from_str(&raw)?))
     }
     pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {
@@ -852,7 +851,6 @@ impl Stores {
         } else {
             binding["memberGeneration"]
                 .as_str()
-                .or_else(|| binding["admission"]["member"]["generation"].as_str())
                 .unwrap_or_default()
                 .to_owned()
         };

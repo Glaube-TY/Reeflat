@@ -18,7 +18,7 @@ fn frame_context(index: u64, bytes: usize, last: bool) -> (Nonce, [u8; 13]) {
     (Nonce::assume_unique_for_key(nonce), header)
 }
 
-fn packet_length(length: usize) -> Result<usize> {
+pub(super) fn packet_length(length: usize) -> Result<usize> {
     require(length <= MAX_PULL + 16384, LIMIT)?;
     Ok(PREFIX_SIZE + length + TAG * length.div_ceil(BLOCK_BYTES).max(1))
 }

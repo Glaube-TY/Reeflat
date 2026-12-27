@@ -104,7 +104,7 @@ impl Host {
         if matches!(key, "sync-v1-binding" | "bucket-crossing") && old.as_ref() != Some(value) {
             self.hub_revision.fetch_add(1, Ordering::AcqRel);
         }
-        if matches!(key, "sync-v1-binding" | "s3-relay" | "bucket-binding") {
+        if matches!(key, "sync-v1-binding" | "bucket-binding") {
             s.refresh_publication()?;
         }
         s.changed();

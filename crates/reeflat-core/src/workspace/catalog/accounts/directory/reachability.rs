@@ -12,6 +12,12 @@ fn private_peer(address: &str) -> Option<Ipv4Addr> {
     }
 }
 
+fn local_cache_route(ip: Ipv4Addr, local: Ipv4Addr) -> bool {
+    ip.is_private()
+        && ip != local
+        && ip.octets()[..3] == local.octets()[..3]
+        && !matches!(ip.octets()[3], 0 | 255)
+}
 fn peer_address(route: &Value) -> Option<Ipv4Addr> {
     private_peer(string(route, "address")).or_else(|| private_peer(string(route, "remoteAddress")))
 }
@@ -62,6 +68,56 @@ fn verify_proof(route: &Value, challenge: &[u8], proof: &Value) -> Result<()> {
 }
 
 impl Host {
+    pub(super) fn cache_peer(
+        &self,
+        access: &SyncAccess,
+        epoch: &str,
+    ) -> Result<Option<sync::bucket::Peer>> {
+        let installation = self.vault()?.installation.clone();
+        let rows = self.hub_devices(&Context::default(), access)?;
+        require(access.current(), DENIED)?;
+        for platform in ["docker", "windows"] {
+            for item in rows.as_array().ok_or(BAD)? {
+                if item["platform"] != platform
+                    || item["id"] == installation
+                    || item["online"] != true
+                    || !time::OffsetDateTime::parse(
+                        string(item, "availableUntil"),
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .is_ok_and(|t| t.unix_timestamp() > now())
+                {
+                    continue;
+                }
+                let Ok(route) = valid_peer(item, epoch) else {
+                    continue;
+                };
+                let address = string(&route, "address");
+                let Some(peer) = private_peer(address).filter(|ip| ip.is_private()) else {
+                    continue;
+                };
+                let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+                if socket.connect((peer, 9)).is_err() {
+                    continue;
+                }
+                let std::net::IpAddr::V4(local) = socket.local_addr()?.ip() else {
+                    continue;
+                };
+                if local_cache_route(peer, local) {
+                    return Ok(Some(sync::bucket::Peer {
+                        installation: string(item, "id").into(),
+                        client: sync::HubClient {
+                            channel: None,
+                            address: address.into(),
+                            server_key: string(&route, "serverKey").into(),
+                            remote_address: String::new(),
+                        },
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub fn hub_route_peer(&self) -> Option<Ipv4Addr> {
         let binding = self.setting(BINDING).ok()??;
         if binding["role"] == "client" {
@@ -322,6 +378,21 @@ impl Host {
 }
 
 #[cfg(test)]
+#[test]
+fn cache_routes() {
+    let local = Ipv4Addr::new(192, 168, 9, 3);
+    for peer in [
+        local,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 168, 8, 2),
+        Ipv4Addr::new(192, 168, 9, 0),
+        Ipv4Addr::new(192, 168, 9, 255),
+        Ipv4Addr::new(203, 0, 113, 4),
+    ] {
+        assert!(!local_cache_route(peer, local));
+    }
+    assert!(local_cache_route(Ipv4Addr::new(192, 168, 9, 2), local));
+}
 #[test]
 fn private_peer_selection_and_reachability_pin() -> Result<()> {
     assert_eq!(

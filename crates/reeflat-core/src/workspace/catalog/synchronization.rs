@@ -1,6 +1,4 @@
-use super::super::sync::{
-    B64, HubClient, PeerMember, PeerScope, RelayKeys, S3, Sequence, SignedMember, service_origin,
-};
+use super::super::sync::{B64, HubClient, Sequence, service_origin};
 use super::*;
 use ed25519_dalek::Signer;
 mod conflicts;
@@ -9,7 +7,6 @@ const CROSSING: &str = "bucket-crossing";
 mod mobile_home;
 pub(super) mod mode;
 mod notice;
-mod relay;
 use mode::*;
 #[derive(Clone)]
 pub(super) struct ReplicaLease {
@@ -91,7 +88,6 @@ fn admission_lease_refresh_preserves_all_expiry_boundaries() -> Result<()> {
 }
 
 const BINDING: &str = "sync-v1-binding";
-const RELAY: &str = "s3-relay";
 const BUCKET: &str = "bucket-binding";
 pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
@@ -102,7 +98,6 @@ pub(super) fn browser_operation(name: &str) -> bool {
             | "platform.sync.hosting.read"
             | "platform.sync.hosting.activate"
             | "platform.sync.conflicts.list"
-            | "platform.sync.relay.read"
             | "platform.sync.maintenance.read"
             | "platform.sync.maintenance.change"
             | "platform.local-api.remote-address.read"
@@ -155,12 +150,7 @@ impl Host {
             DENIED,
         )?;
         let v = argument(bytes)?;
-        if ctx.browser_session
-            && matches!(
-                name,
-                "platform.sync.conflicts.list" | "platform.sync.relay.read"
-            )
-        {
+        if ctx.browser_session && name == "platform.sync.conflicts.list" {
             require(
                 !ctx.external_agent && !ctx.browser_desktop && shape(&v, "context", ""),
                 DENIED,
@@ -172,10 +162,7 @@ impl Host {
         let read = op.ends_with(".read")
             || op.ends_with(".list")
             || op.ends_with(".members")
-            || matches!(
-                op,
-                "conflicts.version" | "conflicts.outcome" | "relay.mode-review"
-            );
+            || matches!(op, "conflicts.version" | "conflicts.outcome");
         require(read || !ctx.read_only, DENIED)?;
         let _guard = if op.starts_with("settings.shared.") {
             self.mutation.lock().unwrap()
@@ -226,12 +213,14 @@ impl Host {
         }
         if !read
             && (op.starts_with("hosting.")
-                || op.starts_with("relay.")
+                || op.starts_with("authority.")
                 || op.starts_with("connection.")
                 || op.starts_with("maintenance."))
         {
             require(
-                self.setting(CROSSING)?.is_none() && self.setting(BUCKET)?.is_none(),
+                self.setting(CROSSING)?.is_none()
+                    && self.setting(BUCKET)?.is_none()
+                    && !legacy_relay(&self.root.inner.lock().unwrap())?,
                 CONFLICT,
             )?;
         }
@@ -292,9 +281,6 @@ impl Host {
             let mut status = self.hosting_status()?;
             status["progress"] = progress(&self.root.inner.lock().unwrap())?;
             return Ok(status);
-        }
-        if let Some(kind) = op.strip_prefix("relay.") {
-            return self.relay(ctx, kind, &v);
         }
         if let Some(kind) = op.strip_prefix("conflicts.") {
             return self.conflicts(kind, &v);
@@ -415,8 +401,7 @@ impl Host {
                         &json!({"enabled":v["enabled"]!=false}),
                     )?
                 } else if v["enabled"] != false {
-                    let plan = self.mode("mode-preflight", &json!({"mode":"hub"}))?;
-                    self.mode("mode-apply", &json!({"planId":plan["planId"]}))?;
+                    self.initialize_hub()?;
                 }
             }
             "connection.write"
@@ -697,14 +682,8 @@ impl Host {
         } else {
             Value::Null
         };
-        let relay = if configured {
-            self.setting(RELAY)?.unwrap_or_default()
-        } else {
-            Value::Null
-        };
         let client = binding["role"] == "client" && binding["paused"] != true;
-        let required = relay["phase"] == "join" && relay["paused"] != true
-            || client && empty(&self.root.inner.lock().unwrap())?;
+        let required = client && empty(&self.root.inner.lock().unwrap())?;
         let attempt = {
             let mut gate = self.startup.lock().unwrap();
             require(
@@ -718,8 +697,7 @@ impl Host {
             self.options.backend == "android" && !required && client && self.sync_access().is_ok();
         let result = if deferred_mobile {
             Ok(())
-        } else if !required && (!client && relay["phase"] != "join" || self.sync_access().is_err())
-        {
+        } else if !required && (!client || self.sync_access().is_err()) {
             if client { Err(DENIED) } else { Ok(()) }
         } else {
             std::thread::scope(|scope| {
@@ -735,10 +713,7 @@ impl Host {
                         }
                     }
                 });
-                let outcome = if self.root.offline()
-                    || self.options.force_safe
-                    || !client && relay["phase"] != "join"
-                {
+                let outcome = if self.root.offline() || self.options.force_safe {
                     if required { Err(UNAVAILABLE) } else { Ok(()) }
                 } else if self.sync_access().is_err() {
                     Err(DENIED)
@@ -872,14 +847,9 @@ impl Host {
             require(binding["revoked"] != true, Error("device_revoked"))?;
             require(binding["paused"] != true, UNAVAILABLE)?;
             let account = self.bucket_account()?;
-            return self.root.synchronize_bucket(&account).map(drop);
-        }
-        let relay = self.setting(RELAY)?.unwrap_or_default();
-        if relay["phase"] == "ready" && relay["paused"] != true {
-            self.sync_access().map_err(|_| DENIED)?;
-            return self
-                .relay(ctx, "check", &json!({"context":self.context}))
-                .map(|_| ());
+            self.root.synchronize_bucket(&account)?;
+            self.offer_cache(ctx, &binding);
+            return Ok(());
         }
         let binding = self.setting(BINDING)?.unwrap_or_default();
         if binding["role"] == "receiver" {
@@ -1287,13 +1257,9 @@ impl Host {
         let Ok(access) = self.sync_access() else {
             return Ok(false);
         };
-        let binding = self.setting(BINDING)?.unwrap_or_default();
-        let role = if let Some(bucket) = self.setting(BUCKET)? {
-            bucket
-        } else if binding.is_object() {
-            binding
-        } else {
-            self.setting(RELAY)?.unwrap_or_default()
+        let role = match self.setting(BUCKET)? {
+            Some(bucket) => bucket,
+            None => self.setting(BINDING)?.unwrap_or_default(),
         };
         Ok(
             (matches!(role["role"].as_str(), Some("receiver" | "hub" | "client"))
@@ -1322,6 +1288,7 @@ impl Host {
             return Ok(());
         }
         if !want {
+            self.lan.clear();
             self.mounted.store(false, Ordering::Release);
             self.sync_contact.store(false, Ordering::Release);
             self.streaming.store(false, Ordering::Release);
@@ -1685,17 +1652,14 @@ impl Host {
             require(self.options.backend == "windows", DENIED)?;
         }
         if self.setting(BINDING)?.is_none() {
+            require(!legacy_relay(&self.root.inner.lock().unwrap())?, CONFLICT)?;
             self.sync_credentials(&Context::default(), false)?;
         }
         self.prepare_hosted_candidate()
     }
     pub(super) fn prepare_hosted_candidate(&self) -> Result<String> {
         if self.setting(BINDING)?.is_none() {
-            let plan = match self.setting("sync-mode-switch")? {
-                Some(p) if p["target"] == "hub" && p["stage"] != "" => p["id"].clone(),
-                _ => self.mode("mode-preflight", &json!({"mode":"hub"}))?["planId"].clone(),
-            };
-            self.mode("mode-apply", &json!({"planId":plan}))?;
+            self.initialize_hub()?;
         }
         let server = self.authority()?.ok_or(DENIED)?;
         server.local_publication(timestamp_ms())?;
@@ -1758,10 +1722,53 @@ impl Host {
         Ok(Some(server))
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Host {
-    #[expect(deprecated)]
+    pub fn provides_bucket_cache(&self) -> bool {
+        self.replication_mounted()
+            && self.lan.populated()
+            && !self.closed.load(Ordering::Acquire)
+            && !self.root.offline()
+            && matches!(self.options.backend.as_str(), "docker" | "windows")
+            && self.root.lan_enabled().unwrap_or(false)
+    }
+    pub fn serve_bucket_stream(
+        &self,
+        socket: impl std::io::Read + std::io::Write,
+        ip: std::net::Ipv4Addr,
+    ) -> Result<()> {
+        require(self.provides_bucket_cache() && ip.is_private(), DENIED)?;
+        let (mut stream, channel) = self.root.accept_cache(socket, ip)?;
+        self.root
+            .serve_cache(&self.bucket_account()?, &mut stream, channel)
+    }
     pub fn listener_config(&self, address: std::net::Ipv4Addr) -> Result<rustls::ServerConfig> {
+        self.root.listener_config(address)
+    }
+}
+#[cfg(any(windows, target_os = "linux"))]
+impl Root {
+    pub(in crate::workspace) fn accept_cache<T: std::io::Read + std::io::Write>(
+        &self,
+        mut socket: T,
+        ip: std::net::Ipv4Addr,
+    ) -> Result<(rustls::StreamOwned<rustls::ServerConnection, T>, [u8; 32])> {
+        let mut connection = rustls::ServerConnection::new(Arc::new(self.listener_config(ip)?))
+            .map_err(|_| DENIED)?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut socket)?;
+        }
+        require(
+            connection.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+            DENIED,
+        )?;
+        let channel = connection
+            .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+            .map_err(|_| DENIED)?;
+        Ok((rustls::StreamOwned::new(connection, socket), channel))
+    }
+    #[expect(deprecated)]
+    fn listener_config(&self, address: std::net::Ipv4Addr) -> Result<rustls::ServerConfig> {
         use rcgen::{
             CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, KeyPair,
             KeyUsagePurpose, PKCS_ED25519, SerialNumber,
@@ -1771,8 +1778,8 @@ impl Host {
             address.is_private() || address.is_loopback() || address.is_link_local(),
             DENIED,
         )?;
-        self.root.prepare_sync_identity()?;
-        let identity = self.root.signing_identity()?;
+        self.prepare_sync_identity()?;
+        let identity = self.signing_identity()?;
         let mut encoded = [0u8; 48];
         encoded[..16].copy_from_slice(&[
             0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,

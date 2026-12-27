@@ -143,6 +143,95 @@ fn openapi_and_mcp_match_reference() {
     result["content"][0]["text"] = fixture["mcp"]["content"][0]["text"].clone();
     assert_eq!(result, fixture["mcp"]);
 }
+#[tokio::test]
+async fn cache_upgrade_requires_private_origin_no_credentials_and_a_provider() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path();
+    let secret = base.join("key");
+    std::fs::write(&secret, [31; 32]).unwrap();
+    let key = Arc::new(VolumeKey::read(&secret).unwrap());
+    let root = Root::open(&base.join("workspace"), workspace::Intent::Create, key).unwrap();
+    let settings = base.join("settings");
+    std::fs::create_dir(&settings).unwrap();
+    let host = open_host(Arc::new(root), &settings, "docker", "browser-desktop").unwrap();
+    let routes = |origin: String| {
+        Gateway {
+            host: Some(host.clone()),
+            hub: None,
+            origin,
+            bearer: "owner".into(),
+            password: String::new(),
+            api_enabled: true,
+            hub_enabled: true,
+        }
+        .routes(Context::default())
+    };
+    let request = |authority: &str| {
+        Request::post("/api/sync/cache")
+            .header("host", authority)
+            .header("connection", "Upgrade")
+            .header("upgrade", "reeflat-cache-v1")
+            .header("content-length", "0")
+    };
+    let authority = format!("{}:8787", std::net::Ipv4Addr::new(10, 0, 0, 7));
+    let origin = format!("http://{authority}");
+    let gateway = routes(origin.clone());
+    let valid = || request(&authority);
+    assert_eq!(
+        gateway
+            .clone()
+            .oneshot(valid().body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    for endpoint in [
+        "localhost",
+        "127.0.0.1",
+        "192.0.2.1",
+        "example.invalid",
+        "[::1]",
+    ] {
+        let response = routes(format!("http://{endpoint}"))
+            .oneshot(request(endpoint).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    for invalid in [
+        request("other.invalid"),
+        valid().method("GET"),
+        valid().uri("/api/sync/cache?mode=read"),
+        valid().uri(format!("{origin}/api/sync/cache")),
+        valid().header("origin", origin.as_str()),
+        valid().header("authorization", "Bearer owner"),
+        valid().header("cookie", "session=unused"),
+        valid().header(crate::clients::HEADER, "client"),
+        valid().header("proxy-authorization", "unused"),
+        valid().header("transfer-encoding", "chunked"),
+        valid().header("connection", "close"),
+        valid().header("upgrade", "other"),
+        valid().header("content-length", "1"),
+    ] {
+        let response = gateway
+            .clone()
+            .oneshot(invalid.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    assert_eq!(
+        gateway
+            .oneshot(valid().body(Body::from("extra")).unwrap())
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    host.close();
+}
+
 async fn send(routes: &Router, path: &str, token: &str, input: Value) -> (u16, Value) {
     let builder = Request::builder()
         .uri(path)
@@ -248,9 +337,7 @@ async fn same_principal_distinct_entries_and_revocation() {
     let desktop_call = |key: &str, operation: &str| {
         let input = if matches!(
             operation,
-            "platform.sync.maintenance.read"
-                | "platform.sync.conflicts.list"
-                | "platform.sync.relay.read"
+            "platform.sync.maintenance.read" | "platform.sync.conflicts.list"
         ) {
             json!({"context":host.context()})
         } else {
@@ -369,7 +456,7 @@ async fn same_principal_distinct_entries_and_revocation() {
             mobile,
             "platform.sync.relay.read",
             json!({"context":host.context()}),
-            true,
+            false,
         ),
         (
             token,

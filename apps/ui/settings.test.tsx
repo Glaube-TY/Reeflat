@@ -76,16 +76,18 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  ];
  const recovery=initial.startsWith("resume-"),role=initial.split("-")[1],switching=initial==="switch-race";
  const sync=recovery||initial.startsWith("sync-")||["","pending","retired"].includes(initial);
- const fresh=["sync-first","sync-weak","sync-strong","sync-join"].includes(initial);
- const bucket=["sync-weak","sync-strong","sync-rotate","sync-unlock","sync-clean","sync-limited","sync-empty"].includes(initial);
- const local=fresh?"none":bucket?"bucket":"hub",mode=initial==="sync-first"?"none":bucket?"bucket":"hub";
+ const legacy=initial==="sync-retired-storage",moved=initial.startsWith("sync-moved-"),traffic=initial.startsWith("sync-lan");
+ const fresh=legacy||["sync-first","sync-weak","sync-strong","sync-strong-dark","sync-join"].includes(initial);
+ const bucket=traffic||initial.startsWith("sync-rotate")||["sync-weak","sync-strong","sync-strong-dark","sync-unlock","sync-clean","sync-limited","sync-empty","sync-moved-hub"].includes(initial);
+ const local=fresh?"none":bucket?"bucket":"hub",mode=initial==="sync-first"||legacy?"none":moved?bucket?"hub":"bucket":bucket?"bucket":"hub";
+ const lan={enabled:false,originBytes:"0",peerBytes:"0",localBytes:"4500",servedBytes:"17179869184",fallbacks:2,handshakeMs:15,queueMs:8};
  const progress={protocol:2,received:3,materialized:2,pendingMaterialization:0,conflicts:initial?0:1,validationFailed:0,pendingSend:0,pendingReceive:0};
  let stage=initial,fail=true,issued=false,resumed=false,switched=false;
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
  const app=await open("./App.tsx",{width,height:800,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
-  ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language,mode:"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
+  ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language,mode:initial==="sync-strong-dark"?"dark":"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.preferences":()=>JSON.stringify({minimizeToTray:false,startupBehavior:"restore-last"}),
   "window.zoom":()=>JSON.stringify({value:100}),
@@ -109,7 +111,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
     "platform.sync.maintenance.read":initial?review():{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
     "platform.sync.status.read":progress,
-    "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved:false,weak:initial==="sync-limited",pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
+    "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved,legacyRelay:legacy,lan:traffic?lan:undefined,weak:initial==="sync-limited",pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
     "platform.sync.hosting.read":{role:recovery?role:local==="hub"?"hub":"",configured:!fresh,revoked:recovery&&!resumed,active:!fresh&&(!recovery||resumed),remoteAddress:"",progress},
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
@@ -139,15 +141,31 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     const busy=initial==="maintenance-busy";
     return JSON.stringify({ok:true,result:{complete:!busy,candidates:3,reclaimableBytes:"4294967296",removed:input.reclaim?2:0,removedBytes:input.reclaim?"4294967296":"0",skipped:1,oldestSeconds:2592000,finishedAt:1750000000000,reason:busy?"busy":""}});
    }
+   if(operationId==="platform.sync.bucket.read"&&input.scope==="lan"){
+    device.push(input);lan.servedBytes="17179873333";
+    return JSON.stringify({ok:true,result:{lan}});
+   }
    if(operationId==="platform.sync.bucket.change"){
     writes.push(input);
+    if(input.action==="rotate"&&initial.startsWith("sync-rotate-"))return JSON.stringify({ok:false,code:initial.slice("sync-rotate-".length)});
+    if(input.action==="lan"){
+     lan.enabled=input.enabled;
+     return JSON.stringify({ok:true,result:{lan}});
+    }
+    if(input.action==="verify-attachment"){
+     if(initial==="sync-lan-empty")return JSON.stringify({ok:false,code:"missing_attachment"});
+     const source=lan.enabled?"peerBytes":"originBytes";
+     const verified={bytes:"12582912",originBytes:"0",peerBytes:"0",elapsedMs:209,requests:lan.enabled?0:3,storageMs:lan.enabled?0:89};
+     verified[source]="12583333";lan[source]=verified[source];
+     return JSON.stringify({ok:true,result:{lan,verified}});
+    }
     if(["analyze","reclaim"].includes(input.action)){
      const clean=input.action==="reclaim";
      return JSON.stringify({ok:true,result:{complete:true,objects:5,retained:3,candidates:2,owned:initial==="sync-empty"?0:1,removed:clean?1:0,removedBytes:clean?"2048":"0",conditionalDelete:clean}});
     }
     if(input.action==="check"&&initial==="sync-clean")return JSON.stringify({ok:false,code:"bucket_page_too_large"});
     if(input.action==="unlock")resumed=true;
-    const result=input.action==="copy"?{spaceId:"example-space",targetDir:"example-directory"}:input.action==="probe"?{strong:initial==="sync-strong"}:input.action==="preview"?{space:"Shared",updated:1750000000000,revision:4,digest:"root"}:{ok:true};
+    const result=input.action==="copy"?{spaceId:"example-space",targetDir:"example-directory"}:input.action==="probe"?{strong:initial.startsWith("sync-strong")}:input.action==="preview"?{space:"Shared",updated:1750000000000,revision:4,digest:"root"}:{ok:true};
     return JSON.stringify({ok:true,result});
    }
    if(operationId==="platform.sync.hosting.activate"){
@@ -254,7 +272,7 @@ test("首次开启需二次确认密码，已有中枢只请求一次密码",asy
   expect(join.app.shows("id:确认同步密码")).toBe(false);expect(join.writes).toEqual([]);
  }finally{join.app.dispose();}
 });
-for(const strength of ["weak","strong"])test("独立存储实测兼容性后才允许预览 "+strength,async()=>{
+for(const strength of ["weak","strong","strong-dark"])test("独立存储实测兼容性后才允许预览 "+strength,async()=>{
  const {app,writes}=await settingsApp(1280,"sync-"+strength);
  try{
   await app.press("id:settings-tab-sync");await app.waitFor("id:服务地址");
@@ -263,9 +281,14 @@ for(const strength of ["weak","strong"])test("独立存储实测兼容性后才�
   await app.type("id:用户名","sample");await app.type("id:存储服务密码","sample");
   await app.press("id:检测兼容性");
   await app.waitFor("text:"+(strength==="weak"?"仅支持追加恢复，暂不可作为多端主同步":"强兼容 · 支持多端同步"));
-  expect(app.shows("id:预览已有空间")).toBe(strength==="strong");
+  expect(app.shows("id:预览已有空间")).toBe(strength!=="weak");
   expect(writes.length).toBe(1);
-  if(strength==="weak")return;
+  if(strength==="weak"){
+   expect(app.viewStyle("id:sync-caution")?.cornerRadii).toEqual([8,8,8,8]);
+   return;
+  }
+  expect(app.spanStyle("text:强兼容 · 支持多端同步").color).toBe(strength==="strong-dark"?"#93d2acff":"#2f7251ff");
+  if(strength==="strong-dark")return;
   await app.scroll("id:settings-content-sync",1200);await app.type("id:同步密码","example-A");await app.press("id:预览已有空间");
   await app.waitFor("text:Shared");expect(writes.length).toBe(2);
   await app.scroll("id:settings-content-sync",1200);await app.press("id:确认加入");await app.waitUntil(()=>writes.length===3);
@@ -298,6 +321,91 @@ test("改密与对端重新解锁分别提交，详情默认折叠",async()=>{
     expect(writes).toEqual([]);await app.press("id:修改同步密码");await app.waitUntil(()=>writes.length===1);
     expect(writes).toEqual([{context:"ctx",action:"rotate",password:"example-A",nextPassword:"example-B"}]);
    }
+  }finally{app.dispose();}
+ }
+});
+test("旧存储只引导新空间，不提供原地接入",async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-retired-storage");
+ try{
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("text:旧版存储同步已停用。本机数据已保留。请新建数据空间后重新连接。");
+  for(const selector of ["text:独立存储","text:数据中枢","id:继续同步","id:高级详情"])expect(app.shows(selector)).toBe(false);
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+for(const [code,message] of [
+ ["sync_old_password_mismatch","当前同步密码不正确，请重新输入"],
+ ["sync_password_updated","同步密码已更新，请输入新同步密码继续同步"],
+ ["forbidden","设备或授权尚未获准继续，原记录已保留。"],
+ ["bucket_unlock_unavailable","无法验证存储，请检查地址、证书和访问权限。"]
+])test("改密失败仅在旧密码明确不符时就近报错并恢复焦点 "+code,async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-rotate-"+code);
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:修改同步密码");await app.press("id:修改同步密码");
+  await app.type("id:当前同步密码","example-A");await app.type("id:新同步密码","example-B");await app.type("id:确认新密码","example-B");
+  await app.press("id:修改同步密码");await app.waitFor("text:"+message);
+  expect(writes.length).toBe(1);
+  expect(app.shows("text:同步密码不正确，请重新输入")).toBe(false);
+  expect(app.shows("text:当前同步密码不正确，请重新输入")).toBe(code==="sync_old_password_mismatch");
+  if(code!=="sync_old_password_mismatch")return;
+  expect(app.shows("id:sync-caution")).toBe(false);
+  await app.keyboard.press("end");await app.keyboard.press("backspace");
+  expect(app.value("id:当前同步密码")).toBe("example-");
+  expect(app.value("id:确认新密码")).toBe("example-B");
+  expect(app.shows("text:"+message)).toBe(false);
+ }finally{app.dispose();}
+});
+for(const language of ["zh","en"] as const)test("移交方向与迁移目标明确 "+language,async()=>{
+ const zh=language==="zh";
+ for(const initial of ["sync-online","sync-rotate","sync-moved-hub","sync-moved-storage"]){
+  const {app,writes}=await settingsApp(1280,initial,false,undefined,language);
+  try{
+   await app.press("id:settings-tab-sync");
+   if(initial.startsWith("sync-moved")){
+    const hub=initial==="sync-moved-hub";
+    await app.waitFor("text:"+(hub?zh?"已切换为数据中枢":"Sync switched to a data hub":zh?"已切换为独立存储":"Sync switched to independent storage"));
+    await app.waitFor(zh?"id:继续同步":"id:Continue syncing");
+   }else{
+    const action=zh?"id:切换同步方式":"id:Switch sync method";
+    await app.waitFor(action);await app.press(action);
+    if(initial==="sync-rotate")await app.waitFor(zh?"text:将此设备设为新中枢":"text:Make this device the new hub");
+    else{
+     const prefix=zh?"text:从此中枢切换到 ":"text:Switch from this hub to ";
+     await app.waitFor(prefix+"S3");await app.press("text:WebDAV");await app.waitFor(prefix+"WebDAV");
+    }
+   }
+   expect(writes).toEqual([]);
+  }finally{app.dispose();}
+ }
+});
+test("局域网加速遵守关闭偏好，按需刷新与核验本次字节来源",async()=>{
+ const {app,writes,device}=await settingsApp(1280,"sync-lan");
+ try{
+  const toggle="label:局域网加速",verify="id:核验附件",details="id:高级详情",content="id:settings-content-sync";
+  await app.press("id:settings-tab-sync");await app.waitFor(details);
+  expect(app.shows(toggle)).toBe(false);expect(app.shows(verify)).toBe(false);
+  await app.press(details);await app.waitFor(toggle);await app.scroll(content,1600);
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+  for(const value of ["17179869184 B","4500 B","15 ms","8 ms","失败回源次数"])expect(app.shows("text:"+value)).toBe(true);
+  await app.press("id:刷新统计");await app.waitFor("text:17179873333 B");
+  expect(device).toEqual([{context:"ctx",scope:"lan"}]);expect(writes).toEqual([]);
+  await app.press(verify);await app.waitFor("text:内容一致 · 12582912 B · 209 ms");await app.waitFor("text:存储读入 12583333 B · 局域网读入 0 B");
+  await app.press(toggle);await app.waitUntil(()=>app.accessibility(toggle)?.checked==="true");
+  expect(app.shows("text:内容一致 · 12582912 B · 209 ms")).toBe(false);
+  await app.press(verify);await app.waitFor("text:存储读入 0 B · 局域网读入 12583333 B");await app.waitFor("text:存储读取 0 次 · 0 ms");
+  await app.press(toggle);await app.waitUntil(()=>app.accessibility(toggle)?.checked==="false");
+  expect(writes).toEqual([{context:"ctx",action:"verify-attachment"},{context:"ctx",action:"lan",enabled:true},{context:"ctx",action:"verify-attachment"},{context:"ctx",action:"lan",enabled:false}]);
+ }finally{app.dispose();}
+});
+test("核验无可用附件时提示，数据中枢不提供独立存储加速入口",async()=>{
+ for(const hub of [false,true]){
+  const {app,writes}=await settingsApp(1280,hub?"sync-online":"sync-lan-empty");
+  try{
+   await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");await app.scroll("id:settings-content-sync",1600);
+   expect(app.shows("label:局域网加速")).toBe(!hub);expect(app.shows("id:核验附件")).toBe(!hub);
+   if(hub){expect(writes).toEqual([]);continue;}
+   await app.press("id:核验附件");await app.waitFor("text:暂无已同步的多块附件可核验。");
+   expect(writes).toEqual([{context:"ctx",action:"verify-attachment"}]);
   }finally{app.dispose();}
  }
 });

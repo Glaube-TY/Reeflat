@@ -157,6 +157,7 @@ pub struct Host {
     context: String,
     startup: Mutex<sync::Startup>,
     authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
+    lan: sync::bucket::Cache,
     hosted_pin: std::sync::OnceLock<String>,
     hub_revision: AtomicU64,
     channel: Mutex<Option<Arc<sync::Channel>>>,
@@ -368,6 +369,7 @@ impl Host {
             trusted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
+            lan: Default::default(),
             hosted_pin: Default::default(),
             hub_revision: AtomicU64::default(),
             channel: Mutex::default(),
@@ -802,6 +804,7 @@ impl Host {
         self.providers.stop_runs();
         let thread = {
             let mut slot = self.replication.lock().unwrap();
+            self.lan.clear();
             self.mounted.store(false, Ordering::Release);
             slot.take()
         };

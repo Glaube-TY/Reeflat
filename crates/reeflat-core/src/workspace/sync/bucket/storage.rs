@@ -154,8 +154,8 @@ impl Endpoint {
         url.set_path(&format!(
             "{}{}/{}",
             self.base.path(),
-            relay::escape(&self.prefix, true),
-            relay::escape(key, true)
+            transport::escape(&self.prefix, true),
+            transport::escape(key, true)
         ));
         Ok(url)
     }
@@ -434,11 +434,11 @@ impl Endpoint {
         let directory = format!("{}/", self.prefix);
         for _ in 0..2048 {
             let mut url = self.base.clone();
-            let prefix = relay::escape(&format!("{}/", self.prefix), false);
+            let prefix = transport::escape(&format!("{}/", self.prefix), false);
             let page = if token.is_empty() {
                 String::new()
             } else {
-                format!("continuation-token={}&", relay::escape(&token, false))
+                format!("continuation-token={}&", transport::escape(&token, false))
             };
             url.set_query(Some(&format!(
                 "{page}list-type=2&max-keys=64&prefix={prefix}"
@@ -576,7 +576,7 @@ impl Endpoint {
             let mut url = self.base.clone();
             for segment in self.prefix.split('/') {
                 url = url
-                    .join(&(relay::escape(segment, false) + "/"))
+                    .join(&(transport::escape(segment, false) + "/"))
                     .map_err(|_| INVALID)?;
                 self.mkdir(url.clone())?
             }

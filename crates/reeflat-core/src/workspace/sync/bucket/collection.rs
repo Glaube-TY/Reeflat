@@ -107,7 +107,13 @@ impl Page {
         Ok(false)
     }
 
-    pub(super) fn prepare(&mut self, bucket: &Bucket<'_>, root: &Root, batch: &str) -> Result<()> {
+    pub(super) fn prepare(
+        &mut self,
+        bucket: &Bucket<'_>,
+        root: &Root,
+        batch: &str,
+        mut staged: Option<&mut lan::Packets>,
+    ) -> Result<()> {
         require(self.files.is_empty() && self.index.is_none(), INTEGRITY)?;
         let files = blobs(&self.batches)?;
         if self.needs_index(&files)? {
@@ -120,6 +126,7 @@ impl Page {
                     blob,
                     root.sync_object(blob)?,
                     batch,
+                    staged.as_deref_mut(),
                 )?);
             }
         }

@@ -23,6 +23,8 @@ mod authority;
 mod collection;
 mod crossing;
 mod format;
+mod lan;
+pub(in crate::workspace) use lan::{Cache, Network, Peer};
 mod publication;
 mod rotation;
 mod transfer;
@@ -359,7 +361,13 @@ impl Bucket<'_> {
         let writer = root.generation().device_id;
         let revision = mark.revision.checked_add(1).ok_or(LIMIT)?;
         let batch = collection::batch_key(revision)?;
-        page.prepare(self, root, &batch)?;
+        let pool = account
+            .network
+            .as_ref()
+            .filter(|_| root.lan_enabled().unwrap_or(false))
+            .map(|n| (n.cache, n.cache.revision()));
+        let mut staged = lan::Packets::default();
+        page.prepare(self, root, &batch, pool.map(|_| &mut staged))?;
         let mut writers = mark.writers.clone();
         let bytes = encode(&page)?;
         let tip = next_tip(writers.get(&writer), &bytes)?;
@@ -394,6 +402,9 @@ impl Bucket<'_> {
         let current = self.endpoint.head()?.ok_or(DOWN)?;
         if current.body == packet {
             require(tag != Some(&current.tag), WEAK)?;
+            if let Some((pool, revision)) = pool {
+                pool.publish(staged, &mark.hash, &verified.hash, revision);
+            }
             return Ok(true);
         }
         if tag.is_none() {

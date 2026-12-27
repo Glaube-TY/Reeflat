@@ -488,14 +488,16 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         account.bind(&blank)?;
         let live = account.mode()?;
         let mut permit = authority::Reader::admit(&blank, &blank, &account, &live)?;
+        let mut download =
+            lan::Download::new(&blank, &bucket.keys, &account, &live, String::new(), false)?;
         let mut altered = snapshot.clone();
         altered.through = Sequence(16);
         assert_eq!(
-            bucket.restore_snapshot(&blank, &altered, &mut permit),
+            bucket.restore_snapshot(&blank, &altered, &mut permit, &mut download),
             Err(STALE)
         );
         assert_eq!(blank.watermark(&epoch)?.0, 0);
-        bucket.restore_snapshot(&blank, &snapshot, &mut permit)?;
+        bucket.restore_snapshot(&blank, &snapshot, &mut permit, &mut download)?;
         assert_eq!(blank.watermark(&epoch)?.0, 17);
         assert_eq!(
             blank.entity("content", "entry", &entity)?,
@@ -513,7 +515,9 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         peer.connect_bucket(&bucket, &account)?;
         account.bind(&peer)?;
         let mut peer_permit = authority::Reader::admit(&peer, &peer, &account, &live)?;
-        bucket.restore_snapshot(&peer, &snapshot, &mut peer_permit)?;
+        let mut reader =
+            lan::Download::new(&peer, &bucket.keys, &account, &live, String::new(), false)?;
+        bucket.restore_snapshot(&peer, &snapshot, &mut peer_permit, &mut reader)?;
         assert_eq!(peer.pending_batches(&epoch)?, pending);
         assert_eq!(peer.watermark(&epoch)?.0, 17);
         let (mut location, credentials): (Value, Value) =
@@ -574,6 +578,24 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         println!(
             "verified 17-entry snapshot, two-part archive, lost ack, competing cut and irreversible seal"
         );
+    } else {
+        let held: Batch = serde_json::from_slice(&pending[0])?;
+        let writer = peer.signing_identity()?.verifying_key();
+        submit(&held, writer.as_bytes())?;
+        submit(&held, writer.as_bytes())?;
+        assert_eq!(source.watermark(&epoch)?.0, 18);
+        let echoed = source.bucket_history(&epoch, 17, 18)?;
+        assert_eq!(echoed.len(), 1);
+        assert_eq!(echoed[0].request_id(), held.request_id);
+        accept(&echoed[0])?;
+        accept(&echoed[0])?;
+        assert!(peer.pending_batches(&epoch)?.is_empty());
+        assert_eq!(peer.watermark(&epoch)?.0, 18);
+        let resumed = &held.units[0].changes[0].entity_id;
+        let received = source.entity("content", "entry", resumed)?;
+        assert_eq!(received["revision"], "1");
+        assert_eq!(peer.entity("content", "entry", resumed)?, received);
+        assert_eq!(peer.entity("content", "entry", &entity)?["deleted"], true);
     }
     Ok(())
 }
@@ -677,6 +699,7 @@ impl Office {
             }
         };
         Ok(Account {
+            network: None,
             permits: Box::new(|term, members| {
                 term == 7
                     && self.members.load(Ordering::SeqCst) == members
@@ -703,6 +726,8 @@ fn read_note(root: &Root, file: &str, revision: i64, content: &str) -> Result<()
         )?;
     require(row["contentBase64"] == STANDARD.encode(content), INTEGRITY)
 }
+#[cfg(any(windows, target_os = "linux"))]
+mod cache;
 fn lifecycle(endpoint: &Endpoint) -> Result<()> {
     let office = Office::new()?;
     let alice = office.session()?;
@@ -984,11 +1009,19 @@ fn large(
         .find(|p| p.blob() == &blob)
         .unwrap()
         .clone();
+    let live = bob.mode()?;
+    let mut download = lan::Download::new(peer, &b.keys, bob, &live, verified.hash, false)?;
     wrong.parts.pop();
-    assert_eq!(b.keys.receive(b.endpoint, &wrong, peer), Err(INTEGRITY));
+    assert_eq!(
+        b.keys.receive(b.endpoint, &wrong, peer, &mut download),
+        Err(INTEGRITY)
+    );
     wrong.parts.push(parts[17].clone());
     wrong.parts.push(parts[17].clone());
-    assert_eq!(b.keys.receive(b.endpoint, &wrong, peer), Err(INTEGRITY));
+    assert_eq!(
+        b.keys.receive(b.endpoint, &wrong, peer, &mut download),
+        Err(INTEGRITY)
+    );
     assert!(b.keys.download(b.endpoint, &parts[1], Some(0)).is_err());
     let key = &parts[9].key;
     let existing = b.endpoint.get(key, MAX_PACKET)?.unwrap();

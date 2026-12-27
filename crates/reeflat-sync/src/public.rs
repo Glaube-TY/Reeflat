@@ -66,7 +66,6 @@ impl Public<'_> {
                     "platform.extensions.",
                     "platform.agent.",
                     "platform.local-api.",
-                    "platform.sync.relay.",
                     "platform.sync.bucket.",
                 ]
                 .iter()

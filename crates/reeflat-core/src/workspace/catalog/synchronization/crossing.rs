@@ -116,7 +116,12 @@ impl Host {
     fn storage_read(&self, ctx: &Context) -> Result<Value> {
         let (local, binding) = self.local_connection()?;
         let journal = self.setting(CROSSING)?;
-        let cloud = self.cloud_mode(ctx);
+        let legacy = local == "none" && legacy_relay(&self.root.inner.lock().unwrap())?;
+        let cloud = if legacy {
+            Ok(Value::Null)
+        } else {
+            self.cloud_mode(ctx)
+        };
         let connected = local != "hub"
             || self
                 .channel
@@ -151,12 +156,17 @@ impl Host {
         } else {
             Ok(0)
         };
+        let lan = if local == "bucket" {
+            self.lan.status(self.root.lan_enabled()?)
+        } else {
+            Value::Null
+        };
         let stores = self.root.inner.lock().unwrap();
         let counts = stores.sync_counts(string(&binding, "epoch"))?;
         let dirty =
             number(&counts, "pending") + number(&counts, "unknown") + number(&counts, "drafts");
         Ok(
-            json!({"mode":mode,"local":local,"kind":string(&binding,"kind"),"active":local!="none"&&!paused&&connected,"paused":paused,"revoked":revoked,
+            json!({"lan":lan,"legacyRelay":legacy,"mode":mode,"local":local,"kind":string(&binding,"kind"),"active":local!="none"&&!paused&&connected,"paused":paused,"revoked":revoked,
         "unlock":binding["reason"]=="sync_password_updated","moved":moved,"canHost":matches!(self.options.backend.as_str(),"windows"|"docker"),
         "source":binding["role"]=="hub"&&live["hub"]["hubId"]==live["installationId"],"term":number(&live,"term"),"memberGen":number(&live,"memberGen"),
         "revision":revision.as_ref().copied().unwrap_or(0),"generation":number(&binding,"generation"),"dirty":dirty,"conflicts":counts["conflicts"],"pending":journal.is_some()||live["pending"].is_object(),
@@ -428,6 +438,26 @@ impl Host {
         }
     }
     pub(super) fn storage_operation(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
+        if op == "read" && v["scope"] == "lan" {
+            require(
+                shape(v, "context scope", "") && self.setting(BUCKET)?.is_some(),
+                INVALID,
+            )?;
+            return Ok(json!({"lan":self.lan.status(self.root.lan_enabled()?)}));
+        }
+        if op == "change" && v["action"] == "lan" {
+            require(
+                shape(v, "context action enabled", "")
+                    && self.setting(BUCKET)?.is_some()
+                    && !self.options.force_safe,
+                DENIED,
+            )?;
+            let enabled = v["enabled"].as_bool().ok_or(INVALID)?;
+            let previous = self.setting("bucket-lan")?;
+            self.save("bucket-lan", previous.as_ref(), &json!({"enabled":enabled}))?;
+            self.lan.clear();
+            return Ok(json!({"lan":self.lan.status(enabled)}));
+        }
         if op == "read" {
             require(shape(v, "context", ""), INVALID)?;
             return self.storage_read(ctx);
@@ -449,6 +479,10 @@ impl Host {
             require(shape(v, "context action", ""), INVALID)?;
             return self.independent_copy(ctx);
         }
+        require(
+            !legacy_relay(&self.root.inner.lock().unwrap())?,
+            Error("sync_switch_unsettled"),
+        )?;
         let access = self.sync_access().map_err(|_| DENIED)?;
         if matches!(action, "probe" | "preview") {
             let endpoint = Endpoint::new(&v["location"], &v["credentials"])?;
@@ -479,6 +513,17 @@ impl Host {
                 self.advance_crossing(ctx, &old, journal, password, true)?;
             }
             return Ok(json!({"ok":true}));
+        }
+        if action == "verify-attachment" {
+            require(
+                bucket && shape(v, "context action", "") && self.replication_mounted(),
+                DENIED,
+            )?;
+            let verified = self.root.verify_attachment(&self.bucket_account()?)?;
+            self.offer_cache(ctx, &old);
+            return Ok(
+                json!({"lan":self.lan.status(self.root.lan_enabled()?),"verified":verified}),
+            );
         }
         if matches!(action, "analyze" | "reclaim") {
             require(shape(v, "context action", ""), INVALID)?;

@@ -80,12 +80,6 @@ fn oracle() -> Result<()> {
     assert!(receive_segments(&cut, &wire[..], std::io::sink(), 5).is_err());
     *wire.last_mut().unwrap() ^= 1;
     assert!(receive_segments(&cut, &wire[..], std::io::sink(), 6).is_err());
-    let keys = RelayKeys::new(&[37; 32], "space", "epoch")?;
-    let recovery = RelayKeys::recovery(&[37; 32]);
-    assert_eq!(RelayKeys::recover(&recovery)?, [37; 32]);
-    let name = format!("blobs/{}", keys.opaque("", &Sha256::digest(b"sample"))?);
-    let wire = "AQAAAAAAAAAGfteDaCbkPHfIVNhKrybC+o977HpDsUai7zTakyf5Z9wp/W7jqqbjeuTnLfo4D6jgnD2iHJcuCUy91C+UEWotT35et5NBzVOzONUSl0zj6f/2uCcTmBrESDdmf1W4GA==";
-    assert_eq!(keys.open("blob", &name, &decode(wire)?)?, b"sample");
     let s3 = bucket("https://objects.example.org")?;
     let url = url::Url::parse(
         "https://objects.example.org/bucket?continuation-token=next&list-type=2&prefix=notes%2F",
@@ -100,9 +94,9 @@ fn oracle() -> Result<()> {
             ("x-amz-date".into(), "20231114T221320Z".into()),
         ]),
     )?;
-    println!(
-        "RELAY {}",
-        json!({"auth":auth,"recovery":recovery,"name":name,"wire":wire})
+    assert_eq!(
+        auth,
+        "AWS4-HMAC-SHA256 Credential=demo/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=2bf39be85b87ffee2e2ad7379ecca53d29ebcce48e352ceab14663459ba69afb"
     );
     Ok(())
 }
@@ -471,7 +465,7 @@ fn three_devices() -> Result<()> {
     assert_eq!(hub.server_key(), pin);
     let wrong = b.signed_probe(&device_key, None, &ticket(&b, &account, at)?, None)?;
     assert!(hub.handshake(&wrong, true, true, at).is_err());
-    let local = Loopback::start(Some(hub.clone()))?;
+    let local = Loopback::listen(hub.clone(), None)?;
     let welcome = |r: &Root, ms: i64| -> Result<Value> {
         let probe = r.signed_probe(
             &hub.server_key(),
@@ -750,7 +744,6 @@ fn three_devices() -> Result<()> {
         "HUB {}",
         json!({"requests":["cold-v1","cold-v1/pack"],"cut":cut.id()?,"history":cut.history,"state":cut.state,"watermark":c.watermark(&epoch)?,"bytes":wire.len(),"events":events.len(),"groups":hub.measurements()})
     );
-    relay_transfer(&a, &b, &account, at)?;
     Ok(())
 }
 use std::{
@@ -799,7 +792,7 @@ fn pinned_blob_resume_and_download() -> Result<()> {
         keys(),
         pin.clone(),
     )?;
-    let local = Loopback::listen(Some(Arc::new(hub)), Some(Arc::new(tls)))?;
+    let local = Loopback::listen(Arc::new(hub), Some(Arc::new(tls)))?;
     let client = HubClient {
         channel: None,
         address: local.endpoint.clone(),
@@ -853,16 +846,8 @@ fn pinned_blob_resume_and_download() -> Result<()> {
 }
 trait TestStream: Read + Write {}
 impl<T: Read + Write> TestStream for T {}
-#[derive(Default)]
-struct Bucket {
-    objects: BTreeMap<String, Vec<u8>>,
-    writes: Vec<String>,
-    pages: usize,
-    downloads: usize,
-}
-pub(in crate::workspace) struct Loopback {
-    pub endpoint: String,
-    store: Arc<Mutex<Bucket>>,
+struct Loopback {
+    endpoint: String,
     worker: Option<thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
 }
@@ -874,16 +859,11 @@ impl Drop for Loopback {
     }
 }
 impl Loopback {
-    pub(in crate::workspace) fn start(hub: Option<Arc<SyncHub>>) -> Result<Self> {
-        Self::listen(hub, None)
-    }
-    fn listen(hub: Option<Arc<SyncHub>>, tls: Option<Arc<rustls::ServerConfig>>) -> Result<Self> {
+    fn listen(hub: Arc<SyncHub>, tls: Option<Arc<rustls::ServerConfig>>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let scheme = if tls.is_some() { "https" } else { "http" };
         let endpoint = format!("{scheme}://{}", listener.local_addr()?);
-        let store = Arc::new(Mutex::new(Bucket::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = store.clone();
         let stopping = stop.clone();
         let worker = thread::spawn(move || {
             for stream in listener.incoming() {
@@ -924,79 +904,35 @@ impl Loopback {
                     .unwrap_or(0);
                 body.resize(n, 0);
                 input.read_exact(&mut body).unwrap();
-                let mut media = "application/octet-stream";
-                let (status, reply) = if let Some(hub) = &hub {
-                    if tls.is_some() && target.starts_with("/api/sync/blobs/") {
-                        if target == "/api/sync/blobs/missing" {
-                            assert_eq!(method, "POST");
-                            assert_eq!(headers["content-type"], "application/json");
-                        } else {
-                            assert!(matches!(method, "GET" | "PUT"));
-                            assert_eq!(headers["content-type"], "application/octet-stream");
-                        }
-                    }
-                    let r = hub.serve(
-                        method,
-                        target,
-                        headers.get("authorization").map_or("", String::as_str),
-                        &body,
-                        true,
-                        now() * 1000,
-                    );
-                    media = r.media;
-                    if let Some(stream) = r.stream {
-                        assert!(r.body.is_empty());
-                        write!(
-                            socket,
-                            "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n"
-                        )
-                        .unwrap();
-                        stream(&mut socket).unwrap();
-                        continue;
-                    }
-                    (r.status, r.body)
-                } else {
-                    assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
-                    assert_eq!(headers["x-amz-content-sha256"], digest(&body));
-                    let mut bucket = shared.lock().unwrap();
-                    let path = target.strip_prefix("/bucket/").unwrap();
-                    if let Some(query) = path.strip_prefix('?') {
-                        let query = url::form_urlencoded::parse(query.as_bytes())
-                            .into_owned()
-                            .collect::<BTreeMap<_, _>>();
-                        let offset = query
-                            .get("continuation-token")
-                            .map_or(0, |n| n.parse::<usize>().unwrap());
-                        bucket.pages += 1;
-                        let keys = bucket
-                            .objects
-                            .keys()
-                            .filter(|name| name.starts_with(&query["prefix"]))
-                            .skip(offset)
-                            .collect::<Vec<_>>();
-                        let more = keys.len() > 1;
-                        let entries = keys.first().map_or_else(String::new, |name| {
-                            format!("<Contents><Key>{name}</Key></Contents>")
-                        });
-                        (200,format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>{more}</IsTruncated><NextContinuationToken>{}</NextContinuationToken>{entries}</ListBucketResult>",offset+1).into_bytes())
-                    } else if method == "PUT" {
-                        if headers.contains_key("if-none-match")
-                            && bucket.objects.contains_key(path)
-                        {
-                            (412, vec![])
-                        } else {
-                            bucket.writes.push(path.into());
-                            bucket.objects.insert(path.into(), body);
-                            (200, vec![])
-                        }
+                if tls.is_some() && target.starts_with("/api/sync/blobs/") {
+                    if target == "/api/sync/blobs/missing" {
+                        assert_eq!(method, "POST");
+                        assert_eq!(headers["content-type"], "application/json");
                     } else {
-                        bucket.downloads += 1;
-                        bucket
-                            .objects
-                            .get(path)
-                            .map_or((404, vec![]), |bytes| (200, bytes.clone()))
+                        assert!(matches!(method, "GET" | "PUT"));
+                        assert_eq!(headers["content-type"], "application/octet-stream");
                     }
-                };
+                }
+                let r = hub.serve(
+                    method,
+                    target,
+                    headers.get("authorization").map_or("", String::as_str),
+                    &body,
+                    true,
+                    now() * 1000,
+                );
+                let media = r.media;
+                if let Some(stream) = r.stream {
+                    assert!(r.body.is_empty());
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    stream(&mut socket).unwrap();
+                    continue;
+                }
+                let (status, reply) = (r.status, r.body);
                 write!(
                     socket,
                     "HTTP/1.1 {status} reply\r\nContent-Type: {media}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -1008,184 +944,10 @@ impl Loopback {
         });
         Ok(Self {
             endpoint,
-            store,
             worker: Some(worker),
             stop,
         })
     }
-}
-fn relay_transfer(a: &Arc<Root>, b: &Root, account: &str, ms: i64) -> Result<()> {
-    let service = Loopback::start(None)?;
-    let s3 = bucket(&service.endpoint)?;
-    let g = a.generation();
-    let epoch = id()?;
-    let scope = PeerScope::new(&g.space_id, &epoch)?;
-    let key = a.signing_identity()?;
-    let trust = PeerTrust {
-        scope: scope.clone(),
-        account: account.into(),
-        administrator: key.verifying_key().to_bytes().to_vec(),
-        verified_at: ms / 1000,
-        paused: false,
-    };
-    let m = a.sign_member(PeerMember {
-        scope,
-        account_id: account.into(),
-        stream_id: id()?,
-        device_id: g.device_id.clone(),
-        generation: id()?,
-        public_key: STANDARD.encode(&trust.administrator),
-        revision: Sequence(1),
-        revoked: false,
-    })?;
-    let audience = b.generation().device_id;
-    let challenge = trust.offer(&m, &audience, "server", ms)?;
-    let answer = a.answer_peer(&challenge, &audience, "server", ms)?;
-    assert!(trust.accept(&m, challenge.clone(), &[0; 64], ms).is_err());
-    let lease = trust.accept(&m, challenge, &answer, ms)?;
-    let keys = RelayKeys::new(&[42; 32], &g.space_id, &epoch)?;
-    let stream = RelayStream {
-        trust: &trust,
-        member: &m,
-        s3: &s3,
-        keys: &keys,
-    };
-    let src = b"payload";
-    let blob = Blob {
-        sha256: digest(src),
-        bytes: Sequence(src.len() as i64),
-    };
-    a.store_sync_object(&blob, &src[..])?;
-    let batch = a.enqueue(
-        &epoch,
-        &m.member.generation,
-        &id()?,
-        vec![edit(&id()?, "sealed", vec![blob.clone()])],
-    )?;
-    let name = stream.publish(a, batch.clone(), BTreeMap::new(), ms)?;
-    {
-        let store = service.store.lock().unwrap();
-        assert!(
-            store.writes[0].contains("blobs/")
-                && store.writes[1].contains("batches/")
-                && store.writes[2].ends_with("head.enc")
-        );
-        assert!(
-            !store
-                .objects
-                .values()
-                .any(|bytes| bytes.windows(src.len()).any(|w| w == src))
-        );
-    }
-    let mut lan = LanPeer::new(a.clone(), trust.clone())?;
-    lan.update(m.clone())?;
-    let receiver = a.sign_member(PeerMember {
-        scope: trust.scope.clone(),
-        account_id: account.into(),
-        stream_id: id()?,
-        device_id: audience.clone(),
-        generation: id()?,
-        public_key: STANDARD.encode(b.signing_identity()?.verifying_key().as_bytes()),
-        revision: Sequence(1),
-        revoked: false,
-    })?;
-    lan.update(receiver.clone())?;
-    let ip = std::net::IpAddr::from([127, 0, 0, 1]);
-    let challenge = trust.offer(&m, &audience, "server", ms)?;
-    let offer = encode(&json!({"device":audience,"challenge":challenge}))?;
-    let proof = lan.control("/api/sync/peer/offer", ip, &offer, ms)?;
-    trust.accept(&m, challenge, &decode(text(&proof, "signature"))?, ms)?;
-    let response = b.answer_peer(
-        &serde_json::from_value(proof["challenge"].clone())?,
-        &g.device_id,
-        "client",
-        ms,
-    )?;
-    let accept = encode(
-        &json!({"device":audience,"nonce":proof["challenge"]["nonce"],"signature":STANDARD.encode(response)}),
-    )?;
-    let reply = lan.control("/api/sync/peer/accept", ip, &accept, ms)?;
-    assert!(
-        lan.control("/api/sync/peer/accept", ip, &accept, ms)
-            .is_err()
-    );
-    let auth = format!("Bearer {}", text(&reply, "token"));
-    let direct = |path: &str| {
-        lan.sealed(
-            &format!("/api/sync/peer/sealed?key={path}"),
-            ip,
-            &auth,
-            ms,
-            |name| Ok(service.store.lock().unwrap().objects[&format!("notes/{name}")].clone()),
-        )
-        .ok()
-    };
-    let received = stream
-        .next(b, &BTreeMap::new(), ms, direct)?
-        .ok_or(MISSING)?;
-    let expected = &batch.units[0].changes[0].entity_id;
-    assert_eq!(stream.receive(b, ms, direct)?.len(), 1);
-    assert_eq!(
-        b.entity("content", "entry", expected)?["fields"]["title"]["value"],
-        "sealed"
-    );
-    let mut revoke = receiver.member;
-    revoke.revoked = true;
-    revoke.revision = Sequence(2);
-    lan.update(a.sign_member(revoke)?)?;
-    assert!(
-        lan.sealed(
-            "/api/sync/peer/sealed?key=blobs/key",
-            ip,
-            &auth,
-            ms,
-            |_| Ok(vec![])
-        )
-        .is_err()
-    );
-    assert_eq!(encode(&received)?, encode(&batch)?);
-    assert_eq!(service.store.lock().unwrap().downloads, 0);
-    stream
-        .next(b, &BTreeMap::new(), ms, |_| Some(vec![0; 100]))?
-        .ok_or(MISSING)?;
-    assert_eq!(service.store.lock().unwrap().downloads, 2);
-    assert_eq!(b.sync_object(&blob)?.metadata()?.len(), src.len() as u64);
-    let mut revoked = m.member.clone();
-    revoked.revoked = true;
-    let retired = a.sign_member(revoked)?;
-    assert!(lease.sealed(&trust, &retired, ms, || Ok(vec![])).is_err());
-    assert!(
-        trust
-            .offer(&m, &audience, "server", ms + 604801000)
-            .is_err()
-    );
-    let batch = a.enqueue(
-        &epoch,
-        &m.member.generation,
-        &id()?,
-        vec![edit(&id()?, "second", vec![])],
-    )?;
-    let heads = BTreeMap::from([(m.member.stream_id.clone(), Sequence(1))]);
-    stream.publish(a, batch, heads.clone(), ms)?;
-    assert_eq!(stream.receive(b, ms, |_| None)?.len(), 1);
-    assert!(stream.receive(b, ms, |_| None)?.is_empty());
-    service
-        .store
-        .lock()
-        .unwrap()
-        .objects
-        .remove(&format!("notes/{name}"));
-    assert!(matches!(
-        stream.next(b, &BTreeMap::new(), ms, |_| None),
-        Err(Error("peer_waiting_dependency"))
-    ));
-    let store = service.store.lock().unwrap();
-    println!(
-        "PEER pages={} writes={} direct=4 applied=2 fallback=2 gap=blocked revoked=blocked expired=blocked",
-        store.pages,
-        store.writes.len()
-    );
-    Ok(())
 }
 fn shared(root: Arc<Root>, path: &Path) -> Result<Arc<catalog::Host>> {
     fs::create_dir(path)?;

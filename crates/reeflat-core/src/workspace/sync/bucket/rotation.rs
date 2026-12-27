@@ -175,7 +175,10 @@ fn history_remains_readable_after_two_rotations() -> Result<()> {
     };
     let initial = Keyring::create("initial password", "account", &id()?, &mode)?;
     let original = initial.control(b"first")?;
-    assert!(initial.rotate("wrong password", "third password").is_err());
+    assert!(matches!(
+        initial.rotate("wrong password", "third password"),
+        Err(Error("sync_old_password_mismatch"))
+    ));
     let second = initial.rotate("initial password", "second password")?;
     let next = second.control(b"second")?;
     let third = second.rotate("second password", "third password")?;

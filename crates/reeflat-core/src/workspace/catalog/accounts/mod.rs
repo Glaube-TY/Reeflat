@@ -57,21 +57,20 @@ pub fn sync_account_required(operation: &str) -> bool {
     operation
         .strip_prefix("platform.sync.")
         .is_some_and(|name| {
-            !name.starts_with("relay.")
-                && !matches!(
-                    name,
-                    "hosting.read"
-                        | "maintenance.read"
-                        | "maintenance.change"
-                        | "status.read"
-                        | "connection.read"
-                        | "connection.pause"
-                        | "connection.check"
-                        | "identity.read"
-                        | "conflicts.list"
-                        | "conflicts.version"
-                        | "conflicts.outcome"
-                )
+            !matches!(
+                name,
+                "hosting.read"
+                    | "maintenance.read"
+                    | "maintenance.change"
+                    | "status.read"
+                    | "connection.read"
+                    | "connection.pause"
+                    | "connection.check"
+                    | "identity.read"
+                    | "conflicts.list"
+                    | "conflicts.version"
+                    | "conflicts.outcome"
+            )
         })
 }
 #[derive(Clone)]

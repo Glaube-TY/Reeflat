@@ -41,7 +41,7 @@ impl Drop for Directory {
 pub(super) struct Keyring {
     pub header: Header,
     dir: Directory,
-    key: SyncKey,
+    pub(super) key: SyncKey,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +152,12 @@ impl Keyring {
     }
     pub(super) fn rotate(&self, password: &str, next: &str) -> Result<Self> {
         require(password != next && self.header.generation < 128, INVALID)?;
-        let mut unlocked = self.header.open(password)?;
+        let mut unlocked = self.header.open(password).map_err(|error| match error {
+            Error("sync_password_mismatch" | "invalid_sync_password") => {
+                Error("sync_old_password_mismatch")
+            }
+            other => other,
+        })?;
         require(unlocked.dir.current == self.dir.current, DENY)?;
         let seed = Zeroizing::new(random::<48>()?);
         let prior = std::mem::replace(&mut unlocked.dir.current, B64.encode(&seed[..]));
@@ -254,6 +259,16 @@ impl Keyring {
         offset: Option<u64>,
         key: String,
     ) -> Result<Object> {
+        self.upload_packet(endpoint, plain, offset, key)
+            .map(|p| p.0)
+    }
+    fn upload_packet(
+        &self,
+        endpoint: &Endpoint,
+        plain: &[u8],
+        offset: Option<u64>,
+        key: String,
+    ) -> Result<(Object, Vec<u8>)> {
         require(plain.len() <= OBJECT, LIMIT)?;
         let scope = self.scope(
             if offset.is_some() {
@@ -284,7 +299,7 @@ impl Keyring {
                 }
             }
         }
-        Ok(Object { key, hash })
+        Ok((Object { key, hash }, packet))
     }
     pub(super) fn download(
         &self,
@@ -323,6 +338,7 @@ impl Keyring {
         blob: &Blob,
         mut input: impl Read,
         batch: &str,
+        mut staged: Option<&mut lan::Packets>,
     ) -> Result<FileMap> {
         let mut parts = vec![];
         let mut offset = 0u64;
@@ -333,12 +349,16 @@ impl Keyring {
             let size = (total - offset).min(OBJECT as u64) as usize;
             input.read_exact(&mut buf[..size])?;
             hash.update(&buf[..size]);
-            parts.push(self.upload_as(
+            let (object, packet) = self.upload_packet(
                 endpoint,
                 &buf[..size],
                 Some(offset),
                 collection::part_key(batch)?,
-            )?);
+            )?;
+            if let Some(pool) = staged.as_deref_mut() {
+                pool.stage(&object, offset, size, packet);
+            }
+            parts.push(object);
             offset += size as u64;
         }
         require(
@@ -350,7 +370,13 @@ impl Keyring {
             parts,
         })
     }
-    pub(super) fn receive(&self, endpoint: &Endpoint, map: &FileMap, root: &Root) -> Result<()> {
+    pub(super) fn receive(
+        &self,
+        endpoint: &Endpoint,
+        map: &FileMap,
+        root: &Root,
+        download: &mut lan::Download<'_>,
+    ) -> Result<()> {
         let total = u64::try_from(map.blob.bytes.0).map_err(|_| INTEGRITY)?;
         require(
             map.parts.len() as u64 == total.div_ceil(OBJECT as u64),
@@ -363,7 +389,13 @@ impl Keyring {
             if position >= offset + OBJECT as u64 || position == total {
                 continue;
             }
-            let bytes = self.download(endpoint, object, Some(offset))?;
+            let bytes = download.read(
+                self,
+                endpoint,
+                object,
+                offset,
+                (total - offset).min(OBJECT as u64),
+            )?;
             require(
                 bytes.len() as u64 == (total - offset).min(OBJECT as u64),
                 INTEGRITY,

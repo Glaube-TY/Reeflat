@@ -88,20 +88,20 @@ mod startup;
 pub use client::*;
 mod cold;
 mod engine;
-mod relay;
 mod segments;
+mod transport;
 pub use cold::*;
 pub use engine::*;
 pub use protocol::*;
-pub use relay::*;
 pub(crate) use segments::*;
 pub use startup::*;
+pub use transport::*;
 #[cfg(test)]
 pub(super) mod tests;
 const LIMIT: Error = Error("batch_too_large");
 const DENY: Error = Error("scope_denied");
 const MISSING: Error = Error("missing_dependency");
-const INTEGRITY: Error = Error("relay_object_integrity");
+const INTEGRITY: Error = Error("sync_object_integrity");
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }

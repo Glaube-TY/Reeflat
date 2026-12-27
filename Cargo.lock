@@ -2792,6 +2792,8 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "reeflat-contract",
  "reeflat-core",

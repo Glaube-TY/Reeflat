@@ -24,6 +24,7 @@ pub(super) struct Seal {
 
 type Request<'a> = dyn Fn(&str, Option<Value>) -> Result<Value> + Sync + 'a;
 pub struct Account<'a> {
+    pub(in crate::workspace) network: Option<Network<'a>>,
     pub(crate) account: String,
     pub(crate) installation: String,
     pub(crate) issuer: String,
@@ -97,7 +98,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn millis() -> Result<u64> {
+pub(super) fn millis() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| DENY)?
@@ -264,7 +265,7 @@ impl Account<'_> {
         current()?;
         Ok(current)
     }
-    fn proof(
+    pub(super) fn proof(
         &self,
         g: &Generation,
         barrier: &Barrier,

@@ -37,7 +37,7 @@ getrandom = "0.4"
 argon2 = {version = "0.5.3",default-features = false,features = ["alloc","zeroize"]}
 zeroize = "1"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]

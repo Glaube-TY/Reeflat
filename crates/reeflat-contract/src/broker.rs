@@ -109,19 +109,15 @@ impl Failure {
             Self::Cause(code)
                 if matches!(
                     code.as_str(),
-                    "invalid_relay_configuration"
-                        | "relay_object_store_unavailable"
-                        | "relay_key_unlock_failed"
-                        | "relay_object_integrity"
-                        | "relay_prefix_occupied"
-                        | "peer_root_not_empty"
+                    "invalid_sync_configuration"
+                        | "sync_key_unavailable"
+                        | "sync_object_integrity"
+                        | "bucket_page_too_large"
                         | "peer_unreachable"
-                        | "peer_entitlement_refresh_required"
-                        | "peer_access_denied"
-                        | "peer_stream_fork"
-                        | "peer_waiting_dependency"
                         | "device_revoked"
                         | "sync_password_mismatch"
+                        | "sync_old_password_mismatch"
+                        | "missing_attachment"
                         | "device_binding_conflict"
                         | "device_restore_invalid"
                         | "device_restore_login"
@@ -205,6 +201,18 @@ fn priority(code: &'static str, start: u8, codes: &[&str]) -> (u8, &'static str)
         .iter()
         .position(|item| *item == code)
         .map_or((255, "internal_error"), |i| (start + i as u8, code))
+}
+#[test]
+fn sync_failures_keep_public_codes() {
+    for code in [
+        "invalid_sync_configuration",
+        "sync_key_unavailable",
+        "sync_object_integrity",
+        "bucket_page_too_large",
+        "peer_unreachable",
+    ] {
+        assert_eq!(error_code(Some(&Failure::Cause(code.into()))), code);
+    }
 }
 pub fn error_code(failure: Option<&Failure>) -> &str {
     failure.map_or("", Failure::code)

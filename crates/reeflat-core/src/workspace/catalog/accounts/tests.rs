@@ -500,6 +500,123 @@ fn observed_members_invalidate_old_grants_even_after_restoration() -> Result<()>
 }
 
 #[test]
+fn moved_client_keeps_unpublished_note_only_on_this_device_after_reopen() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let settings = parent.path().join("settings");
+    let service = Arc::new(Service::default());
+    let host = start(root, &settings, service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let binding = host.initialize_hub()?;
+    let epoch = string(&binding, "epoch");
+    host.root
+        .inner
+        .lock()
+        .unwrap()
+        .change_maintenance(epoch, &json!({"action":"seal"}))?;
+    let key = sync::SyncKey::derive("offline-hub-key", None)?;
+    host.store_key(&key, SPACE, "")?;
+    host.set_hub_address("https://127.0.0.1:8443".into());
+    let space = host.root.generation();
+    let file = id()?;
+    let request = id()?;
+    let body = "offline note left on this device";
+    host.root
+        .record_session("notes", DEVICE, true, true, &Local)?
+        .execute(
+            "files.write",
+            &encode(&json!({"fileId":file,"requestId":request,"expectedRevision":0,"text":body}))?,
+        )?;
+    let queued = host.root.pending_batches(epoch)?;
+    assert_eq!(queued.len(), 1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let remote = B64.encode([8; 32]);
+    let pin = digest("new leader");
+    let fingerprint = digest(encode(&(epoch, &pin))?);
+    let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":id()?,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
+    service.ok("hub/presence", json!({"published":true}));
+    service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
+    let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{}});
+    let replacement = std::thread::spawn(move || -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut socket, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut input = BufReader::new(&mut socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(input.read_line(&mut headers)? > 0);
+        }
+        assert!(headers.starts_with("POST /api/sync/header "));
+        let mut challenge = [0u8; 32];
+        input.read_exact(&mut challenge)?;
+        let scope = encode(&("header", SPACE, &remote, &fingerprint, challenge))?;
+        let response = key.seal(&scope, &encode(&welcome)?)?;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            response.len()
+        )?;
+        socket.write_all(&response)?;
+        Ok(())
+    });
+    let ctx = Context::default();
+    let state = json!({"active":active,"selection":active});
+    assert_eq!(
+        host.coordinate_hub(&ctx, &binding, &state)?["changed"],
+        true
+    );
+    replacement.join().unwrap()?;
+    assert!(host.authority()?.is_none());
+    let client = host.setting("sync-v1-binding")?.ok_or(BAD)?;
+    assert_eq!(client["role"], "client");
+    assert_eq!(client["epoch"], epoch);
+    assert_eq!(client["serverKey"], pin);
+    assert_eq!(host.root.pending_batches(epoch)?, queued);
+    let mode = json!({"mode":"bucket","term":9,"memberGen":7,"hub":null,"bucket":{"generation":id()?,"digest":digest("cut")},"pending":null,"candidates":[]});
+    service.ok("sync/mode", mode.clone());
+    let status = host.synchronize(
+        &ctx,
+        "platform.sync.bucket.read",
+        &encode(&json!({"context":host.context}))?,
+    )?;
+    assert_eq!(status["moved"], true);
+    assert_eq!(status["dirty"], 1);
+    service.ok("sync/mode", mode);
+    host.synchronize(
+        &ctx,
+        "platform.sync.bucket.change",
+        &encode(&json!({"context":host.context,"action":"local"}))?,
+    )?;
+    assert!(host.setting("sync-v1-binding")?.is_none());
+    assert!(host.setting("bucket-binding")?.is_none());
+    host.close();
+    drop(host);
+    let reopened = Root::open(
+        &parent.path().join("active"),
+        Intent::Resume {
+            expected: &space.space_id,
+        },
+        secrets,
+    )?;
+    let host = start(reopened, &settings, service.clone())?;
+    assert_eq!(host.root.generation(), space);
+    assert!(host.sync_access().is_ok());
+    host.start_replication()?;
+    assert!(!host.replication_mounted());
+    let session = host
+        .root
+        .record_session("notes", DEVICE, true, true, &Local)?;
+    let saved = session.execute("files.read", &encode(&json!({"fileId":file,"revision":1}))?)?;
+    assert_eq!(saved["contentBase64"], STANDARD.encode(body));
+    let stores = host.root.inner.lock().unwrap();
+    assert!(!stores.publication_configured);
+    assert!(stores.db[1].prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND request_id=? AND status='queued' AND body=?")?.exists(params![epoch, request, &queued[0]])?);
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
 fn browser_storage_owner_rejects_agents_and_cancels_only_before_sealing() -> Result<()> {
     let (host, service, _, _parent) = admission_fixture()?;
     let mut ctx = Context::default();
@@ -882,6 +999,8 @@ fn idle_and_writes(kinds: &[&str]) -> Result<()> {
             "hub_sync_checkpoint",
             "sync-v1-binding",
             "s3-relay",
+            "bucket-binding",
+            "bucket-lan",
             "sync_inbox",
         ]
         .iter()
@@ -1347,6 +1466,79 @@ fn directory_rejects_space_ids_and_propagates_failures() -> Result<()> {
     Ok(())
 }
 #[test]
+fn retired_storage_is_inert_and_keeps_disabled_preference() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    assert!(host.root.lan_enabled()?);
+    let sentinel = json!({"phase":"","epoch":id()?,"noAcceleration":true});
+    host.save("s3-relay", None, &sentinel)?;
+    assert!(!host.root.lan_enabled()?);
+    assert!(!super::super::synchronization::mode::legacy_relay(
+        &host.root.inner.lock().unwrap()
+    )?);
+    let mut prior = sentinel;
+    for phase in ["", "join", "ready"] {
+        let saved =
+            json!({"phase":phase,"epoch":id()?,"credentials":"sealed","noAcceleration":true});
+        host.save("s3-relay", Some(&prior), &saved)?;
+        {
+            let mut stores = host.root.inner.lock().unwrap();
+            stores.refresh_publication()?;
+            assert!(!stores.publication_configured);
+        }
+        let status = host.synchronize(
+            &Context::default(),
+            "platform.sync.bucket.read",
+            &encode(&json!({"context":host.context}))?,
+        )?;
+        assert_eq!(status["legacyRelay"], true);
+        assert_eq!(status["local"], "none");
+        assert_eq!(status["empty"], false);
+        assert_eq!(status["active"], false);
+        assert!(status.get("credentials").is_none());
+        assert!(host.initialize_hub().is_err());
+        assert!(!host.replication_mounted());
+        assert_eq!(host.setting("s3-relay")?, Some(saved.clone()));
+        prior = saved;
+    }
+    let ready = host.startup_sync(&Context::default(), |_, _| panic!())?;
+    assert_eq!(ready.stage, "ready");
+    assert!(!host.root.lan_enabled()?);
+    host.save("bucket-lan", None, &json!({"enabled":true}))?;
+    assert!(host.root.lan_enabled()?);
+    assert_eq!(host.setting("s3-relay")?, Some(prior));
+    Ok(())
+}
+#[test]
+fn interrupted_hub_preparation_keeps_original_epoch() -> Result<()> {
+    let (parent, _proof, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let sentinel = json!({"epoch":id()?,"phase":"","noAcceleration":true});
+    host.save("s3-relay", None, &sentinel)?;
+    let epoch = id()?;
+    let mut review = host.root.inner.lock().unwrap().sync_counts("")?;
+    review["mode"] = json!("none");
+    review["epoch"] = json!("");
+    host.save(
+        "sync-mode-switch",
+        None,
+        &json!({"id":epoch,"target":"hub","stage":"sealed","review":review,"expires":0}),
+    )?;
+    let binding = host.initialize_hub()?;
+    assert_eq!(binding["role"], "hub");
+    assert_eq!(binding["epoch"], epoch);
+    assert!(host.setting("sync-mode-switch")?.is_none());
+    assert_eq!(host.setting("s3-relay")?, Some(sentinel));
+    assert!(!host.root.lan_enabled()?);
+    Ok(())
+}
+#[test]
 fn sync_directory_and_modes() -> Result<()> {
     let (parent, _proof, root) = create()?;
     let s = Arc::new(Service::default());
@@ -1365,7 +1557,7 @@ fn sync_directory_and_modes() -> Result<()> {
         .map(|d| (d.operation_id.clone(), d))
         .collect::<BTreeMap<_, _>>();
     println!("DESCRIPTORS {}", json!(descriptors));
-    assert_eq!(descriptors.len(), 50);
+    assert_eq!(descriptors.len(), 31);
     let controlled = descriptors
         .keys()
         .filter(|n| sync_account_required(n))
@@ -1439,7 +1631,7 @@ fn sync_directory_and_modes() -> Result<()> {
     h.replication_started.store(false, Ordering::Release);
     assert_eq!(read("sync.status.read")["protocol"], 2);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
-    assert_eq!(read("sync.relay.mode-review")["mode"], "none");
+    assert!(h.setting("sync-v1-binding")?.is_none());
     assert_eq!(read("sync.conflicts.list")["unresolved"], 0);
     assert_eq!(read("sync.maintenance.read")["stage"], "active");
     assert!(run("sync.identity.prepare", json!({})).is_err());
@@ -1494,13 +1686,7 @@ fn sync_directory_and_modes() -> Result<()> {
     call(&h, "login", credentials());
     let identity = read("sync.identity.prepare");
     assert_eq!(identity, read("sync.identity.read"));
-    let plan = run("sync.relay.mode-preflight", json!({"mode":"hub"})).unwrap();
-    let apply = || {
-        run(
-            "sync.relay.mode-apply",
-            json!({"mode":"hub","planId":plan["planId"]}),
-        )
-    };
+    let apply = || h.initialize_hub();
     let draft = id()?;
     let unknown = id()?;
     {
@@ -1511,7 +1697,7 @@ fn sync_directory_and_modes() -> Result<()> {
         )?;
     }
     assert!(apply().is_err());
-    assert_eq!(read("sync.relay.mode-review")["drafts"], 1);
+    assert_eq!(h.root.inner.lock().unwrap().sync_counts("")?["drafts"], 1);
     {
         let stores = h.root.inner.lock().unwrap();
         stores.db[3].execute(
@@ -1524,89 +1710,43 @@ fn sync_directory_and_modes() -> Result<()> {
         )?;
     }
     assert!(apply().is_err());
-    assert_eq!(read("sync.relay.mode-review")["unknown"], 1);
+    assert_eq!(h.root.inner.lock().unwrap().sync_counts("")?["unknown"], 1);
     h.root.inner.lock().unwrap().db[3].execute(
         "DELETE FROM platform_command_intents WHERE request_id=?",
         [unknown],
     )?;
     apply().unwrap();
-    assert_eq!(read("sync.relay.mode-review")["mode"], "hub");
+    assert_eq!(h.setting("sync-v1-binding")?.unwrap()["role"], "hub");
     assert_eq!(read("sync.devices.members").as_array().unwrap().len(), 1);
-    let plan = run("sync.relay.mode-preflight", json!({"mode":"none"})).unwrap();
-    run("sync.relay.mode-apply", json!({"planId":plan["planId"]})).unwrap();
-    assert_eq!(read("sync.relay.mode-review")["mode"], "none");
-    let bucket = crate::workspace::sync::tests::Loopback::start(None)?;
-    let location =
-        json!({"endpoint":bucket.endpoint,"bucket":"bucket","prefix":"notes","region":"us-east-1"});
-    let cfg =
-        json!({"location":location,"credentials":{"accessKeyId":"demo","secretAccessKey":"test"}});
-    run("sync.relay.test", cfg.clone()).unwrap();
-    run("sync.relay.configure", cfg).unwrap();
-    bind(&s);
-    s.ok("entitlement-key", ring(KEY));
-    s.ok("entitlements", proof_reply(&h, KEY));
-    let relay = read("sync.relay.initialize");
-    assert_eq!(relay["mode"], "s3");
-    assert_eq!(read("sync.relay.mode-review")["mode"], "s3");
-    assert_eq!(
-        run("sync.relay.pause", json!({"paused":true})).unwrap()["state"],
-        "saved_local"
-    );
-    assert_eq!(
-        run("sync.relay.pause", json!({"paused":false})).unwrap()["state"],
-        "relayed"
-    );
-    let send_setting = |name: &str| {
-        let previous = run(
-            "settings.shared.read",
-            json!({"key":name,"defaultValue":false}),
-        )
-        .unwrap();
-        run(
-            "settings.shared.change",
-            json!({"key":name,"state":previous["state"],"value":true,"requestId":id().unwrap()}),
-        )
-        .unwrap();
-        let progress = read("sync.relay.mode-review");
-        assert_eq!(progress["pending"], 1);
-        assert_eq!(progress["unprepared"], 1);
-        {
-            let stores = h.root.inner.lock().unwrap();
-            let frozen: i64 = stores.db[1].query_row(
-                "SELECT count(*) FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent')",
-                [string(&progress, "epoch")],
-                |row| row.get(0),
-            ).unwrap();
-            assert_eq!(frozen, 0);
-        }
-        read("sync.relay.check");
-        let progress = read("sync.relay.mode-review");
-        assert_eq!(progress["pending"], 0);
-        assert_eq!(progress["unprepared"], 0);
-        assert_eq!(read("sync.relay.mode-review")["unknown"], 0);
-    };
-    send_setting("first-relay");
-    for target in ["hub", "s3", "none"] {
-        let plan = run("sync.relay.mode-preflight", json!({"mode":target})).unwrap();
-        run("sync.relay.mode-apply", json!({"planId":plan["planId"]})).unwrap();
-        assert_eq!(read("sync.relay.mode-review")["mode"], target);
-        if target == "hub" {
-            let binding = h.setting("sync-v1-binding")?.ok_or(BAD)?;
-            let epoch = string(&binding, "epoch");
-            let s = h.root.inner.lock().unwrap();
-            assert_eq!(s.check_sync_write(epoch), Err(Error("sync_switch_pending")));
-            assert_eq!(
-                s.change_maintenance(epoch, &json!({"action":"seal"}))?["stage"],
-                "active"
-            );
-        }
-        if target == "s3" {
-            send_setting("renewed-relay")
-        }
+    assert!(h.setting("s3-relay")?.is_none());
+    for suffix in [
+        "acceleration",
+        "address",
+        "approve",
+        "check",
+        "configure",
+        "device-code",
+        "initialize",
+        "join",
+        "members",
+        "mode-apply",
+        "mode-preflight",
+        "mode-review",
+        "pause",
+        "read",
+        "recovery",
+        "refresh",
+        "resolve-note",
+        "revoke",
+        "test",
+    ] {
+        let op = format!("sync.relay.{suffix}");
+        let name = format!("platform.{op}");
+        assert!(!descriptors.contains_key(&name));
+        assert!(!super::super::synchronization::browser_operation(&name));
+        assert!(run(&op, json!({})).is_err());
     }
-    println!(
-        "ADMISSION controlled={controlled} exempt=29 draft=blocked unknown=blocked hub=ok none=ok s3=ok"
-    );
+    println!("ADMISSION controlled={controlled} draft=blocked unknown=blocked hub=ok retired=19");
     Ok(())
 }
 struct Local;
@@ -1760,15 +1900,7 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
             &encode(&v).unwrap(),
         )
     };
-    let run = |op: &str, v: Value| host.synchronize(&Context::default(), op, &encode(&v).unwrap());
-    let plan = run(
-        "platform.sync.relay.mode-preflight",
-        json!({"context":host.context,"mode":"hub"}),
-    )?;
-    run(
-        "platform.sync.relay.mode-apply",
-        json!({"context":host.context,"mode":"hub","planId":plan["planId"]}),
-    )?;
+    host.initialize_hub()?;
     let access = host.sync_access().unwrap();
     let vault = &host.accounts.client.as_ref().unwrap().vault;
     let key = sync::SyncKey::derive("recover-original-install", None)?;
@@ -2035,7 +2167,6 @@ fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
 #[test]
 fn binding_fences_and_gate() -> Result<()> {
     for suffix in [
-        "relay.any",
         "maintenance.read",
         "maintenance.change",
         "status.read",

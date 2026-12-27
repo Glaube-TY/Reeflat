@@ -1,4 +1,4 @@
-import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup} from "nsh";
+import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup,type ViewRef} from "nsh";
 import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
 import {allocate,invoke,updateSyncAttention,syncNotice,syncNoticeAction,type SyncNotice} from "./workbench";
@@ -37,7 +37,7 @@ async function maintenance(scope:SettingsScope){
   try{await work();}
   catch(reason){
    const code=reason instanceof Error?reason.message:String(reason);
-   const key=mode==="save"?"saveDifferenceFailed":mode==="read"?"maintenanceUnavailable":code==="forbidden"?"maintenanceApproval":code==="sync_switch_unsettled"?"modeResolveFirst":code==="conflict"?"maintenanceChanged":mode==="upload"||["invalid_argument","incompatible_root","body_too_large","relay_object_integrity"].includes(code)?"invalidDifference":"maintenanceUnknown";
+   const key=mode==="save"?"saveDifferenceFailed":mode==="read"?"maintenanceUnavailable":code==="forbidden"?"maintenanceApproval":code==="sync_switch_unsettled"?"modeResolveFirst":code==="conflict"?"maintenanceChanged":mode==="upload"||["invalid_argument","incompatible_root","body_too_large","sync_object_integrity"].includes(code)?"invalidDifference":"maintenanceUnknown";
    error.set(t("sync."+key));
    try{status.set(await read());}catch{status.set({...status(),stage:"",role:"none",canManage:false});}
   }finally{busy.set(false);progress.set(undefined);}
@@ -198,10 +198,14 @@ function restoreFailure(code:string,zh:boolean){
  return messages.find(row=>code.includes(row[0]))?.[zh?1:2];
 }
 type SyncMode="none"|"hub"|"bucket";
+type LanStats={enabled:boolean;originBytes:string;peerBytes:string;localBytes:string;servedBytes:string;fallbacks:number;handshakeMs:number;queueMs:number};
+type Verification={bytes:string;originBytes:string;peerBytes:string;elapsedMs:number;requests:number;storageMs:number};
+type LanResult={lan:LanStats;verified?:Verification};
 type Connection={
  mode:SyncMode;local:SyncMode;kind:"s3"|"webdav"|"";active:boolean;paused:boolean;revoked:boolean;unlock:boolean;moved:boolean;
  canHost:boolean;source:boolean;term:number;memberGen:number;revision:number;generation:number;dirty:number;conflicts:number;
  canCancel?:boolean;canRetry?:boolean;pending:boolean;weak:boolean;offline:boolean;empty:boolean;
+ legacyRelay?:boolean;lan?:LanStats;
 };
 type Hosting={role:string;active:boolean;configured:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string;progress:Record<string,number>};
 type Preview={space:string;updated:number|string;revision:number;digest:string};
@@ -216,6 +220,9 @@ export function Synchronization(props:Page){
  const mode=signal<SyncMode>("none"),busy=signal(false),error=signal(""),advanced=signal(false),restart=signal(false);
  const counters=signal<Record<string,number>>({}),conflicts=signal<Conflict[]>([]);
  const password=signal(""),confirmation=signal(""),previous=signal(""),remote=signal<string|null>(null);
+ const previousWrong=signal(false),lan=signal<LanStats|null>(null),verified=signal<Verification|null>(null);
+ const verifying=signal(false),lanError=signal("");
+ let previousInput:ViewRef|undefined;
  const rotating=signal(false),continuing=signal(false),transferring=signal(false),bucketPreview=signal<Preview|null>(null);
  const storage=signal<Record<string,string>>({}),dav=signal(false),options=signal(false),virtual=signal(false),strong=signal<boolean|null>(null);
  const state=()=>connection()!,signed=()=>!!account()?.signedIn,eligible=()=>signed()&&!!account()?.entitlements?.includes("selfHostedMultiDevice");
@@ -224,7 +231,7 @@ export function Synchronization(props:Page){
  const hubSource=()=>state().source||hub()?.role==="hub";
  const storageName=()=>state().kind==="webdav"?"WebDAV":"S3";
  const address=()=>remote()??hub()?.remoteAddress??"";
- const caution=(text:string)=><View style={{padding:16,gap:10,backgroundColor:theme()["warning-soft"]}}><Warning text={text}/></View>;
+ const caution=(text:string)=><View testID="sync-caution" style={{borderRadius:8,padding:16,gap:10,backgroundColor:theme()["warning-soft"]}}><Warning text={text}/></View>;
  type SpaceSummary={workspaces:number;panels:number;files:number;records:number};
  const preview=signal<{review:string;name:string;summary:SpaceSummary;local:SpaceSummary;blank:boolean;same:boolean;canPublish:boolean}|null>(null);
  const summary=(space:SpaceSummary)=>zh()?space.workspaces+" 个工作区，"+space.panels+" 个面板，"+space.files+" 个文件，"+space.records+" 条记录":space.workspaces+" workspaces, "+space.panels+" panels, "+space.files+" files, "+space.records+" records";
@@ -252,38 +259,44 @@ export function Synchronization(props:Page){
    applied=next;sequence++;deferred.set(undefined);accessLost.set(next.blocked);
    const prior=state(),hosting=hub();
    if(hosting)hub.set({...hosting,role:next.role,active:next.active,changed:next.changed,revoked:next.revoked});
-   const destination=next.moved&&next.local==="hub"?"bucket":next.local===prior.local?prior.mode:next.local;
+   const destination=next.moved?"none":next.local===prior.local?prior.mode:next.local;
    connection.set({...prior,mode:destination,local:next.local,kind:next.kind,offline:next.active?false:prior.offline,
     paused:next.paused,revoked:next.revoked,active:next.active,unlock:next.unlock,moved:next.moved,
     canRetry:next.pending,canCancel:next.canCancel,pending:next.pending,weak:next.weak,source:next.role==="hub"});
   });
  });
  function forget(){
-  password.set("");confirmation.set("");previous.set("");preview.set(null);bucketPreview.set(null);storage.set({});remote.set(null);
+  password.set("");confirmation.set("");previous.set("");previousWrong.set(false);preview.set(null);bucketPreview.set(null);storage.set({});remote.set(null);
   strong.set(null);virtual.set(false);options.set(false);rotating.set(false);continuing.set(false);error.set("");
  }
  function explain(reason:unknown){
-  const code=String(reason),restore=restoreFailure(code,zh());
+  const code=reason instanceof Error?reason.message:String(reason),restore=restoreFailure(code,zh());
   if(restore)return restore;
   if(code.includes("bucket_page_too_large"))return s("manifestTooLarge");
   if(code.includes("authentication_required"))return s("signInToReeflat");
   if(code.includes("device_revoked"))return s("revokedNotice");
-  if(code.includes("password")||code.includes("bucket_unlock"))return s("passwordWrong");
+  if(code==="forbidden")return s("deviceOrAccountAuthorizationDoesNotAllowThis");
+  if(code==="sync_password_updated")return s("passwordChanged");
+  if(code==="sync_password_mismatch")return s("passwordWrong");
+  if(code==="missing_attachment")return s("noPublishedAttachment");
+  if(code==="invalid_sync_configuration")return s("storageError");
+  if(code==="sync_key_unavailable")return s("syncKeyUnavailable");
   if(code.includes("weak")||code.includes("strong_required"))return s("storageWeak");
   if(code.includes("integrity")||code.includes("signature"))return s("storageFailed");
   if(code.includes("precondition")||code.includes("stale"))return s("storageFresh");
   if(code.includes("occupied"))return s("modeOccupied");
   if(code.includes("bucket")||code.includes("storage"))return s("storageError");
   if(code.includes("pending")||code.includes("unsettled"))return s("modeResolveFirst");
-  return (code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
+  return (code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
  }
+ function clearVerification(){verified.set(null);lanError.set("");}
  async function refresh(){
   const ticket=++sequence,observed=syncNotice(context);
   try{
    const identity=await invoke<AccountState>("platform.account.status",{context});
    if(!alive||ticket!==sequence)return;
    if(identity.account?.accountId!==account()?.account?.accountId||!identity.signedIn){
-    forget();created.set(null);connection.set(null);hub.set(null);advanced.set(false);conflicts.set([]);
+    forget();created.set(null);connection.set(null);hub.set(null);advanced.set(false);conflicts.set([]);clearVerification();lan.set(null);
    }
    account.set(identity);
    if(!eligible()){updateSyncAttention(context,false);return;}
@@ -292,20 +305,20 @@ export function Synchronization(props:Page){
    if(observed===syncNotice(context)){applied=observed;deferred.set(undefined);accessLost.set(false);}
    const prior=connection();
    if(!prior||prior.mode!==snapshot.mode||prior.local!==snapshot.local||snapshot.term!==prior.term||snapshot.revoked!==prior.revoked){
-    forget();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
+    forget();clearVerification();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
    }
-   hub.set(hosting);connection.set(snapshot);
+   hub.set(hosting);connection.set(snapshot);lan.set(snapshot.lan??null);
    const totals=hosting.progress??{};
    const count=Math.max(snapshot.conflicts,totals.conflicts??0);
    counters.set(totals.protocol===2&&metrics.every(key=>Number.isSafeInteger(totals[key])&&totals[key]>=0)?totals:{});
-   updateSyncAttention(context,mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed),!!(count||totals.validationFailed));
+   updateSyncAttention(context,snapshot.legacyRelay||mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed),!!(count||totals.validationFailed));
    if(!count||scope.seed.browser&&!mobile){conflicts.set([]);return;}
    const list=await call<{items:Conflict[]}>("conflicts.list");
    if(alive&&ticket===sequence)conflicts.set(list.items);
   }catch(reason){if(alive&&ticket===sequence)error.set(connection()?explain(reason):s("statusUnavailable"));}
  }
- effect(()=>{if(scope.active()==="sync")untracked(()=>{if(!busy())void refresh();});});
- async function perform(task:()=>Promise<Outcome|void>,commit=true){
+ effect(()=>{if(scope.active()==="sync")untracked(()=>{if(!busy())void refresh();});else clearVerification();});
+ async function perform(task:()=>Promise<Outcome|void>,commit=true,onFailure?:(reason:unknown)=>boolean){
   if(!alive||busy())return;
   if(deferred()){error.set(describe(deferred()!));return;}
   if(scope.writing.has("sync-devices")){error.set(s("modeSwitchPending"));return;}
@@ -319,6 +332,7 @@ export function Synchronization(props:Page){
    if(result&&result.restart){restart.set(true);return;}
    await refresh();
   }catch(reason){
+   if(!alive||onFailure?.(reason))return;
    const description=explain(reason);
    if(commit)await refresh();
    if(alive)error.set(description);
@@ -326,7 +340,13 @@ export function Synchronization(props:Page){
  }
  const reopen=()=>native("lifecycle.startup",{safe:false});
  const bucket=<T,>(action:string,fields:object={})=>call<T>("bucket.change",{action,...fields});
- const change=(action:string,fields:object={})=>perform(()=>bucket<Outcome>(action,fields));
+ function checkPrevious(reason:unknown){
+  if(!(reason instanceof Error)||reason.message!=="sync_old_password_mismatch")return false;
+  previousWrong.set(true);
+  requestAnimationFrame(()=>{if(alive&&scope.active()==="sync"&&rotating()&&previousWrong())previousInput?.focus();});
+  return true;
+ }
+ const change=(action:string,fields:object={})=>perform(()=>bucket<Outcome>(action,fields),true,action==="rotate"?checkPrevious:undefined);
  const local=()=>confirmAction(scope.locale(),s("modeTurnOff"),s("onlyLocal"),()=>changed()?save("detach"):change("local"));
  const copy=()=>confirmAction(scope.locale(),s("copyWarning"),s("copyConfirm"),()=>change("copy"));
  const replace=(local:boolean)=>confirmAction(scope.locale(),local?(zh()?"中枢现有数据将被本机内容替换。":"Replace the content on the hub with local data?"):(zh()?"本机现有数据将被中枢内容替换。":"Replace local content with data from the hub?"),zh()?"确认替换":"Replace",()=>save(local?"publish":"replace"));
@@ -347,9 +367,13 @@ export function Synchronization(props:Page){
  </View>;
  const secret=(label="passwordLabel")=>field(s(label),password,next=>{password.set(next);bucketPreview.set(null);},true);
  const passwordIssue=()=>!password()?"":Array.from(password()).length<8?s("passwordTooShort"):rotating()&&password()===previous()?s("passwordUnchanged"):confirmation()&&password()!==confirmation()?s("passwordsDiffer"):"";
- const invalid=()=>!password()||!confirmation()||!!passwordIssue()||rotating()&&!previous();
+ const invalid=()=>!password()||!confirmation()||!!passwordIssue()||rotating()&&(!previous()||previousWrong());
  const setPassword=()=> <>
-  {rotating()&&field(s("oldLocalPassword"),previous,previous.set,true)}
+  {rotating()&&<View style={{gap:4}}>
+   <Label small text={s("oldLocalPassword")}/>
+   <Field height={44} label={s("oldLocalPassword")} placeholder="" autoCorrect={false} secret value={previous()} disabled={busy()} limit={512}
+    bind={node=>previousInput=node} error={previousWrong()?s("oldPasswordWrong"):undefined} set={value=>{previous.set(value);previousWrong.set(false);}}/>
+  </View>}
   {secret(rotating()?"newLocalPassword":"setLocalPassword")}
   {field(s(rotating()?"confirmNewPassword":"confirmLocalPassword"),confirmation,confirmation.set,true)}
   <Label small text={passwordIssue()||s("privatePassword")} color={passwordIssue()?theme().warning:theme()["text-muted"]}/>
@@ -397,7 +421,7 @@ export function Synchronization(props:Page){
    <Button height={44} label={s("storageProbe")} disabled={busy()||!configured()} press={probe}/>
    {strong()===false&&caution(s("storageWeak"))}
    {ready()&&<>
-    <Label text={s("storageStrong")} color={theme().accent}/>
+    <Label text={s("storageStrong")} color={theme().success}/>
     {action==="host"?setPassword():secret()}
     {action==="join"?bucketPreview()?<>
      <Label bold text={bucketPreview()!.space}/>
@@ -448,7 +472,7 @@ export function Synchronization(props:Page){
  function transfer(){
   forget();transferring.set(true);
   dialog(scope,"change-sync-method",s("changeMethod"),500,()=> <>
-   <Label bold text={s(inBucket()?"toHub":"toStorage")}/>
+   <Label bold text={inBucket()?s("toHub"):s("toStorage",dav()?"WebDAV":"S3")}/>
    <Label text={s("transferCounts",pendingCount(),conflictCount())}/>
    <Label small text={s("transferSteps")}/>
    {pendingCount()||conflictCount()?caution(s("transferBlocked")):inBucket()?<>
@@ -466,9 +490,11 @@ export function Synchronization(props:Page){
   {secret("newLocalPassword")}
   {primary(s("resumeMethod"),()=>change("unlock",{password:password()}),()=>!password())}
  </>;
- const moved=()=> <>
+ const moved=()=>state().mode==="none"?<>
   {caution(s("movedMethod"))}
-  <Label text={s(state().mode==="hub"?"useHub":"useBucket")}/>
+  {link(s("refresh"),()=>perform(refresh,false))}
+ </>:<>
+  {caution(s(state().mode==="hub"?"movedToHub":"movedToStorage"))}
   {!continuing()?primary(s("resumeMethod"),()=>continuing.set(true)):state().mode==="bucket"?storageForm("join"):<>
    {secret()}
    {primary(s("resumeMethod"),()=>change("continueHub",{password:password()}),()=>!password())}
@@ -534,16 +560,53 @@ export function Synchronization(props:Page){
   </>}
   {report.reclaimed&&report.complete&&report.owned>0&&!report.conditionalDelete?<Warning text={s("storageNoDelete")}/>:report.reclaimed&&(report.complete||report.removed>0)&&<Label text={t("settings.cleanupRemoved",report.removed,formatCapacity(report.removedBytes))}/>}
  </View>;
+ function updateLan(action:"refresh"|"lan"|"verify-attachment",enabled?:boolean){
+  const source=state(),current=()=>alive&&connection()===source&&scope.current().context===context;
+  return perform(async()=>{
+   clearVerification();verifying.set(action==="verify-attachment");
+   const result=action==="refresh"?await call<LanResult>("bucket.read",{scope:"lan"}):await bucket<LanResult>(action,action==="lan"?{enabled}:{});
+   if(!current())return;
+   lan.set(result.lan);
+   if(advanced()&&scope.active()==="sync")verified.set(result.verified??null);
+  },false,reason=>{if(current())lanError.set(explain(reason));return true;}).finally(()=>verifying.set(false));
+ }
+ const metric=(key:string,value:string)=><View style={{width:metricSize(),gap:4}}><Label small text={s(key)}/><Label bold text={value}/></View>;
+ const lanDetails=(stats:LanStats)=><Row stack horizontalPadding={inset()}>
+  <Row first inset title={s("lanAcceleration")}>
+   <SettingSwitch touch title={s("lanAcceleration")} checked={stats.enabled} disabled={busy()} change={value=>updateLan("lan",value)}/>
+  </Row>
+  <Label small text={s("lanTotals")}/>
+  <View class="flex-row flex-wrap" style={{columnGap:12,rowGap:14}}>
+   {metric("lanOrigin",stats.originBytes+" B")}
+   {metric("lanPeer",stats.peerBytes+" B")}
+   {metric("lanLocal",stats.localBytes+" B")}
+   {metric("lanServed",stats.servedBytes+" B")}
+   {metric("lanFallback",String(stats.fallbacks))}
+   {metric("lanHandshake",stats.handshakeMs+" ms")}
+   {metric("lanQueue",stats.queueMs+" ms")}
+  </View>
+  <View class="flex-row flex-wrap" style={{gap:8}}>
+   <Button height={44} label={s(verifying()?"verifyingAttachment":"verifyAttachment")} disabled={busy()||!inspectable()||!state().active} press={()=>updateLan("verify-attachment")}/>
+   {link(s("refreshTraffic"),()=>updateLan("refresh"))}
+  </View>
+  {verified()&&<View style={{gap:4}}>
+   <Label text={s("attachmentVerified",verified()!.bytes,verified()!.elapsedMs)} color={theme().success}/>
+   <Label small text={s("attachmentSources",verified()!.originBytes,verified()!.peerBytes)}/>
+   <Label small text={s("attachmentReads",verified()!.requests,verified()!.storageMs)}/>
+  </View>}
+  {!!lanError()&&caution(lanError())}
+ </Row>;
  const details=()=> <>
-  <Button height={44} variant="text" selected={advanced()} label={s("methodReview")} press={()=>advanced.set(!advanced())}/>
+  <Button height={44} variant="text" selected={advanced()} label={s("methodReview")} press={()=>{clearVerification();advanced.set(!advanced());}}/>
   {advanced()&&<Group title={s("protocolSummary",counters().protocol??"—",state().term,state().generation)}>
    <View class="flex-row flex-wrap" onLayout={event=>metricWidth.set(event.bounds.size.width)} style={{columnGap:12,rowGap:14,padding:inset()}}>
-    {metrics.map(key=><View style={{width:metricSize(),gap:4}}><Label small text={s(key)}/><Label bold text={String(counters()[key]??"—")}/></View>)}
+    {metrics.map(key=>metric(key,String(counters()[key]??"—")))}
    </View>
    {!inBucket()&&!scope.seed.android&&!state().moved&&!revoked()&&!changed()&&<View style={{padding:16,gap:10}}>
     {addressField()}
     <Button height={44} label={zh()?"保存地址":"Save address"} disabled={busy()||address()===(hub()?.remoteAddress??"")} press={()=>save("address")}/>
    </View>}
+    {inBucket()&&lan()&&!revoked()&&!state().paused&&!state().pending&&!state().moved&&!state().unlock&&!state().weak&&lanDetails(lan()!)}
    {inspectable()&&<Row title={s("storageMaintenance")} stack>
     {checkedStorage()&&storageSummary(checkedStorage()!)}
     <View class="flex-row flex-wrap" style={{gap:8}}>
@@ -575,10 +638,10 @@ export function Synchronization(props:Page){
    <Group title={s("syncGuide")}><View style={{padding:16,gap:12}}>
     <Label text={s(signed()?"hubAccessRequired":"syncGuideDetail")}/>
     {primary(s(signed()?"guideAccount":"guideLogin"),()=>scope.select("account"))}
-   </View></Group>:!connection()?!error()&&<Label text={s("loading")}/>:mounted()?<>
+   </View></Group>:!connection()?!error()&&<Label text={s("loading")}/>:state().legacyRelay&&state().local==="none"?caution(s("storageRetired")):mounted()?<>
     {conflictCount()>0&&reviewConflicts()}
     {status()}
-    {busy()&&!transferring()&&<Label text={s("syncWorking")}/>}
+    {busy()&&!transferring()&&!verifying()&&<Label text={s("syncWorking")}/>}
     {!!error()&&!transferring()&&caution(error())}
     <SyncDevices scope={scope} useHub={!inBucket()&&!state().moved&&!revoked()} refreshStatus={refresh}/>
     {details()}

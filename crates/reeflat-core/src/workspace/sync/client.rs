@@ -9,6 +9,7 @@ use std::{
     io::{BufRead, BufReader},
     net::{TcpStream, ToSocketAddrs},
 };
+const CACHE: &str = "/api/sync/cache";
 const DOWN: Error = Error("peer_unreachable");
 pub fn endpoint_pin(leaf: &CertificateDer<'_>, hostname: &str) -> Result<String> {
     let name = ServerName::try_from(hostname).map_err(|_| INVALID)?;
@@ -121,7 +122,27 @@ fn blob_path(target: &str) -> bool {
 pub(super) fn missing_query(epoch: &str, blob: &Blob) -> Result<Vec<u8>> {
     encode(&json!({"epoch":epoch,"blobs":[blob]}))
 }
-trait Duplex: Read + Write {}
+struct CacheSocket {
+    socket: TcpStream,
+    deadline: std::time::Instant,
+}
+impl Read for CacheSocket {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.socket.read(bytes)
+    }
+}
+impl Write for CacheSocket {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.socket.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+pub(super) trait Duplex: Read + Write {}
 impl<T: Read + Write> Duplex for T {}
 struct IdleConnection {
     stream: Box<dyn Duplex>,
@@ -444,7 +465,11 @@ impl HubClient {
     fn connect(&self, u: &url::Url, target: &str) -> Result<Box<dyn Duplex>> {
         let host = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
         let port = u.port_or_known_default().ok_or(INVALID)?;
-        let timeout = Duration::from_secs(4);
+        let timeout = if target == CACHE {
+            Duration::from_millis(850)
+        } else {
+            Duration::from_secs(4)
+        };
         let socket = (host, port)
             .to_socket_addrs()
             .map_err(|_| DOWN)?
@@ -453,16 +478,35 @@ impl HubClient {
             .ok_or(DOWN)?;
         socket.set_nodelay(true)?;
         socket.set_write_timeout(Some(timeout))?;
-        socket.set_read_timeout(Some(Duration::from_secs(
-            if target == "/api/sync/transfer" {
-                90
-            } else {
-                8
-            },
-        )))?;
+        socket.set_read_timeout(Some(Duration::from_secs(if target == CACHE {
+            3
+        } else if target == "/api/sync/transfer" {
+            90
+        } else {
+            8
+        })))?;
+        if target == CACHE {
+            let stream = CacheSocket {
+                socket,
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+            };
+            if u.scheme() == "http" {
+                return Ok(Box::new(stream));
+            }
+            return Ok(Box::new(rustls::StreamOwned::new(
+                self.pinned(host)?,
+                stream,
+            )));
+        }
         if u.scheme() == "http" {
             return Ok(Box::new(socket));
         }
+        Ok(Box::new(rustls::StreamOwned::new(
+            self.pinned(host)?,
+            socket,
+        )))
+    }
+    fn pinned(&self, host: &str) -> Result<rustls::ClientConnection> {
         #[expect(deprecated)]
         let provider = Arc::new(crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -475,12 +519,58 @@ impl HubClient {
                 provider,
             }))
             .with_no_client_auth();
-        let connection = rustls::ClientConnection::new(
+        rustls::ClientConnection::new(
             Arc::new(config),
             ServerName::try_from(host.to_owned()).map_err(|_| INVALID)?,
         )
-        .map_err(|_| DOWN)?;
-        Ok(Box::new(rustls::StreamOwned::new(connection, socket)))
+        .map_err(|_| DOWN)
+    }
+    pub(super) fn cache_stream(&self) -> Result<(Box<dyn Duplex>, [u8; 32])> {
+        let origin = hub_origin(&self.address)?;
+        require(
+            matches!(origin.host(),Some(url::Host::Ipv4(ip)) if ip.is_private() || cfg!(test) && ip.is_loopback()),
+            INVALID,
+        )?;
+        let mut socket = self.connect(&origin, CACHE)?;
+        let authority = &origin[url::Position::BeforeHost..url::Position::AfterPort];
+        write!(
+            socket,
+            "POST {CACHE} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: reeflat-cache-v1\r\nContent-Length: 0\r\n\r\n"
+        )?;
+        socket.flush()?;
+        let mut reader = BufReader::new((&mut socket).take(4096));
+        let mut lines = reader.by_ref().lines();
+        require(
+            lines
+                .next()
+                .transpose()?
+                .is_some_and(|line| line.starts_with("HTTP/1.1 101 ")),
+            DOWN,
+        )?;
+        let mut upgrade = false;
+        loop {
+            let line = lines.next().ok_or(DOWN)??;
+            if line.is_empty() {
+                break;
+            }
+            upgrade |= line.eq_ignore_ascii_case("upgrade: reeflat-cache-v1");
+        }
+        require(upgrade && reader.buffer().is_empty(), DOWN)?;
+        let mut connection = self.pinned(origin.host_str().ok_or(INVALID)?)?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut socket)?;
+        }
+        require(
+            connection.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+            DOWN,
+        )?;
+        let channel = connection
+            .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+            .map_err(|_| DOWN)?;
+        Ok((
+            Box::new(rustls::StreamOwned::new(connection, socket)),
+            channel,
+        ))
     }
     fn exchange_stream(
         stream: &mut dyn Duplex,

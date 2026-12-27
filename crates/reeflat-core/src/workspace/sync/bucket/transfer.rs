@@ -191,6 +191,7 @@ impl Bucket<'_> {
         files: impl Iterator<Item = &'a Blob> + Clone,
         mut next: Option<Object>,
         batch: Option<&str>,
+        download: &mut lan::Download<'_>,
     ) -> Result<()> {
         let mut remaining = files.clone().try_fold(0u64, |count, blob| {
             count
@@ -226,7 +227,7 @@ impl Bucket<'_> {
                 let object = parts.next().ok_or(MISSING)?;
                 let size = (total - offset).min(OBJECT as u64);
                 if position < offset + size {
-                    let bytes = self.keys.download(self.endpoint, &object, Some(offset))?;
+                    let bytes = download.read(&self.keys, self.endpoint, &object, offset, size)?;
                     require(bytes.len() as u64 == size && position >= offset, INTEGRITY)?;
                     for block in bytes[(position - offset) as usize..].chunks(WINDOW_BYTES) {
                         let next = root.receive_part(&scope, blob, Some((position, block)))?;
@@ -262,6 +263,7 @@ impl Bucket<'_> {
         root: &Root,
         snapshot: &Snapshot,
         permit: &mut authority::Reader<'_>,
+        download: &mut lan::Download<'_>,
     ) -> Result<()> {
         let origin = root.generation();
         let epoch = self.keys.epoch();
@@ -304,6 +306,7 @@ impl Bucket<'_> {
                 attachments(&page.records)?.values().copied(),
                 page.files,
                 None,
+                download,
             )?;
             pages.push(&stage, &self.keys, page.records)?;
             next = page.previous;

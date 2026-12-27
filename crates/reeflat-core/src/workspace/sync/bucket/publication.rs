@@ -355,6 +355,14 @@ impl<'a> Bucket<'a> {
             head = previous;
         }
         require(account.mode()? == *live, STALE)?;
+        let mut download = lan::Download::new(
+            root,
+            &self.keys,
+            account,
+            live,
+            digest(&current.body),
+            std::ptr::eq(root, principal),
+        )?;
         for index in (0..count).rev() {
             let (head, sealed): (Head, String) =
                 serde_json::from_slice(&fs::read(spool.path.join(index.to_string()))?)?;
@@ -416,7 +424,7 @@ impl<'a> Bucket<'a> {
                     endpoint: self.endpoint,
                     paused: None,
                 }
-                .restore_snapshot(root, snapshot, &mut permit)?;
+                .restore_snapshot(root, snapshot, &mut permit, &mut download)?;
             }
             require(page.batches.len() <= 16, LIMIT)?;
             for batch in &page.batches {
@@ -446,6 +454,7 @@ impl<'a> Bucket<'a> {
                     expected.values(),
                     page.index.clone(),
                     owner,
+                    &mut download,
                 )?;
                 expected.clear();
             }
@@ -457,7 +466,7 @@ impl<'a> Bucket<'a> {
                     expected.remove(&map.blob().sha256).as_ref() == Some(map.blob()),
                     INTEGRITY,
                 )?;
-                reader.receive(self.endpoint, map, root)?;
+                reader.receive(self.endpoint, map, root, &mut download)?;
             }
             require(expected.is_empty(), MISSING)?;
             let updated = Mark {

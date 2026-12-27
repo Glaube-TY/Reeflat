@@ -19,6 +19,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 mod agent;
+#[cfg(any(windows, target_os = "linux"))]
+mod cache;
 mod runs;
 pub struct Gateway {
     pub host: Option<Arc<Host>>,
@@ -41,6 +43,8 @@ pub(crate) struct Server {
     waiting: Arc<Semaphore>,
     events: Arc<Semaphore>,
     envelopes: Arc<Semaphore>,
+    #[cfg(any(windows, target_os = "linux"))]
+    cache_streams: Arc<Semaphore>,
     stop: Context,
 }
 impl Gateway {
@@ -62,6 +66,8 @@ impl Gateway {
                 waiting: Arc::new(Semaphore::new(16)),
                 events: Arc::new(Semaphore::new(8)),
                 envelopes: Arc::new(Semaphore::new(16)),
+                #[cfg(any(windows, target_os = "linux"))]
+                cache_streams: Arc::new(Semaphore::new(2)),
                 stop,
             }))
     }
@@ -199,6 +205,10 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         }
     } else if headers.contains_key("origin") && field("origin") != cfg.origin {
         return reject(403);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if path == "/api/sync/cache" {
+        return cache::upgrade(&server, Request::from_parts(parts, body));
     }
     let sync = path.starts_with("/api/sync/");
     let reachability = path == "/api/sync/reachability"

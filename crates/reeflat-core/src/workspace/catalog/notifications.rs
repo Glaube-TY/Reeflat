@@ -751,6 +751,7 @@ impl Host {
         if current.is_empty()
             || policy["enabled"] != true
             || self.setting("sync-mode-switch")?.is_some()
+            || self.setting("bucket-crossing")?.is_some()
         {
             return Ok(Value::Null);
         }
@@ -764,7 +765,10 @@ impl Host {
         let version = number(policy, "version");
         let mut fresh = now + 86400000;
         if let Some(binding) = self.setting("sync-v1-binding")? {
-            if binding["accountId"] != current || binding["paused"] == true {
+            if binding["accountId"] != current
+                || binding["paused"] == true
+                || binding["revoked"] == true
+            {
                 return Ok(Value::Null);
             }
             if binding["role"] == "client" {
@@ -772,15 +776,16 @@ impl Host {
                 let at:i64=stores.db[1].query_row("SELECT coalesce(last_confirmed_at,0) FROM sync_cursor WHERE space_id=? AND epoch=?",params![stores.g.space_id,string(&binding,"epoch")],|r|r.get(0)).optional()?.unwrap_or_default();
                 fresh = at * 1000 + 86400000;
             }
-        } else if let Some(relay) = self.setting("s3-relay")?
-            && relay["phase"] == "ready"
-        {
-            if relay["paused"] == true {
+        } else if let Some(binding) = self.setting("bucket-binding")? {
+            if binding["accountId"] != current
+                || binding["phase"] != "ready"
+                || binding["paused"] == true
+                || binding["revoked"] == true
+            {
                 return Ok(Value::Null);
             }
-            fresh = crate::account::timestamp(string(&relay, "lastChecked")).unwrap_or_default()
-                * 1000
-                + 86400000;
+        } else if super::synchronization::mode::legacy_relay(&self.root.inner.lock().unwrap())? {
+            return Ok(Value::Null);
         }
         require(current == self.accounts.notification_account(), DENIED)?;
         Ok(

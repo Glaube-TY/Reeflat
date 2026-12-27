@@ -10,6 +10,7 @@ impl Root {
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
         for host in listeners {
+            host.lan.clear();
             host.signal_sync_revision();
         }
     }

@@ -4,15 +4,41 @@ const UNSETTLED: Error = Error("sync_switch_unsettled");
 fn count(db: &Connection, query: &str) -> Result<i64> {
     Ok(db.query_row(query, [], |r| r.get(0))?)
 }
+impl Root {
+    pub(in crate::workspace) fn lan_enabled(&self) -> Result<bool> {
+        let stores = self.inner.lock().unwrap();
+        stores.check()?;
+        let enabled: Option<bool> = stores.db[0]
+            .query_row(
+                "SELECT CASE setting_key WHEN 'bucket-lan' THEN json_extract(value_json,'$.enabled') IS 1 ELSE json_extract(value_json,'$.noAcceleration') IS NOT 1 END FROM app_settings WHERE scope=? AND setting_key IN ('bucket-lan','s3-relay') ORDER BY setting_key LIMIT 1",
+                [format!("device:{}", stores.g.device_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(enabled.unwrap_or(true))
+    }
+}
+pub(in crate::workspace::catalog) fn legacy_relay(s: &Stores) -> Result<bool> {
+    s.check()?;
+    if s.publication_configured {
+        return Ok(false);
+    }
+    Ok(s.db[0].prepare_cached(
+        "SELECT 1 FROM app_settings WHERE scope=? AND (
+            setting_key='s3-relay' AND (coalesce(json_extract(value_json,'$.phase'),'')<>'' OR EXISTS(
+                SELECT 1 FROM json_each(value_json) WHERE key NOT IN ('phase','epoch','noAcceleration','paused') AND value IS NOT NULL))
+            OR setting_key='sync-mode-switch' AND (json_extract(value_json,'$.target')='s3' OR json_extract(value_json,'$.review.mode')='s3'))",
+    )?.exists([format!("device:{}", s.g.device_id)])?)
+}
 pub(in crate::workspace::catalog) fn empty(s: &Stores) -> Result<bool> {
     s.check()?;
-    if s.offline {
+    if s.offline || legacy_relay(s)? {
         return Ok(false);
     }
     for (db, query) in [
         (
             &s.db[0],
-            "SELECT count(*) FROM app_settings WHERE setting_key='sync-mode-switch' OR setting_key='sync-v1-binding' AND json_extract(value_json,'$.role') NOT IN ('client','receiver') OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase')='ready'",
+            "SELECT count(*) FROM app_settings WHERE setting_key='sync-mode-switch' OR setting_key='sync-v1-binding' AND json_extract(value_json,'$.role') NOT IN ('client','receiver') OR setting_key='bucket-binding' AND json_extract(value_json,'$.phase')='ready'",
         ),
         (
             &s.db[1],
@@ -44,7 +70,7 @@ fn review(s: &Stores) -> Result<Value> {
     let scope = format!("device:{}", s.g.device_id);
     let mut mode = "none";
     let mut epoch = String::new();
-    for (key, target) in [(BINDING, "hub"), (RELAY, "s3"), (BUCKET, "bucket")] {
+    for (key, target) in [(BINDING, "hub"), (BUCKET, "bucket")] {
         let raw: Option<String> = s.db[0]
             .query_row(
                 "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
@@ -110,85 +136,58 @@ pub(super) fn put(db: &Connection, scope: &str, key: &str, v: &Value) -> Result<
     Ok(())
 }
 impl Host {
-    pub(super) fn mode(&self, op: &str, v: &Value) -> Result<Value> {
+    pub(in crate::workspace::catalog) fn initialize_hub(&self) -> Result<Value> {
+        require(self.options.backend != "android", DENIED)?;
+        let account = self.sync_access().map_err(|_| DENIED)?;
         let old = self.setting(SWITCH)?;
-        let can_host = self.options.backend != "android";
-        if op == "mode-review" || op == "mode-preflight" {
-            let s = self.root.inner.lock().unwrap();
-            s.check()?;
-            let mut r = review(&s)?;
-            drop(s);
-            let target = string(v, "mode");
-            if op == "mode-preflight" {
-                require(
-                    matches!(target, "hub" | "s3" | "none")
-                        && r["mode"] != target
-                        && (target != "hub" || can_host),
-                    INVALID,
-                )?;
-                require(
-                    old.as_ref().is_none_or(|plan| plan["stage"] == ""),
-                    Error("sync_switch_pending"),
-                )?;
-                let mut plan =
-                    json!({"id":id()?,"target":target,"stage":"","review":r,"expires":now()+600});
-                if target == "hub"
-                    && let Some(pin) = self.hosted_pin.get()
-                {
+        let mut plan = match old.as_ref() {
+            Some(existing) if existing["stage"] != "" => existing.clone(),
+            _ => {
+                let review = {
+                    let stores = self.root.inner.lock().unwrap();
+                    require(!legacy_relay(&stores)?, UNSETTLED)?;
+                    review(&stores)?
+                };
+                require(review["mode"] == "none", CONFLICT)?;
+                settled(&review, false)?;
+                let mut plan = json!({"id":id()?,"target":"hub","stage":"","review":review,"expires":now()+600});
+                if let Some(pin) = self.hosted_pin.get() {
                     plan["serverKey"] = json!(pin);
                 }
                 self.save(SWITCH, old.as_ref(), &plan)?;
-                r["planId"] = plan["id"].clone();
-                r["target"] = plan["target"].clone()
+                plan
             }
-            r["canHost"] = json!(can_host);
-            return Ok(r);
-        }
-        let mut plan = old.ok_or(CONFLICT)?;
-        let target = string(&plan, "target").to_owned();
+        };
         require(
-            plan["id"] == v["planId"] && (string(v, "mode").is_empty() || v["mode"] == target),
+            plan["target"] == "hub"
+                && plan["review"]["mode"] == "none"
+                && plan["serverKey"].as_str() == self.hosted_pin.get().map(String::as_str),
             CONFLICT,
         )?;
-        let account = if target == "none" {
-            None
-        } else {
-            Some(self.sync_access().map_err(|_| DENIED)?)
-        };
-        let public = if target == "hub" {
-            require(
-                plan["serverKey"].as_str() == self.hosted_pin.get().map(String::as_str),
-                CONFLICT,
-            )?;
-            self.root.prepare_sync_identity()?
-        } else {
-            String::new()
-        };
-        let mut relay = self.setting(RELAY)?.unwrap_or(json!({}));
-        if target == "s3" {
-            require(
-                relay.get("master").is_some() && relay.get("credentials").is_some(),
-                UNAVAILABLE,
-            )?
-        }
+        let public = self.root.prepare_sync_identity()?;
         let mut s = self.root.inner.lock().unwrap();
         s.check()?;
-        require(!s.offline, DENIED)?;
+        require(!s.offline && account.current(), DENIED)?;
         let scope = format!("device:{}", self.device);
         let epoch = string(&plan, "id").to_owned();
         require(is_id(&epoch), BAD)?;
+        require(
+            s.db[0]
+                .prepare(
+                    "SELECT 1 FROM app_settings WHERE scope=? AND setting_key=? AND value_json=?",
+                )?
+                .exists(params![scope, SWITCH, canonical(&plan)?])?,
+            CONFLICT,
+        )?;
         let current = review(&s)?;
-        settled(&current, v["sealPending"] == true)?;
-        if target == "s3" && current["mode"] == "hub" {
-            s.check_sync_write(string(&current, "epoch"))?;
-        }
+        require(current["mode"] == "none" && !legacy_relay(&s)?, CONFLICT)?;
+        settled(&current, false)?;
         if plan["stage"] == "" {
             require(
                 current == plan["review"] && number(&plan, "expires") >= now(),
                 CONFLICT,
             )?;
             plan["stage"] = json!("sealed");
-            plan["sealPending"] = json!(v["sealPending"] == true);
             put(&s.db[0], &scope, SWITCH, &plan)?
         }
         if plan["stage"] == "sealed" {
@@ -226,66 +225,41 @@ impl Host {
                 db.execute(&format!("DELETE FROM {table}{filter}"), [])?;
             }
             db.execute("INSERT OR REPLACE INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES (0,?,'switch','review',?)",params![domain,encode(&plan["review"])?])?;
-            if target == "hub" {
-                db.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) SELECT 1,domain,type,entity_id,CAST(json_object('domain',domain,'type',type,'entityId',entity_id,'revision',CAST(revision AS TEXT),'deleted',deleted,'fields',json(CAST(fields AS TEXT)),'blobs',json(CAST(blobs AS TEXT))) AS BLOB) FROM sync_entity_clock",[])?;
-                let floor = i64::from(count(&db, "SELECT count(*) FROM sync_entity_clock")? > 0);
-                db.execute("INSERT INTO sync_cursor(space_id,epoch,visible_seq,latest_seq,floor_seq) VALUES(?,?,?,?,?)",params![self.space,epoch,floor,floor,floor])?;
-            }
+            db.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) SELECT 1,domain,type,entity_id,CAST(json_object('domain',domain,'type',type,'entityId',entity_id,'revision',CAST(revision AS TEXT),'deleted',deleted,'fields',json(CAST(fields AS TEXT)),'blobs',json(CAST(blobs AS TEXT))) AS BLOB) FROM sync_entity_clock",[])?;
+            let floor = i64::from(count(&db, "SELECT count(*) FROM sync_entity_clock")? > 0);
+            db.execute("INSERT INTO sync_cursor(space_id,epoch,visible_seq,latest_seq,floor_seq) VALUES(?,?,?,?,?)",params![self.space,epoch,floor,floor,floor])?;
             db.commit()?;
             plan["stage"] = json!("prepared");
             put(&s.db[0], &scope, SWITCH, &plan)?
         }
-        require(
-            plan["stage"] == "prepared" && account.as_ref().is_none_or(SyncAccess::current),
-            DENIED,
-        )?;
-        if target == "s3" {
-            drop(s);
-            self.renew_relay(&mut relay, &epoch, account.as_ref().ok_or(DENIED)?)?;
-            s = self.root.inner.lock().unwrap();
-            s.check()?;
-            require(
-                !s.offline && account.as_ref().is_some_and(SyncAccess::current),
-                DENIED,
-            )?;
-            settled(&review(&s)?, false)?;
-        }
+        require(plan["stage"] == "prepared" && account.current(), DENIED)?;
         let boundary = local_history::latest(&s.db[1])?;
         let history_scope = s.history_scope();
         let db = s.db[0].transaction()?;
-        if matches!(target.as_str(), "hub" | "s3") {
-            db.execute(
-                "INSERT INTO app_settings VALUES(?,?,?,?)",
-                params![history_scope, epoch, boundary.to_string(), now()],
-            )?;
-        }
-        let binding = if target == "hub" {
-            let pin = match self.hosted_pin.get() {
-                Some(pin) => pin.clone(),
-                None => sync::server_fingerprint(&B64.decode(&public).map_err(|_| BAD)?),
-            };
-            let binding = json!({"role":"hub","epoch":epoch,"serverKey":pin,"issuer":reeflat_contract::account::ISSUER,"accountId":account.ok_or(DENIED)?.account_id});
-            put(
-                &db,
-                &format!("sync-v1-members:{epoch}"),
-                &self.device,
-                &json!({"generation":id()?,"publicKey":public,"revoked":false}),
-            )?;
-            binding
-        } else {
-            Value::Null
+        db.execute(
+            "INSERT INTO app_settings VALUES(?,?,?,?)",
+            params![history_scope, epoch, boundary.to_string(), now()],
+        )?;
+        let pin = match self.hosted_pin.get() {
+            Some(pin) => pin.clone(),
+            None => sync::server_fingerprint(&B64.decode(&public).map_err(|_| BAD)?),
         };
+        let binding = json!({"role":"hub","epoch":epoch,"serverKey":pin,"issuer":reeflat_contract::account::ISSUER,"accountId":account.account_id});
+        put(
+            &db,
+            &format!("sync-v1-members:{epoch}"),
+            &self.device,
+            &json!({"generation":id()?,"publicKey":public,"revoked":false}),
+        )?;
         put(&db, &scope, BINDING, &binding)?;
-        relay["phase"] = json!(if target == "s3" { "ready" } else { "" });
-        relay["epoch"] = json!(epoch);
-        put(&db, &scope, RELAY, &relay)?;
         put(&db, &scope, "sync-mode-generation", &json!(epoch))?;
         put(&db, &scope, SWITCH, &Value::Null)?;
         db.commit()?;
+        self.hub_revision.fetch_add(1, Ordering::AcqRel);
         s.refresh_publication()?;
         s.changed();
         drop(s);
         self.root.sync_settings_changed();
-        self.relay_status(&relay)
+        Ok(binding)
     }
 }

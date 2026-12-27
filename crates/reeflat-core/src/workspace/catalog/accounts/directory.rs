@@ -379,6 +379,16 @@ impl Host {
                     })
                 })
     }
+    pub(in crate::workspace::catalog) fn offer_cache(&self, ctx: &Context, binding: &Value) {
+        if matches!(self.options.backend.as_str(), "docker" | "windows")
+            && self.replication_mounted()
+            && self.lan.advertise()
+            && self.root.lan_enabled().unwrap_or(false)
+            && let Ok(route) = self.candidate_route(binding)
+        {
+            let _ = self.advertise(ctx, &route);
+        }
+    }
     fn candidate_pin(&self) -> Result<String> {
         Ok(match self.hosted_pin.get() {
             Some(pin) => pin.clone(),
@@ -821,7 +831,12 @@ impl Host {
         let vault = self.vault()?;
         let account = access.account_id.clone();
         let witness = access.clone();
+        let directory = access.clone();
         Ok(sync::bucket::Account {
+            network: Some(sync::bucket::Network {
+                cache: &self.lan,
+                locate: Box::new(move |epoch| self.cache_peer(&directory, epoch)),
+            }),
             permits: Box::new(move |mode_term, member_gen| {
                 witness.permits(sync::HubFence {
                     mode_term,
@@ -1021,9 +1036,13 @@ impl Host {
                 SyncKey::import(saved)?
             } else {
                 let raw = B64.decode(saved).map_err(|_| BAD)?;
-                let old = SyncKey::derive(string(v, "currentPassword"), raw.get(..16))
-                    .map_err(|_| WRONG)?;
-                require(old.export() == saved, WRONG)?;
+                let old = SyncKey::derive(string(v, "currentPassword"), raw.get(..16)).map_err(
+                    |error| match error {
+                        Error("invalid_sync_password") => Error("sync_old_password_mismatch"),
+                        other => other,
+                    },
+                )?;
+                require(old.export() == saved, Error("sync_old_password_mismatch"))?;
                 SyncKey::derive(password, None)?
             }
         };

@@ -1771,6 +1771,78 @@ fn copy_objects(from: &Root, to: &Root, frame: &[u8]) -> Result<Batch> {
     Ok(batch)
 }
 #[test]
+fn offline_hub_rejoins_with_its_original_unpublished_note() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let epoch = &pair.epoch;
+    let file = id()?;
+    let request = id()?;
+    let installation = id()?;
+    let body = "saved on the disconnected hub";
+    pair.root
+        .record_session("notes", &installation, true, true, &Writer)?
+        .execute(
+            "files.write",
+            &encode(&json!({"fileId":file,"requestId":request,"expectedRevision":0,"text":body}))?,
+        )?;
+    let queued = pair.root.pending_batches(epoch)?;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(pair.client.watermark(epoch)?.0, 0);
+    let pin = pair.client.hosted_server_key()?;
+    for (replica, role) in [(&pair.client, "hub"), (&pair.root, "client")] {
+        let stores = replica.inner.lock().unwrap();
+        let member = stores.change_replica_role(epoch, role)?;
+        let mut binding = stores.sync_binding()?;
+        binding["role"] = json!(role);
+        binding["serverKey"] = json!(pin);
+        binding["memberGeneration"] = json!(member);
+        stores.db[0].execute(
+            "UPDATE app_settings SET value_json=? WHERE scope=? AND setting_key='sync-v1-binding'",
+            params![
+                canonical(&binding)?,
+                format!("device:{}", stores.g.device_id)
+            ],
+        )?;
+    }
+    assert!(pair.hub.local_publication(now() * 1000).is_err());
+    std::mem::swap(&mut pair.client, &mut pair.root);
+    pair.hub = SyncHub::with_server_key(
+        pair.root.clone(),
+        epoch.clone(),
+        pair.account.clone(),
+        ISSUER.into(),
+        keys(),
+        pin,
+    )?;
+    let welcome = pair.handshake()?;
+    let lease = text(&welcome, "lease");
+    assert_eq!(pair.client.pending_batches(epoch)?, queued);
+    let batch = copy_objects(&pair.client, &pair.root, &queued[0])?;
+    assert_eq!(batch.request_id, request);
+    let submit = || pair.hub.push(lease, &[&queued[0]], now() * 1000);
+    let receipts = submit()?;
+    assert_eq!(receipts, submit()?);
+    assert_eq!(receipts.len(), 1);
+    pair.client.acknowledge(epoch, &receipts[0])?;
+    let page = pair.hub.pull(lease, Sequence(0), 2, now() * 1000)?;
+    assert!(
+        pair.client
+            .apply_page(epoch, &page, &authors(&pair)?)?
+            .is_empty()
+    );
+    assert!(pair.client.pending_batches(epoch)?.is_empty());
+    for replica in [&pair.root, &pair.client] {
+        assert_eq!(replica.watermark(epoch)?.0, 1);
+        assert_eq!(replica.file_conflicts(&Value::Null)?["unresolved"], 0);
+        let note = replica.record_session("notes", &installation, true, true, &Writer)?;
+        let saved = note.execute("files.read", &encode(&json!({"fileId":file,"revision":1}))?)?;
+        assert_eq!(saved["contentBase64"], STANDARD.encode(body));
+    }
+    Ok(())
+}
+
+#[test]
 fn delayed_self_echo_recovers_from_local_history_after_missed_notification() -> Result<()> {
     let (dir, proof, root) = create()?;
     let mut pair = Pair::from_local(dir, proof.clone(), Arc::new(root))?;
