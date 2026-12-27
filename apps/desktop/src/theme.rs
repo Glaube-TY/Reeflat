@@ -1,0 +1,12 @@
+pub const LIGHT_CANVAS: u32 = 0xf5f3f2;
+pub const LIGHT_SURFACE: u32 = 0xffffff;
+pub const LIGHT_TEXT: u32 = 0x1c1714;
+pub const LIGHT_SECONDARY: u32 = 0x63564f;
+pub const LIGHT_PRIMARY: u32 = 0xa85e29;
+pub const LIGHT_BORDER: u32 = 0xeceae9;
+pub const DARK_CANVAS: u32 = 0x171311;
+pub const DARK_SURFACE: u32 = 0x201b18;
+pub const DARK_TEXT: u32 = 0xf2eeec;
+pub const DARK_SECONDARY: u32 = 0xb6a9a1;
+pub const DARK_PRIMARY: u32 = 0xd6844c;
+pub const DARK_BORDER: u32 = 0x34302d;

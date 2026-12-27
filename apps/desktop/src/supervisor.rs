@@ -51,7 +51,12 @@ unsafe extern "system" fn procedure(
             WM_CLOSE => COMMAND.set(3),
             WM_CTLCOLORSTATIC => {
                 let dark = GetWindowLongPtrW(window, GWLP_USERDATA) != 0;
-                SetTextColor(key as _, if dark { 0xfaf8f6 } else { 0x2d231e });
+                let text = if dark {
+                    crate::theme::DARK_TEXT
+                } else {
+                    crate::theme::LIGHT_TEXT
+                };
+                SetTextColor(key as _, text);
                 SetBkMode(key as _, TRANSPARENT as i32);
                 return GetClassLongPtrW(window, GCLP_HBRBACKGROUND) as isize;
             }
@@ -80,7 +85,11 @@ impl Screen {
             let px = |n: i32| n * scale / 96;
             let dark = system_dark();
             let zh = system_language() == "zh";
-            let background = CreateSolidBrush(if dark { 0x221c19 } else { 0xfaf9f7 });
+            let background = CreateSolidBrush(if dark {
+                crate::theme::DARK_CANVAS
+            } else {
+                crate::theme::LIGHT_CANVAS
+            });
             let module = GetModuleHandleW(null());
             let class = wide("ReeflatStartup");
             let definition = WNDCLASSW {

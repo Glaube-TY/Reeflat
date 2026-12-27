@@ -2,6 +2,11 @@ const sessionKey = "reeflat_session_token";
 const mobile = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width,screen.height)<=600;
 const viewMode=mobile?"mobile":"desktop";
 const searches=new Map();
+const uploadColors={"light":{"background":"#295ea8","color":"#ffffff"},"dark":{"background":"#4c84d6","color":"#080e19"}};
+function localAppearance(){
+  const mode=localStorage.getItem("reeflat.appearanceMode");
+  return mode==="light"||mode==="dark"?mode:"system";
+}
 function protectDraft(event){
   event.preventDefault();
   event.returnValue=true;
@@ -14,7 +19,10 @@ async function attachmentRequest(path,body,media){
     request.open("POST","/api/attachments/upload");
     for(const [name,value] of Object.entries(headers))request.setRequestHeader(name,value);
     request.responseType="json";
-    status.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);max-width:85vw;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui;color:white;background:#245a98";
+    status.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);max-width:85vw;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui";
+    const mode=localAppearance();
+    const dark=mode==="dark"||mode==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches;
+    Object.assign(status.style,dark?uploadColors.dark:uploadColors.light);
     status.role="status";
     const start=performance.now();
     let last=start;
@@ -119,18 +127,17 @@ function login() {
   const panel = document.createElement("dialog");
   panel.style.cssText = "padding:0;border:none;max-width:100%;max-height:100%;width:100%;height:100%;margin:0";
   const wrapper = document.createElement("div");
+  wrapper.dataset.rfMode=localAppearance();
   panel.append(wrapper);
   const root = wrapper.attachShadow({mode:"closed"});
   root.innerHTML = `<style>
 :host {
-
   --rf-p-light-canvas: #f2f3f5;
   --rf-p-light-surface: #ffffff;
   --rf-p-light-accent: #245396;
   --rf-p-dark-canvas: #111317;
   --rf-p-dark-surface: #181b20;
   --rf-p-dark-accent: #7fb0f2;
-
   --rf-light-canvas: var(--rf-p-light-canvas);
   --rf-light-surface: var(--rf-p-light-surface);
   --rf-light-surface-soft: #f6f7f9;
@@ -152,7 +159,6 @@ function login() {
   --rf-light-disabled-bg: #f0f1f2;
   --rf-light-disabled-text: #68717a;
   --rf-light-on-accent: #ffffff;
-
   --rf-dark-canvas: var(--rf-p-dark-canvas);
   --rf-dark-surface: var(--rf-p-dark-surface);
   --rf-dark-surface-soft: #20242c;
@@ -174,7 +180,6 @@ function login() {
   --rf-dark-disabled-bg: #2b3139;
   --rf-dark-disabled-text: #a3adb7;
   --rf-dark-on-accent: #111317;
-
   --rf-type-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
   --rf-type-font-size: 14px;
   --rf-type-size-small: calc(var(--rf-type-font-size) * .866667);
@@ -193,14 +198,12 @@ function login() {
   --rf-control-padding-x: 12px;
   --rf-control-padding-y: 6px;
   --rf-icon-button-size: 32px;
-
   --rf-disabled-opacity: .55;
   --rf-focus-width: 1px;
   --rf-focus-offset: 2px;
   --rf-focus-color: var(--rf-accent);
   --rf-motion-fast: 140ms;
   --rf-motion-easing: cubic-bezier(.16,1,.3,1);
-
   --rf-button-bg: var(--rf-surface);
   --rf-button-text: var(--rf-text);
   --rf-button-border: var(--rf-border);
@@ -223,7 +226,6 @@ function login() {
   --rf-text-button-min-height: 24px;
   --rf-text-button-padding: calc(var(--rf-space) / 2) var(--rf-space);
   --rf-text-button-hover-decoration: underline;
-
   --rf-input-bg: var(--rf-surface);
   --rf-input-text: var(--rf-text);
   --rf-input-placeholder: var(--rf-text-muted);
@@ -236,24 +238,19 @@ function login() {
   --rf-input-shadow: none;
   --rf-input-disabled-bg: var(--rf-disabled-bg);
   --rf-toggle-accent: var(--rf-primary-bg);
-
   --rf-card-bg: var(--rf-surface);
   --rf-card-border: var(--rf-border);
   --rf-card-border-width: var(--rf-border-width);
   --rf-card-border-style: var(--rf-border-style);
   --rf-card-radius: 8px;
-
-
   --rf-menu-radius: calc(var(--rf-radius) + var(--rf-space));
   --rf-dialog-bg: var(--rf-surface);
   --rf-dialog-radius: var(--rf-menu-radius);
   --rf-dialog-shadow: var(--rf-menu-shadow);
-
   --rf-button-danger-text: var(--rf-on-accent);
   --rf-input-invalid-border: var(--rf-danger);
-
 }
-:where(:host) {
+:host {
   --rf-canvas: var(--rf-light-canvas);
   --rf-surface: var(--rf-light-surface);
   --rf-surface-soft: var(--rf-light-surface-soft);
@@ -279,7 +276,7 @@ function login() {
   --rf-menu-shadow: 0 0 0 1px rgb(15 23 42 / 6%), 0 12px 32px -8px rgb(15 23 42 / 14%), inset 0 1px 0 transparent;
   --rf-color-scheme: light;
 }
-:where(:host[data-rf-mode=dark]) {
+:host([data-rf-mode=dark]) {
   --rf-canvas: var(--rf-dark-canvas);
   --rf-surface: var(--rf-dark-surface);
   --rf-surface-soft: var(--rf-dark-surface-soft);
@@ -306,7 +303,7 @@ function login() {
   --rf-color-scheme: dark;
 }
 @media (prefers-color-scheme: dark) {
-  :where(:host:not([data-rf-mode=light])) {
+  :host(:not([data-rf-mode=light])) {
     --rf-canvas: var(--rf-dark-canvas);
     --rf-surface: var(--rf-dark-surface);
     --rf-surface-soft: var(--rf-dark-surface-soft);
@@ -614,7 +611,7 @@ if(name==="application.link"){
       await ensureClient();
       const language = localStorage.getItem("reeflat.language");
       return JSON.stringify({browser:true,mobile,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
-        systemLanguage:navigator.language,mode:localStorage.getItem("reeflat.appearanceMode"),safe,safeMode});
+        systemLanguage:navigator.language,mode:localAppearance(),safe,safeMode});
     }
     if (name === "appearance.preference") {
       if (typeof packet !== "string" || packet.length > 128) throw new Error("invalid_argument");

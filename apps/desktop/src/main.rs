@@ -3,6 +3,9 @@ mod supervisor;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
+#[allow(dead_code)]
+mod theme;
+#[cfg(windows)]
 mod updates;
 #[cfg(windows)]
 mod windows_host;

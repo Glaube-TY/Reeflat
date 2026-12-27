@@ -119,7 +119,11 @@ fn canvas_color(mode: &str) -> COLORREF {
         "light" => false,
         _ => crate::supervisor::system_dark(),
     };
-    COLORREF(if dark { 0x171311 } else { 0xf5f3f2 })
+    COLORREF(if dark {
+        crate::theme::DARK_CANVAS
+    } else {
+        crate::theme::LIGHT_CANVAS
+    })
 }
 
 fn update_background(parent: HWND, mode: &str) {
@@ -558,7 +562,20 @@ impl Window {
             let touch = unsafe {
                 GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0 && GetSystemMetrics(SM_MOUSEPRESENT) == 0
             };
+            let mut initial_appearance = self.ready.clone();
+            if let Ok(profile) = reeflat_core::workspace::ApplicationSettings::open(&self.settings)
+                && let Ok(mode) = profile.appearance_mode(None)
+            {
+                initial_appearance["mode"] = mode.into();
+                if let Ok(language) = profile.language(None) {
+                    initial_appearance["language"] = language.into();
+                }
+            }
             channel.set_params(serde_json::Map::from_iter([
+                (
+                    "appearanceMode".to_string(),
+                    initial_appearance["mode"].clone(),
+                ),
                 ("action".to_string(), action.into()),
                 ("touch".to_string(), touch.into()),
             ]));
@@ -615,20 +632,8 @@ impl Window {
                         .into(),
                 );
             });
-            let initial_appearance = self.ready.clone();
-            let settings = self.settings.clone();
             channel.handle("ready", move |call| {
-                let mut appearance = initial_appearance.clone();
-                if let Ok(profile) = reeflat_core::workspace::ApplicationSettings::open(&settings) {
-                    let prefs = profile
-                        .appearance_mode(None)
-                        .and_then(|mode| profile.language(None).map(|language| (mode, language)));
-                    if let Ok((mode, language)) = prefs {
-                        appearance["mode"] = mode.into();
-                        appearance["language"] = language.into();
-                    }
-                }
-                call.resolve(appearance.to_string().into());
+                call.resolve(initial_appearance.to_string().into());
             });
             let settings = self.settings.clone();
             channel.handle("appearance.preference", move |call| {
@@ -921,6 +926,10 @@ fn pick_space(
     )?);
     view.0.set_ui_scale(settings::scale(profile));
     let channel = view.0.host();
+    channel.set_params(serde_json::Map::from_iter([(
+        "appearanceMode".to_string(),
+        first["mode"].clone(),
+    )]));
     let hwnd = parent.0 as usize;
     channel.handle("window.control", move |call| window_control(hwnd, call));
     channel.handle("ready", move |call| call.resolve(first.to_string().into()));
@@ -1646,7 +1655,8 @@ mod navigation_tests {
             let sample = CreateCompatibleDC(Some(screen));
             let bitmap = CreateCompatibleBitmap(screen, 2, 2);
             let original = SelectObject(sample, bitmap.into());
-            for mode in ["dark", "light"] {
+            for (mode, sample_color) in [("dark", 0x171311), ("light", 0xf5f3f2)] {
+                assert_eq!(canvas_color(mode), COLORREF(sample_color));
                 update_background(parent, mode);
                 assert_ne!(paint_canvas(parent, sample, &client), 0);
                 assert_eq!(GetPixel(sample, 1, 1), canvas_color(mode));

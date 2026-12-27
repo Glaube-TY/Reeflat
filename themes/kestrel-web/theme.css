@@ -1,5 +1,3 @@
-@import './tokens.css';
-@import '../../sdk/plugin/ui.css';
 [data-rf-part=workbench] { position:relative; height: 100dvh; display: grid; grid-template-columns: min(var(--rf-workspace-sidebar-width), 55%) minmax(0, 1fr); overflow: hidden; }
 [data-rf-part=workspace-sidebar] { position:relative; display: flex; flex-direction: column; background: var(--rf-sidebar-bg); border-right: var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft); border-radius: 0; padding: calc(var(--rf-space) * 2); min-height:0; overflow:hidden; }
 [data-rf-part=sidebar-footer] { display:flex; align-items:center; gap:var(--rf-space); margin-top:auto; padding-top:calc(var(--rf-space) * 2); border-top:var(--rf-border-width) var(--rf-border-style) var(--rf-border-soft); flex:none; }

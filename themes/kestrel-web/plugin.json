@@ -20,7 +20,7 @@
   "storage": null,
   "dependencies": [],
   "appearance": {
-    "entry": "theme.css",
+    "entry": "tokens.css",
     "resources": [
       "theme.css",
       "tokens.css",
