@@ -172,6 +172,24 @@ fn scaled(dip: i32, dpi: u32) -> i32 {
     (dip * dpi as i32 + 48) / 96
 }
 
+fn button_row(actions: [&str; 4], dpi: u32) -> [Option<(i32, i32)>; 3] {
+    let mut row = [None; 3];
+    let mut span = 0;
+    for (slot, width) in [138, 196, 114].into_iter().enumerate() {
+        if actions[slot].is_empty() {
+            continue;
+        }
+        if span > 0 {
+            span += scaled(12, dpi);
+        }
+        let width = scaled(width, dpi);
+        row[slot] = Some((span, width));
+        span += width;
+    }
+    let left = (scaled(WIDTH, dpi) - span) / 2;
+    row.map(|bounds| bounds.map(|(x, width)| (left + x, width)))
+}
+
 fn placement(work: RECT, dpi: u32, suggested: Option<RECT>) -> [i32; 4] {
     let width = scaled(WIDTH, dpi);
     let height = scaled(HEIGHT, dpi);
@@ -346,13 +364,13 @@ impl Screen {
             self.scale.set(dpi);
             let [x, y, w, h] = placement(work, dpi, suggested);
             SetWindowPos(self.window, null_mut(), x, y, w, h, flags);
+            for &button in &self.buttons[..3] {
+                SendMessageW(button, WM_SETFONT, fonts[0] as usize, 0);
+            }
             for (child, x, y, width, height) in [
                 (self.title, 24, 25, 472, 38),
                 (self.detail, 16, 71, 488, 44),
                 (self.totals, 14, 116, 492, 44),
-                (self.buttons[0], 24, 163, 138, 40),
-                (self.buttons[1], 174, 163, 196, 40),
-                (self.buttons[2], 382, 163, 114, 40),
                 (self.buttons[3], 144, 211, 232, 34),
             ] {
                 SendMessageW(
@@ -371,6 +389,7 @@ impl Screen {
                     flags,
                 );
             }
+            self.layout_buttons();
             self.layout_bar();
             for font in self.fonts.replace(fonts) {
                 if !font.is_null() {
@@ -380,6 +399,26 @@ impl Screen {
             InvalidateRect(self.window, null(), 1);
         }
         Ok(())
+    }
+
+    fn layout_buttons(&self) {
+        let dpi = self.scale.get();
+        let row = button_row(self.commands.get().actions, dpi);
+        for (button, bounds) in self.buttons.into_iter().zip(row) {
+            if let Some((x, width)) = bounds {
+                unsafe {
+                    SetWindowPos(
+                        button,
+                        null_mut(),
+                        x,
+                        scaled(163, dpi),
+                        width,
+                        scaled(40, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
     }
 
     fn layout_bar(&self) {
@@ -586,6 +625,7 @@ impl Screen {
                 EnableWindow(button, (!keys[slot].is_empty()).into());
             }
             self.commands.set(next);
+            self.layout_buttons();
         }
         true
     }
@@ -1261,6 +1301,38 @@ fn transfer_units_keep_the_exact_counters() {
         transfer_text(u64::MAX, u64::MAX, false),
         "17179869184.00 GiB (18446744073709551615 B)\n18446744073709551615 applied"
     );
+}
+
+#[test]
+fn visible_startup_buttons_center_at_each_dpi() {
+    for dpi in [96, 120, 144, 192] {
+        for (actions, margin) in [
+            (["", "skip", "", ""], 162),
+            (["wait", "skip", "", ""], 87),
+            (["retry", "local", "close", ""], 24),
+            (["restart", "safe", "close", "copy"], 24),
+        ] {
+            let row = button_row(actions, dpi);
+            let window = scaled(WIDTH, dpi);
+            let mut left = None;
+            let mut end = 0;
+            for (slot, bounds) in row.into_iter().enumerate() {
+                assert_eq!(bounds.is_some(), !actions[slot].is_empty());
+                if let Some((x, width)) = bounds {
+                    assert_eq!(width, scaled([138, 196, 114][slot], dpi));
+                    assert!(x >= end && x + width <= window);
+                    if left.is_some() {
+                        assert_eq!(x - end, scaled(12, dpi));
+                    }
+                    left.get_or_insert(x);
+                    end = x + width;
+                }
+            }
+            let left = left.unwrap();
+            assert!((left - scaled(margin, dpi)).abs() <= 1);
+            assert!((left - (window - end)).abs() <= 1);
+        }
+    }
 }
 
 #[test]
