@@ -1,4 +1,4 @@
-use nsh_platform_windows::{AppOptions, AppView, Bundle, set_ui_sets};
+use nsh_platform_windows::{AppOptions, AppView, Appearance, Bundle, set_ui_sets};
 use reeflat_contract::broker::Context;
 use reeflat_core::workspace::{
     Error, Generation, Intent, Root, WorkspaceIndex,
@@ -30,6 +30,7 @@ const APP_CLASS: windows::core::PCWSTR = w!("ReeflatWorkbench");
 const TRAY_EVENT: u32 = WM_APP + 1;
 const DRAG_TITLE: u32 = WM_APP + 36;
 const UPDATE_BACKGROUND: u32 = WM_APP + 37;
+const REFRESH_SYSTEM: u32 = WM_APP + 38;
 static SYSTEM_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 struct Tray(NOTIFYICONDATAW);
@@ -320,6 +321,9 @@ unsafe extern "system" fn window(
                 notify(RESIZE);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED if main => {
+                if message != WM_DISPLAYCHANGE {
+                    notify(REFRESH_SYSTEM);
+                }
                 if SYSTEM_BACKGROUND.load(Ordering::Acquire) {
                     update_background(parent, "system");
                 }
@@ -789,6 +793,19 @@ fn tray_labels(language: &str) -> [&'static str; 4] {
         ]
     }
 }
+fn finish_tray(parent: HWND, command: i32) {
+    unsafe {
+        let _ = PostMessageW(Some(parent), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    match command {
+        1 => notify(SHOW),
+        2 => notify(EDIT),
+        3 => notify(SETTINGS),
+        4 => notify(WM_CLOSE),
+        _ => {}
+    }
+}
+
 fn tray_menu(parent: HWND, language: &str) -> windows::core::Result<()> {
     unsafe {
         let menu = CreatePopupMenu()?;
@@ -799,7 +816,7 @@ fn tray_menu(parent: HWND, language: &str) -> windows::core::Result<()> {
             let mut point = windows::Win32::Foundation::POINT::default();
             GetCursorPos(&mut point)?;
             let _ = SetForegroundWindow(parent);
-            match TrackPopupMenu(
+            let command = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
                 point.x,
@@ -808,14 +825,8 @@ fn tray_menu(parent: HWND, language: &str) -> windows::core::Result<()> {
                 parent,
                 None,
             )
-            .0
-            {
-                1 => notify(SHOW),
-                2 => notify(EDIT),
-                3 => notify(SETTINGS),
-                4 => notify(WM_CLOSE),
-                _ => {}
-            }
+            .0;
+            finish_tray(parent, command);
             Ok(())
         })();
         DestroyMenu(menu)?;
@@ -958,6 +969,10 @@ fn pick_space(
         notify(RESIZE);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.hwnd == parent && message.message == REFRESH_SYSTEM {
+                view.0.set_appearance(Appearance::System);
+                continue;
+            }
             if message.hwnd == parent && message.message == RESIZE {
                 fit_surface(parent);
                 continue;
@@ -1467,6 +1482,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         window.placement.save(&profile);
                         continue;
                     }
+                    REFRESH_SYSTEM => {
+                        if let Some(view) = &window.view {
+                            view.0.set_appearance(Appearance::System);
+                        }
+                        continue;
+                    }
                     REFIT_PLACEMENT => {
                         window.placement.refit(parent);
                         window.placement.observe(parent);
@@ -1663,6 +1684,22 @@ mod navigation_tests {
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(sample);
             let _ = ReleaseDC(None, screen);
+            for command in [0, 1] {
+                finish_tray(parent, command);
+                let mut message = MSG::default();
+                let mut wake = false;
+                while PeekMessageW(&mut message, Some(parent), 0, 0, PM_REMOVE).as_bool() {
+                    if message.message == WM_NULL {
+                        wake = true;
+                        break;
+                    }
+                }
+                assert!(wake);
+                assert_eq!(
+                    PeekMessageW(&mut message, Some(parent), SHOW, SHOW, PM_REMOVE).as_bool(),
+                    command == 1
+                );
+            }
             PRIMARY_SURFACE.store(0, Ordering::Release);
             PRIMARY.store(0, Ordering::Release);
             DestroyWindow(parent).unwrap();
