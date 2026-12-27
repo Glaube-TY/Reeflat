@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     env, fs,
     io::{self, BufRead, Write},
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -21,7 +21,62 @@ use windows_sys::Win32::{
 
 static GUARDED: OnceLock<bool> = OnceLock::new();
 const ROLE: &str = "REEFLAT_WORKBENCH_PARENT";
-thread_local! { static COMMAND: Cell<usize> = const {Cell::new(0)}; }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Commands {
+    generation: u64,
+    actions: [&'static str; 4],
+    closable: bool,
+    selected: Option<&'static str>,
+    busy: bool,
+}
+
+impl Commands {
+    fn id(&self, slot: usize) -> usize {
+        256 + (self.generation % 16000) as usize * 4 + slot
+    }
+
+    fn select(&mut self, slot: usize, id: usize) {
+        if id == self.id(slot) && !self.actions[slot].is_empty() {
+            self.accept(self.actions[slot]);
+        }
+    }
+
+    fn accept(&mut self, action: &'static str) {
+        if !self.busy && self.selected.is_none() && (action != "close" || self.closable) {
+            self.selected = Some(action);
+        }
+    }
+
+    fn take(&mut self) -> Option<&'static str> {
+        let action = self.selected.take()?;
+        self.busy = true;
+        Some(action)
+    }
+}
+
+fn transfer_text(bytes: u64, records: u64, zh: bool) -> String {
+    if bytes == 0 && records == 0 {
+        return String::new();
+    }
+    let unit = if zh { "条已应用" } else { "applied" };
+    let size = match bytes {
+        0..1024 => format!("{bytes} B"),
+        _ => {
+            let (base, name) = match bytes {
+                0..1048576 => (1024, "KiB"),
+                1048576..1073741824 => (1048576, "MiB"),
+                _ => (1073741824, "GiB"),
+            };
+            let hundredths = (u128::from(bytes) * 100 + base / 2) / base;
+            format!(
+                "{}.{:02} {name} ({bytes} B)",
+                hundredths / 100,
+                hundredths % 100
+            )
+        }
+    };
+    format!("{size} · {records} {unit}")
+}
 
 pub fn guarded() -> bool {
     *GUARDED.get().unwrap_or(&false)
@@ -46,11 +101,21 @@ unsafe extern "system" fn procedure(
     value: LPARAM,
 ) -> LRESULT {
     unsafe {
+        let Some(screen) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Screen).as_ref()
+        else {
+            return DefWindowProcW(window, message, key, value);
+        };
         match message {
-            WM_COMMAND => COMMAND.set(key & 0xffff),
-            WM_CLOSE => COMMAND.set(3),
+            WM_COMMAND => screen.clicked(key, value as HWND),
+            WM_CLOSE => {
+                if IsWindowVisible(window) != 0 {
+                    let mut commands = screen.commands.get();
+                    commands.accept("close");
+                    screen.commands.set(commands);
+                }
+            }
             WM_CTLCOLORSTATIC => {
-                let dark = GetWindowLongPtrW(window, GWLP_USERDATA) != 0;
+                let dark = screen.dark;
                 let text = if dark {
                     crate::theme::DARK_TEXT
                 } else {
@@ -75,10 +140,13 @@ struct Screen {
     zh: bool,
     fonts: [HFONT; 2],
     background: HBRUSH,
+    dark: bool,
+    commands: Cell<Commands>,
+    binding: RefCell<Value>,
 }
 
 impl Screen {
-    fn create() -> io::Result<Self> {
+    fn create() -> io::Result<Box<Self>> {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let scale = GetDpiForSystem() as i32;
@@ -125,7 +193,6 @@ impl Screen {
             if window.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            SetWindowLongPtrW(window, GWLP_USERDATA, dark as isize);
             let fonts = [15, 26].map(|size| {
                 CreateFontW(
                     -px(size),
@@ -177,7 +244,7 @@ impl Screen {
                 control(
                     "BUTTON",
                     if zh { "直接重启软件" } else { "Restart" },
-                    1,
+                    256,
                     WS_TABSTOP,
                     12,
                     119,
@@ -192,7 +259,7 @@ impl Screen {
                     } else {
                         "Restart in safe mode"
                     },
-                    2,
+                    257,
                     WS_TABSTOP,
                     125,
                     119,
@@ -203,7 +270,7 @@ impl Screen {
                 control(
                     "BUTTON",
                     if zh { "直接关闭" } else { "Close" },
-                    3,
+                    258,
                     WS_TABSTOP,
                     302,
                     119,
@@ -218,7 +285,7 @@ impl Screen {
                     } else {
                         "Copy failure summary"
                     },
-                    4,
+                    259,
                     WS_TABSTOP | BS_FLAT as u32,
                     105,
                     170,
@@ -234,7 +301,7 @@ impl Screen {
             {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self {
+            let screen = Box::new(Self {
                 window,
                 detail,
                 buttons,
@@ -243,11 +310,26 @@ impl Screen {
                 zh,
                 fonts,
                 background,
-            })
+                dark,
+                commands: Cell::default(),
+                binding: RefCell::default(),
+            });
+            SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(&*screen) as isize);
+            Ok(screen)
         }
     }
 
     fn display(&self, stage: &str, recovery: bool, visible: bool) {
+        self.binding.take();
+        self.bind(
+            stage,
+            if recovery {
+                ["restart", "safe", "close", "copy"]
+            } else {
+                [""; 4]
+            },
+            &Value::Null,
+        );
         let (en, zh, progress) = match stage {
             "menu" => ("Choose how to start", "选择启动方式", 0),
             "failed" => ("Startup interrupted", "启动未完成", 0),
@@ -265,9 +347,14 @@ impl Screen {
             SetWindowTextW(self.detail, wide(if self.zh { zh } else { en }).as_ptr());
             if recovery {
                 let labels = if self.zh {
-                    ["直接重启软件", "以安全模式重启", "直接关闭"]
+                    ["直接重启软件", "以安全模式重启", "直接关闭", "复制故障摘要"]
                 } else {
-                    ["Restart", "Restart in safe mode", "Close"]
+                    [
+                        "Restart",
+                        "Restart in safe mode",
+                        "Close",
+                        "Copy failure summary",
+                    ]
                 };
                 for (button, text) in self.buttons.iter().zip(labels) {
                     SetWindowTextW(*button, wide(text).as_ptr());
@@ -290,7 +377,7 @@ impl Screen {
                 ShowWindow(self.window, SW_SHOWNORMAL);
                 if recovery {
                     SetForegroundWindow(self.window);
-                    SetFocus(self.buttons[0]);
+                    self.focus_action();
                 }
             } else {
                 ShowWindow(self.window, SW_HIDE);
@@ -322,13 +409,23 @@ impl Screen {
         }
         let bytes = state["receivedBytes"].as_u64().unwrap_or_default();
         let count = state["appliedRecords"].as_u64().unwrap_or_default();
-        if bytes > 0 && !matches!(state["stage"].as_str(), Some("syncFailed" | "joinFailed")) {
-            let unit = if self.zh { "条已应用" } else { "applied" };
-            text.push_str(&format!("\n{bytes} B · {count} {unit}"));
+        let totals = transfer_text(bytes, count, self.zh);
+        if !totals.is_empty() {
+            text.push('\n');
+            text.push_str(&totals);
+        }
+        let stage = state["stage"].as_str().unwrap_or_default();
+        if stage == "ready" {
+            self.display("ready", false, false);
+            return;
         }
         let keys = sync_buttons(state);
+        let changed = self.bind(stage, [keys[0], keys[1], keys[2], ""], state);
         unsafe {
             SetWindowTextW(self.detail, wide(&text).as_ptr());
+            if !changed {
+                return;
+            }
             ShowWindow(self.bar, SW_HIDE);
             for (index, button) in self.buttons.iter().enumerate() {
                 let pair = match keys.get(index).copied().unwrap_or_default() {
@@ -356,19 +453,147 @@ impl Screen {
                     ShowWindow(self.window, SW_SHOWNOACTIVATE);
                 }
             }
+            self.focus_action();
         }
     }
 
-    fn input(&self) -> usize {
+    fn bind(&self, stage: &str, keys: [&'static str; 4], state: &Value) -> bool {
+        let binding = json!([
+            stage,
+            keys,
+            state["instance"],
+            state["attempt"],
+            state["spaceContext"]
+        ]);
+        if *self.binding.borrow() == binding {
+            return false;
+        }
+        self.binding.replace(binding);
+        let generation = self.commands.get().generation + 1;
+        self.commands.set(Commands {
+            generation,
+            busy: true,
+            ..Default::default()
+        });
+        unsafe {
+            for button in self.buttons {
+                SendMessageW(button, WM_CANCELMODE, 0, 0);
+                SendMessageW(button, BM_SETSTATE, 0, 0);
+            }
+            let mut pending = MSG::default();
+            for (first, last) in [
+                (WM_KEYFIRST, WM_KEYLAST),
+                (WM_MOUSEFIRST, WM_MOUSELAST),
+                (WM_CLOSE, WM_CLOSE),
+                (WM_COMMAND, WM_COMMAND),
+                (BM_CLICK, BM_CLICK),
+                (WM_SYSCOMMAND, WM_SYSCOMMAND),
+            ] {
+                while PeekMessageW(&mut pending, self.window, first, last, PM_REMOVE) != 0 {}
+            }
+            let next = Commands {
+                generation,
+                actions: keys,
+                closable: !matches!(stage, "publish" | "saving" | "ready"),
+                ..Default::default()
+            };
+            for (slot, button) in self.buttons.iter().copied().enumerate() {
+                SetWindowLongPtrW(button, GWLP_ID, next.id(slot) as isize);
+                EnableWindow(button, (!keys[slot].is_empty()).into());
+            }
+            self.commands.set(next);
+        }
+        true
+    }
+
+    fn clicked(&self, code: usize, source: HWND) {
+        let Some(index) = self.buttons.iter().position(|&button| button == source) else {
+            return;
+        };
+        unsafe {
+            if code >> 16 != BN_CLICKED as usize
+                || IsWindowVisible(source) == 0
+                || IsWindowEnabled(source) == 0
+                || GetDlgCtrlID(source) as usize != code
+            {
+                return;
+            }
+        }
+        let mut commands = self.commands.get();
+        commands.select(index, code);
+        self.commands.set(commands);
+    }
+
+    fn focus_action(&self) {
+        unsafe {
+            if GetForegroundWindow() != self.window {
+                return;
+            }
+            let enabled =
+                |button: HWND| IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0;
+            if self.buttons.iter().any(|&b| b == GetFocus() && enabled(b)) {
+                return;
+            }
+            if let Some(&button) = self.buttons.iter().find(|&&b| enabled(b)) {
+                SetFocus(button);
+            } else if GetFocus() != self.window {
+                SetFocus(self.window);
+            }
+        }
+    }
+
+    fn copied(&self, text: &str, write: impl FnOnce(HWND, &str) -> bool) {
+        let label = match (write(self.window, text), self.zh) {
+            (true, true) => "已复制",
+            (true, false) => "Copied",
+            (false, true) => "复制失败，点击重试",
+            (false, false) => "Copy failed. Retry",
+        };
+        unsafe {
+            SetWindowTextW(self.buttons[3], wide(label).as_ptr());
+        }
+        self.commands.set(Commands {
+            busy: false,
+            ..self.commands.get()
+        });
+    }
+
+    fn input(&self) -> Option<&'static str> {
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if message.message == WM_KEYDOWN
-                    && message.wParam == VK_RETURN as usize
-                    && let Some(index) = self.buttons.iter().position(|b| *b == GetFocus())
-                {
-                    COMMAND.set(index + 1);
-                    continue;
+                if matches!(
+                    message.message,
+                    WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+                ) {
+                    let key = message.wParam as u16;
+                    let down = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    if key == VK_ESCAPE {
+                        continue;
+                    }
+                    if down
+                        && message.lParam & (1 << 30) != 0
+                        && matches!(key, VK_RETURN | VK_SPACE | VK_F4)
+                    {
+                        continue;
+                    }
+                    if key == VK_F4 && matches!(message.message, WM_SYSKEYDOWN | WM_SYSKEYUP) {
+                        if down {
+                            SendMessageW(self.window, WM_CLOSE, 0, 0);
+                        }
+                        continue;
+                    }
+                    if matches!(key, VK_RETURN | VK_SPACE) {
+                        let focus = GetFocus();
+                        if message.hwnd == focus && self.buttons.contains(&focus) {
+                            if key == VK_SPACE {
+                                DispatchMessageW(&message);
+                            } else if down {
+                                SendMessageW(focus, BM_CLICK, 0, 0);
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if IsDialogMessageW(self.window, &message) == 0 {
                     TranslateMessage(&message);
@@ -376,13 +601,17 @@ impl Screen {
                 }
             }
         }
-        COMMAND.replace(0)
+        let mut commands = self.commands.get();
+        let selected = commands.take();
+        self.commands.set(commands);
+        selected
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
         unsafe {
+            SetWindowLongPtrW(self.window, GWLP_USERDATA, 0);
             DestroyWindow(self.window);
             for font in self.fonts {
                 DeleteObject(font);
@@ -492,16 +721,13 @@ pub fn dispatch(
             screen.display(reason, true, true);
             loop {
                 match screen.input() {
-                    id @ (1 | 2) => {
-                        safe = id == 2;
+                    Some(action @ ("restart" | "safe")) => {
+                        safe = action == "safe";
                         break;
                     }
-                    3 => return Ok(true),
-                    4 => {
-                        copy_text(
-                            screen.window,
-                            &summary(safe, &stage, started.elapsed(), reason),
-                        );
+                    Some("close") => return Ok(true),
+                    Some("copy") => {
+                        screen.copied(&summary(safe, &stage, started.elapsed(), reason), copy_text)
                     }
                     _ => wait_input(),
                 }
@@ -668,9 +894,9 @@ pub fn dispatch(
             }
             if !pending
                 && !recovery
+                && stage != "publish"
                 && (pulse.elapsed() > Duration::from_secs(15)
                     || !ready
-                        && stage != "publish"
                         && !awaits_sync_choice(&stage)
                         && changed.elapsed() > Duration::from_secs(45))
             {
@@ -679,30 +905,30 @@ pub fn dispatch(
                 screen.display(reason, true, true);
             }
             match screen.input() {
-                id @ (1 | 2) if !ready && !pending && !recovery && !boot.is_null() => {
-                    let action = sync_buttons(&boot)[id - 1];
-                    if !action.is_empty() {
-                        let input = json!({"action":action,"instance":boot["instance"],"attempt":boot["attempt"],"spaceContext":boot["spaceContext"]});
-                        let _ = writeln!(commands, "boot {input}");
+                Some(action @ ("retry" | "local" | "choose" | "wait" | "skip"))
+                    if !ready && !pending && !recovery && sync_buttons(&boot).contains(&action) =>
+                {
+                    let input = json!({"action":action,"instance":boot["instance"],"attempt":boot["attempt"],"spaceContext":boot["spaceContext"]});
+                    if writeln!(commands, "boot {input}").is_err() {
+                        reason = "denied";
+                        recovery = true;
+                        screen.display(reason, true, true);
                     }
                 }
-                3 if stage == "publish" && !recovery => {}
-                4 if recovery => {
-                    copy_text(
-                        screen.window,
-                        &summary(safe, &stage, started.elapsed(), reason),
-                    );
+                Some("copy") if recovery => {
+                    screen.copied(&summary(safe, &stage, started.elapsed(), reason), copy_text)
                 }
-                id @ 1..=3 if !pending && (recovery || id == 3) => {
-                    let target = match id {
-                        1 => "restart",
-                        2 => "safe",
-                        _ => "close",
-                    };
+                Some(target @ ("restart" | "safe" | "close"))
+                    if !pending && (recovery || (target == "close" && stage != "publish")) =>
+                {
                     if writeln!(commands, "{target}").is_ok() {
                         pulse = Instant::now();
                         pending = true;
                         screen.display("saving", false, true);
+                    } else {
+                        reason = "denied";
+                        recovery = true;
+                        screen.display(reason, true, true);
                     }
                 }
                 _ => {}
@@ -796,7 +1022,11 @@ pub fn await_startup(
             loop {
                 let state = host.startup_snapshot();
                 let next = json!(state);
-                if !state.stage.is_empty() && next != snapshot {
+                if !state.stage.is_empty()
+                    && !awaits_sync_choice(&state.stage)
+                    && state.stage != "ready"
+                    && next != snapshot
+                {
                     report(&format!("boot {next}"));
                     snapshot = next;
                 }
@@ -897,5 +1127,43 @@ fn safe_start_choices() {
             "Reeflat {} · Windows · safe · sync · 9s · stalled",
             env!("CARGO_PKG_VERSION")
         )
+    );
+}
+
+#[test]
+fn startup_commands_are_bound_and_single_use() {
+    let mut commands = Commands {
+        generation: 31,
+        actions: ["retry", "local", "close", ""],
+        closable: true,
+        ..Default::default()
+    };
+    for id in [1, 2, commands.id(0) - 4, commands.id(1)] {
+        commands.select(0, id);
+    }
+    assert_eq!(commands.take(), None);
+    commands.select(0, commands.id(0));
+    commands.accept("close");
+    assert_eq!(commands.take(), Some("retry"));
+    commands.select(1, commands.id(1));
+    assert_eq!(commands.take(), None);
+    let mut publish = Commands::default();
+    publish.accept("close");
+    assert_eq!(publish.take(), None);
+    assert_eq!(sync_buttons(&json!({"actions":["skip"]})), ["", "skip", ""]);
+}
+
+#[test]
+fn transfer_units_keep_the_exact_counters() {
+    assert_eq!(transfer_text(0, 0, true), "");
+    assert_eq!(transfer_text(0, 25, true), "0 B · 25 条已应用");
+    assert_eq!(
+        transfer_text(1536, 1, false),
+        "1.50 KiB (1536 B) · 1 applied"
+    );
+    assert!(transfer_text(1048576, 0, true).starts_with("1.00 MiB"));
+    assert_eq!(
+        transfer_text(u64::MAX, u64::MAX, false),
+        "17179869184.00 GiB (18446744073709551615 B) · 18446744073709551615 applied"
     );
 }
