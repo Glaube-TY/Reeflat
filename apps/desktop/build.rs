@@ -11,6 +11,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=reeflat.ico");
     println!("cargo:rerun-if-changed=reeflat.rc");
+    println!("cargo:rerun-if-changed=reeflat.manifest");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let version = env!("CARGO_PKG_VERSION");
     let numbers = version.split('-').next().unwrap().replace('.', ",");
@@ -34,11 +35,12 @@ fn main() {
         })
         .unwrap_or_else(|| "rc.exe".into());
     let status = Command::new(compiler)
-        .args(["/nologo", "/fo"])
+        .args(["/nologo", "/I", env!("CARGO_MANIFEST_DIR"), "/fo"])
         .arg(&resource)
         .arg(source)
         .status()
         .expect("Windows SDK resource compiler required");
     assert!(status.success(), "Windows resource compilation failed");
+    println!("cargo:rustc-link-arg=/MANIFEST:NO");
     println!("cargo:rustc-link-arg={}", resource.display());
 }

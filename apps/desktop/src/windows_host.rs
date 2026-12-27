@@ -893,7 +893,6 @@ fn pick_space(
     selected: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
     std::fs::create_dir_all(profile)?;
@@ -1189,7 +1188,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         force_safe: safe,
     };
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
     if let Some(identity) = &notification_identity {

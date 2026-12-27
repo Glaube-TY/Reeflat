@@ -114,6 +114,19 @@ unsafe extern "system" fn procedure(
                     screen.commands.set(commands);
                 }
             }
+            WM_DPICHANGED => {
+                if let Some(suggested) = (value as *const RECT).as_ref()
+                    && let Ok(area) =
+                        work_area(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST))
+                {
+                    let _ = screen.layout((key & 0xffff) as u32, area, Some(*suggested));
+                }
+            }
+            WM_ERASEBKGND => {
+                let mut rect = RECT::default();
+                GetClientRect(window, &mut rect);
+                return FillRect(key as _, &rect, screen.background) as isize;
+            }
             WM_CTLCOLORSTATIC => {
                 let dark = screen.dark;
                 let text = if dark {
@@ -123,7 +136,7 @@ unsafe extern "system" fn procedure(
                 };
                 SetTextColor(key as _, text);
                 SetBkMode(key as _, TRANSPARENT as i32);
-                return GetClassLongPtrW(window, GCLP_HBRBACKGROUND) as isize;
+                return screen.background as isize;
             }
             _ => return DefWindowProcW(window, message, key, value),
         }
@@ -131,14 +144,48 @@ unsafe extern "system" fn procedure(
     }
 }
 
+const WIDTH: i32 = 520;
+const HEIGHT: i32 = 264;
+
+fn scaled(dip: i32, dpi: u32) -> i32 {
+    (dip * dpi as i32 + 48) / 96
+}
+
+fn placement(work: RECT, dpi: u32, suggested: Option<RECT>) -> [i32; 4] {
+    let width = scaled(WIDTH, dpi);
+    let height = scaled(HEIGHT, dpi);
+    let x = suggested.map_or((work.left + work.right - width) / 2, |r| r.left);
+    let y = suggested.map_or((work.top + work.bottom - height) / 2, |r| r.top);
+    [
+        x.clamp(work.left, (work.right - width).max(work.left)),
+        y.clamp(work.top, (work.bottom - height).max(work.top)),
+        width,
+        height,
+    ]
+}
+
+fn work_area(monitor: HMONITOR) -> io::Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.rcWork)
+}
+
 struct Screen {
+    title: HWND,
+    totals: HWND,
+    progress: Cell<i32>,
     window: HWND,
     detail: HWND,
     buttons: [HWND; 4],
     bar: HWND,
-    scale: i32,
+    scale: Cell<u32>,
     zh: bool,
-    fonts: [HFONT; 2],
+    fonts: Cell<[HFONT; 2]>,
     background: HBRUSH,
     dark: bool,
     commands: Cell<Commands>,
@@ -148,16 +195,11 @@ struct Screen {
 impl Screen {
     fn create() -> io::Result<Box<Self>> {
         unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let scale = GetDpiForSystem() as i32;
-            let px = |n: i32| n * scale / 96;
+            let mut point = POINT::default();
+            GetCursorPos(&mut point);
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let area = work_area(monitor)?;
             let dark = system_dark();
-            let zh = system_language() == "zh";
-            let background = CreateSolidBrush(if dark {
-                crate::theme::DARK_CANVAS
-            } else {
-                crate::theme::LIGHT_CANVAS
-            });
             let module = GetModuleHandleW(null());
             let class = wide("ReeflatStartup");
             let definition = WNDCLASSW {
@@ -165,26 +207,22 @@ impl Screen {
                 hInstance: module,
                 hIcon: LoadIconW(module, std::ptr::without_provenance(101)),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: background,
                 lpszClassName: class.as_ptr(),
                 ..Default::default()
             };
-            if RegisterClassW(&definition) == 0 {
+            if RegisterClassW(&definition) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(io::Error::last_os_error());
             }
-            let mut area = RECT::default();
-            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let [x, y, w, h] = placement(area, 96, None);
             let window = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class.as_ptr(),
                 wide("Reeflat").as_ptr(),
                 WS_POPUP,
-                (area.left + area.right - px(400)) / 2,
-                (area.top + area.bottom - px(220)) / 2,
-                px(400),
-                px(220),
+                x,
+                y,
+                w,
+                h,
                 null_mut(),
                 null_mut(),
                 module,
@@ -193,13 +231,71 @@ impl Screen {
             if window.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let fonts = [15, 26].map(|size| {
+            let child = |kind: &str, caption: &str, style: u32| {
+                CreateWindowExW(
+                    0,
+                    wide(kind).as_ptr(),
+                    wide(caption).as_ptr(),
+                    WS_CHILD | style,
+                    0,
+                    0,
+                    0,
+                    0,
+                    window,
+                    null_mut(),
+                    module,
+                    null(),
+                )
+            };
+            let screen = Box::new(Self {
+                window,
+                title: child("STATIC", "Reeflat", WS_VISIBLE | 1),
+                detail: child("STATIC", "", WS_VISIBLE | 1),
+                totals: child("STATIC", "", WS_VISIBLE | 1),
+                bar: child("STATIC", "", 4),
+                buttons: std::array::from_fn(|_| child("BUTTON", "", WS_TABSTOP)),
+                zh: system_language() == "zh",
+                fonts: Cell::default(),
+                scale: Cell::new(96),
+                progress: Cell::new(0),
+                background: CreateSolidBrush(if dark {
+                    crate::theme::DARK_CANVAS
+                } else {
+                    crate::theme::LIGHT_CANVAS
+                }),
+                dark,
+                commands: Cell::default(),
+                binding: RefCell::default(),
+            });
+            if screen
+                .buttons
+                .iter()
+                .copied()
+                .chain([screen.title, screen.detail, screen.totals, screen.bar])
+                .any(|item| item.is_null())
+                || screen.background.is_null()
+            {
+                return Err(io::Error::last_os_error());
+            }
+            SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(&*screen) as isize);
+            screen.layout(GetDpiForWindow(window), area, None)?;
+            Ok(screen)
+        }
+    }
+
+    fn layout(&self, dpi: u32, work: RECT, suggested: Option<RECT>) -> io::Result<()> {
+        if !(48..=960).contains(&dpi) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        unsafe {
+            let px = |v| scaled(v, dpi);
+            let fonts = [15, 25].map(|size| {
                 CreateFontW(
                     -px(size),
                     0,
                     0,
                     0,
-                    if size == 26 { 600 } else { 400 },
+                    if size == 25 { 600 } else { 400 },
                     0,
                     0,
                     0,
@@ -211,111 +307,67 @@ impl Screen {
                     wide("Segoe UI").as_ptr(),
                 )
             });
-            let control = |kind: &str,
-                           caption: &str,
-                           id: usize,
-                           style: u32,
-                           x: i32,
-                           y: i32,
-                           width: i32,
-                           height: i32,
-                           font: usize| {
-                let child = CreateWindowExW(
+            if fonts.iter().any(|font| font.is_null()) {
+                let error = io::Error::last_os_error();
+                for font in fonts {
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+                return Err(error);
+            }
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            self.scale.set(dpi);
+            let [x, y, w, h] = placement(work, dpi, suggested);
+            SetWindowPos(self.window, null_mut(), x, y, w, h, flags);
+            for (child, x, y, width, height) in [
+                (self.title, 24, 25, 472, 38),
+                (self.detail, 16, 71, 488, 44),
+                (self.totals, 14, 116, 492, 44),
+                (self.buttons[0], 24, 163, 138, 40),
+                (self.buttons[1], 174, 163, 196, 40),
+                (self.buttons[2], 382, 163, 114, 40),
+                (self.buttons[3], 144, 211, 232, 34),
+            ] {
+                SendMessageW(
+                    child,
+                    WM_SETFONT,
+                    fonts[usize::from(child == self.title)] as usize,
                     0,
-                    wide(kind).as_ptr(),
-                    wide(caption).as_ptr(),
-                    WS_CHILD | style,
+                );
+                SetWindowPos(
+                    child,
+                    null_mut(),
                     px(x),
                     px(y),
                     px(width),
                     px(height),
-                    window,
-                    id as _,
-                    module,
-                    null(),
+                    flags,
                 );
-                SendMessageW(child, WM_SETFONT, fonts[font] as usize, 1);
-                child
-            };
-            let title = control("STATIC", "Reeflat", 0, WS_VISIBLE | 1, 12, 28, 376, 39, 1);
-            let detail = control("STATIC", "", 0, WS_VISIBLE | 1, 10, 77, 380, 42, 0);
-            let bar = control("STATIC", "", 0, WS_VISIBLE | 4, 36, 140, 50, 4, 0);
-            let buttons = [
-                control(
-                    "BUTTON",
-                    if zh { "直接重启软件" } else { "Restart" },
-                    256,
-                    WS_TABSTOP,
-                    12,
-                    119,
-                    108,
-                    40,
-                    0,
-                ),
-                control(
-                    "BUTTON",
-                    if zh {
-                        "以安全模式重启"
-                    } else {
-                        "Restart in safe mode"
-                    },
-                    257,
-                    WS_TABSTOP,
-                    125,
-                    119,
-                    172,
-                    40,
-                    0,
-                ),
-                control(
-                    "BUTTON",
-                    if zh { "直接关闭" } else { "Close" },
-                    258,
-                    WS_TABSTOP,
-                    302,
-                    119,
-                    86,
-                    40,
-                    0,
-                ),
-                control(
-                    "BUTTON",
-                    if zh {
-                        "复制故障摘要"
-                    } else {
-                        "Copy failure summary"
-                    },
-                    259,
-                    WS_TABSTOP | BS_FLAT as u32,
-                    105,
-                    170,
-                    190,
-                    32,
-                    0,
-                ),
-            ];
-            if buttons
-                .iter()
-                .chain([&title, &detail, &bar])
-                .any(|item| item.is_null())
-            {
-                return Err(io::Error::last_os_error());
             }
-            let screen = Box::new(Self {
-                window,
-                detail,
-                buttons,
-                bar,
-                scale,
-                zh,
-                fonts,
-                background,
-                dark,
-                commands: Cell::default(),
-                binding: RefCell::default(),
-            });
-            SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(&*screen) as isize);
-            Ok(screen)
+            self.layout_bar();
+            for font in self.fonts.replace(fonts) {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            InvalidateRect(self.window, null(), 1);
+        }
+        Ok(())
+    }
+
+    fn layout_bar(&self) {
+        let px = |v| scaled(v, self.scale.get());
+        unsafe {
+            SetWindowPos(
+                self.bar,
+                null_mut(),
+                px(64),
+                px(174),
+                px(self.progress.get() * 56),
+                px(4),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -344,6 +396,7 @@ impl Screen {
             _ => ("Starting the kernel", "正在启动内核", 1),
         };
         unsafe {
+            SetWindowTextW(self.totals, wide("").as_ptr());
             SetWindowTextW(self.detail, wide(if self.zh { zh } else { en }).as_ptr());
             if recovery {
                 let labels = if self.zh {
@@ -364,15 +417,8 @@ impl Screen {
                 ShowWindow(button, if recovery { SW_SHOW } else { SW_HIDE });
             }
             ShowWindow(self.bar, if recovery { SW_HIDE } else { SW_SHOW });
-            SetWindowPos(
-                self.bar,
-                null_mut(),
-                0,
-                0,
-                progress * 46 * self.scale / 96,
-                4 * self.scale / 96,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            self.progress.set(progress);
+            self.layout_bar();
             if visible {
                 ShowWindow(self.window, SW_SHOWNORMAL);
                 if recovery {
@@ -410,10 +456,7 @@ impl Screen {
         let bytes = state["receivedBytes"].as_u64().unwrap_or_default();
         let count = state["appliedRecords"].as_u64().unwrap_or_default();
         let totals = transfer_text(bytes, count, self.zh);
-        if !totals.is_empty() {
-            text.push('\n');
-            text.push_str(&totals);
-        }
+
         let stage = state["stage"].as_str().unwrap_or_default();
         if stage == "ready" {
             self.display("ready", false, false);
@@ -422,6 +465,7 @@ impl Screen {
         let keys = sync_buttons(state);
         let changed = self.bind(stage, [keys[0], keys[1], keys[2], ""], state);
         unsafe {
+            SetWindowTextW(self.totals, wide(&totals).as_ptr());
             SetWindowTextW(self.detail, wide(&text).as_ptr());
             if !changed {
                 return;
@@ -613,7 +657,7 @@ impl Drop for Screen {
         unsafe {
             SetWindowLongPtrW(self.window, GWLP_USERDATA, 0);
             DestroyWindow(self.window);
-            for font in self.fonts {
+            for font in self.fonts.get() {
                 DeleteObject(font);
             }
             DeleteObject(self.background);
@@ -1166,4 +1210,48 @@ fn transfer_units_keep_the_exact_counters() {
         transfer_text(u64::MAX, u64::MAX, false),
         "17179869184.00 GiB (18446744073709551615 B) · 18446744073709551615 applied"
     );
+}
+
+#[test]
+fn startup_layout_tracks_negative_work_areas_and_monitor_edges() {
+    let work = RECT {
+        left: -1920,
+        top: -144,
+        right: 0,
+        bottom: 896,
+    };
+    for dpi in [96, 120, 144, 192] {
+        let [x, y, w, h] = placement(work, dpi, None);
+        assert_eq!((x * 2 + w, y * 2 + h), (-1920, 752));
+        let suggested = RECT {
+            left: -130,
+            top: 780,
+            ..Default::default()
+        };
+        assert_eq!(placement(work, dpi, Some(suggested)), [-w, 896 - h, w, h]);
+    }
+}
+
+#[test]
+fn native_activation_context() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, LoadLibraryW};
+    unsafe {
+        let library = LoadLibraryW(wide("comctl32.dll").as_ptr());
+        assert!(!library.is_null());
+        let mut path = [0u16; 512];
+        let len = GetModuleFileNameW(library, path.as_mut_ptr(), path.len() as u32);
+        FreeLibrary(library);
+        let actual = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
+        assert!(
+            actual.contains("microsoft.windows.common-controls_6595b64144ccf1df_6."),
+            "{actual}"
+        );
+        assert_ne!(
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            ),
+            0
+        );
+    }
 }

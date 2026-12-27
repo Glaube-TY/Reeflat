@@ -1,4 +1,5 @@
 101 ICON "reeflat.ico"
+1 24 "reeflat.manifest"
 
 1 VERSIONINFO
 FILEVERSION @numbers@,0
