@@ -118,7 +118,9 @@ function colorref(color,surface){
   return [5,3,1].map(index=>byte(channel(color,index)*alpha+channel(surface,index)*(1-alpha))).join("");
 }
 function nativeColors(mode,theme){
-  const fields={canvas:theme.canvas,surface:theme.surface,text:theme.text,secondary:theme["text-secondary"],primary:theme["primary-bg"],border:theme.border};
+  const fields={canvas:theme.canvas,surface:theme.surface,text:theme.text,secondary:theme["text-secondary"],primary:theme["primary-bg"],border:theme.border,
+    on_primary:theme["primary-fg"],hover:theme["primary-hover"],pressed:theme["primary-active"],focus:theme["focus-color"],
+    outline:theme["border-strong"],hot:theme["surface-hover"],selected:theme["surface-selected"]};
   return Object.entries(fields).map(([name,value])=>"pub const "+mode+"_"+name.toUpperCase()+": u32 = 0x"+colorref(value,theme.surface)+";\n").join("");
 }
 

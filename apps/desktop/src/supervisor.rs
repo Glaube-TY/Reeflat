@@ -16,8 +16,17 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{DataExchange::*, Memory::*, Registry::*},
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::NotifyWinEvent,
+        Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
+
+mod paint;
+use paint::Appearance;
 
 static GUARDED: OnceLock<bool> = OnceLock::new();
 const ROLE: &str = "REEFLAT_WORKBENCH_PARENT";
@@ -75,7 +84,12 @@ fn transfer_text(bytes: u64, records: u64, zh: bool) -> String {
             )
         }
     };
-    format!("{size} · {records} {unit}")
+    let transfer = format!("{size} · {records} {unit}");
+    if transfer.len() > 54 {
+        format!("{size}\n{records} {unit}")
+    } else {
+        transfer
+    }
 }
 
 pub fn guarded() -> bool {
@@ -106,6 +120,16 @@ unsafe extern "system" fn procedure(
             return DefWindowProcW(window, message, key, value);
         };
         match message {
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                screen.refresh();
+                return DefWindowProcW(window, message, key, value);
+            }
+            WM_DRAWITEM if value != 0 => {
+                if screen.draw(&*(value as *const DRAWITEMSTRUCT)) {
+                    return 1;
+                }
+                return DefWindowProcW(window, message, key, value);
+            }
             WM_COMMAND => screen.clicked(key, value as HWND),
             WM_CLOSE => {
                 if IsWindowVisible(window) != 0 {
@@ -125,18 +149,15 @@ unsafe extern "system" fn procedure(
             WM_ERASEBKGND => {
                 let mut rect = RECT::default();
                 GetClientRect(window, &mut rect);
-                return FillRect(key as _, &rect, screen.background) as isize;
+                return FillRect(key as _, &rect, screen.background(key as _)) as isize;
             }
             WM_CTLCOLORSTATIC => {
-                let dark = screen.dark;
-                let text = if dark {
-                    crate::theme::DARK_TEXT
-                } else {
-                    crate::theme::LIGHT_TEXT
-                };
-                SetTextColor(key as _, text);
+                SetTextColor(
+                    key as _,
+                    screen.appearance.get().text(value as HWND == screen.totals),
+                );
                 SetBkMode(key as _, TRANSPARENT as i32);
-                return screen.background as isize;
+                return screen.background(key as _) as isize;
             }
             _ => return DefWindowProcW(window, message, key, value),
         }
@@ -186,8 +207,10 @@ struct Screen {
     scale: Cell<u32>,
     zh: bool,
     fonts: Cell<[HFONT; 2]>,
-    background: HBRUSH,
-    dark: bool,
+    appearance: Cell<Appearance>,
+    keyboard: Cell<bool>,
+    hovered: Cell<HWND>,
+    description: RefCell<String>,
     commands: Cell<Commands>,
     binding: RefCell<Value>,
 }
@@ -199,7 +222,7 @@ impl Screen {
             GetCursorPos(&mut point);
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let area = work_area(monitor)?;
-            let dark = system_dark();
+            let appearance = Appearance::system();
             let module = GetModuleHandleW(null());
             let class = wide("ReeflatStartup");
             let definition = WNDCLASSW {
@@ -252,18 +275,22 @@ impl Screen {
                 title: child("STATIC", "Reeflat", WS_VISIBLE | 1),
                 detail: child("STATIC", "", WS_VISIBLE | 1),
                 totals: child("STATIC", "", WS_VISIBLE | 1),
-                bar: child("STATIC", "", 4),
-                buttons: std::array::from_fn(|_| child("BUTTON", "", WS_TABSTOP)),
+                bar: child(
+                    "STATIC",
+                    "",
+                    windows_sys::Win32::System::SystemServices::SS_OWNERDRAW,
+                ),
+                buttons: std::array::from_fn(|_| {
+                    child("BUTTON", "", WS_TABSTOP | appearance.style())
+                }),
                 zh: system_language() == "zh",
                 fonts: Cell::default(),
                 scale: Cell::new(96),
                 progress: Cell::new(0),
-                background: CreateSolidBrush(if dark {
-                    crate::theme::DARK_CANVAS
-                } else {
-                    crate::theme::LIGHT_CANVAS
-                }),
-                dark,
+                appearance: Cell::new(appearance),
+                keyboard: Cell::new(false),
+                hovered: Cell::default(),
+                description: RefCell::default(),
                 commands: Cell::default(),
                 binding: RefCell::default(),
             });
@@ -273,7 +300,6 @@ impl Screen {
                 .copied()
                 .chain([screen.title, screen.detail, screen.totals, screen.bar])
                 .any(|item| item.is_null())
-                || screen.background.is_null()
             {
                 return Err(io::Error::last_os_error());
             }
@@ -364,10 +390,23 @@ impl Screen {
                 null_mut(),
                 px(64),
                 px(174),
-                px(self.progress.get() * 56),
+                px(392),
                 px(4),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    fn describe(&self, text: &str, announce: bool) {
+        if self.description.borrow().as_str() == text {
+            return;
+        }
+        self.description.replace(text.to_owned());
+        unsafe {
+            SetWindowTextW(self.detail, wide(text).as_ptr());
+            if announce && IsWindowVisible(self.detail) != 0 {
+                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, self.detail, OBJID_CLIENT, 0);
+            }
         }
     }
 
@@ -397,7 +436,7 @@ impl Screen {
         };
         unsafe {
             SetWindowTextW(self.totals, wide("").as_ptr());
-            SetWindowTextW(self.detail, wide(if self.zh { zh } else { en }).as_ptr());
+            self.describe(if self.zh { zh } else { en }, true);
             if recovery {
                 let labels = if self.zh {
                     ["直接重启软件", "以安全模式重启", "直接关闭", "复制故障摘要"]
@@ -418,7 +457,7 @@ impl Screen {
             }
             ShowWindow(self.bar, if recovery { SW_HIDE } else { SW_SHOW });
             self.progress.set(progress);
-            self.layout_bar();
+            InvalidateRect(self.bar, null(), 0);
             if visible {
                 ShowWindow(self.window, SW_SHOWNORMAL);
                 if recovery {
@@ -466,7 +505,7 @@ impl Screen {
         let changed = self.bind(stage, [keys[0], keys[1], keys[2], ""], state);
         unsafe {
             SetWindowTextW(self.totals, wide(&totals).as_ptr());
-            SetWindowTextW(self.detail, wide(&text).as_ptr());
+            self.describe(&text, changed);
             if !changed {
                 return;
             }
@@ -513,6 +552,7 @@ impl Screen {
             return false;
         }
         self.binding.replace(binding);
+        self.hovered.set(null_mut());
         let generation = self.commands.get().generation + 1;
         self.commands.set(Commands {
             generation,
@@ -575,11 +615,10 @@ impl Screen {
             }
             let enabled =
                 |button: HWND| IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0;
-            if self.buttons.iter().any(|&b| b == GetFocus() && enabled(b)) {
-                return;
-            }
             if let Some(&button) = self.buttons.iter().find(|&&b| enabled(b)) {
-                SetFocus(button);
+                if button != GetFocus() {
+                    SetFocus(button);
+                }
             } else if GetFocus() != self.window {
                 SetFocus(self.window);
             }
@@ -606,6 +645,19 @@ impl Screen {
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                match message.message {
+                    WM_MOUSEMOVE => self.pointer(message.hwnd, true),
+                    WM_MOUSELEAVE => self.pointer(message.hwnd, false),
+                    WM_KEYDOWN | WM_LBUTTONDOWN => {
+                        let keyboard = message.message == WM_KEYDOWN;
+                        if self.keyboard.replace(keyboard) != keyboard {
+                            for button in self.buttons {
+                                InvalidateRect(button, null(), 0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if matches!(
                     message.message,
                     WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
@@ -660,7 +712,6 @@ impl Drop for Screen {
             for font in self.fonts.get() {
                 DeleteObject(font);
             }
-            DeleteObject(self.background);
         }
     }
 }
@@ -1208,7 +1259,7 @@ fn transfer_units_keep_the_exact_counters() {
     assert!(transfer_text(1048576, 0, true).starts_with("1.00 MiB"));
     assert_eq!(
         transfer_text(u64::MAX, u64::MAX, false),
-        "17179869184.00 GiB (18446744073709551615 B) · 18446744073709551615 applied"
+        "17179869184.00 GiB (18446744073709551615 B)\n18446744073709551615 applied"
     );
 }
 
@@ -1252,6 +1303,28 @@ fn native_activation_context() {
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             ),
             0
+        );
+    }
+}
+
+#[test]
+fn contrast_uses_system_buttons_in_both_palettes() {
+    for dark in [false, true] {
+        assert_eq!(
+            Appearance {
+                dark,
+                contrast: true
+            }
+            .style(),
+            BS_PUSHBUTTON as u32
+        );
+        assert_eq!(
+            Appearance {
+                dark,
+                contrast: false
+            }
+            .style(),
+            BS_OWNERDRAW as u32
         );
     }
 }
