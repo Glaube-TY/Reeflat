@@ -86,7 +86,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  }
  function Panel(props:{index:number}){
   const index=props.index,Component=pages[index],mounted=mountedTabs[index],key=tabs[index][0];
-  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}><Scroll>
+  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}><Scroll testID={"settings-content-"+key}>
    <View style={{width:size()-2-(compact()?0:width()),paddingHorizontal:compact()?16:28,paddingVertical:compact()?12:16,gap:compact()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll></View>;
  }

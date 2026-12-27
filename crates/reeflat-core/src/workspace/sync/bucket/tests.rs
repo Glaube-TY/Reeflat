@@ -81,6 +81,287 @@ fn isolated_services() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore]
+fn isolated_handover() -> Result<()> {
+    let config = std::env::var("BUCKET_FIXTURES").map_err(|_| BAD)?;
+    let fixtures: Value = serde_json::from_str(&config)?;
+    for fixture in fixtures
+        .as_array()
+        .ok_or(BAD)?
+        .iter()
+        .filter(|v| v["weak"] == false)
+    {
+        let mut location = fixture["location"].clone();
+        location["prefix"] = json!(format!("archive/{}", opaque()?));
+        let archive = Endpoint::new(&location, &fixture["credentials"])?;
+        if location["kind"] == "s3" {
+            archive.create_test_bucket()?;
+        }
+        assert_eq!(archive.probe()?, Grade::Strong);
+        println!("{} handover", location["kind"]);
+        exercise_mode_history(Some(&archive))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_mode_history_preserves_receipts_tombstones_and_pending_edits() -> Result<()> {
+    exercise_mode_history(None)
+}
+
+fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
+    fn edit(entity: &str) -> Change {
+        Change {
+            domain: "content".into(),
+            kind: "entry".into(),
+            entity_id: entity.into(),
+            op: "upsert".into(),
+            base_revision: None,
+            fields: BTreeMap::from([(
+                "title".into(),
+                FieldChange {
+                    value: json!("retained"),
+                    base: None,
+                    clock: (Sequence(1000), 0),
+                },
+            )]),
+            patch: None,
+            clock: None,
+            blobs: vec![],
+        }
+    }
+
+    fn atomic(
+        root: &Root,
+        operation: impl FnOnce(&Connection, &Path, &str) -> Result<Vec<Value>>,
+    ) -> Result<()> {
+        let stores = root.inner.lock().unwrap();
+        let tx = stores.db[1].unchecked_transaction()?;
+        operation(&tx, &stores.path, &stores.g.space_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    let (directory, protector, source) = create()?;
+    let peer = Root::open(
+        &directory.path().join("peer"),
+        Intent::Join {
+            space: &source.generation().space_id,
+            device: &id()?,
+        },
+        protector.clone(),
+    )?;
+    source.prepare_sync_identity()?;
+    peer.prepare_sync_identity()?;
+    let epoch = id()?;
+    let generation = id()?;
+    let public = source.signing_identity()?.verifying_key();
+    let submit = |batch: &Batch, key: &[u8]| {
+        atomic(&source, |db, path, space| {
+            engine::accept_bucket_batch(db, path, space, &epoch, batch, key)
+        })
+    };
+    let accept = |record: &engine::HistoryRecord| {
+        atomic(&peer, |db, path, space| {
+            engine::accept_history(db, path, space, &epoch, record)
+        })
+    };
+    let bytes = vec![17u8; if archive.is_some() { OBJECT + 37 } else { 19 }];
+    let blob = Blob {
+        sha256: digest(&bytes),
+        bytes: Sequence(bytes.len() as i64),
+    };
+    source.store_sync_object(&blob, &bytes[..])?;
+    let entity = id()?;
+    let mut change = edit(&entity);
+    change.blobs.push(blob.clone());
+    let request = id()?;
+    let first = source.enqueue(&epoch, &generation, &request, vec![change])?;
+    assert!(submit(&first, &[0; 32]).is_err());
+    assert_eq!(source.watermark(&epoch)?.0, 0);
+    submit(&first, public.as_bytes())?;
+    submit(&first, public.as_bytes())?;
+    assert_eq!(source.watermark(&epoch)?.0, 1);
+    let mut deleted = edit(&entity);
+    deleted.op = "delete".into();
+    deleted.base_revision = Some(Sequence(1));
+    deleted.fields.clear();
+    deleted.clock = Some((Sequence(2000), 0));
+    let removal = source.enqueue(&epoch, &generation, &id()?, vec![deleted])?;
+    submit(&removal, public.as_bytes())?;
+    for _ in 2..17 {
+        let batch = source.enqueue(&epoch, &generation, &id()?, vec![edit(&id()?)])?;
+        submit(&batch, public.as_bytes())?;
+    }
+    assert!(source.pending_batches(&epoch)?.is_empty());
+    atomic(&source, |db, _, _| {
+        db.execute(
+            "INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body)
+             SELECT 0,?1,'cold-log',printf('%020d',server_seq),body FROM hub_sync_log WHERE server_seq=1",
+            [&epoch],
+        )?;
+        db.execute("DELETE FROM hub_sync_log WHERE server_seq=1", [])?;
+        db.execute("UPDATE sync_cursor SET floor_seq=1 WHERE epoch=?", [&epoch])?;
+        Ok(vec![])
+    })?;
+    let page = source.bucket_history(&epoch, 0, 17)?;
+    assert_eq!(page.len(), 16);
+    assert_eq!(page[0].request_id(), request);
+    assert_eq!(page[0].blobs().collect::<Vec<_>>(), vec![&blob]);
+    assert!(accept(&page[1]).is_err());
+    assert!(accept(&page[0]).is_err());
+    peer.store_sync_object(&blob, source.sync_object(&blob)?)?;
+    let mut altered = json!(page[0]);
+    altered["units"][0]["original"]["transaction"]["signature"] = json!(STANDARD.encode([0; 64]));
+    assert!(accept(&serde_json::from_value(altered)?).is_err());
+    let mut forged = json!(page[0]);
+    forged["units"][0]["changes"][0]["deleted"] = json!(true);
+    assert!(accept(&serde_json::from_value(forged)?).is_err());
+    assert_eq!(peer.watermark(&epoch)?.0, 0);
+    accept(&page[0])?;
+    peer.enqueue(&epoch, &id()?, &id()?, vec![edit(&id()?)])?;
+    let pending = peer.pending_batches(&epoch)?;
+    assert_eq!(pending.len(), 1);
+    for record in &page {
+        accept(record)?;
+    }
+    let tail = source.bucket_history(&epoch, 16, 17)?;
+    assert_eq!(tail.len(), 1);
+    accept(&tail[0])?;
+    assert_eq!(peer.watermark(&epoch)?, (17, 0, 17));
+    assert_eq!(peer.pending_batches(&epoch)?, pending);
+    assert_eq!(peer.entity("content", "entry", &entity)?["deleted"], true);
+    assert_eq!(
+        peer.entity("content", "entry", &entity)?,
+        source.entity("content", "entry", &entity)?
+    );
+    assert_eq!(
+        encode(&peer.bucket_history(&epoch, 0, 17)?)?,
+        encode(&page)?
+    );
+    assert_eq!(
+        encode(&peer.bucket_history(&epoch, 16, 17)?)?,
+        encode(&tail)?
+    );
+    if let Some(endpoint) = archive {
+        let office = Office::new()?;
+        let account = office.session()?;
+        let password = opaque()?;
+        let mode = account.mode()?;
+        let origin = source.generation();
+        let keys = Keyring::create(
+            &password,
+            &account.account,
+            &origin.space_id,
+            &Barrier {
+                generation: epoch.clone(),
+                ..mode.clone()
+            },
+        )?;
+        let mut bucket = Bucket {
+            endpoint,
+            keys,
+            paused: None,
+        };
+        assert!(matches!(bucket.snapshot(&source, 16), Err(STALE)));
+        let snapshot = bucket.snapshot(&source, 17)?;
+        let cut = Barrier {
+            baseline: snapshot.digest()?,
+            ..mode
+        };
+        bucket.keys.bind_cut(&password, &epoch, &cut)?;
+        let blank = Root::open(
+            &directory.path().join("empty-receiver"),
+            Intent::Join {
+                space: &origin.space_id,
+                device: &id()?,
+            },
+            protector,
+        )?;
+        blank.prepare_sync_identity()?;
+        blank.connect_bucket(&bucket, &account)?;
+        let mut altered = snapshot.clone();
+        altered.through = Sequence(16);
+        assert_eq!(bucket.restore_snapshot(&blank, &altered), Err(STALE));
+        assert_eq!(blank.watermark(&epoch)?.0, 0);
+        bucket.restore_snapshot(&blank, &snapshot)?;
+        assert_eq!(blank.watermark(&epoch)?.0, 17);
+        assert_eq!(
+            blank.entity("content", "entry", &entity)?,
+            source.entity("content", "entry", &entity)?
+        );
+        assert_eq!(
+            encode(&blank.bucket_history(&epoch, 0, 17)?)?,
+            encode(&page)?
+        );
+        assert_eq!(
+            encode(&blank.bucket_history(&epoch, 16, 17)?)?,
+            encode(&tail)?
+        );
+        blank.sync_object(&blob)?;
+        peer.connect_bucket(&bucket, &account)?;
+        bucket.restore_snapshot(&peer, &snapshot)?;
+        assert_eq!(peer.pending_batches(&epoch)?, pending);
+        assert_eq!(peer.watermark(&epoch)?.0, 17);
+        let (mut location, credentials): (Value, Value) =
+            serde_json::from_slice(&endpoint.settings)?;
+        location["prefix"] = json!(format!("handover/{}", opaque()?));
+        let target = Endpoint::new(&location, &credentials)?;
+        println!("archive verified on blank and edited peer");
+        let plan = source.stage_bucket(&target, &account, &password, &epoch, Some(17))?;
+        assert!(target.head()?.is_none());
+        assert!(
+            source
+                .activate_bucket(&account, &password, &plan, &office.epoch)
+                .is_err()
+        );
+        *office.baseline.lock().unwrap() = text(&plan, "digest").to_owned();
+        let activated = source.activate_bucket(&account, &password, &plan, &office.epoch)?;
+        println!("cloud generation accepted");
+        let resumed = source.activate_bucket(&account, &password, &plan, &office.epoch)?;
+        assert_eq!(activated["header"], resumed["header"]);
+        let (saved, origin) = source.local_bucket(&account, &resumed)?;
+        source.connect_bucket(
+            &Bucket {
+                endpoint: &saved,
+                keys: origin.keys,
+                paused: None,
+            },
+            &account,
+        )?;
+        source.synchronize_bucket(&account)?;
+        assert!(source.bucket_revision(&account, &resumed, true)? > 0);
+        println!("genesis recovered and materialized");
+        let operation = id()?;
+        let attempt = source.stage_return(&account, &password, &operation)?;
+        println!("fixed root candidate verified");
+        let extra = id()?;
+        write(&source, &extra, 0, "race")?;
+        source.synchronize_bucket(&account)?;
+        println!("competing write published");
+        assert_eq!(
+            source.seal_return(&account, &attempt, &password),
+            Err(STALE)
+        );
+        assert!(source.superseded_return(&account, &attempt)?);
+        let cut = source.stage_return(&account, &password, &id()?)?;
+        source.seal_return(&account, &cut, &password)?;
+        source.seal_return(&account, &cut, &password)?;
+        assert!(!source.superseded_return(&account, &cut)?);
+        assert!(
+            source
+                .rotate_bucket(&account, &password, &opaque()?)
+                .is_err()
+        );
+        assert_eq!(source.synchronize_bucket(&account), Err(STALE));
+        println!(
+            "verified 17-entry snapshot, two-part archive, lost ack, competing cut and irreversible seal"
+        );
+    }
+    Ok(())
+}
+
 use crate::workspace::tests::create;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 struct Writer;
@@ -91,6 +372,7 @@ impl records::Authority for Writer {
 }
 struct Office {
     epoch: String,
+    baseline: Mutex<String>,
     account: String,
     members: AtomicU64,
     revoked: AtomicBool,
@@ -100,6 +382,7 @@ impl Office {
     fn new() -> Result<Self> {
         Ok(Self {
             epoch: id()?,
+            baseline: Mutex::new(digest("origin")),
             account: id()?,
             members: AtomicU64::new(3),
             revoked: AtomicBool::new(false),
@@ -124,7 +407,7 @@ impl Office {
                 "sync/mode" => {
                     require(input.is_null(), BAD)?;
                     Ok(
-                        json!({"mode":"bucket","term":7,"memberGen":members,"pending":null,"bucket":{"generation":self.epoch,"digest":digest("origin")}}),
+                        json!({"mode":"bucket","term":7,"memberGen":members,"pending":null,"bucket":{"generation":self.epoch,"digest":*self.baseline.lock().unwrap()}}),
                     )
                 }
                 "signing-keys/challenge" => {
@@ -336,6 +619,23 @@ fn lifecycle(endpoint: &Endpoint) -> Result<()> {
     );
     assert!(!a.step(&root, &alice)?);
     large(&mut a, &mut b, &alice, &bob, &root, &peer)?;
+    let offline = id()?;
+    write(&peer, &offline, 0, "delayed")?;
+    let next = opaque()?;
+    assert!(root.rotate_bucket(&alice, "wrong password", &next).is_err());
+    root.rotate_bucket(&alice, &password, &next)?;
+    assert!(endpoint.preview(&bob, &password).is_err());
+    assert_eq!(b.step(&peer, &bob), Err(UNLOCK_REQUIRED));
+    assert!(peer.unlock_bucket(&bob, &password).is_err());
+    peer.unlock_bucket(&bob, &next)?;
+    root.synchronize_bucket(&alice)?;
+    read_note(&root, &offline, 1, "delayed")?;
+    let password = next;
+    let (left_endpoint, left_preview) = root.saved_bucket(&alice)?;
+    let (right_endpoint, right_preview) = peer.saved_bucket(&bob)?;
+    let mut a = Bucket::resume(&left_endpoint, left_preview, &root, &alice)?;
+    let mut b = Bucket::resume(&right_endpoint, right_preview, &peer, &bob)?;
+    println!("rotation rejects old password and retains offline change");
     office.members.fetch_add(1, Ordering::SeqCst);
     assert!(matches!(endpoint.preview(&bob, &password), Err(STALE)));
     assert!(a.step(&root, &alice)?);

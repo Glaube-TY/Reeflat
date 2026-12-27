@@ -100,6 +100,8 @@
   {"operationId":"platform.sync.relay.mode-preflight","domainOperationKey":"write"},
   {"operationId":"platform.sync.relay.mode-review","domainOperationKey":"read"},
   {"operationId":"platform.sync.relay.pause","domainOperationKey":"write"},
+  {"operationId":"platform.sync.bucket.read","domainOperationKey":"read"},
+  {"operationId":"platform.sync.bucket.change","domainOperationKey":"write"},
   {"operationId":"platform.sync.relay.read","domainOperationKey":"read"},
   {"operationId":"platform.sync.relay.recovery","domainOperationKey":"write"},
   {"operationId":"platform.sync.relay.refresh","domainOperationKey":"write"},

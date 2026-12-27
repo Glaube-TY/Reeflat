@@ -75,6 +75,11 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   {id:"fixture-next-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime}
  ];
  const recovery=initial.startsWith("resume-"),role=initial.split("-")[1],switching=initial==="switch-race";
+ const sync=recovery||initial.startsWith("sync-")||["","pending","retired"].includes(initial);
+ const fresh=["sync-first","sync-weak","sync-strong","sync-join"].includes(initial);
+ const bucket=["sync-weak","sync-strong","sync-rotate","sync-unlock"].includes(initial);
+ const local=fresh?"none":bucket?"bucket":"hub",mode=initial==="sync-first"?"none":bucket?"bucket":"hub";
+ const progress={protocol:2,received:3,materialized:2,pendingMaterialization:0,conflicts:initial?0:1,validationFailed:0,pendingSend:0,pendingReceive:0};
  let stage=initial,fail=true,issued=false,resumed=false,switched=false;
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
@@ -103,13 +108,13 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.ui.sidebars.read":{widths:{}},
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
     "platform.sync.maintenance.read":initial?review():{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
-    "platform.sync.relay.read":recovery?{mode:"hub"}:{},
-    "platform.sync.connection.read":{role},
-    "platform.sync.hosting.read":{role,configured:recovery,revoked:recovery&&!resumed,active:resumed,remoteAddress:""},
+    "platform.sync.status.read":progress,
+    "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved:false,weak:false,pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
+    "platform.sync.hosting.read":{role:recovery?role:local==="hub"?"hub":"",configured:!fresh,revoked:recovery&&!resumed,active:!fresh&&(!recovery||resumed),remoteAddress:"",progress},
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
-    "platform.account.status":{signedIn:recovery||switching||initial==="seats-active",supported:recovery||switching||initial.startsWith("seats-"),entitlements:recovery?["selfHostedMultiDevice"]:[]},
+    "platform.account.status":{signedIn:sync||switching||initial==="seats-active",supported:sync||switching||initial==="guest"||initial.startsWith("seats-"),entitlements:sync?["selfHostedMultiDevice"]:[]},
     "platform.account.login.limit.status":initial==="seats-limit"?{devices:seatDevices,limit:2}:null,
     "platform.account.profile.read":{displayName:"Example"},
     "platform.account.devices.read":{installations:seatDevices.map((seat,index)=>({installationId:seat.id,label:switching&&switched&&index===1?"新中枢":seat.displayName,platform:seat.platform,current:index===0,currentHub:switching&&index===(switched?1:0),lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[]},
@@ -128,6 +133,13 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.plugins.api-access.operations":[{key:"example.read",safety:"read",description:"Read"}],
     "identity.allocate":"request"
    };
+   if(initial==="guest"&&["platform.sync.bucket.read","platform.sync.hosting.read"].includes(operationId))device.push(operationId);
+   if(operationId==="platform.sync.bucket.change"){
+    writes.push(input);
+    if(input.action==="unlock")resumed=true;
+    const result=input.action==="copy"?{spaceId:"example-space",targetDir:"example-directory"}:input.action==="probe"?{strong:initial==="sync-strong"}:input.action==="preview"?{space:"Shared",updated:1750000000000,revision:4,digest:"root"}:{ok:true};
+    return JSON.stringify({ok:true,result});
+   }
    if(operationId==="platform.sync.hosting.activate"){
     if(switching&&input.action==="targets"){
      const result=input.target?{selected:true,pending:false,current:switched,generation:"second"}:{generation:"first",pending:false,offline:false,candidates:switched?[]:[{id:seatDevices[1].id,name:"Next"}]};
@@ -157,13 +169,112 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
    if(operationId==="platform.local-api.read")device.push("read");
    if(initial==="seats-active"&&operationId==="platform.account.profile.read")device.push("profile");
    if(operationId==="platform.local-api.configure")writes.push(input);
-   return JSON.stringify({ok:true,result:results[operationId]??{items:[],unreadCount:0}});
+   return JSON.stringify({ok:true,result:operationId in results?results[operationId]:{items:[],unreadCount:0}});
   }
  }}});
  if(width>600){const settings=language==="zh"?"id:设置":"id:Settings";await app.waitFor(settings);await app.press(settings);}
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("未登录时仅引导至个人账号，不请求中枢与存储配置",async()=>{
+ const {app,writes,device}=await settingsApp(1280,"guest");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:前往登录");
+  expect(app.shows("text:多端同步（端到端加密）")).toBe(true);
+  for(const key of ["text:同步冲突","id:维护窗口","id:高级详情","text:已收到","text:独立存储"])expect(app.shows(key)).toBe(false);
+  expect(device).toEqual([]);expect(writes).toEqual([]);
+  await app.press("id:前往登录");await app.waitFor("id:登录");
+ }finally{app.dispose();}
+});
+test("首次开启需二次确认密码，已有中枢只请求一次密码",async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-first");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("text:数据中枢");await app.press("text:数据中枢");
+  await app.waitFor("id:将此设备设为数据中枢");
+  expect(app.shows("id:维护窗口")).toBe(false);
+  await app.type("id:设置同步密码（至少 8 位）","example-A");
+  expect(app.value("id:设置同步密码（至少 8 位）")).toBe("example-A");
+  await app.type("id:确认同步密码","example-B");
+  expect(app.value("id:确认同步密码")).toBe("example-B");
+  await app.waitFor("text:两次输入的同步密码不一致");
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+ const join=await settingsApp(1280,"sync-join");
+ try{
+  await join.app.press("id:settings-tab-sync");await join.app.waitFor("id:输入同步密码并加入已有空间");
+  expect(join.app.shows("id:确认同步密码")).toBe(false);expect(join.writes).toEqual([]);
+ }finally{join.app.dispose();}
+});
+for(const strength of ["weak","strong"])test("独立存储实测兼容性后才允许预览 "+strength,async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-"+strength);
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:服务地址");
+  expect(app.shows("id:预览已有空间")).toBe(false);
+  await app.type("id:服务地址","https://example.invalid/dav");expect(app.value("id:服务地址")).toBe("https://example.invalid/dav");
+  await app.type("id:用户名","sample");await app.type("id:存储服务密码","sample");
+  await app.press("id:检测兼容性");
+  await app.waitFor("text:"+(strength==="weak"?"仅支持追加恢复，暂不可作为多端主同步":"强兼容 · 支持多端同步"));
+  expect(app.shows("id:预览已有空间")).toBe(strength==="strong");
+  expect(writes.length).toBe(1);
+  if(strength==="weak")return;
+  await app.scroll("id:settings-content-sync",1200);await app.type("id:同步密码","example-A");await app.press("id:预览已有空间");
+  await app.waitFor("text:Shared");expect(writes.length).toBe(2);
+  await app.scroll("id:settings-content-sync",1200);await app.press("id:确认加入");await app.waitUntil(()=>writes.length===3);
+  expect(writes[2]).toEqual({...(writes[1] as object),action:"join",digest:"root"});
+ }finally{app.dispose();}
+});
+test("等待其他设备切换时只能刷新，不能代为续办",async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-waiting");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("text:正在完成同步方式切换。");
+  expect(app.shows("id:重试")).toBe(false);
+  expect(app.shows("id:重新读取")).toBe(true);
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+test("改密与对端重新解锁分别提交，详情默认折叠",async()=>{
+ for(const unlock of [false,true]){
+  const {app,writes}=await settingsApp(1280,unlock?"sync-unlock":"sync-rotate");
+  try{
+   await app.press("id:settings-tab-sync");await app.waitFor("text:我的同步设备");
+   expect(app.shows("id:维护窗口")).toBe(false);
+   if(unlock){
+    await app.waitFor("text:同步密码已更新，请输入新同步密码继续同步");
+    await app.type("id:新同步密码","example-B");await app.press("id:继续同步");
+    await app.waitFor("text:已同步");
+    expect(writes).toEqual([{context:"ctx",action:"unlock",password:"example-B"}]);
+   }else{
+    await app.press("id:修改同步密码");await app.waitFor("id:当前同步密码");
+    await app.type("id:当前同步密码","example-A");await app.type("id:新同步密码","example-B");await app.type("id:确认新密码","example-B");
+    expect(writes).toEqual([]);await app.press("id:修改同步密码");await app.waitUntil(()=>writes.length===1);
+    expect(writes).toEqual([{context:"ctx",action:"rotate",password:"example-A",nextPassword:"example-B"}]);
+   }
+  }finally{app.dispose();}
+ }
+});
+test("取消迁移预检和旧位置离线新建均无副作用",async()=>{
+ for(const offline of [false,true]){
+  const {app,writes}=await settingsApp(1280,offline?"sync-offline":"sync-online");
+  try{
+   const action=offline?"id:以本机副本新建空间":"id:切换同步方式";
+   await app.press("id:settings-tab-sync");await app.waitFor(action);await app.press(action);
+   await app.waitFor(offline?"id:确认新建独立空间":"text:待发送 0 项 · 冲突 0 项");
+   await app.keyboard.press("escape");
+   expect(writes).toEqual([]);
+  }finally{app.dispose();}
+ }
+});
+test("确认新建后显示独立空间位置，不重复创建",async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-offline");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:以本机副本新建空间");
+  await app.press("id:以本机副本新建空间");await app.waitFor("id:确认新建独立空间");
+  await app.press("id:确认新建独立空间");await app.waitFor("text:example-directory");
+  expect(app.shows("id:复制空间标识")).toBe(true);
+  expect(app.shows("id:以本机副本新建空间")).toBe(false);
+  expect(writes).toEqual([{context:"ctx",action:"copy"}]);
+ }finally{app.dispose();}
+});
 for(const role of ["hub","client"])test("空选不切主，重登后仅显式恢复 "+role,async()=>{
  const {app,writes}=await settingsApp(1280,"resume-"+role);
  try{
@@ -297,7 +408,8 @@ test("凭据名称回车只签发一次并可撤销",async()=>{
 test("维护决议失败刷新、退役、显式激活与导入二次确认",async()=>{
  const {app,writes}=await settingsApp(1280,"pending");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:维护窗口");await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
+  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
   const confirm=async(label:string)=>{
    await app.waitFor("id:"+label);
    await app.press("id:"+label);
@@ -321,7 +433,8 @@ test("维护决议失败刷新、退役、显式激活与导入二次确认",asy
 test("退役后按回执另存，取消不导入",async()=>{
  const {app,writes,device}=await settingsApp(1280,"retired");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:维护窗口");await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
+  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
   await app.waitFor("id:导出差异");
   expect(app.shows("id:另存 ZIP")).toBe(false);
   await app.press("id:导出差异");await app.waitFor("id:另存 ZIP");await app.press("id:另存 ZIP");
@@ -335,7 +448,8 @@ test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>
  try{
   await app.waitUntil(()=>app.layout("id:settings")?.x===140);
   await app.press("id:settings-tab-data");await app.waitFor("id:打开其他空间");
-  await app.press("id:settings-tab-sync");await app.waitFor("id:维护窗口");await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
+  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
   await app.waitFor("id:导出差异");await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:maintenance"));
   expect(writes.length).toBe(0);
   await app.press("id:settings-tab-extensions");

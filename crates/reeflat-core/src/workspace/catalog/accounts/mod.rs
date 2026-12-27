@@ -11,6 +11,7 @@ mod vault;
 use vault::*;
 mod display;
 use display::*;
+mod independent;
 mod operations;
 mod proof;
 #[cfg(test)]
@@ -428,6 +429,9 @@ impl Flow<'_, '_> {
                 path,
                 "devices/restore"
                     | "sync/mode"
+                    | "sync/mode/handover"
+                    | "sync/mode/commit"
+                    | "sync/mode/cancel"
                     | "sync/writer-proof"
                     | "signing-keys/challenge"
                     | "signing-keys/bind"
@@ -661,6 +665,21 @@ impl Host {
             INVALID,
         )?;
         sync::service_origin(string(&binding, "address"))?;
+        self.queue_join(ctx, target, &device, &binding, || Ok(()))
+    }
+
+    fn queue_join(
+        &self,
+        ctx: &Context,
+        target: &str,
+        device: &str,
+        binding: &Value,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        require(
+            is_id(target) && is_id(device) && target != self.space && device != self.device,
+            INVALID,
+        )?;
         {
             let s = self.root.inner.lock().unwrap();
             require(
@@ -688,6 +707,13 @@ impl Host {
             flow.request("devices", Some(request), true)
                 .map_err(|_| UNAVAILABLE)?
                 == json!({"bound":true}),
+            DENIED,
+        )?;
+        drop(state);
+        authorize()?;
+        ctx.check_current().map_err(|_| DENIED)?;
+        require(
+            self.sync_access().map_err(directory::failure)?.account_id == binding["accountId"],
             DENIED,
         )?;
         let s = self.root.inner.lock().unwrap();
@@ -719,14 +745,24 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     let space = string(&plan, "SpaceID");
     let device = string(&plan, "DeviceID");
     let binding = &plan["Binding"];
+    let bucket = binding["role"] == "bucket";
     require(
         plan["Origin"] == *ORIGIN
             && is_id(space)
             && is_id(device)
             && space != old.space_id
             && device != old.device_id
-            && binding["role"] == "client"
-            && valid_digest(string(binding, "serverKey")),
+            && if bucket {
+                binding["phase"] == "ready"
+                    && binding["revoked"] == false
+                    && binding["paused"] == false
+                    && is_id(string(binding, "epoch"))
+                    && is_id(string(binding, "incarnation"))
+                    && valid_digest(string(binding, "slot"))
+                    && !string(binding, "protected").is_empty()
+            } else {
+                binding["role"] == "client" && valid_digest(string(binding, "serverKey"))
+            },
         DENIED,
     )?;
     let secrets = s.secrets.clone();
@@ -739,6 +775,14 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
         fs::remove_file(journal)?;
         return Ok(());
     }
+    let keys = if bucket {
+        let keys = vault.load(KEYS, "")?.value;
+        let history: KeyHistory = serde_json::from_value(keys.clone())?;
+        history.validate(None).map_err(|_| DENIED)?;
+        Some(keys)
+    } else {
+        None
+    };
     let base = &stage.path;
     let g = Generation {
         device_id: device.into(),
@@ -766,10 +810,17 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     {
         let candidate = database::connections(&g.directory(base), false)?;
         let scope = format!("device:{device}");
-        vault.reseal(&candidate[0], &g, &session.value, secrets.as_ref())?;
+        vault.reseal(&candidate[0], &g, SESSION, &session.value, secrets.as_ref())?;
+        let setting = if let Some(keys) = keys {
+            vault.reseal(&candidate[0], &g, KEYS, &keys, secrets.as_ref())?;
+            store_identity(&candidate[0], &g, secrets.as_ref(), &s.sync_key()?)?;
+            "bucket-binding"
+        } else {
+            "sync-v1-binding"
+        };
         candidate[0].execute(
-            "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
-            params![scope, canonical(binding)?, now()],
+            "INSERT INTO app_settings VALUES(?,?,?,?)",
+            params![scope, setting, canonical(binding)?, now()],
         )?;
         for row in s.db[0].prepare("SELECT setting_key,value_json,updated_at FROM app_settings WHERE scope=? AND setting_key IN ('mobile-navigation','sidebar-widths')")?.query_map([format!("device:{}",old.device_id)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))?{
  let (key,v,time)=row?;candidate[0].execute("INSERT INTO app_settings VALUES(?,?,?,?)",params![scope,key,v,time])?;
@@ -777,6 +828,9 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
     }
 
     PendingGeneration::prepare(&s.path, &stage, &g)?.publish(&mut s, || Ok(()))?;
+    if bucket && options.backend == "windows" {
+        WorkspaceIndex::open(&options.settings)?.remember(&s.path, &s.g.space_id)?;
+    }
     drop(s);
     root.prepare_sync_identity()?;
     fs::remove_file(journal)?;

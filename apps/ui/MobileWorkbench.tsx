@@ -7,7 +7,7 @@ import {layers,layersVisible} from "./LayerHost";
 import {presentNotificationCenter} from "./Notifications";
 import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
-import {navigationQueue,workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
+import {refreshSyncAttention,syncAttention,navigationQueue,workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
 import {native,type SettingsScope} from "./SettingsControls";
 import {assistantDestination,shareSurface,shareWorkspace,type AssistantNavigation} from "./assistant";
 import type {Reference} from "../../plugins/assistant/src/types";
@@ -40,7 +40,7 @@ export function MobileWorkbench(p:Props){
  const t=(key:string)=>translate(p.locale,key),safe=safeAreaInsets();
  const available=signal(false),snapshots=p.snapshots??workbenchReceiver(p.initial),current=snapshots.current,records=signal(p.plugins),home=signal<HomeSnapshot>({state:"",value:mobileHome});
  const searchMounted=signal(false),libraryMounted=signal(false);
- const trail=signal<string[]>([]),visited=viewSequence<string>(pageView),target=signal(""),sync=signal(""),issue=signal("");
+ const trail=signal<string[]>([]),visited=viewSequence<string>(pageView),target=signal(""),issue=signal("");
  const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!layersVisible();
  const cards=new Map<string,Summary>(),mounted=new Map<string,Surface>();
  const primary=()=>entries(records()),find=(route:string)=>primary().find(entry=>entry.route===route);
@@ -76,16 +76,8 @@ export function MobileWorkbench(p:Props){
    issue.set(next.conflict?"conflict":"");
   }catch{if(alive&&ticket===request)issue.set("loadFailed");}
  }
- let readingStatus=false;
- async function status(){
-  if(readingStatus)return;
-  readingStatus=true;
-  try{
-   const result=await invoke<Record<string,number>>("platform.sync.status.read",{context:current().context});
-   if(alive)sync.set(result.conflicts||result.validationFailed||result.pendingMaterialization?"settings.syncNeedsAttention":result.pendingReceive||result.pendingSend?"settings.syncing":"");
-  }catch{if(alive)sync.set("sync.statusUnavailable");}
-  finally{readingStatus=false;}
- }
+ const status=()=>refreshSyncAttention(current().context,p.seed.browser);
+ const sync=()=>syncAttention(current().context);
  const options:Parameters<typeof MobileSettings>[0]["options"]={appearance:p.appearance,seed:p.seed,locale:()=>p.locale,current,reload,recovery:p.recovery,
   change:async fields=>{await transact(current(),"change",fields,await allocate(),p.recovery);await reload();},
   preferences:async patch=>{
@@ -291,7 +283,7 @@ export function MobileWorkbench(p:Props){
  <View><Tool icon="reeflat-settings" dot={available()} label={t("workbench.settings")+(available()?" · "+t("settings.updateBadge"):"")} press={()=>settings()}/><RecoveryBadge current={current} recovery={p.recovery}/></View>
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("workbench.mobileSearch")} onPress={()=>open("search")} class="flex-row items-center" style={{flex:1,height:40,marginHorizontal:count()===5?8:4,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,opacity:focus()||reduceMotion()&&pull()?0:1,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
  <Icon name="reeflat-search" size={20} color={theme()["text-secondary"]}/><Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:14,color:theme()["text-secondary"]}}>{t("workbench.mobileSearch")}</Text></View>
- <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()||"sync.syncStatus")} dot={!!sync()} press={()=>settings("sync")}/>
+ <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()?"settings.syncNeedsAttention":"sync.syncStatus")} dot={sync()} press={()=>settings("sync")}/>
  <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={notices}/>
  </View>
 

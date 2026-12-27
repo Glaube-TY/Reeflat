@@ -319,6 +319,29 @@ impl Stores {
         recovery::references(&self.path, db)?;
         position_hash(db, &self.g.space_id, epoch, visible)
     }
+    pub(in crate::workspace) fn restore_sync_role(&self, epoch: &str, role: &str) -> Result<()> {
+        require(matches!(role, "hub" | "client"), INVALID)?;
+        if let Some(prior) = graph_value(&self.db[1], &format!("sync-maintenance:{epoch}"))? {
+            if prior["role"] != role {
+                self.change_replica_role(epoch, role)?;
+            }
+        } else if role == "hub" && hub::member(&self.db[0], epoch, &self.g.device_id)?.is_none() {
+            let public = B64.encode(self.sync_key()?.verifying_key().as_bytes());
+            self.db[0].execute(
+                "INSERT INTO app_settings VALUES(?,?,?,?)",
+                params![
+                    format!("sync-v1-members:{epoch}"),
+                    self.g.device_id,
+                    canonical(&json!({"generation":id()?,"publicKey":public,"revoked":false}))?,
+                    now()
+                ],
+            )?;
+        }
+        if role == "hub" {
+            self.administrator(epoch)?;
+        }
+        Ok(())
+    }
     pub(in crate::workspace) fn change_replica_role(
         &self,
         epoch: &str,

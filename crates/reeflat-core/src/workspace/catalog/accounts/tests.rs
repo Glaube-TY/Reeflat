@@ -174,6 +174,16 @@ impl AccountTransport for Service {
         if path.ends_with("/sync/mode") {
             assert!(r.installation.is_some() && r.body.is_none() && !r.access.is_empty());
         }
+        if path.starts_with("/api/reeflat/sync/mode/") {
+            assert!(r.installation.is_some() && !r.access.is_empty());
+            let intent = wire::decode_value(r.body.unwrap()).unwrap();
+            assert!(shape(
+                &intent,
+                "expectedMode expectedTerm requestId targetMode generation hubId digest offline",
+                ""
+            ));
+            assert!(intent.as_object().unwrap().values().all(Value::is_string));
+        }
         if path.ends_with("/sync/writer-proof") {
             let fields = wire::decode_value(r.body.unwrap()).unwrap();
             assert_eq!(fields["memberGen"], "7");
@@ -298,6 +308,75 @@ fn proof_reply(h: &Host, kid: &str) -> Value {
     v["keyId"] = json!(kid);
     json!({"token":sign(&v),"capability":SYNC_CAPABILITY,"issuedAt":date(issued)})
 }
+#[test]
+fn independent_copy_keeps_user_history_without_sync_identity() -> Result<()> {
+    let (host, _, _, _parent) = admission_fixture()?;
+    let before = host.setting("sync-v1-binding")?;
+    let (original, secrets, source_path) = {
+        let source = host.root.inner.lock().unwrap();
+        let tx = source.db[1].unchecked_transaction()?;
+        let request: String = tx.query_row("SELECT request_id FROM local_command_receipts WHERE owner_domain_key='platform' LIMIT 1",[],|row| row.get(0))?;
+        local_history::begin(
+            &tx,
+            &source.g.device_id,
+            &request,
+            "platform",
+            &json!({"name":"retained"}),
+        )?;
+        tx.execute("UPDATE workspaces SET name='retained'", [])?;
+        local_history::finish(&tx)?;
+        tx.commit()?;
+        (
+            source.g.clone(),
+            source.secrets.clone(),
+            source.path.clone(),
+        )
+    };
+    let payload = vec![0x51; 300_000];
+    let hash = digest(&payload);
+    let member = Path::new("files/.platform/transfers").join(&hash);
+    write_new(&source_path.join(&member), &payload)?;
+    let copied = host.independent_copy(&Context::default())?;
+    let path = Path::new(string(&copied, "targetDir"));
+    assert_eq!(
+        recovery::hash_file(&path.join(&member))?,
+        (payload.len() as u64, hash)
+    );
+    assert_ne!(
+        file_id(&path.join(&member))?,
+        file_id(&source_path.join(&member))?
+    );
+    assert_eq!(path.parent(), source_path.parent());
+    assert_ne!(path, source_path);
+    assert_ne!(copied["spaceId"], original.space_id);
+    assert_ne!(copied["deviceId"], original.device_id);
+    let opened = Root::open(
+        path,
+        Intent::Resume {
+            expected: string(&copied, "spaceId"),
+        },
+        secrets,
+    )?;
+    let replica = opened.inner.lock().unwrap();
+    assert_eq!(local_history::latest(&replica.db[1])?, 1);
+    assert!(
+        replica.db[1]
+            .prepare("SELECT 1 FROM local_commit_edits WHERE entity_kind='workspace'")?
+            .exists([])?
+    );
+    assert!(
+        replica.db[1]
+            .prepare("SELECT 1 FROM workspaces WHERE name='retained'")?
+            .exists([])?
+    );
+    assert!(!replica.db[0].prepare("SELECT 1 FROM app_settings WHERE setting_key IN ('sync-v1-binding','bucket-binding')")?.exists([])?);
+    assert!(!replica.g.directory(path).join("sync.sqlite").exists());
+    recovery::references(path, &replica.db[1])?;
+    assert_eq!(host.setting("sync-v1-binding")?, before);
+    assert_eq!(host.root.generation(), original);
+    Ok(())
+}
+
 fn bind(service: &Service) {
     service.ok("account", info());
     service.ok("devices", json!({"bound":true}))
@@ -328,6 +407,69 @@ fn admission_fixture() -> Result<(Arc<Host>, Arc<Service>, String, tempfile::Tem
         host.space
     );
     Ok((host, service, query, parent))
+}
+
+#[test]
+fn browser_storage_owner_rejects_agents_and_cancels_only_before_sealing() -> Result<()> {
+    let (host, service, _, _parent) = admission_fixture()?;
+    let mut ctx = Context::default();
+    ctx.transport = "http".into();
+    ctx.browser_session = true;
+    ctx.browser_desktop = true;
+    ctx.view_client = Some(id()?);
+    let args = encode(&json!({"context":host.context}))?;
+    let read = "platform.sync.bucket.read";
+    ctx.external_agent = true;
+    assert_eq!(host.synchronize(&ctx, read, &args), Err(DENIED));
+    ctx.external_agent = false;
+    let original = host.setting("sync-v1-binding")?.ok_or(MISSING)?;
+    let mode = json!({"mode":"bucket","term":9,"memberGen":7,"hub":null,"bucket":{"generation":id()?,"digest":digest("cut")},"pending":null,"candidates":[]});
+    service.ok("sync/mode", mode);
+    let status = host.synchronize(&ctx, read, &args)?;
+    assert_eq!(status["moved"], true);
+    assert_eq!(status["active"], false);
+    assert!(status.get("protected").is_none());
+    let cancel = encode(&json!({"context":host.context,"action":"cancel"}))?;
+    let command = "platform.sync.bucket.change";
+    host.save("bucket-crossing", None, &json!({"stage":"prepared"}))?;
+    host.synchronize(&ctx, command, &cancel)?;
+    assert!(host.setting("bucket-crossing")?.is_none());
+    host.save("bucket-crossing", None, &json!({"stage":"sealing"}))?;
+    assert_eq!(host.synchronize(&ctx, command, &cancel), Err(CONFLICT));
+    assert_eq!(host.setting("sync-v1-binding")?, Some(original));
+    Ok(())
+}
+#[test]
+fn cloud_fence_recovers_only_its_own_commit() -> Result<()> {
+    let (host, service, _, _parent) = admission_fixture()?;
+    let ctx = Context::default();
+    let generation = id()?;
+    let cut = digest("sealed");
+    let intent = json!({"expectedMode":"hub","expectedTerm":"7","requestId":id()?,"targetMode":"bucket","generation":generation,"hubId":"","digest":cut,"offline":"false"});
+    let mut live = json!({"mode":"bucket","term":9,"memberGen":4,"hub":null,"bucket":{"generation":generation,"digest":cut},"pending":null,"candidates":[]});
+    let mut invalid = intent.clone();
+    invalid["password"] = json!("private");
+    assert_eq!(
+        host.cloud_transition(&ctx, "commit", &invalid),
+        Err(INVALID)
+    );
+    service.reply("sync/mode/commit", 0, Value::Null);
+    service.ok("sync/mode", live.clone());
+    assert_eq!(host.cloud_transition(&ctx, "commit", &intent)?["term"], 9);
+    live["bucket"]["generation"] = json!(id()?);
+    service.ok(
+        "sync/mode/commit",
+        json!({"mode":"bucket","term":9,"memberGen":4,"pending":null}),
+    );
+    service.ok("sync/mode", live);
+    assert!(host.cloud_transition(&ctx, "commit", &intent).is_err());
+    service.reply("sync/mode/handover", 401, json!({"error":"device_revoked"}));
+    assert_eq!(
+        host.cloud_transition(&ctx, "handover", &intent),
+        Err(Error("device_revoked"))
+    );
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
 }
 
 #[test]
@@ -950,6 +1092,53 @@ fn sync_join_rejects_changed_account() -> Result<()> {
     Ok(())
 }
 #[test]
+fn empty_bucket_journal_reseals_login_keys_and_device_signer() -> Result<()> {
+    let (parent, proof, prior) = create()?;
+    drop(prior);
+    let path = parent.path().join("blank");
+    let settings = parent.path().join("settings");
+    let empty = Root::open(&path, Intent::Blank, proof.clone())?;
+    let original = empty.generation();
+    let service = Arc::new(Service::default());
+    let host = start(empty, &settings, service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let public = host.root.prepare_sync_identity()?;
+    let mut history = KeyHistory::default();
+    history.rotate(serde_json::from_value(ring(KEY))?).unwrap();
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    vault.save(KEYS, "", &vault.load(KEYS, "")?, json!(history), None)?;
+    let target = id()?;
+    let device = id()?;
+    let epoch = id()?;
+    let binding = json!({"accountId":SPACE,"role":"bucket","phase":"ready","revoked":false,"paused":false,"epoch":epoch,"memberGeneration":epoch,"incarnation":id()?,"slot":digest("test-slot"),"protected":"sealed"});
+    service.ok("devices", json!({"bound":true}));
+    host.queue_join(&Context::default(), &target, &device, &binding, || Ok(()))?;
+    let sealed = read(&path.join(JOURNAL), 16384)?;
+    host.close();
+    drop(host);
+    let opened = Root::open(
+        &path,
+        Intent::Resume {
+            expected: &original.space_id,
+        },
+        proof,
+    )?;
+    let joined = start(opened, &settings, service)?;
+    assert_eq!(joined.space, target);
+    assert_eq!(joined.device, device);
+    assert_eq!(joined.root.generation().join_receipt, digest(sealed));
+    assert_eq!(joined.setting("bucket-binding")?, Some(binding));
+    assert!(joined.setting("sync-v1-binding")?.is_none());
+    assert_eq!(joined.root.prepare_sync_identity()?, public);
+    assert_eq!(joined.sync_access().unwrap().account_id, SPACE);
+    assert!(joined.accounts.signing_history()?.anchor(KEY).is_some());
+    assert!(!present(&path.join(JOURNAL))?);
+    joined.close();
+    Ok(())
+}
+
+#[test]
 fn sync_empty_join_reopen() -> Result<()> {
     let (parent, proof, root) = create()?;
     drop(root);
@@ -1051,12 +1240,12 @@ fn sync_directory_and_modes() -> Result<()> {
         .map(|d| (d.operation_id.clone(), d))
         .collect::<BTreeMap<_, _>>();
     println!("DESCRIPTORS {}", json!(descriptors));
-    assert_eq!(descriptors.len(), 48);
+    assert_eq!(descriptors.len(), 50);
     let controlled = descriptors
         .keys()
         .filter(|n| sync_account_required(n))
         .count();
-    assert_eq!(controlled, 13);
+    assert_eq!(controlled, 15);
     let run = |op: &str, mut v: Value| -> AccountResult<Value> {
         if !op.starts_with("settings.") {
             v["context"] = json!(h.context)

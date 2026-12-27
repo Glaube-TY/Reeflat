@@ -1,6 +1,8 @@
 use super::super::synchronization::timestamp_ms;
 use super::*;
 use sync::{Channel, SyncKey, hub_origin};
+mod control;
+mod empty_bucket;
 mod reachability;
 mod restore;
 mod transfer;
@@ -353,14 +355,18 @@ impl Host {
     }
     pub fn hub_candidate(&self) -> bool {
         self.options.backend == "windows"
-            && self.setting(BINDING).ok().flatten().is_some_and(|b| {
-                b["role"] == "client"
-                    && b["paused"] != true
-                    && b["revoked"] != true
-                    && self
-                        .sync_access()
-                        .is_ok_and(|access| access.account_id == b["accountId"])
-            })
+            && [(BINDING, "client"), ("bucket-binding", "bucket")]
+                .iter()
+                .any(|(name, role)| {
+                    self.setting(name).ok().flatten().is_some_and(|binding| {
+                        binding["role"] == *role
+                            && binding["paused"] != true
+                            && binding["revoked"] != true
+                            && self
+                                .sync_access()
+                                .is_ok_and(|access| access.account_id == binding["accountId"])
+                    })
+                })
     }
     fn candidate_pin(&self) -> Result<String> {
         Ok(match self.hosted_pin.get() {
@@ -716,6 +722,22 @@ impl Host {
     ) -> Result<Value> {
         self.directory_request(ctx, path, body, None)
     }
+    pub(in crate::workspace::catalog) fn refresh_bucket_keys(&self, ctx: &Context) -> Result<()> {
+        let client = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
+        let mut state = SessionState::acquire(&client.state);
+        let stored = client.session().map_err(failure)?;
+        Flow {
+            h: self,
+            c: client,
+            ctx,
+            state: &mut state,
+            detail: &mut None,
+            stored,
+        }
+        .keys(None)
+        .map(drop)
+        .map_err(failure)
+    }
     pub fn bucket_account(&self) -> Result<sync::bucket::Account<'_>> {
         let access = self.sync_access().map_err(failure)?;
         let vault = self.vault()?;
@@ -724,7 +746,7 @@ impl Host {
             account: account.clone(),
             issuer: ORIGIN.to_string(),
             installation: vault.installation.clone(),
-            keys: serde_json::from_value(vault.load(KEYS, "")?.value)?,
+            keys: self.accounts.signing_history()?,
             request: Box::new(move |path, body| {
                 self.directory_request(&Context::default(), path, body, Some(&account))
             }),
@@ -777,7 +799,10 @@ impl Host {
                     && !self.closed.load(Ordering::Acquire),
                 DENIED,
             )?;
-            if response == Err(AUTH) && renewed.is_none() && expected_account.is_none() {
+            if response == Err(AUTH)
+                && renewed.is_none()
+                && (expected_account.is_none() || body.is_none() && path == "sync/mode")
+            {
                 let stored = flow.stored;
                 drop(state);
                 renewed = Some(self.renew_admission(ctx, c, stored, requested)?);

@@ -4,6 +4,8 @@ use super::super::sync::{
 use super::*;
 use ed25519_dalek::Signer;
 mod conflicts;
+mod crossing;
+const CROSSING: &str = "bucket-crossing";
 mod mobile_home;
 pub(super) mod mode;
 mod relay;
@@ -78,6 +80,8 @@ pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
         name,
         "platform.sync.status.read"
+            | "platform.sync.bucket.read"
+            | "platform.sync.bucket.change"
             | "platform.sync.hosting.read"
             | "platform.sync.hosting.activate"
             | "platform.sync.conflicts.list"
@@ -199,6 +203,21 @@ impl Host {
             return Ok(result);
         }
         require(v["context"] == self.context, CONFLICT)?;
+        if let Some(action) = op.strip_prefix("bucket.") {
+            require(!ctx.external_agent && ctx.session().is_none(), DENIED)?;
+            return self.storage_operation(ctx, action, &v);
+        }
+        if !read
+            && (op.starts_with("hosting.")
+                || op.starts_with("relay.")
+                || op.starts_with("connection.")
+                || op.starts_with("maintenance."))
+        {
+            require(
+                self.setting(CROSSING)?.is_none() && self.setting(BUCKET)?.is_none(),
+                CONFLICT,
+            )?;
+        }
         if op.starts_with("hosting.") {
             require(!ctx.external_agent && ctx.session().is_none(), DENIED)?;
             if read {
@@ -760,6 +779,23 @@ impl Host {
         }
         let _guard = self.publishing.lock().unwrap();
         let outcome = self.synchronize_active(ctx);
+        if outcome == Err(Error("hub_selection_changed"))
+            && let Some(binding) = self.setting(BINDING)?
+            && binding["paused"] != true
+            && binding["role"] == "client"
+            && self.setting(CROSSING)?.is_none()
+            && let Ok(live) = self.cloud_mode(ctx)
+            && live["pending"].is_null()
+            && live["mode"] == "bucket"
+            && live["accountId"] == binding["accountId"]
+        {
+            let mut paused = binding.clone();
+            paused["paused"] = json!(true);
+            paused["reason"] = json!("sync_mode_changed");
+            self.save(BINDING, Some(&binding), &paused)?;
+            self.stop_mode_hub();
+            return Ok(());
+        }
         if outcome.is_err() && outcome != Err(Error("local_history_pending")) {
             self.replica_lease.lock().unwrap().take();
         }
@@ -783,6 +819,7 @@ impl Host {
         outcome
     }
     fn synchronize_active(&self, ctx: &Context) -> Result<()> {
+        require(self.setting(CROSSING)?.is_none(), UNAVAILABLE)?;
         require(
             !self.closed.load(Ordering::Acquire)
                 && !self.options.force_safe
@@ -1161,6 +1198,7 @@ impl Host {
         if self.options.force_safe
             || self.closed.load(Ordering::Acquire)
             || self.root.offline()
+            || self.setting(CROSSING)?.is_some()
             || !self.root.inner.lock().unwrap().publication_configured
         {
             return Ok(false);
@@ -1554,6 +1592,8 @@ impl Host {
     pub fn authority(&self) -> Result<Option<Arc<sync::SyncHub>>> {
         let binding = self.setting(BINDING)?.unwrap_or_default();
         if binding["role"] != "hub"
+            || binding["paused"] == true
+            || self.setting(CROSSING)?.is_some()
             || self
                 .setting("embedded-hub")?
                 .is_some_and(|s| s["enabled"] == false)

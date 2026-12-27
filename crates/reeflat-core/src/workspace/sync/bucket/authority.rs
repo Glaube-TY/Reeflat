@@ -147,6 +147,23 @@ impl Account<'_> {
         let barrier = self.mode()?;
         self.identity(root, &barrier).map(drop)
     }
+    pub(in crate::workspace) fn confirm_restored_writer(
+        &self,
+        root: &Root,
+        live: &Value,
+    ) -> Result<()> {
+        let barrier = self.mode()?;
+        require(
+            live["bucket"]["generation"] == barrier.generation
+                && live["bucket"]["digest"] == barrier.baseline
+                && live["term"] == barrier.term
+                && live["memberGen"] == barrier.member_gen,
+            STALE,
+        )?;
+        let key = self.identity(root, &barrier)?;
+        let (_, deadline) = self.proof(root, &barrier, &key)?;
+        require(self.mode()? == barrier && Instant::now() < deadline, STALE)
+    }
     pub(super) fn sign(
         &self,
         root: &Root,
@@ -180,6 +197,15 @@ impl Account<'_> {
         let ttl = expires.saturating_sub(claims["issuedAt"].as_u64().ok_or(DENY)?);
         let deadline = start + Duration::from_millis(expires.saturating_sub(millis()?).min(ttl));
         Ok((proof, deadline))
+    }
+    pub(super) fn witness(&self, root: &Root, seal: &Seal, sum: &str) -> Result<Seal> {
+        let proof = seal.proof.clone();
+        let signature = B64.encode(
+            root.signing_identity()?
+                .sign(format!("Reeflat manifest v1\n{}\n{sum}", proof.payload).as_bytes())
+                .to_bytes(),
+        );
+        Ok(Seal { proof, signature })
     }
     pub(super) fn verify(
         &self,

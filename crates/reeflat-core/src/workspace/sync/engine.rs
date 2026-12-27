@@ -2,6 +2,8 @@ use super::*;
 use std::time::Instant;
 mod difference;
 mod gaps;
+mod history;
+pub(in crate::workspace) use history::{HistoryRecord, accept_bucket_batch, accept_history};
 mod windows;
 pub(in crate::workspace) use windows::{FileProof, move_private, proof, referenced};
 pub(crate) use windows::{part_size, read_part, relocate_object};

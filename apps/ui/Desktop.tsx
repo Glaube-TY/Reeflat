@@ -1,5 +1,5 @@
-import {View,Text,Scroll,host,signal,computed,windowSize,keymap,cleanup,effect,untracked,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {View,Text,Scroll,host,lifecycle,signal,computed,windowSize,keymap,cleanup,effect,untracked,type ViewRef} from "nsh";
+import {Input,Tooltip} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate} from "./language";
 import {Board,type BoardActions} from "./Canvas";
@@ -15,7 +15,7 @@ import {AssistantChat} from "../../plugins/assistant/src/AssistantChat";
 import type {Confirmation,Reference} from "../../plugins/assistant/src/types";
 import {badgeColors,type NoticeRoute} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
-import {workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
+import {syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
@@ -58,7 +58,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  let gesture:{id:string;start:number;baseline:Workbench}|undefined;
  function cancelMove(){gesture=undefined;drop.set(-1);}
  cleanup(()=>{cancelMove();alive=false;queue.dispose();});
- let saved:Sidebar,composing=false,workspaceNameFocused=false,settingsButton:ViewRef,assistantButton:ViewRef;
+ let saved:Sidebar,composing=false,workspaceNameFocused=false,settingsButton:ViewRef,syncButton:ViewRef,assistantButton:ViewRef;
  run(async()=>{saved=await invoke<Sidebar>("platform.ui.sidebars.read");width.set(saved.widths[sidebarKey]??192);});
  const commitWidth=(next:number)=>run(async()=>{
   if(!saved)return;
@@ -186,6 +186,11 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   if(to<0||to>=list.length||index===to||!list[index])return;
   return change({action:"reorder",workspaceId:list[index].id,leftId:list[to-(to<index?1:0)]?.id??"",rightId:list[to+(to>index?1:0)]?.id??"",listGeneration:baseline.listGeneration},undefined,undefined,baseline);
  }
+ const needsAttention=()=>syncAttention(current().context);
+ const syncLabel=()=>translate(props.locale,"settings.section.sync")+(needsAttention()?" · "+translate(props.locale,"settings.syncNeedsAttention"):"");
+ effect(()=>{
+  if(lifecycle()==="active")untracked(()=>{void refreshSyncAttention(current().context,props.seed.browser);});
+ });
  function settings(initial="general"){
   openSettings({seed:props.seed,locale:()=>props.locale,appearance:props.appearance,current,change,recovery:props.recovery,
    reload:async()=>{
@@ -198,7 +203,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
     await transact(current(),"preferences",{preferences},await allocate(),props.recovery);
     await snapshots.reload();
    }
-  },top(),()=>settingsButton?.focus(),initial);
+  },top(),()=>((initial==="sync"&&syncButton)||settingsButton)?.focus(),initial);
  }
  if(host.params.action==="settings")requestAnimationFrame(()=>settings());
  let bell:ViewRef|undefined;
@@ -311,7 +316,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  function sidebar(floating:boolean){
 
-  return <View style={{width:sidebarWidth(),height:floating?Math.min(windowSize().height*.7,66+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",padding:8,borderRadius:floating?10:0,borderWidth:floating?1:0,borderRightWidth:1,borderColor:theme()[floating?"popover-border":"border-soft"],backgroundColor:theme()["sidebar-bg"]}}>
+  return <View style={{width:sidebarWidth(),height:floating?Math.min(windowSize().height*.7,66+(sidebarWidth()<188?36:0)+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",padding:8,borderRadius:floating?10:0,borderWidth:floating?1:0,borderRightWidth:1,borderColor:theme()[floating?"popover-border":"border-soft"],backgroundColor:theme()["sidebar-bg"]}}>
    {props.seed.browser&&ready()&&<View class="flex-row items-center justify-end" style={{paddingRight:8,height:40}}><View><Button icon="reeflat-assistant" variant="icon" label={zh()?"AI 助理":"AI assistant"} bind={node=>assistantButton=node} press={async()=>{if(floating&&layers.top()?.key==="workspace-popover"&&!await layers.dismiss("programmatic"))return;openAssistant();}}/>{badge()>0&&<Text class="absolute" style={{right:0,top:0,color:theme().danger,fontSize:10,pointerEvents:"none"}}>{Math.min(99,badge())}</Text>}</View></View>}
    <Scroll class="flex-1" onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()}],global(),props.locale)}>
     <View style={{gap:4,paddingTop:4,paddingBottom:8}}>
@@ -325,8 +330,12 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
      </View>)}
     </View>
    </Scroll>
-   <View class="flex-row items-center" style={{paddingTop:8,gap:4,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
+   <View class="flex-row items-center flex-wrap" style={{paddingTop:8,gap:2,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
     <View><Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={()=>settings()}/><RecoveryBadge recovery={props.recovery} current={current}/></View>
+    <View tooltip={<Tooltip style={{padding:6,borderRadius:6,backgroundColor:theme()["menu-bg"]}}><Text style={{fontSize:12,color:theme().text}}>{syncLabel()}</Text></Tooltip>}>
+     <Button variant="icon" label={syncLabel()} icon="reeflat-sync" bind={node=>syncButton=node} press={()=>settings("sync")}/>
+     {needsAttention()&&<View testID="sync-attention" class="absolute" style={{right:3,top:3,width:6,height:6,borderRadius:3,backgroundColor:theme().warning,pointerEvents:"none"}}/>}
+    </View>
     <View>
      <Button variant="icon" label={t("notifications")} icon="reeflat-bell" bind={node=>bell=node} press={()=>notices()}/>
      {props.unread>0&&<View testID="unread-badge" class="absolute items-center" style={{top:-5,right:props.unread>9?-7:-5,paddingHorizontal:6,height:19,borderRadius:6,borderWidth:1,borderColor:theme()["tag-border"],backgroundColor:badgeColors(theme()).backgroundColor,pointerEvents:"none"}}><Text style={{fontSize:11.2,color:badgeColors(theme()).color}}>{props.unread>9?"9+":props.unread}</Text></View>}

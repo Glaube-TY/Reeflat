@@ -17,6 +17,21 @@ export interface Plugin {installationId?:string;revision?:number;context?:string
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
 export const authorization=signal(0);
+const attention=signal("");
+let attentionRequest=0;
+export const syncAttention=(context:string)=>!!context&&attention()===context;
+export function updateSyncAttention(context:string,needed:boolean){
+ attentionRequest++;
+ attention.set(needed?context:"");
+}
+export async function refreshSyncAttention(context:string,browser?:boolean){
+ const sequence=++attentionRequest;
+ type Progress={attention?:boolean;conflicts?:number;validationFailed?:number};
+ try{
+  const status=browser?(await invoke<{progress:Progress}>("platform.sync.hosting.read",{context})).progress:await invoke<Progress>("platform.sync.status.read",{context});
+  if(sequence===attentionRequest)updateSyncAttention(context,status.attention??!!(status.conflicts||status.validationFailed));
+ }catch{}
+}
 const projections=new Map<string,unknown>();
 let projectionEpoch=0;
 export function clearProjections(){projectionEpoch++;projections.clear();}
@@ -52,7 +67,7 @@ export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>)
 async function requestPacket(operation:string,packet:string,abort?:AbortSignal){
  const submit=async()=>{
   if(abort?.aborted)throw Error("cancelled");
-  if(operation==="platform.sync.hosting.activate")return host.call<string>("command",packet,{timeout:0});
+  if(operation==="platform.sync.hosting.activate"||operation==="platform.sync.bucket.change"||operation==="platform.sync.bucket.read"||operation==="platform.sync.hosting.read")return host.call<string>("command",packet,{timeout:0});
   return host.call<string>("command",packet);
  };
  if(!backgroundRead(operation))return admitNavigation(operation,submit);

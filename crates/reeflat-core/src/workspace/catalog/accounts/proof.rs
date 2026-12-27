@@ -22,7 +22,7 @@ fn key_hint(token: &str) -> AccountResult<String> {
     Ok(kid.into())
 }
 impl Flow<'_, '_> {
-    fn keys(&mut self, unknown: Option<&str>) -> AccountResult<KeyHistory> {
+    pub(super) fn keys(&mut self, unknown: Option<&str>) -> AccountResult<KeyHistory> {
         let stored = self.c.vault.load(KEYS, "").map_err(|_| OFFLINE)?;
         let mut history = if stored.value.is_null() {
             if self.state.history.is_some() {

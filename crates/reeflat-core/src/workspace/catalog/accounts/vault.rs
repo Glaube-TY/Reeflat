@@ -248,6 +248,27 @@ impl Vault {
         self.root.sync_identity_key(false)
     }
 }
+pub(super) fn store_identity(
+    db: &Connection,
+    generation: &Generation,
+    secrets: &dyn SecretProtector,
+    signer: &SigningKey,
+) -> Result<()> {
+    let scope = format!(
+        "sync-signing:{}:{}:{}",
+        generation.core_id, generation.space_id, generation.device_id
+    );
+    let seed = signer.as_bytes();
+    let sealed = secrets.protect(&scope, seed)?;
+    let unsealed = zeroize::Zeroizing::new(secrets.unprotect(&scope, &sealed)?);
+    require(
+        (60..=16384).contains(&sealed.len())
+            && !sealed.windows(32).any(|window| window == seed)
+            && unsealed.as_slice() == seed,
+        UNAVAILABLE,
+    )?;
+    require(db.execute("UPDATE local_device_identity SET signing_public_key=?,signing_protector=?,signing_secret=? WHERE singleton_key='local' AND signing_public_key IS NULL",params![signer.verifying_key().as_bytes().as_slice(),secrets.kind(),sealed])?==1,CONFLICT)
+}
 impl Root {
     pub fn prepare_sync_identity(&self) -> Result<String> {
         self.sync_identity_key(true)
@@ -277,14 +298,12 @@ impl Root {
         if let Some(public) = public {
             require(public == derived, BAD)?
         } else {
-            let sealed = s.secrets.protect(&scope, &seed)?;
-            require(
-                (60..=16384).contains(&sealed.len())
-                    && !sealed.windows(32).any(|v| v == seed)
-                    && s.secrets.unprotect(&scope, &sealed)? == seed,
-                UNAVAILABLE,
+            store_identity(
+                &s.db[0],
+                &s.g,
+                s.secrets.as_ref(),
+                &SigningKey::from_bytes(&seed),
             )?;
-            require(s.db[0].execute("UPDATE local_device_identity SET signing_public_key=?,signing_protector=?,signing_secret=? WHERE singleton_key='local' AND signing_public_key IS NULL",params![derived.as_slice(),s.secrets.kind(),sealed])?==1,CONFLICT)?;
         }
         seed.fill(0);
         Ok(B64.encode(derived))
@@ -295,6 +314,7 @@ impl Vault {
         &self,
         db: &Connection,
         g: &Generation,
+        kind: &str,
         session: &Value,
         secrets: &dyn SecretProtector,
     ) -> Result<()> {
@@ -303,6 +323,11 @@ impl Vault {
             "account-session:{}:{}:{}:{}:{installation}",
             g.core_id, g.space_id, g.device_id, self.origin_key
         );
+        let scope = match kind {
+            SESSION => scope,
+            KEYS => format!("{scope}:keys"),
+            _ => return Err(INVALID),
+        };
         let mut plain = canonical(session)?.into_bytes();
         let sealed = secrets.protect(&scope, &plain)?;
         require(
@@ -318,7 +343,7 @@ impl Vault {
         db.execute(
             "INSERT INTO app_settings VALUES(?,?,?,?)",
             params![
-                format!("{SESSION}:{}", g.device_id),
+                format!("{kind}:{}", g.device_id),
                 self.origin_key,
                 row,
                 now()

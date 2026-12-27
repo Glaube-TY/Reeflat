@@ -24,6 +24,16 @@ fn load(db: &Connection, epoch: &str) -> Result<Mark> {
     raw.map(|v| serde_json::from_str(&v).map_err(Error::from))
         .unwrap_or(Ok(Mark::default()))
 }
+fn current_mark(db: &Connection, keys: &Keyring) -> Result<Mark> {
+    let mark = load(db, keys.epoch())?;
+    if mark.incarnation == keys.incarnation()
+        || mark.incarnation.is_empty() && keys.epoch() == keys.incarnation()
+    {
+        Ok(mark)
+    } else {
+        Ok(Mark::default())
+    }
+}
 impl Root {
     pub(in crate::workspace) fn synchronize_bucket(&self, account: &Account<'_>) -> Result<bool> {
         let (endpoint, preview) = self.saved_bucket(account)?;
@@ -57,7 +67,7 @@ impl Root {
             STALE,
         )
     }
-    pub(super) fn connect_bucket(&self, bucket: &Bucket<'_>, account: &Account<'_>) -> Result<()> {
+    pub(super) fn binding_for(&self, bucket: &Bucket<'_>, account: &Account<'_>) -> Result<Value> {
         let signing = self.signing_identity()?;
         let keys = &bucket.keys;
         let generation = self.generation();
@@ -70,6 +80,15 @@ impl Root {
         material.extend(signing.as_bytes());
         material.extend(keys.unlock_material()?.iter());
         let protected = protector.protect(&scope, &material)?;
+        let location: (Value, Value) = serde_json::from_slice(credentials)?;
+        Ok(
+            json!({"accountId":account.account,"slot":scope,"epoch":keys.epoch(),"memberGeneration":keys.epoch(),"role":"bucket","phase":"ready","protected":B64.encode(protected),"header":keys.header,"paused":false,"revoked":false,"kind":location.0["kind"],"generation":keys.header.generation,"incarnation":keys.incarnation()}),
+        )
+    }
+    pub(super) fn connect_bucket(&self, bucket: &Bucket<'_>, account: &Account<'_>) -> Result<()> {
+        let binding = self.binding_for(bucket, account)?;
+        let generation = self.generation();
+        let keys = &bucket.keys;
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
         stores.refresh_publication()?;
@@ -80,7 +99,6 @@ impl Root {
                 && !stores.offline,
             CONFLICT,
         )?;
-        let binding = json!({"accountId":account.account,"slot":scope,"epoch":keys.epoch(),"memberGeneration":keys.epoch(),"role":"bucket","phase":"ready","protected":B64.encode(protected),"header":keys.header,"paused":false,"revoked":false});
         stores.db[0].execute(
             "INSERT INTO app_settings VALUES(?,?,?,?)",
             params![
@@ -123,19 +141,27 @@ impl Root {
     pub(super) fn bucket_mark(&self, keys: &Keyring) -> Result<Mark> {
         let stores = self.inner.lock().unwrap();
         stores.check()?;
-        load(&stores.db[1], keys.epoch())
+        current_mark(&stores.db[1], keys)
     }
     pub fn saved_bucket(&self, account: &Account<'_>) -> Result<(Endpoint, Preview)> {
         let binding = self.bucket_binding()?;
         require(binding["revoked"] != true, REVOKED)?;
         require(binding["paused"] != true, STALE)?;
+        self.local_bucket(account, &binding)
+    }
+    pub(super) fn local_bucket(
+        &self,
+        account: &Account<'_>,
+        binding: &Value,
+    ) -> Result<(Endpoint, Preview)> {
+        require(binding["revoked"] != true, REVOKED)?;
         let header: Header = serde_json::from_value(binding["header"].clone())?;
         let scope = slot(&self.generation(), account, &header.slot)?;
         require(binding["slot"] == scope, DENY)?;
         let secrets = self.inner.lock().unwrap().secrets.clone();
         let bytes = Zeroizing::new(secrets.unprotect(
             &scope,
-            &B64.decode(text(&binding, "protected")).map_err(|_| DENY)?,
+            &B64.decode(text(binding, "protected")).map_err(|_| DENY)?,
         )?);
         let size = usize::try_from(u64::from_be_bytes(
             bytes.get(..8).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
@@ -151,7 +177,7 @@ impl Root {
         let (location, credentials): (Value, Value) = serde_json::from_slice(settings)?;
         let endpoint = Endpoint::new(&location, &credentials)?;
         let keys = Keyring::restore(header, material)?;
-        self.check_bucket(&keys, account)?;
+        require(keys.epoch() == binding["epoch"], STALE)?;
         let mark = self.bucket_mark(&keys)?;
         Ok((
             endpoint,
@@ -170,7 +196,7 @@ impl Root {
         prior: &Mark,
         mark: &Mark,
         batches: &[Batch],
-        local: bool,
+        public: &[u8],
     ) -> Result<()> {
         let epoch = keys.epoch();
         let cursor = self.drain_history(epoch)?;
@@ -182,30 +208,23 @@ impl Root {
             !stores.offline
                 && binding["role"] == "bucket"
                 && binding["epoch"] == epoch
+                && binding["incarnation"] == keys.incarnation()
                 && binding["paused"] != true,
             STALE,
         )?;
         let path = stores.path.clone();
         let db = stores.db[1].transaction()?;
-        require(load(&db, epoch)?.hash == prior.hash, CONFLICT)?;
+        require(current_mark(&db, keys)?.hash == prior.hash, CONFLICT)?;
         let mut events = vec![];
-        let sequence = i64::try_from(mark.revision).map_err(|_| LIMIT)?;
         for batch in batches {
-            for unit in &batch.units {
-                let (_, result) = engine::project_unit(&db, &path, unit, None)?;
-                if result["echo"] != true {
-                    for change in &unit.changes {
-                        events.push(change.invalidation(&db, &batch.request_id, sequence)?);
-                    }
-                }
-            }
-            if local {
-                Self::apply_receipt(
-                    &db,
-                    epoch,
-                    &json!({"requestId":batch.request_id,"serverSeq":Sequence(sequence)}),
-                )?;
-            }
+            events.extend(engine::accept_bucket_batch(
+                &db,
+                &path,
+                keys.space(),
+                epoch,
+                batch,
+                public,
+            )?);
         }
         db.execute(
             "INSERT OR REPLACE INTO plugin_metadata VALUES('platform',?,?)",
@@ -254,6 +273,10 @@ impl<'a> Bucket<'a> {
             return Ok((mark, current));
         }
         let mut head = Head::parse(&current.body)?;
+        if head.header != self.keys.header {
+            head.check_rotation(&self.keys, account, live, &mark)?;
+            return Err(UNLOCK_REQUIRED);
+        }
         let folder = root
             .inner
             .lock()
@@ -265,7 +288,8 @@ impl<'a> Bucket<'a> {
         let mut count = 0u64;
         let mut barrier = live.clone();
         loop {
-            let verified = head.verify(&self.keys, account, &barrier, false, count > 0)?;
+            let reader = self.keys.ancestor(&head.header)?;
+            let verified = head.verify(&reader, account, &barrier, false, count > 0)?;
             barrier = verified.front.mode.clone();
             let front = &verified.front;
             if let Some((number, hash)) = next {
@@ -278,7 +302,7 @@ impl<'a> Bucket<'a> {
                 }
                 return Err(STALE);
             }
-            let bytes = self.keys.download(self.endpoint, &front.page, None)?;
+            let bytes = reader.download(self.endpoint, &front.page, None)?;
             let page: Page = serde_json::from_slice(&bytes)?;
             let sealed = self.keys.control(&bytes)?;
             fs::write(
@@ -301,13 +325,20 @@ impl<'a> Bucket<'a> {
                 break;
             }
             next = Some((front.revision - 1, front.previous.clone()));
-            head = page.previous.ok_or(STALE)?;
+            let previous = page.previous.ok_or(STALE)?;
+            require(
+                previous.header.generation <= reader.header.generation
+                    && reader.header.generation - previous.header.generation <= 1,
+                STALE,
+            )?;
+            head = previous;
         }
         require(account.mode()? == *live, STALE)?;
         for index in (0..count).rev() {
             let (head, sealed): (Head, String) =
                 serde_json::from_slice(&fs::read(spool.path.join(index.to_string()))?)?;
-            let verified = head.verify(&self.keys, account, live, false, index > 0)?;
+            let reader = self.keys.ancestor(&head.header)?;
+            let verified = head.verify(&reader, account, live, false, index > 0)?;
             let bytes = self.keys.read_control(&sealed)?;
             let page: Page = serde_json::from_slice(&bytes)?;
             let front = &verified.front;
@@ -324,6 +355,37 @@ impl<'a> Bucket<'a> {
                     && (!mark.ready || front.ready),
                 STALE,
             )?;
+            require(mark.handover.is_none(), STALE)?;
+            if let Some(cut) = &page.handover {
+                require(
+                    index == 0
+                        && mark.ready
+                        && front.ready
+                        && page.snapshot.is_none()
+                        && page.batches.is_empty()
+                        && page.files.is_empty(),
+                    STALE,
+                )?;
+                cut.verify(&reader, &mark.hash)?;
+            }
+            if let Some(snapshot) = &page.snapshot {
+                require(
+                    mark.revision == 0
+                        && front.revision == 1
+                        && front.ready
+                        && page.previous.is_none()
+                        && page.batches.is_empty()
+                        && page.files.is_empty()
+                        && snapshot.digest()? == live.baseline,
+                    STALE,
+                )?;
+                Bucket {
+                    keys: reader.ancestor(&head.header)?,
+                    endpoint: self.endpoint,
+                    paused: None,
+                }
+                .restore_snapshot(root, snapshot)?;
+            }
             require(page.batches.len() <= 16, LIMIT)?;
             for batch in &page.batches {
                 require(
@@ -345,27 +407,23 @@ impl<'a> Bucket<'a> {
                     expected.remove(&map.blob().sha256).as_ref() == Some(map.blob()),
                     INTEGRITY,
                 )?;
-                self.keys.receive(self.endpoint, map, root)?;
+                reader.receive(self.endpoint, map, root)?;
             }
             require(expected.is_empty(), MISSING)?;
             if !page.files.is_empty() || index == 0 {
                 require(account.mode()? == *live, STALE)?;
             }
             let updated = Mark {
+                handover: page.handover,
                 hash: verified.hash,
                 revision: front.revision,
                 writers,
                 term: live.term,
                 members: live.member_gen,
+                incarnation: self.keys.incarnation().into(),
                 ready: front.ready,
             };
-            root.apply_bucket_page(
-                &self.keys,
-                &mark,
-                &updated,
-                &page.batches,
-                verified.writer == root.generation().device_id,
-            )?;
+            root.apply_bucket_page(&self.keys, &mark, &updated, &page.batches, &verified.public)?;
             mark = updated
         }
         Ok((mark, current))

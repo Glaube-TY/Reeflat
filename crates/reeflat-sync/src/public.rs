@@ -67,6 +67,7 @@ impl Public<'_> {
                     "platform.agent.",
                     "platform.local-api.",
                     "platform.sync.relay.",
+                    "platform.sync.bucket.",
                 ]
                 .iter()
                 .any(|prefix| id.starts_with(prefix))

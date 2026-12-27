@@ -1,19 +1,14 @@
-import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup,type ViewRef} from "nsh";
+import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup} from "nsh";
 import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
-import {allocate,invoke} from "./workbench";
-import {Group,native,Pill,Warning,Row,Toggle,Field,Label,Segments,message,dialog,closeDialog,draft,guarded,type Page,type SettingsScope} from "./SettingsControls";
-import type {AccountState} from "./AccountSettings";
+import {allocate,invoke,updateSyncAttention} from "./workbench";
+import {Group,native,Pill,Warning,Row,SettingSwitch,Field,Label,Segments,message,dialog,closeDialog,draft,localTime,copyText,type Page,type SettingsScope} from "./SettingsControls";
+import {SyncDevices,type AccountState} from "./AccountSettings";
 import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
 import {TextMergeReview} from "./markdown/MergeReview";
 
 const metrics=["received","materialized","pendingMaterialization","conflicts","validationFailed","pendingSend","pendingReceive"];
-type Member={id:string;displayName:string;current:boolean;platform:string;status:string;generation?:string;available?:boolean};
-type Plan={planId:string;drafts:number;pending:number;unknown:number;conflicts:number;address?:string;serverKey?:string;occupied?:boolean};
-type Hub={role:string;paused:boolean};
-type Location={endpoint:string;region:string;bucket:string;prefix:string;virtualHosted:boolean};
-type Relay={mode?:string;location?:Location;paused:boolean;phase?:string;administrator:boolean;acceleration:boolean;code?:string};
 type Maintenance={role:string;stage:string;sealSeq?:string;sealHash?:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;deviceId:string;count:number}[]};
 type Version={content?:object;transactionId:string;local:boolean;deleted:boolean};
 type Conflict={fileId:string;fingerprint:string;name:string;versions:Version[]};
@@ -109,7 +104,7 @@ async function maintenance(scope:SettingsScope){
   <Scroll style={{flexShrink:1}}><View style={{gap:16,width:Math.min(518,windowSize().width-90)}}>
   <View style={{alignItems:"flex-start",paddingVertical:8,gap:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <Label bold text={status().stage?heading():""}/>
-   <Button variant="text" height={24} fontSize={12} color={theme()["text-secondary"]} disabled={busy()} label={t("sync.refresh")} press={refresh}/>
+   <Button variant="text" height={scope.seed.mobile?44:24} fontSize={12} color={theme()["text-secondary"]} disabled={busy()} label={t("sync.refresh")} press={refresh}/>
   </View>
   {status().role!=="none"&&<>
    <View>
@@ -121,22 +116,22 @@ async function maintenance(scope:SettingsScope){
    </View>
    {status().members?.map(member=><View class="flex-row items-center justify-between">
     <View style={{flex:1}}><Label text={member.platform+" · "+t("sync."+member.state)}/><Label small text={member.deviceId}/></View>
-    {admin()&&member.state==="waiting"&&status().stage==="sealed"&&<Button variant="ghost" color={theme().danger} fontSize={13} disabled={busy()} label={t("sync.retire")} press={()=>confirm("retire",member.deviceId)}/>}
+    {admin()&&member.state==="waiting"&&status().stage==="sealed"&&<Button height={scope.seed.mobile?44:36} variant="ghost" color={theme().danger} fontSize={13} disabled={busy()} label={t("sync.retire")} press={()=>confirm("retire",member.deviceId)}/>}
    </View>)}
    {status().role==="hub"&&!admin()&&<Label text={t("sync.maintenanceApproval")+" "+t("sync.maintenanceReview")}/>}
    {admin()&&status().stage==="sealed"&&blocked()&&<Label text={t("sync.maintenanceBlocked")}/>}
    <View class="flex-row flex-wrap justify-end" style={{gap:8}}>
-    {admin()&&status().stage==="pending"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.seal")} press={()=>confirm("seal")}/>}
-    {admin()&&status().stage==="sealed"&&<Button height={30} fontSize={13} disabled={busy()||blocked()} label={t("sync.activate")} press={()=>confirm("activate")}/>}
-    {admin()&&status().stage==="active"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.importDifference")} press={upload}/>}
-    {status().role==="client"&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.exportDifference")} press={()=>run("change",async()=>archive.set(await call<Difference>("maintenance.change",{action:"export"})))}/>}
-    {status().role==="client"&&archive()&&<Button height={30} fontSize={13} disabled={busy()} label={t("sync.saveDifference")} press={save}/>}
+    {admin()&&status().stage==="pending"&&<Button height={scope.seed.mobile?44:30} fontSize={13} disabled={busy()} label={t("sync.seal")} press={()=>confirm("seal")}/>}
+    {admin()&&status().stage==="sealed"&&<Button height={scope.seed.mobile?44:30} fontSize={13} disabled={busy()||blocked()} label={t("sync.activate")} press={()=>confirm("activate")}/>}
+    {admin()&&status().stage==="active"&&<Button height={scope.seed.mobile?44:30} fontSize={13} disabled={busy()} label={t("sync.importDifference")} press={upload}/>}
+    {status().role==="client"&&<Button height={scope.seed.mobile?44:30} fontSize={13} disabled={busy()} label={t("sync.exportDifference")} press={()=>run("change",async()=>archive.set(await call<Difference>("maintenance.change",{action:"export"})))}/>}
+    {status().role==="client"&&archive()&&<Button height={scope.seed.mobile?44:30} fontSize={13} disabled={busy()} label={t("sync.saveDifference")} press={save}/>}
    </View>
    {archive()&&status().role==="client"&&<Label small text={t("sync.exportReady")+" "+archive()?.path}/>}
    {status().imports?.map(item=><View><Label bold text={t("sync.reviewImport",item.count)}/><Label text={item.deviceId+" · "+item.id}/></View>)}
   </>}
   {progress()!==undefined&&<Label text={t("sync.differenceProgress",progress()??0)}/>}
-  {!!error()&&<Warning text={error()}/>}
+  {!!error()&&<View style={{padding:16,gap:10}}><Warning text={error()}/></View>}
   </View></Scroll>
  </View>});
 }
@@ -201,62 +196,195 @@ function restoreFailure(code:string,zh:boolean){
  ];
  return messages.find(row=>code.includes(row[0]))?.[zh?1:2];
 }
-function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void;onResumed?:()=>void;onChanged?:(changed:boolean)=>void;onDetached?:()=>void}){
- const scope=props.scope,zh=()=>scope.locale()==="zh",call=client(scope);
- const current=guarded<{role:string;configured:boolean;active:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string}>(scope,"hosting",()=>call("hosting.read"),{role:"",configured:false,active:false,remoteAddress:""});
- const password=signal(""),previous=signal(""),remote=signal<string|null>(null),busy=signal(false),error=signal("");
- const clientMode=()=>current.value().role==="client",canHost=()=>!scope.seed.android;
- effect(()=>{
-  props.onChanged?.(!!current.value().changed);
-  if(current.value().revoked){props.onRevoked?.();return;}
-  if(!clientMode()||scope.active()!=="sync")return;
-  const timer=setInterval(()=>{if(!busy())void current.refresh();},1500);
-  cleanup(()=>clearInterval(timer));
- });
+type SyncMode="none"|"hub"|"bucket";
+type Connection={
+ mode:SyncMode;local:SyncMode;kind:"s3"|"webdav"|"";active:boolean;paused:boolean;revoked:boolean;unlock:boolean;moved:boolean;
+ canHost:boolean;source:boolean;term:number;memberGen:number;revision:number;generation:number;dirty:number;conflicts:number;
+ canCancel?:boolean;canRetry?:boolean;pending:boolean;weak:boolean;offline:boolean;empty:boolean;
+};
+type Hosting={role:string;active:boolean;configured:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string;progress:Record<string,number>};
+type Preview={space:string;updated:number|string;revision:number;digest:string};
+type Outcome={restart?:boolean;targetDir?:string;spaceId?:string};
+const modes:SyncMode[]=["none","hub","bucket"];
+export function Synchronization(props:Page){
+ const scope=props.scope,zh=()=>scope.locale()==="zh",t=message(scope),s=(name:string,...args:(number|string)[])=>t("sync."+name,...args),call=client(scope);
+ const context=scope.current().context,mobile=scope.seed.mobile;
+ const created=signal<{targetDir:string;spaceId:string}|null>(null);
+ const account=signal<AccountState|null>(null),connection=signal<Connection|null>(null),hub=signal<Hosting|null>(null);
+ const mode=signal<SyncMode>("none"),busy=signal(false),error=signal(""),advanced=signal(false),restart=signal(false);
+ const counters=signal<Record<string,number>>({}),conflicts=signal<Conflict[]>([]);
+ const password=signal(""),confirmation=signal(""),previous=signal(""),remote=signal<string|null>(null);
+ const rotating=signal(false),continuing=signal(false),transferring=signal(false),bucketPreview=signal<Preview|null>(null);
+ const storage=signal<Record<string,string>>({}),dav=signal(false),options=signal(false),virtual=signal(false),strong=signal<boolean|null>(null);
+ const state=()=>connection()!,signed=()=>!!account()?.signedIn,eligible=()=>signed()&&!!account()?.entitlements?.includes("selfHostedMultiDevice");
+ const inBucket=()=>state().local==="bucket",revoked=()=>state().revoked||!!hub()?.revoked,changed=()=>!!hub()?.changed&&!inBucket()&&!state().moved;
+ const mounted=()=>state().local!=="none"||state().active||revoked()||state().moved||state().pending||changed();
+ const hubSource=()=>state().source||hub()?.role==="hub";
+ const storageName=()=>state().kind==="webdav"?"WebDAV":"S3";
+ const address=()=>remote()??hub()?.remoteAddress??"";
+ const caution=(text:string)=><View style={{padding:16,gap:10,backgroundColor:theme()["warning-soft"]}}><Warning text={text}/></View>;
  type SpaceSummary={workspaces:number;panels:number;files:number;records:number};
  const preview=signal<{review:string;name:string;summary:SpaceSummary;local:SpaceSummary;blank:boolean;same:boolean;canPublish:boolean}|null>(null);
  const summary=(space:SpaceSummary)=>zh()?space.workspaces+" 个工作区，"+space.panels+" 个面板，"+space.files+" 个文件，"+space.records+" 条记录":space.workspaces+" workspaces, "+space.panels+" panels, "+space.files+" files, "+space.records+" records";
  const emptyHub=()=>{const space=preview()!.summary;return !(space.workspaces||space.panels||space.files||space.records);};
- const replace=(local:boolean)=>confirmAction(scope.locale(),local?(zh()?"中枢现有数据将被本机内容替换。":"Replace the content on the hub with local data?"):(zh()?"本机现有数据将被中枢内容替换。":"Replace local content with data from the hub?"),zh()?"确认替换":"Replace",()=>save(local?"publish":"replace"));
- const save=async(action="host")=>{
-  if(busy())return;
-  busy.set(true);error.set("");
-  try{
-   if(action==="detach"||action==="receiveHosting"){
-    await call("hosting.activate",action==="detach"?{action}:{action,password:password(),remoteAddress:(remote()??"").trim()});
-    password.set("");await current.refresh();if(action==="detach")props.onDetached?.();return;
-   }
-   if(action==="resume"){
-    await call("hosting.activate",{action});
-    await current.refresh();props.onResumed?.();
-    return;
-   }
-   if(action==="preview"){
-    preview.set(await call("hosting.activate",{action,password:password()}));
-    return;
-   }
-   if(action!=="host"){
-    await call("hosting.activate",{action,review:preview()!.review});
-    await native("lifecycle.startup",{safe:false});
-    return;
-   }
-   await call("hosting.activate",{password:password(),currentPassword:previous(),remoteAddress:(remote()??current.value().remoteAddress).trim()});
-   remote.set(null);await current.refresh();
-  }catch(reason){
-   const code=String(reason);
-   error.set(restoreFailure(code,zh())??(code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection.")));
-  }finally{password.set("");previous.set("");busy.set(false);}
+ const metricWidth=signal(0),inset=()=>scope.seed.mobile?16:20;
+ const metricSize=()=>{
+  const available=Math.max(1,metricWidth()-2*inset());
+  const columns=Math.min(metrics.length,Math.max(1,Math.floor((available+12)/124)));
+  return (available-12*(columns-1))/columns;
  };
- return <Group title={zh()?"数据中枢":"Data hub"}>
-  <Row first title={zh()?"本机同步密码":"Local sync password"} detail={current.value().configured?(zh()?"已配置":"Configured"):(zh()?"未配置":"Not configured")}>
-   {!current.value().revoked&&!current.value().changed&&current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
-  </Row>
-  {current.value().revoked&&<Label danger text={zh()?"当前设备已从账号中移除，同步已暂停，本地数据不受影响":"Device removed. Sync paused. Local data is safe."}/>}
-  {props.eligible&&current.value().revoked&&(clientMode()||canHost()&&current.value().role==="hub")&&<>
-   <Button height={44} label={zh()?"重新授权并恢复同步":"Reauthorize and resume sync"} disabled={busy()} press={()=>save("resume")}/>
-   {!!error()&&<Label text={error()} danger/>}
-  </>}
-  {props.eligible&&!current.value().revoked&&<View style={{padding:16,gap:10}}>
+ let alive=true,sequence=0;
+ cleanup(()=>{alive=false;sequence++;});
+ draft(scope,"sync",()=>!!(password()||confirmation()||previous()||preview()||bucketPreview()||Object.keys(storage()).length||remote()!==null));
+ function forget(){
+  password.set("");confirmation.set("");previous.set("");preview.set(null);bucketPreview.set(null);storage.set({});remote.set(null);
+  strong.set(null);virtual.set(false);options.set(false);rotating.set(false);continuing.set(false);error.set("");
+ }
+ function explain(reason:unknown){
+  const code=String(reason),restore=restoreFailure(code,zh());
+  if(restore)return restore;
+  if(code.includes("authentication_required"))return s("signInToReeflat");
+  if(code.includes("device_revoked"))return s("revokedNotice");
+  if(code.includes("password")||code.includes("bucket_unlock"))return s("passwordWrong");
+  if(code.includes("weak")||code.includes("strong_required"))return s("storageWeak");
+  if(code.includes("integrity")||code.includes("signature"))return s("storageFailed");
+  if(code.includes("precondition")||code.includes("stale"))return s("storageFresh");
+  if(code.includes("occupied"))return s("modeOccupied");
+  if(code.includes("bucket")||code.includes("storage"))return s("storageError");
+  if(code.includes("pending")||code.includes("unsettled"))return s("modeResolveFirst");
+  return (code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
+ }
+ async function refresh(){
+  const ticket=++sequence;
+  try{
+   const identity=await invoke<AccountState>("platform.account.status",{context});
+   if(!alive||ticket!==sequence)return;
+   if(identity.account?.accountId!==account()?.account?.accountId||!identity.signedIn){
+    forget();created.set(null);connection.set(null);hub.set(null);advanced.set(false);conflicts.set([]);
+   }
+   account.set(identity);
+   if(!eligible()){updateSyncAttention(context,false);return;}
+   const [snapshot,hosting]=await Promise.all([call<Connection>("bucket.read"),call<Hosting>("hosting.read")]);
+   if(!alive||ticket!==sequence)return;
+   const prior=connection();
+   if(!prior||prior.mode!==snapshot.mode||prior.local!==snapshot.local||snapshot.term!==prior.term||snapshot.revoked!==prior.revoked){
+    forget();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
+   }
+   hub.set(hosting);connection.set(snapshot);
+   const totals=hosting.progress??{};
+   const count=Math.max(snapshot.conflicts,totals.conflicts??0);
+   counters.set(totals.protocol===2&&metrics.every(key=>Number.isSafeInteger(totals[key])&&totals[key]>=0)?totals:{});
+   updateSyncAttention(context,mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed));
+   if(!count||scope.seed.browser&&!mobile){conflicts.set([]);return;}
+   const list=await call<{items:Conflict[]}>("conflicts.list");
+   if(alive&&ticket===sequence)conflicts.set(list.items);
+  }catch(reason){if(alive&&ticket===sequence)error.set(connection()?explain(reason):s("statusUnavailable"));}
+ }
+ effect(()=>{if(scope.active()==="sync")untracked(()=>{if(!busy())void refresh();});});
+ async function perform(task:()=>Promise<Outcome|void>,commit=true){
+  if(!alive||busy())return;
+  if(scope.writing.has("sync-devices")){error.set(s("modeSwitchPending"));return;}
+  busy.set(true);scope.writing.add("sync");error.set("");sequence++;
+  try{
+   const result=await task();
+   if(!commit||!alive)return;
+   forget();
+   if(transferring()){transferring.set(false);await closeDialog();}
+   if(result&&result.targetDir&&result.spaceId)created.set({targetDir:result.targetDir,spaceId:result.spaceId});
+   if(result&&result.restart){restart.set(true);return;}
+   await refresh();
+  }catch(reason){
+   const description=explain(reason);
+   if(commit)await refresh();
+   if(alive)error.set(description);
+  }finally{busy.set(false);scope.writing.delete("sync");}
+ }
+ const reopen=()=>native("lifecycle.startup",{safe:false});
+ const bucket=<T,>(action:string,fields:object={})=>call<T>("bucket.change",{action,...fields});
+ const change=(action:string,fields:object={})=>perform(()=>bucket<Outcome>(action,fields));
+ const local=()=>confirmAction(scope.locale(),s("modeTurnOff"),s("onlyLocal"),()=>changed()?save("detach"):change("local"));
+ const copy=()=>confirmAction(scope.locale(),s("copyWarning"),s("copyConfirm"),()=>change("copy"));
+ const replace=(local:boolean)=>confirmAction(scope.locale(),local?(zh()?"中枢现有数据将被本机内容替换。":"Replace the content on the hub with local data?"):(zh()?"本机现有数据将被中枢内容替换。":"Replace local content with data from the hub?"),zh()?"确认替换":"Replace",()=>save(local?"publish":"replace"));
+ function save(action:string){
+  if(action==="preview")return perform(async()=>{preview.set(await call<ReturnType<typeof preview>>("hosting.activate",{action,password:password()}));password.set("");},false);
+  if(action==="detach"||action==="resume")return perform(()=>call<Outcome>("hosting.activate",{action}));
+  if(action==="receiveHosting")return perform(()=>call<Outcome>("hosting.activate",{action,password:password(),remoteAddress:address().trim()}));
+  if(["host","address"].includes(action))return perform(()=>call<Outcome>("hosting.activate",{password:action==="address"?"":password(),currentPassword:"",remoteAddress:address().trim()}));
+  return perform(async()=>{
+   await call("hosting.activate",{action,review:preview()!.review});
+   await reopen();
+  });
+ }
+ const primary=(label:string,press:()=>unknown,disabled?:()=>boolean)=><Button height={44} variant="primary" label={label} disabled={busy()||!!disabled?.()} press={press}/>;
+ const link=(label:string,press:()=>unknown)=><Button height={44} variant="text" label={label} disabled={busy()} press={press}/>;
+ const field=(label:string,value:()=>string,set:(value:string)=>void,secret=false,limit=512)=><View style={{gap:4}}>
+  <Label small text={label}/><Field height={44} label={label} placeholder="" autoCorrect={false} secret={secret} value={value()} set={set} disabled={busy()} limit={limit}/>
+ </View>;
+ const secret=(label="passwordLabel")=>field(s(label),password,next=>{password.set(next);bucketPreview.set(null);},true);
+ const passwordIssue=()=>!password()?"":Array.from(password()).length<8?s("passwordTooShort"):rotating()&&password()===previous()?s("passwordUnchanged"):confirmation()&&password()!==confirmation()?s("passwordsDiffer"):"";
+ const invalid=()=>!password()||!confirmation()||!!passwordIssue()||rotating()&&!previous();
+ const setPassword=()=> <>
+  {rotating()&&field(s("oldLocalPassword"),previous,previous.set,true)}
+  {secret(rotating()?"newLocalPassword":"setLocalPassword")}
+  {field(s(rotating()?"confirmNewPassword":"confirmLocalPassword"),confirmation,confirmation.set,true)}
+  <Label small text={passwordIssue()||s("privatePassword")} color={passwordIssue()?theme().warning:theme()["text-muted"]}/>
+ </>;
+ const storageValue=(key:string)=>storage()[key]??(key==="prefix"?"reeflat":key==="region"?"us-east-1":"");
+ function resetProbe(){strong.set(null);bucketPreview.set(null);error.set("");}
+ const entry=(key:string,label:string,secret=false)=>field(label,()=>storageValue(key),value=>{resetProbe();storage.set({...storage(),[key]:value});},secret,key==="sessionToken"?8192:1024);
+ const endpoint=()=>storageValue("endpoint").trim();
+ const secure=()=>secureAddress(endpoint())||/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:\/[^\s?#]*)?$/.test(endpoint());
+ const configured=()=>secure()&&["prefix",...(dav()?["username","password"]:["bucket","region","accessKeyId","secretAccessKey"])].every(key=>!!storageValue(key).trim());
+ function destination(){
+  const value=storageValue,pin=value("certificateSha256").trim().toLowerCase(),token=value("sessionToken");
+  return {
+   location:{kind:dav()?"webdav":"s3",endpoint:endpoint(),prefix:value("prefix").trim(),...(pin?{certificateSha256:pin}:{}),...(dav()?{}:{bucket:value("bucket").trim(),region:value("region").trim(),virtualHosted:virtual()})},
+   credentials:dav()?{username:value("username"),password:value("password")}:{accessKeyId:value("accessKeyId").trim(),secretAccessKey:value("secretAccessKey"),...(token?{sessionToken:token}:{})}
+  };
+ }
+ const probe=()=>perform(async()=>{
+  resetProbe();
+  try{strong.set((await bucket<{strong:boolean}>("probe",destination())).strong===true);}
+  catch(reason){if(String(reason).includes("weak"))strong.set(false);else throw Error("storage_probe");}
+ },false);
+ const previewStorage=()=>perform(async()=>{
+  const result=await bucket<Preview>("preview",{...destination(),password:password()});
+  if(!result.digest)throw Error("bucket_integrity");
+  bucketPreview.set(result);
+ },false);
+ function storageForm(action:"host"|"join"|"toBucket"){
+  const ready=()=>strong()===true&&configured();
+  return <>
+   <Segments syncMobile={mobile} options={[s("storageS3"),"WebDAV"]} selected={dav()?1:0} disabled={busy()} change={index=>{if(!!index!==dav()){const resume=continuing();forget();continuing.set(resume);dav.set(!!index);}}}/>
+   {entry("endpoint",s("storageEndpoint"))}
+   {!!endpoint()&&!secure()&&caution(s("storageSecure"))}
+   {!dav()&&<>{entry("bucket",s("storageBucket"))}{entry("region",s("storageRegion"))}</>}
+   {entry("prefix",s("storagePrefix"))}
+   {dav()?<>{entry("username",s("storageUser"))}{entry("password",s("storageSecret"),true)}</>:<>{entry("accessKeyId","Access key ID")}{entry("secretAccessKey","Secret access key",true)}</>}
+   <Button variant="text" height={44} label={s("storageAdvanced")} selected={options()} disabled={busy()} press={()=>options.set(!options())}/>
+   {options()&&<>
+    {!dav()&&<>
+     {entry("sessionToken",s("storageSessionToken"),true)}
+     <Row first inset title={s("storageVirtualHosted")}><SettingSwitch touch title={s("storageVirtualHosted")} checked={virtual()} disabled={busy()} change={value=>{virtual.set(value);resetProbe();}}/></Row>
+    </>}
+    {entry("certificateSha256",s("storagePin"))}
+   </>}
+   <Button height={44} label={s("storageProbe")} disabled={busy()||!configured()} press={probe}/>
+   {strong()===false&&caution(s("storageWeak"))}
+   {ready()&&<>
+    <Label text={s("storageStrong")} color={theme().accent}/>
+    {action==="host"?setPassword():secret()}
+    {action==="join"?bucketPreview()?<>
+     <Label bold text={bucketPreview()!.space}/>
+     <Label small text={s("storageReview",bucketPreview()!.revision,localTime(bucketPreview()!.updated,scope.locale()))}/>
+     {primary(zh()?"确认加入":"Confirm join",()=>change("join",{...destination(),password:password(),digest:bucketPreview()!.digest}))}
+    </>:primary(s("storagePreview"),previewStorage,()=>!password()):primary(s(action==="host"?"storageHost":"transferConfirm"),()=>change(action,{...destination(),password:password()}),()=>action==="host"?invalid():!password())}
+   </>}
+  </>;
+ }
+ const addressField=()=>field(s("optionalHubAddress"),address,remote.set);
+ const joining=()=>state().mode==="hub";
+ const hubForm=()=> <>
    {preview()?<>
     <Label bold text={preview()!.name}/>
     <Label text={(zh()?"中枢 · ":"Hub · ")+summary(preview()!.summary)}/>
@@ -267,206 +395,143 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
      {!emptyHub()&&<Button height={44} label={zh()?"以中枢替换本机":"Replace local with hub"} disabled={busy()} press={()=>replace(false)}/>}
     </>}
     <Button height={44} label={zh()?"取消":"Cancel"} disabled={busy()} press={()=>{preview.set(null);error.set("");}}/>
-   </>:current.value().changed?<>
-    <Label danger text={zh()?"中枢已换为其他数据空间。同步已暂停，本机原有数据已完整保留。":"The hub now hosts another space. Sync is paused. All local data is preserved."}/>
-    <Button height={44} variant="primary" label={zh()?"查看新中枢并选择处理":"Review the new hub"} disabled={busy()} press={()=>save("preview")}/>
-    <Button height={44} label={zh()?"断开同步，仅保留本地":"Disconnect and keep local data"} disabled={busy()} press={()=>save("detach")}/>
-   </>:current.value().role==="receiver"?<Label text={zh()?"正在等待另一台设备托管数据空间":"Waiting for a space from another device"}/>:<>
-   {canHost()&&!clientMode()&&current.value().configured&&<Field label={zh()?"当前同步密码":"Current sync password"} autoCorrect={false} secret value={previous()} set={previous.set} limit={512}/>}
-   <Field label={current.value().configured?(zh()?"修改同步密码":"Change sync password"):(zh()?"设置同步密码（至少 8 位）":"Sync password (8 or more characters)")} autoCorrect={false} secret value={password()} set={password.set} limit={512}/>
-   {canHost()&&<Field label={zh()?"对外访问地址（可选）":"Public address (optional)"} autoCorrect={false} value={remote()??current.value().remoteAddress} set={remote.set} limit={512}/>}
-   {!current.value().role&&<Button height={44} variant="primary" label={current.value().blank?(zh()?"开启同步并加入已有空间":"Enable sync and join"):(zh()?"选择已有中枢":"Use existing hub")} disabled={busy()||current.disabled()||!password()} press={()=>save("preview")}/>}
-   {scope.seed.browser&&current.value().blank&&!current.value().role&&<Button height={44} label={zh()?"接收其他设备的数据空间":"Receive a space from another device"} disabled={busy()||password().length<8} press={()=>save("receiveHosting")}/>}
-   {(canHost()||clientMode())&&<Button height={44} variant={!current.value().role?"text":"primary"} disabled={busy()||current.disabled()||(!current.value().configured||!!password()||scope.seed.android)&&password().length<8} press={()=>save()} label={canHost()&&!clientMode()&&!current.value().active?(zh()?"设为中枢":"Set as hub"):(zh()?"保存同步设置":"Save sync settings")}/>}
+   </>:changed()?<>
+    {caution(zh()?"中枢已换为其他数据空间。同步已暂停，本机原有数据已完整保留。":"The hub hosts a different space. Local data is safe.")}
+    {primary(zh()?"查看新中枢并选择处理":"Review the new hub",()=>save("preview"))}
+    {link(s("onlyLocal"),local)}
+   </>:hub()?.role==="receiver"?<Label text={zh()?"正在等待另一台设备托管数据空间":"Waiting for a space from another device"}/>:joining()?<>
+    {secret()}
+    {primary(s(state().empty?"hubJoin":"hubSelect"),()=>save("preview"),()=>!password())}
+   </>:!state().canHost||scope.seed.android?<Label text={zh()?"请先在电脑或 NAS 上设为数据中枢。":"Set up a data hub on a computer or NAS first."}/>:<>
+    {setPassword()}
+    {addressField()}
+    {primary(s("hubCreate"),()=>save("host"),invalid)}
+    {scope.seed.browser&&state().empty&&<Button height={44} label={zh()?"接收其他设备的数据空间":"Receive a space from another device"} disabled={busy()||invalid()} press={()=>save("receiveHosting")}/>}
    </>}
-   {!!error()&&<Label text={error()} danger/>}
-  </View>}
-  {current.feedback()}
+ </>;
+ const setup=()=> <Group title={s("modeLabel")}>
+  <View style={{padding:16,gap:10}}>
+   <Segments syncMobile={mobile} options={[s("useLocal"),s("useHub"),s("useBucket")]} selected={modes.indexOf(mode())} disabled={busy()} change={index=>{if(modes[index]!==mode()){forget();mode.set(modes[index]);}}}/>
+   {state().offline&&caution(s("offlineSource"))}
+   {mode()==="none"?<Label small text={s("modeLocalOnly")}/>:state().mode!=="none"&&mode()!==state().mode?
+    <Label text={s(state().mode==="hub"?"transferSource":"transferTarget")}/>:mode()==="hub"?hubForm():storageForm(state().mode==="bucket"?"join":"host")}
+  </View>
  </Group>;
-}
-function SyncMode(props:{scope:SettingsScope;eligible:boolean}){
- const scope=props.scope;
- const t=message(scope),zh=()=>scope.locale()==="zh",call=client(scope);
- const read=()=>call<Relay>("relay.read");
- const relay=guarded<Relay>(scope,"relay",read,{paused:false,administrator:false,acceleration:false});
- const hub=guarded<Hub>(scope,"hub",()=>call("connection.read"),{role:"local",paused:false});
- const changed=signal(false),revoked=signal(false),selected=signal(""),mode=()=>relay.value().mode||"none",target=()=>selected()||mode();
- const fields=signal<Record<string,string>>({}),problem=signal(""),refs=new Map<string,ViewRef>(),advanced=signal(false),virtual=signal<boolean|null>(null);
- const location=()=>relay.value().location;
- const value=(key:string)=>fields()[key]??String(location()?.[key as keyof Location]??(key==="region"?"us-east-1":""));
- const dirty=()=>Object.keys(fields()).length>0||virtual()!==null;
- draft(scope,"sync",dirty);
- const clear=()=>{fields.set({});problem.set("");virtual.set(null);selected.set("");};
- const invalid=(key:string)=>{problem.set(key);refs.get(key)?.focus();};
- const field=(key:string,label:string,secret=false,limit=512)=><Row title={label}>
-  <Field stretch autoCorrect={false} secret={secret} limit={limit} label={label} value={value(key)} set={next=>{fields.set({...fields(),[key]:next});problem.set("");}} bind={node=>refs.set(key,node)}
-   error={problem()===key?(key==="endpoint"?(zh()?"请输入 HTTPS 地址":"Enter an HTTPS address"):t("sync.relayInvalidConfiguration")):""}/>
- </Row>;
- const request=(action:string,params:object={})=>{
-  const state=action.startsWith("relay.")?relay:hub;
-  return state.write(async()=>{
-   await call(action,params);
-   if(["relay.configure","relay.join","relay.initialize"].includes(action))clear();
+ const canSwitch=()=>inBucket()?state().canHost&&!scope.seed.android:state().source;
+ const conflictCount=()=>Math.max(state().conflicts,counters().conflicts??0,conflicts().length);
+ const pendingCount=()=>Math.max(state().dirty,counters().pendingSend??0);
+ function transfer(){
+  forget();transferring.set(true);
+  dialog(scope,"change-sync-method",s("changeMethod"),500,()=> <>
+   <Label bold text={s(inBucket()?"toHub":"toStorage")}/>
+   <Label text={s("transferCounts",pendingCount(),conflictCount())}/>
+   <Label small text={s("transferSteps")}/>
+   {pendingCount()||conflictCount()?caution(s("transferBlocked")):inBucket()?<>
+    {secret()}
+    {primary(s("transferConfirm"),()=>change("toHub",{password:password()}),()=>!password())}
+   </>:storageForm("toBucket")}
+   {busy()&&<Label text={s("syncWorking")}/>}
+   {!!error()&&caution(error())}
+  </>,()=>{
+   if(busy()&&transferring())return false;
+   transferring.set(false);forget();return true;
   });
- };
- async function members(s3:boolean){
-  const list=async():Promise<Member[]>=>{
-   if(!s3)return call<Member[]>("devices.members");
-   const records=await call<{deviceId:string;revoked:boolean}[]>("relay.members");
-   return records.map(item=>({id:item.deviceId,displayName:item.deviceId,current:false,platform:"",status:item.revoked?"revoked":"approved"}));
-  };
-  const items=signal(await list());
-  const memberChange=async(row:Member,approve:boolean)=>{
-   await call(s3?"relay.revoke":approve?"devices.approve":"devices.revoke",{deviceId:row.id,...(approve?{generation:row.generation}:{})});
-   items.set(await list());
-  };
-  dialog(scope,"sync-members",(zh()?"同步成员":"Members"),560,()=> <>
-   {items().map(row=><Row inset title={row.displayName||row.id} detail={row.platform||row.status}>
-    {
-     !row.current&&(!s3||relay.value().administrator)&&<Button label={row.status==="revoked"?(zh()?"重新批准":"Approve"):t("sync.revokeMember")} disabled={s3&&row.status==="revoked"} press={()=>{
-      const approve=row.status==="revoked";
-      confirmAction(scope.locale(),(row.displayName||row.id)+" · "+(approve?(zh()?"允许此设备重新同步？":"Allow this device to sync again?"):(zh()?"撤销后，该设备将无法继续同步。":"This device will lose sync access.")),approve?(zh()?"重新批准":"Approve"):t("sync.revokeMember"),()=>memberChange(row,approve));
-     }}/>}
-   </Row>)}
-  </>);
  }
- function storage(){
-  const endpoint=value("endpoint").trim(),region=value("region").trim(),bucket=value("bucket").trim(),prefix=value("prefix").trim();
-  if(!secureAddress(endpoint))return invalid("endpoint");
-  if(!region)return invalid("region");
-  if(!bucket||bucket.length>63||/[\s/]/.test(bucket))return invalid("bucket");
-  if(!prefix)return invalid("prefix");
-  const accessKeyId=value("accessKeyId"),secretAccessKey=value("secretAccessKey"),sessionToken=value("sessionToken");
-  const previous=location();
-  const changed=!previous||previous.endpoint!==endpoint||previous.bucket!==bucket||previous.region!==region||previous.prefix!==prefix||previous.virtualHosted!==(virtual()??previous.virtualHosted)||!!(accessKeyId||secretAccessKey||sessionToken);
-  if(changed&&!accessKeyId)return invalid("accessKeyId");
-  if(changed&&!secretAccessKey)return invalid("secretAccessKey");
-  return {location:{endpoint,region,bucket,prefix,virtualHosted:virtual()??location()?.virtualHosted??false},credentials:changed?{accessKeyId,secretAccessKey,sessionToken}:undefined};
- }
- function relayChange(action:string){
-  const config=storage();if(!config)return;
-  if(action==="join"&&(!value("code")||!!value("password")===!!value("recovery")))return invalid(!value("code")?"code":"password");
-  return request("relay."+action,{...config,password:value("password"),code:value("code"),recovery:value("recovery"),mode:"s3"});
- }
- async function review(){
-  const config=target()==="s3"?storage():{};
-  if(!config)return;
-  const plan=await call<Plan>("relay.mode-preflight",{mode:target(),...config,password:value("password")});
-  if(!plan)throw Error("stale_plan");
-  const seal=signal(false),working=signal(false);
-  dialog(scope,"sync-review",t("sync.modePreflight"),520,()=> <>
-   {(["drafts","pending","unknown","conflicts"] as const).map(key=><Row inset title={t("sync.mode"+key[0].toUpperCase()+key.slice(1))}><Label text={String(plan[key])}/></Row>)}
-   {!!plan.pending&&<Toggle title={t("sync.modeSealPending")} checked={seal()} change={seal.set}/>}
-   <Button variant="primary" disabled={working()||!plan.planId||!!plan.occupied||!!plan.pending&&!seal()} label={zh()?"确认切换":"Apply switch"} press={async()=>{
-    working.set(true);
-    try{await call("relay.mode-apply",{planId:plan.planId,sealPending:seal()});clear();await Promise.all([relay.refresh(),hub.refresh()]);working.set(false);await closeDialog();}
-    finally{working.set(false);}
-   }}/>
-  </>,()=>!working());
- }
- const secret=async(action:string,label:string)=>{
-  const value=await call<string>("relay."+action);
-  dialog(scope,action,label,480,()=> <Label text={value}/>);
- };
-
- const modes=["none","hub","s3"];
- const mobile=scope.seed.mobile;
- return <Group title={t("sync.settingsTitle")} titleInset={mobile?4:undefined}>
-  <Row first title={t("sync.modeLabel")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Segments syncMobile={mobile} options={[t("sync.modeDisabled"),t("sync.dataHub"),t("sync.relayTitle")]} selected={modes.indexOf(target())} change={index=>selected.set(modes[index])}/></Row>
-  {target()==="none"&&<Row title={t("sync.syncStatus")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}><Pill flat={mobile} text={t("sync.modeLocalOnly")}/></Row>}
-  {target()==="hub"&&<>
-   {hub.value().role==="client"&&!revoked()&&!changed()&&<>
-    <Toggle title={zh()?"暂停同步":"Pause sync"} checked={hub.value().paused} disabled={hub.disabled()} change={paused=>request("connection.pause",{paused})}/>
-    <View style={{paddingBottom:16}}><Button label={t("settings.syncNow")} disabled={!props.eligible||hub.disabled()||hub.value().paused} press={()=>request("connection.check")}/></View>
-   </>}
-   {hub.value().role==="hub"&&<Button label={zh()?"同步成员":"Members"} press={()=>members(false)}/>}
-   <Hosting scope={scope} eligible={props.eligible} onChanged={changed.set} onDetached={()=>{selected.set("none");void hub.refresh();void relay.refresh();}} onRevoked={()=>revoked.set(true)} onResumed={()=>{revoked.set(false);void hub.refresh();}}/>
-   {hub.feedback()}
+ const unlock=()=> <>
+  {secret("newLocalPassword")}
+  {primary(s("resumeMethod"),()=>change("unlock",{password:password()}),()=>!password())}
+ </>;
+ const moved=()=> <>
+  {caution(s("movedMethod"))}
+  <Label text={s(state().mode==="hub"?"useHub":"useBucket")}/>
+  {!continuing()?primary(s("resumeMethod"),()=>continuing.set(true)):state().mode==="bucket"?storageForm("join"):<>
+   {secret()}
+   {primary(s("resumeMethod"),()=>change("continueHub",{password:password()}),()=>!password())}
   </>}
-  {target()==="s3"&&<>
-   {field("endpoint",t("sync.relayEndpoint"))}{field("region",t("sync.relayRegion"),false,64)}{field("bucket",t("sync.relayBucket"),false,63)}{field("prefix",t("sync.relayPrefix"),false,768)}
-   {field("accessKeyId","Access Key ID",false,128)}{field("secretAccessKey","Secret Access Key",true,256)}
-   <Button variant="text" label={t("sync.relayAdvanced")} trailingIcon={advanced()?"reeflat-chevron-up":"reeflat-chevron-down"} press={()=>advanced.set(!advanced())}/>
-   {advanced()&&<>
-    {field("sessionToken",t("sync.relaySessionToken"),true,8192)}
-    <Toggle title={t("sync.relayVirtualHosted")} checked={virtual()??!!location()?.virtualHosted} change={virtual.set}/>
-   </>}
-   <Row><Button label={t("sync.relayTest")} disabled={relay.disabled()} press={()=>relayChange("test")}/>
-   <Button label={zh()?"保存配置":"Save configuration"} disabled={relay.disabled()} press={()=>relayChange("configure")}/></Row>
-   {relay.value().phase!=="ready"&&<>
-    {field("password",t("sync.relayPassword"),true,1024)}
-    {field("recovery",t("sync.relayRecoveryKey"),true,128)}
-    {field("code",t("sync.relayInvitation"),true,8192)}
-    <Row><Button label={t("sync.relayDeviceCode")} press={()=>secret("device-code",t("sync.relayDeviceCode"))}/>
-     {relay.value().phase!=="ready"&&<Button label={zh()?"初始化":"Initialize"} disabled={!props.eligible||relay.disabled()} press={()=>relayChange("initialize")}/>}
-     <Button label={t("sync.relayJoin")} disabled={!props.eligible||relay.disabled()} press={()=>relayChange("join")}/>
-    </Row>
-   </>}
-   {relay.value().phase==="ready"&&<>
-    <Toggle title={zh()?"暂停同步":"Pause sync"} checked={relay.value().paused} change={paused=>request("relay.pause",{paused})}/>
-    <Row><Button label={t("settings.syncNow")} disabled={!props.eligible||relay.value().paused} press={()=>request("relay.check")}/>
-     <Button label={zh()?"同步成员":"Members"} press={()=>members(true)}/>
-     {relay.value().administrator&&<Button label={t("sync.relayShowRecovery")} press={()=>secret("recovery",t("sync.relayRecoveryKey"))}/>}
-    </Row>
-    {relay.value().administrator&&<>
-     {field("code",t("sync.relayDeviceCode"),true,8192)}
-     <Button label={zh()?"批准设备":"Approve device"} disabled={!value("code")||relay.disabled()} press={()=>relay.write(async()=>{
-      const invitation=await call<string>("relay.approve",{code:value("code")});
-      fields.set({...fields(),code:""});
-      dialog(scope,"invitation",t("sync.relayInvitation"),480,()=> <Label text={invitation}/>);
-     })}/>
-    </>}
-   </>}
+  {link(s("onlyLocal"),local)}
+ </>;
+ const needsVerification=()=>state().offline||state().weak||!state().active;
+ const statusLabel=()=>s(state().paused?"methodPaused":needsVerification()?"verifyAgain":pendingCount()?"syncWorking":inBucket()?"syncDone":"syncConnected");
+ const active=()=> <>
+  <View class="flex-row items-center flex-wrap" style={{gap:10}}>
+   <Pill warning={state().paused||needsVerification()} accent text={statusLabel()}/>
+   <Label text={inBucket()?storageName()+" · "+s("useBucket"):s("useHub")}/>
+   <View class="flex-1"/>
+   {!state().paused&&<Button height={44} label={s("checkNow")} disabled={busy()} press={()=>change("check")}/>}
+  </View>
+  <Row title={s("syncOn")} inset first><SettingSwitch touch title={s("syncOn")} checked={!state().paused} disabled={busy()} change={enabled=>change(enabled?"resume":"pause")}/></Row>
+  {state().weak&&caution(s("storageWeak"))}
+  {state().offline&&<>
+   {caution(s("offlineSource"))}
+   {!created()&&link(s("newCopy"),copy)}
   </>}
-  {target()!=="none"&&<Toggle title={t("sync.lanAcceleration")} checked={relay.value().acceleration} disabled={relay.disabled()} change={enabled=>request("relay.acceleration",{enabled})}/>}
-  {target()!==mode()&&target()==="none"&&<Row><Button variant="primary" label={t("sync.modePreflight")} disabled={relay.disabled()||!props.eligible&&target()!=="none"} press={()=>review()}/></Row>}
-  {relay.feedback()}
+  {!state().paused&&<>
+   {inBucket()||hubSource()?rotating()?<>
+    {setPassword()}
+    {primary(s("updatePassword"),()=>change("rotate",{password:previous(),nextPassword:password()}),invalid)}
+    {link(t("workbench.cancel"),forget)}
+   </>:link(s("updatePassword"),()=>rotating.set(true)):needsVerification()&&unlock()}
+   {!rotating()&&(canSwitch()?<Button height={44} disabled={busy()||state().weak||state().offline} label={s("changeMethod")} press={transfer}/>:<Label small text={s(inBucket()?"transferTarget":"transferSource")}/>)}
+  </>}
+ </>;
+ const status=()=> <Group title={s("syncStatus")}>
+  <View style={{padding:16,gap:10}}>
+   {revoked()?<>
+    {caution(s("revokedNotice"))}
+    {inBucket()&&caution(s("revokeStorage"))}
+    {primary(zh()?"重新授权并恢复同步":"Reauthorize and resume sync",()=>inBucket()?change("resume"):save("resume"))}
+   </>:state().pending?<>
+    {caution(s("modeSwitchPending"))}
+    {state().canRetry&&<>{secret()}{primary(s("retry"),()=>change("retry",{password:password()}),()=>!password())}</>}
+    {state().canCancel&&link(s("transferCancel"),()=>change("cancel"))}
+   </>:state().moved?moved():changed()||hub()?.role==="receiver"?hubForm():state().unlock?<>{caution(s("passwordChanged"))}{unlock()}</>:active()}
+  </View>
  </Group>;
-}
-export function Synchronization(props:Page){
- const scope=props.scope;
- const t=message(scope),call=client(scope);
- const mobile=scope.seed.mobile;
- const overview=guarded<Record<string,number>>(scope,"status",async()=>{
-  const status=scope.seed.browser?(await call<{progress:Record<string,number>}>("hosting.read")).progress:await call<Record<string,number>>("status.read");
-  if(status.protocol!==2||metrics.some(key=>!Number.isSafeInteger(status[key])||status[key]<0))throw Error("invalid_sync_status");
-  return status;
- },{});
- const metricWidth=signal(0),inset=()=>scope.seed.mobile?16:20;
- const metricSize=()=>{
-  const available=Math.max(1,metricWidth()-2*inset());
-  const columns=Math.min(metrics.length,Math.max(1,Math.floor((available+12)/124)));
-  return (available-12*(columns-1))/columns;
- };
- const account=guarded<AccountState>(scope,"sync-account",()=>invoke("platform.account.status",{context:scope.current().context}),{signedIn:false,supported:false,entitlements:[]});
- let wasActive=scope.active()==="sync";
- effect(()=>{
-  const active=scope.active()==="sync";
-  if(active&&!wasActive)untracked(()=>{void account.refresh();void overview.refresh();});
-  wasActive=active;
- });
- const conflicts=guarded<{items:Conflict[]}>(scope,"conflicts",()=>scope.seed.browser&&!mobile?Promise.resolve({items:[]}):call("conflicts.list"),{items:[]});
+ const details=()=> <>
+  <Button height={44} variant="text" selected={advanced()} label={s("methodReview")} press={()=>advanced.set(!advanced())}/>
+  {advanced()&&<Group title={s("protocolSummary",counters().protocol??"—",state().term,state().generation)}>
+   <View class="flex-row flex-wrap" onLayout={event=>metricWidth.set(event.bounds.size.width)} style={{columnGap:12,rowGap:14,padding:inset()}}>
+    {metrics.map(key=><View style={{width:metricSize(),gap:4}}><Label small text={s(key)}/><Label bold text={String(counters()[key]??"—")}/></View>)}
+   </View>
+   {!inBucket()&&!scope.seed.android&&!state().moved&&!revoked()&&!changed()&&<View style={{padding:16,gap:10}}>
+    {addressField()}
+    <Button height={44} label={zh()?"保存地址":"Save address"} disabled={busy()||address()===(hub()?.remoteAddress??"")} press={()=>save("address")}/>
+   </View>}
+   {!inBucket()&&!state().pending&&<Button height={44} variant="text" label={s("maintenance")} disabled={busy()} press={()=>maintenance(scope)}/>}
+   {!inBucket()&&!hubSource()&&!state().pending&&!revoked()&&!state().moved&&!changed()&&link(s("onlyLocal"),local)}
+  </Group>}
+ </>;
+ const reviewConflicts=()=> <Group title={s("syncConflicts")}>
+  {scope.seed.browser&&!mobile?<Row first title={zh()?"请在桌面或手机应用中查看并处理冲突。":"Review and resolve conflicts in the desktop or mobile app."}/>:conflicts().map(item=><Row first title={item.name} stack={mobile}>
+   {item.versions.filter(version=>!version.local).map(version=><Button height={44} variant="text" label={s("reviewVersions")} press={()=>compare(scope,item,version,refresh)}/>)}
+  </Row>)}
+ </Group>;
  return <View style={{gap:mobile?20:16}}>
-  <Group title={t("sync.overview")} titleInset={mobile?4:undefined}>
-   <Row first bold title={overview.phase()==="failed"?t("sync.statusUnavailable"):overview.disabled()?t("sync.loading"):(scope.locale()==="zh"?"同步状态":"Sync status")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}>
-    {overview.phase()==="failed"&&<Button variant="text" label={t("sync.retry")} press={overview.refresh}/>}
-    <Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("sync.maintenance")} press={()=>maintenance(scope)}/>
-   </Row>
-   {!overview.disabled()&&<View class="flex-row flex-wrap" onLayout={event=>metricWidth.set(event.bounds.size.width)} style={{columnGap:12,rowGap:14,paddingHorizontal:inset(),paddingTop:mobile?0:12,paddingBottom:19}}>
-   {metrics.map(key=><View style={{width:metricSize(),gap:4}}>
-    <Label small text={t("sync."+key)}/><Label bold text={String(overview.value()[key]??"…")}/>
-   </View>)}</View>}
-  </Group>
-  <Group title={t("sync.reeflatAccount")} titleInset={mobile?4:undefined}>
-   <Row first title={t(account.value().signedIn?"account.signedIn":"account.signedOut")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("account.accountLink")} trailingIcon={mobile?undefined:"reeflat-chevron-right"} press={()=>scope.select("account")}/></Row>{account.feedback()}
-  </Group>
-  {scope.seed.browser?<Hosting scope={scope} eligible={account.value().signedIn&&account.value().entitlements.includes("selfHostedMultiDevice")}/>:<SyncMode scope={scope} eligible={account.value().signedIn&&account.value().entitlements.includes("selfHostedMultiDevice")}/>}
-  <Group title={t("sync.syncConflicts")} titleInset={mobile?4:undefined}>
-   {scope.seed.browser&&!mobile
-    ? !overview.disabled()&&<Row first title={overview.value().conflicts>0?(scope.locale()==="zh"?"请在桌面或手机应用中查看并处理冲突。":"Review and resolve conflicts in the desktop or mobile app."):t("sync.noConflicts")}/>
-    : !conflicts.disabled()&&!conflicts.value().items.length&&<Row first title={t("sync.noConflicts")} minHeight={mobile?52:undefined} horizontalPadding={mobile?16:undefined}/>}
-   {conflicts.value().items.map(item=><Row first title={item.name}>{item.versions.filter(version=>!version.local).map(version=><Button variant="text" label={scope.locale()==="zh"?"查看版本":"Review versions"} press={()=>compare(scope,item,version,conflicts.refresh)}/>)}</Row>)}
-   {conflicts.feedback()}
-  </Group>
+  {!!created()&&<Group title={zh()?"已新建独立空间":"Separate space created"}>
+   <View style={{padding:16,gap:10}}>
+    <Label text={zh()?"请从此目录打开新空间。原空间与新空间独立保存。":"Open the new space from this folder. Both spaces remain separate."}/>
+    <Label small text={created()!.targetDir}/>
+    <View class="flex-row items-center flex-wrap" style={{gap:12}}>
+     {link(zh()?"复制目录":"Copy folder",()=>copyText(scope.locale(),created()!.targetDir))}
+     {link(zh()?"复制空间标识":"Copy space ID",()=>copyText(scope.locale(),created()!.spaceId))}
+    </View>
+   </View>
+  </Group>}
+  {restart()?<Group title={s("openAgain")}>{primary(s("reopen"),reopen)}</Group>:!account()?!error()&&<Label text={s("loading")}/>:!eligible()?
+   <Group title={s("syncGuide")}><View style={{padding:16,gap:12}}>
+    <Label text={s(signed()?"hubAccessRequired":"syncGuideDetail")}/>
+    {primary(s(signed()?"guideAccount":"guideLogin"),()=>scope.select("account"))}
+   </View></Group>:!connection()?!error()&&<Label text={s("loading")}/>:mounted()?<>
+    {conflictCount()>0&&reviewConflicts()}
+    {status()}
+    {busy()&&!transferring()&&<Label text={s("syncWorking")}/>}
+    {!!error()&&!transferring()&&caution(error())}
+    <SyncDevices scope={scope} useHub={!inBucket()&&!state().moved&&!revoked()} refreshStatus={refresh}/>
+    {details()}
+   </>:setup()}
+  {!transferring()&&(!!error()||connection()?.pending&&!connection()?.canRetry)&&<>
+   {!!error()&&(!connection()||!mounted())&&caution(error())}
+   {link(s("refresh"),async()=>{error.set("");await refresh();})}
+  </>}
  </View>;
 }

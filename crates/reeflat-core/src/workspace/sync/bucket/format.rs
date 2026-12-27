@@ -8,14 +8,24 @@ pub(super) struct Header {
     kdf: u8,
     pub(super) slot: String,
     directory: String,
+    #[serde(default = "first", skip_serializing_if = "initial")]
+    pub(super) generation: u64,
 }
-#[derive(Serialize, Deserialize)]
+fn first() -> u64 {
+    1
+}
+fn initial(v: &u64) -> bool {
+    *v == 1
+}
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Directory {
     account: String,
     space: String,
     epoch: String,
     anchor: String,
+    #[serde(default)]
+    incarnation: String,
     generation: u64,
     current: String,
     history: BTreeMap<u64, String>,
@@ -63,8 +73,14 @@ impl Header {
         let raw = Zeroizing::new(wrap.open(&scope, &packet)?);
         let dir: Directory = serde_json::from_slice(&raw)?;
         require(
-            dir.generation == 1
-                && dir.history.is_empty()
+            dir.generation == self.generation
+                && (1..=128).contains(&dir.generation)
+                && dir.history.len() as u64 + 1 == dir.generation
+                && (1..dir.generation).all(|n| {
+                    dir.history
+                        .get(&n)
+                        .is_some_and(|v| SyncKey::import(v).is_ok())
+                })
                 && is_id(&dir.epoch)
                 && is_id(&dir.space)
                 && hash_valid(&dir.anchor),
@@ -86,6 +102,7 @@ impl Keyring {
         mode: &Barrier,
     ) -> Result<Self> {
         let mut header = Header {
+            generation: 1,
             format: 1,
             kdf: 1,
             slot: opaque()?,
@@ -97,6 +114,7 @@ impl Keyring {
             space: space.into(),
             epoch: mode.generation.clone(),
             anchor: mode.baseline.clone(),
+            incarnation: mode.generation.clone(),
             generation: 1,
             current: B64.encode(&seed[..]),
             history: BTreeMap::new(),
@@ -107,16 +125,86 @@ impl Keyring {
             B64.encode(SyncKey::derive(password, None)?.seal(&header.scope()?, &clear)?);
         Ok(Self { header, dir, key })
     }
+    pub(super) fn incarnation(&self) -> &str {
+        if self.dir.incarnation.is_empty() {
+            self.epoch()
+        } else {
+            &self.dir.incarnation
+        }
+    }
+    pub(super) fn wrap(&mut self, password: &str) -> Result<()> {
+        self.header.generation = self.dir.generation;
+        self.header.directory = B64.encode(
+            SyncKey::derive(password, None)?
+                .seal(&self.header.scope()?, &self.unlock_material()?)?,
+        );
+        let check = self.header.open(password)?;
+        require(
+            check.dir.current == self.dir.current && check.dir.history == self.dir.history,
+            INTEGRITY,
+        )
+    }
+    pub(super) fn bind_cut(&mut self, password: &str, epoch: &str, mode: &Barrier) -> Result<()> {
+        self.dir.epoch = epoch.to_owned();
+        self.dir.anchor = mode.baseline.clone();
+        self.dir.incarnation = mode.generation.clone();
+        self.wrap(password)
+    }
+    pub(super) fn rotate(&self, password: &str, next: &str) -> Result<Self> {
+        require(password != next && self.header.generation < 128, INVALID)?;
+        let mut unlocked = self.header.open(password)?;
+        require(unlocked.dir.current == self.dir.current, DENY)?;
+        let seed = Zeroizing::new(random::<48>()?);
+        let prior = std::mem::replace(&mut unlocked.dir.current, B64.encode(&seed[..]));
+        unlocked.dir.history.insert(unlocked.dir.generation, prior);
+        unlocked.dir.generation += 1;
+        unlocked.key = SyncKey::import(&unlocked.dir.current)?;
+        unlocked.wrap(next)?;
+        Ok(unlocked)
+    }
+    pub(super) fn ancestor(&self, header: &Header) -> Result<Self> {
+        require(
+            self.header.slot == header.slot
+                && (self.header == *header || header.generation < self.header.generation),
+            STALE,
+        )?;
+        let mut dir = self.dir.clone();
+        if header.generation < dir.generation {
+            dir.generation = header.generation;
+            dir.current.zeroize();
+            dir.current = dir.history.remove(&dir.generation).ok_or(STALE)?;
+        }
+        let key = SyncKey::import(&dir.current)?;
+        Ok(Self {
+            header: header.clone(),
+            dir,
+            key,
+        })
+    }
+    pub(super) fn includes(&self, old: &Self) -> bool {
+        self.dir.history.get(&old.dir.generation) == Some(&old.dir.current)
+            && old
+                .dir
+                .history
+                .iter()
+                .all(|(n, v)| self.dir.history.get(n) == Some(v))
+    }
+    pub(super) fn notice_key(&self) -> Result<SyncKey> {
+        SyncKey::import(self.dir.history.get(&1).unwrap_or(&self.dir.current))
+    }
     pub(super) fn space(&self) -> &str {
         &self.dir.space
     }
     pub(super) fn epoch(&self) -> &str {
         &self.dir.epoch
     }
+    pub(super) fn baseline(&self) -> &str {
+        &self.dir.anchor
+    }
     pub(super) fn matches(&self, account: &str, mode: &Barrier) -> Result<()> {
         require(
             self.dir.account == account
-                && self.dir.epoch == mode.generation
+                && self.incarnation() == mode.generation
                 && self.dir.anchor == mode.baseline,
             STALE,
         )

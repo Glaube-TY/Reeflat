@@ -1,7 +1,7 @@
 import {Text,View,signal,cleanup,effect,type ViewRef} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
-import {Group,localTime,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
+import {Group,Warning,localTime,Label,Row,copyText,Field,message,native,closeDialog,draft,type Page} from "./SettingsControls";
 import {invoke,type Locale} from "./workbench";
 
 export interface AccountState {signedIn:boolean;supported:boolean;portal?:string;redemptionAvailable?:boolean;entitlements:string[];account?:{accountId:string;emailLabel:string;membershipState?:string;expiresAt?:string}}
@@ -27,13 +27,9 @@ export function currentSessionDetail(sessions:AccountSession[],installations:Pic
  const installation=installations.find(device=>device.installationId===current.installationId);
  return [installation?.label||installation?.platform||signedIn,localTime(current.lastActiveAt,locale)].join(" · ");
 }
-export function Account(props:Page){
- const scope=props.scope;
- const t=message(scope),zh=()=>scope.locale()==="zh",context=scope.current().context;
- const account=signal<AccountState|null>(null),methods=signal<Methods|null>(null),devices=signal<Devices|null>(null),history=signal<History|null>(null),limit=signal<Challenge|null>(null);
- const email=signal(""),phone=signal(""),password=signal(""),otp=signal(""),name=signal(""),saved=signal(""),redemption=signal(""),notice=signal("");
- const mode=signal<Mode>("email"),busy=signal(false),error=signal(""),invalid=signal(""),retry=signal(0),redeemWait=signal(0),scan=signal<Scan|null>(null);
- type HubTargets={generation:string;pending:boolean;offline:boolean;candidates:{id:string;name:string}[]};
+type HubTargets={generation:string;pending:boolean;offline:boolean;candidates:{id:string;name:string}[]};
+function hubSwitch(scope:Page["scope"],isAlive:()=>boolean,refresh:()=>Promise<void>,perform:(task:()=>Promise<unknown>)=>Promise<void>){
+ const zh=()=>scope.locale()==="zh",context=scope.current().context;
  const hubs=signal<HubTargets|null>(null);
  const hubAction=<T,>(action:string,fields:object={})=>invoke<T>("platform.sync.hosting.activate",{context,action,...fields});
  async function switchHub(device:Device){
@@ -45,9 +41,9 @@ export function Account(props:Page){
    try{await hubAction("switch",{target,generation:selection.generation,offline:selection.offline});}
    catch(reason){failure=reason;}
    hubs.set({...selection,pending:true});
-   for(let attempt=0;active&&attempt<60;attempt++){
+   for(let attempt=0;isAlive()&&attempt<60;attempt++){
     await new Promise(resolve=>setTimeout(resolve,2000));
-    if(!active)return;
+    if(!isAlive())return;
     const changed=await hubAction<{pending:boolean;selected:boolean;current:boolean;generation:string}>("targets",{target}).catch(()=>null);
     if(!changed)continue;
     if(changed.pending&&changed.selected)continue;
@@ -55,11 +51,66 @@ export function Account(props:Page){
     if(!changed.pending&&changed.current&&changed.generation!==selection.generation)return;
     throw failure??Error("hub_selection_changed");
    }
-   if(active){await refresh();throw Error("hub_selection_changed");}
+   if(isAlive()){await refresh();throw Error("hub_selection_changed");}
   };
   if(selection.offline)confirmAction(scope.locale(),zh()?"旧中枢当前离线，直接切换可能丢失其未同步的修改":"The old hub is offline. Switching now may lose unsynced changes.",zh()?"确认切换":"Switch now",()=>perform(apply));
   else await apply();
  }
+ return {hubs,switchHub,hubAction};
+}
+function DeviceNotice(p:{scope:Page["scope"];text:string;busy:boolean;refresh:()=>unknown}){
+ return <View style={{padding:16,gap:10}}><Warning text={p.text}/><Button height={44} disabled={p.busy} label={p.scope.locale()==="zh"?"刷新设备列表":"Refresh devices"} press={p.refresh}/></View>;
+}
+export function SyncDevices(props:Page&{useHub:boolean;refreshStatus:()=>Promise<void>}){
+ const scope=props.scope,zh=()=>scope.locale()==="zh",context=scope.current().context,t=message(scope);
+ const installations=signal<Device[]>([]),busy=signal(false),notice=signal("");
+ let active=true;
+ const {hubs,hubAction,switchHub}=hubSwitch(scope,()=>active,refresh,perform);
+ async function list(){
+  const devices=await invoke<Devices>("platform.account.devices.read",{context});
+  if(!active)return;
+  installations.set(devices.installations);
+  hubs.set(props.useHub&&devices.installations.some(item=>item.currentHub)?await hubAction<HubTargets>("targets").catch(()=>null):null);
+ }
+ async function refresh(){await Promise.all([list(),props.refreshStatus()]);}
+ async function perform(task:()=>Promise<unknown>){
+  if(busy()||!active)return;
+  busy.set(true);notice.set("");scope.writing.add("sync-devices");
+  try{await task();}
+  catch(reason){
+   const code=String(reason);
+   notice.set(code.includes("peer_unreachable")?(zh()?"两台设备无法互访，请检查局域网连接":"Check the local network between the devices."):code.includes("current_hub_online")?(zh()?"请先切换中枢后再移除":"Switch hubs before removing this device."):t("account.historyUnavailable"));
+  }finally{busy.set(false);scope.writing.delete("sync-devices");}
+ }
+ function remove(device:Device){
+  const warning=device.currentHub?(zh()?"此中枢已离线，移除后需要重新选择中枢。":"This hub is offline. Select a new hub after removal."):t("account.releaseSeatConfirm");
+  confirmAction(scope.locale(),(device.label||device.platform)+" · "+warning,zh()?"移除":"Remove",()=>perform(async()=>{
+   await invoke("platform.account.installation.release",{context,installationId:device.installationId,...(device.currentHub?{confirmHub:"offline"}:{})});
+   await refresh();
+  }));
+ }
+ cleanup(()=>{active=false;});
+ void list().catch(()=>notice.set(t("account.historyUnavailable")));
+ return <Group title={zh()?"我的同步设备":"My sync devices"}>
+  {!!notice()&&<DeviceNotice scope={scope} text={notice()} busy={busy()} refresh={()=>perform(refresh)}/>}
+  {hubs()?.pending&&<Row first title={zh()?"正在核对数据并切换中枢…":"Verifying the new hub…"}/>}
+  {installations().map((device,index)=><Row first={!index} title={device.label||device.platform} badge={device.currentHub?(zh()?"当前中枢":"Current hub"):undefined} detail={[device.platform,device.online===undefined?"":device.online?(zh()?"在线":"Online"):(zh()?"离线":"Offline"),device.current?(zh()?"本机":"This device"):""].filter(Boolean).join(" · ")}>
+   <View class="flex-row items-center flex-wrap" style={{gap:6}}>
+    {props.useHub&&hubs()?.candidates.some(row=>row.id===device.installationId)&&<Button height={44} disabled={busy()||!!hubs()?.pending} label={zh()?"切为中枢":"Use as hub"} press={()=>perform(()=>switchHub(device))}/>}
+    {!device.current&&<Button height={44} variant="text" disabled={busy()||!!hubs()?.pending||!!device.currentHub&&!!device.online} label={zh()?"移除":"Remove"} press={()=>remove(device)}/>}
+   </View>
+  </Row>)}
+  <Row first={!installations().length}><Button height={44} variant="text" label={zh()?"前往个人账号":"Personal account"} press={()=>scope.select("account")}/></Row>
+ </Group>;
+}
+export function Account(props:Page){
+ const scope=props.scope;
+ const t=message(scope),zh=()=>scope.locale()==="zh",context=scope.current().context;
+ const account=signal<AccountState|null>(null),methods=signal<Methods|null>(null),devices=signal<Devices|null>(null),history=signal<History|null>(null),limit=signal<Challenge|null>(null);
+ const email=signal(""),phone=signal(""),password=signal(""),otp=signal(""),name=signal(""),saved=signal(""),redemption=signal(""),notice=signal("");
+ const mode=signal<Mode>("email"),busy=signal(false),error=signal(""),invalid=signal(""),retry=signal(0),redeemWait=signal(0),scan=signal<Scan|null>(null);
+ const deviceNotice=signal("");
+ const {hubs,switchHub,hubAction}=hubSwitch(scope,()=>active,refresh,perform);
  const inputs=new Map<string,ViewRef>();
  const editName=signal(false);
  const signed=()=>!!account()?.signedIn;
@@ -82,7 +133,7 @@ export function Account(props:Page){
   await Promise.all([
    call<{displayName:string}>("profile.read").then(profile=>{if(name()===saved())name.set(profile.displayName);saved.set(profile.displayName);}),
    call<Devices>("devices.read").then(async list=>{
-    devices.set(list);
+    devices.set(list);deviceNotice.set("");
     hubs.set(list.installations.some(item=>item.currentHub)?await hubAction<HubTargets>("targets").catch(()=>null):null);
    }),
    call<History>("grants.read").then(history.set)
@@ -101,6 +152,7 @@ export function Account(props:Page){
   try{await task();}
   catch(reason){
    const code=reason instanceof Error?reason.message:"unknown";
+   if(code.includes("hub_selection_changed")){deviceNotice.set(zh()?"中枢状态已变化，请刷新设备列表":"Hub changed. Refresh the device list.");return;}
    if(code.includes("limit")&&!signed())limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));
    error.set(code.includes("peer_unreachable")?(zh()?"两台设备无法互访，请检查局域网连接":"The two devices cannot reach each other. Check your local network."):code.includes("hub_selection_changed")?(zh()?"中枢状态已变化，请刷新设备列表":"Hub changed. Refresh the device list."):code.includes("current_hub_online")?onlineHub():code.includes("offline_hub_confirmation_required")?offlineHub():code.includes("limit")?(zh()?"设备席位已满，请先移除旧设备":"Device limit reached"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):code.includes("revoked")||code==="authentication_required"?(zh()?"登录已失效，请重新登录":"Please sign in again"):code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
   }finally{busy.set(false);scope.writing.delete("account");}
@@ -246,6 +298,7 @@ export function Account(props:Page){
     {history()?.grants.map(grant=><Row title={t(grant.entitlementKey==="official_cloud_hub"?"account.cloudHub":"account.benefit")} detail={[grant.status,grant.endsAt&&localTime(grant.endsAt,scope.locale())].filter(Boolean).join(" · ")}/>)}
    </Group>
    <Group title={t("account.devices")}>
+    {!!deviceNotice()&&<DeviceNotice scope={scope} text={deviceNotice()} busy={busy()} refresh={()=>perform(refresh)}/>}
     {(["installations","sessions","workspaceDevices"] as const).map((key,index)=><Row first={!index} title={t(["account.currentDevice","account.currentSession","account.workspace"][index])}><Label small text={(key==="sessions"?currentSessionDetail(devices()?.sessions??[],devices()?.installations??[],scope.locale(),t("account.signedIn")):devices()?.[key].find(device=>device.current)?.label||devices()?.[key].find(device=>device.current)?.platform)||t("account.unknown")}/></Row>)}
     {devices()&&<Row title={t("account.installationCount",devices()!.installations.length)}/>}
     {hubs()?.pending&&<Label text={zh()?"正在核对数据并切换中枢…":"Verifying the new hub…"}/>}

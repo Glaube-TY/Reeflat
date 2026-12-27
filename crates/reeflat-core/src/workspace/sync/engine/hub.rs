@@ -964,6 +964,18 @@ fn commit(
     }
     s.check_sync_write(&b.epoch)?;
     let seq=Sequence(db.query_row("UPDATE sync_cursor SET latest_seq=latest_seq+1 WHERE space_id=? AND epoch=? RETURNING latest_seq",[space,&b.epoch],|r|r.get(0))?);
+    commit_entry(db, path, device, b, hash, echo_only, seq)
+}
+
+pub(super) fn commit_entry(
+    db: &Connection,
+    path: &Path,
+    device: &str,
+    b: &Batch,
+    hash: &str,
+    echo_only: bool,
+    seq: Sequence,
+) -> Result<(Value, Vec<Value>)> {
     let mut results = vec![];
     let mut events = vec![];
     let mut units = vec![];

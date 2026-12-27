@@ -14,13 +14,82 @@ impl Host {
     ) -> Value {
         json!({"deviceId":self.device,"dataSpaceId":self.space,"platform":vault.platform,"displayName":vault.name})
     }
+    pub(in crate::workspace::catalog) fn restore_bucket_device(
+        &self,
+        ctx: &Context,
+        binding: &Value,
+    ) -> Result<bool> {
+        let access = self.sync_access().map_err(failure)?;
+        let account = &access.account_id;
+        let vault = self.vault()?;
+        let origin = self.root.generation();
+        require(
+            binding["role"] == "bucket"
+                && binding["revoked"] == true
+                && binding["paused"] == true
+                && binding["fork"].is_null()
+                && binding["accountId"] == *account
+                && is_id(string(binding, "epoch"))
+                && origin.space_id == self.space
+                && origin.device_id == self.device,
+            DENIED,
+        )?;
+        let before = self.cloud_mode(ctx)?;
+        require(
+            before["pending"].is_null()
+                && (before["mode"] == "bucket"
+                    || before["mode"] == "hub" && before["hub"]["epoch"] == binding["epoch"]),
+            CONFLICT,
+        )?;
+        self.directory_request(
+            ctx,
+            "devices/restore",
+            Some(self.device_registration(vault)),
+            Some(account),
+        )?;
+        self.sync_credentials(ctx, false)?;
+        let live = self.cloud_mode(ctx)?;
+        require(
+            live["pending"].is_null()
+                && live["accountId"] == *account
+                && live["mode"] == before["mode"]
+                && live["term"] == before["term"]
+                && live["memberGen"].as_u64() >= before["memberGen"].as_u64(),
+            CONFLICT,
+        )?;
+        if live["mode"] == "hub" {
+            require(live["hub"]["epoch"] == binding["epoch"], CONFLICT)?;
+            let signer = self.enroll_hub_writer(ctx, account, &live)?;
+            self.verify_restored_writer(ctx, account, live["term"].as_u64().ok_or(BAD)?, &signer)?;
+        } else {
+            self.bucket_account()?
+                .confirm_restored_writer(&self.root, &live)?;
+        }
+        ctx.check_current().map_err(failure)?;
+        require(
+            access.current() && self.root.generation() == origin,
+            CONFLICT,
+        )?;
+        Ok(live["mode"] != "bucket" || live["bucket"]["generation"] != binding["incarnation"])
+    }
     pub(super) fn restore_device(&self, ctx: &Context, account: &str) -> Result<RestoredIdentity> {
+        let vault = self.vault()?;
+        let request = |path: &str, body| self.directory_request(ctx, path, body, Some(account));
+        request("devices/restore", Some(self.device_registration(vault)))?;
+        let mode = request("sync/mode", None)?;
+        self.enroll_hub_writer(ctx, account, &mode)
+    }
+
+    pub(super) fn enroll_hub_writer(
+        &self,
+        ctx: &Context,
+        account: &str,
+        mode: &Value,
+    ) -> Result<RestoredIdentity> {
         let vault = self.vault()?;
         let request = |path: &str, body| self.directory_request(ctx, path, body, Some(account));
         let signing = self.root.signing_identity()?;
         let public = B64.encode(signing.verifying_key().as_bytes());
-        request("devices/restore", Some(self.device_registration(vault)))?;
-        let mode = request("sync/mode", None)?;
         require(
             matches!(mode["mode"].as_str(), Some("hub" | "none")),
             CONFLICT,

@@ -20,18 +20,26 @@ fn opaque() -> Result<String> {
 }
 
 mod authority;
+mod crossing;
 mod format;
 mod publication;
+mod rotation;
+mod transfer;
 pub use authority::Account;
 use authority::{Barrier, Seal};
+use crossing::Handover;
 use format::{FileMap, Header, Keyring, Object};
+use rotation::UNLOCK_REQUIRED;
 use std::time::Instant;
+use transfer::Snapshot;
 const FORK: Error = Error("bucket_writer_fork");
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     header: Header,
     control: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,17 +68,25 @@ struct Front {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handover: Option<Handover>,
     previous: Option<Head>,
     batches: Vec<Batch>,
     files: Vec<FileMap>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Mark {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handover: Option<Handover>,
     revision: u64,
     hash: String,
     writers: BTreeMap<String, Tip>,
     term: u64,
     members: u64,
+    #[serde(default)]
+    incarnation: String,
     ready: bool,
 }
 struct Verified {
@@ -180,6 +196,8 @@ impl Endpoint {
             &mode,
             (&Mark::default(), None),
             Page {
+                snapshot: None,
+                handover: None,
                 previous: None,
                 batches: vec![],
                 files: vec![],
@@ -219,6 +237,19 @@ impl Endpoint {
             },
             protector,
         )?;
+        let bucket = self.pull_candidate(preview, account, &root)?;
+        drop(root);
+        require(!present(destination)?, CONFLICT)?;
+        fs::rename(&candidate, destination)?;
+        Pin::new(parent)?.sync()?;
+        Ok(bucket)
+    }
+    pub(in crate::workspace) fn pull_candidate<'a>(
+        &'a self,
+        preview: Preview,
+        account: &Account<'_>,
+        root: &Root,
+    ) -> Result<Bucket<'a>> {
         let bucket = Bucket {
             endpoint: self,
             keys: preview.keys,
@@ -227,12 +258,11 @@ impl Endpoint {
         root.prepare_sync_identity()?;
         root.connect_bucket(&bucket, account)?;
         let mode = account.mode()?;
-        let (mark, _) = bucket.pull(&root, account, &mode)?;
-        require(mark.hash == preview.hash && mode == account.mode()?, STALE)?;
-        drop(root);
-        require(!present(destination)?, CONFLICT)?;
-        fs::rename(&candidate, destination)?;
-        Pin::new(parent)?.sync()?;
+        let (mark, _) = bucket.pull(root, account, &mode)?;
+        require(
+            mark.handover.is_none() && mark.hash == preview.hash && mode == account.mode()?,
+            STALE,
+        )?;
         Ok(bucket)
     }
 }
@@ -248,7 +278,10 @@ impl Bucket<'_> {
             return Err(error);
         }
         let result = self.advance(root, account);
-        if let Err(error @ (REVOKED | WEAK | FORK | STALE | DENY | INTEGRITY | OLD)) = result {
+        if let Err(
+            error @ (REVOKED | WEAK | FORK | STALE | UNLOCK_REQUIRED | DENY | INTEGRITY | OLD),
+        ) = result
+        {
             self.paused = Some(error);
             if error != FORK {
                 root.pause_bucket(&self.keys, error, None)?;
@@ -263,6 +296,7 @@ impl Bucket<'_> {
             let live = account.mode()?;
             self.keys.matches(&account.account, &live)?;
             let (mark, current) = self.pull(root, account, &live)?;
+            require(mark.handover.is_none(), STALE)?;
             let epoch = self.keys.epoch();
             let ready = mark.ready
                 || !root.stage_workbench_baseline(&root.bucket_binding()?, &Value::Null)?;
@@ -292,6 +326,8 @@ impl Bucket<'_> {
                 files.push(map.clone());
             }
             let page = Page {
+                snapshot: None,
+                handover: None,
                 previous: Some(Head::parse(&current.body)?),
                 batches,
                 files,
@@ -321,6 +357,7 @@ impl Bucket<'_> {
         ready: bool,
     ) -> Result<bool> {
         let (mark, tag) = prior;
+        require(mark.handover.is_none(), STALE)?;
         let writer = root.generation().device_id;
         let mut writers = mark.writers.clone();
         let bytes = encode(&page)?;
@@ -338,11 +375,7 @@ impl Bucket<'_> {
         };
         let sum = digest(encode(&(&self.keys.header, &front))?);
         let (seal, deadline) = account.sign(root, mode, &sum)?;
-        let control = self.keys.control(&encode(&Signed { front, seal })?)?;
-        let next = Head {
-            header: self.keys.header.clone(),
-            control,
-        };
+        let next = self.keys.seal_head(account, root, front, seal)?;
         let verified = next.verify(&self.keys, account, mode, true, false)?;
         let packet = encode(&next)?;
         require(packet.len() <= 65536, LIMIT)?;

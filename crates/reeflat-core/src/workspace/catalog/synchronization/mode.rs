@@ -44,7 +44,7 @@ fn review(s: &Stores) -> Result<Value> {
     let scope = format!("device:{}", s.g.device_id);
     let mut mode = "none";
     let mut epoch = String::new();
-    for (key, target) in [(BINDING, "hub"), (RELAY, "s3")] {
+    for (key, target) in [(BINDING, "hub"), (RELAY, "s3"), (BUCKET, "bucket")] {
         let raw: Option<String> = s.db[0]
             .query_row(
                 "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
@@ -54,7 +54,7 @@ fn review(s: &Stores) -> Result<Value> {
             .optional()?;
         if let Some(raw) = raw {
             let v: Value = serde_json::from_str(&raw)?;
-            if target == "hub" && !v.is_null() || target == "s3" && v["phase"] == "ready" {
+            if target == "hub" && !v.is_null() || target != "hub" && v["phase"] == "ready" {
                 mode = target;
                 epoch = string(&v, "epoch").into()
             }
@@ -65,7 +65,7 @@ fn review(s: &Stores) -> Result<Value> {
     result["epoch"] = json!(epoch);
     Ok(result)
 }
-fn settled(r: &Value, seal: bool) -> Result<()> {
+pub(super) fn settled(r: &Value, seal: bool) -> Result<()> {
     require(
         r["drafts"] == 0
             && r["unknown"] == 0
@@ -90,11 +90,12 @@ pub(in crate::workspace::catalog) fn progress(s: &Stores) -> Result<Value> {
         db,
         "SELECT coalesce(sum(latest_seq-visible_seq),0) FROM sync_cursor",
     )?;
+    let attention = r["conflicts"]!=0 || s.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='bucket-crossing' OR setting_key IN ('bucket-binding','sync-v1-binding') AND (json_extract(value_json,'$.revoked')=1 OR json_extract(value_json,'$.reason') IS NOT NULL OR json_extract(value_json,'$.spaceChanged')=1))")?.exists([format!("device:{}",s.g.device_id)])?;
     Ok(
-        json!({"protocol":2,"received":received,"pendingMaterialization":pending,"materialized":received-pending,"conflicts":r["conflicts"],"validationFailed":0,"pendingSend":number(&r,"pending")+number(&r,"unknown"),"pendingReceive":incoming,"owners":[]}),
+        json!({"attention":attention,"protocol":2,"received":received,"pendingMaterialization":pending,"materialized":received-pending,"conflicts":r["conflicts"],"validationFailed":0,"pendingSend":number(&r,"pending")+number(&r,"unknown"),"pendingReceive":incoming,"owners":[]}),
     )
 }
-fn put(db: &Connection, scope: &str, key: &str, v: &Value) -> Result<()> {
+pub(super) fn put(db: &Connection, scope: &str, key: &str, v: &Value) -> Result<()> {
     if v.is_null() {
         db.execute(
             "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
