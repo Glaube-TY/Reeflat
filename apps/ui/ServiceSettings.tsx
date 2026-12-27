@@ -88,7 +88,7 @@ export function Network(props:Page){
  return <>
   <Group title={t("settings.serviceAddress")}>
    <Row first error={portError()} title={t("settings.servicePort")}><View class="flex-row items-center" style={{gap:8,width:port()===null?108:220}}>
-    <Field stretch autoCorrect={false} label={t("settings.servicePort")} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} disabled={api.disabled()} submit={commitPort}/>
+    <Field stretch autoCorrect={false} label={t("settings.servicePort")} invalid={!!portError()} limit={5} bind={node=>portInput=node} value={port()??String(api.value().port)} set={port.set} disabled={api.disabled()} submit={commitPort}/>
     {port()!==null&&<Button label={save()} disabled={api.disabled()} press={commitPort}/>}
    </View></Row>
    {!!origin("remote")&&<Row title={zh()?"局域网地址":"LAN address"} detail={origin("remote")}/>}

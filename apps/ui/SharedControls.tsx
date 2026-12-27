@@ -122,7 +122,7 @@ export function SwipeSurface(props:{width:number;enabled:boolean;interactive?:(e
 }
 export function SidebarSeparator(props:{name:string;width:number;container:number;min?:number;max?:number;edge?:"start"|"end";onResize:(width:number)=>void;onCommit:(width:number)=>void}){
  const limits=()=>sidebarSize(props.name,props.container,props.min,props.max,props.edge);let drag:{x:number;width:number;id:number}|undefined;
- return <View role="adjustable" focusable accessibilityLabel={props.name} captureKeys={["Home","End","ArrowLeft","ArrowRight","Escape"]} onKeyDown={event=>{
+ return <View role="adjustable" focusable focusVisibleStyle={ring()} accessibilityLabel={props.name} captureKeys={["Home","End","ArrowLeft","ArrowRight","Escape"]} onKeyDown={event=>{
   if(event.key==="Escape"&&drag){props.onResize(drag.width);drag=undefined;return;}
   const next=limits().key(props.width,event.key,event.modifiers.shift);if(next!==undefined){props.onResize(next);props.onCommit(next);}
  }} onTouchStart={event=>{drag={width:props.width,x:event.pageX,id:event.identifier};}} onTouchMove={event=>{if(drag&&event.identifier===drag.id)props.onResize(limits().drag(drag.width,event.pageX-drag.x));}}

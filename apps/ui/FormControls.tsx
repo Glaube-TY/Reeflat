@@ -35,7 +35,7 @@ export function Select(props:SelectProps){
   style={[controlSurface(),{height:36},props.style,touch&&{minHeight:44}]}
   hoverStyle={[hover(),props.hoverStyle]} activeStyle={[active(),props.activeStyle]}
   focusVisibleStyle={[ring(),props.focusVisibleStyle]} disabledStyle={[disabled(),props.disabledStyle]}
-  popupStyle={[{padding:6,backgroundColor:theme().surface,borderRadius:8},props.popupStyle]}
+  popupStyle={[{padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:10,boxShadow:theme()["menu-shadow"]},props.popupStyle]}
   itemStyle={[{color:theme()["select-text"],padding:8},props.itemStyle,touch&&{minHeight:44}]}/>;
 }
 
