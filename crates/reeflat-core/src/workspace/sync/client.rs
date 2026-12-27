@@ -19,23 +19,32 @@ pub fn endpoint_pin(leaf: &CertificateDer<'_>, hostname: &str) -> Result<String>
     Ok(digest(parsed.subject_public_key_info().as_ref()))
 }
 #[derive(Debug)]
-struct Pinned {
-    fingerprint: String,
-    provider: Arc<CryptoProvider>,
+pub(super) struct Pinned {
+    pub(super) fingerprint: String,
+    pub(super) provider: Arc<CryptoProvider>,
+    pub(super) exact_leaf: bool,
 }
 impl ServerCertVerifier for Pinned {
     fn verify_server_cert(
         &self,
         cert: &CertificateDer<'_>,
         _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
+        name: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         let parsed = webpki::EndEntityCert::try_from(cert).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
-        if digest(parsed.subject_public_key_info().as_ref()) != self.fingerprint {
+        let actual = if self.exact_leaf {
+            parsed.verify_is_valid_for_subject_name(name).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+            })?;
+            digest(cert.as_ref())
+        } else {
+            digest(parsed.subject_public_key_info().as_ref())
+        };
+        if actual != self.fingerprint {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::UnknownIssuer,
             ));
@@ -457,6 +466,7 @@ impl HubClient {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pinned {
                 fingerprint: self.server_key.clone(),
+                exact_leaf: false,
                 provider,
             }))
             .with_no_client_auth();

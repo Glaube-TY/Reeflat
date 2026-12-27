@@ -62,6 +62,8 @@ impl SyncKey {
         } else {
             getrandom::fill(prefix).map_err(|_| UNLOCK)?;
         }
+        static UNLOCK_SLOT: Mutex<()> = Mutex::new(());
+        let _slot = UNLOCK_SLOT.lock().map_err(|_| UNLOCK)?;
         let params = argon2::Params::new(65536, 3, 4, Some(32)).map_err(|_| CONFIG)?;
         argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
             .hash_password_into(password.as_bytes(), prefix, master)
@@ -280,7 +282,7 @@ fn safe(path: &str) -> bool {
             .split('/')
             .all(|part| !part.trim().is_empty() && !matches!(part, "." | ".."))
 }
-fn escape(value: &str, slash: bool) -> String {
+pub(super) fn escape(value: &str, slash: bool) -> String {
     let mut result = String::new();
     for c in value.bytes() {
         if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) || slash && c == b'/' {
@@ -292,12 +294,12 @@ fn escape(value: &str, slash: bool) -> String {
     result
 }
 pub struct S3 {
-    base: Url,
+    pub(super) base: Url,
     prefix: String,
     region: String,
     access: String,
     secret: String,
-    token: String,
+    pub(super) token: String,
     client: ureq::Agent,
 }
 impl S3 {

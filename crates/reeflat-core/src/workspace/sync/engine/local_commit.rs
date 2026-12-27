@@ -598,7 +598,7 @@ impl Root {
         }
         self.inner.lock().unwrap()
     }
-    pub(super) fn drain_history(&self, epoch: &str) -> Result<Option<i64>> {
+    pub(in crate::workspace::sync) fn drain_history(&self, epoch: &str) -> Result<Option<i64>> {
         let _consumer = self.history_consumer.lock().unwrap();
         let (base, g, secrets, boundary, latest, domain, publication) = {
             let stores = self.inner.lock().unwrap();
@@ -760,7 +760,10 @@ impl Root {
         Ok(Some(cursor))
     }
 
-    pub(super) fn history_drained(stores: &Stores, cursor: Option<i64>) -> Result<()> {
+    pub(in crate::workspace::sync) fn history_drained(
+        stores: &Stores,
+        cursor: Option<i64>,
+    ) -> Result<()> {
         if let Some(cursor) = cursor {
             require(local_history::latest(&stores.db[1])? <= cursor, PENDING)?;
         }

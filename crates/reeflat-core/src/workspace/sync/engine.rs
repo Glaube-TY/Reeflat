@@ -81,7 +81,12 @@ fn managed_delta_uses_projected_owner() -> Result<()> {
     Ok(())
 }
 impl Change {
-    fn invalidation(&self, db: &Connection, request: &str, sequence: i64) -> Result<Value> {
+    pub(super) fn invalidation(
+        &self,
+        db: &Connection,
+        request: &str,
+        sequence: i64,
+    ) -> Result<Value> {
         let owner = if self.domain == "platform" && self.kind == "managed-file" {
             match self
                 .fields
@@ -794,7 +799,7 @@ impl Root {
 }
 impl Stores {
     pub(in crate::workspace) fn refresh_publication(&mut self) -> Result<()> {
-        self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
+        self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
         if let Some(binding) = self.publication_binding()? {
             let epoch = text(&binding, "epoch");
             if is_id(epoch) {
@@ -803,11 +808,11 @@ impl Stores {
         }
         Ok(())
     }
-    fn publication_binding(&self) -> Result<Option<Value>> {
+    pub(super) fn publication_binding(&self) -> Result<Option<Value>> {
         if !self.publication_configured {
             return Ok(None);
         }
-        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key='s3-relay' AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
+        let Some(raw)=self.db[0].query_row("SELECT value_json FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase')='ready') ORDER BY setting_key DESC LIMIT 1",[format!("device:{}",self.g.device_id)],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
         Ok(Some(serde_json::from_str(&raw)?))
     }
     pub(in crate::workspace) fn publication(&self) -> Result<Option<(String, String)>> {
@@ -1168,7 +1173,7 @@ impl Root {
         s.check()?;
         Self::apply_receipt(&s.db[1], epoch, reply)
     }
-    fn apply_receipt(db: &Connection, epoch: &str, reply: &Value) -> Result<()> {
+    pub(super) fn apply_receipt(db: &Connection, epoch: &str, reply: &Value) -> Result<()> {
         let seq: Sequence = serde_json::from_value(reply["serverSeq"].clone())?;
         require(db.execute("UPDATE sync_outbox SET status='terminal',server_seq=? WHERE request_id=? AND epoch=? AND (server_seq IS NULL OR server_seq=?)",params![seq.0,text(reply,"requestId"),epoch,seq.0])?==1,CONFLICT)
     }

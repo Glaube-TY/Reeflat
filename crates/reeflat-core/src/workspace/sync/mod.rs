@@ -48,6 +48,7 @@ impl Response {
         })
     }
 }
+pub mod bucket;
 mod client;
 mod protocol;
 mod startup;

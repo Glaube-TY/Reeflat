@@ -1,0 +1,200 @@
+use super::*;
+use crate::account::KeyHistory;
+use std::time::Instant;
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Barrier {
+    pub term: u64,
+    pub member_gen: u64,
+    pub generation: String,
+    pub baseline: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proof {
+    payload: String,
+    signature: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Seal {
+    proof: Proof,
+    signature: String,
+}
+
+type Request<'a> = dyn Fn(&str, Option<Value>) -> Result<Value> + Sync + 'a;
+pub struct Account<'a> {
+    pub(crate) account: String,
+    pub(crate) installation: String,
+    pub(crate) issuer: String,
+    pub(crate) keys: KeyHistory,
+    pub(crate) request: Box<Request<'a>>,
+}
+fn millis() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| DENY)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| DENY)
+}
+fn bytes(value: &str) -> Result<Vec<u8>> {
+    B64.decode(value).map_err(|_| DENY)
+}
+impl Account<'_> {
+    pub(super) fn mode(&self) -> Result<Barrier> {
+        let v = (self.request)("sync/mode", None)?;
+        let generation = text(&v["bucket"], "generation");
+        let baseline = text(&v["bucket"], "digest");
+        require(
+            v["mode"] == "bucket"
+                && v.get("pending") == Some(&Value::Null)
+                && is_id(generation)
+                && hash_valid(baseline),
+            STALE,
+        )?;
+        Ok(Barrier {
+            term: v["term"].as_u64().ok_or(STALE)?,
+            member_gen: v["memberGen"].as_u64().ok_or(STALE)?,
+            generation: generation.into(),
+            baseline: baseline.into(),
+        })
+    }
+    pub(super) fn claims(
+        &self,
+        proof: &Proof,
+        barrier: &Barrier,
+        space: &str,
+        fresh: bool,
+    ) -> Result<Value> {
+        require(proof.payload.len() <= 2048, DENY)?;
+        let fields = parse(&bytes(&proof.payload)?)?;
+        let key = self.keys.anchor(text(&fields, "keyId")).ok_or(DENY)?;
+        require(
+            key.status == reeflat_contract::account::KeyStatus::Active,
+            DENY,
+        )?;
+        let issuer = crate::account::public_key(key).map_err(|_| DENY)?;
+        verify_signature(
+            issuer.as_bytes(),
+            format!("Reeflat writer proof v1\n{}", proof.payload).as_bytes(),
+            &bytes(&proof.signature)?,
+        )?;
+        let issued = fields["issuedAt"].as_u64().ok_or(DENY)?;
+        let expires = fields["expiresAt"].as_u64().ok_or(DENY)?;
+        let now = millis()?;
+        require(
+            fields["iss"] == self.issuer
+                && fields["purpose"] == "reeflat.writer.v1"
+                && fields["scope"] == "self_hosted_sync"
+                && fields["accountId"] == self.account
+                && fields["dataSpaceId"] == space
+                && fields["mode"] == "bucket"
+                && fields["memberGen"] == barrier.member_gen
+                && fields["term"] == barrier.term
+                && is_id(text(&fields, "deviceId"))
+                && !text(&fields, "installationId").is_empty()
+                && bytes(text(&fields, "publicKey"))?.len() == 32
+                && (1..=30000).contains(&expires.saturating_sub(issued))
+                && issued <= now + 30000
+                && (!fresh || now < expires),
+            DENY,
+        )?;
+        Ok(fields)
+    }
+    fn identity(&self, root: &Root, barrier: &Barrier) -> Result<SigningKey> {
+        root.prepare_sync_identity()?;
+        let key = root.signing_identity()?;
+        let public = B64.encode(key.verifying_key().as_bytes());
+        let challenge = (self.request)(
+            "signing-keys/challenge",
+            Some(json!({"purpose":"bind","publicKey":public})),
+        );
+        if challenge == Err(Error("key_challenge_rejected")) {
+            self.proof(root, barrier, &key)?;
+            return Ok(key);
+        }
+        let challenge = challenge?;
+        let message = text(&challenge, "message");
+        let fields = parse(
+            message
+                .strip_prefix("Reeflat signing key v1\n")
+                .ok_or(DENY)?
+                .as_bytes(),
+        )?;
+        require(
+            fields.as_object().is_some_and(|v| v.len() == 7)
+                && fields["accountId"] == self.account
+                && fields["installationId"] == self.installation
+                && fields["purpose"] == "bind"
+                && fields["publicKey"] == public
+                && fields["memberGen"] == barrier.member_gen
+                && fields["expiresAt"] == challenge["expiresAt"]
+                && fields["expiresAt"].as_u64().ok_or(DENY)? > millis()?
+                && bytes(text(&fields, "nonce"))?.len() == 32,
+            DENY,
+        )?;
+        let bound = (self.request)(
+            "signing-keys/bind",
+            Some(
+                json!({"signature":B64.encode(key.sign(message.as_bytes()).to_bytes()),"previousSignature":""}),
+            ),
+        )?;
+        require(bound == json!({"bound":true}), DENY)?;
+        Ok(key)
+    }
+    pub fn bind(&self, root: &Root) -> Result<()> {
+        let barrier = self.mode()?;
+        self.identity(root, &barrier).map(drop)
+    }
+    pub(super) fn sign(
+        &self,
+        root: &Root,
+        barrier: &Barrier,
+        digest: &str,
+    ) -> Result<(Seal, Instant)> {
+        require(self.mode()? == *barrier, STALE)?;
+        let key = root.signing_identity()?;
+        let (proof, deadline) = self.proof(root, barrier, &key)?;
+        let signature = B64.encode(
+            key.sign(format!("Reeflat manifest v1\n{}\n{digest}", proof.payload).as_bytes())
+                .to_bytes(),
+        );
+        Ok((Seal { proof, signature }, deadline))
+    }
+    fn proof(&self, root: &Root, barrier: &Barrier, key: &SigningKey) -> Result<(Proof, Instant)> {
+        let g = root.generation();
+        let public = B64.encode(key.verifying_key().as_bytes());
+        let body = json!({"deviceId":g.device_id,"dataSpaceId":g.space_id,"publicKey":public,"memberGen":barrier.member_gen.to_string(),"mode":"bucket","term":barrier.term.to_string()});
+        let start = Instant::now();
+        let proof: Proof =
+            serde_json::from_value((self.request)("sync/writer-proof", Some(body))?)?;
+        let claims = self.claims(&proof, barrier, &g.space_id, true)?;
+        require(
+            claims["deviceId"] == g.device_id
+                && claims["installationId"] == self.installation
+                && claims["publicKey"] == public,
+            DENY,
+        )?;
+        let expires = claims["expiresAt"].as_u64().ok_or(DENY)?;
+        let ttl = expires.saturating_sub(claims["issuedAt"].as_u64().ok_or(DENY)?);
+        let deadline = start + Duration::from_millis(expires.saturating_sub(millis()?).min(ttl));
+        Ok((proof, deadline))
+    }
+    pub(super) fn verify(
+        &self,
+        seal: &Seal,
+        barrier: &Barrier,
+        space: &str,
+        digest: &str,
+        fresh: bool,
+    ) -> Result<Value> {
+        let claims = self.claims(&seal.proof, barrier, space, fresh)?;
+        verify_signature(
+            &bytes(text(&claims, "publicKey"))?,
+            format!("Reeflat manifest v1\n{}\n{digest}", seal.proof.payload).as_bytes(),
+            &bytes(&seal.signature)?,
+        )?;
+        Ok(claims)
+    }
+}

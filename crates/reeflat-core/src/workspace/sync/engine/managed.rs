@@ -293,10 +293,10 @@ impl Root {
         s.check()?;
         let epoch = text(binding, "epoch");
         require(
-            s.sync_binding()? == *binding
-                && matches!(text(binding, "role"), "client" | "hub")
+            s.publication_binding()?.as_ref() == Some(binding)
+                && matches!(text(binding, "role"), "client" | "hub" | "bucket")
                 && binding["paused"] != true
-                && (binding["role"] == "hub"
+                && (matches!(text(binding, "role"), "hub" | "bucket")
                     || welcome["epoch"] == epoch
                         && welcome["maintenance"]["stage"] == "active"
                         && welcome["maintenance"]["memberGeneration"]
@@ -308,7 +308,7 @@ impl Root {
         if !s.baseline_active(epoch)? {
             s.set_baseline_active(epoch, true)?;
         }
-        let latest = if binding["role"] == "hub" {
+        let latest = if matches!(text(binding, "role"), "hub" | "bucket") {
             None
         } else {
             Some(serde_json::from_value::<Sequence>(
@@ -972,7 +972,7 @@ fn preserve_local_branch(
     incoming: &Value,
 ) -> Result<bool> {
     let local = db.query_row(
-        "SELECT v.version_id,v.object_id,v.previous_version_id,o.content_hash,o.size,q.body FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) JOIN sync_outbox q ON q.request_id=v.request_id JOIN sync_pending p ON p.local_order=q.local_order AND p.epoch=q.epoch WHERE f.file_id=? AND f.revision=? AND p.entity_key='platform:managed-file/'||f.file_id AND q.status='terminal' AND q.server_seq IS NOT NULL",
+        "SELECT v.version_id,v.object_id,v.previous_version_id,o.content_hash,o.size,q.body FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) JOIN sync_outbox q ON q.request_id=v.request_id JOIN sync_pending p ON p.local_order=q.local_order AND p.epoch=q.epoch WHERE f.file_id=? AND f.revision=? AND p.entity_key='platform:managed-file/'||f.file_id AND ((q.status='terminal' AND q.server_seq IS NOT NULL) OR (q.status IN ('queued','sent') AND EXISTS(SELECT 1 FROM plugin_metadata WHERE plugin_key='platform' AND setting_key='bucket-mark:'||q.epoch)))",
         params![file, revision],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, Blob { sha256: r.get(3)?, bytes: Sequence(r.get(4)?) }, r.get::<_, Vec<u8>>(5)?)),
     ).optional()?;

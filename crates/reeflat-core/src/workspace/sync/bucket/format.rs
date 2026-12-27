@@ -1,0 +1,279 @@
+use super::*;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Header {
+    format: u8,
+    kdf: u8,
+    pub(super) slot: String,
+    directory: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    account: String,
+    space: String,
+    epoch: String,
+    anchor: String,
+    generation: u64,
+    current: String,
+    history: BTreeMap<u64, String>,
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        self.current.zeroize();
+        for key in self.history.values_mut() {
+            key.zeroize()
+        }
+    }
+}
+pub(super) struct Keyring {
+    pub header: Header,
+    dir: Directory,
+    key: SyncKey,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Object {
+    pub(super) key: String,
+    hash: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileMap {
+    blob: Blob,
+    pub(super) parts: Vec<Object>,
+}
+impl Header {
+    pub(super) fn scope(&self) -> Result<Vec<u8>> {
+        require(
+            self.format == 1
+                && self.kdf == 1
+                && self.slot.len() == 48
+                && self.slot.bytes().all(|v| v.is_ascii_hexdigit()),
+            OLD,
+        )?;
+        encode(&("bucket/wrap", self.format, self.kdf, &self.slot))
+    }
+    pub(super) fn open(&self, password: &str) -> Result<Keyring> {
+        let scope = self.scope()?;
+        let packet = B64.decode(&self.directory).map_err(|_| OLD)?;
+        let wrap = SyncKey::derive(password, Some(SyncKey::salt(&packet)?))?;
+        let raw = Zeroizing::new(wrap.open(&scope, &packet)?);
+        let dir: Directory = serde_json::from_slice(&raw)?;
+        require(
+            dir.generation == 1
+                && dir.history.is_empty()
+                && is_id(&dir.epoch)
+                && is_id(&dir.space)
+                && hash_valid(&dir.anchor),
+            OLD,
+        )?;
+        let key = SyncKey::import(&dir.current)?;
+        Ok(Keyring {
+            header: self.clone(),
+            dir,
+            key,
+        })
+    }
+}
+impl Keyring {
+    pub(super) fn create(
+        password: &str,
+        account: &str,
+        space: &str,
+        mode: &Barrier,
+    ) -> Result<Self> {
+        let mut header = Header {
+            format: 1,
+            kdf: 1,
+            slot: opaque()?,
+            directory: String::new(),
+        };
+        let seed = Zeroizing::new(random::<48>()?);
+        let dir = Directory {
+            account: account.into(),
+            space: space.into(),
+            epoch: mode.generation.clone(),
+            anchor: mode.baseline.clone(),
+            generation: 1,
+            current: B64.encode(&seed[..]),
+            history: BTreeMap::new(),
+        };
+        let key = SyncKey::import(&dir.current)?;
+        let clear = Zeroizing::new(encode(&dir)?);
+        header.directory =
+            B64.encode(SyncKey::derive(password, None)?.seal(&header.scope()?, &clear)?);
+        Ok(Self { header, dir, key })
+    }
+    pub(super) fn space(&self) -> &str {
+        &self.dir.space
+    }
+    pub(super) fn epoch(&self) -> &str {
+        &self.dir.epoch
+    }
+    pub(super) fn matches(&self, account: &str, mode: &Barrier) -> Result<()> {
+        require(
+            self.dir.account == account
+                && self.dir.epoch == mode.generation
+                && self.dir.anchor == mode.baseline,
+            STALE,
+        )
+    }
+    pub(super) fn restore(header: Header, material: &[u8]) -> Result<Self> {
+        let dir: Directory = serde_json::from_slice(material)?;
+        let key = SyncKey::import(&dir.current)?;
+        Ok(Self { header, dir, key })
+    }
+    pub(super) fn scope(&self, purpose: &str, key: &str, offset: u64) -> Result<Vec<u8>> {
+        encode(&(
+            "bucket",
+            purpose,
+            &self.header.slot,
+            self.epoch(),
+            self.space(),
+            self.dir.generation,
+            key,
+            offset,
+        ))
+    }
+    pub(super) fn control(&self, plain: &[u8]) -> Result<String> {
+        Ok(B64.encode(
+            self.key
+                .seal_frames(10, &self.scope("control", "", 0)?, plain)?,
+        ))
+    }
+    pub(super) fn read_control(&self, cipher: &str) -> Result<Vec<u8>> {
+        self.key.open_frames(
+            10,
+            &self.scope("control", "", 0)?,
+            &B64.decode(cipher).map_err(|_| INTEGRITY)?,
+        )
+    }
+    pub(super) fn upload(
+        &self,
+        endpoint: &Endpoint,
+        plain: &[u8],
+        offset: Option<u64>,
+    ) -> Result<Object> {
+        require(plain.len() <= OBJECT, LIMIT)?;
+        let key = opaque()?;
+        let scope = self.scope(
+            if offset.is_some() {
+                "object"
+            } else {
+                "manifest"
+            },
+            &key,
+            offset.unwrap_or(0),
+        )?;
+        let packet = self.key.seal_frames(11, &scope, plain)?;
+        let hash = digest(&packet);
+        match endpoint.put(&key, "*", &packet) {
+            Ok(()) => (),
+            Err(DOWN) => {
+                let stored = endpoint.get(&key, MAX_PACKET)?.ok_or(DOWN)?;
+                require(digest(stored.body) == hash, INTEGRITY)?;
+            }
+            Err(e) => return Err(e),
+        }
+        if offset.is_none() {
+            let stale = format!("\"{}\"", opaque()?);
+            for condition in ["*", stale.as_str()] {
+                match endpoint.put(&key, condition, &packet) {
+                    Err(PRECONDITION) => (),
+                    Ok(()) => return Err(WEAK),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(Object { key, hash })
+    }
+    pub(super) fn download(
+        &self,
+        endpoint: &Endpoint,
+        object: &Object,
+        offset: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        require(
+            object.key.len() == 48
+                && object.key.bytes().all(|b| b.is_ascii_hexdigit())
+                && hash_valid(&object.hash),
+            INTEGRITY,
+        )?;
+        let response = endpoint.get(&object.key, MAX_PACKET)?.ok_or(MISSING)?;
+        require(digest(&response.body) == object.hash, INTEGRITY)?;
+        let scope = self.scope(
+            if offset.is_some() {
+                "object"
+            } else {
+                "manifest"
+            },
+            &object.key,
+            offset.unwrap_or(0),
+        )?;
+        self.key.open_frames(11, &scope, &response.body)
+    }
+    pub(super) fn upload_file(
+        &self,
+        endpoint: &Endpoint,
+        blob: &Blob,
+        mut input: impl Read,
+    ) -> Result<FileMap> {
+        let mut parts = vec![];
+        let mut offset = 0u64;
+        let total = u64::try_from(blob.bytes.0).map_err(|_| INVALID)?;
+        let mut buf = vec![0; OBJECT];
+        let mut hash = Sha256::new();
+        while offset < total {
+            let size = (total - offset).min(OBJECT as u64) as usize;
+            input.read_exact(&mut buf[..size])?;
+            hash.update(&buf[..size]);
+            parts.push(self.upload(endpoint, &buf[..size], Some(offset))?);
+            offset += size as u64;
+        }
+        require(
+            input.read(&mut [0])? == 0 && hex(&hash.finalize()) == blob.sha256,
+            INTEGRITY,
+        )?;
+        Ok(FileMap {
+            blob: blob.clone(),
+            parts,
+        })
+    }
+    pub(super) fn receive(&self, endpoint: &Endpoint, map: &FileMap, root: &Root) -> Result<()> {
+        let total = u64::try_from(map.blob.bytes.0).map_err(|_| INTEGRITY)?;
+        require(
+            map.parts.len() as u64 == total.div_ceil(OBJECT as u64),
+            INTEGRITY,
+        )?;
+        let scope = digest(self.scope("transfer", &map.blob.sha256, total)?);
+        let mut position = root.receive_part(&scope, &map.blob, None)?;
+        for (i, object) in map.parts.iter().enumerate() {
+            let offset = i as u64 * OBJECT as u64;
+            if position >= offset + OBJECT as u64 || position == total {
+                continue;
+            }
+            let bytes = self.download(endpoint, object, Some(offset))?;
+            require(
+                bytes.len() as u64 == (total - offset).min(OBJECT as u64),
+                INTEGRITY,
+            )?;
+            for block in bytes[(position - offset) as usize..].chunks(WINDOW_BYTES) {
+                let next = root.receive_part(&scope, &map.blob, Some((position, block)))?;
+                require(next == position + block.len() as u64, INTEGRITY)?;
+                position = next;
+            }
+        }
+        require(position == total, INTEGRITY)
+    }
+    pub(super) fn unlock_material(&self) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(Zeroizing::new(encode(&self.dir)?))
+    }
+}
+impl FileMap {
+    pub(super) fn blob(&self) -> &Blob {
+        &self.blob
+    }
+}

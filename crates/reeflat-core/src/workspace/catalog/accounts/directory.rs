@@ -716,6 +716,20 @@ impl Host {
     ) -> Result<Value> {
         self.directory_request(ctx, path, body, None)
     }
+    pub fn bucket_account(&self) -> Result<sync::bucket::Account<'_>> {
+        let access = self.sync_access().map_err(failure)?;
+        let vault = self.vault()?;
+        let account = access.account_id.clone();
+        Ok(sync::bucket::Account {
+            account: account.clone(),
+            issuer: ORIGIN.to_string(),
+            installation: vault.installation.clone(),
+            keys: serde_json::from_value(vault.load(KEYS, "")?.value)?,
+            request: Box::new(move |path, body| {
+                self.directory_request(&Context::default(), path, body, Some(&account))
+            }),
+        })
+    }
     fn directory_request(
         &self,
         ctx: &Context,

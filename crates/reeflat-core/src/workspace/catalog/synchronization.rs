@@ -73,6 +73,7 @@ fn admission_lease_refresh_preserves_all_expiry_boundaries() -> Result<()> {
 
 const BINDING: &str = "sync-v1-binding";
 const RELAY: &str = "s3-relay";
+const BUCKET: &str = "bucket-binding";
 pub(super) fn browser_operation(name: &str) -> bool {
     matches!(
         name,
@@ -788,6 +789,12 @@ impl Host {
                 && !self.root.offline(),
             UNAVAILABLE,
         )?;
+        if let Some(binding) = self.setting(BUCKET)? {
+            require(binding["revoked"] != true, Error("device_revoked"))?;
+            require(binding["paused"] != true, UNAVAILABLE)?;
+            let account = self.bucket_account()?;
+            return self.root.synchronize_bucket(&account).map(drop);
+        }
         let relay = self.setting(RELAY)?.unwrap_or_default();
         if relay["phase"] == "ready" && relay["paused"] != true {
             self.sync_access().map_err(|_| DENIED)?;
@@ -1162,7 +1169,9 @@ impl Host {
             return Ok(false);
         };
         let binding = self.setting(BINDING)?.unwrap_or_default();
-        let role = if binding.is_object() {
+        let role = if let Some(bucket) = self.setting(BUCKET)? {
+            bucket
+        } else if binding.is_object() {
             binding
         } else {
             self.setting(RELAY)?.unwrap_or_default()
