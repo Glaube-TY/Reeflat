@@ -13,16 +13,44 @@ impl Session<'_> {
         )?;
         let bytes = c.bytes(s)?;
         require(bytes == draft.bytes, UNKNOWN)?;
+        if c.expected_revision == 0 {
+            let (phase, raw, hash, size): (String, String, String, usize) = s.db[3].query_row(
+                "SELECT phase, descriptor, descriptor_hash, byte_count FROM plugin_file_projections WHERE module_key=? AND file_id=? AND installation_id=?",
+                params![self.module, c.file, self.installation],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            require(raw.len() == size && digest(&raw) == hash, UNKNOWN)?;
+            let descriptor: Value = serde_json::from_str(&raw)?;
+            if !descriptor["stagingId"].is_null() {
+                let key = descriptor["stagingId"].as_str().ok_or(UNKNOWN)?;
+                let name = descriptor["location"].as_str().ok_or(UNKNOWN)?;
+                require(
+                    (phase == "preparing" && key == "pending"
+                        || phase == "published" && key != "pending")
+                        && descriptor["target"] == c.value()
+                        && descriptor["baseline"].is_null()
+                        && descriptor["nextLocation"] == ""
+                        && !c.content_deleted,
+                    UNKNOWN,
+                )?;
+                self.install_first(s, c, &bytes, name, Some(key))?;
+                return self.cleanup(s, c, true);
+            }
+        }
         let prior = if c.expected_revision == 0 {
             None
         } else {
             Some(self.file_version(s, &c.file, Some(c.expected_revision))?)
         };
-        self.materialize(s, c, prior.as_ref(), &bytes, false)?;
-        self.cleanup(s, c)
+        self.materialize_bytes(s, c, prior.as_ref(), &bytes, false)?;
+        self.cleanup(s, c, true)
     }
-    pub(super) fn cleanup(&self, s: &Stores, c: &Control) -> Result<()> {
+    pub(super) fn cleanup(&self, s: &Stores, c: &Control, ready: bool) -> Result<()> {
+        self.check(true)?;
         let cleanup = s.db[3].unchecked_transaction()?;
+        if ready {
+            projection(&cleanup, &self.installation, c, "ready", None, None)?;
+        }
         for table in ["plugin_file_write_intents", "plugin_file_uploads"] {
             cleanup.execute(
                 &format!(
@@ -31,6 +59,7 @@ impl Session<'_> {
                 params![c.request, self.installation, self.module],
             )?;
         }
+        self.checkpoint("ready")?;
         cleanup.commit()?;
         self.flush_retired(s)
     }

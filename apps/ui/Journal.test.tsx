@@ -1,6 +1,13 @@
 import {test,expect} from "nsh/test";
 import {dayLabel,monthWeeks,moveMonth,parseDay,parseTime} from "./date-grid";
-import {safeAttachmentName} from "./view-resources";
+import {safeAttachmentName,validAttachmentLength} from "./view-resources";
+test("attachment lengths cross the host boundary without numeric coercion",()=>{
+ for(const edge of [31,32,33,53]){
+  for(const delta of [-1n,0n,1n])expect(validAttachmentLength(String((1n<<BigInt(edge))+delta))).toBe(true);
+ }
+ expect(validAttachmentLength("9223372036854775807")).toBe(true);
+ for(const invalid of [1,"","0","01","1.0","-1","+1"," 1","9223372036854775808"])expect(validAttachmentLength(invalid)).toBe(false);
+});
 import {emptyDay,monthEntries} from "../../plugins/journal/src/month-entries";
 import {contentLimit,type Entry} from "../../plugins/journal/src/client";
 import {captureSource} from "../../plugins/capsules/src/Capture";

@@ -110,8 +110,11 @@ fn account_binding_vectors() {
     );
     println!("VECTORS {results}")
 }
+type AdmissionHook = Arc<dyn Fn(&str, u16) + Send + Sync>;
+
 #[derive(Default)]
 struct Service {
+    admission_hook: Mutex<Option<AdmissionHook>>,
     calls: std::sync::atomic::AtomicUsize,
     replies: Mutex<VecDeque<(String, u16, Value)>>,
     requests: Mutex<Vec<String>>,
@@ -130,13 +133,52 @@ impl Service {
 impl AccountTransport for Service {
     fn send(&self, r: AccountRequest<'_>) -> std::io::Result<AccountResponse> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let (path, status, reply) = self
+        let (path, status, mut reply) = self
             .replies
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected {}", r.path));
         assert_eq!(r.path, path);
+        if reply["selection"]["generation"] == "requested-generation" {
+            let claim = wire::decode_value(r.body.unwrap()).unwrap();
+            assert_eq!(claim["previous"], "");
+            assert!(is_id(string(&claim, "generation")));
+            reply["selection"]["generation"] = claim["generation"].clone();
+            for (_, _, item) in self.replies.lock().unwrap().iter_mut() {
+                for field in ["active", "selection"] {
+                    if item[field]["generation"] == "requested-generation" {
+                        item[field]["generation"] = claim["generation"].clone();
+                    }
+                }
+            }
+        }
+        let hook = self.admission_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&path, status);
+        }
+        if path.ends_with("/devices/restore") {
+            assert!(!r.access.is_empty());
+            let registration = wire::decode_value(r.body.unwrap()).unwrap();
+            let header = wire::decode_value(&B64.decode(r.installation.unwrap()).unwrap()).unwrap();
+            assert!(shape(
+                &registration,
+                "deviceId dataSpaceId displayName platform",
+                ""
+            ));
+            assert!(shape(&header, "key displayName platform", ""));
+            assert_eq!(registration["platform"], header["platform"]);
+            assert_eq!(registration["displayName"], header["displayName"]);
+            self.requests.lock().unwrap().push(registration.to_string());
+        }
+        if path.ends_with("/sync/mode") {
+            assert!(r.installation.is_some() && r.body.is_none() && !r.access.is_empty());
+        }
+        if path.ends_with("/sync/writer-proof") {
+            let fields = wire::decode_value(r.body.unwrap()).unwrap();
+            assert_eq!(fields["memberGen"], "7");
+            assert!(r.installation.is_some());
+        }
         if path.starts_with("/api/reeflat/hub/") {
             assert!(r.installation.is_some());
         }
@@ -260,6 +302,199 @@ fn bind(service: &Service) {
     service.ok("account", info());
     service.ok("devices", json!({"bound":true}))
 }
+fn admission_fixture() -> Result<(Arc<Host>, Arc<Service>, String, tempfile::TempDir)> {
+    let (parent, _secrets, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start_on(
+        root,
+        &parent.path().join("settings"),
+        service.clone(),
+        "docker",
+    )?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let binding = json!({"accountId":SPACE,"role":"hub","epoch":id()?});
+    host.save("sync-v1-binding", None, &binding)?;
+    let generation = id()?;
+    *host.channel.lock().unwrap() = Some(Arc::new(sync::Channel {
+        key: Arc::new(sync::SyncKey::derive("admission-fixture", None)?),
+        generation: generation.clone(),
+        term: 1,
+        deadline: Instant::now() + Duration::from_secs(30),
+    }));
+    let query = format!(
+        "hub/devices?writer={}&spaceId={}&generation={generation}&term=1&publish=0",
+        id()?,
+        host.space
+    );
+    Ok((host, service, query, parent))
+}
+
+#[test]
+fn admission_selection_and_presence_do_not_delay_writers() -> Result<()> {
+    for path in [
+        "hub/selection",
+        "hub/presence",
+        "hub/selection/stage",
+        "hub/selection/activate",
+    ] {
+        let (host, service, query, _parent) = admission_fixture()?;
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        *service.admission_hook.lock().unwrap() = Some(Arc::new(move |route, _| {
+            if route.ends_with(path) {
+                entered.send(()).unwrap();
+                let _ = wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(700));
+            }
+        }));
+        service.ok(path, json!({"selection":null}));
+        service.ok(&query, json!({"admitted":true}));
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                host.hub_request(
+                    &Context::default(),
+                    path,
+                    (path != "hub/selection").then(|| json!({})),
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let available = host
+                .accounts
+                .client
+                .as_ref()
+                .unwrap()
+                .state
+                .try_lock()
+                .is_ok();
+            let start = Instant::now();
+            let writer = host.hub_request(&Context::default(), &query, None).unwrap();
+            let _ = done.send(());
+            let elapsed = start.elapsed();
+            pending.join().unwrap().unwrap();
+            println!(
+                "{path} unlocked={available} writer_us={}",
+                elapsed.as_micros()
+            );
+            assert!(available && writer["admitted"] == true);
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_parallel_401_refreshes_once_and_rechecks_each_writer() -> Result<()> {
+    let (host, service, query, _parent) = admission_fixture()?;
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    *service.admission_hook.lock().unwrap() = Some(Arc::new(move |path, status| {
+        if path.contains("/hub/devices?writer=") && status == 401 {
+            entered.send(()).unwrap();
+            waiting
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap();
+        }
+    }));
+    service.reply(&query, 401, json!({"error":"authentication_required"}));
+    service.reply(&query, 401, json!({"error":"authentication_required"}));
+    let mut renewed = login();
+    renewed["accessToken"] = json!("fixture-renewed");
+    service.ok("token/refresh", renewed);
+    service.ok(&query, json!({"admitted":true}));
+    service.ok(&query, json!({"admitted":false}));
+    std::thread::scope(|scope| {
+        let read = || host.hub_request(&Context::default(), &query, None);
+        let first = scope.spawn(read);
+        let second = scope.spawn(read);
+        for _ in 0..2 {
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(
+            host.accounts
+                .client
+                .as_ref()
+                .unwrap()
+                .state
+                .try_lock()
+                .is_ok()
+        );
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let one = first.join().unwrap().unwrap();
+        let two = second.join().unwrap().unwrap();
+        assert_ne!(one["admitted"], two["admitted"]);
+    });
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn admission_discards_stale_negative_or_positive_answers() -> Result<()> {
+    let (host, service, query, _parent) = admission_fixture()?;
+    let weak = Arc::downgrade(&host);
+    *service.admission_hook.lock().unwrap() = Some(Arc::new(move |path, _| {
+        if path.contains("/hub/devices?writer=") {
+            call(&weak.upgrade().unwrap(), "login", credentials());
+        }
+    }));
+    service.ok(&query, json!({"admitted":false}));
+    service.ok("login", login());
+    assert_eq!(
+        host.hub_request(&Context::default(), &query, None),
+        Err(CONFLICT)
+    );
+    let weak = Arc::downgrade(&host);
+    *service.admission_hook.lock().unwrap() = Some(Arc::new(move |_, _| {
+        let host = weak.upgrade().unwrap();
+        let mut slot = host.channel.lock().unwrap();
+        let old = slot.take().unwrap();
+        *slot = Some(Arc::new(sync::Channel {
+            key: old.key.clone(),
+            generation: old.generation.clone(),
+            term: old.term + 1,
+            deadline: old.deadline,
+        }));
+    }));
+    service.ok(&query, json!({"admitted":true}));
+    assert_eq!(
+        host.hub_request(&Context::default(), &query, None),
+        Err(DENIED)
+    );
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn admission_directory_reads_selection_once_per_round() -> Result<()> {
+    let (parent, _secrets, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start_on(
+        root,
+        &parent.path().join("settings"),
+        service.clone(),
+        "android",
+    )?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    host.store_key(&sync::SyncKey::derive("directory-round", None)?, SPACE, "")?;
+    let binding = json!({"role":"client","accountId":SPACE,"epoch":id()?});
+    host.save("sync-v1-binding", None, &binding)?;
+    service.ok("hub/selection", json!({"active":null,"selection":null}));
+    service.ok("hub/devices", json!({"devices":[]}));
+    assert_eq!(
+        host.synchronize_once(&Context::default()),
+        Err(Error("hub_not_found"))
+    );
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
+}
+
 #[test]
 fn reversible_replication() -> Result<()> {
     let (parent, _proof, root) = create()?;
@@ -275,6 +510,7 @@ fn reversible_replication() -> Result<()> {
     let second = id()?;
     let mut previous = None;
     let mut retired = Vec::new();
+    let key = Arc::new(sync::SyncKey::derive("local-channel-test", None)?);
     for cycle in 0..50 {
         let account = if cycle % 2 == 0 { SPACE } else { &second };
         let mut reply = login();
@@ -290,6 +526,13 @@ fn reversible_replication() -> Result<()> {
         host.save("sync-v1-binding", previous.as_ref(), &active)?;
         host.reconcile_replication()?;
         assert!(host.replication_mounted());
+        *host.channel.lock().unwrap() = Some(Arc::new(sync::Channel {
+            key: key.clone(),
+            generation: id()?,
+            term: 1,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
+        }));
+        *host.transfer_grant.lock().unwrap() = Some((id()?, std::time::Instant::now()));
         previous = Some(active);
         if cycle % 2 == 0 {
             let mut paused = previous.clone().unwrap();
@@ -303,6 +546,8 @@ fn reversible_replication() -> Result<()> {
         call(&host, "logout", json!({}));
         assert!(!access.current() && !host.replication_mounted());
         assert!(host.replication.lock().unwrap().is_none());
+        assert!(host.channel.lock().unwrap().is_none());
+        assert!(host.transfer_grant.lock().unwrap().is_none());
         retired.push(access);
         assert!(retired.iter().all(|session| !session.current()));
         assert_eq!(transitions.load(Ordering::Relaxed), 2 * (cycle + 1));
@@ -314,6 +559,37 @@ fn reversible_replication() -> Result<()> {
     host.close();
     assert_eq!(transitions.load(Ordering::Relaxed), 100);
     Ok(())
+}
+fn restore_replies(service: &Service, host: &Host, registered: bool) {
+    service.ok("devices/restore", json!({"restored":true}));
+    service.ok("sync/mode", json!({"memberGen":7,"term":3,"mode":"none"}));
+    if registered {
+        service.reply(
+            "signing-keys/challenge",
+            400,
+            json!({"error":"invalid_argument"}),
+        );
+        return;
+    }
+    let expires = reeflat_contract::now_ms() + 60000;
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    let fields = json!({"accountId":SPACE,"installationId":vault.installation,"purpose":"bind","publicKey":vault.public_key().unwrap(),"memberGen":7,"expiresAt":expires,"nonce":B64.encode([9;32])});
+    service.ok(
+        "signing-keys/challenge",
+        json!({"message":format!("Reeflat signing key v1\n{fields}"),"expiresAt":expires}),
+    );
+    service.ok("signing-keys/bind", json!({"bound":true}));
+}
+fn restored_writer(service: &Service, host: &Host, term: u64, member: u64) {
+    let issued = reeflat_contract::now_ms();
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    let claims = json!({"iss":*ORIGIN,"keyId":KEY,"purpose":"reeflat.writer.v1","scope":"self_hosted_sync","accountId":SPACE,"installationId":vault.installation,"deviceId":host.device,"dataSpaceId":host.space,"publicKey":vault.public_key().unwrap(),"mode":"hub","term":term,"memberGen":member,"issuedAt":issued,"expiresAt":issued+30000});
+    let payload = B64.encode(encode(&claims).unwrap());
+    let signature = signer().sign(format!("Reeflat writer proof v1\n{payload}").as_bytes());
+    service.ok(
+        "sync/writer-proof",
+        json!({"payload":payload,"signature":B64.encode(signature.to_bytes())}),
+    );
 }
 #[test]
 #[ignore]
@@ -846,6 +1122,7 @@ fn sync_directory_and_modes() -> Result<()> {
     );
     assert!(h.replication.lock().unwrap().is_none());
     assert!(!h.replication_mounted());
+    h.replication_started.store(false, Ordering::Release);
     assert_eq!(read("sync.status.read")["protocol"], 2);
     assert_eq!(read("sync.connection.read")["state"], "saved_local");
     assert_eq!(read("sync.relay.mode-review")["mode"], "none");
@@ -1156,6 +1433,236 @@ fn offline_reopen_expiry_and_corruption() -> Result<()> {
     Ok(())
 }
 #[test]
+fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
+    let (parent, _protector, root) = create()?;
+    let service = Arc::new(Service::default());
+    let host = start(root, &parent.path().join("settings"), service.clone())?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let activate = |v: Value| {
+        host.synchronize(
+            &Context::default(),
+            "platform.sync.hosting.activate",
+            &encode(&v).unwrap(),
+        )
+    };
+    let run = |op: &str, v: Value| host.synchronize(&Context::default(), op, &encode(&v).unwrap());
+    let plan = run(
+        "platform.sync.relay.mode-preflight",
+        json!({"context":host.context,"mode":"hub"}),
+    )?;
+    run(
+        "platform.sync.relay.mode-apply",
+        json!({"context":host.context,"mode":"hub","planId":plan["planId"]}),
+    )?;
+    let access = host.sync_access().unwrap();
+    let vault = &host.accounts.client.as_ref().unwrap().vault;
+    let key = sync::SyncKey::derive("recover-original-install", None)?;
+    host.store_key(&key, &access.account_id, "")?;
+    host.set_hub_address("https://127.0.0.1:8443".into());
+    let old = host.setting("sync-v1-binding")?.unwrap();
+    assert_eq!(
+        host.root
+            .inner
+            .lock()
+            .unwrap()
+            .change_maintenance(string(&old, "epoch"), &json!({"action":"seal"}))?["stage"],
+        "active"
+    );
+    let mut paused = old.clone();
+    paused["paused"] = json!(true);
+    paused["revoked"] = json!(true);
+    host.save("sync-v1-binding", Some(&old), &paused)?;
+    service.ok("login", login());
+    call(&host, "login", credentials());
+    let unchanged = || {
+        assert_eq!(
+            host.setting("sync-v1-binding").unwrap(),
+            Some(paused.clone())
+        );
+        assert!(host.channel.lock().unwrap().is_none());
+    };
+    unchanged();
+    let resume = || activate(json!({"context":host.context,"action":"resume"}));
+    let mut other = paused.clone();
+    other["accountId"] = json!(DEVICE);
+    host.save("sync-v1-binding", Some(&paused), &other)?;
+    assert!(resume().is_err());
+    assert_eq!(host.setting("sync-v1-binding")?, Some(other.clone()));
+    host.save("sync-v1-binding", Some(&other), &paused)?;
+    assert!(service.requests.lock().unwrap().is_empty());
+    for (status, expected) in [
+        (409, "device_restore_denied"),
+        (404, "device_restore_unsupported"),
+        (401, "device_restore_login"),
+        (403, "entitlement_required"),
+        (429, "device_restore_busy"),
+        (400, "device_restore_invalid"),
+        (503, "device_restore_unavailable"),
+        (200, "device_restore_unavailable"),
+        (201, "device_restore_unavailable"),
+    ] {
+        service.reply("devices/restore", status, json!({"error":"conflict"}));
+        assert_eq!(resume(), Err(Error(expected)));
+        unchanged();
+        assert_eq!(
+            service.requests.lock().unwrap().pop().unwrap(),
+            host.device_registration(vault).to_string()
+        );
+    }
+    restore_replies(&service, &host, false);
+    let foreign =
+        json!({"hubId":B64.encode([3;32]),"phase":"active","generation":id()?,"epoch":id()?});
+    service.ok(
+        "hub/selection",
+        json!({"active":foreign,"selection":foreign}),
+    );
+    assert!(resume().is_err());
+    unchanged();
+    restore_replies(&service, &host, true);
+    service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
+    assert_eq!(resume(), Err(Error("device_revoked")));
+    unchanged();
+    restore_replies(&service, &host, true);
+    service.ok("hub/selection", json!({"active":null,"selection":null}));
+    service.ok("account", info());
+    service.reply("devices", 409, json!({"error":"conflict"}));
+    assert_eq!(resume(), Err(Error("device_binding_conflict")));
+    unchanged();
+    for attempt in 0..3 {
+        restore_replies(&service, &host, true);
+        service.ok("hub/selection", json!({"active":null,"selection":null}));
+        bind(&service);
+        if attempt == 0 {
+            service.ok("entitlement-key", ring(KEY));
+        }
+        service.ok("entitlements", proof_reply(&host, KEY));
+        service.ok("hub/presence", json!({"published":true}));
+        if attempt == 0 {
+            service.reply(
+                "hub/selection",
+                409,
+                json!({"error":"hub_selection_changed"}),
+            );
+            assert_eq!(resume(), Err(Error("hub_selection_changed")));
+            unchanged();
+            continue;
+        }
+        let identity = digest(encode(&(string(&old, "epoch"), string(&old, "serverKey")))?);
+        let active = json!({"hubId":vault.installation,"epoch":old["epoch"],"hubIdentity":identity,"term":4,"generation":"requested-generation","baseline":"","phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
+        service.ok("hub/selection", json!({"selection":active}));
+        service.ok("hub/selection/stage", json!({}));
+        service.ok("hub/selection/activate", json!({"active":active}));
+        service.ok("hub/selection", json!({"active":active,"selection":active}));
+        restored_writer(&service, &host, 4, if attempt == 1 { 6 } else { 7 });
+        if attempt == 1 {
+            assert!(resume().is_err());
+            unchanged();
+            continue;
+        }
+        let result = resume()?;
+        assert_eq!(result["revoked"], false);
+        assert_eq!(result["active"], true);
+        assert_eq!(
+            host.setting("sync-v1-binding")?.unwrap()["epoch"],
+            old["epoch"]
+        );
+    }
+    let restored = host.setting("sync-v1-binding")?.unwrap();
+    host.save("sync-v1-binding", Some(&restored), &paused)?;
+    for is_client in [false, true] {
+        if is_client {
+            let original = host.setting("sync-v1-binding")?.unwrap();
+            assert_eq!(original["role"], "client");
+            let mut client = original.clone();
+            client["paused"] = json!(true);
+            client["revoked"] = json!(true);
+            host.save("sync-v1-binding", Some(&original), &client)?;
+        }
+        host.channel.lock().unwrap().take();
+        restore_replies(&service, &host, true);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let remote = B64.encode([8; 32]);
+        let pin = digest("next leader");
+        let epoch = string(&old, "epoch");
+        let fingerprint = digest(encode(&(epoch, &pin))?);
+        let generation = id()?;
+        let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":generation,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
+        service.ok("hub/selection", json!({"active":active,"selection":active}));
+        service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
+        bind(&service);
+        service.ok("entitlements", proof_reply(&host, KEY));
+        service.ok("hub/selection", json!({"active":active,"selection":active}));
+        let binding = host.setting("sync-v1-binding")?.unwrap();
+        let maintenance = host
+            .root
+            .inner
+            .lock()
+            .unwrap()
+            .maintenance_review(&binding, false)?;
+        let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{},"lease":"verified","maintenance":maintenance});
+        restored_writer(&service, &host, 5, 7);
+        let owner = access.account_id.clone();
+        let key = sync::SyncKey::import(&key.export())?;
+        let peer = std::thread::spawn(move || -> Result<()> {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let channel = sync::Channel {
+                generation,
+                key: Arc::new(key),
+                term: 5,
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+            };
+            for name in ["header", "sealed"] {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let mut input = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(input.read_line(&mut headers)? > 0);
+                }
+                assert!(headers.starts_with(&format!("POST /api/sync/{name} ")));
+                let size = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let mut bytes = vec![0; size];
+                input.read_exact(&mut bytes)?;
+                let response = if name == "header" {
+                    channel.key.seal(
+                        &encode(&("header", &owner, &remote, &fingerprint, &bytes))?,
+                        &encode(&welcome)?,
+                    )?
+                } else {
+                    let mut reply = 200u16.to_be_bytes().to_vec();
+                    reply.extend(encode(&welcome)?);
+                    channel.key.seal_frames(
+                        sync::RESPONSE,
+                        &channel.scope(&digest(&bytes))?,
+                        &reply,
+                    )?
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                    response.len()
+                )?;
+                socket.write_all(&response)?;
+            }
+            Ok(())
+        });
+        let result = resume().unwrap_or_else(|error| panic!("client={is_client}: {error:?}"));
+        peer.join().unwrap()?;
+        assert_eq!(result["role"], "client");
+        assert_eq!(result["revoked"], false);
+        assert_eq!(host.setting("sync-v1-binding")?.unwrap()["serverKey"], pin);
+    }
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
+}
+#[test]
 fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
     let (parent, _secrets, root) = create()?;
     let service = Arc::new(Service::default());
@@ -1169,7 +1676,8 @@ fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
     assert!(host.matches_hub_address("sync.example.test:8443"));
     assert!(!host.matches_hub_address("sync.example.test"));
     assert!(!host.matches_hub_address("sync.example.test:8443.invalid"));
-    let binding = json!({"role":"client","accountId":account,"epoch":id()?});
+    host.root.prepare_sync_identity()?;
+    let binding = json!({"role":"client","accountId":account,"spaceId":host.space,"epoch":id()?});
     host.save("sync-v1-binding", None, &binding)?;
     service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
     let ctx = Context::default();
@@ -1180,6 +1688,7 @@ fn revoked_client_keeps_local_space_and_stops_network() -> Result<()> {
     let persisted = host.setting("sync-v1-binding")?.unwrap();
     assert_eq!(persisted["paused"], true);
     assert_eq!(persisted["revoked"], true);
+    restore_replies(&service, &host, false);
     service.reply("hub/selection", 401, json!({"error":"device_revoked"}));
     assert_eq!(
         host.synchronize(
@@ -1441,6 +1950,24 @@ fn online_handover_does_not_select_an_unreachable_candidate() -> Result<()> {
     );
     assert_eq!(result, Err(Error("peer_unreachable")));
     assert_eq!(service.calls.load(Ordering::Relaxed) - before, 2);
+    for winner in [
+        json!({"phase":"proposed","hubId":target,"generation":id()?}),
+        json!({"phase":"active","hubId":target,"generation":id()?}),
+    ] {
+        let leader = if winner["phase"] == "active" {
+            &winner
+        } else {
+            &active
+        };
+        service.ok("hub/selection", json!({"active":leader,"selection":winner}));
+        assert_eq!(
+            host.handover(
+                &Context::default(),
+                &json!({"action":"switch","generation":generation,"target":target,"offline":false})
+            ),
+            Err(Error("hub_selection_changed"))
+        );
+    }
     assert!(service.replies.lock().unwrap().is_empty());
     assert_eq!(host.setting("sync-v1-binding")?, Some(current));
     host.close();

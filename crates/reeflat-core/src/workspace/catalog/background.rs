@@ -49,6 +49,9 @@ impl Hub {
         self.intervals.clear();
         self.jobs.clear()
     }
+    pub fn reset_instance(&mut self, binding: &Arc<Binding>) {
+        self.slots.retain(|_, w| !Arc::ptr_eq(&w.source, binding));
+    }
     pub fn retire(&mut self, key: &str) {
         self.slots
             .retain(|_, w| w.source.key() != key && w.target.key() != key);

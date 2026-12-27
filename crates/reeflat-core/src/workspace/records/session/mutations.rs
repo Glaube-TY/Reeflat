@@ -3,15 +3,12 @@ mod asset;
 mod query;
 mod typed;
 impl Stores {
-    pub(in crate::workspace) fn record_snapshot(
-        &self,
-        epoch: Option<&str>,
+    pub(in crate::workspace) fn migration_record(
+        db: &Connection,
         module: &str,
         command: &Value,
-    ) -> Result<Vec<sync::Change>> {
-        let writes = &self.db[1];
-        let snapshot = record_image(writes, module, command)?.ok_or(MISS)?;
-        self.record_changes(epoch, module, command, snapshot)
+    ) -> Result<Value> {
+        record_image(db, module, command)?.ok_or(MISS)
     }
 }
 
@@ -25,12 +22,10 @@ fn record_image(writes: &Connection, module: &str, command: &Value) -> Result<Op
     let mut payload = json!({"revision":row.revision,"createdAt":row.created,"updatedAt":row.updated,"deletedAt":row.deleted.then_some(row.updated)});
     let id_key = plan.as_ref().map_or("entityId", |v| string(v, "idKey"));
     payload[id_key] = json!(entity);
+    let mut names = writes
+        .prepare_cached("SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?")?;
     for (uuid, cell) in &row.cells {
-        let name: String = writes.query_row(
-            "SELECT json_extract(body,'$.Title') FROM sparse_catalog WHERE id=?",
-            [uuid],
-            |r| r.get(0),
-        )?;
+        let name: String = names.query_row([uuid], |r| r.get(0))?;
         payload[name] = if plan.is_some() {
             typed::decode(cell)?
         } else if cell.value.kind == Kind::Clear {
@@ -208,7 +203,7 @@ struct Stored {
     cells: Map<Cell>,
 }
 fn load_row(db: &Connection, group: &str, entity: &str) -> Result<Option<Stored>> {
-    let mut stmt=db.prepare("SELECT revision,created_at,updated_at,deleted,payload FROM sparse_records WHERE collection=? AND entity_id=?")?;
+    let mut stmt=db.prepare_cached("SELECT revision,created_at,updated_at,deleted,payload FROM sparse_records WHERE collection=? AND entity_id=?")?;
     let mut iter = stmt.query(params![group, entity])?;
     let Some(row) = iter.next()? else {
         return Ok(None);
@@ -620,8 +615,16 @@ impl Session<'_> {
         Ok(cmd)
     }
 }
+pub(in crate::workspace) struct ReplicaPlan {
+    module: String,
+    key: String,
+    declaration: String,
+    plan: Value,
+}
+
 pub(in crate::workspace) fn apply_replica(
     db: &Connection,
+    installed: &mut Option<ReplicaPlan>,
     module: &str,
     key: &str,
     entity: &str,
@@ -635,14 +638,26 @@ pub(in crate::workspace) fn apply_replica(
     )?;
     let cells = projection["fields"].as_object().ok_or(ARG)?;
     let schema = string(&projection["fields"]["reeflatCollectionSchema"], "value");
-    if schema != "open" {
-        let plans = Root::compile_records(module, schema.as_bytes())?;
-        require(plans.contains_key(key), DENY)?;
-        Root::install_plans(db, module, plans)?;
-    }
-    let plan = typed::schema(db, module, key)?;
-    require(plan.is_none() == (schema == "open"), CONFLICT)?;
-    let identity = plan.as_ref().map_or("entityId", |p| string(p, "idKey"));
+    let plan = if schema == "open" {
+        require(typed::schema(db, module, key)?.is_none(), CONFLICT)?;
+        None
+    } else {
+        if installed.as_ref().is_none_or(|prior| {
+            prior.key != key || prior.module != module || prior.declaration != schema
+        }) {
+            let plans = Root::compile_records(module, schema.as_bytes())?;
+            require(plans.contains_key(key), DENY)?;
+            Root::install_plans(db, module, plans)?;
+            *installed = Some(ReplicaPlan {
+                module: module.to_owned(),
+                key: key.to_owned(),
+                declaration: schema.to_owned(),
+                plan: typed::schema(db, module, key)?.ok_or(CONFLICT)?,
+            });
+        }
+        Some(&installed.as_ref().ok_or(CONFLICT)?.plan)
+    };
+    let identity = plan.map_or("entityId", |p| string(p, "idKey"));
     require(projection["fields"][identity]["value"] == entity, DENY)?;
     let group = collection(module, key);
     let existing = load_row(db, &group, entity)?;
@@ -677,7 +692,7 @@ pub(in crate::workspace) fn apply_replica(
         require(valid_field(name), ARG)?;
         let value = &cell["value"];
         let uuid = field(module, key, name);
-        let fact = match &plan {
+        let fact = match plan {
             Some(plan) => typed::fact(plan["fields"].get(name).ok_or(ARG)?, value)?,
             None => Fact {
                 kind: Kind::Text,
@@ -710,31 +725,28 @@ pub(in crate::workspace) fn apply_replica(
     )?;
     if row.revision == 0 {
         require(
-            !db.prepare("SELECT 1 FROM entity_ownerships WHERE lower(entity_id)=lower(?)")?
+            !db.prepare_cached("SELECT 1 FROM entity_ownerships WHERE lower(entity_id)=lower(?)")?
                 .exists([entity])?,
             CONFLICT,
         )?;
-        db.execute(
-            "INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)",
-            params![entity, module, key],
-        )?;
-        db.execute(
-            "INSERT INTO sparse_ids VALUES(?,'record',?,?,?)",
-            params![entity, source(module), group, created(entity)],
-        )?;
+        db.prepare_cached("INSERT INTO entity_ownerships VALUES(?,'module',?,?,NULL,NULL)")?
+            .execute(params![entity, module, key])?;
+        db.prepare_cached("INSERT INTO sparse_ids VALUES(?,'record',?,?,?)")?
+            .execute(params![entity, source(module), group, created(entity)])?;
     } else {
-        require(db.prepare("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND owner_domain_key=? AND entity_type_key=? AND purged_at IS NULL")?.exists(params![entity,module,key])?,DENY)?;
+        require(db.prepare_cached("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND owner_domain_key=? AND entity_type_key=? AND purged_at IS NULL")?.exists(params![entity,module,key])?,DENY)?;
     }
     let revision = revision.max(row.revision + 1);
-    db.execute("INSERT INTO sparse_records VALUES(?,?,?,'',?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET deleted=excluded.deleted,revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,payload=excluded.payload",params![entity,group,deleted,created_at,revision,updated_at,deleted.then_some(updated_at),body(&row.cells)?])?;
+    db.prepare_cached("INSERT INTO sparse_records VALUES(?,?,?,'',?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET deleted=excluded.deleted,revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,payload=excluded.payload")?.execute(params![entity,group,deleted,created_at,revision,updated_at,deleted.then_some(updated_at),body(&row.cells)?])?;
     if key == ASSETS && !deleted {
         require(values["manifest"]["attachmentId"] == entity, ARG)?;
         Session::persist_asset(module, db, &values, row.revision != 0)?;
     }
     if let Some(plan) = plan {
         let cmd = json!({"entityId":entity,"operation":if deleted{"delete"}else{"update"}});
-        Session::constraints(module, None, db, &plan, &row, &cmd)?;
+        Session::constraints(module, None, db, plan, &row, &cmd)?;
     }
-    db.execute("UPDATE sparse_clock SET revision=revision+1", [])?;
+    db.prepare_cached("UPDATE sparse_clock SET revision=revision+1")?
+        .execute([])?;
     Ok(())
 }

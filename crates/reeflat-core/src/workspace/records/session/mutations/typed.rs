@@ -368,11 +368,10 @@ impl Session<'_> {
     ) -> Result<()> {
         let key = string(plan, "key");
         let entity = string(cmd, "entityId");
-        db.execute("DELETE FROM plugin_unique_keys WHERE entity_id=?", [entity])?;
-        db.execute(
-            "DELETE FROM plugin_record_references WHERE entity_id=?",
-            [entity],
-        )?;
+        db.prepare_cached("DELETE FROM plugin_unique_keys WHERE entity_id=?")?
+            .execute([entity])?;
+        db.prepare_cached("DELETE FROM plugin_record_references WHERE entity_id=?")?
+            .execute([entity])?;
         let mut values = json!({});
         for (name, spec) in plan["fields"].as_object().ok_or(BAD)? {
             let uuid = field(module, key, name);
@@ -391,11 +390,9 @@ impl Session<'_> {
                 && !value.is_null()
             {
                 let id = value.as_str().ok_or(ARG)?;
-                require(db.prepare("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,module,target,row.revision==0&&plan.get("reference").is_some()])?,CONFLICT)?;
-                db.execute(
-                    "INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)",
-                    params![module, key, entity, name, target, id],
-                )?;
+                require(db.prepare_cached("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,module,target,row.revision==0&&plan.get("reference").is_some()])?,CONFLICT)?;
+                db.prepare_cached("INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)")?
+                    .execute(params![module, key, entity, name, target, id])?;
             }
             values[name] = match kind(spec)? {
                 Kind::Boolean => value.as_bool().map_or(Value::Null, |b| json!(i64::from(b))),
@@ -439,10 +436,16 @@ impl Session<'_> {
                     .collect::<Vec<_>>();
                 if !tuple.iter().any(Value::is_null) {
                     require(
-                        db.execute(
+                        db.prepare_cached(
                             "INSERT OR IGNORE INTO plugin_unique_keys VALUES(?,?,?,?,?)",
-                            params![module, key, entity, index, canonical(&json!(tuple))?],
-                        )? == 1,
+                        )?
+                        .execute(params![
+                            module,
+                            key,
+                            entity,
+                            index,
+                            canonical(&json!(tuple))?
+                        ])? == 1,
                         CONFLICT,
                     )?
                 }

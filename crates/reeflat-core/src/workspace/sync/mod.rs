@@ -21,12 +21,31 @@ impl Channel {
         let mut plain = (header.len() as u32).to_be_bytes().to_vec();
         plain.extend(header);
         plain.extend(body.unwrap_or_default());
-        self.key.seal(&self.scope("request")?, &plain)
+        self.key
+            .seal_frames(REQUEST, &self.scope("request")?, &plain)
     }
-    fn reply(&self, request: &[u8], packet: &[u8]) -> Result<(u16, Vec<u8>)> {
-        let mut plain = self.key.open(&self.scope(&digest(request))?, packet)?;
+    fn reply(&self, request: &[u8], status: u16, packet: &[u8]) -> Result<(u16, Vec<u8>)> {
+        require(status != 426, VERSION)?;
+        require(status == 200, Error("hub_lease_expired"))?;
+        let mut plain = self
+            .key
+            .open_frames(RESPONSE, &self.scope(&digest(request))?, packet)?;
         require(plain.len() >= 2, INVALID)?;
-        Ok((u16::from_be_bytes([plain[0], plain[1]]), plain.split_off(2)))
+        let status = u16::from_be_bytes([plain[0], plain[1]]);
+        if status == 403 && parse(&plain[2..]).is_ok_and(|v| v["error"] == "device_revoked") {
+            return Err(Error("device_revoked"));
+        }
+        Ok((status, plain.split_off(2)))
+    }
+}
+impl Response {
+    pub(crate) fn revoked() -> Result<Self> {
+        Ok(Self {
+            status: 403,
+            media: "application/json",
+            stream: None,
+            body: encode(&json!({"error":"device_revoked"}))?,
+        })
     }
 }
 mod client;
@@ -36,10 +55,12 @@ pub use client::*;
 mod cold;
 mod engine;
 mod relay;
+mod segments;
 pub use cold::*;
 pub use engine::*;
 pub use protocol::*;
 pub use relay::*;
+pub(crate) use segments::*;
 pub use startup::*;
 #[cfg(test)]
 pub(super) mod tests;

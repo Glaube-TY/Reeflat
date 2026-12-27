@@ -4,7 +4,11 @@ use std::io::{Cursor, Write};
 use std::time::Instant;
 
 const INLINE: usize = 65536;
-const RESERVE: u64 = 32 << 20;
+const RESERVE: u64 = 64 << 20;
+pub fn attachment_length(text: &str) -> Option<u64> {
+    let length = text.parse::<i64>().ok()?;
+    (length >= 0 && length.to_string() == text).then_some(length as u64)
+}
 
 pub(super) enum Content {
     Packed(Vec<u8>),
@@ -172,7 +176,7 @@ impl AttachmentReader {
         require(hex_digest(hash) == self.hash, BAD)
     }
 }
-fn hex_digest(hash: Context) -> String {
+pub(super) fn hex_digest(hash: Context) -> String {
     hash.finish()
         .as_ref()
         .iter()
@@ -208,7 +212,10 @@ impl Root {
             .1
             .saturating_sub(RESERVE)
             .min(i64::MAX as u64);
-        require(length != Some(0), INVALID)?;
+        require(
+            length.is_none_or(|size| (1..=i64::MAX as u64).contains(&size)),
+            INVALID,
+        )?;
         Ok(AttachmentWriter {
             root: self.clone(),
             folder,
@@ -238,7 +245,16 @@ impl AttachmentWriter {
     }
     pub fn append(&mut self, chunk: &[u8]) -> Result<()> {
         let end = self.size.checked_add(chunk.len() as u64).ok_or(INVALID)?;
-        require(end <= self.capacity, Error("insufficient_space"))?;
+        if self.size >> 24 != end >> 24 {
+            let free = snapshots::available(&self.folder)?
+                .1
+                .saturating_sub(RESERVE);
+            self.capacity = self.size.saturating_add(free).min(i64::MAX as u64);
+        }
+        require(
+            self.expected.unwrap_or(end).max(end) <= self.capacity,
+            Error("insufficient_space"),
+        )?;
         require(self.expected.is_none_or(|size| end <= size), INVALID)?;
         if self.output.is_none() && end > INLINE as u64 {
             let stage = Staging::new(&self.folder)?;

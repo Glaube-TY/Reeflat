@@ -129,11 +129,36 @@ fn transfer(mut input: impl Read, mut out: impl Write, limit: u64) -> Result<(u6
     }
     Ok((total, hash))
 }
+fn immutable_object(name: &str) -> bool {
+    name.starts_with(OBJECTS)
+        || name
+            .strip_prefix("files/.platform/transfers/")
+            .is_some_and(valid_digest)
+        || name
+            .strip_prefix("files/")
+            .and_then(|path| path.split_once('/'))
+            .and_then(|(_, path)| path.strip_prefix(".reeflat/versions/"))
+            .is_some_and(is_id)
+}
 fn walk(root: &Path, dir: &str, names: &mut Vec<String>, large: &mut Vec<String>) -> Result<()> {
     let folder = root.join(dir);
     let pin = Pin::new(&folder)?;
     for entry in entries(&folder)? {
         let leaf_name = entry.file_name().and_then(|v| v.to_str()).ok_or(UNSAFE)?;
+        if dir == "files/.platform"
+            && leaf_name.strip_prefix(".reeflat-").is_some_and(is_id)
+            && entry.is_dir()
+        {
+            continue;
+        }
+        if dir == "files/.platform/transfers"
+            && (leaf_name.strip_prefix(".reeflat-").is_some_and(is_id)
+                || [".incoming", ".verified", ".migration"]
+                    .iter()
+                    .any(|suffix| leaf_name.strip_suffix(suffix).is_some_and(valid_digest)))
+        {
+            continue;
+        }
         let name = format!("{dir}/{leaf_name}");
         require(present(&entry)?, CHANGED)?;
         if entry.is_dir() {
@@ -178,6 +203,37 @@ impl Stores {
     }
     pub(super) fn backup(&self, output: &Path, snapshot: bool) -> Result<BackupMetadata> {
         self.check()?;
+        Archive {
+            path: &self.path,
+            g: &self.g,
+            db: &self.db,
+            members: self.sources()?,
+        }
+        .write(
+            output,
+            snapshot,
+            || {},
+            |_, metadata| {
+                self.check()?;
+                Ok(metadata)
+            },
+        )
+    }
+}
+pub(super) struct Archive<'a> {
+    pub path: &'a Path,
+    pub g: &'a Generation,
+    pub db: &'a [Connection; 4],
+    pub members: Vec<String>,
+}
+impl Archive<'_> {
+    pub(super) fn write<T>(
+        self,
+        output: &Path,
+        snapshot: bool,
+        release: impl FnOnce(),
+        verify: impl FnOnce(&Path, BackupMetadata) -> Result<T>,
+    ) -> Result<T> {
         let parent = output.parent().ok_or(UNSAFE)?;
         #[cfg(windows)]
         if !snapshot {
@@ -201,7 +257,7 @@ impl Stores {
         )?;
         if snapshot {
             require(parent == self.path.join("database/snapshots"), UNSAFE)?
-        } else if let Ok(name) = output.strip_prefix(&self.path) {
+        } else if let Ok(name) = output.strip_prefix(self.path) {
             require(
                 !managed(&name.to_string_lossy().replace('\\', "/").to_lowercase()),
                 UNSAFE,
@@ -210,7 +266,6 @@ impl Stores {
         ensure_dir(parent)?;
         let pin = Pin::new(parent)?;
         require(!present(output)?, CONFLICT)?;
-        recovery::references(&self.path, &self.db[1])?;
         let stage = Staging::new(parent)?;
         let archive = stage.path.join("backup.zip");
         let mut zip = ZipWriter::new(File::create_new(&archive)?);
@@ -246,15 +301,30 @@ impl Stores {
             index.push(b'\n');
             limits(names.len(), 1, index.len() as u64)
         };
+        for name in self.members.iter().filter(|n| !immutable_object(n)) {
+            add(name.clone(), &self.path.join(name))?
+        }
+        release();
         for (i, role) in ROLES.iter().enumerate() {
+            self.db[i].backup("main", stage.path.join(role), None)?;
+            if self.db[i].is_readonly("main")? {
+                self.db[i].execute_batch("ROLLBACK")?;
+            }
+        }
+        let state = Connection::open_with_flags(
+            stage.path.join("state"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        recovery::references(self.path, &state)?;
+        drop(state);
+        for role in ROLES {
             let copy = stage.path.join(role);
-            self.db[i].backup("main", &copy, None)?;
             add(
                 format!("{GENERATIONS}/{}/{role}.sqlite", self.g.generation),
                 &copy,
             )?;
         }
-        for name in self.sources()? {
+        for name in self.members.into_iter().filter(|n| immutable_object(n)) {
             let file = self.path.join(&name);
             add(name, &file)?
         }
@@ -287,12 +357,19 @@ impl Stores {
             zip.write_all(&body)?
         }
         zip.finish()?.sync_all()?;
-        self.check()?;
+        let stamp = || -> Result<_> {
+            let file = open_file(&archive)?;
+            let stat = file.metadata()?;
+            Ok((identity(&file)?, stat.len(), stat.modified()?))
+        };
+        let original = stamp()?;
+        let result = verify(&archive, m)?;
         pin.verify()?;
+        require(stamp()? == original, CHANGED)?;
         fs::hard_link(&archive, output)?;
         fs::remove_file(archive)?;
         pin.sync()?;
-        Ok(m)
+        Ok(result)
     }
 }
 pub(super) fn ensure_dir(path: &Path) -> Result<()> {
@@ -407,15 +484,17 @@ pub(super) fn unpack(
     raw.clear();
     transfer(zip.by_name(INDEX)?, &mut raw, idx)?;
     let list = members(&raw, &m, &sizes)?;
-    let mut total = 0;
+    let mut total = 0u64;
+    let mut required = 64u64 << 20;
     for entry in &list {
+        required = required.checked_add(entry.bytes).ok_or(BAD)?;
         let name = entry.path.to_lowercase();
         if name.starts_with(OBJECTS) || name.starts_with(INCOMING) {
             require(
                 name.rsplit('/').next().is_some_and(valid_digest) && entry.bytes <= 64 << 20,
                 BAD,
             )?;
-            total += entry.bytes;
+            total = total.checked_add(entry.bytes).ok_or(BAD)?;
             require(
                 total <= (8 << 30) + (256 << 20),
                 Error("insufficient_storage"),
@@ -423,7 +502,7 @@ pub(super) fn unpack(
         }
     }
     require(
-        snapshots::available(stage)?.1 >= total + (64 << 20),
+        snapshots::available(stage)?.1 >= required,
         Error("insufficient_storage"),
     )?;
     for entry in list {

@@ -235,6 +235,218 @@ pub(in crate::workspace::catalog) fn view_call(
     unpack(outcome)
 }
 #[test]
+fn notes_fault_after_commit_preserves_receipt_and_discovery() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let binding = host.binding("notes")?;
+        let scoped = host.scoped(actor(&binding));
+        let service = binding.service.as_ref().unwrap();
+        let ctx = Context::default();
+        let note = id()?;
+        let request = id()?;
+        let create =
+            json!({"noteId":note,"requestId":request,"title":"Islet","body":"Coast","tags":[]});
+        let mut writes = 0;
+        let fault = service.invoke("operation", "create", &create, |method, input| {
+            let raw = serde_json::from_str::<Box<RawValue>>(input).unwrap();
+            let result = scoped.invoke(&ctx, method, Some(&raw));
+            let may_write = result.may_write;
+            let value = unpack(result).unwrap();
+            if method == "files.write" {
+                writes += 1;
+                assert!(may_write);
+                return reeflat_runner::Reply {
+                    envelope: json!({"value":"x".repeat(320000)}),
+                    may_write,
+                };
+            }
+            reeflat_runner::Reply {
+                envelope: json!({"value":value}),
+                may_write,
+            }
+        });
+        assert_eq!(fault, Err(reeflat_runner::Rejection::Unknown));
+        host.retire();
+        assert!(Arc::ptr_eq(&binding, &host.binding("notes")?));
+        assert!(
+            scoped
+                .discover(&ctx)
+                .iter()
+                .any(|op| op.operation_id == "notes/create")
+        );
+        let saved = view_call(api, &notes, "notes/read", json!({"fileId":note}))?;
+        assert!(string(&saved, "text").contains("Coast"));
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(writes, 1);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore]
+fn large_notes_workspace_resolves_known_references_without_listing() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        use std::time::Instant;
+        let asset = id()?;
+        let contents = b"shore,ridge\n";
+        let stage = host
+            .attachment_writer(Some(contents.len() as u64))?
+            .import(&contents[..])?;
+        let request = json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":stage["hash"],"name":"coast.csv","extension":"csv","length":stage["size"],"ticket":stage["ticket"]});
+        let saved = view_call(api, &notes, "notes/asset-begin", request)?;
+        assert_eq!(saved["asset"]["assetId"], asset);
+        let binding = host.binding("notes")?;
+        let scoped = host.scoped(actor(&binding));
+        let service = binding.service.as_ref().unwrap();
+        let ctx = Context::default();
+        let ids = (0..4338).map(|_| id()).collect::<Result<Vec<_>>>()?;
+        let mut chunks = std::collections::HashMap::new();
+        let mut files = Vec::new();
+        for (index, note) in ids.iter().enumerate() {
+            let title = if index == 2 {
+                "Page 1".to_owned()
+            } else {
+                format!("Page {index}")
+            };
+            let parent = if index == 2 {
+                format!("\"parentId\": \"{}\"\n", ids[0])
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "---\n\"id\": \"{note}\"\n\"title\": \"{title}\"\n\"tags\": []\n\"created\": \"2026-12-01T00:00:00.000Z\"\n\"updated\": \"2026-12-01T00:00:00.000Z\"\n{parent}---\n"
+            );
+            let mut file = json!({"fileId":note,"fileExtension":"md","mime":"text/markdown","revision":1,"versionId":id()?,"contentHash":digest(&text),"deleted":false,"size":text.len()});
+            files.push(file.clone());
+            file["offset"] = json!(0);
+            file["nextOffset"] = Value::Null;
+            file["text"] = json!(text);
+            chunks.insert(note.clone(), file);
+        }
+        let longest = std::cell::Cell::new(0);
+        let invoke = |key: &str, request: Value, direct: bool| {
+            let start = Instant::now();
+            let mut reads = 0;
+            let mut turn = start;
+            let result=service.invoke("operation",key,&request,|method,input|{
+                longest.set(longest.get().max(turn.elapsed().as_micros()));
+                let args:Value=serde_json::from_str(input).unwrap();
+                let value=match method {
+                    "files.list"=>{
+                        let limit=args["limit"].as_u64().unwrap() as usize;
+                        if direct {assert_eq!(limit,1);assert!(args["cursor"].is_string());}
+                        let offset=args["cursor"].as_str().map_or(0,|cursor|cursor.parse::<usize>().unwrap());
+                        let end=(offset+limit).min(files.len());
+                        json!({"items":&files[offset..end],"state":"stable","conflictCount":0,"nextCursor":(end<files.len()).then(||end.to_string())})
+                    }
+                    "files.index.displays" if !direct=>Value::Null,
+                    "files.index.summaries" if direct=>{
+                        let page=args["fileIds"].as_array().unwrap();
+                        assert!(page.len()<=5);
+                        Value::Array(page.iter().map(|key|chunks[key.as_str().unwrap()].clone()).collect())
+                    }
+                    "files.read.chunk" if chunks.contains_key(string(&args,"fileId"))=>{
+                        reads+=1;
+                        chunks[string(&args,"fileId")].clone()
+                    }
+                    _=>{
+                        let raw=serde_json::from_str::<Box<RawValue>>(input).unwrap();
+                        let reply=scoped.invoke(&ctx,method,Some(&raw));
+                        assert!(!reply.may_write,"{method}");
+                        unpack(reply).unwrap()
+                    }
+                };
+                turn=Instant::now();
+                reeflat_runner::Reply{envelope:json!({"value":value}),may_write:false}
+            }).unwrap_or_else(|reason|panic!("{key} {request}: {reason:?}"));
+            longest.set(longest.get().max(turn.elapsed().as_micros()));
+            if direct {
+                assert!(reads <= 3);
+                println!(
+                    "reference_direct_us={} header_reads={reads}",
+                    start.elapsed().as_micros()
+                );
+            }
+            result
+        };
+        let insert = json!({"fileId":ids[2],"kind":"asset","targetId":asset});
+        let resolved = invoke("resolve-reference", insert.clone(), true);
+        assert_eq!(resolved["hash"], stage["hash"]);
+        let link = json!({"fileId":ids[0],"kind":"note","targetId":ids[2]});
+        let qualified = invoke("resolve-reference", link.clone(), true);
+        assert_eq!(
+            invoke(
+                "resolve-reference",
+                json!({"fileId":ids[2],"reference":format!("rf-asset:{asset}")}),
+                true
+            ),
+            resolved
+        );
+        for mut query in [
+            json!({"kind":"all"}),
+            json!({"kind":"link-targets","query":"Page"}),
+        ] {
+            longest.set(0);
+            let mut completed = 0;
+            let mut slowest = 0;
+            loop {
+                let start = Instant::now();
+                let page = invoke("workspace", query.clone(), false);
+                slowest = slowest.max(start.elapsed().as_micros());
+                if page["loading"].is_null() {
+                    assert_eq!(page["totalCount"], files.len());
+                    let mut follow = query.clone();
+                    follow.as_object_mut().unwrap().remove("continuation");
+                    let order = if query["kind"] == "all" {
+                        "title"
+                    } else {
+                        "path"
+                    };
+                    let mut prior = String::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut next = page;
+                    loop {
+                        for item in next["items"].as_array().unwrap() {
+                            assert!(seen.insert(string(item, "fileId").to_owned()));
+                            assert!(prior.as_str() <= string(item, order));
+                            prior = string(item, order).to_owned();
+                        }
+                        if next["nextCursor"].is_null() {
+                            break;
+                        }
+                        follow["cursor"] = next["nextCursor"].clone();
+                        next = invoke("workspace", follow.clone(), false);
+                    }
+                    assert_eq!(seen.len(), files.len());
+                    break;
+                }
+                let count = page["loading"]["completed"].as_u64().unwrap();
+                assert!(count > completed);
+                completed = count;
+                query["continuation"] = page["loading"]["cursor"].clone();
+            }
+            println!(
+                "workspace_kind={} progress={completed} max_operation_us={slowest} max_turn_upper_us={}",
+                query["kind"],
+                longest.get()
+            );
+        }
+        let href = json!({"fileId":ids[2],"href":resolved["href"]});
+        assert_eq!(invoke("resolve-reference", href, false), resolved);
+        assert_eq!(invoke("resolve-reference", insert, true), resolved);
+        assert_eq!(invoke("resolve-reference", link, true), qualified);
+        assert_eq!(
+            invoke(
+                "resolve-reference",
+                json!({"fileId":ids[0],"wiki":qualified["wiki"]}),
+                false
+            ),
+            qualified
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn cold_index_builtin_notes() -> Result<()> {
     with_services(|_host, api, notes, _tasks| {
         let invoke = |key: &str, input| view_call(api, &notes, &format!("notes/{key}"), input);
@@ -808,7 +1020,12 @@ impl Platform for AttachmentViewer {
 fn native_attachment_receipts() -> Result<()> {
     with_services(|host, api, notes, _| {
         let invoke = |op: &str, input: Value| view_call(api, &notes, &format!("notes/{op}"), input);
-        assert!(host.attachment_writer(Some(u64::MAX))?.shortage().is_some());
+        assert!(host.attachment_writer(Some(u64::MAX)).is_err());
+        assert!(
+            host.attachment_writer(Some(i64::MAX as u64))?
+                .shortage()
+                .is_some()
+        );
         assert!(
             host.attachment_writer(Some(9))?
                 .import(&b"short"[..])
@@ -889,7 +1106,7 @@ fn attachment_sync_boundary() -> Result<()> {
                 configured = Some(snapshot);
             }
             let status = synchronization::mode::progress(&host.root.inner.lock().unwrap())?;
-            assert_eq!(status["attachmentLimit"], if enabled { limit } else { 0 });
+            assert!(status.get("attachmentLimit").is_none());
         }
         Ok(())
     })

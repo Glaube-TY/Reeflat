@@ -4,6 +4,12 @@ use reeflat_contract::foundation::{
     self as f, Cell, Definition, Grants, IdentityKind as Class, Kind, Manifest, Value as Fact,
 };
 use std::io::Write;
+pub struct FileImport {
+    pub file_id: String,
+    pub request_id: String,
+    pub path: String,
+    pub content: Vec<u8>,
+}
 mod checkpoint;
 pub use checkpoint::{SparseCheckpoint, SparsePack, SparseSeal};
 mod export;

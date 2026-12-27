@@ -57,13 +57,27 @@ fn browser_uri(uri: &str, secret: &str, wechat: bool) -> bool {
         .iter()
         .all(|(k, v)| fields.get(k) == Some(v))
 }
-impl Flow<'_> {
-    fn refreshed(&mut self) -> AccountResult<Value> {
+impl Flow<'_, '_> {
+    pub(super) fn refreshed(&mut self) -> AccountResult<Value> {
+        if self.state.token_refreshing
+            || self
+                .state
+                .admission_refresh
+                .as_ref()
+                .is_some_and(|(revision, flight)| {
+                    revision == &self.stored.revision && flight.get().is_none()
+                })
+        {
+            return Err(STALE);
+        }
         if self.stored.value.is_null() {
             return Err(AUTH);
         }
         let refresh = json!({"refreshToken":self.stored.value["refreshToken"]});
-        let result = self.request("token/refresh", Some(refresh), false)?;
+        self.state.token_refreshing = true;
+        let refreshed = self.request("token/refresh", Some(refresh), false);
+        self.state.token_refreshing = false;
+        let result = refreshed?;
         let next = session(result, None).map_err(|_| UNCERTAIN)?;
         if self.c.session()?.revision != self.stored.revision {
             return Err(STALE);
@@ -107,6 +121,9 @@ impl Flow<'_> {
             result = self.request("account", None, true)
         }
         let next = session(result?, Some(&self.stored.value))?;
+        if !claim && next == self.stored.value {
+            return Ok(status(&next, true));
+        }
         self.save(next)
     }
     fn send(&mut self, path: &str, input: Value, signed: bool) -> AccountResult<Value> {

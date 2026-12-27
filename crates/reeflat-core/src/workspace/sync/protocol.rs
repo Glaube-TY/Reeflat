@@ -1,10 +1,139 @@
 use super::*;
+pub const STREAM_FORMAT: &str = "authenticated-windows-v1";
+pub const BLOCK_BYTES: usize = 256 << 10;
+pub const WINDOW_BYTES: usize = 4 * BLOCK_BYTES;
+pub const WIRE_LIMIT: usize = MAX_PULL + 65536;
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ObjectWindow {
+    pub epoch: String,
+    pub blob: Blob,
+    pub offset: Option<Sequence>,
+    pub download: bool,
+}
+impl ObjectWindow {
+    pub(crate) fn decode(bytes: &mut &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(&cold::read_frame(bytes, 1024)?)?)
+    }
+    pub fn encode(&self, contents: &[u8]) -> Result<Vec<u8>> {
+        let header = encode(self)?;
+        require(
+            header.len() <= 1024 && contents.len() <= WINDOW_BYTES,
+            LIMIT,
+        )?;
+        let mut bytes = Vec::with_capacity(header.len() + 4 + contents.len());
+        cold::frame(&mut bytes, &header)?;
+        bytes.extend_from_slice(contents);
+        Ok(bytes)
+    }
+}
 pub const PREFIX: &str = "/api/sync";
+pub(crate) fn hub_target<'a>(method: &str, target: &'a str) -> Result<(&'a str, &'a str)> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let endpoint = path
+        .strip_prefix(PREFIX)
+        .and_then(|p| p.strip_prefix('/'))
+        .ok_or(Error("not_found"))?;
+    require(
+        !endpoint.is_empty()
+            && endpoint
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/'))
+            && !query.contains('#')
+            && (path == target
+                || method == "GET"
+                    && matches!(endpoint, "pull" | "events" | "cold-v2" | "cold-v1/pack")),
+        INVALID,
+    )?;
+    Ok((endpoint, query))
+}
 pub const MAX_BATCH: usize = 1 << 20;
 pub const MAX_PULL: usize = 4 << 20;
 pub const MAX_HELD: usize = 16 << 20;
 pub const MAX_OBJECT: usize = 64 << 20;
 pub const ENVELOPE: usize = MAX_BATCH + 4 * 16 + 1;
+const INLINE_LIMIT: usize = 4096;
+pub(super) fn inline_file(units: &[Unit]) -> Option<&Blob> {
+    let [unit] = units else { return None };
+    let mut files = unit.changes.iter().filter(|c| !c.blobs.is_empty());
+    let change = files.next()?;
+    let [blob] = change.blobs.as_slice() else {
+        return None;
+    };
+    (change.domain == "platform"
+        && change.kind == "file-object"
+        && (1..=INLINE_LIMIT as i64).contains(&blob.bytes.0)
+        && files.next().is_none())
+    .then_some(blob)
+}
+pub(super) fn attach_inline(message: &[u8], content: &[u8]) -> Result<Vec<u8>> {
+    require(
+        !message.is_empty()
+            && (1..=INLINE_LIMIT).contains(&content.len())
+            && message.len() + 4 + content.len() <= ENVELOPE,
+        LIMIT,
+    )?;
+    let mut packed = Vec::with_capacity(4 + content.len() + message.len());
+    packed.extend([0, 1]);
+    packed.extend((content.len() as u16).to_be_bytes());
+    packed.extend(content);
+    packed.extend(message);
+    Ok(packed)
+}
+pub(super) fn split_inline(packet: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
+    if packet.first() != Some(&0) {
+        return Ok((packet, None));
+    }
+    require(
+        packet.len() >= 4 && packet.len() <= ENVELOPE && packet[1] == 1,
+        INVALID,
+    )?;
+    let size = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    require(
+        (1..=INLINE_LIMIT).contains(&size) && packet.len() > size + 4,
+        INVALID,
+    )?;
+    Ok((&packet[size + 4..], Some(&packet[4..size + 4])))
+}
+pub(super) fn inline_bytes(root: &Root, units: &[Unit], size: usize) -> Result<Option<Vec<u8>>> {
+    let Some(blob) = inline_file(units).filter(|b| size + 4 + b.bytes.0 as usize <= ENVELOPE)
+    else {
+        return Ok(None);
+    };
+    let mut file = root.sync_object(blob)?;
+    let bytes = read_part(&mut file, blob.bytes.0 as u64, 0)?;
+    require(digest(&bytes) == blob.sha256, INTEGRITY)?;
+    Ok(Some(bytes))
+}
+pub(super) fn install_inline(root: &Root, units: &[Unit], bytes: &[u8]) -> Result<()> {
+    let blob = inline_file(units).ok_or(INVALID)?;
+    require(
+        bytes.len() as i64 == blob.bytes.0 && digest(bytes) == blob.sha256,
+        INTEGRITY,
+    )?;
+    if root.sync_object(blob).is_err() {
+        root.store_sync_object(blob, bytes)?;
+    }
+    Ok(())
+}
+#[test]
+fn bounded_inline_frame() -> Result<()> {
+    let frame = window(&[b"batch"])?;
+    assert_eq!(split_inline(&frame)?, (frame.as_slice(), None));
+    let content = vec![3; INLINE_LIMIT];
+    let wire = attach_inline(&frame, &content)?;
+    assert_eq!(
+        split_inline(&wire)?,
+        (frame.as_slice(), Some(content.as_slice()))
+    );
+    for n in 1..=4 + content.len() {
+        assert!(split_inline(&wire[..n]).is_err());
+    }
+    assert!(attach_inline(&frame, &vec![0; INLINE_LIMIT + 1]).is_err());
+    assert!(attach_inline(&vec![1; ENVELOPE], &content).is_err());
+    assert!(split_inline(&[0, 2, 0, 1, 8, 9]).is_err());
+    Ok(())
+}
 pub const PUSH_MEDIA: &str = "application/vnd.reeflat.push-v1";
 pub const VERSION: Error = Error("protocol_version");
 pub fn capabilities() -> Value {
@@ -68,11 +197,15 @@ pub fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
     require(bytes.is_empty(), invalid)?;
     Ok(out)
 }
-pub fn signing_bytes(request: &Value, server: &str, join: bool) -> Result<Vec<u8>> {
+pub(crate) fn check_protocol(request: &Value) -> Result<()> {
     require(
-        request["protocol"] == 2 && request["requiredFeatures"] == json!([SPARSE_FORMAT]),
+        request["protocol"] == 2
+            && request["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT]),
         VERSION,
-    )?;
+    )
+}
+pub fn signing_bytes(request: &Value, server: &str, join: bool) -> Result<Vec<u8>> {
+    check_protocol(request)?;
     let mut v = request.clone();
     v["deviceSignature"] = json!("");
     let (name, body) = if join {

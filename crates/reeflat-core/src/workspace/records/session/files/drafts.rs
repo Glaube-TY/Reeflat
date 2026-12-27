@@ -385,6 +385,10 @@ impl Session<'_> {
         let file = string(v, "fileId");
         let request = string(v, "requestId");
         let expected = number(v, "expectedRevision");
+        if let Some(name) = v["presentationPath"].as_str() {
+            require(op == "files.write" && expected == 0, ARG)?;
+            valid_path(name)?;
+        }
         if let Some(c) = self.committed(s, request)? {
             require(
                 c.file == file
@@ -404,6 +408,7 @@ impl Session<'_> {
                     CONFLICT,
                 )?
             }
+            self.settle(s, &c).map_err(|_| UNKNOWN)?;
             return Ok(c.committed());
         }
         require(self.draft(s, request, true)?.is_none(), CONFLICT)?;
@@ -412,13 +417,21 @@ impl Session<'_> {
         }
         if op == "files.write" {
             if let Some(name) = v["presentationPath"].as_str() {
-                require(expected == 0, ARG)?;
                 self.check_location(s, file, name)?
             }
             let bytes = frame(v)?;
             let mut c = self.new_control(s, v)?;
             c.content_hash = digest(&bytes);
             c.size = bytes.len() as u64;
+            if let Some(name) = v["presentationPath"].as_str()
+                && self.module != "platform"
+                && c.expected_state.is_none()
+                && name.split('/').count() <= 2
+                && name.rsplit_once('/').map(|p| p.0)
+                    == c.relative_path.rsplit_once('/').map(|p| p.0)
+            {
+                return self.publish_at(s, &c, &bytes, Some(name));
+            }
             let ack = self.publish(s, &c, &bytes)?;
             if let Some(name) = v["presentationPath"].as_str() {
                 self.relocate(s, &c, name)?
@@ -511,7 +524,7 @@ impl Session<'_> {
                     if c.module_key == "notes" && c.extension == "md" {
                         self.reconcile_projection(s, &c)?;
                     }
-                    self.materialize(s, &c, Some(&c), &bytes, false)?;
+                    self.materialize(s, &c, Some(&c), &bytes)?;
                     if let Some(name) = v["path"].as_str() {
                         self.relocate(s, &c, name)?
                     }
@@ -684,7 +697,7 @@ impl Session<'_> {
         require(revision < current.revision(), CONFLICT)?;
         let previous = self.file_version(s, &current.file, Some(revision))?;
         require(previous.value() == *baseline, BAD)?;
-        self.materialize(s, current, Some(&previous), &current.bytes(s)?, false)
+        self.materialize(s, current, Some(&previous), &current.bytes(s)?)
     }
     pub(in crate::workspace) fn memory_ids(&self) -> Result<Vec<String>> {
         require(self.module == "platform", DENY)?;

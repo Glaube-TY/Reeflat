@@ -37,10 +37,27 @@ struct InstanceState {
     vm: Vm,
     context: i32,
     controller: i64,
+    stage: &'static str,
+    sequence: u32,
     _slot: Slot,
 }
+struct ServiceState {
+    instance: Option<InstanceState>,
+    retry: Instant,
+    failures: u32,
+}
+impl ServiceState {
+    fn discard(&mut self) {
+        self.instance.take();
+        if self.failures > 0 {
+            self.retry = Instant::now() + Duration::from_millis(125 << self.failures.min(7));
+        }
+        self.failures = self.failures.saturating_add(1);
+    }
+}
 pub struct Service {
-    instance: Mutex<Option<InstanceState>>,
+    state: Mutex<ServiceState>,
+    reload: Box<dyn Fn() -> Outcome<InstanceState> + Send + Sync>,
     closed: AtomicBool,
     queued: AtomicUsize,
 }
@@ -181,12 +198,16 @@ impl InstanceState {
         let mut sequence = 0;
         let mut unknown = false;
         self.vm.deadline = Instant::now() + MAX_TURN;
+        self.stage = "start";
+        self.sequence = 0;
         self.run("start", &[json!(key), json!(input), json!(mode)])?;
         loop {
             if closed.load(Ordering::Acquire) || Instant::now() >= clock.deadline() {
                 return Err(Failure::Deadline.into());
             }
+            self.stage = "poll";
             let snapshot = self.poll()?;
+            self.stage = "validate";
             let requests = snapshot["requests"].as_array().ok_or(Failure::Execution)?;
             if requests.len() > 8 || snapshot["pending"] != requests.len() {
                 return Err(Failure::Execution.into());
@@ -216,6 +237,7 @@ impl InstanceState {
             }
             for r in requests {
                 sequence += 1;
+                self.sequence = sequence;
                 if r["id"] != sequence
                     || sequence > 4096
                     || !r["method"].is_string()
@@ -231,6 +253,7 @@ impl InstanceState {
                 if closed.load(Ordering::Acquire) || start >= clock.deadline() {
                     return Err(Failure::Deadline.into());
                 }
+                self.stage = "callback";
                 let reply = if unknown {
                     json!({"code":"plugin_outcome_unknown"})
                 } else if mode == "notice" {
@@ -251,6 +274,7 @@ impl InstanceState {
                     return Err(Failure::Result.into());
                 }
                 self.vm.deadline = (self.vm.deadline + start.elapsed()).min(clock.deadline());
+                self.stage = "settle";
                 self.run("settle", &[request["id"].clone(), json!(encoded)])?;
             }
         }
@@ -278,11 +302,33 @@ impl Service {
     fn load(
         declaration: &Value,
         source: &str,
-        builtin: Option<&bundled::Builtin>,
+        builtin: Option<&'static bundled::Builtin>,
     ) -> Outcome<Self> {
         if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
             return Err(Failure::Source);
         }
+        let instance = Self::instantiate(declaration, source, builtin)?;
+        let declaration = declaration.clone();
+        let source = match builtin {
+            Some(service) => std::borrow::Cow::Borrowed(service.source),
+            None => std::borrow::Cow::Owned(source.to_owned()),
+        };
+        Ok(Self {
+            state: Mutex::new(ServiceState {
+                instance: Some(instance),
+                retry: Instant::now(),
+                failures: 0,
+            }),
+            reload: Box::new(move || Self::instantiate(&declaration, &source, builtin)),
+            closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+        })
+    }
+    fn instantiate(
+        declaration: &Value,
+        source: &str,
+        builtin: Option<&bundled::Builtin>,
+    ) -> Outcome<InstanceState> {
         ACTIVE
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_INSTANCES).then_some(n + 1)
@@ -308,6 +354,8 @@ impl Service {
             vm,
             context,
             controller: 0,
+            stage: "load",
+            sequence: 0,
             _slot: slot,
         };
         state.controller =
@@ -319,16 +367,13 @@ impl Service {
         };
         state.release(result)?;
         state.run("seal", &[])?;
-        Ok(Self {
-            instance: Mutex::new(Some(state)),
-            closed: AtomicBool::new(false),
-            queued: AtomicUsize::new(0),
-        })
+        Ok(state)
     }
     pub fn close(&self) {
+        service_trace(json!({"event":"serviceClose","alreadyClosed":self.closed()}));
         self.closed.store(true, Ordering::Release);
-        if let Ok(mut locked) = self.instance.try_lock() {
-            locked.take();
+        if let Ok(mut locked) = self.state.try_lock() {
+            locked.instance.take();
         }
     }
     pub fn busy(&self) -> bool {
@@ -344,6 +389,16 @@ impl Service {
         input: &Value,
         host: impl FnMut(&str, &str) -> Reply,
     ) -> Result<Value, Rejection> {
+        self.invoke_scoped(mode, key, input, host, || {})
+    }
+    pub fn invoke_scoped(
+        &self,
+        mode: &str,
+        key: &str,
+        input: &Value,
+        host: impl FnMut(&str, &str) -> Reply,
+        reset: impl FnOnce(),
+    ) -> Result<Value, Rejection> {
         let input = input.to_string();
         if input.len() > MAX_RESULT {
             return Err(Failure::Source.into());
@@ -354,13 +409,30 @@ impl Service {
             if self.closed() || Instant::now() >= deadline {
                 return Err(Failure::Busy.into());
             }
-            if let Ok(state) = self.instance.try_lock() {
+            if let Ok(state) = self.state.try_lock() {
                 break state;
             }
             std::thread::sleep(Duration::from_millis(1))
         };
+        if self.closed() || Instant::now() < locked.retry {
+            return Err(Failure::Busy.into());
+        }
+        if locked.instance.is_none() {
+            match (self.reload)() {
+                Ok(state) => locked.instance = Some(state),
+                Err(failure) => {
+                    locked.discard();
+                    return Err(failure.into());
+                }
+            }
+            if self.closed() {
+                locked.instance.take();
+                return Err(Failure::Busy.into());
+            }
+        }
+        let started = Instant::now();
         let mut written = false;
-        let mut result = locked.as_mut().ok_or(Failure::Execution)?.dispatch(
+        let mut result = locked.instance.as_mut().unwrap().dispatch(
             mode,
             key,
             &input,
@@ -368,12 +440,25 @@ impl Service {
             &mut written,
             &self.closed,
         );
+        if let Err(Rejection::Fault(failure)) = &result
+            && let Some(instance) = locked.instance.as_ref()
+        {
+            service_trace(json!({
+                "event":"fault","mode":mode,"key":key,"stage":instance.stage,
+                "fault":format!("{failure:?}"),"elapsedUs":started.elapsed().as_micros(),
+                "sequence":instance.sequence,"mayWrite":written,"alreadyClosed":self.closed(),
+                "vmDeadline":Instant::now() >= instance.vm.deadline,
+                "linearBytes":instance.vm.memory.data(&instance.vm.store).len()
+            }));
+        }
         if matches!(result, Err(Rejection::Fault(_))) || self.closed() {
-            self.closed.store(true, Ordering::Release);
-            locked.take();
+            locked.discard();
+            reset();
             if result.is_ok() {
                 result = Err(Failure::Execution.into())
             }
+        } else {
+            locked.failures = 0;
         }
         if written && result.is_err() {
             return Err(Rejection::Unknown);
@@ -394,6 +479,59 @@ fn trusted_selection_outlives_normal_wall() {
         }
     });
     assert_eq!(result.unwrap(), json!({"cancelled":true}));
+}
+
+#[test]
+fn fault_discards_guest_not_the_binding_or_write_uncertainty() {
+    let spec = json!({"operations":["write","read"],"views":[],"intervals":[],"entitySources":[],"configuration":false});
+    let service = Service::new(
+        &spec,
+        "let n=0;reeflat.registerOperation('write',async()=>{n++;await reeflat.readConfiguration();throw Error('fault')});reeflat.registerOperation('read',()=>n);",
+    ).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let mut writes = 0;
+    let mut resets = 0;
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            barrier.wait();
+            service.invoke("operation", "read", &Value::Null, |_, _| unreachable!())
+        });
+        let fault = service.invoke_scoped(
+            "operation",
+            "write",
+            &Value::Null,
+            |_, _| {
+                writes += 1;
+                barrier.wait();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while service.queued.load(Ordering::Acquire) < 2 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Reply {
+                    envelope: json!({"value":true}),
+                    may_write: true,
+                }
+            },
+            || resets += 1,
+        );
+        assert_eq!(fault, Err(Rejection::Unknown));
+        assert_eq!(pending.join().unwrap(), Ok(json!(0)));
+    });
+    assert_eq!((writes, resets), (1, 1));
+    assert!(!service.closed());
+    for _ in 0..2 {
+        assert!(matches!(
+            service.invoke("operation", "missing", &Value::Null, |_, _| unreachable!()),
+            Err(Rejection::Fault(Failure::Execution))
+        ));
+    }
+    assert_eq!(
+        service.invoke("operation", "read", &Value::Null, |_, _| unreachable!()),
+        Err(Rejection::Fault(Failure::Busy))
+    );
+    service.close();
+    assert!(service.closed());
 }
 
 #[test]

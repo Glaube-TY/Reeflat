@@ -178,6 +178,418 @@ fn maintenance_publish_before_seal_and_compact_only_active() -> Result<()> {
     assert_eq!(p.root.watermark(epoch)?, (1, 1, 0));
     Ok(())
 }
+
+#[test]
+fn packed_baseline_survives_compaction_and_empty_install() -> Result<()> {
+    let (parent, proof, root) = create()?;
+    let root = Arc::new(root);
+    let items = (0..65)
+        .map(|n| {
+            Ok(records::FileImport {
+                file_id: id()?,
+                request_id: id()?,
+                path: format!("imports/hot/{n}.txt"),
+                content: format!("small {n}").into_bytes(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    {
+        let session = root.record_session("notes", &id()?, true, true, &Writer)?;
+        for page in items.chunks(64) {
+            assert!(
+                session
+                    .import_file_page(page, &std::sync::atomic::AtomicBool::new(false))?
+                    .iter()
+                    .all(Result::is_ok)
+            );
+        }
+    }
+    assert!(root.preflight_workbench_baseline()?);
+    let pair = Pair::from_local(parent, proof.clone(), root.clone())?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let epoch = &pair.epoch;
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    let binding = root.inner.lock().unwrap().sync_binding()?;
+    let mut pages = 0;
+    while root.stage_workbench_baseline(&binding, &Value::Null)? {
+        assert_eq!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?, 1);
+        pages += 1;
+        assert!(pages <= 6);
+    }
+    assert!(pages >= 3);
+    pair.hub.local_publication((now() + 31 * 86400) * 1000)?;
+    let source = root.generation();
+    let floor = root.watermark(epoch)?.1;
+    assert!(floor > 1);
+    let lagging = pair.handshake()?;
+    let authors = BTreeMap::from([(
+        source.device_id.clone(),
+        root.signing_identity()?.verifying_key().to_bytes().to_vec(),
+    )]);
+    for after in 0..floor {
+        let page = pair
+            .hub
+            .pull(text(&lagging, "lease"), Sequence(after), 1, now() * 1000)?;
+        let entry = &page["entries"][0];
+        assert_eq!(entry["seq"], json!(Sequence(after + 1)));
+        for committed in entry["units"].as_array().ok_or(MISSING)? {
+            let unit: Unit = serde_json::from_value(committed["original"].clone())?;
+            for blob in unit.changes.iter().flat_map(|change| &change.blobs) {
+                assert!(blob.bytes.0 <= WINDOW_BYTES as i64);
+                pair.client
+                    .store_sync_object(blob, root.sync_object(blob)?)?;
+            }
+        }
+        pair.client.receive_window(epoch, &page, &authors)?;
+        assert_eq!(pair.client.watermark(epoch)?.2, after + 1);
+    }
+    assert_eq!(pair.client.watermark(epoch)?.2, floor);
+    let path = pair._dir.path().join("empty");
+    let receiver = Root::open(
+        &path,
+        Intent::Join {
+            space: &source.space_id,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let ms = now() * 1000;
+    let recipient = super::windows::open_peer(&receiver, &pair.hub, epoch, &pair.account, ms)?;
+    let auth = format!("Bearer {}", text(&recipient, "lease"));
+    {
+        let _building = pair.hub.preparing_export.lock().unwrap();
+        let busy = pair
+            .hub
+            .serve("GET", "/api/sync/cold-v2", &auth, &[], true, ms);
+        assert_eq!(busy.status, 200);
+        assert_eq!(parse(&busy.body)?["preparing"], true);
+    }
+    let offered = pair
+        .hub
+        .serve("GET", "/api/sync/cold-v2", &auth, &[], true, ms);
+    assert_eq!(offered.status, 200);
+    let offer = parse(&offered.body)?;
+    let remote: ColdCut = serde_json::from_value(offer["cut"].clone())?;
+    let fingerprint = remote.id()?;
+    let index: Blob = serde_json::from_value(offer["blob"].clone())?;
+    let mut offset = 0;
+    while offset < index.bytes.0 as u64 {
+        let frame = pair.hub.serve(
+            "GET",
+            &format!("/api/sync/cold-v2?cut={fingerprint}&offset={offset}"),
+            &auth,
+            &[],
+            true,
+            ms,
+        );
+        assert_eq!(frame.status, 200);
+        let next = receiver.receive_part(&fingerprint, &index, Some((offset, &frame.body)))?;
+        assert!(next > offset);
+        offset = next;
+    }
+    let key = decode(text(&recipient, "hubSigningKey"))?;
+    receiver.install_stream(
+        &remote,
+        Anchor {
+            epoch,
+            hub: &source.device_id,
+            generation: text(&recipient["maintenance"], "memberGeneration"),
+            key: &key,
+        },
+        receiver.sync_object(&index)?,
+        1 << 24,
+        Some(&|_| Err(MISSING)),
+    )?;
+    assert_eq!(receiver.watermark(epoch)?.2, remote.latest_seq.0);
+    let receiver = Root::open(
+        &pair._dir.path().join("archive-import"),
+        Intent::Join {
+            space: &source.space_id,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let recipient = super::windows::open_peer(&receiver, &pair.hub, epoch, &pair.account, ms)?;
+    let path = pair._dir.path().join("archive-import");
+    let mut wire = Vec::new();
+    let cut = pair
+        .hub
+        .cold_pack(text(&recipient, "lease"), ms, &mut wire)?;
+    let key = decode(text(&recipient, "hubSigningKey"))?;
+    receiver.install_cold(
+        &cut,
+        Anchor {
+            epoch,
+            hub: &source.device_id,
+            generation: text(&recipient["maintenance"], "memberGeneration"),
+            key: &key,
+        },
+        &wire[..],
+        1 << 24,
+    )?;
+    drop(receiver);
+    let reopened = Root::open(
+        &path,
+        Intent::Resume {
+            expected: &source.space_id,
+        },
+        proof,
+    )?;
+    assert_eq!(reopened.watermark(epoch)?.2, cut.latest_seq.0);
+    let stores = reopened.inner.lock().unwrap();
+    for item in items {
+        let object: String = stores.db[1].query_row(
+            "SELECT object_id FROM managed_file_versions WHERE request_id=?",
+            [item.request_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            database::payload(&stores.db[1], &object)?,
+            Some(item.content)
+        );
+    }
+    recovery::closure(&stores.path, &stores.db[1], &stores.g)
+}
+
+#[test]
+fn pull_pages_respect_json_bytes_and_values() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let client = pair.handshake()?;
+    let lease = text(&client, "lease");
+    {
+        let stores = pair.root.inner.lock().unwrap();
+        let db = &stores.db[1];
+        for seq in 1..=8 {
+            let entry = if seq <= 4 {
+                json!({"seq":seq,"values":vec![0;20000]})
+            } else {
+                json!({"seq":seq,"payload":"a".repeat(740000)})
+            };
+            db.execute(
+                "INSERT INTO hub_sync_log VALUES(?,?,?,?,1,?)",
+                params![seq, stores.g.device_id, id()?, encode(&entry)?, now()],
+            )?;
+        }
+        db.execute("INSERT OR REPLACE INTO sync_cursor(space_id,epoch,visible_seq,latest_seq) VALUES(?,?,8,8)",params![stores.g.space_id,pair.epoch])?;
+    }
+    let mut after = 0;
+    let mut pages = 0;
+    while after < 8 {
+        let raw = pair.hub.pull(lease, Sequence(after), 32, now() * 1000)?;
+        let page = wire::decode_value(&encode(&raw)?).unwrap();
+        for item in page["entries"].as_array().unwrap() {
+            after += 1;
+            assert_eq!(item["seq"], after);
+        }
+        assert_eq!(page["nextAfterSeq"], after.to_string());
+        assert_eq!(page["hasMore"], after < 8);
+        pages += 1;
+        assert!(pages <= 8);
+    }
+    assert!(pages >= 3);
+    Ok(())
+}
+
+#[test]
+fn expired_write_approval_rolls_back_before_retry() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let client = pair.handshake()?;
+    let lease = text(&client, "lease");
+    let at = now() * 1000;
+    let mut items = Vec::new();
+    for _ in 0..2 {
+        let unit = pair.client.enqueue(
+            &pair.epoch,
+            &pair.generation,
+            &id()?,
+            vec![edit(&id()?, "sample", vec![])],
+        )?;
+        items.push(encode(&unit)?);
+    }
+    let requests = items.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let checks = std::cell::Cell::new(0);
+    let verify = || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            std::thread::sleep(std::time::Duration::from_millis(105));
+        }
+        Ok(())
+    };
+    let order = std::sync::Mutex::new(());
+    let approval = WriteApproval {
+        remote: &|| Ok(std::time::Instant::now()),
+        order: Some(&order),
+        current: &verify,
+    };
+    let initial = pair.root.watermark(&pair.epoch)?;
+    let aged = WriteApproval {
+        remote: &|| Ok(std::time::Instant::now() - Duration::from_millis(105)),
+        current: &|| Ok(()),
+        order: Some(&order),
+    };
+    assert_eq!(
+        pair.hub.push_checked(lease, &requests, at, aged),
+        Err(Error("sync_switch_pending"))
+    );
+    assert_eq!(pair.root.watermark(&pair.epoch)?, initial);
+    assert_eq!(
+        pair.hub.push_checked(lease, &requests, at, approval),
+        Err(Error("sync_switch_pending"))
+    );
+    assert_eq!(pair.root.watermark(&pair.epoch)?, initial);
+    let receipts = pair
+        .hub
+        .push_checked(lease, &requests, now() * 1000, approval)?;
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(pair.root.watermark(&pair.epoch)?.0, initial.0 + 2);
+    Ok(())
+}
+
+#[test]
+fn local_publication_keeps_the_latest_edit_while_older_echoes_drain() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let session = pair
+        .root
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    let entity = id()?;
+    for revision in 0..70 {
+        let mut command = json!({"typeKey":"entries","entityId":entity,"requestId":id()?,"values":{"title":revision.to_string()}});
+        let operation = if revision == 0 {
+            "data.create"
+        } else {
+            command["expectedRevision"] = json!(revision);
+            "data.update"
+        };
+        session.execute(operation, &encode(&command)?)?;
+    }
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    let mut published = 0;
+    while published < 70 {
+        let advanced = pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?;
+        assert!(advanced > 0);
+        published += advanced;
+        let value = session.execute(
+            "data.get",
+            &encode(&json!({"typeKey":"entries","entityId":entity}))?,
+        )?;
+        assert_eq!(value["title"], "69");
+        assert_eq!(value["revision"], 70);
+    }
+    assert_eq!(published, 70);
+    assert!(pair.root.pending_batches(&pair.epoch)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn packed_history_is_once_only_after_losing_the_consumer() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let epoch = &pair.epoch;
+    let session = pair
+        .root
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    let items = (0..32)
+        .map(|n| {
+            Ok(records::FileImport {
+                file_id: id()?,
+                request_id: id()?,
+                path: format!("imports/hot/{n}.txt"),
+                content: format!("queued {n}").into_bytes(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let results = session.import_file_page(&items, &std::sync::atomic::AtomicBool::new(false))?;
+    assert!(results.iter().all(Result::is_ok));
+    let pending = pair.root.pending_batches(epoch)?;
+    assert_eq!(pending.len(), 1);
+    let batch: Batch = serde_json::from_slice(&pending[0])?;
+    for item in &items {
+        assert!(
+            batch.units[0]
+                .changes
+                .iter()
+                .any(|change| change.entity_id == item.file_id)
+        );
+    }
+    let path = {
+        let stores = pair.root.inner.lock().unwrap();
+        assert_eq!(stores.sync_counts(epoch)?["unprepared"], 0);
+        stores.g.directory(&stores.path).join("sync.sqlite")
+    };
+    fs::remove_file(&path)?;
+    assert_eq!(pair.root.pending_batches(epoch)?, pending);
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    assert_eq!(pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)?, 1);
+    fs::remove_file(&path)?;
+    assert!(pair.root.pending_batches(epoch)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn own_page_advances_to_remote_change_then_idle() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let peer = pair.handshake()?;
+    let epoch = &pair.epoch;
+    let ms = now() * 1000;
+    let (generation, primary) = pair.hub.local_publication(ms)?;
+    let lease = text(&peer, "lease");
+    let authors = [&pair.root, &pair.client]
+        .into_iter()
+        .map(|r| {
+            Ok((
+                r.generation().device_id,
+                r.signing_identity()?.verifying_key().to_bytes().to_vec(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    for _ in 0..32 {
+        let batch = pair.client.enqueue(
+            epoch,
+            &pair.generation,
+            &id()?,
+            vec![edit(&id()?, "self", vec![])],
+        )?;
+        let replies = pair.hub.push(lease, &[&encode(&batch)?], ms)?;
+        pair.client.acknowledge(epoch, &replies[0])?;
+    }
+    let key = id()?;
+    let batch = pair.root.enqueue(
+        epoch,
+        &generation,
+        &id()?,
+        vec![edit(&key, "remote", vec![])],
+    )?;
+    pair.hub.push(&primary, &[&encode(&batch)?], ms)?;
+    pair.hub.local_publication(ms + 31 * 86400 * 1000)?;
+    assert_eq!(pair.root.watermark(epoch)?.1, 32);
+    for expected in [32, 33, 33] {
+        let page = pair
+            .hub
+            .pull(lease, Sequence(pair.client.fetch_after(epoch)?), 32, ms)?;
+        pair.client.receive_window(epoch, &page, &authors)?;
+        assert_eq!(pair.client.watermark(epoch)?.2, expected);
+    }
+    assert_eq!(
+        pair.client.entity("content", "entry", &key)?["revision"],
+        "1"
+    );
+    let cut = pair.root.inner.lock().unwrap().verified_cut(epoch)?;
+    pair.hub.local_publication(ms + 31 * 86400 * 1000)?;
+    assert_eq!(pair.root.watermark(epoch)?.1, 33);
+    let stores = pair.root.inner.lock().unwrap();
+    assert_eq!(stores.verified_cut(epoch)?, cut);
+    assert_eq!(stores.db[1].execute("DELETE FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='cold-log' AND entity_id=printf('%020d',2)",[epoch])?,1);
+    assert_eq!(stores.verified_cut(epoch), Err(MISSING));
+    Ok(())
+}
+
 #[test]
 fn local_hub_decision_and_queue_receipt_share_the_same_commit() -> Result<()> {
     let pair = Pair::new()?;
@@ -700,6 +1112,101 @@ fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn local_queue_does_not_block_independent_incoming_changes() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let welcome = pair.handshake()?;
+    let epoch = &pair.epoch;
+    let (member, bearer) = pair.hub.local_publication(now() * 1000)?;
+    let remote_id = id()?;
+    let update = pair.root.enqueue(
+        epoch,
+        &member,
+        &id()?,
+        vec![edit(&remote_id, "received", vec![])],
+    )?;
+    pair.hub.push(&bearer, &[&encode(&update)?], now() * 1000)?;
+    let session = pair
+        .client
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    let local_id = id()?;
+    for index in 0..48 {
+        let key = if index == 47 { local_id.clone() } else { id()? };
+        session.execute("data.create",&encode(&json!({"typeKey":"entries","entityId":key,"requestId":id()?,"values":{"title":"current"}}))?)?;
+    }
+    let page = pair
+        .hub
+        .pull(text(&welcome, "lease"), Sequence(0), 32, now() * 1000)?;
+    let authors = BTreeMap::from([(
+        pair.root.generation().device_id,
+        pair.root
+            .signing_identity()?
+            .verifying_key()
+            .to_bytes()
+            .to_vec(),
+    )]);
+    pair.client.receive_window(epoch, &page, &authors)?;
+    assert_eq!(
+        pair.client.entity("content", "entry", &remote_id)?["revision"],
+        "1"
+    );
+    assert_eq!(pair.client.watermark(epoch)?.2, 1);
+    assert!(
+        pair.client.inner.lock().unwrap().sync_counts(epoch)?["unprepared"]
+            .as_i64()
+            .ok_or(BAD)?
+            > 0
+    );
+    let record = session.execute(
+        "data.get",
+        &encode(&json!({"typeKey":"entries","entityId":local_id}))?,
+    )?;
+    assert_eq!(record["title"], "current");
+    Ok(())
+}
+
+#[test]
+fn history_consumer_preserves_independent_receipts_and_parent_order() -> Result<()> {
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    pair.handshake()?;
+    let session = pair
+        .root
+        .record_session("notes", &id()?, true, true, &Writer)?;
+    let first = id()?;
+    let mut requests = Vec::new();
+    for entity in [first.clone(), id()?, id()?, id()?] {
+        let request = id()?;
+        session.execute("data.create",&encode(&json!({"requestId":request,"typeKey":"entries","entityId":entity,"values":{"title":"first"}}))?)?;
+        requests.push(request);
+    }
+    let update = id()?;
+    session.execute("data.update",&encode(&json!({"requestId":update,"typeKey":"entries","entityId":first,"expectedRevision":1,"values":{"title":"next"}}))?)?;
+    requests.push(update);
+    let raw = pair.root.pending_batches(&pair.epoch)?;
+    assert_eq!(pair.root.pending_batches(&pair.epoch)?, raw);
+    let batches = raw
+        .iter()
+        .map(|body| serde_json::from_slice::<Batch>(body))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(
+        batches
+            .iter()
+            .map(|b| b.request_id.clone())
+            .collect::<Vec<_>>(),
+        requests
+    );
+    let parent = &batches[0].units[0].transaction.id;
+    assert!(
+        batches[4].units[0]
+            .transaction
+            .dependencies
+            .iter()
+            .any(|d| d.head == *parent)
+    );
+    Ok(())
+}
 #[test]
 fn history_consumer_rebuilds_after_missing_cursor_and_corruption() -> Result<()> {
     struct SigningFault {

@@ -245,7 +245,11 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                     if file.metadata().ok()?.is_file(){file.sync_all().ok()?}
                     Some("true".into())
                 }else{
-                    Some(host.attachment_writer(request["size"].as_u64()).ok()?.import(file).ok()?.to_string())
+                    let length=match request.get("size"){
+                        Some(value)=>Some(reeflat_core::workspace::attachment_length(value.as_str()?)?),
+                        None=>None,
+                    };
+                    Some(host.attachment_writer(length).ok()?.import(file).ok()?.to_string())
                 }
             }
             "import"|"export"=>{

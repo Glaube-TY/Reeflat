@@ -291,23 +291,15 @@ impl Stores {
         let mut missing = BTreeMap::new();
         self.check()?;
         let db = &self.db[1];
-        let (visible, floor, _) = cursor(db, &self.g.space_id, epoch)?;
-        let count:i64=db.query_row("SELECT count(*) FROM hub_sync_log WHERE published=1 AND server_seq>? AND server_seq<=?",[floor,visible],|r|r.get(0))?;
+        let (visible, _, _) = cursor(db, &self.g.space_id, epoch)?;
         require(
-            count == visible - floor
-                && db
-                    .prepare("SELECT 1 FROM sync_cursor WHERE epoch=? AND visible_seq=latest_seq")?
-                    .exists([epoch])?,
+            db.prepare("SELECT 1 FROM sync_cursor WHERE epoch=? AND visible_seq=latest_seq")?
+                .exists([epoch])?,
             UNSETTLED,
         )?;
-        let mut rows = db.prepare("SELECT body FROM hub_sync_log WHERE published=1 AND server_seq>? AND server_seq<=? ORDER BY server_seq")?;
-        for (index, row) in rows
-            .query_map([floor, visible], |r| r.get::<_, Vec<u8>>(0))?
-            .enumerate()
-        {
-            let entry: Entry = serde_json::from_slice(&row?)?;
-            require(entry.seq.0 == floor + index as i64 + 1, MISSING)?;
-            for blob in generation::objects(&entry) {
+        let base = generation::history_base(db, epoch)?;
+        generation::visit_history(db, epoch, base, visible, |entry, _| {
+            for blob in generation::objects(entry) {
                 match verify_object(&self.path, blob) {
                     Ok(()) => (),
                     Err(MISSING) => {
@@ -316,7 +308,8 @@ impl Stores {
                     Err(error) => return Err(error),
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(missing.into_values().collect())
     }
     pub(in crate::workspace) fn verified_cut(&self, epoch: &str) -> Result<String> {

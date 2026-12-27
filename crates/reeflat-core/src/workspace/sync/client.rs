@@ -108,9 +108,129 @@ fn blob_path(target: &str) -> bool {
         .strip_prefix("/api/sync/blobs/")
         .is_some_and(hash_valid)
 }
+#[cfg(test)]
 pub(super) fn missing_query(epoch: &str, blob: &Blob) -> Result<Vec<u8>> {
     encode(&json!({"epoch":epoch,"blobs":[blob]}))
 }
+trait Duplex: Read + Write {}
+impl<T: Read + Write> Duplex for T {}
+struct IdleConnection {
+    stream: Box<dyn Duplex>,
+    address: String,
+    pin: String,
+    channel: std::sync::Weak<Channel>,
+    idle_since: std::time::Instant,
+}
+thread_local! {
+    static IDLE:std::cell::RefCell<Option<IdleConnection>>=const{std::cell::RefCell::new(None)};
+}
+#[derive(Default)]
+pub(crate) struct WindowQueue {
+    epoch: String,
+    pin: String,
+    channel: Option<std::sync::Weak<Channel>>,
+    upload: Option<Arc<Vec<u8>>>,
+    download: Option<Blob>,
+    prepared: Option<String>,
+    failure: Option<Error>,
+}
+
+impl WindowQueue {
+    pub(crate) fn pending(&self) -> bool {
+        self.upload.is_some() || self.download.is_some()
+    }
+    fn select(&mut self, epoch: &str, pin: &str, channel: &Arc<Channel>) -> Result<()> {
+        if self.epoch != epoch
+            || self.pin != pin
+            || self
+                .channel
+                .as_ref()
+                .is_none_or(|old| !old.ptr_eq(&Arc::downgrade(channel)))
+        {
+            *self = Self {
+                epoch: epoch.into(),
+                pin: pin.into(),
+                channel: Some(Arc::downgrade(channel)),
+                ..Self::default()
+            };
+        }
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn local_ready(&mut self, epoch: &str, batch: &[u8]) -> Result<bool> {
+        if self.epoch != epoch || self.channel.is_some() {
+            *self = Self {
+                epoch: epoch.into(),
+                ..Self::default()
+            };
+        }
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        Ok(self.stage(batch))
+    }
+    pub(crate) fn verify_local(
+        queue: &Mutex<Self>,
+        root: &Root,
+        epoch: &str,
+        active: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let batch = {
+            let mut jobs = queue.lock().unwrap();
+            if jobs.epoch != epoch || jobs.channel.is_some() {
+                *jobs = Self::default();
+                return Ok(false);
+            }
+            jobs.upload.clone()
+        };
+        let Some(raw) = batch else { return Ok(false) };
+        let verify = || -> Result<()> {
+            let batch: Batch = serde_json::from_slice(&raw)?;
+            require(batch.epoch == epoch, CONFLICT)?;
+            for blob in batch
+                .units
+                .iter()
+                .flat_map(|unit| &unit.changes)
+                .flat_map(|change| &change.blobs)
+            {
+                active()?;
+                root.sync_object(blob)?;
+            }
+            active()
+        };
+        let result = verify();
+        let mut jobs = queue.lock().unwrap();
+        if jobs
+            .upload
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(job, &raw))
+        {
+            jobs.upload = None;
+            match result {
+                Ok(()) => jobs.prepared = Some(digest(raw.as_slice())),
+                Err(error) => jobs.failure = Some(error),
+            }
+        }
+        result.map(|_| jobs.pending())
+    }
+    fn stage(&mut self, batch: &[u8]) -> bool {
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|ready| *ready == digest(batch))
+        {
+            self.prepared.take();
+            return true;
+        }
+        if self.upload.as_deref().is_none_or(|queued| queued != batch) {
+            self.upload = Some(Arc::new(batch.to_vec()));
+        }
+        false
+    }
+}
+
 pub struct HubClient {
     pub(crate) channel: Option<Arc<Channel>>,
     pub server_key: String,
@@ -124,10 +244,25 @@ impl HubClient {
         require(status == 200 && reply.len() <= 4096, DOWN)?;
         Ok(reply)
     }
-    pub(crate) fn transfer(&self, packet: &[u8]) -> Result<Vec<u8>> {
-        let (status, reply) = self.send(&self.address, "/api/sync/transfer", "", Some(packet))?;
-        require(status == 200 && reply.len() < 16384, CONFLICT)?;
-        Ok(reply)
+    pub(crate) fn transfer(&self) -> impl FnMut(&[u8], bool) -> Result<Vec<u8>> + '_ {
+        let mut socket = None;
+        move |packet, renewed| {
+            let target = "/api/sync/transfer";
+            let origin = hub_origin(&self.address)?;
+            let mut keep = true;
+            let mut stream = match socket.take() {
+                Some(stream) if !renewed => stream,
+                _ => self.connect(&origin, target)?,
+            };
+            let (status, reply) =
+                Self::exchange_stream(&mut *stream, &origin, target, "", Some(packet), &mut keep)?;
+            require(status != 426, VERSION)?;
+            require(status == 200 && reply.len() < 16384, CONFLICT)?;
+            if keep {
+                socket = Some(stream);
+            }
+            Ok(reply)
+        }
     }
     pub(crate) fn header(&mut self, challenge: &[u8]) -> Result<Vec<u8>> {
         let send = |address| self.send(address, "/api/sync/header", "", Some(challenge));
@@ -139,6 +274,7 @@ impl HubClient {
             }
             result => result?,
         };
+        require(status != 426, VERSION)?;
         require(
             status == 200 && packet.len() < 16384,
             Error("hub_lease_expired"),
@@ -156,6 +292,9 @@ impl HubClient {
         match status {
             200 | 201 | 204 | 410 => Ok(bytes),
             426 => Err(VERSION),
+            409 if parse(&bytes).is_ok_and(|v| v["error"] == "cold_changed") => {
+                Err(Error("cold_changed"))
+            }
             409 => Err(CONFLICT),
             403 if parse(&bytes).is_ok_and(|v| v["error"] == "device_retired") => {
                 Err(Error("device_retired"))
@@ -198,7 +337,7 @@ impl HubClient {
         }
         require(
             response["protocol"] == 2
-                && response["requiredFeatures"] == json!([SPARSE_FORMAT])
+                && response["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT])
                 && response["spaceId"] == probe["spaceId"]
                 && (epoch.is_empty() || response["epoch"] == epoch)
                 && !text(&response, "lease").is_empty(),
@@ -232,10 +371,11 @@ impl HubClient {
                 Err(DOWN) if !self.remote_address.is_empty() => send(&self.remote_address),
                 result => result,
             }?;
-            require(status == 200, Error("hub_lease_expired"))?;
-            let (code, reply) = channel.reply(&request, &packet)?;
-            if code == 403 && parse(&reply).is_ok_and(|v| v["error"] == "device_revoked") {
-                return Err(Error("device_revoked"));
+            let (code, reply) = channel
+                .reply(&request, status, &packet)
+                .inspect_err(|_| IDLE.set(None))?;
+            if code >= 400 {
+                IDLE.set(None);
             }
             return Ok((code, reply));
         }
@@ -257,6 +397,37 @@ impl HubClient {
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>)> {
         let u = hub_origin(address)?;
+        let cached = IDLE.take().filter(|prior| {
+            prior.address == address
+                && prior.pin == self.server_key
+                && prior.idle_since.elapsed() < Duration::from_secs(3)
+                && self.channel.as_ref().is_some_and(|channel| {
+                    prior.channel.ptr_eq(&Arc::downgrade(channel))
+                        && channel.deadline > std::time::Instant::now()
+                })
+        });
+        let mut stream = match cached {
+            Some(prior) => prior.stream,
+            None => self.connect(&u, target)?,
+        };
+        let mut keep = self.channel.is_some() && target == "/api/sync/sealed";
+        let response = Self::exchange_stream(&mut *stream, &u, target, bearer, body, &mut keep)?;
+        if let Some(channel) = &self.channel
+            && keep
+            && response.0 == 200
+            && channel.deadline > std::time::Instant::now()
+        {
+            IDLE.set(Some(IdleConnection {
+                stream,
+                address: address.into(),
+                pin: self.server_key.clone(),
+                channel: Arc::downgrade(channel),
+                idle_since: std::time::Instant::now(),
+            }));
+        }
+        Ok(response)
+    }
+    fn connect(&self, u: &url::Url, target: &str) -> Result<Box<dyn Duplex>> {
         let host = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
         let port = u.port_or_known_default().ok_or(INVALID)?;
         let timeout = Duration::from_secs(4);
@@ -266,6 +437,7 @@ impl HubClient {
             .take(4)
             .find_map(|a| TcpStream::connect_timeout(&a, timeout).ok())
             .ok_or(DOWN)?;
+        socket.set_nodelay(true)?;
         socket.set_write_timeout(Some(timeout))?;
         socket.set_read_timeout(Some(Duration::from_secs(
             if target == "/api/sync/transfer" {
@@ -275,7 +447,7 @@ impl HubClient {
             },
         )))?;
         if u.scheme() == "http" {
-            return Self::exchange_stream(socket, &u, target, bearer, body);
+            return Ok(Box::new(socket));
         }
         #[expect(deprecated)]
         let provider = Arc::new(crypto::ring::default_provider());
@@ -293,25 +465,20 @@ impl HubClient {
             ServerName::try_from(host.to_owned()).map_err(|_| INVALID)?,
         )
         .map_err(|_| DOWN)?;
-        Self::exchange_stream(
-            rustls::StreamOwned::new(connection, socket),
-            &u,
-            target,
-            bearer,
-            body,
-        )
+        Ok(Box::new(rustls::StreamOwned::new(connection, socket)))
     }
     fn exchange_stream(
-        mut stream: impl std::io::Read + Write,
+        stream: &mut dyn Duplex,
         u: &url::Url,
         target: &str,
         bearer: &str,
         body: Option<&[u8]>,
+        keep: &mut bool,
     ) -> Result<(u16, Vec<u8>)> {
         let object = blob_path(target);
         let sealed = matches!(target, "/api/sync/sealed" | "/api/sync/transfer");
         let maximum = if sealed {
-            MAX_OBJECT + 65536
+            WIRE_LIMIT
         } else if object {
             MAX_OBJECT
         } else {
@@ -329,8 +496,8 @@ impl HubClient {
             body.len()
                 <= if sealed {
                     maximum
-                } else if object {
-                    MAX_OBJECT
+                } else if object || target.ends_with("/object-window") {
+                    WIRE_LIMIT
                 } else {
                     ENVELOPE
                 },
@@ -349,12 +516,14 @@ impl HubClient {
         } else {
             "application/json"
         };
-        write!(stream,"{method} {target} HTTP/1.1\r\nHost: {origin}\r\n{auth}Content-Length: {}\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n",body.len()).map_err(|_|DOWN)?;
+        let connection = if *keep { "keep-alive" } else { "close" };
+        write!(stream,"{method} {target} HTTP/1.1\r\nHost: {origin}\r\n{auth}Content-Length: {}\r\nContent-Type: {media}\r\nConnection: {connection}\r\n\r\n",body.len()).map_err(|_|DOWN)?;
         stream.write_all(body).map_err(|_| DOWN)?;
         stream.flush().map_err(|_| DOWN)?;
-        let mut reader = BufReader::new(stream.take((maximum + 32768) as u64));
+        let mut reader = BufReader::new(Read::take(stream, (maximum + 32768) as u64));
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|_| DOWN)?;
+        *keep &= line.starts_with("HTTP/1.1 ");
         let status = line
             .split_ascii_whitespace()
             .nth(1)
@@ -365,14 +534,21 @@ impl HubClient {
         let mut total = 0;
         loop {
             line.clear();
-            let n = reader.read_line(&mut line)?;
+            let n = reader.read_line(&mut line).map_err(|_| DOWN)?;
+            require(n > 0, DOWN)?;
             total += n;
-            require(n > 0 && total <= 16384, LIMIT)?;
+            require(total <= 16384, LIMIT)?;
             if line == "\r\n" {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("connection")
+                    && !v.trim().eq_ignore_ascii_case("keep-alive")
+                {
+                    *keep = false;
+                }
                 if k.eq_ignore_ascii_case("content-length") {
+                    require(length.is_none(), INVALID)?;
                     length = Some(v.trim().parse::<usize>().map_err(|_| INVALID)?)
                 }
                 if k.eq_ignore_ascii_case("transfer-encoding") {
@@ -380,14 +556,16 @@ impl HubClient {
                 }
             }
         }
+        require(!chunked || length.is_none(), INVALID)?;
         if method == "PUT" && matches!(status, 201 | 204) {
             return Ok((status, vec![]));
         }
         let mut bytes = vec![];
         if chunked {
+            *keep = false;
             loop {
                 line.clear();
-                reader.read_line(&mut line)?;
+                require(reader.read_line(&mut line).map_err(|_| DOWN)? > 0, DOWN)?;
                 let n = usize::from_str_radix(line.trim(), 16).map_err(|_| INVALID)?;
                 if n == 0 {
                     break;
@@ -395,27 +573,304 @@ impl HubClient {
                 require(n <= maximum - bytes.len(), LIMIT)?;
                 let start = bytes.len();
                 bytes.resize(start + n, 0);
-                reader.read_exact(&mut bytes[start..])?;
+                reader.read_exact(&mut bytes[start..]).map_err(|_| DOWN)?;
                 let mut end = [0; 2];
-                reader.read_exact(&mut end)?;
+                reader.read_exact(&mut end).map_err(|_| DOWN)?;
                 require(&end == b"\r\n", INVALID)?
             }
         } else {
             let n = length.ok_or(INVALID)?;
             require(n <= maximum, LIMIT)?;
             bytes.resize(n, 0);
-            reader.read_exact(&mut bytes)?
+            reader.read_exact(&mut bytes).map_err(|_| DOWN)?
         }
+        *keep &= reader.buffer().is_empty();
         Ok((status, bytes))
     }
 }
 impl HubClient {
+    fn install_baseline(
+        &self,
+        root: &Root,
+        epoch: &str,
+        welcome: &Value,
+        active: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let bearer = text(welcome, "lease");
+        let mut retried = false;
+        let response = loop {
+            active()?;
+            match self.request("/api/sync/cold-v2", bearer, None) {
+                Ok(state) if state["preparing"] == true => {
+                    std::thread::sleep(Duration::from_millis(350))
+                }
+                Err(DOWN) if !retried => retried = true,
+                result => break result?,
+            }
+        };
+        let cut: ColdCut = serde_json::from_value(response["cut"].clone())?;
+        let blob: Blob = serde_json::from_value(response["blob"].clone())?;
+        let key = decode(text(welcome, "hubSigningKey"))?;
+        let member = text(&welcome["maintenance"], "memberGeneration");
+        let hub = text(welcome, "hubDevice");
+        let generation = root.generation();
+        cut.check(
+            &generation.space_id,
+            &generation.device_id,
+            epoch,
+            hub,
+            member,
+            &key,
+        )?;
+        let id = cut.id()?;
+        let mut position = root.receive_part(&id, &blob, None)?;
+        while position < blob.bytes.0 as u64 {
+            active()?;
+            let bytes = self.exchange(
+                &format!("/api/sync/cold-v2?cut={id}&offset={position}"),
+                bearer,
+                None,
+            )?;
+            active()?;
+            let next = root.receive_part(&id, &blob, Some((position, &bytes)))?;
+            require(next > position, MISSING)?;
+            position = next;
+        }
+        active()?;
+        let base = root.inner.lock().unwrap().path.clone();
+        let capacity = snapshots::available(&base)?.1.saturating_sub(64 << 20);
+        root.install_stream(
+            &cut,
+            Anchor {
+                epoch,
+                hub,
+                generation: member,
+                key: &key,
+            },
+            root.sync_object(&blob)?,
+            capacity,
+            Some(&|blob| self.retrieve(root, epoch, bearer, blob, active)),
+        )?;
+        Ok(())
+    }
+    fn retrieve(
+        &self,
+        root: &Root,
+        epoch: &str,
+        bearer: &str,
+        blob: &Blob,
+        active: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.fetch_windows(root, epoch, bearer, blob, active, usize::MAX)
+    }
+    fn fetch_windows(
+        &self,
+        root: &Root,
+        epoch: &str,
+        bearer: &str,
+        blob: &Blob,
+        active: &impl Fn() -> Result<()>,
+        mut budget: usize,
+    ) -> Result<()> {
+        let mut offset = root.receive_part(epoch, blob, None)?;
+        while offset < blob.bytes.0 as u64 && budget > 0 {
+            budget -= 1;
+            active()?;
+            let request = ObjectWindow {
+                epoch: epoch.into(),
+                blob: blob.clone(),
+                download: true,
+                offset: Some(Sequence(offset as i64)),
+            };
+            let bytes = self.exchange(
+                "/api/sync/object-window",
+                bearer,
+                Some(&request.encode(&[])?),
+            )?;
+            active()?;
+            let next = root.receive_part(epoch, blob, Some((offset, &bytes)))?;
+            require(next > offset, INTEGRITY)?;
+            offset = next;
+        }
+        Ok(())
+    }
+
+    fn preupload(
+        &self,
+        root: &Root,
+        epoch: &str,
+        bearer: &str,
+        pending: &[Vec<u8>],
+        active: &impl Fn() -> Result<()>,
+        budget: usize,
+    ) -> Result<bool> {
+        let mut unique = BTreeMap::new();
+        for raw in pending {
+            let batch: Batch = serde_json::from_slice(raw)?;
+            for blob in batch
+                .units
+                .into_iter()
+                .flat_map(|unit| unit.changes)
+                .flat_map(|change| change.blobs)
+            {
+                require(
+                    unique
+                        .insert(blob.sha256.clone(), blob.clone())
+                        .is_none_or(|prior| prior == blob),
+                    INTEGRITY,
+                )?;
+            }
+        }
+        let objects = unique.into_values().collect::<Vec<_>>();
+        let mut sent = 0;
+        for page in objects.chunks(64) {
+            active()?;
+            let query = encode(&json!({"epoch":epoch,"blobs":page}))?;
+            let missing = self.request("/api/sync/blobs/missing", bearer, Some(&query))?;
+            let blobs: Vec<Blob> = serde_json::from_value(missing["missing"].clone())?;
+            require(
+                blobs.len() <= page.len() && blobs.iter().all(|b| page.contains(b)),
+                DENY,
+            )?;
+            let mut pack = Vec::new();
+            let flush = |blocks: &mut Vec<Vec<u8>>| -> Result<()> {
+                if blocks.is_empty() {
+                    return Ok(());
+                }
+                active()?;
+                let wire = window(&blocks.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+                self.exchange("/api/sync/blob-window", bearer, Some(&wire))?;
+                blocks.clear();
+                Ok(())
+            };
+            let mut packed = 0;
+            for blob in blobs {
+                active()?;
+                let mut source = root.sync_object(&blob)?;
+                let total = blob.bytes.0 as u64;
+                if total <= 65536 {
+                    if packed + total + 68 > WINDOW_BYTES as u64 {
+                        flush(&mut pack)?;
+                        packed = 0;
+                    }
+                    let mut item = Vec::with_capacity(total as usize + 64);
+                    item.extend_from_slice(blob.sha256.as_bytes());
+                    item.extend(read_part(&mut source, total, 0)?);
+                    packed += total + 68;
+                    pack.push(item);
+                    continue;
+                }
+                let mut request = ObjectWindow {
+                    epoch: epoch.into(),
+                    blob,
+                    download: false,
+                    offset: None,
+                };
+                let mut send = |offset, bytes: &[u8]| -> Result<u64> {
+                    active()?;
+                    request.offset = offset;
+                    let reply = self.exchange(
+                        "/api/sync/object-window",
+                        bearer,
+                        Some(&request.encode(bytes)?),
+                    )?;
+                    let next = serde_json::from_slice::<Sequence>(&reply)?.0 as u64;
+                    part_size(total, next)?;
+                    Ok(next)
+                };
+                let mut offset = send(None, &[])?;
+                while offset < total {
+                    if sent >= budget {
+                        return Ok(false);
+                    }
+                    let bytes = read_part(&mut source, total, offset)?;
+                    let next = send(Some(Sequence(offset as i64)), &bytes)?;
+                    require(
+                        next == offset.checked_add(bytes.len() as u64).ok_or(LIMIT)?,
+                        INTEGRITY,
+                    )?;
+                    offset = next;
+                    sent += 1;
+                }
+            }
+            flush(&mut pack)?;
+        }
+        Ok(true)
+    }
+
+    pub(in crate::workspace) fn transfer_windows(
+        &self,
+        root: &Root,
+        epoch: &str,
+        welcome: &Value,
+        queue: &Mutex<WindowQueue>,
+        active: &impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let (upload, download) = {
+            let jobs = queue.lock().unwrap();
+            if jobs.epoch != epoch
+                || jobs.pin != self.server_key
+                || jobs.failure.is_some()
+                || jobs
+                    .channel
+                    .as_ref()
+                    .zip(self.channel.as_ref())
+                    .is_none_or(|(old, current)| !old.ptr_eq(&Arc::downgrade(current)))
+            {
+                return Ok(false);
+            }
+            (jobs.upload.clone(), jobs.download.clone())
+        };
+        let bearer = text(welcome, "lease");
+        let result = (|| -> Result<()> {
+            if let Some(batch) = &upload
+                && self.preupload(
+                    root,
+                    epoch,
+                    bearer,
+                    std::slice::from_ref(batch.as_ref()),
+                    active,
+                    4,
+                )?
+            {
+                let mut jobs = queue.lock().unwrap();
+                if jobs
+                    .upload
+                    .as_ref()
+                    .is_some_and(|item| Arc::ptr_eq(item, batch))
+                {
+                    jobs.upload = None;
+                    jobs.prepared = Some(digest(batch.as_slice()));
+                }
+            }
+            if let Some(blob) = &download {
+                self.fetch_windows(root, epoch, bearer, blob, active, 4)?;
+                if root.sync_object(blob).is_ok() {
+                    let mut jobs = queue.lock().unwrap();
+                    if jobs.download.as_ref() == Some(blob) {
+                        jobs.download = None;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let still_active = result.is_ok() || active().is_ok();
+        let mut jobs = queue.lock().unwrap();
+        if let Err(error) = result {
+            if jobs.epoch == epoch && jobs.pin == self.server_key && still_active {
+                jobs.failure = Some(error);
+            }
+            return Err(error);
+        }
+        Ok(jobs.pending())
+    }
     pub(in crate::workspace) fn replicate(
         &self,
         root: &Root,
         welcome: &Value,
         epoch: &str,
         pull_only: bool,
+        queue: Option<&Mutex<WindowQueue>>,
         current: impl Fn() -> bool,
     ) -> Result<()> {
         let bearer = text(welcome, "lease");
@@ -426,77 +881,133 @@ impl HubClient {
             DENY,
         )?;
         let active = || {
+            require(current(), DENY)?;
             require(
-                current() && !renewal_due(welcome, reeflat_contract::now_ms() as i64)?,
-                DENY,
+                !renewal_due(welcome, reeflat_contract::now_ms() as i64)?
+                    && self.channel.as_ref().is_none_or(|c| {
+                        c.deadline > std::time::Instant::now() + Duration::from_millis(750)
+                    }),
+                Error("sync_lease_refresh"),
             )
         };
         active()?;
+        if let Some(queue) = queue {
+            queue.lock().unwrap().select(
+                epoch,
+                &self.server_key,
+                self.channel.as_ref().ok_or(DENY)?,
+            )?;
+        }
         let pushing = welcome["maintenance"]["stage"] == "active";
         require(pushing || welcome["maintenance"]["stage"] == "sealed", DENY)?;
-        let download = |blob: &Blob| -> Result<()> {
-            active()?;
-            let bytes = self.exchange(&format!("/api/sync/blobs/{}", blob.sha256), bearer, None)?;
-            active()?;
-            root.store_sync_object(blob, bytes.as_slice())
-        };
-        if pull_only {
-            let missing = root.inner.lock().unwrap().missing_history(epoch)?;
-            for blob in &missing {
-                download(blob)?;
+        let latest: Sequence = serde_json::from_value(welcome["latestSeq"].clone())?;
+        if !pull_only
+            && self.channel.is_some()
+            && pushing
+            && (welcome["baselineRequired"] == true || latest.0 > 0)
+            && root.watermark(epoch)?.2 == 0
+        {
+            let empty = {
+                let stores = root.inner.lock().unwrap();
+                stores.check()?;
+                !stores.db[1].prepare("SELECT 1 FROM sync_outbox UNION ALL SELECT 1 FROM sync_entity_clock UNION ALL SELECT 1 FROM hub_sync_log UNION ALL SELECT 1 FROM managed_files UNION ALL SELECT 1 FROM sparse_records UNION ALL SELECT 1 FROM workspace_panels LIMIT 1")?.exists([])?
+            };
+            if empty {
+                self.install_baseline(root, epoch, welcome, &active)?;
             }
         }
+        let download = |blob: &Blob| self.retrieve(root, epoch, bearer, blob, &active);
+        let mut behind = false;
         if pushing && !pull_only {
             root.reconcile_pending(epoch, |query| {
                 active()?;
                 self.request("/api/sync/receipt", bearer, Some(&encode(query)?))
             })?;
-            root.push_pending(epoch, |window| {
-                for raw in frames(window)? {
-                    let batch: Batch = serde_json::from_slice(raw)?;
-                    for blob in batch
-                        .units
-                        .iter()
-                        .flat_map(|u| &u.changes)
-                        .flat_map(|c| &c.blobs)
-                    {
-                        active()?;
-                        let check = self.request(
-                            "/api/sync/blobs/missing",
-                            bearer,
-                            Some(&missing_query(epoch, blob)?),
-                        )?;
-                        if !check["missing"].as_array().ok_or(INVALID)?.is_empty() {
-                            let mut bytes = Vec::new();
-                            root.sync_object(blob)?
-                                .take(MAX_OBJECT as u64 + 1)
-                                .read_to_end(&mut bytes)?;
-                            active()?;
-                            self.exchange(
-                                &format!("/api/sync/blobs/{}", blob.sha256),
-                                bearer,
-                                Some(&bytes),
-                            )?;
-                        }
-                    }
-                }
+            let send = |window: &[u8]| {
                 active()?;
                 let reply = self.request("/api/sync/push-window", bearer, Some(window))?;
                 active()?;
                 Ok(reply)
-            })?;
+            };
+            let ((small, large), history_pending) = root.dispatch_queues(epoch)?;
+            let companion = if welcome["inlineFile"] == 1
+                && let [raw] = small.as_slice()
+                && raw.len() <= 65536
+            {
+                let batch: Batch = serde_json::from_slice(raw)?;
+                inline_bytes(root, &batch.units, raw.len() + 5)?
+            } else {
+                None
+            };
+            if let Some(content) = companion {
+                root.push_prepared(epoch, small, |window| {
+                    send(&attach_inline(window, &content)?)
+                })?;
+            } else if !small.is_empty()
+                && self.preupload(root, epoch, bearer, &small, &active, usize::MAX)?
+            {
+                root.push_prepared(epoch, small, send)?;
+            }
+            if let Some(batch) = large {
+                let ready = match queue {
+                    Some(jobs) => jobs.lock().unwrap().stage(&batch),
+                    None => self.preupload(
+                        root,
+                        epoch,
+                        bearer,
+                        std::slice::from_ref(&batch),
+                        &active,
+                        4,
+                    )?,
+                };
+                if ready {
+                    root.push_prepared(epoch, vec![batch], send)?;
+                }
+            }
+            behind = history_pending;
         }
+
         let mut authors = BTreeMap::new();
         loop {
             active()?;
-            let after = root.watermark(epoch)?.2;
-            let page = self.request(
-                &format!("/api/sync/pull?afterSeq={after}&limit=32"),
+            if let Some(blob) = root.next_gap(epoch)? {
+                if let Some(jobs) = queue {
+                    jobs.lock().unwrap().download = Some(blob);
+                } else {
+                    self.fetch_windows(
+                        root,
+                        epoch,
+                        bearer,
+                        &blob,
+                        &active,
+                        if pull_only { usize::MAX } else { 1 },
+                    )?;
+                }
+            }
+            let after = root.fetch_after(epoch)?;
+            let inline = if welcome["inlineFile"] == 1 {
+                "&inline=1"
+            } else {
+                ""
+            };
+            let packet = self.exchange(
+                &format!("/api/sync/pull?afterSeq={after}&limit=32{inline}"),
                 bearer,
                 None,
             )?;
+            let (message, content) = split_inline(&packet)?;
+            let page = parse(message)?;
+            let entries = page["entries"].as_array().ok_or(MISSING)?;
             require(page["epoch"] == epoch, MISSING)?;
-            for entry in page["entries"].as_array().ok_or(MISSING)? {
+            if content.is_some() {
+                require(
+                    !inline.is_empty()
+                        && entries.len() == 1
+                        && entries[0]["units"].as_array().is_some_and(|v| v.len() == 1),
+                    INVALID,
+                )?;
+            }
+            for entry in entries {
                 let writer = text(entry, "writerId");
                 for item in entry["units"].as_array().ok_or(INVALID)? {
                     let unit: Unit = serde_json::from_value(item["original"].clone())?;
@@ -508,22 +1019,39 @@ impl HubClient {
                     )?;
                     unit.verify(text(welcome, "spaceId"), epoch, &key)?;
                     authors.insert(writer.to_owned(), key);
+                    if let Some(bytes) = content {
+                        active()?;
+                        install_inline(root, std::slice::from_ref(&unit), bytes)?;
+                    }
                     for blob in unit.changes.iter().flat_map(|c| &c.blobs) {
-                        if root.sync_object(blob).is_err() {
+                        if (pull_only || blob.bytes.0 <= WINDOW_BYTES as i64)
+                            && root.sync_object(blob).is_err()
+                        {
                             download(blob)?;
                         }
                     }
                 }
             }
             active()?;
-            let committed = root.apply_page(epoch, &page, &authors)?;
+            if !page["entries"].as_array().ok_or(INVALID)?.is_empty()
+                || root.watermark(epoch)?.2 < after
+            {
+                root.receive_window(epoch, &page, &authors)?;
+            }
+            require(!behind, Error("local_history_pending"))?;
             if page["hasMore"] != true {
+                if pull_only {
+                    if root.next_gap(epoch)?.is_some() {
+                        continue;
+                    }
+                    let missing = root.inner.lock().unwrap().missing_history(epoch)?;
+                    for blob in &missing {
+                        download(blob)?;
+                    }
+                }
                 return require(pushing, Error("sync_switch_pending"));
             }
-            require(
-                !committed.is_empty() && root.watermark(epoch)?.2 > after,
-                MISSING,
-            )?;
+            require(root.fetch_after(epoch)? > after, MISSING)?;
         }
     }
 }

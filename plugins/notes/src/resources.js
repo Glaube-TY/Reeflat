@@ -7,14 +7,32 @@ import {parseNote,utf8Length} from './markdown.ts';
 import {createAssetService} from '../../../sdk/plugin/assets.js';
 const {registerAssets,assetRecord,currentAsset,assetPath}=createAssetService('application/vnd.reeflat.note-resource+json');
 async function reconcileRepairs(){for(const value of await pendingScopedData()){if(value.scope!=='device'||!value.path.startsWith('reference-rewrites/')&&!value.path.startsWith('reference-locations/'))continue;if(value.status==='uploading')await cancelScopedData(value.requestId);else {const outcome=await reconcileScopedData(value.requestId);if(outcome?.status!=='committed'&&outcome?.status!=='rejected')rejectOperation('plugin_outcome_unknown');await forgetScopedData(value.requestId);}}}
-export function registerResources(register,{tree}){
+export function registerResources(register,{tree,referenceNodes}){
  registerAssets(register);
  register('resolve-reference',async input=>{
-  const prepared=await tree(input.continuation);if(prepared.loading)return {loading:prepared.loading};const current=prepared.tree;if(!current.nodes.has(input.fileId))rejectOperation('not_found');const paths=notePaths(current.nodes),source=paths.get(input.fileId);let kind=input.kind,id=input.targetId;
-  if(input.wiki!==undefined){if(typeof input.wiki!=='string'||!validWikiTarget(input.wiki))rejectOperation('invalid_argument');kind='note';id=resolveWiki(source,input.wiki,paths);if(!id)rejectOperation('not_found');}
-  if(input.reference!==undefined){const title=referenceTitle(input.reference);if(!title)rejectOperation('invalid_argument');kind=title[1];id=title[2];}
+  let kind=input.kind,id=input.targetId;
+  const reference=input.reference===undefined?null:referenceTitle(input.reference);
+  if(input.reference!==undefined&&!reference)rejectOperation('invalid_argument');
+  if(reference){kind=reference[1];id=reference[2];}
+  const direct=input.wiki===undefined&&id!==undefined;
+  if(direct&&kind!=='asset'&&kind!=='note')rejectOperation('invalid_argument');
+  const prepared=direct?{tree:await referenceNodes(input.fileId,kind==='note'?id:undefined)}:await tree(input.continuation);
+  if(prepared.loading)return {loading:prepared.loading};
+  const current=prepared.tree,paths=current.paths,source=paths.get(input.fileId);
+  if(!source)rejectOperation('not_found');
+  if(input.wiki!==undefined){
+   if(typeof input.wiki!=='string'||!validWikiTarget(input.wiki))rejectOperation('invalid_argument');
+   const resolved=resolveWiki(source,input.wiki,paths);
+   if(!resolved)rejectOperation('not_found');
+   if(!reference){kind='note';id=resolved;}
+  }
   if(id===undefined){if(typeof input.href!=='string')rejectOperation('invalid_argument');const target=resolveRelative(source,input.href);if(!target)rejectOperation('forbidden');const note=[...paths].find(([,path])=>titleKey(path)===titleKey(target));if(note){kind='note';id=note[0];}else{const match=/^(?:images|attachments)\/[0-9a-f]{2}\/([0-9a-f-]{36})\.[a-z0-9]{1,16}$/.exec(target);if(!match)rejectOperation('not_found');const asset=await assetRecord(match[1]);if(assetPath(asset)!==target)rejectOperation('not_found');kind='asset';id=asset.assetId;}}
-  if(kind==='note'){const note=current.nodes.get(id);if(!note)rejectOperation('not_found');if(!validWikiTarget(wikiTarget(id,paths)))rejectOperation('invalid_argument');const href=relativeReference(source,paths.get(id));return {kind,id,title:note.title,revision:note.revision,href,wiki:wikiTarget(id,paths),markdown:wikiMarkdown(wikiTarget(id,paths))};}
+  if(kind==='note'){
+   const note=current.nodes.get(id);if(!note)rejectOperation('not_found');
+   const wiki=wikiTarget(id,paths,current.titleCounts?.get(titleKey(note.title))!==1);
+   if(!validWikiTarget(wiki))rejectOperation('invalid_argument');
+   return {kind,id,title:note.title,revision:note.revision,href:relativeReference(source,paths.get(id)),wiki,markdown:wikiMarkdown(wiki)};
+  }
   if(kind!=='asset')rejectOperation('invalid_argument');const asset=await currentAsset(await assetRecord(id)),href=relativeReference(source,assetPath(asset));return {kind,id,title:asset.name,...asset,href,markdown:referenceMarkdown(id,asset.name,href,asset.mime.startsWith('image/'))};
  });
 }

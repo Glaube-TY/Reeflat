@@ -19,7 +19,7 @@ pub fn timestamp(value: &str) -> Result<i64, Fault> {
     Ok(seconds)
 }
 
-fn public_key(key: &IssuerKey) -> Result<VerifyingKey, Fault> {
+pub(crate) fn public_key(key: &IssuerKey) -> Result<VerifyingKey, Fault> {
     let raw = URL_SAFE_NO_PAD
         .decode(&key.public_key)
         .map_err(|_| Fault::Integrity)?;

@@ -388,7 +388,7 @@ fn file_hash(path: &Path) -> Result<Option<String>> {
         Ok(None)
     }
 }
-fn move_verified(pin: &Pin, from: &Path, to: &Path, expected: &str) -> Result<()> {
+pub(super) fn move_verified(pin: &Pin, from: &Path, to: &Path, expected: &str) -> Result<()> {
     pin.verify()?;
     let source = file_id(from)?;
     require(

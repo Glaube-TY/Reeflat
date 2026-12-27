@@ -230,7 +230,7 @@ public final class MainActivity extends Activity {
             try (ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, reading ? "r" : "w")) {
                 if (descriptor == null) throw new IOException();
                 JSONObject fields = new JSONObject().put("descriptor",descriptor.getFd());
-                if (reading) fields.put("size",descriptor.getStatSize());
+                if (reading) fields.put("size",Attachment.size(descriptor.getStatSize()));
                 else fields.put("ticket",input.getString("ticket"));
                 String answer = updateControl("attachment",fields.toString());
                 if (reading) return new JSONObject(answer).put("name",name).toString();

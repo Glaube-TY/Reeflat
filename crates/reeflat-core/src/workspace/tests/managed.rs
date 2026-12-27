@@ -1,6 +1,32 @@
 use super::super::records::{Authority, FRAME, OBJECT_BLOCK, Session};
 use super::replay::uid;
 use super::*;
+#[test]
+fn record_writers_enter_in_arrival_order() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (_directory, _proof, root) = create()?;
+    let held = root.inner.lock().unwrap();
+    let order = Mutex::new(Vec::new());
+    std::thread::scope(|threads| {
+        let first = root.writes.next.load(Ordering::Relaxed);
+        for index in 0..8 {
+            let root = &root;
+            let order = &order;
+            threads.spawn(move || {
+                let _stores = root.record_writer();
+                order.lock().unwrap().push(index);
+            });
+            while root.writes.next.load(Ordering::Relaxed) == first + index {
+                std::thread::yield_now();
+            }
+        }
+        assert!(root.records_waiting());
+        drop(held);
+    });
+    assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<_>>());
+    assert!(!root.records_waiting());
+    Ok(())
+}
 struct Plugin;
 impl Authority for Plugin {
     fn current(&self) -> bool {
@@ -123,6 +149,447 @@ fn acknowledgments_and_heads() -> Result<()> {
     let mut out = vec![];
     root.export_sparse(&mut out, None)?;
     assert!(String::from_utf8(out).unwrap().contains("example.txt"));
+    Ok(())
+}
+fn import_sample(index: i32) -> records::FileImport {
+    let folder = match index % 10 {
+        0 => "deep/a/b/c/d/e/f/g/h".to_string(),
+        1..=5 => "hot".to_string(),
+        _ => format!("other/{:03}", index % 769),
+    };
+    records::FileImport {
+        request_id: uid(1_000_000 + index),
+        file_id: uid(2_000_000 + index),
+        path: format!("imports/{folder}/{index:07}.txt"),
+        content: if index % 5 == 0 {
+            b"hello".to_vec()
+        } else {
+            format!(
+                "sample {index} {}",
+                "a".repeat(32 + (index as usize * 31) % 480)
+            )
+            .into_bytes()
+        },
+    }
+}
+#[test]
+fn packed_import_is_cancellable_and_idempotent() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (parent, proof, root) = create()?;
+    let rows = session(&root)?;
+    let cancel = AtomicBool::new(true);
+    let mut page = vec![
+        import_sample(0),
+        import_sample(1),
+        import_sample(2),
+        import_sample(3),
+    ];
+    page[3].path = "imports/.private/document.txt".into();
+    page[1].path = page[0].path.clone();
+    assert_eq!(
+        rows.import_file_page(&page, &cancel),
+        Err(Error("cancelled"))
+    );
+    cancel.store(false, Ordering::Release);
+    let first = rows.import_file_page(&page, &cancel)?;
+    assert!(first[0].is_ok() && first[1].is_err() && first[2].is_ok() && first[3].is_err());
+    assert_eq!(first, rows.import_file_page(&page, &cancel)?);
+    page[0].content.push(0);
+    assert!(rows.import_file_page(&page, &cancel)?[0].is_err());
+    call(
+        &rows,
+        "system.files.open",
+        json!({"fileId":page[0].file_id,"revision":1,"name":"example.txt"}),
+    )?;
+    assert_eq!(call(&rows, "files.index.rebuild", json!({}))?["indexed"], 2);
+    let search = call(&rows, "files.search", json!({"query":"hello"}))?;
+    assert_eq!(search["items"][0]["fileId"], page[0].file_id);
+    let archive = parent.path().join("packed.zip");
+    let restored = parent.path().join("restored");
+    root.create_backup(&archive)?;
+    root.prepare_restore(&archive, &restored)?;
+    let expected = root.generation().space_id;
+    drop(rows);
+    drop(root);
+    let recovered = Root::open(
+        &restored,
+        Intent::Resume {
+            expected: &expected,
+        },
+        proof,
+    )?;
+    let files = session(&recovered)?;
+    let read = json!({"fileId":page[0].file_id,"encoding":"utf8"});
+    assert_eq!(
+        call(&files, "files.read.chunk", read.clone())?["text"],
+        "hello"
+    );
+    for (operation, revision) in [("files.delete", 1), ("files.restore", 2)] {
+        call(
+            &files,
+            operation,
+            json!({"fileId":page[0].file_id,"requestId":id()?,"expectedRevision":revision}),
+        )?;
+    }
+    assert_eq!(call(&files, "files.read.chunk", read)?["text"], "hello");
+    let stores = recovered.inner.lock().unwrap();
+    assert_eq!(
+        stores.db[1].query_row("SELECT count(*) FROM file_payloads", [], |r| r
+            .get::<_, i64>(0))?,
+        4
+    );
+    recovery::closure(&stores.path, &stores.db[1], &stores.g)
+}
+
+#[test]
+fn packed_search_pages_follow_the_index_generation() -> Result<()> {
+    let (_parent, _proof, root) = create()?;
+    let files = session(&root)?;
+    let batch = (1..=32).map(import_sample).collect::<Vec<_>>();
+    let outcomes = files.import_file_page(&batch, &std::sync::atomic::AtomicBool::new(false))?;
+    assert!(outcomes.iter().all(Result::is_ok));
+    call(&files, "files.index.rebuild", json!({}))?;
+    let mut request = json!({"query":"sample","limit":20});
+    let first = call(&files, "files.search", request.clone())?;
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    assert!(first["nextCursor"].is_string());
+    request["cursor"] = first["nextCursor"].clone();
+    let last = call(&files, "files.search", request.clone())?;
+    assert_eq!(last["items"].as_array().unwrap().len(), 6);
+    assert!(last["nextCursor"].is_null());
+    request["query"] = json!("hello");
+    assert!(call(&files, "files.search", request).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn packed_import_growth() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    let mut elapsed = Vec::new();
+    for count in [100_000, 300_000] {
+        let started = Instant::now();
+        let (_parent, _proof, root) = create()?;
+        let rows = session(&root)?;
+        let cancelled = AtomicBool::new(false);
+        let startup = started.elapsed();
+        let importing = Instant::now();
+        let mut bytes = 0usize;
+        let mut pages = 0;
+        for first in (0..count).step_by(64) {
+            let page = (first..(first + 64).min(count))
+                .map(import_sample)
+                .collect::<Vec<_>>();
+            bytes += page.iter().map(|item| item.content.len()).sum::<usize>();
+            let result = rows.import_file_page(&page, &cancelled)?;
+            assert!(result.iter().all(Result::is_ok));
+            pages += 1;
+            if first % 1024 == 0 {
+                call(
+                    &rows,
+                    "data.create",
+                    json!({"typeKey":"entries","requestId":uid(3_000_000+first),"entityId":uid(4_000_000+first),"values":{"title":format!("entry {first}")}}),
+                )?;
+                call(
+                    &rows,
+                    "data.forget",
+                    json!({"requestId":uid(3_000_000+first)}),
+                )?;
+            }
+            if pages == 1 || pages % 128 == 0 || first + 64 >= count {
+                let stores = root.inner.lock().unwrap();
+                let db = &stores.db[1];
+                let db_bytes: i64 = db.query_row(
+                    "SELECT page_count*page_size FROM pragma_page_count(), pragma_page_size()",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let mut lookup=db.prepare("SELECT file_id FROM managed_files WHERE module_key=? AND lower(CASE WHEN logical_path<>'' THEN logical_path ELSE file_id||CASE WHEN file_extension='' THEN '' ELSE '.'||file_extension END END)=lower(?)")?;
+                let lookup_at = Instant::now();
+                assert_eq!(
+                    lookup.query_row(params!["notes", page[0].path], |r| r.get::<_, String>(0))?,
+                    page[0].file_id
+                );
+                let scan = lookup.get_status(rusqlite::StatementStatus::FullscanStep);
+                assert_eq!(scan, 0);
+                println!(
+                    "{}",
+                    json!({"count":count,"startupUs":startup.as_micros(),"imported":first as usize+page.len(),"pages":pages,"bytes":bytes,"dbBytes":db_bytes,"changes":db.total_changes(),"lookupUs":lookup_at.elapsed().as_micros(),"scan":scan,"lookupSteps":lookup.get_status(rusqlite::StatementStatus::VmStep),"importUs":importing.elapsed().as_micros()})
+                );
+            }
+        }
+        let import = importing.elapsed();
+        let single = Instant::now();
+        call(
+            &rows,
+            "files.write",
+            json!({"fileId":uid(2_000_000),"requestId":uid(5_000_000),"expectedRevision":1,"text":"single change"}),
+        )?;
+        let single = single.elapsed();
+        let delta = Instant::now();
+        for first in (count..count + count / 100).step_by(64) {
+            let page = (first..(first + 64).min(count + count / 100))
+                .map(import_sample)
+                .collect::<Vec<_>>();
+            assert!(
+                rows.import_file_page(&page, &cancelled)?
+                    .iter()
+                    .all(Result::is_ok)
+            );
+        }
+        let delta = delta.elapsed();
+        let remove = Instant::now();
+        for index in 1..=count / 100 {
+            call(
+                &rows,
+                "files.delete",
+                json!({"fileId":uid(2_000_000+index),"expectedRevision":1,"requestId":uid(6_000_000+index)}),
+            )?;
+        }
+        let remove = remove.elapsed();
+        let relocate = Instant::now();
+        call(
+            &rows,
+            "files.materialize",
+            json!({"fileId":uid(2_000_000+count-1),"revision":1,"path":"renamed/last.txt"}),
+        )?;
+        let relocate = relocate.elapsed();
+        let stores = root.inner.lock().unwrap();
+        assert_eq!(
+            stores.db[1].query_row("SELECT count(*) FROM file_payloads", [], |row| row
+                .get::<_, i32>(0))?,
+            count + count / 50 + 1
+        );
+        let verify = Instant::now();
+        recovery::closure(&stores.path, &stores.db[1], &stores.g)?;
+        let verify = verify.elapsed();
+        let total = import + single + delta + remove + relocate + verify;
+        elapsed.push(total);
+        println!(
+            "{}",
+            json!({"count":count,"importUs":import.as_micros(),"singleUs":single.as_micros(),"addUs":delta.as_micros(),"removeUs":remove.as_micros(),"renameProjectionUs":relocate.as_micros(),"verifyUs":verify.as_micros(),"totalUs":total.as_micros()})
+        );
+    }
+    assert!(elapsed[1] <= 4 * elapsed[0]);
+    Ok(())
+}
+fn initial_projection_request() -> Value {
+    let mut request = write();
+    request["path"] = json!("docs/source.txt");
+    request["presentationPath"] = json!("docs/新建.txt");
+    request
+}
+fn initial_projection_reconcile(plugin: &Session<'_>) -> Result<Value> {
+    call(
+        plugin,
+        "files.reconcile",
+        json!({"fileId":uid(201),"requestId":uid(202),"expectedRevision":0}),
+    )
+}
+#[test]
+fn initial_projection_reopens_each_boundary() -> Result<()> {
+    for stop in [
+        "intent",
+        "version",
+        "preparing",
+        "committed",
+        "published",
+        "projected",
+        "ready",
+        "cleaned",
+    ] {
+        let (parent, secrets, root) = create()?;
+        let mut plugin = session(&root)?;
+        plugin.interrupt = Some(stop);
+        let request = initial_projection_request();
+        assert_eq!(call(&plugin, "files.write", request.clone()), Err(UNKNOWN));
+        drop(root);
+        let path = parent.path().join("active");
+        let root = Root::open(&path, Intent::Resume { expected: "" }, secrets)?;
+        let plugin = session(&root)?;
+        let directory = path.join("files/notes/docs");
+        let display = directory.join("新建.txt");
+        assert!(!directory.join("source.txt").exists());
+        let committed = !matches!(stop, "intent" | "version" | "preparing");
+        {
+            let stores = root.inner.lock().unwrap();
+            let count = |db: &rusqlite::Connection, sql: &str| {
+                db.query_row(sql, [uid(202)], |row| row.get::<_, i64>(0))
+            };
+            assert_eq!(
+                count(
+                    &stores.db[1],
+                    "SELECT count(*) FROM managed_file_versions WHERE request_id=?"
+                )?,
+                i64::from(committed)
+            );
+            assert_eq!(
+                count(
+                    &stores.db[3],
+                    "SELECT count(*) FROM plugin_file_write_intents WHERE request_id=?"
+                )?,
+                i64::from(stop != "cleaned")
+            );
+        }
+        let receipt = initial_projection_reconcile(&plugin)?;
+        if !committed {
+            assert_eq!(receipt["status"], "unknown");
+            assert!(!display.exists());
+            assert_eq!(call(&plugin, "files.write", request), Err(UNKNOWN));
+            if stop == "preparing" {
+                let mut other = initial_projection_request();
+                other["requestId"] = json!(uid(203));
+                other["fileId"] = json!(uid(204));
+                other["path"] = json!("docs/other.txt");
+                assert_eq!(call(&plugin, "files.write", other)?["status"], "committed");
+                assert_eq!(initial_projection_reconcile(&plugin)?["status"], "unknown");
+            }
+            continue;
+        }
+        assert_eq!(receipt["status"], "committed");
+        assert_eq!(initial_projection_reconcile(&plugin)?, receipt);
+        assert_eq!(fs::read(&display)?.as_slice(), b"hello");
+        assert!(!directory.join("source.txt").exists());
+        assert_eq!(
+            call(&plugin, "files.write", request.clone())?["versionId"],
+            receipt["versionId"]
+        );
+        let mut changed = request;
+        changed["text"] = json!("different");
+        assert_eq!(
+            call(&plugin, "files.write", changed),
+            Err(Error("conflict"))
+        );
+        let stores = root.inner.lock().unwrap();
+        assert!(stores.db[3].prepare("SELECT 1 FROM plugin_file_projections WHERE file_id=? AND phase='ready' AND json_extract(descriptor,'$.location')='docs/新建.txt' AND json_extract(descriptor,'$.stagingId') IS NULL")?.exists([uid(201)])?);
+        assert!(
+            !stores.db[3]
+                .prepare("SELECT 1 FROM plugin_file_write_intents WHERE request_id=?")?
+                .exists([uid(202)])?
+        );
+    }
+    Ok(())
+}
+#[test]
+fn initial_projection_refuses_foreign_files_and_restores() -> Result<()> {
+    let (parent, _secrets, root) = create()?;
+    let mut plugin = session(&root)?;
+    let directory = parent.path().join("active/files/notes/docs");
+    fs::create_dir_all(&directory)?;
+    let display = directory.join("新建.txt");
+    let request = initial_projection_request();
+    for name in ["../outside.txt", "docs/.reeflat/hidden.txt", "docs//x"] {
+        let mut invalid = request.clone();
+        invalid["presentationPath"] = json!(name);
+        assert!(call(&plugin, "files.write", invalid).is_err());
+    }
+    fs::write(&display, b"hello")?;
+    assert_eq!(
+        call(&plugin, "files.write", request.clone()),
+        Err(Error("conflict"))
+    );
+    fs::remove_file(&display)?;
+    plugin.interrupt = Some("committed");
+    assert_eq!(call(&plugin, "files.write", request.clone()), Err(UNKNOWN));
+    plugin.interrupt = None;
+    for text in ["hello", "external"] {
+        fs::write(&display, text)?;
+        assert_eq!(initial_projection_reconcile(&plugin), Err(UNKNOWN));
+        assert_eq!(call(&plugin, "files.write", request.clone()), Err(UNKNOWN));
+        assert_eq!(fs::read_to_string(&display)?, text);
+    }
+    fs::remove_file(&display)?;
+    assert_eq!(
+        initial_projection_reconcile(&plugin)?["status"],
+        "committed"
+    );
+    for (operation, revision) in [("files.delete", 1), ("files.restore", 2)] {
+        call(
+            &plugin,
+            operation,
+            json!({"fileId":uid(201),"requestId":id()?,"expectedRevision":revision}),
+        )?;
+        assert_eq!(display.exists(), revision == 2);
+    }
+    assert_eq!(fs::read(&display)?.as_slice(), b"hello");
+    Ok(())
+}
+#[test]
+fn initial_projection_revoked_after_install_fences_the_receipt() -> Result<()> {
+    struct UntilInstalled(std::path::PathBuf);
+    impl Authority for UntilInstalled {
+        fn current(&self) -> bool {
+            !self.0.exists()
+        }
+    }
+    let (parent, _secrets, root) = create()?;
+    let access = UntilInstalled(parent.path().join("active/files/notes/docs/新建.txt"));
+    let plugin = root.record_session("notes", &uid(200), true, true, &access)?;
+    assert_eq!(
+        call(&plugin, "files.write", initial_projection_request()),
+        Err(UNKNOWN)
+    );
+    assert_eq!(fs::read(&access.0)?, b"hello");
+    assert!(initial_projection_reconcile(&plugin).is_err());
+    let resumed = session(&root)?;
+    assert_eq!(
+        initial_projection_reconcile(&resumed)?["status"],
+        "committed"
+    );
+    assert_eq!(initial_projection_reconcile(&resumed)?["revision"], 1);
+    Ok(())
+}
+#[test]
+fn initial_projection_preserves_intent_on_denial_and_full() -> Result<()> {
+    struct UntilPublished(std::sync::atomic::AtomicBool);
+    impl Authority for UntilPublished {
+        fn current(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+    let (_parent, _secrets, root) = create()?;
+    let access = UntilPublished(std::sync::atomic::AtomicBool::new(true));
+    let mut plugin = root.record_session("notes", &uid(200), true, true, &access)?;
+    plugin.interrupt = Some("projected");
+    assert_eq!(
+        call(&plugin, "files.write", initial_projection_request()),
+        Err(UNKNOWN)
+    );
+    plugin.interrupt = None;
+    access.0.store(false, std::sync::atomic::Ordering::Release);
+    assert!(initial_projection_reconcile(&plugin).is_err());
+    access.0.store(true, std::sync::atomic::Ordering::Release);
+    {
+        let stores = root.inner.lock().unwrap();
+        let runtime = &stores.db[3];
+        runtime.execute_batch("CREATE TABLE ready_pressure(bytes BLOB); CREATE TRIGGER ready_pressure_fill AFTER DELETE ON plugin_file_write_intents BEGIN INSERT INTO ready_pressure VALUES(zeroblob(4194304)); END;")?;
+        let pages = runtime.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?;
+        runtime.pragma_update(None, "max_page_count", pages)?;
+    }
+    assert_eq!(initial_projection_reconcile(&plugin), Err(UNKNOWN));
+    {
+        let stores = root.inner.lock().unwrap();
+        let runtime = &stores.db[3];
+        assert!(
+            runtime
+                .prepare(
+                    "SELECT 1 FROM plugin_file_projections WHERE file_id=? AND phase='published'"
+                )?
+                .exists([uid(201)])?
+        );
+        assert!(
+            runtime
+                .prepare("SELECT 1 FROM plugin_file_write_intents WHERE request_id=?")?
+                .exists([uid(202)])?
+        );
+        runtime.pragma_update(None, "max_page_count", 4096)?;
+        runtime.execute_batch("DROP TRIGGER ready_pressure_fill; DROP TABLE ready_pressure;")?;
+    }
+    assert_eq!(
+        initial_projection_reconcile(&plugin)?["status"],
+        "committed"
+    );
     Ok(())
 }
 #[test]
@@ -851,7 +1318,12 @@ fn scoped_directory_identity_and_resume() -> Result<()> {
 fn conflict_graph_and_client_choice() -> Result<()> {
     let (_parent, _secrets, root) = create()?;
     let plugin = session(&root)?;
-    let ack = call(&plugin, "files.write", write())?;
+    let mut first = import_sample(0);
+    first.file_id = uid(201);
+    let ack = plugin
+        .import_file_page(&[first], &std::sync::atomic::AtomicBool::new(false))?
+        .pop()
+        .unwrap()?;
     let request = uid(391);
     let reference =
         json!({"baseSha256":ack["contentHash"],"sha256":ack["contentHash"],"bytes":"5"});
@@ -957,6 +1429,29 @@ fn typed_constraints_and_original_cells() -> Result<()> {
     input["requestId"] = json!(uid(406));
     input["values"]["parent"] = json!(uid(401));
     assert_eq!(call(&plugin, "data.create", input)?["entryId"], uid(403));
+    let (_peer_dir, _peer_secrets, peer) = create()?;
+    let stores = peer.inner.lock().unwrap();
+    let tx = stores.db[1].unchecked_transaction()?;
+    let source = root.inner.lock().unwrap();
+    let mut installed = None;
+    for entity in [uid(401), uid(403)] {
+        let image = Stores::migration_record(
+            &source.db[1],
+            "notes",
+            &json!({"entityId":entity,"typeKey":"entry"}),
+        )?;
+        let mut state = json!({"deleted":false,"fields":{}});
+        for (name, value) in image.as_object().unwrap() {
+            state["fields"][name] = json!({"value":value});
+        }
+        records::apply_replica(&tx, &mut installed, "notes", "entry", &entity, &state)?;
+        assert!(installed.is_some());
+        state["fields"]["reeflatCollectionSchema"]["value"] = json!("{}");
+        assert!(
+            records::apply_replica(&tx, &mut installed, "notes", "entry", &entity, &state).is_err()
+        );
+    }
+    tx.commit()?;
     Ok(())
 }
 #[test]
@@ -1251,9 +1746,30 @@ fn managed_writes_commit_before_publication_and_keep_original_operations() -> Re
     {
         let stores = peer.inner.lock().unwrap();
         let transaction = stores.db[1].unchecked_transaction()?;
+        let mut installed = None;
         for _ in 0..2 {
-            records::apply_replica(&transaction, "notes", "entries", &uid(301), &projection)?;
+            records::apply_replica(
+                &transaction,
+                &mut installed,
+                "notes",
+                "entries",
+                &uid(301),
+                &projection,
+            )?;
         }
+        let mut malformed = projection.clone();
+        malformed["fields"]["reeflatCollectionSchema"]["value"] = json!("{}");
+        assert!(
+            records::apply_replica(
+                &transaction,
+                &mut installed,
+                "notes",
+                "entries",
+                &uid(301),
+                &malformed
+            )
+            .is_err()
+        );
         transaction.commit()?;
     }
     let mut exported = vec![];

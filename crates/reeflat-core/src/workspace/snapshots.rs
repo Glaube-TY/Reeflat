@@ -116,8 +116,12 @@ impl Stores {
         Ok(list)
     }
     fn trim(&mut self, newest: &str, pinned: &str) -> Result<()> {
+        let verified = self.list(true)?;
+        self.trim_verified(newest, pinned, verified)
+    }
+    fn trim_verified(&self, newest: &str, pinned: &str, verified: Vec<Snapshot>) -> Result<()> {
         let mut count = usize::from(!newest.is_empty());
-        for s in self.list(true)? {
+        for s in verified {
             if s.id == newest || s.id == pinned {
                 continue;
             }
@@ -130,7 +134,7 @@ impl Stores {
         }
         Pin::new(&self.path.join(SNAPSHOTS))?.sync()
     }
-    fn capture(&self) -> Result<Snapshot> {
+    fn capture_key(&self) -> Result<String> {
         require(
             !present(
                 &self
@@ -139,47 +143,28 @@ impl Stores {
             )?,
             CONFLICT,
         )?;
-        let key = id()?;
+        id()
+    }
+    fn capture(&self) -> Result<Snapshot> {
+        let key = self.capture_key()?;
         let archive = self.archive(&key, "zip");
         let m = self.backup(&archive, true)?;
-        let record = Snapshot {
-            id: key.clone(),
-            kind: "hot".into(),
-            created_at: m.created_at,
-            space_id: m.data_space_id,
-            device_id: self.g.device_id.clone(),
-            generation: self.g.generation.clone(),
-            sha256: recovery::hash_file(&archive)?.1,
-        };
-        let stage = Staging::new(&std::env::temp_dir())?;
-        backup::unpack(
-            open_file(&archive)?,
-            &stage.path,
-            Some(&record),
+        self.seal_snapshot(verify_archive(
+            &archive,
+            key,
+            m,
+            &self.g,
             self.secrets.as_ref(),
-        )?;
+        )?)
+    }
+    fn seal_snapshot(&self, record: Snapshot) -> Result<Snapshot> {
+        let key = &record.id;
         let seal = self
             .secrets
             .protect(&format!("reeflat-snapshot:{key}"), &encode(&record)?)?;
-        write_new(&self.archive(&key, "seal"), &seal)?;
-        require(record == self.record(&key, true)?, BAD)?;
+        write_new(&self.archive(key, "seal"), &seal)?;
+        require(record == self.record(key, false)?, BAD)?;
         Ok(record)
-    }
-    fn rotate(&mut self) -> Result<()> {
-        if self.rotation.writes == self.rotation.saved {
-            return Ok(());
-        }
-        let mut pin = self.pin_record()?;
-        let snapshot = self.capture()?;
-        if pin.as_ref().is_some_and(|p| {
-            p.snapshot_id == self.rotation.release && snapshot.created_at > p.pinned_at
-        }) {
-            fs::remove_file(self.path.join(PIN))?;
-            pin = None;
-        }
-        self.trim(&snapshot.id, pin.as_ref().map_or("", |p| &p.snapshot_id))?;
-        self.rotation.saved = self.rotation.writes;
-        Ok(())
     }
     fn watermark(&self) -> Result<(String, u64)> {
         let mut names = self.sources()?;
@@ -209,13 +194,136 @@ impl Stores {
         ))
     }
 }
-fn tick(gate: &UpdateGate, inner: &Mutex<Stores>) -> Result<()> {
+fn verify_archive(
+    archive: &Path,
+    key: String,
+    m: BackupMetadata,
+    g: &Generation,
+    secrets: &dyn SecretProtector,
+) -> Result<Snapshot> {
+    let record = Snapshot {
+        id: key,
+        kind: "hot".into(),
+        created_at: m.created_at,
+        space_id: m.data_space_id,
+        device_id: g.device_id.clone(),
+        generation: g.generation.clone(),
+        sha256: recovery::hash_file(archive)?.1,
+    };
+    let stage = Staging::new(&std::env::temp_dir())?;
+    backup::unpack(open_file(archive)?, &stage.path, Some(&record), secrets)?;
+    require(record.sha256 == recovery::hash_file(archive)?.1, BAD)?;
+    Ok(record)
+}
+fn rotate(inner: &Mutex<Stores>, after_cut: impl FnOnce()) -> Result<()> {
+    let mut stores = inner.lock().unwrap();
+    let writes = stores.rotation.writes;
+    if writes == stores.rotation.saved {
+        return Ok(());
+    }
+    stores.check()?;
+    let key = stores.capture_key()?;
+    let archive = stores.archive(&key, "zip");
+    let path = stores.path.clone();
+    let g = stores.g.clone();
+    let secrets = stores.secrets.clone();
+    let mut previous = stores.list(false)?;
+    let mut readers = Vec::with_capacity(ROLES.len());
+    for i in 0..ROLES.len() {
+        let db = database::read_role(&path, &g, i)?;
+        db.execute_batch("BEGIN")?;
+        database::verify_generation(&db, i, &g)?;
+        readers.push(db);
+    }
+    let readers: [Connection; 4] = readers.try_into().map_err(|_| GROUP)?;
+    let checkpoint = backup::Archive {
+        path: &path,
+        g: &g,
+        db: &readers,
+        members: stores.sources()?,
+    };
+    let (snapshot, mut stores) = checkpoint.write(
+        &archive,
+        true,
+        || {
+            drop(stores);
+            after_cut();
+        },
+        |staged, metadata| {
+            previous.retain(|s| {
+                let file = archive.with_file_name(format!("{}.zip", s.id));
+                recovery::hash_file(&file).is_ok_and(|(_, hash)| hash == s.sha256)
+            });
+            let snapshot = verify_archive(staged, key, metadata, &g, secrets.as_ref())?;
+            let current = inner.lock().unwrap();
+            require(current.g == g, CHANGED)?;
+            current.check()?;
+            Ok((snapshot, current))
+        },
+    )?;
+    let mut pin = stores.pin_record()?;
+    let snapshot = stores.seal_snapshot(snapshot)?;
+    if pin.as_ref().is_some_and(|p| {
+        p.snapshot_id == stores.rotation.release && snapshot.created_at > p.pinned_at
+    }) {
+        fs::remove_file(stores.path.join(PIN))?;
+        pin = None;
+    }
+    stores.trim_verified(
+        &snapshot.id,
+        pin.as_ref().map_or("", |p| &p.snapshot_id),
+        previous,
+    )?;
+    stores.rotation.saved = writes;
+    Ok(())
+}
+#[test]
+fn snapshot_cut_preserves_cross_store_boundary_without_blocking_writes() -> Result<()> {
+    let (_parent, secrets, root) = super::tests::create()?;
+    rotate(&root.inner, || {
+        let mut live = root.inner.try_lock().expect("released after cut");
+        for db in &live.db {
+            db.pragma_update(None, "user_version", 2).unwrap();
+        }
+        live.changed();
+    })?;
+    let snapshot = root.snapshots()?.0.remove(0);
+    let restored = root.restore_snapshot(&snapshot.id, snapshot.created_at)?;
+    let g = Generation::decode(
+        &read(&restored.join("reeflat.json"), 4096)?,
+        secrets.as_ref(),
+    )?;
+    for db in database::connections(&g.directory(&restored), false)? {
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+    }
+    let live = root.inner.lock().unwrap();
+    assert_eq!(live.rotation.writes, live.rotation.saved + 1);
+    Ok(())
+}
+fn trace(stage: &str, started: std::time::Instant) {
+    if cfg!(debug_assertions) && std::env::var_os("REEFLAT_SERVICE_TRACE").is_some() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{}",
+            json!({"event":"snapshot","stage":stage,"elapsedUs":started.elapsed().as_micros()})
+        );
+    }
+}
+fn tick(gate: &UpdateGate, inner: &Mutex<Stores>, writer: &Mutex<()>) -> Result<()> {
     let Some((_, _guard)) = gate.enter(&Context::default(), false) else {
         return Ok(());
     };
-    let mut stores = inner.lock().unwrap();
-    let result = stores.rotate();
-    stores.rotation.failure = if result.is_err() { now() } else { 0 };
+    let _writer = writer.lock().unwrap();
+    let started = std::time::Instant::now();
+    let result = rotate(inner, || {
+        trace("cut", started);
+    });
+    trace("complete", started);
+    inner.lock().unwrap().rotation.failure = if result.is_err() { now() } else { 0 };
     result
 }
 impl Root {
@@ -223,6 +331,8 @@ impl Root {
         let inner = Arc::new(Mutex::new(stores));
         let gate = UpdateGate::default();
         let (stop, receiver) = std::sync::mpsc::channel();
+        let snapshot_writer = Arc::new(Mutex::new(()));
+        let writer = snapshot_writer.clone();
         let state = inner.clone();
         let admission = gate.clone();
         let worker = std::thread::Builder::new().spawn(move || {
@@ -230,7 +340,7 @@ impl Root {
                 receiver.recv_timeout(PERIOD),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
-                let _ = tick(&admission, &state);
+                let _ = tick(&admission, &state, &writer);
             }
         })?;
         Ok(Self {
@@ -239,11 +349,13 @@ impl Root {
             stop,
             listeners: Mutex::default(),
             history_consumer: Mutex::default(),
+            writes: WriteTurns::default(),
             worker: Some(worker),
+            snapshot_writer,
         })
     }
     pub fn rotate_snapshots(&self) -> Result<()> {
-        tick(&self.gate, &self.inner)
+        tick(&self.gate, &self.inner, &self.snapshot_writer)
     }
     pub fn snapshots(&self) -> Result<(Vec<Snapshot>, i64, String)> {
         let mut stores = self.inner.lock().unwrap();
@@ -274,6 +386,7 @@ impl Root {
     }
     pub fn ensure_pre_update(&self, target: &str) -> Result<Snapshot> {
         require(backup::release(target).is_ok(), DENIED)?;
+        let _writer = self.snapshot_writer.lock().unwrap();
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
         let (before, size) = stores.watermark()?;
@@ -323,6 +436,7 @@ impl Root {
         Ok(s)
     }
     pub fn release_pre_update(&self, stable: bool, safe_mode: bool) -> Result<()> {
+        let _writer = self.snapshot_writer.lock().unwrap();
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
         if !stable || safe_mode {
@@ -348,11 +462,12 @@ impl Root {
 fn snapshot_budget(root: &Path, size: u64) -> Result<()> {
     let scratch = std::env::temp_dir();
     let (a, b) = (available(root)?, available(&scratch)?);
-    let required = 2 * size + (64 << 20);
-    require(
-        a.1.min(b.1) >= if a.0 == b.0 { required * 2 } else { required },
-        Error("insufficient_storage"),
-    )
+    let required = size
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(64 << 20))
+        .and_then(|n| n.checked_mul(if a.0 == b.0 { 2 } else { 1 }))
+        .ok_or(Error("insufficient_storage"))?;
+    require(a.1.min(b.1) >= required, Error("insufficient_storage"))
 }
 #[cfg(windows)]
 pub(super) fn available(path: &Path) -> Result<(u64, u64)> {

@@ -21,7 +21,7 @@ fn key_hint(token: &str) -> AccountResult<String> {
     }
     Ok(kid.into())
 }
-impl Flow<'_> {
+impl Flow<'_, '_> {
     fn keys(&mut self, unknown: Option<&str>) -> AccountResult<KeyHistory> {
         let stored = self.c.vault.load(KEYS, "").map_err(|_| OFFLINE)?;
         let mut history = if stored.value.is_null() {
@@ -66,7 +66,7 @@ impl Flow<'_> {
         if !entitled(&self.stored.value) {
             return Err(ENTITLEMENT);
         }
-        let device = json!({"deviceId":self.h.device,"dataSpaceId":self.h.space,"platform":self.c.vault.platform,"displayName":self.c.vault.name});
+        let device = self.h.device_registration(&self.c.vault);
         if self.request("devices", Some(device), true)? != json!({"bound":true}) {
             return Err(UNCERTAIN);
         }
@@ -82,6 +82,13 @@ impl Flow<'_> {
             }
             Err(_) => true,
         }
+    }
+    pub(super) fn renew_bound_proof(&mut self) -> AccountResult<Value> {
+        self.current(false)?;
+        if !entitled(&self.stored.value) {
+            return Err(ENTITLEMENT);
+        }
+        self.refresh_bound()
     }
     fn refresh_bound(&mut self) -> AccountResult<Value> {
         let _ = self.keys(None);

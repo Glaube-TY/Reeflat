@@ -41,19 +41,21 @@ export function Account(props:Page){
   hubs.set(selection);
   if(selection.pending||!selection.candidates.some(row=>row.id===target))throw Error("hub_selection_changed");
   const apply=async()=>{
-   await hubAction("switch",{target,generation:selection.generation,offline:selection.offline});
+   let failure:unknown;
+   try{await hubAction("switch",{target,generation:selection.generation,offline:selection.offline});}
+   catch(reason){failure=reason;}
    hubs.set({...selection,pending:true});
    for(let attempt=0;active&&attempt<60;attempt++){
     await new Promise(resolve=>setTimeout(resolve,2000));
     if(!active)return;
-    const changed=await hubAction<HubTargets>("targets");
-    if(!changed.pending){
-     await refresh();
-     if(!devices()?.installations.some(item=>item.currentHub&&item.installationId===target))throw Error("hub_selection_changed");
-     return;
-    }
+    const changed=await hubAction<{pending:boolean;selected:boolean;current:boolean;generation:string}>("targets",{target}).catch(()=>null);
+    if(!changed)continue;
+    if(changed.pending&&changed.selected)continue;
+    await refresh();
+    if(!changed.pending&&changed.current&&changed.generation!==selection.generation)return;
+    throw failure??Error("hub_selection_changed");
    }
-   if(active)throw Error("hub_selection_changed");
+   if(active){await refresh();throw Error("hub_selection_changed");}
   };
   if(selection.offline)confirmAction(scope.locale(),zh()?"旧中枢当前离线，直接切换可能丢失其未同步的修改":"The old hub is offline. Switching now may lose unsynced changes.",zh()?"确认切换":"Switch now",()=>perform(apply));
   else await apply();
@@ -100,7 +102,7 @@ export function Account(props:Page){
   catch(reason){
    const code=reason instanceof Error?reason.message:"unknown";
    if(code.includes("limit")&&!signed())limit.set(await call<Challenge|null>("login.limit.status").catch(()=>null));
-   error.set(code.includes("hub_selection_changed")?(zh()?"中枢状态已变化，请刷新设备列表":"Hub changed. Refresh the device list."):code.includes("current_hub_online")?onlineHub():code.includes("offline_hub_confirmation_required")?offlineHub():code.includes("limit")?(zh()?"设备席位已满，请先移除旧设备":"Device limit reached"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):code.includes("revoked")||code==="authentication_required"?(zh()?"登录已失效，请重新登录":"Please sign in again"):code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
+   error.set(code.includes("peer_unreachable")?(zh()?"两台设备无法互访，请检查局域网连接":"The two devices cannot reach each other. Check your local network."):code.includes("hub_selection_changed")?(zh()?"中枢状态已变化，请刷新设备列表":"Hub changed. Refresh the device list."):code.includes("current_hub_online")?onlineHub():code.includes("offline_hub_confirmation_required")?offlineHub():code.includes("limit")?(zh()?"设备席位已满，请先移除旧设备":"Device limit reached"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):code.includes("revoked")||code==="authentication_required"?(zh()?"登录已失效，请重新登录":"Please sign in again"):code.includes("expired")?t("sync.theCodeIsInvalidExpiredOrHasReached"):(code.includes("password")||code==="invalid_credentials")?t("sync.theEmailOrPasswordIsIncorrect"):t("settings.theChangeIsUnconfirmedYourOriginalChoiceIs"));
   }finally{busy.set(false);scope.writing.delete("account");}
  }
  const local=()=>closeDialog();

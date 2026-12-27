@@ -97,52 +97,136 @@ fn baseline_workbench_row(
     Ok(json!({"kind":kind,"entityId":id,"row":row}))
 }
 
-struct BaselineRecord {
-    owner: String,
-    kind: String,
-    entity: String,
-    prior: Option<Value>,
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+struct FilePosition {
+    file: String,
+    revision: i64,
+    #[serde(default)]
+    record: i64,
+    #[serde(default)]
+    phase: u8,
 }
-
-fn baseline_record(db: &Connection, boundary: i64) -> Result<Option<BaselineRecord>> {
-    let mut stmt=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id,r.deleted FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE NOT EXISTS(SELECT 1 FROM sync_entity_clock e WHERE e.domain=c.plugin_key AND e.type=c.type_key AND e.entity_id=r.entity_id) ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id")?;
-    let mut candidates = stmt.query([])?;
-    while let Some(row) = candidates.next()? {
-        let owner: String = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let entity: String = row.get(2)?;
-        let deleted: bool = row.get(3)?;
-        let prior=db.query_row("SELECT e.prior_json FROM local_commit_edits e JOIN local_commits c USING(commit_seq) WHERE e.commit_seq>?1 AND e.entity_kind='record-values' AND e.entity_id=?2 AND c.owner_domain_key=?3 ORDER BY e.edit_seq LIMIT 1",params![boundary,entity,owner],|r|r.get::<_,Option<String>>(0)).optional()?;
-        match prior {
-            None if !deleted => {
-                return Ok(Some(BaselineRecord {
-                    owner,
-                    kind,
-                    entity,
-                    prior: None,
-                }));
-            }
-            Some(Some(raw)) => {
-                let value: Value = serde_json::from_str(&raw)?;
-                if value["deletedAt"].is_null() {
-                    return Ok(Some(BaselineRecord {
-                        owner,
-                        kind,
-                        entity,
-                        prior: Some(value),
-                    }));
-                }
-            }
-            _ => {}
-        }
+impl FilePosition {
+    fn load(db: &Connection, epoch: &str) -> Result<Self> {
+        let raw:Option<Vec<u8>>=db.query_row("SELECT body FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='file-position' AND entity_id='baseline'",[epoch],|r|r.get(0)).optional()?;
+        raw.map(|bytes| serde_json::from_slice(&bytes).map_err(Error::from))
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
-    Ok(None)
+
+    fn page(
+        &mut self,
+        db: &Connection,
+        base: &Path,
+        scope: Option<(&str, i64, &str)>,
+    ) -> Result<Option<(String, Vec<Change>)>> {
+        let mut select=db.prepare_cached("SELECT v.request_id,v.file_id,v.revision,f.logical_path FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE (v.file_id,v.revision)>(?1,?2) AND ((?3 IS NULL AND f.module_key<>'platform') OR (?3 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) AND CASE WHEN substr(f.logical_path,1,8)='imports/' THEN NOT EXISTS(SELECT 1 FROM local_commits c WHERE c.device_id=?4 AND c.request_id=v.request_id AND c.commit_seq>?3) ELSE NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?3 AND e.entity_kind='managed-file-version' AND e.entity_id=v.version_id) END)) ORDER BY v.file_id,v.revision LIMIT 32")?;
+        let mut rows = select.query(params![
+            self.file,
+            self.revision,
+            scope.map(|p| p.1),
+            scope.map(|p| p.2)
+        ])?;
+        let mut changes = Vec::new();
+        let mut length = 0usize;
+        let mut request = None;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let file: String = row.get(1)?;
+            let grouped = row.get::<_, String>(3)?.starts_with("imports/");
+            if request.is_some() && (file == self.file || !grouped) {
+                break;
+            }
+            let mut material = VersionMaterial::read(db, &key, true)?;
+            material.stage(base)?;
+            let next = material.changes(db, scope.map(|p| p.0))?;
+            let encoded = encode(&next)?.len();
+            if request.is_some() && length + encoded > 128 << 10 {
+                break;
+            }
+            length += encoded;
+            request.get_or_insert(key);
+            changes.extend(next);
+            self.file = file;
+            self.revision = row.get(2)?;
+            if !grouped {
+                break;
+            }
+        }
+        Ok(request.map(|key| (key, changes)))
+    }
+}
+impl FilePosition {
+    fn record_page(
+        &mut self,
+        db: &Connection,
+        base: &Path,
+        epoch: &str,
+        boundary: i64,
+    ) -> Result<Option<(String, Vec<Change>)>> {
+        let mut changes = Vec::<Change>::new();
+        let mut length = 0;
+        let mut select=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id,r.deleted,r.rowid FROM sparse_records r CROSS JOIN record_collections c ON r.collection=c.collection WHERE r.rowid>?1 AND (c.type_key<>'reeflat-attachments')=?2 AND NOT EXISTS(SELECT 1 FROM sync_entity_clock e WHERE e.domain=c.plugin_key AND e.type=c.type_key AND e.entity_id=r.entity_id) ORDER BY r.rowid")?;
+        let mut history=db.prepare("SELECT e.prior_json FROM local_commit_edits e JOIN local_commits c USING(commit_seq) WHERE e.commit_seq>?1 AND e.entity_kind='record-values' AND e.entity_id=?2 AND c.owner_domain_key=?3 ORDER BY e.edit_seq LIMIT 1")?;
+        while self.phase < 2 {
+            let mut rows = select.query(params![self.record, self.phase])?;
+            while let Some(row) = rows.next()? {
+                let owner: String = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let entity: String = row.get(2)?;
+                let command = json!({"operation":"create","typeKey":kind,"entityId":entity});
+                let prior = history
+                    .query_row(params![boundary, entity, owner], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .optional()?;
+                let image = match prior {
+                    None if !row.get::<_, bool>(3)? => {
+                        Some(Stores::migration_record(db, &owner, &command)?)
+                    }
+                    Some(Some(raw)) => {
+                        let value: Value = serde_json::from_str(&raw)?;
+                        value["deletedAt"].is_null().then_some(value)
+                    }
+                    _ => None,
+                };
+                if let Some(image) = image {
+                    stage_record_asset(base, &command, &image)?;
+                    let next =
+                        Stores::record_changes_prepared(db, Some(epoch), &owner, &command, image)?;
+                    let bytes = encode(&next)?.len();
+                    if !changes.is_empty()
+                        && (changes[0].domain != owner
+                            || changes.len() + next.len() > 64
+                            || length + bytes > 128 << 10)
+                    {
+                        return Ok(Some((id()?, changes)));
+                    }
+                    length += bytes;
+                    changes.extend(next);
+                }
+                self.record = row.get(4)?;
+            }
+            self.phase += 1;
+            self.record = 0;
+            if !changes.is_empty() {
+                return Ok(Some((id()?, changes)));
+            }
+        }
+        Ok(None)
+    }
 }
 impl Root {
     pub(in crate::workspace) fn preflight_workbench_baseline(&self) -> Result<bool> {
         let s = self.inner.lock().unwrap();
         s.check()?;
-        let db = &s.db[1];
+        let base = s.path.clone();
+        let origin = s.g.clone();
+        drop(s);
+        let reader = database::read_state(&base, &origin)?;
+        let snapshot = reader.unchecked_transaction()?;
+        let db = &*snapshot;
+        database::verify_generation(db, 1, &origin)?;
         if !db.prepare("SELECT 1 FROM workspaces UNION ALL SELECT 1 FROM managed_files UNION ALL SELECT 1 FROM platform_user_preferences UNION ALL SELECT 1 FROM sparse_records")?.exists([])? {
             return Ok(false);
         }
@@ -187,14 +271,12 @@ impl Root {
                 let object = row.get::<_, Option<String>>(3)?.ok_or(CONFLICT)?;
                 let path = relative(&owner, &object).map_err(|_| CONFLICT)?;
                 let size: i64 = row.get(5)?;
-                require(
-                    row.get::<_, String>(4)? == path && (0..=MAX_OBJECT as i64).contains(&size),
-                    CONFLICT,
-                )?;
+                require(row.get::<_, String>(4)? == path && size >= 0, CONFLICT)?;
                 let actual = match database::payload(db, &object)? {
                     Some(bytes) => (bytes.len() as u64, digest(bytes)),
-                    None => recovery::hash_file(&s.path.join("files").join(path))
-                        .map_err(|_| CONFLICT)?,
+                    None => {
+                        recovery::hash_file(&base.join("files").join(path)).map_err(|_| CONFLICT)?
+                    }
                 };
                 require(actual == (size as u64, row.get(6)?), CONFLICT)?;
             }
@@ -223,7 +305,9 @@ impl Root {
             CONFLICT,
         )?;
         let boundary = s.history_boundary(epoch)?;
-        s.set_baseline_active(epoch, true)?;
+        if !s.baseline_active(epoch)? {
+            s.set_baseline_active(epoch, true)?;
+        }
         let latest = if binding["role"] == "hub" {
             None
         } else {
@@ -233,16 +317,16 @@ impl Root {
         };
         let db = &s.db[1];
         let (_, _, applied) = cursor(db, &s.g.space_id, epoch)?;
-        let (confirmed,inflight):(i64,i64)=db.query_row("SELECT count(server_seq),count(*) FILTER(WHERE status='sent') FROM sync_outbox WHERE epoch=?",[epoch],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        require(
-            latest.is_none_or(|latest| {
-                applied <= latest.0 && latest.0 >= confirmed && latest.0 <= confirmed + inflight
-            }),
-            CONFLICT,
-        )?;
+        if let Some(latest) = &latest {
+            let (confirmed,inflight):(i64,i64)=db.query_row("SELECT count(server_seq),count(*) FILTER(WHERE status='sent') FROM sync_outbox WHERE epoch=?",[epoch],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            require(
+                applied <= latest.0 && latest.0 >= confirmed && latest.0 <= confirmed + inflight,
+                CONFLICT,
+            )?;
+        }
         if latest.is_some_and(|latest| applied != latest.0)
             || db
-                .prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND status<>'terminal'")?
+                .prepare("SELECT 1 FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent','blocked')")?
                 .exists([epoch])?
         {
             return Ok(true);
@@ -280,40 +364,68 @@ impl Root {
                 return Ok(true);
             }
         }
-        let request:Option<String>=tx.query_row("SELECT request_id FROM managed_file_versions v WHERE NOT EXISTS (SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) AND NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>? AND e.entity_kind='managed-file-version' AND e.entity_id=v.version_id) ORDER BY file_id,revision LIMIT 1",[boundary],|r|r.get(0)).optional()?;
-        if let Some(request) = &request {
-            let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
-            s.signed_batch(
-                epoch,
-                &generation,
-                request,
-                s.version_changes(request, true, Some(epoch))?,
-                None,
-            )?;
+        tx.commit()?;
+        let base = s.path.clone();
+        let origin = s.g.clone();
+        let secrets = s.secrets.clone();
+        let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
+        drop(s);
+        let reader = database::read_state(&base, &origin)?;
+        let snapshot = reader.unchecked_transaction()?;
+        database::verify_generation(&snapshot, 1, &origin)?;
+        let mut position = FilePosition::load(&snapshot, epoch)?;
+        let previous = encode(&position)?;
+        let mut page = None;
+        if position.phase == 0 && position.record == 0 {
+            page = position.page(&snapshot, &base, Some((epoch, boundary, &origin.device_id)))?;
         }
-        if request.is_none()
-            && let Some(BaselineRecord {
-                owner,
-                kind,
-                entity,
-                prior,
-            }) = baseline_record(&tx, boundary)?
-        {
-            let (_, generation) = s.publication()?.ok_or(CONFLICT)?;
-            let command = json!({"entityId":entity,"typeKey":kind,"operation":"create"});
-            let changes = match prior {
-                Some(row) => s.record_changes(Some(epoch), &owner, &command, row)?,
-                None => s.record_snapshot(Some(epoch), &owner, &command)?,
-            };
-            s.signed_batch(epoch, &generation, &id()?, changes, None)?;
+        if page.is_none() {
+            page = position.record_page(&snapshot, &base, epoch, boundary)?;
+        }
+        if let Some((request, changes)) = page {
+            let draft = BatchPreparation {
+                db: &snapshot,
+                g: &origin,
+                epoch,
+                generation: &generation,
+                request: &request,
+                captured_references: None,
+            }
+            .draft(changes, None)?;
+            snapshot.commit()?;
+            let core = database::read_role(&base, &origin, 0)?;
+            database::verify_generation(&core, 0, &origin)?;
+            let key = SigningMaterial::read(&core)?.open(&origin, secrets.as_ref())?;
+            let batch = draft.sign(&key)?;
+            let stores = self.inner.lock().unwrap();
+            stores.check()?;
+            require(
+                stores.g == origin && stores.publication()? == Some((epoch.into(), generation)),
+                CONFLICT,
+            )?;
+            let tx = stores.db[1].unchecked_transaction()?;
+            require(
+                encode(&FilePosition::load(&tx, epoch)?)? == previous,
+                CONFLICT,
+            )?;
+            batch.enqueue(&tx, true, true)?;
+            tx.execute("INSERT OR REPLACE INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(0,?,'file-position','baseline',?)",params![epoch,encode(&position)?])?;
             tx.commit()?;
             return Ok(true);
         }
-        tx.commit()?;
-        if request.is_none() {
-            s.set_baseline_active(epoch, false)?;
-        }
-        Ok(request.is_some())
+        snapshot.commit()?;
+        let s = self.inner.lock().unwrap();
+        s.check()?;
+        require(
+            s.g == origin && s.publication()? == Some((epoch.into(), generation)),
+            CONFLICT,
+        )?;
+        require(
+            encode(&FilePosition::load(&s.db[1], epoch)?)? == previous,
+            CONFLICT,
+        )?;
+        s.set_baseline_active(epoch, false)?;
+        Ok(false)
     }
     pub(crate) fn mobile_baseline(&self, epoch: &str) -> Result<Option<String>> {
         let s = self.inner.lock().unwrap();
@@ -353,16 +465,6 @@ impl Root {
     }
 }
 impl Stores {
-    pub(in crate::workspace) fn record_changes(
-        &self,
-        epoch: Option<&str>,
-        owner: &str,
-        command: &Value,
-        row: Value,
-    ) -> Result<Vec<Change>> {
-        stage_record_asset(&self.path, command, &row)?;
-        Self::record_changes_prepared(&self.db[1], epoch, owner, command, row)
-    }
     pub(super) fn record_changes_prepared(
         db: &Connection,
         epoch: Option<&str>,
@@ -420,16 +522,6 @@ impl Stores {
         }
         Ok(result)
     }
-    fn version_changes(
-        &self,
-        request: &str,
-        historical: bool,
-        epoch: Option<&str>,
-    ) -> Result<Vec<Change>> {
-        let mut material = VersionMaterial::read(&self.db[1], request, historical)?;
-        material.stage(&self.path)?;
-        material.changes(&self.db[1], epoch)
-    }
 }
 pub(super) fn stage_record_asset(base: &Path, command: &Value, row: &Value) -> Result<()> {
     if command["typeKey"] == "reeflat-attachments" {
@@ -443,12 +535,30 @@ pub(super) fn stage_record_asset(base: &Path, command: &Value, row: &Value) -> R
             sha256: manifest.sha256,
             bytes: Sequence(manifest.bytes),
         };
-        import_object(
+        windows::register(
             base,
             &blob,
-            open_file(&base.join("files/.platform/attachments").join(&blob.sha256))?,
+            &format!(".platform/attachments/{}", blob.sha256),
         )?;
     }
+    Ok(())
+}
+fn record_note_metadata(file: &mut Value, contents: &[u8]) -> Result<()> {
+    note_revisions(file, contents);
+    if let Ok(markdown) = std::str::from_utf8(contents) {
+        let references = markdown
+            .split("rf-asset:")
+            .skip(1)
+            .filter_map(|tail| tail.get(..36))
+            .filter(|asset| is_id(asset))
+            .take(513)
+            .collect::<BTreeSet<_>>();
+        require(references.len() <= 512, LIMIT)?;
+        if !references.is_empty() {
+            file["assetReferences"] = json!(references);
+        }
+    }
+
     Ok(())
 }
 pub(super) struct VersionMaterial {
@@ -498,12 +608,41 @@ impl VersionMaterial {
             payload,
         })
     }
+    pub(super) fn imported(&self) -> Option<(&str, usize)> {
+        let payload = self.payload.as_ref()?;
+        text(&self.file, "path")
+            .starts_with("imports/")
+            .then(|| (text(&self.file, "fileId"), payload.len()))
+    }
     pub(super) fn size(&self) -> i64 {
         self.blob.bytes.0
     }
 
     pub(super) fn stage(&mut self, base: &Path) -> Result<()> {
         let b = &self.blob;
+        if text(&self.file, "path").starts_with("imports/")
+            && let Some(content) = &self.payload
+        {
+            require(
+                content.len() <= 65536
+                    && content.len() as i64 == b.bytes.0
+                    && digest(content) == b.sha256,
+                INTEGRITY,
+            )?;
+            if self.file["moduleKey"] == "notes" && self.file["fileExtension"] == "md" {
+                record_note_metadata(&mut self.file, content)?;
+            }
+            self.object["packedContent"] = json!(B64.encode(content));
+            return Ok(());
+        }
+        if self.payload.is_none()
+            && b.bytes.0 > 65536
+            && (self.file["moduleKey"] != "notes"
+                || self.file["fileExtension"] != "md"
+                || text(&self.file, "path").starts_with("attachments/"))
+        {
+            return windows::register(base, b, text(&self.object, "relativePath"));
+        }
         let mut source: Box<dyn Read> = if let Some(bytes) = self.payload.take() {
             require(bytes.len() as i64 == b.bytes.0, INTEGRITY)?;
             Box::new(std::io::Cursor::new(bytes))
@@ -520,7 +659,7 @@ impl VersionMaterial {
             require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
             std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
             require(digest(&contents) == b.sha256, INTEGRITY)?;
-            note_revisions(&mut self.file, &contents);
+            record_note_metadata(&mut self.file, &contents)?;
             source = Box::new(std::io::Cursor::new(contents));
         }
         import_object(base, b, source)
@@ -529,6 +668,11 @@ impl VersionMaterial {
         let file = text(&self.file, "fileId").to_owned();
         let version = text(&self.version, "versionId").to_owned();
         let object_id = text(&self.object, "objectId").to_owned();
+        let blobs = if self.object.get("packedContent").is_some() {
+            vec![]
+        } else {
+            vec![self.blob]
+        };
         let stamp = (Sequence(elapsed().as_millis() as i64), 0);
         Ok(vec![
             row_change(
@@ -537,7 +681,7 @@ impl VersionMaterial {
                 &object_id,
                 self.object,
                 stamp,
-                vec![self.blob],
+                blobs,
             )?,
             row_change(
                 epoch.map(|epoch| (db, epoch)),
@@ -570,7 +714,13 @@ fn fields(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     }
     Ok(row)
 }
-pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: bool) -> Result<()> {
+pub(super) fn materialize(
+    db: &Connection,
+    base: &Path,
+    unit: &Unit,
+    mobile: bool,
+    projections: Option<&[Value]>,
+) -> Result<()> {
     for change in unit.changes.iter().filter(|c| {
         c.domain == "platform"
             && matches!(
@@ -580,8 +730,20 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
     }) {
         project_workbench(db, &change.kind, &change.entity_id)?;
     }
-    for change in unit.changes.iter().filter(|c| c.domain != "platform") {
-        let state = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
+    let mut installed = None;
+    for (index, change) in unit
+        .changes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.domain != "platform")
+    {
+        let loaded;
+        let state = if let Some(rows) = projections {
+            rows.get(index).ok_or(BAD)?
+        } else {
+            loaded = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
+            &loaded
+        };
         if state["fields"].get("reeflatCollectionSchema").is_some()
             && state["conflicts"] == json!([])
         {
@@ -596,33 +758,20 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
                         && change.blobs[0].bytes.0 == manifest.bytes,
                     INTEGRITY,
                 )?;
-                let dest = base
-                    .join("files/.platform/attachments")
-                    .join(&manifest.sha256);
-                backup::ensure_dir(dest.parent().ok_or(UNSAFE)?)?;
-                if !present(&dest)? {
-                    let stage = Staging::new(dest.parent().ok_or(UNSAFE)?)?;
-                    let file = stage.path.join(&manifest.sha256);
-                    let mut output = File::create_new(&file)?;
-                    std::io::copy(
-                        &mut open_file(&object(base, &manifest.sha256)?)?,
-                        &mut output,
-                    )?;
-                    output.sync_all()?;
-                    drop(output);
-                    require(
-                        recovery::hash_file(&file)?
-                            == (manifest.bytes as u64, manifest.sha256.clone()),
-                        INTEGRITY,
-                    )?;
-                    std::fs::rename(file, &dest)?;
-                }
-                require(
-                    recovery::hash_file(&dest)? == (manifest.bytes as u64, manifest.sha256),
-                    INTEGRITY,
+                windows::project(
+                    base,
+                    &change.blobs[0],
+                    &format!(".platform/attachments/{}", manifest.sha256),
                 )?;
             }
-            records::apply_replica(db, &change.domain, &change.kind, &change.entity_id, &state)?;
+            records::apply_replica(
+                db,
+                &mut installed,
+                &change.domain,
+                &change.kind,
+                &change.entity_id,
+                state,
+            )?;
         }
     }
     for c in unit
@@ -667,14 +816,36 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
         )?;
         let hash = text(&o, "contentHash");
         let size = o["size"].as_i64().ok_or(INVALID)?;
+        let packed = if let Some(content) = o.get("packedContent") {
+            require(
+                name.starts_with("imports/") && (0..=65536).contains(&size),
+                INVALID,
+            )?;
+            let encoded = content
+                .as_str()
+                .filter(|s| s.len() <= 87384)
+                .ok_or(INVALID)?;
+            let bytes = B64.decode(encoded).map_err(|_| INVALID)?;
+            require(
+                bytes.len() as i64 == size && digest(&bytes) == hash,
+                INTEGRITY,
+            )?;
+            Some(bytes)
+        } else {
+            None
+        };
         require(
             hash_valid(hash)
-                && (0..=MAX_OBJECT as i64).contains(&size)
+                && size >= 0
                 && unit.changes.iter().any(|h| {
                     h.entity_id == object_id
-                        && h.blobs
-                            .iter()
-                            .any(|b| b.sha256 == hash && b.bytes.0 == size)
+                        && if packed.is_some() {
+                            h.blobs.is_empty()
+                        } else {
+                            h.blobs
+                                .iter()
+                                .any(|b| b.sha256 == hash && b.bytes.0 == size)
+                        }
                 }),
             INTEGRITY,
         )?;
@@ -710,7 +881,7 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
                     }),
                 CONFLICT,
             )?;
-            db.execute("INSERT INTO entity_ownerships VALUES(?,'platform','platform','managed-file-version',NULL,?)",params![previous,now()])?;
+            db.prepare_cached("INSERT INTO entity_ownerships VALUES(?,'platform','platform','managed-file-version',NULL,?)")?.execute(params![previous,now()])?;
             (rev, Some(previous.to_string()), fingerprint)
         } else if mobile {
             let current=db.query_row("SELECT f.revision,v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision WHERE f.file_id=? AND f.module_key='platform' AND f.logical_path=? AND f.deleted_at IS NULL",params![file,name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
@@ -743,14 +914,13 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
             if id == file && rev > 1 && !starts_history {
                 continue;
             }
-            db.execute(
+            db.prepare_cached(
                 "INSERT INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",
-                params![id, kind],
-            )?;
+            )?
+            .execute(params![id, kind])?;
         }
-        db.execute(
-            "INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)",
-            params![
+        db.prepare_cached("INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)")?
+            .execute(params![
                 object_id,
                 hash,
                 relative,
@@ -758,18 +928,14 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
                 o["mime"].as_str(),
                 o["createdAt"].as_i64(),
                 o["updatedAt"].as_i64()
-            ],
-        )?;
+            ])?;
         require(
-            db.execute(
-                "INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND (revision=excluded.revision-1 OR ?9 AND revision=excluded.revision) AND file_extension=excluded.file_extension",
-                params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name,replaced_branch],
+            db.prepare_cached("INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND (revision=excluded.revision-1 OR ?9 AND revision=excluded.revision) AND file_extension=excluded.file_extension")?.execute(params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name,replaced_branch],
             )? == 1,
             CONFLICT,
         )?;
-        db.execute(
-            "INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)",
-            params![
+        db.prepare_cached("INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)")?
+            .execute(params![
                 rev,
                 v["createdAt"].as_i64(),
                 v["updatedAt"].as_i64(),
@@ -781,20 +947,20 @@ pub(super) fn materialize(db: &Connection, base: &Path, unit: &Unit, mobile: boo
                 fingerprint,
                 v["expectedState"].as_str(),
                 deleted
-            ],
-        )?;
-        let dest = base.join("files").join(&relative);
-        backup::ensure_dir(dest.parent().ok_or(UNSAFE)?)?;
-        if !present(&dest)? {
-            let mut src = open_file(&object(base, hash)?)?;
-            let mut output = File::create_new(&dest)?;
-            std::io::copy(&mut src, &mut output)?;
-            output.sync_all()?
+            ])?;
+        if let Some(content) = packed {
+            db.prepare_cached("INSERT INTO file_payloads VALUES(?,?)")?
+                .execute(params![object_id, content])?;
+        } else {
+            windows::project(
+                base,
+                &Blob {
+                    sha256: hash.to_owned(),
+                    bytes: Sequence(size),
+                },
+                &relative,
+            )?;
         }
-        require(
-            recovery::hash_file(&dest)? == (size as u64, hash.into()),
-            INTEGRITY,
-        )?;
     }
     Ok(())
 }
@@ -814,23 +980,30 @@ fn preserve_local_branch(
         return Ok(false);
     };
     let queued: Batch = serde_json::from_slice(&encoded)?;
+    let packed = database::payload(db, &object)?;
     require(
         incoming["previousVersionId"] == parent
             && queued.units.iter().any(|unit| {
                 unit.changes
                     .iter()
                     .any(|c| c.entity_id == version && c.kind == "managed-file-version")
-                    && unit
-                        .changes
-                        .iter()
-                        .any(|c| c.entity_id == object && c.blobs.contains(&blob))
+                    && unit.changes.iter().any(|c| {
+                        c.entity_id == object
+                            && match &packed {
+                                Some(bytes) if c.fields.contains_key("packedContent") => {
+                                    c.blobs.is_empty()
+                                        && c.fields["packedContent"].value == B64.encode(bytes)
+                                }
+                                _ => c.blobs.contains(&blob),
+                            }
+                    })
             }),
         CONFLICT,
     )?;
-    verify_object(base, &blob)?;
-    let actual = if let Some(bytes) = database::payload(db, &object)? {
+    let actual = if let Some(bytes) = packed {
         (bytes.len() as u64, digest(&bytes))
     } else {
+        verify_object(base, &blob)?;
         let relative: String = db.query_row(
             "SELECT relative_path FROM file_objects WHERE object_id=?",
             [&object],
@@ -1164,6 +1337,66 @@ impl Root {
         Ok(json!({"unresolved":items.len(),"items":items}))
     }
     pub(crate) fn file_choice(&self, selection: &Value) -> Result<Blob> {
+        let blob = self.selected_blob(selection)?;
+        if blob.bytes.0 > 65536
+            || selection.get("blob").is_some()
+            || self.sync_object(&blob).is_ok()
+        {
+            return Ok(blob);
+        }
+        let (base, origin) = {
+            let stores = self.inner.lock().unwrap();
+            stores.check()?;
+            (stores.path.clone(), stores.g.clone())
+        };
+        let db = database::read_state(&base, &origin)?;
+        let read = db.unchecked_transaction()?;
+        database::verify_generation(&read, 1, &origin)?;
+        let file = text(selection, "fileId");
+        let (entry, _) = versions(&read, "", file)?;
+        require(
+            entry["fingerprint"] == selection["conflictFingerprint"],
+            CONFLICT,
+        )?;
+        let mut content:Option<Vec<u8>>=read.query_row("SELECT p.content FROM managed_file_versions v JOIN file_objects o USING(object_id) JOIN file_payloads p USING(object_id) WHERE v.file_id=? AND o.content_hash=? AND o.size=? LIMIT 1",params![file,blob.sha256,blob.bytes.0],|r|r.get(0)).optional()?;
+        if content.is_none() {
+            let entity = read_entity(&read, "platform", "managed-file", file)?;
+            if let Some(branch) = entity["conflicts"]
+                .as_array()
+                .ok_or(BAD)?
+                .iter()
+                .find(|b| b["requestId"] == selection["transactionId"])
+            {
+                let recorded = transaction(&read, text(branch, "id"))?.ok_or(CONFLICT)?;
+                let unit: Unit = serde_json::from_value(recorded["Unit"].clone())?;
+                for change in unit.changes {
+                    if change.kind == "file-object"
+                        && change
+                            .fields
+                            .get("contentHash")
+                            .is_some_and(|v| v.value == blob.sha256)
+                        && let Some(field) = change.fields.get("packedContent")
+                    {
+                        content = Some(
+                            B64.decode(field.value.as_str().ok_or(INVALID)?)
+                                .map_err(|_| INVALID)?,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(bytes) = content {
+            require(
+                bytes.len() as i64 == blob.bytes.0 && digest(&bytes) == blob.sha256,
+                INTEGRITY,
+            )?;
+            import_object(&base, &blob, bytes.as_slice())?;
+        }
+        require(self.generation() == origin, CONFLICT)?;
+        Ok(blob)
+    }
+    fn selected_blob(&self, selection: &Value) -> Result<Blob> {
         let s = self.inner.lock().unwrap();
         s.check()?;
         if selection["transactionId"].is_null() {
@@ -1286,19 +1519,6 @@ impl Root {
 }
 
 impl Stores {
-    fn workbench_changes(
-        &self,
-        request: &str,
-        changed: &[(&str, String)],
-        input: Option<&Value>,
-        epoch: Option<&str>,
-    ) -> Result<Vec<Change>> {
-        Self::workbench_changes_from_rows(
-            &self.db[1],
-            epoch,
-            Self::workbench_rows(&self.db[1], request, changed, input)?,
-        )
-    }
     pub(in crate::workspace) fn workbench_rows(
         db: &Connection,
         request: &str,
@@ -1370,13 +1590,32 @@ impl Stores {
         }
         Ok(changes)
     }
+    #[cfg(test)]
     pub(in crate::workspace) fn migration_batches(
         &self,
         destination: &str,
     ) -> Result<Vec<(String, Vec<Change>)>> {
-        self.check()?;
-        let db = &self.db[1];
         let mut batches = Vec::new();
+        self.check()?;
+        Self::visit_migration(
+            &self.db[1],
+            &self.path,
+            &self.g,
+            destination,
+            |request, changes| {
+                batches.push((request, changes));
+                Ok(())
+            },
+        )?;
+        Ok(batches)
+    }
+    pub(in crate::workspace) fn visit_migration(
+        db: &Connection,
+        base: &Path,
+        source: &Generation,
+        destination: &str,
+        mut emit: impl FnMut(String, Vec<Change>) -> Result<()>,
+    ) -> Result<()> {
         for (kind, sql) in [
             (
                 "workspace",
@@ -1390,36 +1629,55 @@ impl Stores {
             let mut stmt = db.prepare(sql)?;
             for key in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 let request = id()?;
-                let mut changes = self.workbench_changes(&request, &[(kind, key?)], None, None)?;
+                let mut changes = Self::workbench_changes_from_rows(
+                    db,
+                    None,
+                    Self::workbench_rows(db, &request, &[(kind, key?)], None)?,
+                )?;
                 for change in &mut changes {
                     if let Some(placement) = change.fields.get_mut("placement")
                         && placement.value["logicalSeq"] != 0
                     {
                         require(
-                            placement.value["listGeneration"] == self.g.space_id,
+                            placement.value["listGeneration"] == source.space_id,
                             INVALID,
                         )?;
                         placement.value["listGeneration"] = json!(destination);
                     }
                 }
-                batches.push((request, changes));
+                emit(request, changes)?;
             }
         }
-        let mut files=db.prepare("SELECT v.request_id FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE f.module_key<>'platform' ORDER BY file_id,v.revision")?;
-        for request in files.query_map([], |r| r.get::<_, String>(0))? {
-            let request = request?;
-            let changes = self.version_changes(&request, true, None)?;
-            batches.push((request, changes));
+        let mut position = FilePosition::default();
+        while let Some((request, changes)) = position.page(db, base, None)? {
+            emit(request, changes)?;
         }
         let mut records=db.prepare("SELECT c.plugin_key,c.type_key,r.entity_id FROM sparse_records r JOIN record_collections c ON r.collection=c.collection WHERE r.deleted=0 ORDER BY c.type_key<>'reeflat-attachments',r.created_at,r.entity_id")?;
         let mut rows = records.query([])?;
+        let mut group = Vec::<Change>::new();
+        let mut bytes = 0;
         while let Some(row) = rows.next()? {
             let owner: String = row.get(0)?;
             let command = json!({"operation":"create","typeKey":row.get::<_,String>(1)?,"entityId":row.get::<_,String>(2)?});
-            batches.push((id()?, self.record_snapshot(None, &owner, &command)?));
+            let row = Self::migration_record(db, &owner, &command)?;
+            stage_record_asset(base, &command, &row)?;
+            let next = Self::record_changes_prepared(db, None, &owner, &command, row)?;
+            let length = encode(&next)?.len();
+            if !group.is_empty()
+                && (group[0].domain != owner
+                    || group.len() + next.len() > 64
+                    || bytes + length > 128 << 10)
+            {
+                emit(id()?, std::mem::take(&mut group))?;
+                bytes = 0;
+            }
+            group.extend(next);
+            bytes += length;
         }
-        require(!batches.is_empty(), CONFLICT)?;
-        Ok(batches)
+        if !group.is_empty() {
+            emit(id()?, group)?;
+        }
+        Ok(())
     }
 }
 

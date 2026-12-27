@@ -2,6 +2,7 @@ use super::*;
 mod attachments;
 mod conflicts;
 mod drafts;
+mod import;
 mod index;
 mod retire;
 pub(super) const EXTERNAL: Error = Error("external_change");
@@ -212,10 +213,17 @@ fn projection(
     c: &Control,
     phase: &str,
     prior: Option<&Control>,
+    initial: Option<(&str, &str)>,
 ) -> Result<()> {
     let ready = phase == "ready";
+    let (name, staging) = if let Some((name, key)) = initial {
+        valid_path(name)?;
+        (name.to_owned(), Some(key))
+    } else {
+        (location(runtime, c)?, None)
+    };
     let descriptor = canonical(
-        &json!({"backupId":null,"baseline":if ready{Some(c.value())}else{prior.map(Control::value)},"location":location(runtime,c)?,"nextLocation":"","stagingId":null,"target":(!ready).then(||c.value())}),
+        &json!({"backupId":null,"baseline":if ready{Some(c.value())}else{prior.map(Control::value)},"location":name,"nextLocation":"","stagingId":staging,"target":(!ready).then(||c.value())}),
     )?;
     runtime.execute("INSERT INTO plugin_file_projections VALUES(?,?,?,1,?,?,?,?) ON CONFLICT(module_key,file_id) DO UPDATE SET installation_id=excluded.installation_id,revision=revision+1,phase=excluded.phase,descriptor=excluded.descriptor,descriptor_hash=excluded.descriptor_hash,byte_count=excluded.byte_count",params![installation,c.module_key,c.file,phase,descriptor,digest(&descriptor),descriptor.len()])?;
     Ok(())
@@ -341,6 +349,21 @@ impl Session<'_> {
                 CONFLICT,
             )?;
 
+            if reconcile
+                && rev == 0
+                && self.current_file(s, file)?.is_none()
+                && !s.db[1]
+                    .prepare_cached(
+                        "SELECT 1 FROM managed_file_versions WHERE file_id=?1 OR request_id=?2",
+                    )?
+                    .exists(params![file, request])?
+            {
+                self.check(true)?;
+                s.db[3].execute(
+                    "DELETE FROM plugin_file_projections WHERE installation_id=? AND module_key=? AND file_id=? AND phase='preparing' AND json_extract(descriptor,'$.stagingId')='pending' AND json_extract(descriptor,'$.target.requestId')=?",
+                    params![self.installation,self.module,file,request],
+                )?;
+            }
             result["fileId"] = json!(c.file);
             result["expectedRevision"] = json!(c.expected_revision);
             result["path"] = json!(c.path());
@@ -377,7 +400,59 @@ impl Session<'_> {
         }
         Ok(result)
     }
+    fn install_first(
+        &self,
+        s: &Stores,
+        c: &Control,
+        bytes: &[u8],
+        name: &str,
+        witness: Option<&str>,
+    ) -> Result<()> {
+        valid_path(name)?;
+        self.check(true)?;
+        let base = self.base(s);
+        let path = base.join(name);
+        let parent = path.parent().ok_or(ARG)?;
+        backup::ensure_dir(parent)?;
+        let directory = Pin::new(parent)?;
+        if present(&path)? {
+            let key = witness.ok_or(EXTERNAL)?;
+            require(
+                directory.placement_key(&path)? == key
+                    && recovery::hash_file(&path)? == (c.size, c.content_hash.clone())
+                    && directory.placement_key(&path)? == key,
+                EXTERNAL,
+            )?;
+            return directory.sync();
+        }
+        let stage = Staging::new(&base.join(".reeflat"))?;
+        let source = stage.path.join(&c.object);
+        write_new(&source, bytes)?;
+        let key = directory.placement_key(&source)?;
+        projection(
+            &s.db[3],
+            &self.installation,
+            c,
+            "published",
+            None,
+            Some((name, &key)),
+        )?;
+        self.checkpoint("published")?;
+        super::scoped::move_verified(&directory, &source, &path, &c.content_hash)?;
+        require(directory.placement_key(&path)? == key, EXTERNAL)?;
+        directory.sync()
+    }
     fn materialize(
+        &self,
+        s: &Stores,
+        c: &Control,
+        prior: Option<&Control>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.materialize_bytes(s, c, prior, bytes, false)?;
+        projection(&s.db[3], &self.installation, c, "ready", None, None)
+    }
+    fn materialize_bytes(
         &self,
         s: &Stores,
         c: &Control,
@@ -386,6 +461,11 @@ impl Session<'_> {
         check_only: bool,
     ) -> Result<()> {
         c.verify()?;
+        require(
+            !s.db[3].prepare_cached("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=? AND json_extract(descriptor,'$.stagingId') IS NOT NULL")?
+                .exists(params![self.module, c.file])?,
+            UNKNOWN,
+        )?;
         let base = self.base(s);
         let path = base.join(location(&s.db[3], c)?);
         let old = prior.map(|_| path.clone());
@@ -429,10 +509,18 @@ impl Session<'_> {
             require(matches(&previous, p)?, EXTERNAL)?;
             fs::remove_file(previous)?
         }
-        pin.sync()?;
-        projection(&s.db[3], &self.installation, c, "ready", None)
+        pin.sync()
     }
     fn publish(&self, s: &Stores, c: &Control, bytes: &[u8]) -> Result<Value> {
+        self.publish_at(s, c, bytes, None)
+    }
+    fn publish_at(
+        &self,
+        s: &Stores,
+        c: &Control,
+        bytes: &[u8],
+        initial: Option<&str>,
+    ) -> Result<Value> {
         c.verify()?;
         require(
             c.size == bytes.len() as u64 && digest(bytes) == c.content_hash,
@@ -461,7 +549,39 @@ impl Session<'_> {
         {
             self.reconcile_projection(s, current)?;
         }
-        self.materialize(s, c, prior.as_ref(), bytes, true)?;
+        if c.size <= 65536
+            && c.relative_path.starts_with("imports/")
+            && let Some(current) = &prior
+            && database::payload(db, &current.object)?.is_some()
+            && !runtime
+                .prepare("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=?")?
+                .exists(params![self.module, c.file])?
+            && !present(&self.base(s).join(&c.relative_path))?
+        {
+            let tx = db.unchecked_transaction()?;
+            self.store_packed(s, c, prior.as_ref(), bytes)?;
+            tx.commit()?;
+            self.cleanup(s, c, false).map_err(|_| UNKNOWN)?;
+            let mut result = c.committed();
+            if c.module_key == "notes" {
+                note_revisions(&mut result, bytes);
+            }
+            return Ok(result);
+        }
+        if let Some(name) = initial {
+            valid_path(name)?;
+            require(
+                prior.is_none()
+                    && !c.content_deleted
+                    && !runtime
+                        .prepare_cached("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=?")?
+                        .exists(params![self.module, c.file])?
+                    && !present(&self.base(s).join(name))?,
+                CONFLICT,
+            )?;
+        } else {
+            self.materialize_bytes(s, c, prior.as_ref(), bytes, true)?;
+        }
         let control = canonical(&c.value())?;
         let fingerprint = database::fingerprint(&self.installation, &self.module, &control)?;
         require(runtime.query_row("SELECT count(*)<4096 AND coalesce(sum(byte_count),0)+?<=41943040 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_file_write_intents",params![c.size,self.installation,self.module],|r|r.get(0))?,LIMIT)?;
@@ -470,18 +590,40 @@ impl Session<'_> {
         let path = s.path.join("files").join(c.relative_object());
         backup::ensure_dir(path.parent().ok_or(UNSAFE)?)?;
         write_new(&path, bytes)?;
-        projection(runtime, &self.installation, c, "preparing", prior.as_ref())?;
+        self.checkpoint("version")?;
+        projection(
+            runtime,
+            &self.installation,
+            c,
+            "preparing",
+            prior.as_ref(),
+            initial.map(|name| (name, "pending")),
+        )?;
+        self.checkpoint("preparing")?;
         let tx = db.unchecked_transaction()?;
         local_history::begin(&tx, &s.g.device_id, &c.request, &self.module, &c.value())?;
         self.record_version(s, c, prior.as_ref(), &control, &fingerprint, None)?;
         local_history::finish(&tx)?;
         tx.commit()?;
         self.checkpoint("committed")?;
-        projection(runtime, &self.installation, c, "published", prior.as_ref())?;
-        self.materialize(s, c, prior.as_ref(), bytes, false)
-            .map_err(|_| UNKNOWN)?;
+        if let Some(name) = initial {
+            self.install_first(s, c, bytes, name, None)
+                .map_err(|_| UNKNOWN)?;
+        } else {
+            projection(
+                runtime,
+                &self.installation,
+                c,
+                "published",
+                prior.as_ref(),
+                None,
+            )?;
+            self.materialize_bytes(s, c, prior.as_ref(), bytes, false)
+                .map_err(|_| UNKNOWN)?;
+        }
         self.checkpoint("projected")?;
-        self.cleanup(s, c).map_err(|_| UNKNOWN)?;
+        self.cleanup(s, c, true).map_err(|_| UNKNOWN)?;
+        self.checkpoint("cleaned")?;
         let mut result = c.committed();
         if c.module_key == "notes" {
             note_revisions(&mut result, bytes);
@@ -496,27 +638,7 @@ impl Session<'_> {
             self.module != "platform" || !name.eq_ignore_ascii_case("settings/k-mobile-home.json"),
             DENY,
         )?;
-        let mut same = false;
-        let mut stmt = s.db[3].prepare(
-            "SELECT file_id,descriptor,phase FROM plugin_file_projections WHERE module_key=?",
-        )?;
-        let mut rows = stmt.query([&self.module])?;
-        while let Some(r) = rows.next()? {
-            let d: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
-            for k in ["location", "nextLocation"] {
-                if string(&d, k).to_lowercase() == name.to_lowercase() {
-                    if r.get::<_, String>(0)? == file {
-                        same = true
-                    } else {
-                        require(
-                            d["baseline"]["contentDeleted"] == true
-                                && r.get::<_, String>(2)? == "ready",
-                            CONFLICT,
-                        )?
-                    }
-                }
-            }
-        }
+        let same = database::locations::check(&s.db[3], &self.module, file, name)?;
         let path = self.base(s).join(name);
         if !same {
             require(!present(&path)?, CONFLICT)?

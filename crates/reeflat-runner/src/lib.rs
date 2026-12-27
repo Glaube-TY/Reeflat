@@ -21,6 +21,13 @@ use wasmi::{
     TypedResumableCall, Val, WasmParams, WasmResults,
 };
 
+fn service_trace(event: Value) {
+    if cfg!(debug_assertions) && std::env::var_os("REEFLAT_SERVICE_TRACE").is_some() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{event}");
+    }
+}
+
 pub const MAX_LINEAR_MEMORY: usize = 32 << 20;
 pub const MAX_SOURCE: usize = 1 << 20;
 pub const MAX_RESULT: usize = 16384;

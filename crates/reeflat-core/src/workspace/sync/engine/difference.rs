@@ -78,7 +78,6 @@ impl Contents {
             let size = serde_json::from_value::<Sequence>(v["bytes"].clone())?.0 as u64;
             require(
                 hash_valid(hash)
-                    && size <= MAX_OBJECT as u64
                     && self
                         .objects
                         .insert(hash.to_owned(), size)

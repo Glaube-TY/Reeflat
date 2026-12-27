@@ -174,7 +174,16 @@ pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Res
 pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = open_file(path)?;
     let before = file.metadata()?;
-    let sum = reeflat_contract::sha256(&mut file).map_err(|_| BAD)?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0; before.len().clamp(1, 256 << 10) as usize];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    let sum = attachments::hex_digest(hash);
     let size = std::io::Seek::stream_position(&mut file)?;
     require(
         size == before.len() && before.modified()? == file.metadata()?.modified()?,
@@ -186,20 +195,24 @@ fn valid_relative(name: &str) -> bool {
     name.split('/').all(leaf)
 }
 pub(super) fn references(path: &Path, state: &Connection) -> Result<()> {
-    for item in rows(
-        state,
-        "SELECT relative_path,content_hash,size,object_id FROM file_objects UNION ALL SELECT '.platform/attachments/'||sha256,sha256,bytes,NULL FROM sparse_objects",
-    )? {
-        let relative = item["relative_path"].as_str().ok_or(BAD)?;
+    use rusqlite::types::ValueRef;
+    let mut objects = state.prepare(
+        "SELECT f.relative_path,f.content_hash,f.size,p.content FROM file_objects f LEFT JOIN file_payloads p USING(object_id) UNION ALL SELECT '.platform/attachments/'||sha256,sha256,bytes,NULL FROM sparse_objects",
+    )?;
+    let mut entries = objects.query([])?;
+    while let Some(entry) = entries.next()? {
+        let relative = entry.get_ref(0)?.as_str().map_err(|_| BAD)?;
         require(valid_relative(relative), UNSAFE)?;
-        let (bytes, hash) = if let Some(object) = item["object_id"].as_str()
-            && let Some(content) = database::payload(state, object)?
-        {
-            (content.len() as u64, digest(content))
-        } else {
-            hash_file(&path.join("files").join(relative))?
+        let (bytes, hash) = match entry.get_ref(3)? {
+            ValueRef::Blob(content) => (content.len() as u64, digest(content)),
+            ValueRef::Null => hash_file(&path.join("files").join(relative))?,
+            _ => return Err(BAD),
         };
-        require(item["size"] == bytes && item["content_hash"] == hash, BAD)?;
+        require(
+            entry.get::<_, u64>(2)? == bytes
+                && entry.get_ref(1)?.as_str().map_err(|_| BAD)? == hash,
+            BAD,
+        )?;
     }
     Ok(())
 }
@@ -382,19 +395,20 @@ pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()
         ("workspace_panels", "panel_id", "workspace-panel"),
         ("workspaces", "workspace_id", "workspace"),
     ] {
-        for row in rows(
+        database::visit_rows(
             db,
             &format!(
                 "SELECT a.{column} AS id,b.entity_type_key AS kind FROM {table} a LEFT JOIN entity_ownerships b ON a.{column}=b.entity_id"
             ),
-        )? {
-            require(
-                row["id"].as_str().is_some_and(is_id) && row["kind"] == kind,
-                BAD,
-            )?
-        }
+            |row| {
+                require(
+                    row["id"].as_str().is_some_and(is_id) && row["kind"] == kind,
+                    BAD,
+                )
+            },
+        )?;
     }
-    for row in rows(db, "SELECT * FROM local_command_receipts")? {
+    database::visit_rows(db, "SELECT * FROM local_command_receipts", |row| {
         let result = receipt(row["result_json"].as_str().ok_or(BAD)?)?;
         require(
             row["device_id"] == g.device_id
@@ -438,7 +452,8 @@ pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()
                 )?.exists(params![request,file,version,object,g.device_id,sha])? && hash_file(&path.join("files/.platform/transfers").join(sha))?==(size,sha.to_owned()),BAD)?;
             }
         }
-    }
+        Ok(())
+    })?;
     references(path, db)
 }
 fn runtime(db: &Connection) -> Result<()> {
@@ -677,18 +692,21 @@ pub(super) fn snapshot_pending(path: &Path, g: &Generation, secrets: &dyn Secret
         let encoded = read(&path.join(CLEAN), 4096 + HEADER.len() as u64)?;
         let sealed = encoded.strip_prefix(HEADER).ok_or(GROUP)?;
         let proof = clean_proof(path, secrets, sealed)?;
-        let actual = clean(path, g, &read(&path.join("reeflat.json"), 4096)?)?;
-        Ok(proof.snapshot_pending
+        if proof.snapshot_pending
             || proof.space_id != g.space_id
             || proof.device_id != g.device_id
-            || proof.manifest != actual.manifest
-            || proof.digests != actual.digests
-            || proof.modified != actual.modified
             || ROLES.iter().any(|role| {
                 g.directory(path)
                     .join(format!("{role}.sqlite-wal"))
                     .exists()
-            }))
+            })
+        {
+            return Ok(true);
+        }
+        let actual = clean(path, g, &read(&path.join("reeflat.json"), 4096)?)?;
+        Ok(proof.manifest != actual.manifest
+            || proof.digests != actual.digests
+            || proof.modified != actual.modified)
     };
     check().unwrap_or(true)
 }

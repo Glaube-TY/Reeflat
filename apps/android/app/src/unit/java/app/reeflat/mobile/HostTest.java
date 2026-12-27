@@ -35,6 +35,17 @@ public class HostTest {
   assertEquals(2,calls.get());
  }
 
+ @Test public void attachmentLengths() {
+  for (int power : new int[]{31,32,33,53}) {
+   for (long delta : new long[]{-1,0,1}) {
+    long length = (1L << power) + delta;
+    assertEquals(length, Long.parseLong(Attachment.size(length)));
+   }
+  }
+  assertEquals("9223372036854775807",Attachment.size(Long.MAX_VALUE));
+  assertNull(Attachment.size(-1));
+  assertThrows(IllegalArgumentException.class, () -> Attachment.size(Long.MIN_VALUE));
+ }
  @Test public void attachmentBoundaries() {
   for (String name : new String[]{"", "a..b", "a/b", "a:b", "a\\b", "a.", "a ", "prn", "com1.txt", "LPT²", "\u0001"}) {
    assertThrows(IllegalArgumentException.class, () -> Attachment.decode(name,"YQ=="));

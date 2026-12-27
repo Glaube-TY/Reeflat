@@ -42,7 +42,7 @@ fn unchanged(host: &Host, config: &Value, hub: Option<&Arc<SyncHub>>, address: I
         return false;
     }
     if !host.replication_mounted() {
-        return hub.is_none() && config["remoteEnabled"] == true;
+        return hub.is_none() && (config["remoteEnabled"] == true || host.preparing_hub());
     }
     match (hub, host.authority().ok().flatten()) {
         (None, None) => config["remoteEnabled"] == true || host.hub_candidate(),
@@ -62,7 +62,7 @@ pub(super) async fn serve(
         status.set("remote", json!(null));
         let config = network(&host);
         let remote = config["remoteEnabled"] == true;
-        if !remote && !mounted {
+        if !remote && !mounted && !host.preparing_hub() {
             wake.notified().await;
             continue;
         }
@@ -75,7 +75,7 @@ pub(super) async fn serve(
         } else {
             None
         };
-        if !remote && hub.is_none() && !host.hub_candidate() {
+        if !remote && hub.is_none() && !host.hub_candidate() && !host.preparing_hub() {
             continue;
         }
         let peer = if mounted { host.hub_route_peer() } else { None };

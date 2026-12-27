@@ -74,7 +74,8 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   {id:"fixture-first-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime},
   {id:"fixture-next-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime}
  ];
- let stage=initial,fail=true,issued=false;
+ const recovery=initial.startsWith("resume-"),role=initial.split("-")[1],switching=initial==="switch-race";
+ let stage=initial,fail=true,issued=false,resumed=false,switched=false;
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
@@ -102,14 +103,16 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.ui.sidebars.read":{widths:{}},
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
     "platform.sync.maintenance.read":initial?review():{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
-    "platform.sync.relay.read":{},
+    "platform.sync.relay.read":recovery?{mode:"hub"}:{},
+    "platform.sync.connection.read":{role},
+    "platform.sync.hosting.read":{role,configured:recovery,revoked:recovery&&!resumed,active:resumed,remoteAddress:""},
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
-    "platform.account.status":{signedIn:initial==="seats-active",supported:initial.startsWith("seats-"),entitlements:[]},
+    "platform.account.status":{signedIn:recovery||switching||initial==="seats-active",supported:recovery||switching||initial.startsWith("seats-"),entitlements:recovery?["selfHostedMultiDevice"]:[]},
     "platform.account.login.limit.status":initial==="seats-limit"?{devices:seatDevices,limit:2}:null,
     "platform.account.profile.read":{displayName:"Example"},
-    "platform.account.devices.read":{installations:seatDevices.map((seat,index)=>({installationId:seat.id,label:seat.displayName,platform:seat.platform,current:index===0,lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[]},
+    "platform.account.devices.read":{installations:seatDevices.map((seat,index)=>({installationId:seat.id,label:switching&&switched&&index===1?"新中枢":seat.displayName,platform:seat.platform,current:index===0,currentHub:switching&&index===(switched?1:0),lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[]},
     "platform.account.grants.read":{grants:[],redemptions:[]},
     "platform.agent.settings.read":{context:"ctx",state:1,enabled:true},
     "platform.agent.models.list":[{id:"p",name:"Model",revision:1,modelId:"main",keyMask:"••••",baseUrl:"https://example.invalid",timeoutSeconds:45,models:[{id:"main",efforts:["low"]}]}],
@@ -125,6 +128,18 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.plugins.api-access.operations":[{key:"example.read",safety:"read",description:"Read"}],
     "identity.allocate":"request"
    };
+   if(operationId==="platform.sync.hosting.activate"){
+    if(switching&&input.action==="targets"){
+     const result=input.target?{selected:true,pending:false,current:switched,generation:"second"}:{generation:"first",pending:false,offline:false,candidates:switched?[]:[{id:seatDevices[1].id,name:"Next"}]};
+     return JSON.stringify({ok:true,result});
+    }
+    writes.push(input);
+    if(switching){switched=true;return JSON.stringify({ok:false,code:"hub_selection_changed"});}
+    if(initial==="resume-hub-legacy")return JSON.stringify({ok:false,code:"device_restore_unsupported"});
+    if(initial==="resume-hub-revoked")return JSON.stringify({ok:false,code:"device_restore_denied"});
+    if(initial==="resume-hub-denied")return JSON.stringify({ok:false,code:"device_binding_conflict"});
+    resumed=input.action==="resume";
+   }
    if(operationId.startsWith("platform.agent.external.")){issued=operationId.endsWith(".issue");writes.push(input);}
    if(["platform.account.login.replace","platform.account.installation.release","platform.account.workspace-device.revoke"].includes(operationId))writes.push({operationId,...input});
    if(operationId==="platform.agent.models.save")writes.push(input);
@@ -149,6 +164,43 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+for(const role of ["hub","client"])test("空选不切主，重登后仅显式恢复 "+role,async()=>{
+ const {app,writes}=await settingsApp(1280,"resume-"+role);
+ try{
+  await app.press("id:settings-tab-account");
+  await app.waitFor("text:已占用的安装席位：2");
+  expect(app.shows("id:切为中枢")).toBe(false);
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("id:重新授权并恢复同步");
+  expect(writes).toEqual([]);
+  await app.press("id:重新授权并恢复同步");
+  await app.waitFor("text:已连接");
+  expect(app.shows("id:重新授权并恢复同步")).toBe(false);
+  expect(writes).toEqual([{context:"ctx",action:"resume"}]);
+ }finally{app.dispose();}
+});
+for(const [reason,message] of [["denied","账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。"],["legacy","账号服务尚不支持设备恢复。"],["revoked","无法恢复此设备。请核对原账号和设备授权。"]])test("空间设备恢复失败时保留入口 "+reason,async()=>{
+ const {app,writes}=await settingsApp(1280,"resume-hub-"+reason);
+ try{
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("id:重新授权并恢复同步");await app.press("id:重新授权并恢复同步");
+  await app.waitFor("text:"+message);
+  expect(app.shows("id:重新授权并恢复同步")).toBe(true);
+  expect(writes.length).toBe(1);
+ }finally{app.dispose();}
+});
+test("并发切主只读核对新代次且不重发",async()=>{
+ const {app,writes}=await settingsApp(1280,"switch-race");
+ try{
+  await app.press("id:settings-tab-account");
+  await app.waitFor("id:切为中枢");await app.press("id:切为中枢");
+  await app.waitFor("text:正在核对数据并切换中枢…");
+  await app.waitFor("text:新中枢");
+  expect(app.shows("id:切为中枢")).toBe(false);
+  expect(writes.length).toBe(1);
+  expect(app.shows("text:中枢状态已变化，请刷新设备列表")).toBe(false);
+ }finally{app.dispose();}
+});
 test("账号加载中可立即切走，页签往返不会重读账号",async()=>{
  const {app,device}=await settingsApp(1280,"seats-active");
  try{

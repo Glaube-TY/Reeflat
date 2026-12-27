@@ -8,6 +8,69 @@ mod mobile_home;
 pub(super) mod mode;
 mod relay;
 use mode::*;
+#[derive(Clone)]
+pub(super) struct ReplicaLease {
+    channel: Arc<sync::Channel>,
+    binding: Value,
+    welcome: Value,
+    started: Instant,
+}
+const LEASE_WINDOW: Duration = Duration::from_secs(8);
+const RENEW_AHEAD: Duration = Duration::from_secs(3);
+
+impl ReplicaLease {
+    fn refresh_in(&self, at: Instant, ms: i64) -> Duration {
+        let bearer = serde_json::from_value::<Sequence>(self.welcome["leaseExpiresAtMs"].clone())
+            .map(|expires| expires.0.saturating_sub(ms).saturating_sub(12000).max(0))
+            .unwrap_or_default();
+        LEASE_WINDOW
+            .saturating_sub(at.saturating_duration_since(self.started))
+            .min(
+                self.channel
+                    .deadline
+                    .saturating_duration_since(at)
+                    .saturating_sub(Duration::from_secs(2)),
+            )
+            .min(Duration::from_millis(bearer as u64))
+            .saturating_sub(RENEW_AHEAD)
+    }
+    fn client(&self) -> HubClient {
+        HubClient {
+            channel: Some(self.channel.clone()),
+            address: string(&self.binding, "address").into(),
+            remote_address: string(&self.binding, "remoteAddress").into(),
+            server_key: string(&self.binding, "serverKey").into(),
+        }
+    }
+}
+#[test]
+fn admission_lease_refresh_preserves_all_expiry_boundaries() -> Result<()> {
+    let start = Instant::now();
+    let ms = timestamp_ms();
+    let mut lease = ReplicaLease {
+        channel: Arc::new(sync::Channel {
+            key: Arc::new(sync::SyncKey::derive("lease-refresh-fixture", None)?),
+            generation: id()?,
+            term: 1,
+            deadline: start + Duration::from_secs(45),
+        }),
+        binding: Value::Null,
+        welcome: json!({"leaseExpiresAtMs":Sequence(ms + 120000)}),
+        started: start,
+    };
+    assert_eq!(lease.refresh_in(start, ms), Duration::from_millis(5000));
+    assert!(
+        lease
+            .refresh_in(start + Duration::from_secs(8), ms + 8000)
+            .is_zero()
+    );
+    lease.welcome = json!({"leaseExpiresAtMs":Sequence(ms + 15800)});
+    assert_eq!(lease.refresh_in(start, ms), Duration::from_millis(800));
+    Arc::get_mut(&mut lease.channel).unwrap().deadline = start + Duration::from_secs(3);
+    assert!(lease.refresh_in(start, ms).is_zero());
+    Ok(())
+}
+
 const BINDING: &str = "sync-v1-binding";
 const RELAY: &str = "s3-relay";
 pub(super) fn browser_operation(name: &str) -> bool {
@@ -161,16 +224,15 @@ impl Host {
                     let _guard = self.publishing.lock().unwrap();
                     let binding = self.setting(BINDING)?.ok_or(MISSING)?;
                     require(
-                        binding["role"] == "client" && binding["revoked"] == true,
+                        matches!(binding["role"].as_str(), Some("client" | "hub"))
+                            && binding["revoked"] == true
+                            && binding["paused"] == true,
                         CONFLICT,
                     )?;
-                    let route = self.resolve_directory(ctx, &binding)?;
-                    self.probe(ctx, &route, false)?;
-                    let mut resumed = route.clone();
-                    resumed["paused"] = json!(false);
-                    resumed["revoked"] = json!(false);
-                    ctx.check_current().map_err(|_| DENIED)?;
-                    self.save(BINDING, Some(&route), &resumed)?;
+                    if let Err(error) = self.resume_device(ctx, &binding) {
+                        self.channel.lock().unwrap().take();
+                        return Err(error);
+                    }
                     if let Some(worker) = self.replication.lock().unwrap().as_ref() {
                         worker.thread().unpark();
                     }
@@ -382,7 +444,8 @@ impl Host {
                 let welcome = self.probe(ctx, &next, join)?;
                 require(
                     welcome["protocol"] == 2
-                        && welcome["requiredFeatures"] == json!([SPARSE_FORMAT])
+                        && welcome["requiredFeatures"]
+                            == json!([SPARSE_FORMAT, sync::STREAM_FORMAT])
                         && is_id(string(&welcome, "epoch")),
                     Error("protocol_version"),
                 )?;
@@ -449,7 +512,7 @@ impl Host {
         }
         self.connection_status()
     }
-    fn probe(&self, ctx: &Context, b: &Value, join: bool) -> Result<Value> {
+    pub(super) fn probe(&self, ctx: &Context, b: &Value, join: bool) -> Result<Value> {
         let client = HubClient {
             channel: self.channel.lock().unwrap().clone(),
             server_key: string(b, "serverKey").into(),
@@ -458,7 +521,8 @@ impl Host {
         };
         sync::hub_origin(&client.address)?;
         require(valid_digest(&client.server_key), INVALID)?;
-        let credential = self.sync_credentials(ctx, false)?;
+        let credential =
+            self.sync_proof(ctx, false, !join && is_id(string(b, "memberGeneration")))?;
         let probe = self.root.signed_probe(
             &client.server_key,
             b["epoch"].as_str(),
@@ -695,6 +759,9 @@ impl Host {
         }
         let _guard = self.publishing.lock().unwrap();
         let outcome = self.synchronize_active(ctx);
+        if outcome.is_err() && outcome != Err(Error("local_history_pending")) {
+            self.replica_lease.lock().unwrap().take();
+        }
         if outcome == Err(Error("hub_space_changed")) {
             self.channel.lock().unwrap().take();
             if let Some(binding) = self.setting(BINDING)?
@@ -710,11 +777,7 @@ impl Host {
         if outcome == Err(Error("device_revoked"))
             && let Some(binding) = self.setting(BINDING)?
         {
-            self.channel.lock().unwrap().take();
-            let mut paused = binding.clone();
-            paused["paused"] = json!(true);
-            paused["revoked"] = json!(true);
-            self.save(BINDING, Some(&binding), &paused)?;
+            self.stop_revoked(&binding)?;
         }
         outcome
     }
@@ -737,17 +800,27 @@ impl Host {
             return self.refresh_receiver(ctx, &binding);
         }
         require(binding["paused"] != true, UNAVAILABLE)?;
-        if binding.is_object()
-            && matches!(self.options.backend.as_str(), "windows" | "docker")
-            && !self.coordinate_hub(ctx, &binding)?.is_null()
+        let lease = self
+            .current_lease(&binding)
+            .filter(|_| binding["role"] == "client" && binding["publishBaseline"] != true);
+        if lease
+            .as_ref()
+            .is_some_and(|prior| !prior.refresh_in(Instant::now(), timestamp_ms()).is_zero())
+        {
+            return self.sync_selected_client(ctx, &binding, false, None, lease);
+        }
+        require(binding.is_object(), UNAVAILABLE)?;
+        let state = self.hub_request(ctx, "hub/selection", None)?;
+        if matches!(self.options.backend.as_str(), "windows" | "docker")
+            && !self.coordinate_hub(ctx, &binding, &state)?.is_null()
         {
             return Ok(());
         }
         if binding["role"] == "hub" {
-            self.publish_directory(ctx, &binding)?;
+            self.publish_selected_directory(ctx, &binding, Some(&state))?;
             return self.flush_hosted(&binding);
         }
-        self.sync_client(ctx, &binding, false)
+        self.sync_selected_client(ctx, &binding, false, Some(&state), lease)
     }
     pub(super) fn flush_hosted(&self, binding: &Value) -> Result<()> {
         let server = self.authority()?.ok_or(UNAVAILABLE)?;
@@ -757,12 +830,197 @@ impl Host {
             self.root.enqueue_file(epoch, &generation, &request)?;
         }
         let account = self.sync_access().map_err(|_| DENIED)?;
-        server.consume_local(
+        server.consume_ready(
+            self.streaming
+                .load(Ordering::Acquire)
+                .then_some(&self.window_queue),
             &lease,
             &|| require(account.current(), DENIED),
             timestamp_ms(),
         )?;
         Ok(())
+    }
+    fn current_lease(&self, binding: &Value) -> Option<ReplicaLease> {
+        let lease = self.replica_lease.lock().unwrap().clone()?;
+        let current = self.channel.lock().unwrap().clone()?;
+        (lease.binding == *binding
+            && lease.started.elapsed() < LEASE_WINDOW
+            && Arc::ptr_eq(&current, &lease.channel)
+            && current.deadline > Instant::now() + Duration::from_secs(2)
+            && !sync::renewal_due(&lease.welcome, timestamp_ms()).unwrap_or(true))
+        .then_some(lease)
+    }
+    fn transfer_objects(&self) -> Result<bool> {
+        let binding = self.setting(BINDING)?.ok_or(UNAVAILABLE)?;
+        let access = self.sync_access().map_err(|_| DENIED)?;
+        require(
+            binding["accountId"] == access.account_id
+                && binding["paused"] != true
+                && binding["revoked"] != true,
+            DENIED,
+        )?;
+        if binding["role"] == "hub" {
+            return sync::WindowQueue::verify_local(
+                &self.window_queue,
+                &self.root,
+                string(&binding, "epoch"),
+                || {
+                    require(
+                        !self.closed.load(Ordering::Acquire)
+                            && self.replication_mounted()
+                            && access.current()
+                            && self.setting(BINDING)?.as_ref() == Some(&binding),
+                        DENIED,
+                    )
+                },
+            );
+        }
+        let lease = self.current_lease(&binding).ok_or(UNAVAILABLE)?;
+        let active = || {
+            require(
+                !self.closed.load(Ordering::Acquire)
+                    && self.replication_mounted()
+                    && access.current()
+                    && self.setting(BINDING)?.as_ref() == Some(&binding)
+                    && self
+                        .current_lease(&binding)
+                        .is_some_and(|v| Arc::ptr_eq(&v.channel, &lease.channel)),
+                DENIED,
+            )
+        };
+        active()?;
+        let result = lease.client().transfer_windows(
+            &self.root,
+            string(&binding, "epoch"),
+            &lease.welcome,
+            &self.window_queue,
+            &active,
+        );
+        if result == Err(Error("device_revoked")) {
+            self.stop_revoked(&binding)?;
+        }
+        result
+    }
+    fn stop_revoked(&self, binding: &Value) -> Result<()> {
+        let mut paused = binding.clone();
+        paused["paused"] = json!(true);
+        paused["revoked"] = json!(true);
+        self.save(BINDING, Some(binding), &paused)?;
+        self.channel.lock().unwrap().take();
+        self.replica_lease.lock().unwrap().take();
+        *self.window_queue.lock().unwrap() = sync::WindowQueue::default();
+        Ok(())
+    }
+    fn observe_publication(&self) -> Result<bool> {
+        let binding = self.setting(BINDING)?.ok_or(UNAVAILABLE)?;
+        let lease = self.current_lease(&binding).ok_or(UNAVAILABLE)?;
+        let epoch = string(&binding, "epoch");
+        let after = self.root.fetch_after(epoch)?;
+        let wait = LEASE_WINDOW
+            .saturating_sub(lease.started.elapsed())
+            .as_millis()
+            .clamp(1, 1200);
+        let reply = lease.client().request(
+            &format!("/api/sync/events?afterSeq={after}&waitMs={wait}"),
+            string(&lease.welcome, "lease"),
+            None,
+        );
+        if !self.current_lease(&binding).is_some_and(|active| {
+            active.started == lease.started && Arc::ptr_eq(&active.channel, &lease.channel)
+        }) {
+            return Ok(false);
+        }
+        if reply == Err(Error("device_revoked")) {
+            self.stop_revoked(&binding)?;
+        }
+        let reply = reply?;
+        require(reply["epoch"] == epoch, DENIED)?;
+        let latest: Sequence = serde_json::from_value(reply["latestSeq"].clone())?;
+        Ok(latest.0 > after)
+    }
+    fn renew_replica(
+        &self,
+        ctx: &Context,
+        prior: &ReplicaLease,
+        selected: &Value,
+        access: &SyncAccess,
+    ) -> Result<Option<ReplicaLease>> {
+        let binding = &prior.binding;
+        let Some(channel) = self.renewal_channel(&selected["active"], binding, &prior.channel)?
+        else {
+            return Ok(None);
+        };
+        let credential = self.sync_proof(ctx, false, true)?;
+        let revision = self.session_revision()?;
+        let mut client = prior.client();
+        client.channel = Some(channel.clone());
+        let epoch = string(binding, "epoch");
+        let probe = self.root.signed_probe(
+            &client.server_key,
+            Some(epoch),
+            string(&credential, "token"),
+            Some(json!({"platform":1,"content":1})),
+        )?;
+        let started = Instant::now();
+        let response = client.handshake(&self.root, &probe, false);
+        let current = || -> Result<()> {
+            require(
+                !self.closed.load(Ordering::Acquire)
+                    && access.current()
+                    && self.session_revision()? == revision
+                    && self.setting(BINDING)?.as_ref() == Some(binding)
+                    && self
+                        .replica_lease
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|active| {
+                            active.started == prior.started
+                                && Arc::ptr_eq(&active.channel, &prior.channel)
+                        }),
+                CONFLICT,
+            )
+        };
+        current()?;
+        let welcome = response?;
+        require(
+            welcome["maintenance"]["memberGeneration"]
+                == prior.welcome["maintenance"]["memberGeneration"]
+                && welcome["hubDevice"] == prior.welcome["hubDevice"]
+                && welcome["hubSigningKey"] == prior.welcome["hubSigningKey"]
+                && !sync::renewal_due(&welcome, timestamp_ms())?,
+            CONFLICT,
+        )?;
+        self.root.accept_seal(
+            epoch,
+            &client.server_key,
+            &welcome["maintenance"],
+            &probe["position"],
+            false,
+        )?;
+        current()?;
+        let next = ReplicaLease {
+            channel,
+            binding: binding.clone(),
+            welcome,
+            started,
+        };
+        let mut active = self.channel.lock().unwrap();
+        let mut slot = self.replica_lease.lock().unwrap();
+        require(
+            access.current()
+                && active
+                    .as_ref()
+                    .is_some_and(|value| Arc::ptr_eq(value, &prior.channel))
+                && slot
+                    .as_ref()
+                    .is_some_and(|value| value.started == prior.started)
+                && !next.refresh_in(Instant::now(), timestamp_ms()).is_zero(),
+            CONFLICT,
+        )?;
+        *active = Some(next.channel.clone());
+        *slot = Some(next.clone());
+        Ok(Some(next))
     }
     pub(super) fn sync_client(
         &self,
@@ -770,14 +1028,44 @@ impl Host {
         binding: &Value,
         pull_only: bool,
     ) -> Result<()> {
+        let cached = self
+            .current_lease(binding)
+            .filter(|_| !pull_only && binding["publishBaseline"] != true);
+        self.sync_selected_client(ctx, binding, pull_only, None, cached)
+    }
+    pub(super) fn sync_selected_client(
+        &self,
+        ctx: &Context,
+        binding: &Value,
+        pull_only: bool,
+        selected: Option<&Value>,
+        cached: Option<ReplicaLease>,
+    ) -> Result<()> {
         require(
             binding["role"] == "client" && binding["paused"] != true,
             UNAVAILABLE,
         )?;
         let account = self.sync_access().map_err(|_| DENIED)?;
         require(binding["accountId"] == account.account_id, DENIED)?;
-        let binding = self.resolve_directory(ctx, binding)?;
-        let welcome = self.probe(ctx, &binding, false)?;
+        let ready = match (cached, selected) {
+            (Some(lease), Some(state)) => self.renew_replica(ctx, &lease, state, &account)?,
+            (lease, _) => lease,
+        };
+        let (binding, welcome) = if let Some(lease) = ready {
+            (lease.binding, lease.welcome)
+        } else {
+            let binding = self.resolve_selected_directory(ctx, binding, selected)?;
+            let welcome = self.probe(ctx, &binding, false)?;
+            if !pull_only && let Some(channel) = self.channel.lock().unwrap().clone() {
+                *self.replica_lease.lock().unwrap() = Some(ReplicaLease {
+                    channel,
+                    binding: binding.clone(),
+                    welcome: welcome.clone(),
+                    started: Instant::now(),
+                });
+            }
+            (binding, welcome)
+        };
         let current = self.setting(BINDING)?.ok_or(DENIED)?;
         require(
             current["epoch"] == binding["epoch"]
@@ -808,6 +1096,7 @@ impl Host {
             &welcome,
             string(&binding, "epoch"),
             pull_only,
+            (!pull_only && self.streaming.load(Ordering::Acquire)).then_some(&self.window_queue),
             || {
                 !self.closed.load(Ordering::Acquire)
                     && account.current()
@@ -906,6 +1195,7 @@ impl Host {
         }
         if !want {
             self.mounted.store(false, Ordering::Release);
+            self.streaming.store(false, Ordering::Release);
             let worker = slot.take();
             drop(slot);
             self.listener_changed();
@@ -915,6 +1205,13 @@ impl Host {
                     let _ = worker.join();
                 }
             }
+            let slot = self.replication.lock().unwrap();
+            if slot.is_none() {
+                *self.window_queue.lock().unwrap() = sync::WindowQueue::default();
+                self.replica_lease.lock().unwrap().take();
+                self.channel.lock().unwrap().take();
+                self.transfer_grant.lock().unwrap().take();
+            }
             return Ok(());
         }
         let owner = Arc::downgrade(self);
@@ -922,9 +1219,79 @@ impl Host {
             std::thread::Builder::new()
                 .name("workspace-sync".into())
                 .spawn(move || {
+                    let main = std::thread::current();
+                    let watcher = owner.clone();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let stopped = stop.clone();
+                    let transfer_owner = owner.clone();
+                    let transfer_stop = stop.clone();
+                    let foreground = main.clone();
+                    let transfer = std::thread::Builder::new()
+                        .name("workspace-objects".into())
+                        .spawn(move || {
+                            while !transfer_stop.load(Ordering::Acquire) {
+                                let Some(service) = transfer_owner.upgrade() else {
+                                    break;
+                                };
+                                let queued = service.window_queue.lock().unwrap().pending();
+                                if queued {
+                                    match service.transfer_objects() {
+                                        Ok(true) => continue,
+                                        Ok(false) => foreground.unpark(),
+                                        Err(_) => {
+                                            foreground.unpark();
+                                            std::thread::park_timeout(Duration::from_millis(150));
+                                        }
+                                    }
+                                }
+                                drop(service);
+                                std::thread::park_timeout(Duration::from_millis(500));
+                            }
+                        });
+                    if transfer.is_ok()
+                        && let Some(service) = owner.upgrade()
+                    {
+                        service.streaming.store(true, Ordering::Release);
+                    }
+                    let observer = std::thread::Builder::new()
+                        .name("workspace-watermark".into())
+                        .spawn(move || {
+                            while !stopped.load(Ordering::Acquire) {
+                                let Some(service) = watcher.upgrade() else {
+                                    break;
+                                };
+                                if service.closed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let ready = service.replication_mounted()
+                                    && service.eligible().unwrap_or(false)
+                                    && service.replica_lease.lock().unwrap().is_some();
+                                let wait = if ready {
+                                    match service.observe_publication() {
+                                        Ok(true) => {
+                                            main.unpark();
+                                            50
+                                        }
+                                        Ok(false) => 0,
+                                        Err(_) => {
+                                            main.unpark();
+                                            500
+                                        }
+                                    }
+                                } else {
+                                    500
+                                };
+                                drop(service);
+                                if wait > 0 {
+                                    std::thread::park_timeout(Duration::from_millis(wait));
+                                }
+                            }
+                        });
+                    let mut delay = Duration::from_millis(50);
+                let mut failures = 0;
                     loop {
-                        std::thread::park_timeout(Duration::from_secs(10));
-                        let Some(host) = owner.upgrade() else { return };
+                        std::thread::park_timeout(delay);
+                        let Some(host) = owner.upgrade() else { break };
                         if host.closed.load(Ordering::Acquire)
                             || !host.replication_mounted()
                             || host
@@ -936,12 +1303,59 @@ impl Host {
                                     worker.thread().id() != std::thread::current().id()
                                 })
                         {
-                            return;
+                            break;
                         }
-                        if host.eligible().unwrap_or(false) {
-                            let _ = host.synchronize_once(&Context::default());
+                        delay = Duration::from_secs(6);
+                        let tick = Instant::now();
+            let remaining=host.replica_lease.lock().unwrap().as_ref().map_or(Duration::ZERO, |lease| LEASE_WINDOW.saturating_sub(lease.started.elapsed()));
+            let attempt = host
+                            .eligible()
+                            .unwrap_or(false)
+                            .then(|| host.synchronize_once(&Context::default()));
+                        if matches!(attempt, Some(Err(error)) if error != Error("local_history_pending") && error != Error("device_revoked")) {
+                    delay = delay.min(Duration::from_millis(250 << failures));
+                    failures = (failures + 1).min(5);
+                } else {
+                    failures = 0;
+                }
+                if attempt == Some(Err(Error("local_history_pending"))) {
+                            delay = Duration::from_millis(5);
+                        } else if attempt == Some(Ok(()))
+                            && let Ok(Some(binding)) = host.setting(BINDING)
+                            && host
+                                .root
+                                .replication_pending(string(&binding, "epoch"))
+                                .unwrap_or(false)
+                        {
+                            delay = if host.window_queue.lock().unwrap().pending()
+                                && let Ok(worker) = &transfer
+                            {
+                                worker.thread().unpark();
+                                Duration::from_millis(150)
+                            } else {
+                                Duration::from_millis(1)
+                            };
                         }
-                        let _ = host.reconcile_replication();
+                        if attempt == Some(Ok(()))
+                            && let Some(lease) = host.replica_lease.lock().unwrap().as_ref()
+                        {
+                            let until = lease.refresh_in(Instant::now(), timestamp_ms());
+                            delay = delay.min(until.max(Duration::from_millis(50)));
+                        }
+                        if let Some(result)=attempt {
+                accounts::hub_timing("round",result.err().map_or("ok",|error|error.0),tick,remaining);
+                accounts::hub_timing("round","backoff",tick,delay);
+            }
+            let _ = host.reconcile_replication();
+                    }
+                    stop.store(true, Ordering::Release);
+                    if let Ok(worker) = transfer {
+                        worker.thread().unpark();
+                        let _ = worker.join();
+                    }
+                    if let Ok(observer) = observer {
+                        observer.thread().unpark();
+                        let _ = observer.join();
                     }
                 })?,
         );
@@ -955,7 +1369,9 @@ impl Host {
     pub fn sealed_request(&self, packet: &[u8], ms: i64) -> Result<sync::Response> {
         let hub = self.authority()?.ok_or(DENIED)?;
         let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
-        let plain = channel.key.open(&channel.scope("request")?, packet)?;
+        let plain = channel
+            .key
+            .open_frames(sync::REQUEST, &channel.scope("request")?, packet)?;
         let length = u32::from_be_bytes(
             plain
                 .get(..4)
@@ -967,27 +1383,33 @@ impl Host {
         let (path, bearer, write): (String, String, bool) =
             serde_json::from_slice(&plain[4..4 + length])?;
         let body = &plain[4 + length..];
-        let method = if !write {
-            "GET"
-        } else if path
-            .strip_prefix("/api/sync/blobs/")
-            .is_some_and(valid_digest)
-        {
-            "PUT"
-        } else {
-            "POST"
-        };
+        let method = if write { "POST" } else { "GET" };
+        let (endpoint, _) = sync::hub_target(method, &path)?;
+        require(
+            !endpoint.starts_with("cold-v1")
+                && !endpoint.strip_prefix("blobs/").is_some_and(valid_digest),
+            sync::VERSION,
+        )?;
+        require(write || body.is_empty(), INVALID)?;
         let auth = if bearer.is_empty() {
             String::new()
         } else {
             format!("Bearer {bearer}")
         };
-        let upload = method == "PUT" || path == "/api/sync/blob-window";
-        let publish = matches!(path.as_str(), "/api/sync/push" | "/api/sync/push-window") || upload;
-        let writer = if path == "/api/sync/handshake" {
+        let upload = endpoint == "blob-window"
+            || (endpoint == "object-window"
+                && !sync::ObjectWindow::decode(&mut &body[..])?.download);
+        let publish = matches!(endpoint, "push" | "push-window") || upload;
+        let writer = if endpoint == "handshake" {
+            require(write, INVALID)?;
             argument(body)?
         } else {
-            hub.grant(&bearer, ms)?
+            match hub.grant(&bearer, ms) {
+                Err(Error("device_revoked")) => {
+                    return self.seal_reply(&channel, packet, sync::Response::revoked()?);
+                }
+                grant => grant?,
+            }
         };
         let device = string(&writer, "deviceId");
         require(is_id(device), INVALID)?;
@@ -998,15 +1420,20 @@ impl Host {
             channel.term,
             u8::from(publish)
         );
-        let admission = self.hub_request(&Context::default(), &query, None)?;
-        let admitted = std::time::Instant::now();
+        let _gate = (upload && endpoint != "object-window").then(|| {
+            let wait = Instant::now();
+            let guard = self.publishing.lock().unwrap();
+            accounts::hub_timing(
+                endpoint,
+                "publish-lock",
+                wait,
+                channel.deadline.saturating_duration_since(Instant::now()),
+            );
+            guard
+        });
+        let (admission, admitted) = self.writer_admission(&Context::default(), &query)?;
         let reply = if admission["admitted"] == false {
-            sync::Response {
-                status: 403,
-                media: "application/json",
-                stream: None,
-                body: encode(&json!({"error":"device_revoked"}))?,
-            }
+            sync::Response::revoked()?
         } else {
             require(admission["admitted"] == true, DENIED)?;
             let confirm = self.writer_confirmation(query)?;
@@ -1023,7 +1450,7 @@ impl Host {
                     DENIED,
                 )
             };
-            let _gate = upload.then(|| self.publishing.lock().unwrap());
+            current()?;
             if upload {
                 require(
                     admitted.elapsed() <= std::time::Duration::from_millis(100),
@@ -1036,28 +1463,45 @@ impl Host {
                 order: Some(&self.publishing),
                 current: &current,
             };
-            hub.serve_checked(method, &path, &auth, body, Some(approval), ms)
+            let at = ms.max(reeflat_contract::now_ms() as i64);
+            let response = hub.serve_checked(method, &path, &auth, body, Some(approval), at);
+            if upload {
+                current()?;
+            }
+            response
         };
+        self.seal_reply(&channel, packet, reply)
+    }
+    fn seal_reply(
+        &self,
+        channel: &sync::Channel,
+        packet: &[u8],
+        reply: sync::Response,
+    ) -> Result<sync::Response> {
         let mut result = reply.status.to_be_bytes().to_vec();
         result.extend(reply.body);
         if let Some(stream) = reply.stream {
             stream(&mut result)?;
         }
-        require(result.len() <= sync::MAX_OBJECT + 2, INVALID)?;
+        require(result.len() <= sync::MAX_PULL + 2, INVALID)?;
         let active = self.channel.lock().unwrap();
         require(
-            active
-                .as_ref()
-                .is_some_and(|c| c.generation == channel.generation && c.term == channel.term),
+            active.as_ref().is_some_and(|c| {
+                c.generation == channel.generation
+                    && c.term == channel.term
+                    && c.deadline > Instant::now()
+            }),
             DENIED,
         )?;
         Ok(sync::Response {
             status: 200,
             media: "application/octet-stream",
             stream: None,
-            body: channel
-                .key
-                .seal(&channel.scope(&digest(packet))?, &result)?,
+            body: channel.key.seal_frames(
+                sync::RESPONSE,
+                &channel.scope(&digest(packet))?,
+                &result,
+            )?,
         })
     }
     pub fn configure_hosted_hub(&self, pin: String) -> Result<()> {

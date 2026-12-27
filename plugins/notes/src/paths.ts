@@ -15,12 +15,14 @@ export function validTopicFolder(folder:string){
  if(folder.split('/').some(part=>noteNameError(part)))return false;
  return bytes('docs/'+folder)<=512;
 }
-export function notePaths(nodes:Map<string,NotePathNode>):Map<string,string> {
+export function* notePathSteps(nodes:Map<string,NotePathNode>):Generator<void,Map<string,string>> {
+ let checked=0;
  const paths=new Map<string,string>(),visiting=new Set<string>(),siblings=new Set<string>();
  for(const node of nodes.values()){
   const error=noteNameError(node.title);if(error)throw Error(error);
   const key=JSON.stringify([node.parentId,titleKey(node.title)]);
   if(siblings.has(key))throw Error('duplicate');siblings.add(key);
+  if(++checked%128===0)yield;
  }
  function visit(id:string):string {
   const known=paths.get(id);if(known)return known;
@@ -30,9 +32,19 @@ export function notePaths(nodes:Map<string,NotePathNode>):Map<string,string> {
   const location=prefix+'/'+node.title+'.md';if(bytes(location)>512)throw Error('path');
   paths.set(id,location);visiting.delete(id);return location;
  }
- for(const id of nodes.keys())visit(id);
- const files=new Set([...paths.values()].map(titleKey));
- for(const node of nodes.values())if(node.parentId!==null&&files.has(titleKey(paths.get(node.parentId)!.slice(0,-3))))throw Error('duplicate');
+ const files=new Set<string>();
+ for(const id of nodes.keys()){
+  files.add(titleKey(visit(id)));
+  if(++checked%128===0)yield;
+ }
+ for(const node of nodes.values()){
+  if(node.parentId!==null&&files.has(titleKey(paths.get(node.parentId)!.slice(0,-3))))throw Error('duplicate');
+  if(++checked%128===0)yield;
+ }
  return paths;
+}
+export function notePaths(nodes:Map<string,NotePathNode>):Map<string,string> {
+ const steps=notePathSteps(nodes);
+ for(;;){const next=steps.next();if(next.done)return next.value;}
 }
 export function proposedPaths(nodes:Map<string,NotePathNode>,candidate:NotePathNode){return notePaths(new Map([...nodes,[candidate.fileId,candidate]]));}

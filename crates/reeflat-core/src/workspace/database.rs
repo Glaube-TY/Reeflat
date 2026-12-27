@@ -8,6 +8,7 @@ pub(super) fn payload(db: &Connection, object: &str) -> Result<Option<Vec<u8>>> 
         .optional()?)
 }
 use super::*;
+pub(super) mod locations;
 const SQL: [&str; 4] = [
     include_str!("core.sql"),
     include_str!("state.sql"),
@@ -25,11 +26,22 @@ pub(super) const PREVIOUS_STATE: &str =
     "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
 const HISTORY_START: &str = "CREATE TABLE local_commits (";
 pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
+    let mut output = Vec::new();
+    visit_rows(db, query, |row| {
+        output.push(row);
+        Ok(())
+    })?;
+    Ok(output)
+}
+pub(super) fn visit_rows(
+    db: &Connection,
+    query: &str,
+    mut visit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
     use rusqlite::types::ValueRef;
     let mut stmt = db.prepare(query)?;
     let keys: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let mut cursor = stmt.query([])?;
-    let mut result = vec![];
     while let Some(row) = cursor.next()? {
         let mut fields = serde_json::Map::new();
         for (index, key) in keys.iter().enumerate() {
@@ -41,9 +53,9 @@ pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
             };
             fields.insert(key.clone(), v);
         }
-        result.push(Value::Object(fields))
+        visit(Value::Object(fields))?;
     }
-    Ok(result)
+    Ok(())
 }
 fn identifier(v: &Value) -> Result<&str> {
     let name = v.as_str().ok_or(BAD)?;
@@ -308,14 +320,14 @@ pub(super) fn previous_state_sql() -> &'static str {
 }
 
 pub(super) fn verify(db: &Connection, i: usize, g: &Generation) -> Result<()> {
-    verify_schema(db, i, g, false)
+    verify_schema(db, i, g, false).map(drop)
 }
 
 pub(super) fn verify_known(db: &Connection, i: usize, g: &Generation) -> Result<()> {
-    verify_schema(db, i, g, true)
+    verify_schema(db, i, g, true).map(drop)
 }
 
-fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> Result<()> {
+fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> Result<bool> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let fingerprint = digest(canonical(&shape(db)?)?);
     let state = if previous && i == 1 && fingerprint == PREVIOUS_STATE {
@@ -360,7 +372,7 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
             BAD,
         )?;
     }
-    Ok(())
+    Ok(state == PREVIOUS_STATE || index_state == PREVIOUS_STATE)
 }
 
 pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
@@ -371,9 +383,9 @@ pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
 pub(super) fn upgrade_history(dir: &Path, g: &Generation) -> Result<()> {
     let mut state = connect(dir, 1, false)?;
     let mut index = connect(dir, 2, false)?;
-    verify_known(&state, 1, g)?;
-    verify_known(&index, 2, g)?;
-    if digest(canonical(&shape(&state)?)?) == PREVIOUS_STATE {
+    let upgrade_state = verify_schema(&state, 1, g, true)?;
+    let upgrade_index = verify_schema(&index, 2, g, true)?;
+    if upgrade_state {
         let tx = state.transaction()?;
         verify_known(&tx, 1, g)?;
         let boundary = previous_state_sql().len();
@@ -384,17 +396,12 @@ pub(super) fn upgrade_history(dir: &Path, g: &Generation) -> Result<()> {
         verify(&tx, 1, g)?;
         tx.commit()?;
     }
-    if index
-        .prepare("SELECT 1 FROM index_metadata WHERE source_shape_fingerprint=?")?
-        .exists([PREVIOUS_STATE])?
-    {
+    if upgrade_index {
         let tx = index.transaction()?;
         require(tx.execute("UPDATE index_metadata SET source_shape_fingerprint=? WHERE source_shape_fingerprint=?", [STATE, PREVIOUS_STATE])? == 1, BAD)?;
         tx.execute("UPDATE domain_search_metadata SET source_shape_fingerprint=? WHERE source_state_database_id=? AND source_shape_fingerprint=?", params![STATE,g.state_id,PREVIOUS_STATE])?;
         verify(&tx, 2, g)?;
         tx.commit()?;
     }
-    verify(&state, 1, g)?;
-    verify(&index, 2, g)?;
     Ok(())
 }

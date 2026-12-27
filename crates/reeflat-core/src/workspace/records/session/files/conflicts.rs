@@ -205,12 +205,9 @@ impl Session<'_> {
             let mut items = vec![];
             for file in ids(
                 &s.db[1],
-                "SELECT file_id FROM managed_files WHERE module_key=? ORDER BY file_id",
+                "SELECT f.file_id FROM file_conflicts c JOIN managed_files f USING(file_id) WHERE f.module_key=? ORDER BY c.file_id",
                 [&self.module],
             )? {
-                if !self.has_conflict(s, &file)? {
-                    continue;
-                }
                 let c = self.current_file(s, &file)?.ok_or(BAD)?;
                 let b = self.branches(s, &c)?;
                 items.push(json!({"fingerprint":b.proof,"fileId":file,"name":c.relative_path.rsplit('/').next().unwrap_or_default().chars().take(160).collect::<String>(),"versionCount":b.versions.len(),"base":b.base.map(|a|json!({"versionId":a.version,"revision":a.revision()}))}))
@@ -242,14 +239,23 @@ impl Session<'_> {
                 .iter()
                 .find(|v| v["transactionId"] == tx)
                 .ok_or(MISS)?;
-            let object:Option<String>=s.db[1].query_row("SELECT relative_path FROM file_objects WHERE content_hash=? ORDER BY object_id LIMIT 1",[hash],|r|r.get(0)).optional()?;
-            let path = if let Some(p) = object {
-                require(p.split('/').all(leaf), BAD)?;
-                s.path.join("files").join(p)
+            let length = number(row, "size");
+            require((0..=4 << 20).contains(&length), LIMIT)?;
+            let object:Option<(String,String)>=s.db[1].query_row("SELECT o.object_id,o.relative_path FROM (SELECT object_id FROM managed_file_versions WHERE file_id=?1 UNION ALL SELECT object_id FROM managed_file_branches WHERE file_id=?1) v JOIN file_objects o USING(object_id) WHERE o.content_hash=?2 AND o.size=?3 LIMIT 1",params![c.file,hash,length],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let bytes = if let Some((object, relative)) = object {
+                match database::payload(&s.db[1], &object)? {
+                    Some(bytes) => bytes,
+                    None => {
+                        require(relative.split('/').all(leaf), BAD)?;
+                        read(&s.path.join("files").join(relative), 4 << 20)?
+                    }
+                }
             } else {
-                s.path.join("files/.platform/sync-blobs/durable").join(hash)
+                read(
+                    &s.path.join("files/.platform/sync-blobs/durable").join(hash),
+                    4 << 20,
+                )?
             };
-            let bytes = read(&path, 4 << 20)?;
             require(
                 digest(&bytes) == *hash && bytes.len() == number(row, "size") as usize,
                 EXTERNAL,

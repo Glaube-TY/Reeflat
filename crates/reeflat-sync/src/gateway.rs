@@ -354,7 +354,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             };
             let Some(size) = std::str::from_utf8(&bytes)
                 .ok()
-                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(reeflat_core::workspace::attachment_length)
             else {
                 return reject(400);
             };
@@ -366,7 +366,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         if path != "/api/attachments/upload" || media != "application/octet-stream" {
             return reject(415);
         }
-        let Ok(size) = field("content-length").parse::<u64>() else {
+        let Some(size) = reeflat_core::workspace::attachment_length(field("content-length")) else {
             return reject(411);
         };
         let Ok(mut writer) = host.attachment_writer(Some(size)) else {
@@ -548,7 +548,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     } else if stream || path == "/api/events" {
         16384
     } else if sync {
-        (64 << 20) + 65536
+        reeflat_core::workspace::sync::WIRE_LIMIT
     } else {
         6 << 20
     };
@@ -580,7 +580,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 {
                     return reject(426);
                 }
-                let Ok(response) = (if target == "/api/sync/header" {
+                let response = if target == "/api/sync/header" {
                     host.sealed_header(&raw)
                 } else if target == "/api/sync/reachability" {
                     host.sealed_reachability(&raw)
@@ -588,10 +588,12 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                     host.receive_space(&raw)
                 } else {
                     host.sealed_request(&raw, ms)
-                }) else {
-                    return reject(403);
                 };
-                response
+                match response {
+                    Ok(reply) => reply,
+                    Err(reeflat_core::workspace::sync::VERSION) => return reject(426),
+                    Err(_) => return reject(403),
+                }
             } else if let Some(hub) = standalone {
                 hub.serve(method.as_str(), target, &auth, &raw, transport_allowed, ms)
             } else {

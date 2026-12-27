@@ -1,6 +1,6 @@
 use super::*;
 pub const COLD_MEDIA: &str = "application/vnd.reeflat.cold-v1+segments";
-const BLOCK: usize = 1 << 20;
+const BLOCK: usize = BLOCK_BYTES;
 const SEGMENT: usize = 64 << 20;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -86,18 +86,21 @@ pub fn write_segments(
         DENY,
     )?;
     let mut chain = cut.id()?.into_bytes();
-    let mut size = 0;
+    let mut size = 0u64;
     let mut block = vec![0; BLOCK];
     loop {
-        let n = src.read(&mut block[..BLOCK.min(SEGMENT - size % SEGMENT)])?;
+        let n = src.read(&mut block[..BLOCK.min(SEGMENT - (size % SEGMENT as u64) as usize)])?;
         if n == 0 {
             break;
         }
-        size += n;
+        size = size
+            .checked_add(n as u64)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(LIMIT)?;
         chain = advance(&chain, &block[..n]);
         frame(&mut dst, &block[..n])?;
         dst.write_all(&chain)?;
-        if size % SEGMENT == 0 {
+        if size.is_multiple_of(SEGMENT as u64) {
             chain = advance(&chain, b"segment");
             frame(&mut dst, &[])?;
             dst.write_all(&chain)?
@@ -105,7 +108,7 @@ pub fn write_segments(
     }
     frame(&mut dst, &[])?;
     dst.write_all(&key.sign(&seal(&chain)).to_bytes())?;
-    Ok(size as u64)
+    Ok(size)
 }
 pub fn receive_segments(
     cut: &ColdCut,
@@ -126,7 +129,10 @@ pub fn receive_segments(
             chain = advance(&chain, b"segment")
         } else {
             segment += block.len();
-            size += block.len() as u64;
+            size = size
+                .checked_add(block.len() as u64)
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or(LIMIT)?;
             require(segment <= SEGMENT && size <= capacity, LIMIT)?;
             chain = advance(&chain, &block);
         }

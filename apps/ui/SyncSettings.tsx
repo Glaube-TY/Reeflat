@@ -190,6 +190,17 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
   </TextMergeReview>
  {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
 }
+function restoreFailure(code:string,zh:boolean){
+ const messages=[
+  ["device_restore_invalid","设备信息无效，请检查应用版本。","Invalid device information. Check your app version."],
+  ["device_restore_login","请在原设备重新登录后再恢复。","Sign in again on the original device."],
+  ["device_restore_unsupported","账号服务尚不支持设备恢复。","The account service does not support device recovery."],
+  ["device_restore_denied","无法恢复此设备。请核对原账号和设备授权。","This device cannot be restored. Check its account and authorization."],
+  ["device_restore_busy","账号服务繁忙，请稍后再试。","Account service is busy. Try again later."],
+  ["device_restore_unavailable","账号服务暂时不可用，请稍后再试。","Account service unavailable. Try again later."]
+ ];
+ return messages.find(row=>code.includes(row[0]))?.[zh?1:2];
+}
 function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void;onResumed?:()=>void;onChanged?:(changed:boolean)=>void;onDetached?:()=>void}){
  const scope=props.scope,zh=()=>scope.locale()==="zh",call=client(scope);
  const current=guarded<{role:string;configured:boolean;active:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string}>(scope,"hosting",()=>call("hosting.read"),{role:"",configured:false,active:false,remoteAddress:""});
@@ -233,15 +244,15 @@ function Hosting(props:{scope:SettingsScope;eligible:boolean;onRevoked?:()=>void
    remote.set(null);await current.refresh();
   }catch(reason){
    const code=String(reason);
-   error.set(code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
+   error.set(restoreFailure(code,zh())??(code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection.")));
   }finally{password.set("");previous.set("");busy.set(false);}
  };
  return <Group title={zh()?"数据中枢":"Data hub"}>
   <Row first title={zh()?"本机同步密码":"Local sync password"} detail={current.value().configured?(zh()?"已配置":"Configured"):(zh()?"未配置":"Not configured")}>
-   {!current.value().changed&&current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
+   {!current.value().revoked&&!current.value().changed&&current.value().active&&<Pill text={zh()?"已连接":"Connected"}/>}
   </Row>
   {current.value().revoked&&<Label danger text={zh()?"当前设备已从账号中移除，同步已暂停，本地数据不受影响":"Device removed. Sync paused. Local data is safe."}/>}
-  {props.eligible&&current.value().revoked&&clientMode()&&<>
+  {props.eligible&&current.value().revoked&&(clientMode()||canHost()&&current.value().role==="hub")&&<>
    <Button height={44} label={zh()?"重新授权并恢复同步":"Reauthorize and resume sync"} disabled={busy()} press={()=>save("resume")}/>
    {!!error()&&<Label text={error()} danger/>}
   </>}
@@ -445,9 +456,6 @@ export function Synchronization(props:Page){
    {metrics.map(key=><View style={{width:metricSize(),gap:4}}>
     <Label small text={t("sync."+key)}/><Label bold text={String(overview.value()[key]??"…")}/>
    </View>)}</View>}
-   {!overview.disabled()&&overview.value().attachmentLimit>0&&<View style={{paddingHorizontal:inset(),paddingBottom:16}}>
-    <Warning text={scope.locale()==="zh"?"超过 "+overview.value().attachmentLimit/1048576+" MiB 的附件暂不同步。请保留原件。":"Attachments over "+overview.value().attachmentLimit/1048576+" MiB do not sync yet. Keep the originals."}/>
-   </View>}
   </Group>
   <Group title={t("sync.reeflatAccount")} titleInset={mobile?4:undefined}>
    <Row first title={t(account.value().signedIn?"account.signedIn":"account.signedOut")} minHeight={mobile?60:undefined} horizontalPadding={mobile?16:undefined}><Button variant="text" fontSize={mobile?12.5:undefined} color={mobile?theme()["text-secondary"]:undefined} label={t("account.accountLink")} trailingIcon={mobile?undefined:"reeflat-chevron-right"} press={()=>scope.select("account")}/></Row>{account.feedback()}

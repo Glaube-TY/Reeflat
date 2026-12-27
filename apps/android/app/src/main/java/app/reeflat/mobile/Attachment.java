@@ -3,6 +3,10 @@ package app.reeflat.mobile;
 import java.util.Base64;
 
 final class Attachment {
+    static String size(long bytes) {
+        if (bytes < -1) throw new IllegalArgumentException();
+        return bytes == -1 ? null : Long.toString(bytes);
+    }
     static void checkName(String name) {
         if (name.isEmpty() || name.length() > 255 || name.contains("..") || name.endsWith(".") || name.endsWith(" ")
             || name.matches("(?s).*[\\\\/:*?\"<>|\\p{Cc}].*")

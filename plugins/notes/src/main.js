@@ -3,7 +3,7 @@ import {registerOperation,registerView,registerEntitySource,invokeApi,openEntity
 import {isReeflatId} from '@reeflat/contracts';
 import {mergeNote} from './merge.ts';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
-import {notePaths,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
+import {notePaths,notePathSteps,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
 import {isNoteFile,matchBodyChunk,searchNotePage} from './search.js';
 import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
@@ -60,7 +60,7 @@ function summary(file, fields = inspect(file.text, file.fileId)) {
     parentId: fields.parentId, icon: fields.icon, tags: fields.tags.slice(0, 8).map(tag => tag.slice(0, 64)), updated: fields.updated };
 }
 function pathsFor(tree,candidate) {
-  try {return candidate ? proposedPaths(tree.nodes,candidate) : notePaths(tree.nodes);}
+  try {return candidate ? proposedPaths(tree.nodes,candidate) : tree.paths??notePaths(tree.nodes);}
   catch (_) {rejectOperation('invalid_argument');}
 }
 async function checkLocation(tree,fileId,title,parentId,revision) {
@@ -74,14 +74,31 @@ function publicOutcome(outcome) {
   const { contentBase64, contentSize, expectedRevision, ...result } = outcome;
   return result;
 }
-async function creationPath(fileId,title,parentId) {
-  const nodes=new Map([[fileId,{fileId,title,parentId}]]),seen=new Set([fileId]);
-  for(let id=parentId;id!==null;){
-    if(seen.has(id)||seen.size>64)rejectOperation('invalid_argument');seen.add(id);
+async function readAncestors(nodes,fileId) {
+  let depth=0;
+  for(let id=fileId;id!==null&&!nodes.has(id);){
+    if(++depth>65)rejectOperation('invalid_argument');
     const header=await readNoteHeader(id);
-    nodes.set(id,{fileId:id,...header.fields});id=header.fields.parentId;
+    nodes.set(id,summary(header.file,header.fields));
+    id=header.fields.parentId;
   }
+}
+async function creationPath(fileId,title,parentId) {
+  const nodes=new Map([[fileId,{fileId,title,parentId}]]);
+  await readAncestors(nodes,parentId);
   return pathsFor({nodes}).get(fileId);
+}
+async function referenceNodes(fileId,targetId) {
+  const nodes=new Map();
+  await readAncestors(nodes,fileId);
+  if(targetId!==undefined)await readAncestors(nodes,targetId);
+  const paths=pathsFor({nodes}),ids=[...nodes.keys()];
+  for(let at=0;at<ids.length;at+=5){
+    const page=ids.slice(at,at+5),current=await fileSummaries(page);
+    if(current.length!==page.length||current.some(file=>file.deleted||nodes.get(file.fileId)?.versionId!==file.versionId))rejectOperation('conflict');
+  }
+  const indexed=targetId!==undefined&&completeTree&&await currentNoteIndex(completeTree.state);
+  return {nodes,paths,titleCounts:indexed?completeTree.titleCounts:undefined};
 }
 async function createNote(input) {
   const parentId=input.parentId??null;
@@ -298,6 +315,8 @@ const treeBuilds = new Map();
 function addTreeNode(build, node) {
   if (build.nodes.has(node.fileId)) rejectOperation('conflict');
   build.nodes.set(node.fileId, node);
+  const name=titleKey(node.title);
+  build.titleCounts.set(name,(build.titleCounts.get(name)??0)+1);
   let siblings = build.branches.get(node.parentId);
   if (!siblings) build.branches.set(node.parentId, siblings = []);
   siblings.push(node);
@@ -307,8 +326,44 @@ function treePending(build, scope) {
   if (cursor.length > 4096) rejectOperation('body_too_large');
   return {build, loading: {cursor, completed: build.scanned}};
 }
+function* sortRows(rows,compare) {
+  if(rows.length<=128){
+    rows.sort(compare);
+    if(rows.length>=64)yield;
+    return;
+  }
+  const middle=rows.length>>1,left=rows.slice(0,middle),right=rows.slice(middle);
+  yield* sortRows(left,compare);
+  yield* sortRows(right,compare);
+  for(let at=0,a=0,b=0;at<rows.length;at++){
+    rows[at]=b===right.length||a<left.length&&compare(left[a],right[b])<=0?left[a++]:right[b++];
+    if(at%256===255)yield;
+  }
+}
+function* indexTree(build) {
+  const paths=yield* notePathSteps(build.nodes);
+  let sorted=0;
+  for(const siblings of build.branches.values()){
+    if(siblings.length>1)yield* sortRows(siblings,(a,b)=>a.title.localeCompare(b.title));
+    sorted+=siblings.length;
+    if(sorted>=256){sorted=0;yield;}
+  }
+  return paths;
+}
+let firstNotePage;
+async function currentNoteIndex(state) {
+  if(!firstNotePage?.nextCursor||firstNotePage.state!==state)return false;
+  try{
+    const page=await listFiles({limit:1,fileExtension:'md',cursor:firstNotePage.nextCursor});
+    return page.state===state;
+  }catch(error){if(error?.code!=='conflict')throw error;return false;}
+}
+async function noteIndex() {
+  if(!await currentNoteIndex(firstNotePage?.state))firstNotePage=await listFiles({limit:1,fileExtension:'md'});
+  return firstNotePage;
+}
 async function prepareTree(continuation) {
-  const started = Date.now(), first = await listFiles({limit: 1,fileExtension:'md'});
+  const started = Date.now(), first = await noteIndex();
   if (typeof first.state !== 'string') rejectOperation('capability_unavailable');
   const scope = first.nextCursor ?? first.state;
   let requestedProgress;
@@ -329,7 +384,7 @@ async function prepareTree(continuation) {
   if (!build) {
 
     if (treeBuilds.size >= 8) treeBuilds.delete(treeBuilds.keys().next().value);
-    build = {state: first.state, nodes: new Map(), branches: new Map(), page: null, at: 0, next: undefined, scanned:0, conflicts:null, conflictAt:0, conflictNext:undefined};
+    build = {state: first.state, nodes: new Map(), branches: new Map(), titleCounts:new Map(), page: null, at: 0, next: undefined, scanned:0, conflicts:null, conflictAt:0, conflictNext:undefined};
     treeBuilds.set(scope, build);
   }
 
@@ -360,7 +415,7 @@ async function prepareTree(continuation) {
     if (!cached) missed++;
   }
   await persistBranchProjections(projections).catch(()=>{});
-  const final = await listFiles({limit: 1,fileExtension:'md'});
+  const final = await noteIndex();
   if (final.state !== build.state) {
     treeBuilds.delete(scope);
     rejectOperation('conflict');
@@ -385,26 +440,24 @@ async function prepareTree(continuation) {
       }
       build.conflictAt++;build.scanned++;
     }
-    const checked=await listFiles({limit:1,fileExtension:'md'});
+    const checked=await noteIndex();
     if(checked.state!==build.state){
       treeBuilds.delete(scope);
       rejectOperation('conflict');
     }
     if(build.conflictAt<build.conflicts.length || build.conflictNext!==null) return treePending(build, scope);
   }
-  const done = new Set();
-  for (const note of build.nodes.values()) {
-    const path = new Set();
-    let id = note.fileId;
-    while (id !== null && !done.has(id)) {
-      if (path.has(id) || !build.nodes.has(id)) rejectOperation('invalid_argument');
-      path.add(id);
-      id = build.nodes.get(id).parentId;
-    }
-    for (const id of path) done.add(id);
-  }
-  for(const siblings of build.branches.values())siblings.sort((left,right)=>left.title.localeCompare(right.title));
-  completeTree = {nodes: build.nodes, branches: build.branches, state: build.state};
+  build.pathSteps??=indexTree(build);
+  let paths,steps=0;
+  try{
+    do{
+      const next=build.pathSteps.next();
+      if(next.done){paths=next.value;break;}
+      build.scanned++;
+    }while(++steps<4&&Date.now()-started<40);
+  }catch(_){treeBuilds.delete(scope);rejectOperation('invalid_argument');}
+  if(!paths)return treePending(build,scope);
+  completeTree = {nodes:build.nodes,branches:build.branches,state:build.state,paths,titleCounts:build.titleCounts,completed:build.scanned};
   treeBuilds.delete(scope);
   return {tree: {...completeTree, sourceCursor: final.nextCursor}};
 }
@@ -875,7 +928,7 @@ async function publishLayout(input) {
     work.at++;
     if(count>=4 || Date.now()-started>=100)break;
   }
-  if(work.at<work.items.length){work.token='layout:'+JSON.stringify({id:work.id,at:work.at});return {loading:{cursor:work.token,completed:4096+work.at}};}
+  if(work.at<work.items.length){work.token='layout:'+JSON.stringify({id:work.id,at:work.at});return {loading:{cursor:work.token,completed:tree.completed+work.at}};}
   for(const id of publishedLocations.keys())if(!tree.nodes.has(id))publishedLocations.delete(id);
   return {status:'ready'};
 }
@@ -895,7 +948,7 @@ async function readCompleteSource(fileId,revision,versionId){
  }
  rejectOperation('body_too_large');
 }
-registerResources(registerNotes,{tree:prepareTree});
+registerResources(registerNotes,{tree:prepareTree,referenceNodes});
 registerNotes('outline',async({fileId,revision,offset=0})=>{const header=await readNoteHeader(fileId,revision),source=await readCompleteSource(fileId,header.file.revision),body=parseNote(source,fileId).body;if(body.length>65536)rejectOperation('body_too_large');const headings=markdownHeadings(body);if(!Number.isSafeInteger(offset)||offset<0)rejectOperation('invalid_argument');return {revision:header.file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};});
 let referenceWork;
 async function publishReferences(input){
@@ -964,6 +1017,26 @@ registerNotes('suggest-title',async({title,parentId})=>{
 registerNotes('rebuild',input=>rebuildFileTextIndex(input));
 registerNotes('search',searchNotes);
 
+function* orderWorkspace(build,tree,kind) {
+  if(kind==='search'){
+    const visible=new Set();
+    for(const row of build.items){
+      for(let id=row.fileId;id!==null&&!visible.has(id);id=tree.nodes.get(id).parentId){
+        visible.add(id);
+        if(visible.size%256===0)yield;
+      }
+    }
+    build.items=[];
+    for(const id of visible){
+      build.items.push({...tree.nodes.get(id),matched:build.matches.has(id)});
+      if(build.items.length%128===0)yield;
+    }
+  }else if(kind==='tags')build.items=[...build.tags].map(([name,count])=>({name,count}));
+  if(kind==='link-targets'){
+    yield* sortRows(build.items,(a,b)=>build.ranks.get(a.fileId)-build.ranks.get(b.fileId)||tree.paths.get(a.fileId).localeCompare(tree.paths.get(b.fileId)));
+    build.ranks.clear();
+  }else if(kind!=='path')yield* sortRows(build.items,(a,b)=>(a.title??a.name).localeCompare(b.title??b.name));
+}
 const viewQueries = new Map();
 registerNotes('workspace', async input => {
   const {kind,tag,fileId} = input, query = input.query ?? '';
@@ -979,7 +1052,7 @@ registerNotes('workspace', async input => {
     return {items:[],totalCount:null,nextCursor:null,loading:{...prepared.loading,cursor:'t:'+prepared.loading.cursor}};
   }
   const tree = prepared.tree, paths=pathsFor(tree), scope = tree.sourceCursor ?? tree.state;
-  const key = JSON.stringify([scope,kind,tag,fileId,query]);
+  const key = JSON.stringify([tree.state,scope,kind,tag,fileId,query]);
   let build = viewQueries.get(key);
   if (continuation?.startsWith('f:') && (!build || continuation !== build.continuation)) rejectOperation('conflict');
   if (!build) {
@@ -988,6 +1061,7 @@ registerNotes('workspace', async input => {
     build = {id:await newId(),nodes:[...tree.nodes.values()],items:[],matches:new Set(),tags:new Map(),at:0,work:0,state:tree.state};
     if(['backlinks','outgoing'].includes(kind)&&!tree.nodes.has(fileId))rejectOperation('not_found');
     if(kind==='outgoing')build.nodes=[tree.nodes.get(fileId)];
+    if(kind==='link-targets')build.ranks=new Map();
     if (kind === 'path') {
       if (!tree.nodes.has(fileId)) rejectOperation('not_found');
       for (let id=fileId;id!==null;id=tree.nodes.get(id).parentId) build.items.unshift(tree.nodes.get(id));
@@ -1001,7 +1075,13 @@ registerNotes('workspace', async input => {
   while (build.at < build.nodes.length && inspected < (['all','link-targets'].includes(kind) ? 20 : 4)) {
     const node = build.nodes[build.at];
     let matches = kind === 'all', advance = true;
-    if(kind==='link-targets')matches=titleKey(paths.get(node.fileId)).includes(needle);
+    if(kind==='link-targets'){
+      matches=titleKey(paths.get(node.fileId)).includes(needle);
+      if(matches){
+        const title=titleKey(node.title);
+        build.ranks.set(node.fileId,title===needle?0:title.startsWith(needle)?1:title.includes(needle)?2:3);
+      }
+    }
     else if (kind === 'tag' || kind === 'tags') {
       const header = await readNoteHeader(node.fileId,node.revision);
       if (kind === 'tags') for (const name of new Set(header.fields.tags)) {
@@ -1030,19 +1110,17 @@ registerNotes('workspace', async input => {
     inspected++;build.work++;
     if (Date.now()-started >= 100) break;
   }
-  if (build.at < build.nodes.length) {
-    build.continuation='f:'+JSON.stringify({id:build.id,done:build.work});
-    return {items:[],totalCount:null,nextCursor:null,loading:{cursor:build.continuation,completed:4096+build.work}};
+  if(build.at===build.nodes.length&&!build.finished){
+    build.order??=orderWorkspace(build,tree,kind);
+    for(let step=0;step<4;step++){
+      if(build.order.next().done){build.finished=true;break;}
+      build.work++;
+      if(Date.now()-started>=40)break;
+    }
   }
-  if (!build.finished) {
-    if (kind === 'search') {
-      const visible = new Set();
-      for (const row of build.items) for (let id=row.fileId;id!==null&&!visible.has(id);id=tree.nodes.get(id).parentId) visible.add(id);
-      build.items=[...visible].map(id=>({...tree.nodes.get(id),matched:build.matches.has(id)}));
-    } else if (kind === 'tags') build.items=[...build.tags].map(([name,count])=>({name,count}));
-    if(kind==='link-targets'){const rank=row=>{const title=titleKey(row.title);return title===needle?0:title.startsWith(needle)?1:title.includes(needle)?2:3;};build.items.sort((a,b)=>rank(a)-rank(b)||paths.get(a.fileId).localeCompare(paths.get(b.fileId)));}
-    else if (kind !== 'path') build.items.sort((a,b)=>(a.title ?? a.name).localeCompare(b.title ?? b.name));
-    build.finished=true;
+  if(!build.finished){
+    build.continuation='f:'+JSON.stringify({id:build.id,done:build.work});
+    return {items:[],totalCount:null,nextCursor:null,loading:{cursor:build.continuation,completed:tree.completed+build.work}};
   }
   let offset = 0;
   if (input.cursor !== undefined) {
@@ -1051,8 +1129,8 @@ registerNotes('workspace', async input => {
     if (cursor.source) await listFiles({limit:1,fileExtension:'md',cursor:cursor.source});
     offset=cursor.offset;
   }
-  const final=await listFiles({limit:1,fileExtension:'md'});if (final.state!==tree.state) rejectOperation('conflict');
-  return {items:build.items.slice(offset,offset+5).map(row=>(kind==='link-targets'||kind!=='tags'&&[...tree.nodes.values()].filter(node=>titleKey(node.title)===titleKey(row.title)).length>1)?{...row,path:paths.get(row.fileId)}:row),totalCount:build.items.length,nextCursor:offset+5<build.items.length ? JSON.stringify({query:build.id,state:tree.state,source:tree.sourceCursor,offset:offset+5}) : null};
+  const final=await noteIndex();if (final.state!==tree.state) rejectOperation('conflict');
+  return {items:build.items.slice(offset,offset+5).map(row=>(kind==='link-targets'||kind!=='tags'&&tree.titleCounts.get(titleKey(row.title))>1)?{...row,path:paths.get(row.fileId)}:row),totalCount:build.items.length,nextCursor:offset+5<build.items.length ? JSON.stringify({query:build.id,state:tree.state,source:tree.sourceCursor,offset:offset+5}) : null};
 });
 registerSettings();
 registerNotes('settings-read',()=>readConfiguration());

@@ -221,6 +221,21 @@ pub(super) struct Pin {
     held: File,
 }
 impl Pin {
+    pub(super) fn placement_key(&self, file: &Path) -> Result<String> {
+        self.verify()?;
+        let Identity(volume, directory) = identity(&self.held)?;
+        let source = open_file(file)?;
+        let Identity(device, index) = identity(&source)?;
+        let modified = source
+            .metadata()?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CHANGED)?
+            .as_nanos();
+        Ok(format!(
+            "{volume:x}:{directory:x}:{device:x}:{index:x}:{modified:x}"
+        ))
+    }
     fn open(path: &Path) -> Result<File> {
         ancestry(path)?;
         let m = path.symlink_metadata()?;
@@ -297,6 +312,13 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     pin.sync()
 }
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_checked(path, bytes, || Ok(()))
+}
+pub(super) fn replace_checked(
+    path: &Path,
+    bytes: &[u8],
+    current: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().ok_or(UNSAFE)?;
     let pin = Pin::new(parent)?;
     if present(path)? {
@@ -304,7 +326,10 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let stage = parent.join(id()?);
     write_new(&stage, bytes)?;
-    pin.verify()?;
+    if let Err(error) = pin.verify().and_then(|_| current()) {
+        let _ = fs::remove_file(&stage);
+        return Err(error);
+    }
     if let Err(e) = fs::rename(&stage, path) {
         let _ = fs::remove_file(stage);
         return Err(e.into());
@@ -349,6 +374,23 @@ pub(super) struct Staging {
     pub keep: bool,
 }
 impl Staging {
+    pub(super) fn place_generation(&self, parent: &Path, g: &Generation) -> Result<Self> {
+        require(
+            is_id(&g.generation) && identity(&Pin::open(&self.path)?)? == self.identity,
+            CHANGED,
+        )?;
+        let source = g.directory(&self.path);
+        let path = g.directory(parent);
+        let before = identity(&Pin::open(&source)?)?;
+        require(!present(&path)?, CONFLICT)?;
+        fs::rename(source, &path)?;
+        require(identity(&Pin::open(&path)?)? == before, CHANGED)?;
+        Ok(Self {
+            path,
+            identity: before,
+            keep: false,
+        })
+    }
     pub fn new(parent: &Path) -> Result<Self> {
         let pin = Pin::new(parent)?;
         let path = parent.join(format!(".reeflat-{}", id()?));

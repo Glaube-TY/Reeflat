@@ -151,7 +151,9 @@ impl Host {
                 may_write,
             }
         };
-        let result = service.invoke(mode, key, value, callback);
+        let result = service.invoke_scoped(mode, key, value, callback, || {
+            self.hub.lock().unwrap().reset_instance(b);
+        });
         if service.closed() {
             self.retire()
         }

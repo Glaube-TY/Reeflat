@@ -292,13 +292,18 @@ impl Session<'_> {
         self.check(write)?;
         #[cfg(test)]
         let wait = std::time::Instant::now();
-        let mut stores = self.root.inner.lock().unwrap();
+        let mut stores = if write {
+            self.root.record_writer()
+        } else {
+            self.root.inner.lock().unwrap()
+        };
         #[cfg(test)]
         let _held = {
             crate::workspace::tests::save_timing::record(0, wait.elapsed());
             crate::workspace::tests::save_timing::Held(std::time::Instant::now())
         };
         stores.check()?;
+        self.check(write)?;
         let result = if operation.starts_with("data.") {
             self.records(&stores, operation, &request)
         } else if operation.starts_with("files.scoped.") || operation == "files.grants.list" {
@@ -309,7 +314,8 @@ impl Session<'_> {
         if write {
             stores.changed()
         }
-        self.check(write)?;
+        self.check(write)
+            .map_err(|denied| if write { UNKNOWN } else { denied })?;
         result
     }
 }

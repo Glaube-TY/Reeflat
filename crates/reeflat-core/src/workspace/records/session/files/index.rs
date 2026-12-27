@@ -5,7 +5,7 @@ struct State<'a> {
     module: &'a str,
     fingerprint: String,
 }
-pub(super) fn page(mut entries: Vec<Value>, v: &Value, state: &str, limit: usize) -> Result<Value> {
+fn page_start(v: &Value, state: &str) -> Result<(String, usize)> {
     let mut query = v.clone();
     query.as_object_mut().ok_or(ARG)?.remove("cursor");
     let scope = hash(&(state, query))?;
@@ -13,10 +13,15 @@ pub(super) fn page(mut entries: Vec<Value>, v: &Value, state: &str, limit: usize
     if let Some(token) = v["cursor"].as_str() {
         let (proof, start): (String, usize) =
             serde_json::from_slice(&URL_SAFE.decode(token).map_err(|_| ARG)?).map_err(|_| ARG)?;
-        require(proof == scope && start <= entries.len(), CONFLICT)?;
+        require(proof == scope, CONFLICT)?;
         offset = start
     }
+    Ok((scope, offset))
+}
+pub(super) fn page(mut entries: Vec<Value>, v: &Value, state: &str, limit: usize) -> Result<Value> {
+    let (scope, offset) = page_start(v, state)?;
     let total = entries.len();
+    require(!v["cursor"].is_string() || offset <= total, CONFLICT)?;
     let end = total.min(offset.saturating_add(limit));
     let next = if end < total {
         Some(URL_SAFE.encode(encode(&(scope, end))?))
@@ -362,12 +367,16 @@ impl Session<'_> {
         )?;
         let mut excluded = vec![];
         let mut count = 0;
-        for file in ids(
-            &s.db[1],
-            "SELECT file_id FROM managed_files WHERE module_key=? AND deleted_at IS NULL ORDER BY created_at,file_id",
-            [&self.module],
-        )? {
+        let mut files=s.db[1].prepare("SELECT file_id,created_at FROM managed_files WHERE module_key=? AND deleted_at IS NULL ORDER BY created_at,file_id")?;
+        let mut rows = files.query([&self.module])?;
+        while let Some(row) = rows.next()? {
+            let file: String = row.get(0)?;
+            let time: i64 = row.get(1)?;
             let c = self.current_file(s, &file)?.ok_or(BAD)?;
+            if c.is_attachment() {
+                excluded.push(file);
+                continue;
+            }
             let bytes = c.bytes(s)?;
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 excluded.push(file);
@@ -377,11 +386,6 @@ impl Session<'_> {
                 excluded.push(file);
                 continue;
             }
-            let time: i64 = s.db[1].query_row(
-                "SELECT created_at FROM managed_files WHERE file_id=?",
-                [&c.file],
-                |r| r.get(0),
-            )?;
             tx.execute(
                 "INSERT INTO managed_file_search_fts VALUES(?,?,?,?,?)",
                 params![self.module, c.file, c.version, time, text],
@@ -445,21 +449,29 @@ impl Session<'_> {
                 } else {
                     "managed_file_search_fts MATCH ?"
                 };
-                let mut stmt=s.db[2].prepare(&format!("SELECT file_id,version_id FROM managed_file_search_fts WHERE module_key=? AND {predicate} ORDER BY file_created_at DESC,file_id"))?;
-                for row in stmt.query_map(params![self.module, phrase], |r| {
+                let (scope, offset) = page_start(v, &state)?;
+                require(limit > 0 && offset <= i64::MAX as usize, ARG)?;
+                let mut stmt=s.db[2].prepare(&format!("SELECT file_id,version_id FROM managed_file_search_fts WHERE module_key=? AND {predicate} ORDER BY file_created_at DESC,file_id LIMIT ? OFFSET ?"))?;
+                let mut next = None;
+                for row in stmt.query_map(params![self.module, phrase, limit + 1, offset], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })? {
                     let (file, version) = row?;
-                    if let Some(c) = self.current_file(s, &file)?
-                        && c.version == version
-                        && !c.content_deleted
-                    {
-                        items.push(json!({"fileId":file,"versionId":version}))
+                    if items.len() == limit {
+                        next = Some(
+                            URL_SAFE
+                                .encode(encode(&(scope, offset.checked_add(limit).ok_or(ARG)?))?),
+                        );
+                        break;
                     }
+                    require(
+                        self.current_file(s, &file)?
+                            .is_some_and(|c| c.version == version && !c.content_deleted),
+                        Error("plugin_index_not_ready"),
+                    )?;
+                    items.push(json!({"fileId":file,"versionId":version}));
                 }
-                let mut result = page(items, v, &state, limit)?;
-                result.as_object_mut().ok_or(BAD)?.remove("totalCount");
-                return Ok(result);
+                return Ok(json!({"items":items,"nextCursor":next}));
             }
             "files.list" => require(
                 limit <= 20

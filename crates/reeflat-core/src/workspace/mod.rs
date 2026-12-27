@@ -14,7 +14,7 @@ use std::{
 };
 mod attachments;
 mod paths;
-pub use attachments::{AttachmentReader, AttachmentWriter};
+pub use attachments::{AttachmentReader, AttachmentWriter, attachment_length};
 use paths::*;
 mod application;
 mod backup;
@@ -114,7 +114,13 @@ fn id() -> Result<String> {
     ordered_id().map_err(|_| UNKNOWN)
 }
 fn digest(bytes: impl AsRef<[u8]>) -> String {
-    reeflat_contract::sha256(bytes.as_ref()).unwrap()
+    let bytes = bytes.as_ref();
+    if bytes.len() < 65536 {
+        return reeflat_contract::sha256(bytes).unwrap();
+    }
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(bytes);
+    attachments::hex_digest(context)
 }
 fn note_revisions(info: &mut Value, bytes: &[u8]) {
     if info["fileExtension"] != "md" {
@@ -337,13 +343,21 @@ fn directory_snapshot(
     }
     Ok(result)
 }
+#[derive(Default)]
+struct WriteTurns {
+    next: std::sync::atomic::AtomicUsize,
+    serving: Mutex<usize>,
+    advanced: std::sync::Condvar,
+}
 pub struct Root {
+    writes: WriteTurns,
     listeners: Mutex<Vec<std::sync::Weak<catalog::Host>>>,
     history_consumer: Mutex<()>,
     inner: Arc<Mutex<Stores>>,
     pub gate: UpdateGate,
     stop: std::sync::mpsc::Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
+    snapshot_writer: Arc<Mutex<()>>,
 }
 struct Stores {
     attachments: attachments::Grants,
@@ -382,6 +396,27 @@ impl Stores {
     }
 }
 impl Root {
+    fn record_writer(&self) -> std::sync::MutexGuard<'_, Stores> {
+        let queue = &self.writes;
+        let ticket = queue
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut serving = queue
+            .advanced
+            .wait_while(queue.serving.lock().unwrap(), |current| *current != ticket)
+            .unwrap();
+        let stores = self.inner.lock().unwrap();
+        *serving = ticket.wrapping_add(1);
+        drop(serving);
+        queue.advanced.notify_all();
+        stores
+    }
+    fn records_waiting(&self) -> bool {
+        let Ok(serving) = self.writes.serving.try_lock() else {
+            return true;
+        };
+        *serving != self.writes.next.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn open(
         path: &Path,
         intent: Intent<'_>,

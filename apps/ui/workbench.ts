@@ -52,6 +52,7 @@ export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>)
 async function requestPacket(operation:string,packet:string,abort?:AbortSignal){
  const submit=async()=>{
   if(abort?.aborted)throw Error("cancelled");
+  if(operation==="platform.sync.hosting.activate")return host.call<string>("command",packet,{timeout:0});
   return host.call<string>("command",packet);
  };
  if(!backgroundRead(operation))return admitNavigation(operation,submit);

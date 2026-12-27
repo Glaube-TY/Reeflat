@@ -49,6 +49,9 @@ export async function pickLauncherIcon(){
 async function attachmentAction<T>(action:string,input:unknown){
  return JSON.parse(await host.call<string>(action,JSON.stringify(input),{timeout:0})) as T;
 }
+export function validAttachmentLength(bytes:unknown):bytes is string{
+ return typeof bytes==="string"&&/^[1-9][0-9]{0,18}$/.test(bytes)&&(bytes.length<19||bytes<="9223372036854775807");
+}
 export function formatCapacity(bytes:string|number){
  const units=["B","KiB","MiB","GiB","TiB","PiB","EiB"];
  let value=Number(bytes),index=0;
@@ -64,7 +67,7 @@ export async function pickAttachments(locale:"zh"|"en"){
    const required=formatCapacity(String(file.required)),available=formatCapacity(String(file.available));
    throw new InsufficientSpace(locale==="zh"?"需要 "+required+"，可用 "+available:"Required "+required+", available "+available);
   }
-  if(!file.ticket||!file.hash||!file.name||!/^[1-9][0-9]{0,18}$/.test(file.size))throw Error("invalid_attachment");
+  if(!file.ticket||!file.hash||!file.name||!validAttachmentLength(file.size))throw Error("invalid_attachment");
  }
  return files;
 }

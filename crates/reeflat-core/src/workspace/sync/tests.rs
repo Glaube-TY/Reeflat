@@ -2,6 +2,7 @@ use super::*;
 mod maintenance;
 mod memory;
 mod mobile;
+mod windows;
 #[test]
 fn limits() {
     assert_eq!(capabilities()["bytes"], 1048641)
@@ -26,7 +27,7 @@ fn ticket(r: &Root, account: &str, at: i64) -> Result<String> {
 }
 #[test]
 fn oracle() -> Result<()> {
-    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
+    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
     for v in [
         json!("01"),
         json!("-1"),
@@ -340,6 +341,53 @@ fn slow_confirmation_does_not_delay_local_commits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn sealed_admission_rejects_write_query_and_unsigned_revocation() -> Result<()> {
+    for endpoint in [
+        "push",
+        "push-window",
+        "blob-window",
+        "object-window",
+        "handshake",
+        "receipt",
+    ] {
+        for suffix in ["?", "?publish=0", "?a=1&a=2", "%3f", "#invalid"] {
+            let target = format!("{PREFIX}/{endpoint}{suffix}");
+            assert_eq!(hub_target("POST", &target), Err(INVALID));
+        }
+    }
+    assert_eq!(
+        hub_target("GET", "/api/sync/pull?limit=2")?,
+        ("pull", "limit=2")
+    );
+    let channel = Channel {
+        generation: id()?,
+        term: 1,
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
+        key: Arc::new(SyncKey::derive("test-secret", None)?),
+    };
+    let request = channel.request("/api/sync/events", "lease", None)?;
+    let revoked = Response::revoked()?;
+    let mut body = revoked.status.to_be_bytes().to_vec();
+    body.extend(revoked.body);
+    let sealed = channel
+        .key
+        .seal_frames(RESPONSE, &channel.scope(&digest(&request))?, &body)?;
+    assert_eq!(
+        channel.reply(&request, 403, &body),
+        Err(Error("hub_lease_expired"))
+    );
+    assert_ne!(
+        channel.reply(b"another", 200, &sealed),
+        Err(Error("device_revoked"))
+    );
+    assert_eq!(
+        channel.reply(&request, 200, &sealed),
+        Err(Error("device_revoked"))
+    );
+    Ok(())
+}
+
+#[test]
 fn three_devices() -> Result<()> {
     let (dir, proof, root) = create()?;
     let a = Arc::new(root);
@@ -528,6 +576,8 @@ fn three_devices() -> Result<()> {
         b.entity("content", "entry", &entity)?
     );
     hub.revoke(&b.generation().device_id)?;
+    assert_eq!(hub.grant(other, at), Err(Error("device_revoked")));
+    assert_ne!(hub.grant("invalid", at), Err(Error("device_revoked")));
     assert!(welcome(&b, at).is_err());
     hub.approve(&b.generation().device_id, &b.prepare_sync_identity()?)?;
     assert!(hub.pull(other, Sequence(2), 16, at).is_err());
@@ -730,7 +780,7 @@ fn pinned_blob_resume_and_download() -> Result<()> {
         vec![edit(&id()?, "attachment", vec![blob.clone()])],
     )?;
     assert_eq!(
-        client.replicate(&sender, &first, &epoch, false, || root
+        client.replicate(&sender, &first, &epoch, false, None, || root
             .sync_object(&blob)
             .is_err()),
         Err(DENY)
@@ -739,11 +789,13 @@ fn pinned_blob_resume_and_download() -> Result<()> {
     assert_eq!(root.watermark(&epoch)?.0, 0);
     assert_eq!(sender.pending_batches(&epoch)?.len(), 1);
     for _ in 0..2 {
-        client.replicate(&sender, &welcome(&sender)?, &epoch, false, || true)?;
+        client.replicate(&sender, &welcome(&sender)?, &epoch, false, None, || true)?;
     }
     assert!(sender.pending_batches(&epoch)?.is_empty());
     assert_eq!(root.watermark(&epoch)?.0, 1);
-    client.replicate(&receiver, &welcome(&receiver)?, &epoch, false, || true)?;
+    client.replicate(&receiver, &welcome(&receiver)?, &epoch, false, None, || {
+        true
+    })?;
     let mut fetched = Vec::new();
     receiver.sync_object(&blob)?.read_to_end(&mut fetched)?;
     assert_eq!(fetched, bytes);
@@ -1267,7 +1319,66 @@ fn managed_roundtrip() -> Result<()> {
     let mut bytes = vec![];
     a.sync_object(&blob)?.read_to_end(&mut bytes)?;
     let ms = now() * 1000;
+    assert_eq!(first["inlineFile"], 1);
+    let frame = window(&[&encode(&batch)?])?;
+    let inline = inline_bytes(&a, &batch.units, frame.len())?.ok_or(BAD)?;
+    assert_eq!(inline, bytes);
+    let mut request_frame = attach_inline(&frame, &inline)?;
+    let auth = format!("Bearer {}", text(&first, "lease"));
+    assert_ne!(
+        hub.serve(
+            "POST",
+            "/api/sync/push-window?extra=1",
+            &auth,
+            &request_frame,
+            true,
+            ms
+        )
+        .status,
+        200
+    );
+    assert_eq!(a.watermark(&epoch)?.0, 0);
+    request_frame[4] ^= 1;
+    assert_ne!(
+        hub.serve(
+            "POST",
+            "/api/sync/push-window",
+            &auth,
+            &request_frame,
+            true,
+            ms
+        )
+        .status,
+        200
+    );
+    assert_eq!(a.watermark(&epoch)?.0, 0);
+    request_frame[4] ^= 1;
+    assert_eq!(
+        hub.serve(
+            "POST",
+            "/api/sync/push-window",
+            &auth,
+            &request_frame,
+            true,
+            ms
+        )
+        .status,
+        200
+    );
     let receipt = hub.push(text(&first, "lease"), &[&encode(&batch)?], ms)?;
+    let packed = hub.serve(
+        "GET",
+        "/api/sync/pull?afterSeq=0&limit=1&inline=1",
+        &format!("Bearer {}", text(&welcome, "lease")),
+        &[],
+        true,
+        ms,
+    );
+    assert_eq!(packed.status, 200);
+    let (payload, inline) = split_inline(&packed.body)?;
+    assert_eq!(inline, Some(bytes.as_slice()));
+    assert_eq!(parse(payload)?["entries"][0]["requestId"], request);
+    assert_eq!(a.watermark(&epoch)?.0, 1);
     a.acknowledge(&epoch, &receipt[0])?;
     let authors = BTreeMap::from([(
         g.device_id.clone(),

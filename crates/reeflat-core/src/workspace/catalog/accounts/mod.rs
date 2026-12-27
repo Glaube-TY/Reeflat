@@ -3,6 +3,7 @@ use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
 mod directory;
+pub(super) use directory::hub_timing;
 mod http;
 
 pub use http::AccountHttp;
@@ -97,8 +98,12 @@ struct Limit {
     unclaimed: bool,
     request: String,
 }
+type AdmissionRefresh = std::sync::OnceLock<(Instant, AccountResult<String>)>;
+
 #[derive(Default)]
 struct State {
+    admission_refresh: Option<(String, Arc<AdmissionRefresh>)>,
+    token_refreshing: bool,
     browser: Option<Browser>,
     limit: Option<Limit>,
     history: Option<KeyHistory>,
@@ -283,7 +288,7 @@ impl Accounts {
                 };
             };
             let requested = Instant::now();
-            let mut state = c.state.lock().unwrap();
+            let mut state = SessionState::acquire(&c.state);
             ctx.check_current()?;
             if op == "refresh"
                 && let Some((completed, revision, answer)) = &state.refreshed
@@ -317,12 +322,46 @@ impl Accounts {
         }
     }
 }
-struct Flow<'a> {
+struct SessionState<'a> {
+    source: &'a Mutex<State>,
+    guard: Option<std::sync::MutexGuard<'a, State>>,
+}
+
+impl<'a> SessionState<'a> {
+    fn acquire(source: &'a Mutex<State>) -> Self {
+        Self {
+            source,
+            guard: Some(source.lock().unwrap()),
+        }
+    }
+
+    fn outbound<T>(&mut self, send: impl FnOnce() -> T) -> T {
+        drop(self.guard.take());
+        let result = send();
+        self.guard = Some(self.source.lock().unwrap());
+        result
+    }
+}
+
+impl std::ops::Deref for SessionState<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.guard.as_deref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for SessionState<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.guard.as_deref_mut().unwrap()
+    }
+}
+
+struct Flow<'a, 'lock> {
     h: &'a Host,
     c: &'a Client,
     ctx: &'a Context,
     detail: &'a mut Option<Value>,
-    state: &'a mut State,
+    state: &'a mut SessionState<'lock>,
     stored: Stored,
 }
 fn decode_session(mut raw: Value) -> AccountResult<Value> {
@@ -343,7 +382,7 @@ impl Client {
         Ok(stored)
     }
 }
-impl Flow<'_> {
+impl Flow<'_, '_> {
     fn save(&mut self, session: Value) -> AccountResult<Value> {
         self.state.refreshed = None;
         let mut secret = session.clone();
@@ -385,6 +424,14 @@ impl Flow<'_> {
             ""
         };
         let header = path.starts_with("hub/")
+            || matches!(
+                path,
+                "devices/restore"
+                    | "sync/mode"
+                    | "sync/writer-proof"
+                    | "signing-keys/challenge"
+                    | "signing-keys/bind"
+            )
             || path.starts_with("login/replace?")
             || path.starts_with("account/installations/release?")
             || matches!(
@@ -415,26 +462,79 @@ impl Flow<'_> {
         if encoded.as_ref().is_some_and(|v| v.len() > 32768) {
             return Err(PROTOCOL);
         }
+        let timeout =
+            Duration::from_secs(if path.starts_with("hub/") || path == "entitlement-key" {
+                3
+            } else {
+                30
+            });
+        let begin = Instant::now();
+        let trace = path.starts_with("hub/")
+            || matches!(
+                path,
+                "entitlements"
+                    | "devices"
+                    | "account"
+                    | "devices/restore"
+                    | "sync/mode"
+                    | "sync/writer-proof"
+            );
+        let transport = &self.c.transport;
+        let request = AccountRequest {
+            path: &format!("/api/reeflat/{path}"),
+            access,
+            installation: header.then_some(&self.c.vault.header),
+            body: encoded.as_deref(),
+            timeout,
+        };
+        let (response, received) = self.state.outbound(|| {
+            let answer = transport.send(request);
+            let received = Instant::now();
+            if trace {
+                hub_timing(path, "http", begin, Duration::ZERO);
+            }
+            (answer, received)
+        });
+        if trace {
+            hub_timing(path, "relock", received, Duration::ZERO);
+        }
         let AccountResponse {
             status: code,
             bytes,
             retry_after,
-        } = self
-            .c
-            .transport
-            .send(AccountRequest {
-                path: &format!("/api/reeflat/{path}"),
-                access,
-                installation: header.then_some(&self.c.vault.header),
-                body: encoded.as_deref(),
-                timeout: Duration::from_secs(if path == "entitlement-key" { 3 } else { 30 }),
-            })
-            .map_err(|_| if write { UNCERTAIN } else { OFFLINE })?;
+        } = response.map_err(|_| if write { UNCERTAIN } else { OFFLINE })?;
+        if begin.elapsed() > timeout {
+            return Err(if write { UNCERTAIN } else { OFFLINE });
+        }
+        if !(code == 401 && path.starts_with("hub/"))
+            && self.c.session()?.revision != self.stored.revision
+        {
+            return Err(if write { UNCERTAIN } else { STALE });
+        }
         if self.ctx.check_current().is_err() || self.h.closed.load(Ordering::Acquire) {
             return Err(if write { UNCERTAIN } else { fault(DENIED) });
         }
         if path == "login/claim" && matches!(code, 404 | 405) {
             return Ok(json!({"claimed":true}));
+        }
+        if path == "devices/restore" {
+            if code != 200 {
+                return Err(Failure::Account(match code {
+                    400 => "device_restore_invalid",
+                    401 => "device_restore_login",
+                    403 => "entitlement_required",
+                    404 => "device_restore_unsupported",
+                    409 => "device_restore_denied",
+                    429 => "device_restore_busy",
+                    _ => "device_restore_unavailable",
+                }));
+            }
+            if bytes.len() > 32768
+                || wire::decode_value(&bytes).ok() != Some(json!({"restored":true}))
+            {
+                return Err(Failure::Account("device_restore_unavailable"));
+            }
+            hub_timing(path, "restored-200", begin, Duration::ZERO);
         }
         if bytes.is_empty() || bytes.len() > 1 << 20 {
             return Err(failed);
@@ -443,6 +543,13 @@ impl Flow<'_> {
         if !(200..300).contains(&code) {
             let v = response.unwrap_or(Value::Null);
             let error = string(&v, "error");
+            if path == "signing-keys/challenge" && code == 400 && error == "invalid_argument" {
+                return Err(Failure::Account("key_challenge_rejected"));
+            }
+            if path == "devices" && code == 409 && error == "conflict" {
+                hub_timing("devices", "binding-conflict-409", begin, Duration::ZERO);
+                return Err(Failure::Account("device_binding_conflict"));
+            }
             if code == 409 && error == "device_limit_reached" {
                 self.state.limit = Some(
                     limit(&v, &self.stored.revision, path == "login/claim")
@@ -510,9 +617,15 @@ impl Flow<'_> {
 }
 impl Host {
     pub(super) fn sync_credentials(&self, ctx: &Context, discover: bool) -> Result<Value> {
+        self.sync_proof(ctx, discover, false)
+    }
+    pub(super) fn sync_proof(&self, ctx: &Context, discover: bool, renew: bool) -> Result<Value> {
         let access = self.sync_access().map_err(|_| DENIED)?;
+        if discover && !renew {
+            return self.hub_devices(ctx, &access);
+        }
         let c = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
-        let mut state = c.state.lock().unwrap();
+        let mut state = SessionState::acquire(&c.state);
         let stored = c.session().map_err(|_| DENIED)?;
         require(
             access.current() && stored.value["account"]["accountId"] == access.account_id,
@@ -526,10 +639,10 @@ impl Host {
             state: &mut state,
             stored,
         };
-        if !discover {
-            return flow.issue().map_err(directory::failure);
+        if renew {
+            return flow.renew_bound_proof().map_err(directory::failure);
         }
-        flow.directory(&access)
+        flow.issue().map_err(directory::failure)
     }
 }
 pub(super) const JOURNAL: &str = "files/.platform/transfers/space-join.pending";
@@ -561,7 +674,7 @@ impl Host {
             stored.value["account"]["accountId"] == binding["accountId"] && entitled(&stored.value),
             DENIED,
         )?;
-        let mut state = c.state.lock().unwrap();
+        let mut state = SessionState::acquire(&c.state);
         let mut flow = Flow {
             h: self,
             c,
@@ -663,37 +776,77 @@ pub(super) fn resume_join(root: &Arc<Root>, options: &Options) -> Result<()> {
  }
     }
 
-    publish_join(&mut s, base, g)?;
+    PendingGeneration::prepare(&s.path, &stage, &g)?.publish(&mut s, || Ok(()))?;
     drop(s);
     root.prepare_sync_identity()?;
     fs::remove_file(journal)?;
     Ok(())
 }
-fn publish_join(s: &mut Stores, base: &Path, g: Generation) -> Result<()> {
-    s.check()?;
-    let _device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
-    let dir = g.directory(&s.path);
-    require(!present(&dir)?, CONFLICT)?;
-    fs::rename(g.directory(base), &dir)?;
-    let folder = Pin::new(&dir)?;
-    let identities = ROLES
-        .map(|role| file_id(&dir.join(format!("{role}.sqlite"))))
-        .into_iter()
-        .collect::<Result<_>>()?;
-    let db = database::connections(&dir, false)?;
-    for (i, c) in db.iter().enumerate() {
-        database::verify(c, i, &g)?
+struct PendingGeneration {
+    generation: Generation,
+    device: Box<dyn Send>,
+    db: [Connection; 4],
+    folder: Pin,
+    identities: Vec<Identity>,
+    fence: Vec<(u64, i64)>,
+    inactive: Staging,
+}
+impl PendingGeneration {
+    fn prepare(parent: &Path, stage: &Staging, g: &Generation) -> Result<Self> {
+        let device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
+        let inactive = stage.place_generation(parent, g)?;
+        let dir = &inactive.path;
+        let folder = Pin::new(dir)?;
+        let identities = ROLES
+            .map(|role| file_id(&dir.join(format!("{role}.sqlite"))))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let db = database::connections(dir, false)?;
+        let fence = sync::fence(&db)?;
+        for (index, connection) in db.iter().enumerate() {
+            database::verify(connection, index, g)?;
+        }
+        folder.sync()?;
+        Pin::new(dir.parent().ok_or(UNSAFE)?)?.sync()?;
+        Ok(Self {
+            generation: g.clone(),
+            device,
+            db,
+            folder,
+            identities,
+            fence,
+            inactive,
+        })
     }
-    folder.sync()?;
-    Pin::new(dir.parent().ok_or(UNSAFE)?)?.sync()?;
-    replace(&s.path.join("reeflat.json"), &g.sealed(s.secrets.as_ref())?)?;
-    s.db = db;
-    s.g = g;
-    s._device = _device;
-    s.folder = folder;
-    s.identities = identities;
-    s.changed();
-    s.check()
+    fn publish(mut self, s: &mut Stores, current: impl FnOnce() -> Result<()>) -> Result<()> {
+        s.check()?;
+        let dir = self.generation.directory(&s.path);
+        require(dir == self.inactive.path, CONFLICT)?;
+        replace_checked(
+            &s.path.join("reeflat.json"),
+            &self.generation.sealed(s.secrets.as_ref())?,
+            || {
+                self.folder.verify()?;
+                for (role, identity) in ROLES.iter().zip(&self.identities) {
+                    require(
+                        file_id(&dir.join(format!("{role}.sqlite")))? == *identity,
+                        CHANGED,
+                    )?;
+                }
+                require(sync::fence(&self.db)? == self.fence, CONFLICT)?;
+                current()?;
+                self.inactive.keep = true;
+                Ok(())
+            },
+        )?;
+        s.db = self.db;
+        s.g = self.generation;
+        s._device = self.device;
+        s.folder = self.folder;
+        s.identities = self.identities;
+        s.changed();
+        s.check()
+    }
 }
 impl Accounts {
     pub(super) fn signing_history(&self) -> Result<KeyHistory> {

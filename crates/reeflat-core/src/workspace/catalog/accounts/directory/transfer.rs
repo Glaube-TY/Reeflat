@@ -1,5 +1,6 @@
 use super::*;
 use sync::Change;
+mod manifest;
 type Batches = Vec<(String, Vec<Change>)>;
 const COLLISION: Error = Error("merge_identity_conflict");
 
@@ -59,7 +60,10 @@ mod tests {
         repeated[0].1[0].fields.get_mut("name").unwrap().value = json!("Unexpected");
         assert_eq!(check_import(&target.root, &repeated), Err(COLLISION));
         assert_eq!(counts()?["workspaces"], 4);
-        check_import(&target.root, &batches()?)
+        check_import(&target.root, &batches()?)?;
+        merge_pages(&source, &target.space, &target.root, &binding, || {
+            panic!("duplicate page")
+        })
     }
     #[test]
     fn mismatched_channel_is_dropped_and_detach_preserves_local_space() -> Result<()> {
@@ -90,6 +94,49 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn candidate_rechecks_identity_and_approval_before_rename() -> Result<()> {
+        let (dir, _proof, _root) = create()?;
+        let original = dir.path().join("source");
+        let candidate = dir.path().join("destination");
+        write_new(&original, b"same")?;
+        let checked =
+            PreparedFile::inspect(original.clone(), candidate.clone(), &digest(b"same"), false)?;
+        replace(&original, b"swap")?;
+        assert_eq!(checked.install(), Err(CHANGED));
+        assert!(!present(&candidate)?);
+        assert_eq!(
+            replace_checked(&original, b"join", || Err(DENIED)),
+            Err(DENIED)
+        );
+        assert_eq!(read(&original, 16)?, b"swap");
+        Ok(())
+    }
+    #[test]
+    fn candidate_rechecks_lease_after_preparing_databases() -> Result<()> {
+        let (dir, proof, root) = create()?;
+        let old = root.generation();
+        let stage = Staging::new(dir.path())?;
+        let candidate = Root::open(&stage.path, Intent::Blank, proof)?;
+        let next = candidate.generation();
+        drop(candidate);
+        let parent = root.inner.lock().unwrap().path.clone();
+        let prepared = PreparedJoin::inspect(&parent, &stage, &next)?;
+        let path = next.directory(&parent);
+        assert!(present(&path)?);
+        assert_eq!(root.generation(), old);
+        let confirmations = std::cell::Cell::new(0);
+        let mut stores = root.inner.lock().unwrap();
+        let result = prepared.publish(&mut stores, || {
+            confirmations.set(confirmations.get() + 1);
+            require(confirmations.get() == 1, DENIED)
+        });
+        assert_eq!(result, Err(DENIED));
+        assert_eq!(confirmations.get(), 2);
+        assert!(!present(&path)?);
+        assert_eq!(stores.g, old);
+        stores.check()
+    }
+    #[test]
     fn incomplete_or_corrupt_snapshot_cannot_activate() -> Result<()> {
         let (dir, _proof, root) = create()?;
         let host = super::super::super::tests::migration_endpoint(
@@ -99,21 +146,16 @@ mod tests {
         )?;
         workspace(&host, "Retained")?;
         let before = host.root.generation();
-        let mut batches = host.import_batches(&host.space)?;
-        let hash = digest("blue");
-        batches[0].1[0].blobs.push(sync::Blob {
-            sha256: hash.clone(),
-            bytes: sync::Sequence(4),
-        });
+        let staging = Staging::new(dir.path())?;
+        let (manifest, mut source) = manifest::build(&host.root, &host.space, &staging.path)?;
         let mut snapshot = Snapshot {
             space: id()?,
             device: id()?,
             token: String::new(),
             previous: Value::Null,
-            stamp: 0,
+            stamp: digest("initial"),
             summary: Value::Null,
-            batches,
-            objects: BTreeMap::new(),
+            manifest,
         };
         let key = SyncKey::derive("truncated-upload", None)?;
         let account = host.sync_access().unwrap().account_id;
@@ -122,17 +164,41 @@ mod tests {
         host.store_key(&key, &account, "")?;
         host.save(BINDING, None, &binding)?;
         let scope = scope(&account, &host.vault()?.installation, &epoch)?;
-        let packet = |snapshot: &Snapshot| key.seal(&scope, &serde_json::to_vec(snapshot)?);
         let state = host.root.read_workbench()?;
-        assert_eq!(host.receive_space(&packet(&snapshot)?).err(), Some(MISSING));
-        snapshot.objects.insert(hash.clone(), B64.encode("teal"));
+        let total = snapshot.manifest.bytes.0 as u64;
+        let bytes = sync::read_part(&mut source, total, 0)?;
+        let receipt = snapshot.receipt(&scope)?;
+        snapshot.token = "renewed".to_string();
+        assert_eq!(receipt, snapshot.receipt(&scope)?);
+        snapshot.stamp = digest("changed");
+        assert_ne!(receipt, snapshot.receipt(&scope)?);
+        snapshot.stamp = digest("initial");
+        let mut confirmed = 0;
+        let mut writes = 0;
+        upload_windows(&mut source, total, |offset, contents| {
+            if let Some(position) = offset {
+                assert_eq!(position, confirmed);
+                writes += 1;
+                confirmed += contents.len() as u64;
+                return Err(Error("peer_unreachable"));
+            }
+            encode(&sync::Sequence(confirmed as i64))
+        })?;
+        assert_eq!((confirmed, writes), (total, 1));
         assert_eq!(
-            host.receive_space(&packet(&snapshot)?).err(),
-            Some(CONFLICT)
+            upload_windows(&mut source, total, |_, _| Err(DENIED)),
+            Err(DENIED)
         );
-        snapshot.objects.insert(hash, B64.encode("blue"));
-        snapshot.verify()?;
-        let mut truncated = packet(&snapshot)?;
+        let mut truncated =
+            snapshot.packet(&key, &scope, Some(&snapshot.manifest), Some(0), &bytes)?;
+        assert!(host.receive_space(&truncated).is_err());
+        assert!(
+            host.receive_space(&snapshot.packet(&key, &scope, None, None, &[])?)
+                .is_err()
+        );
+        let blank = File::create_new(staging.path.join("empty"))?;
+        drop(blank);
+        assert!(manifest::contents(open_file(&staging.path.join("empty"))?, |_| Ok(())).is_err());
         truncated.pop();
         assert!(host.receive_space(&truncated).is_err());
         assert_eq!(host.root.generation().space_id, before.space_id);
@@ -156,30 +222,95 @@ fn version(change: &Change) -> Option<i64> {
         .then(|| change.fields.get("revision")?.value.as_i64())
         .flatten()
 }
-pub(super) fn check_import(root: &Root, batches: &Batches) -> Result<()> {
-    require(!batches.is_empty(), INVALID)?;
-    let mut matched = BTreeSet::new();
-    let mut pending = BTreeSet::new();
-    for (_, changes) in batches {
+#[derive(Default)]
+struct ImportCheck {
+    current_file: Option<(String, bool)>,
+}
+
+impl ImportCheck {
+    fn visit(&mut self, root: &Root, changes: &[Change]) -> Result<()> {
         require(!changes.is_empty(), INVALID)?;
-        for change in changes {
-            let current = root.entity(&change.domain, &change.kind, &change.entity_id)?;
+        for (change, current) in changes.iter().zip(root.import_heads(changes)?) {
             if current["revision"] == "0" {
                 continue;
             }
             if let Some(revision) = version(change) {
-                pending.insert(&change.entity_id);
+                if self
+                    .current_file
+                    .as_ref()
+                    .is_some_and(|(file, _)| file != &change.entity_id)
+                {
+                    self.finish()?;
+                    self.current_file = None;
+                }
+                let (_, matched) = self
+                    .current_file
+                    .get_or_insert_with(|| (change.entity_id.clone(), false));
                 if current["fields"]["revision"]["value"] == revision
                     && same_content(change, &current)
                 {
-                    matched.insert(&change.entity_id);
+                    *matched = true;
                 }
             } else {
                 require(same_content(change, &current), COLLISION)?
             }
         }
+        Ok(())
     }
-    require(pending == matched, COLLISION)
+    fn finish(&self) -> Result<()> {
+        require(
+            self.current_file
+                .as_ref()
+                .is_none_or(|(_, matched)| *matched),
+            COLLISION,
+        )
+    }
+}
+
+#[cfg(test)]
+fn check_import(root: &Root, batches: &Batches) -> Result<()> {
+    require(!batches.is_empty(), INVALID)?;
+    let mut check = ImportCheck::default();
+    for (_, changes) in batches {
+        check.visit(root, changes)?;
+    }
+    check.finish()
+}
+
+pub(super) fn merge_pages(
+    source: &Host,
+    space: &str,
+    root: &Root,
+    binding: &Value,
+    mut flush: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if source.setting(BINDING)?.is_none() {
+        source.root.preflight_workbench_baseline()?;
+    }
+    let (path, generation) = {
+        let stores = source.root.inner.lock().unwrap();
+        stores.check()?;
+        (stores.path.clone(), stores.g.clone())
+    };
+    let reader = database::read_state(&path, &generation)?;
+    let snapshot = reader.unchecked_transaction()?;
+    database::verify_generation(&snapshot, 1, &generation)?;
+    let mut check = ImportCheck::default();
+    let mut any = false;
+    Stores::visit_migration(&snapshot, &path, &generation, space, |_, changes| {
+        any = true;
+        check.visit(root, &changes)
+    })?;
+    require(any, INVALID)?;
+    check.finish()?;
+    Stores::visit_migration(&snapshot, &path, &generation, space, |request, changes| {
+        for blob in changes.iter().flat_map(|change| &change.blobs) {
+            root.store_sync_object(blob, source.root.sync_object(blob)?)?;
+        }
+        apply_import(root, binding, vec![(request, changes)], &mut flush)
+    })?;
+    snapshot.commit()?;
+    require(source.root.generation() == generation, CONFLICT)
 }
 pub(super) fn apply_import(
     root: &Root,
@@ -191,8 +322,8 @@ pub(super) fn apply_import(
     let member = string(binding, "memberGeneration");
     for (request, changes) in batches {
         let mut missing = Vec::new();
-        for mut change in changes {
-            let previous = root.entity(&change.domain, &change.kind, &change.entity_id)?;
+        let heads = root.import_heads(&changes)?;
+        for (mut change, previous) in changes.into_iter().zip(heads) {
             if previous["revision"] != "0" {
                 if same_content(&change, &previous) {
                     continue;
@@ -229,41 +360,89 @@ struct Snapshot {
     device: String,
     token: String,
     previous: Value,
-    stamp: u64,
+    stamp: String,
     summary: Value,
-    batches: Batches,
-    objects: BTreeMap<String, String>,
+    manifest: sync::Blob,
 }
+type Message = (Snapshot, Option<sync::Blob>, Option<sync::Sequence>);
 impl Snapshot {
-    fn verify(&self) -> Result<()> {
+    fn receipt(&self, session: &[u8]) -> Result<String> {
+        Ok(digest(encode(&(
+            session,
+            &self.space,
+            &self.device,
+            &self.previous,
+            &self.stamp,
+            &self.manifest,
+        ))?))
+    }
+    fn packet(
+        &self,
+        key: &SyncKey,
+        scope: &[u8],
+        object: Option<&sync::Blob>,
+        offset: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        let header = serde_json::to_vec(&(self, object, offset.map(|o| sync::Sequence(o as i64))))?;
         require(
-            is_id(&self.space) && is_id(&self.device) && !self.batches.is_empty(),
+            header.len() <= 32768 && bytes.len() <= sync::WINDOW_BYTES,
             INVALID,
         )?;
-        let mut seen = BTreeSet::new();
-        for blob in self
-            .batches
-            .iter()
-            .flat_map(|(_, changes)| changes)
-            .flat_map(|change| &change.blobs)
-        {
-            let bytes = B64
-                .decode(self.objects.get(&blob.sha256).ok_or(MISSING)?)
-                .map_err(|_| INVALID)?;
+        let mut contents = Vec::with_capacity(4 + header.len() + bytes.len());
+        contents.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        contents.extend_from_slice(&header);
+        contents.extend_from_slice(bytes);
+        key.seal_frames(sync::TRANSFER, scope, &contents)
+    }
+}
+fn upload_windows(
+    file: &mut File,
+    total: u64,
+    mut exchange: impl FnMut(Option<u64>, &[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut offset = None;
+    let mut confirmed = 0;
+    let mut failures = 0;
+    loop {
+        let bytes = match offset {
+            Some(position) => sync::read_part(file, total, position)?,
+            None => Vec::new(),
+        };
+        let response = match exchange(offset, &bytes) {
+            Err(Error("peer_unreachable")) if failures < 4 => {
+                offset = None;
+                std::thread::sleep(Duration::from_millis(200 << failures));
+                failures += 1;
+                continue;
+            }
+            result => result?,
+        };
+        let next = serde_json::from_slice::<sync::Sequence>(&response)?.0 as u64;
+        sync::part_size(total, next)?;
+        require(next >= confirmed, CONFLICT)?;
+        if let Some(position) = offset {
             require(
-                bytes.len() as i64 == blob.bytes.0 && digest(bytes) == blob.sha256,
+                next == position.checked_add(bytes.len() as u64).ok_or(INVALID)?,
                 CONFLICT,
             )?;
-            seen.insert(&blob.sha256);
         }
-        require(seen.len() == self.objects.len(), INVALID)
+        if next == total {
+            return Ok(());
+        }
+        if next > confirmed {
+            failures = 0;
+        }
+        confirmed = next;
+        offset = Some(next);
     }
 }
 fn scope(account: &str, installation: &str, epoch: &str) -> Result<Vec<u8>> {
     encode(&("space-transfer", account, installation, epoch))
 }
 impl Host {
-    pub(super) fn import_batches(&self, space: &str) -> Result<Batches> {
+    #[cfg(test)]
+    fn import_batches(&self, space: &str) -> Result<Batches> {
         if self.setting(BINDING)?.is_none() {
             self.root.preflight_workbench_baseline()?;
         }
@@ -357,54 +536,83 @@ impl Host {
         let account = string(route, "accountId");
         let recipient = string(route, "deviceId");
         let proof = self.sync_credentials(ctx, false)?;
-        let batches = self.import_batches(&self.space)?;
-        let mut objects = BTreeMap::new();
-        for blob in batches
-            .iter()
-            .flat_map(|(_, changes)| changes)
-            .flat_map(|change| &change.blobs)
-        {
-            if objects.contains_key(&blob.sha256) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut self.root.sync_object(blob)?, &mut bytes)?;
-            objects.insert(blob.sha256.clone(), B64.encode(bytes));
+        let mut issued = Instant::now();
+        if self.setting(BINDING)?.is_none() {
+            self.root.preflight_workbench_baseline()?;
         }
+        let base = self.root.inner.lock().unwrap().path.clone();
+        let stage = Staging::new(&base.join("files/.platform/transfers"))?;
+        let (manifest, mut source) = manifest::build(&self.root, &self.space, &stage.path)?;
         let stores = self.root.inner.lock().unwrap();
         require(stores.db[1].total_changes() == stamp, CONFLICT)?;
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             space: self.space.clone(),
             device: self.device.clone(),
             token: string(&proof, "token").into(),
             previous: route["generation"].clone(),
-            stamp: route["stamp"].as_u64().ok_or(BAD)?,
+            stamp: string(route, "stamp").to_owned(),
             summary: space_summary(&stores)?,
-            batches,
-            objects,
+            manifest: manifest.clone(),
         };
         drop(stores);
-        snapshot.verify()?;
-        let packet = key.seal(
-            &scope(account, recipient, string(route, "epoch"))?,
-            &serde_json::to_vec(&snapshot)?,
-        )?;
+        let session = scope(account, recipient, string(route, "epoch"))?;
+        let receipt = snapshot.receipt(&session)?;
         let client = sync::HubClient {
             address: string(route, "address").into(),
             remote_address: string(route, "remoteAddress").into(),
             server_key: string(route, "serverKey").into(),
             channel: None,
         };
-        ctx.check_current().map_err(|_| DENIED)?;
-        let reply = client.transfer(&packet)?;
-        let epoch =
-            String::from_utf8(key.open(digest(&packet).as_bytes(), &reply)?).map_err(|_| BAD)?;
-        require(is_id(&epoch), BAD)?;
-        for _ in 0..60 {
-            std::thread::sleep(Duration::from_millis(500));
+        let mut transmit = client.transfer();
+        let mut exchange =
+            |object: Option<&sync::Blob>, offset: Option<u64>, bytes: &[u8]| -> Result<Vec<u8>> {
+                ctx.check_current().map_err(|_| DENIED)?;
+                require(
+                    self.sync_access().map_err(failure)?.account_id == account,
+                    DENIED,
+                )?;
+                let renewed = issued.elapsed() >= Duration::from_secs(60) || object.is_none();
+                if renewed {
+                    snapshot.token =
+                        string(&self.sync_proof(ctx, false, true)?, "token").to_owned();
+                    issued = Instant::now();
+                }
+                let packet = snapshot.packet(key, &session, object, offset, bytes)?;
+                let response = transmit(&packet, renewed)?;
+                key.open_frames(sync::CONFIRMATION, digest(&packet).as_bytes(), &response)
+            };
+        let mut upload = |blob: &sync::Blob, file: &mut File| {
+            upload_windows(file, blob.bytes.0 as u64, |offset, bytes| {
+                exchange(Some(blob), offset, bytes)
+            })
+        };
+        upload(&manifest, &mut source)?;
+        manifest::contents(open_file(&stage.path.join("manifest"))?, |blob| {
+            upload(blob, &mut self.root.sync_object(blob)?)
+        })?;
+        require(
+            self.root.inner.lock().unwrap().db[1].total_changes() == stamp,
+            CONFLICT,
+        )?;
+        let epoch = match exchange(None, None, &[]) {
+            Ok(bytes) => {
+                let value = String::from_utf8(bytes).map_err(|_| BAD)?;
+                require(is_id(&value), BAD)?;
+                Some(value)
+            }
+            Err(Error("peer_unreachable")) => None,
+            Err(error) => return Err(error),
+        };
+        let polls = if epoch.is_some() { 60 } else { 120 };
+        for attempt in 0..polls {
+            std::thread::sleep(Duration::from_millis(if attempt < 10 { 500 } else { 2000 }));
             ctx.check_current().map_err(|_| DENIED)?;
             if let Ok((next, _)) = self.preview_hub(ctx, "", Some(SyncKey::import(&key.export())?))
-                && next["epoch"] == epoch
+                && next["transferReceipt"] == receipt
+                && epoch
+                    .as_ref()
+                    .is_none_or(|expected| next["epoch"] == *expected)
+                && next["epoch"] != route["epoch"]
                 && next["spaceId"] == self.space
                 && next["deviceId"] == recipient
             {
@@ -415,7 +623,6 @@ impl Host {
     }
     pub fn receive_space(&self, packet: &[u8]) -> Result<sync::Response> {
         require(self.options.backend == "docker", DENIED)?;
-        let _guard = self.publishing.lock().unwrap();
         let ctx = &Context::default();
         let access = self.sync_access().map_err(failure)?;
         let account = &access.account_id;
@@ -427,16 +634,32 @@ impl Host {
         )?;
         let secret = self.local_secret(account)?;
         let key = SyncKey::import(string(&secret, "key"))?;
-        let clear = key.open(
-            &scope(
-                account,
-                &self.vault()?.installation,
-                string(&binding, "epoch"),
-            )?,
-            packet,
+        let session = scope(
+            account,
+            &self.vault()?.installation,
+            string(&binding, "epoch"),
         )?;
-        let snapshot: Snapshot = serde_json::from_slice(&clear)?;
-        snapshot.verify()?;
+        let clear = key.open_frames(sync::TRANSFER, &session, packet)?;
+        let length = u32::from_be_bytes(
+            clear
+                .get(..4)
+                .ok_or(INVALID)?
+                .try_into()
+                .map_err(|_| INVALID)?,
+        ) as usize;
+        require(length <= 32768 && 4 + length <= clear.len(), INVALID)?;
+        let (snapshot, object, offset): Message = serde_json::from_slice(&clear[4..4 + length])?;
+        let bytes = &clear[4 + length..];
+        require(
+            is_id(&snapshot.device)
+                && is_id(&snapshot.space)
+                && valid_digest(&snapshot.stamp)
+                && valid_digest(&snapshot.manifest.sha256)
+                && snapshot.manifest.bytes.0 > 0
+                && bytes.len() <= sync::WINDOW_BYTES
+                && (offset.is_some() || bytes.is_empty()),
+            INVALID,
+        )?;
         let waiting = binding["role"] == "receiver";
         require(
             snapshot.space != self.space
@@ -467,13 +690,33 @@ impl Host {
             snapshot.space,
             snapshot.previous.as_str().unwrap_or("new")
         ))?;
-        confirm()?;
+        let admission = digest(encode(&(
+            account,
+            &snapshot.device,
+            &snapshot.space,
+            &snapshot.previous,
+            &snapshot.token,
+            &binding,
+        ))?);
+        if object.is_none()
+            || !self
+                .transfer_grant
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(key, issued)| {
+                    key == &admission && issued.elapsed() < Duration::from_secs(1)
+                })
+        {
+            confirm()?;
+            *self.transfer_grant.lock().unwrap() = Some((admission, Instant::now()));
+        }
         let unchanged = |stores: &Stores| -> Result<()> {
             stores.check()?;
             let counts = stores.sync_counts(string(&binding, "epoch"))?;
             require(
                 stores.g.device_id == self.device
-                    && stores.db[1].total_changes() == snapshot.stamp
+                    && transfer_stamp(stores)? == snapshot.stamp
                     && stores.sync_binding()? == binding
                     && counts["unknown"] == 0
                     && counts["drafts"] == 0,
@@ -487,14 +730,60 @@ impl Host {
             }
             Ok(())
         };
-        let (parent, secrets) = {
+        let (parent, secrets, target) = {
             let stores = self.root.inner.lock().unwrap();
             unchanged(&stores)?;
-            (stores.path.clone(), stores.secrets.clone())
+            (
+                stores.path.clone(),
+                stores.secrets.clone(),
+                stores.g.generation.clone(),
+            )
         };
+        let scope = digest(encode(&(
+            account,
+            &self.device,
+            &binding["epoch"],
+            &snapshot.device,
+            &snapshot.space,
+            &snapshot.previous,
+            target,
+        ))?);
+        let folder = parent
+            .join("files/.platform/transfers")
+            .join(format!("{scope}.migration"));
+        if let Some(blob) = object {
+            let next = self.root.receive_scoped_part(
+                &scope,
+                &blob,
+                offset.map(|o| (o.0 as u64, bytes)),
+                Some(&folder),
+            )?;
+            require(access.current(), DENIED)?;
+            return Ok(sync::Response {
+                status: 200,
+                media: "application/octet-stream",
+                body: key.seal_frames(
+                    sync::CONFIRMATION,
+                    digest(packet).as_bytes(),
+                    &encode(&sync::Sequence(next as i64))?,
+                )?,
+                stream: None,
+            });
+        }
+        require(bytes.is_empty() && offset.is_none(), INVALID)?;
+        manifest::contents(
+            sync::verified_object(&folder, &snapshot.manifest)?,
+            |blob| sync::verified_object(&folder, blob).map(drop),
+        )?;
         let client = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
         let credentials = client.session().map_err(failure)?;
         let stage = Staging::new(parent.parent().ok_or(UNSAFE)?)?;
+        let mut rollback = manifest::Rollback {
+            folder: &folder,
+            candidate: &stage.path,
+            manifest: &snapshot.manifest,
+            committed: false,
+        };
         let generation;
         let epoch;
         {
@@ -515,7 +804,7 @@ impl Host {
             )?;
             let c = host.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
             {
-                let mut state = c.state.lock().unwrap();
+                let mut state = SessionState::acquire(&c.state);
                 let mut flow = Flow {
                     h: &host,
                     c,
@@ -538,27 +827,17 @@ impl Host {
             epoch = host.prepare_hosted_candidate()?;
             let original = host.setting(BINDING)?.ok_or(DENIED)?;
             let mut candidate = original.clone();
+            candidate["transferReceipt"] = json!(snapshot.receipt(&session)?);
             if !waiting {
                 candidate["replaces"] = snapshot.previous;
-                host.save(BINDING, Some(&original), &candidate)?;
             }
+            host.save(BINDING, Some(&original), &candidate)?;
             let (member, _) = host
                 .authority()?
                 .ok_or(DENIED)?
                 .local_publication(timestamp_ms())?;
             candidate["memberGeneration"] = json!(member);
-            for blob in snapshot
-                .batches
-                .iter()
-                .flat_map(|(_, changes)| changes)
-                .flat_map(|change| &change.blobs)
-            {
-                let bytes = B64
-                    .decode(snapshot.objects.get(&blob.sha256).ok_or(MISSING)?)
-                    .map_err(|_| INVALID)?;
-                root.store_sync_object(blob, bytes.as_slice())?;
-            }
-            apply_import(&root, &candidate, snapshot.batches, || {
+            manifest::install(&root, &folder, &snapshot.manifest, &candidate, || {
                 host.flush_hosted(&candidate)
             })?;
             {
@@ -571,11 +850,17 @@ impl Host {
                         .all(|field| actual[*field] == snapshot.summary[*field]),
                     CONFLICT,
                 )?;
-                recovery::references(&stores.path, &stores.db[1])?;
             }
             host.close();
         }
-        let body = key.seal(digest(packet).as_bytes(), epoch.as_bytes())?;
+        let body = key.seal_frames(
+            sync::CONFIRMATION,
+            digest(packet).as_bytes(),
+            epoch.as_bytes(),
+        )?;
+        let prepared = PreparedJoin::inspect(&parent, &stage, &generation)?;
+        let approved = confirm()?;
+        let _guard = self.publishing.lock().unwrap();
         let _account = client.state.lock().unwrap();
         require(
             access.current() && client.session().map_err(failure)?.revision == credentials.revision,
@@ -583,10 +868,20 @@ impl Host {
         )?;
         let mut stores = self.root.inner.lock().unwrap();
         unchanged(&stores)?;
-        confirm()?;
-        commit_candidate(&mut stores, &stage, generation)?;
+        prepared.publish(&mut stores, || {
+            require(access.current(), DENIED)?;
+            require(
+                approved.elapsed() < Duration::from_millis(100),
+                Error("sync_switch_pending"),
+            )
+        })?;
+        rollback.committed = true;
         drop(stores);
         self.channel.lock().unwrap().take();
+        self.transfer_grant.lock().unwrap().take();
+        if let Ok(archived) = Staging::new(folder.parent().ok_or(UNSAFE)?) {
+            let _ = fs::rename(&folder, archived.path.join("completed"));
+        }
         Ok(sync::Response {
             status: 200,
             media: "application/octet-stream",

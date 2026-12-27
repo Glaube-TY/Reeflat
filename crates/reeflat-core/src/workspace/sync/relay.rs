@@ -81,7 +81,7 @@ impl SyncKey {
             bytes[..].try_into().map_err(|_| UNLOCK)?,
         )))
     }
-    fn purpose(&self, scope: &[u8]) -> Result<LessSafeKey> {
+    pub(super) fn purpose(&self, scope: &[u8]) -> Result<LessSafeKey> {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &self.0[..16]).extract(&self.0[16..]);
         let mut key = zeroize::Zeroizing::new([0; 32]);
         prk.expand(&[b"reeflat-sync-v1", scope], hkdf::HKDF_SHA256)

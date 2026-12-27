@@ -13,10 +13,15 @@ pub(super) struct SendTask {
     attempted: bool,
 }
 impl SendTask {
-    fn read(db: &Connection, epoch: &str) -> Result<Vec<Self>> {
-        let mut rows=db.prepare("SELECT local_order,request_id,body_sha256,status='sent' FROM sync_outbox WHERE epoch=? AND status IN ('queued','sent') ORDER BY local_order LIMIT 128")?;
+    pub(super) fn read(
+        db: &Connection,
+        epoch: &str,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<Self>> {
+        let mut rows=db.prepare("SELECT local_order,request_id,body_sha256,status='sent' FROM sync_outbox WHERE epoch=? AND local_order>? AND local_order<=? AND status IN ('queued','sent') ORDER BY local_order LIMIT 256")?;
         Ok(rows
-            .query_map([epoch], Self::from_row)?
+            .query_map(params![epoch, after, through], Self::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
@@ -111,7 +116,7 @@ impl Consumer {
     }
     fn refresh_tasks(&mut self, tasks: Vec<SendTask>) -> Result<Vec<SendTask>> {
         let current = {
-            let mut rows=self.db.prepare("SELECT local_order,request_id,body_sha256,attempted FROM send_tasks WHERE epoch=? ORDER BY local_order LIMIT 128")?;
+            let mut rows=self.db.prepare("SELECT local_order,request_id,body_sha256,attempted FROM send_tasks WHERE epoch=? ORDER BY local_order LIMIT 256")?;
             rows.query_map([&self.epoch], SendTask::from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -133,7 +138,7 @@ impl Consumer {
             )?;
         }
         tx.commit()?;
-        let mut rows=self.db.prepare("SELECT local_order,request_id,body_sha256,attempted FROM send_tasks WHERE epoch=? ORDER BY local_order LIMIT 128")?;
+        let mut rows=self.db.prepare("SELECT local_order,request_id,body_sha256,attempted FROM send_tasks WHERE epoch=? ORDER BY local_order LIMIT 256")?;
         Ok(rows
             .query_map([&self.epoch], SendTask::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -245,7 +250,7 @@ impl Stores {
         }
         let boundary = self.saved_history_boundary(epoch)?.unwrap_or(0);
         Ok(self.db[1].query_row(
-            "SELECT count(*) FROM local_commits c WHERE c.device_id=?1 AND c.finished=1 AND c.commit_seq>?2 AND NOT EXISTS(SELECT 1 FROM hub_sync_checkpoint b WHERE b.checkpoint_seq=0 AND b.domain=?3 AND b.type='prepared-commit' AND b.entity_id=c.request_id) AND EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq=c.commit_seq AND ((e.entity_kind IN ('record-values','workbench-values') AND NOT EXISTS(SELECT 1 FROM sync_outbox o WHERE o.epoch=?4 AND o.request_id=c.request_id)) OR (e.entity_kind='managed-file-version' AND NOT EXISTS(SELECT 1 FROM sync_outbox o WHERE o.epoch=?4 AND o.request_id=json_extract(e.result_json,'$.request_id')))))",
+            "SELECT count(*) FROM local_commits c NOT INDEXED WHERE c.device_id=?1 AND c.finished=1 AND c.commit_seq>?2 AND NOT EXISTS(SELECT 1 FROM hub_sync_checkpoint b WHERE b.checkpoint_seq=0 AND b.domain=?3 AND b.type='prepared-commit' AND b.entity_id=c.request_id) AND EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq=c.commit_seq AND ((e.entity_kind IN ('record-values','workbench-values') AND NOT EXISTS(SELECT 1 FROM sync_outbox o WHERE o.epoch=?4 AND o.request_id=c.request_id)) OR (e.entity_kind='managed-file-version' AND NOT EXISTS(SELECT 1 FROM sync_outbox o WHERE o.epoch=?4 AND o.request_id=json_extract(e.result_json,'$.request_id')))))",
             params![self.g.device_id, boundary, self.dispatch_domain(epoch), epoch],
             |row| row.get(0),
         )?)
@@ -272,6 +277,7 @@ impl Stores {
 }
 
 struct Commit {
+    members: Vec<(i64, String)>,
     sequence: i64,
     request: String,
     owner: String,
@@ -280,14 +286,79 @@ struct Commit {
     files: Vec<(String, VersionMaterial)>,
 }
 impl Commit {
-    fn read(base: &Path, g: &Generation, epoch: &str, after: i64) -> Result<Option<Self>> {
-        let db = database::read_state(base, g)?;
+    fn imported(&self) -> Option<(&str, usize)> {
+        let [(key, file)] = self.files.as_slice() else {
+            return None;
+        };
+        if !self.records.is_empty() || !self.workbench.is_empty() || *key != self.request {
+            return None;
+        }
+        file.imported()
+    }
+
+    fn page(
+        db: &Connection,
+        g: &Generation,
+        epoch: &str,
+        domain: &str,
+        after: i64,
+    ) -> Result<Option<Self>> {
         let read = db.unchecked_transaction()?;
         database::verify_generation(&read, 1, g)?;
-        let group = read.query_row("SELECT commit_seq,request_id,owner_domain_key FROM local_commits WHERE commit_seq>? AND finished=1 AND device_id=? ORDER BY commit_seq LIMIT 1",params![after,g.device_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let Some(mut group) = Self::read(&read, g, epoch, domain, after)? else {
+            return Ok(None);
+        };
+        if let Some((file, mut bytes)) = group.imported() {
+            let mut files = BTreeSet::from([file.to_owned()]);
+            while group.members.len() < 32 && bytes < 48 << 10 {
+                let Some(next) = Self::read(&read, g, epoch, domain, group.sequence)? else {
+                    break;
+                };
+                let Some((id, length)) = next.imported() else {
+                    break;
+                };
+                if group.owner != next.owner
+                    || bytes + length > 48 << 10
+                    || !files.insert(id.to_owned())
+                {
+                    break;
+                }
+                group.sequence = next.sequence;
+                group.members.extend(next.members);
+                group.files.extend(next.files);
+                bytes += length;
+            }
+        }
+        Ok(Some(group))
+    }
+
+    fn read(
+        read: &Connection,
+        g: &Generation,
+        epoch: &str,
+        domain: &str,
+        after: i64,
+    ) -> Result<Option<Self>> {
+        let group = read.query_row("SELECT commit_seq,request_id,owner_domain_key FROM local_commits NOT INDEXED WHERE commit_seq>? AND finished=1 AND device_id=? ORDER BY commit_seq LIMIT 1",params![after,g.device_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
         let Some((sequence, request, owner)) = group else {
             return Ok(None);
         };
+        let members = vec![(sequence, request.clone())];
+        let proof:Option<Vec<u8>>=read.query_row("SELECT body FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='prepared-commit' AND entity_id=?",params![domain,request],|r|r.get(0)).optional()?;
+        if let Some(proof) = proof {
+            let expected =
+                encode(&json!({"commitSeq":sequence,"requestId":request,"stateId":g.state_id}))?;
+            require(proof == expected, INTEGRITY)?;
+            return Ok(Some(Self {
+                sequence,
+                request,
+                owner,
+                members,
+                records: vec![],
+                workbench: vec![],
+                files: vec![],
+            }));
+        }
         let mut rows = read.prepare("SELECT entity_kind,result_json FROM local_commit_edits WHERE commit_seq=? AND entity_kind IN ('record-values','workbench-values','managed-file-version') ORDER BY edit_seq")?;
         let known = |id: &str| -> Result<bool> {
             let old = read
@@ -323,13 +394,14 @@ impl Commit {
                 "managed-file-version" => {
                     let id = text(&value, "request_id").to_owned();
                     if !known(&id)? {
-                        files.push((id.clone(), VersionMaterial::read(&read, &id, true)?));
+                        files.push((id.clone(), VersionMaterial::read(read, &id, true)?));
                     }
                 }
                 _ => return Err(INTEGRITY),
             }
         }
         Ok(Some(Self {
+            members,
             sequence,
             request,
             owner,
@@ -343,12 +415,7 @@ impl Commit {
         for value in &self.records {
             stage_record_asset(base, &value["command"], &value["value"])?;
         }
-        require(
-            self.files
-                .iter()
-                .all(|(_, file)| file.size() <= MAX_OBJECT as i64),
-            LIMIT,
-        )?;
+        require(self.files.iter().all(|(_, file)| file.size() >= 0), LIMIT)?;
         for (_, file) in &mut self.files {
             file.stage(base)?;
         }
@@ -357,12 +424,11 @@ impl Commit {
 
     fn draft(
         self,
-        base: &Path,
+        db: &Connection,
         g: &Generation,
         epoch: &str,
         generation: &str,
     ) -> Result<Vec<BatchDraft>> {
-        let db = database::read_state(base, g)?;
         let read = db.unchecked_transaction()?;
         database::verify_generation(&read, 1, g)?;
         let mut drafts = Vec::new();
@@ -404,6 +470,24 @@ impl Commit {
                     .draft(changes, None)?,
                 );
             }
+        }
+        if self.members.len() > 1 {
+            let mut changes = Vec::new();
+            for (_, material) in self.files {
+                changes.extend(material.changes(&read, Some(epoch))?);
+            }
+            drafts.push(
+                BatchPreparation {
+                    db: &read,
+                    g,
+                    epoch,
+                    generation,
+                    request: &self.request,
+                    captured_references: None,
+                }
+                .draft(changes, None)?,
+            );
+            return Ok(drafts);
         }
         for (request, material) in self.files {
             let changes = material.changes(&read, Some(epoch))?;
@@ -494,7 +578,7 @@ impl Root {
         };
         let db = database::read_state(&base, &g)?;
         database::verify_generation(&db, 1, &g)?;
-        let tasks = SendTask::read(&db, epoch)?;
+        let tasks = SendTask::read(&db, epoch, 0, i64::MAX)?;
         let tasks = if active {
             Consumer::open(&base, &g, epoch, secrets)?.refresh_tasks(tasks)?
         } else {
@@ -502,9 +586,21 @@ impl Root {
         };
         Ok((db, g, tasks))
     }
+    pub(super) fn projection_slot(&self) -> std::sync::MutexGuard<'_, Stores> {
+        let wait = std::time::Instant::now();
+        while wait.elapsed() < std::time::Duration::from_millis(25) {
+            if !self.records_waiting()
+                && let Ok(stores) = self.inner.try_lock()
+            {
+                return stores;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.inner.lock().unwrap()
+    }
     pub(super) fn drain_history(&self, epoch: &str) -> Result<Option<i64>> {
         let _consumer = self.history_consumer.lock().unwrap();
-        let (base, g, secrets, boundary, latest) = {
+        let (base, g, secrets, boundary, latest, domain, publication) = {
             let stores = self.inner.lock().unwrap();
             stores.check()?;
             let Some(binding) = stores.publication_binding()? else {
@@ -525,86 +621,141 @@ impl Root {
                 stores.secrets.clone(),
                 boundary,
                 latest,
+                stores.dispatch_domain(epoch),
+                stores.publication()?,
             )
         };
         let sidecar = Consumer::open(&base, &g, epoch, secrets.clone())?;
         let mut cursor = sidecar.cursor(boundary, latest)?;
+        if cursor == latest && cursor != boundary {
+            return Ok(Some(cursor));
+        }
+        let db = database::read_state(&base, &g)?;
         if cursor == boundary {
-            let db = database::read_state(&base, &g)?;
             database::verify_generation(&db, 1, &g)?;
             database::verify_merge_projection(&db)?;
         }
-        for _ in 0..32 {
-            let Some(mut commit) = Commit::read(&base, &g, epoch, cursor)? else {
+        let initial = cursor;
+        let writes = || self.writes.next.load(std::sync::atomic::Ordering::Relaxed);
+        let mut observed = writes();
+        let mut projection_time = std::time::Duration::ZERO;
+        let mut signing = None;
+        let mut remaining = 32usize;
+        while remaining > 0 && cursor < latest {
+            let Some(mut commit) = Commit::page(&db, &g, epoch, &domain, cursor)? else {
                 break;
             };
             commit.stage(&base)?;
-            let generation = {
-                let stores = self.inner.lock().unwrap();
-                stores.check()?;
-                require(stores.g == g, CONFLICT)?;
-                let Some((active, generation)) = stores.publication()? else {
-                    return Err(DENY);
-                };
-                require(active == epoch, CONFLICT)?;
-                generation
-            };
-            let next = commit.sequence;
-            let request = commit.request.clone();
-            let drafts = commit.draft(&base, &g, epoch, &generation)?;
+            let (active, generation) = publication.as_ref().ok_or(DENY)?;
+            require(active == epoch, CONFLICT)?;
+            let mut next = commit.sequence;
+            let mut members = commit.members.clone();
+            let mut drafts = commit.draft(&db, &g, epoch, generation)?;
+            if let [first] = drafts.as_slice()
+                && first.unit.changes.len() == 1
+                && first.unit.changes[0].domain != "platform"
+            {
+                let mut barrier = gaps::Barrier::default();
+                barrier.defer(&first.unit);
+                let mut bytes = encode(&first.unit)?.len();
+                while members.len() < remaining.min(4) && next < latest && bytes < 48 << 10 {
+                    let Some(candidate) = Commit::page(&db, &g, epoch, &domain, next)? else {
+                        break;
+                    };
+                    if candidate.records.len() != 1
+                        || !candidate.workbench.is_empty()
+                        || !candidate.files.is_empty()
+                    {
+                        break;
+                    }
+                    let sequence = candidate.sequence;
+                    let request = candidate.request.clone();
+                    let following = candidate.draft(&db, &g, epoch, generation)?;
+                    let [draft] = following.as_slice() else {
+                        break;
+                    };
+                    bytes = bytes.saturating_add(encode(&draft.unit)?.len());
+                    if bytes > 48 << 10 || barrier.blocked(&draft.unit) {
+                        break;
+                    }
+                    barrier.defer(&draft.unit);
+                    drafts.extend(following);
+                    members.push((sequence, request));
+                    next = sequence;
+                }
+            }
+            remaining = remaining.saturating_sub(members.len());
             let (prepared, public) = if drafts.is_empty() {
                 (vec![], None)
             } else {
-                let material = {
+                if signing.is_none() {
                     let core = database::read_role(&base, &g, 0)?;
                     database::verify_generation(&core, 0, &g)?;
-                    SigningMaterial::read(&core)?
-                };
-                let key = material.open(&g, secrets.as_ref())?;
+                    signing = Some(SigningMaterial::read(&core)?.open(&g, secrets.as_ref())?);
+                }
+                let key = signing.as_ref().ok_or(DENY)?;
                 let public = key.verifying_key().to_bytes();
                 (
                     drafts
                         .into_iter()
-                        .map(|draft| draft.sign(&key))
+                        .map(|draft| draft.sign(key))
                         .collect::<Result<Vec<_>>>()?,
                     Some(public),
                 )
             };
+            if cursor != initial && writes() != observed {
+                let allowance = (projection_time * 32).min(std::time::Duration::from_millis(64));
+                let started = std::time::Instant::now();
+                while let Some(left) = allowance.checked_sub(started.elapsed()) {
+                    let before = writes();
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+                    if writes() == before {
+                        break;
+                    }
+                }
+            }
             {
-                let mut stores = self.inner.lock().unwrap();
+                let mut stores = self.projection_slot();
+                let held = std::time::Instant::now();
+                observed = writes();
                 stores.check()?;
                 require(
-                    stores.g == g && stores.publication()? == Some((epoch.into(), generation)),
+                    stores.g == g && stores.publication()? == publication,
                     CONFLICT,
                 )?;
                 if let Some(public) = public {
                     let latest:Vec<u8>=stores.db[0].query_row("SELECT signing_public_key FROM local_device_identity WHERE singleton_key='local'",[],|r|r.get(0))?;
                     require(latest == public, DENY)?;
                 }
-                let domain = stores.dispatch_domain(epoch);
-                let body =
-                    encode(&json!({"commitSeq":next,"requestId":request,"stateId":g.state_id}))?;
                 let tx = stores.db[1].unchecked_transaction()?;
                 for batch in prepared {
                     batch.enqueue(&tx, true, true)?;
                 }
-                tx.execute(
+                for (sequence, request) in members {
+                    let body = encode(
+                        &json!({"commitSeq":sequence,"requestId":request,"stateId":g.state_id}),
+                    )?;
+                    tx.execute(
                     "INSERT OR IGNORE INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(0,?,'prepared-commit',?,?)",
                     params![domain, request, body],
                 )?;
-                let recorded: Vec<u8> = tx.query_row(
+                    let recorded: Vec<u8> = tx.query_row(
                     "SELECT body FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='prepared-commit' AND entity_id=?",
                     params![domain, request],
                     |row| row.get(0),
                 )?;
-                require(recorded == body, INTEGRITY)?;
+                    require(recorded == body, INTEGRITY)?;
+                }
                 tx.commit()?;
                 if public.is_some() {
                     stores.changed();
                 }
+                projection_time = held.elapsed();
             }
-            sidecar.advance(cursor, next)?;
             cursor = next;
+        }
+        if cursor > initial {
+            sidecar.advance(initial, cursor)?;
         }
         Ok(Some(cursor))
     }

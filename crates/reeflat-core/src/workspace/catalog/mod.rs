@@ -159,8 +159,13 @@ pub struct Host {
     authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
     hosted_pin: std::sync::OnceLock<String>,
     channel: Mutex<Option<Arc<sync::Channel>>>,
+    replica_lease: Mutex<Option<synchronization::ReplicaLease>>,
+    window_queue: Mutex<sync::WindowQueue>,
+    streaming: AtomicBool,
     hub_address: Mutex<String>,
+    preparing_hub: AtomicBool,
     publishing: Mutex<()>,
+    transfer_grant: Mutex<Option<(String, std::time::Instant)>>,
     preview: Mutex<Option<(Value, sync::SyncKey, String)>>,
     difference_export: Mutex<Option<DifferenceExport>>,
     options: Options,
@@ -362,8 +367,13 @@ impl Host {
             authority: Mutex::default(),
             hosted_pin: Default::default(),
             channel: Mutex::default(),
+            replica_lease: Mutex::default(),
+            window_queue: Mutex::default(),
+            streaming: AtomicBool::new(false),
             hub_address: Mutex::default(),
+            preparing_hub: AtomicBool::new(false),
             publishing: Mutex::default(),
+            transfer_grant: Mutex::default(),
             preview: Mutex::default(),
             difference_export: Mutex::default(),
             safety: Mutex::new(safety),
@@ -771,6 +781,9 @@ impl Host {
         Ok(CallEffect::result(&result))
     }
     pub fn close(&self) {
+        self.shutdown(true);
+    }
+    fn shutdown(&self, wait: bool) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -787,7 +800,9 @@ impl Host {
             && thread.thread().id() != std::thread::current().id()
         {
             thread.thread().unpark();
-            let _ = thread.join();
+            if wait {
+                let _ = thread.join();
+            }
         }
         for registration in self.controls.lock().unwrap().drain(..) {
             registration.close()
@@ -798,6 +813,7 @@ impl Host {
         self.safety.lock().unwrap().finish();
         self.wake.notify_all();
         if let Some(worker) = self.worker.lock().unwrap().take()
+            && wait
             && worker.thread().id() != std::thread::current().id()
         {
             let _ = worker.join();
@@ -806,6 +822,6 @@ impl Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
-        self.close()
+        self.shutdown(false)
     }
 }
