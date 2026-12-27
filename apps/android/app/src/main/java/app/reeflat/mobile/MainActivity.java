@@ -2,6 +2,9 @@ package app.reeflat.mobile;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.os.Bundle;
@@ -37,6 +40,7 @@ public final class MainActivity extends Activity {
     private static native String importDocument(int descriptor);
     private ReeflatNotifications notifications;
     private NshView view;
+    private boolean surfaceReady;
     private static final int REQUEST_DOCUMENT = 42;
     private final MobileAccess access = new MobileAccess();
     private java.util.function.Consumer<Uri> document;
@@ -81,6 +85,29 @@ public final class MainActivity extends Activity {
         return super.onKeyUp(keyCode,event);
     }
 
+    private String appearanceMode() {
+        return MobileAppearance.mode(getSharedPreferences("reeflat.appearance", MODE_PRIVATE).getString("reeflat.appearanceMode", "system"));
+    }
+
+    private void applyStartupCanvas(String mode, Configuration configuration) {
+        boolean systemDark = (configuration.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        applyCanvas(getColor(MobileAppearance.dark(mode, systemDark) ? R.color.reeflat_canvas_dark : R.color.reeflat_canvas_light));
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (!surfaceReady) applyStartupCanvas(appearanceMode(), configuration);
+    }
+
+    private void applyCanvas(int color) {
+        getWindow().setBackgroundDrawable(new ColorDrawable(color));
+        view.setBackgroundColor(color);
+        boolean darkIcons = MobileAppearance.darkIcons(Color.luminance(color));
+        var controller = androidx.core.view.WindowCompat.getInsetsController(getWindow(), view);
+        controller.setAppearanceLightStatusBars(darkIcons);
+        controller.setAppearanceLightNavigationBars(darkIcons);
+    }
+
     private void registerMobile() {
         view.handle("navigation.guard", (request, reply) -> {
             guard(Boolean.TRUE.equals(request));
@@ -89,14 +116,8 @@ public final class MainActivity extends Activity {
         view.handle("surface.appearance", (request, reply) -> {
             try {
                 JSONObject surface = new JSONObject((String)request);
-                int color = android.graphics.Color.parseColor(surface.getString("color"));
-                boolean light = !surface.getBoolean("dark");
-                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(color));
-                getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
-                getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
-                androidx.core.view.WindowInsetsControllerCompat controller = androidx.core.view.WindowCompat.getInsetsController(getWindow(), view);
-                controller.setAppearanceLightStatusBars(light);
-                controller.setAppearanceLightNavigationBars(light);
+                applyCanvas(MobileAppearance.opaqueColor(surface.getString("color")));
+                surfaceReady = true;
                 reply.resolve(true);
             } catch (Exception failure) { reply.reject("invalid_argument"); }
         });
@@ -406,11 +427,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        String startupMode = appearanceMode();
         updates=ReeflatUpdates.shared(getApplication());
         notifications = new ReeflatNotifications(getApplicationContext(), () -> ReeflatAlarmScheduler.rearm(getApplicationContext()));
         acquire();
         view = new NshView(this);
+        view.setParams(java.util.Collections.singletonMap("appearanceMode", startupMode));
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(getWindow(),false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        applyStartupCanvas(startupMode, getResources().getConfiguration());
         setContentView(view);
         registerMobile();
         view.handle("update.logs",(request,reply)->updates.worker.execute(()->{
@@ -482,7 +508,7 @@ public final class MainActivity extends Activity {
                 if (!imported.commit()) throw new IOException();
                 String locale = getResources().getConfiguration().getLocales().get(0).toLanguageTag();
                 String result = seed.put("language",appearance.getString("language","system")).put("systemLanguage",locale)
-                    .put("mode",appearance.getString("reeflat.appearanceMode","system")).put("android",true).put("mobile",true).toString();
+                    .put("mode",appearanceMode()).put("android",true).put("mobile",true).toString();
                 runOnUiThread(()->reply.resolve(result));
             } catch (Exception failure) { runOnUiThread(()->reply.reject("appearance_unavailable")); }
         }));
