@@ -135,12 +135,24 @@ impl Host {
         let moved = local != "none"
             && !offline
             && live["pending"].is_null()
-            && (mode != local
-                || local == "bucket" && live["bucket"]["generation"] != binding["incarnation"]);
+            && if local == "bucket" && mode == "hub" {
+                notice::returned_to_hub(&binding, &live)
+            } else {
+                mode != local
+                    || local == "bucket" && live["bucket"]["generation"] != binding["incarnation"]
+            };
+        let checking = local == "bucket"
+            && !moved
+            && matches!(
+                string(&binding, "reason"),
+                notice::CHECKING | notice::UNKNOWN_RETURN
+            );
+        let unconfirmed = checking && (offline || binding["reason"] == notice::UNKNOWN_RETURN);
         let account_changed =
             binding.is_object() && !offline && live["accountId"] != binding["accountId"];
         let revoked = binding["revoked"] == true || account_changed;
-        let paused = binding["paused"] == true || revoked || moved || journal.is_some();
+        let pending = journal.is_some() || checking || live["pending"].is_object();
+        let paused = binding["paused"] == true || revoked || moved || pending;
         let local_downtime = local == "hub"
             && binding["role"] == "client"
             && !connected
@@ -169,7 +181,8 @@ impl Host {
             json!({"lan":lan,"legacyRelay":legacy,"mode":mode,"local":local,"kind":string(&binding,"kind"),"active":local!="none"&&!paused&&connected,"paused":paused,"revoked":revoked,
         "unlock":binding["reason"]=="sync_password_updated","moved":moved,"canHost":matches!(self.options.backend.as_str(),"windows"|"docker"),
         "source":binding["role"]=="hub"&&live["hub"]["hubId"]==live["installationId"],"term":number(&live,"term"),"memberGen":number(&live,"memberGen"),
-        "revision":revision.as_ref().copied().unwrap_or(0),"generation":number(&binding,"generation"),"dirty":dirty,"conflicts":counts["conflicts"],"pending":journal.is_some()||live["pending"].is_object(),
+        "revision":revision.as_ref().copied().unwrap_or(0),"generation":number(&binding,"generation"),"dirty":dirty,"conflicts":counts["conflicts"],"pending":pending,
+        "unconfirmed":unconfirmed,"cancelled":!moved&&binding["reason"]==notice::CANCELLED_RETURN,
         "canRetry":journal.is_some(),"canCancel":journal.is_some_and(|v|v["stage"]=="prepared"),"weak":binding["reason"]=="bucket_recovery_only","offline":offline||local_downtime||revision.is_err(),"empty":empty(&stores)?}),
         )
     }
@@ -575,6 +588,7 @@ impl Host {
                         MOVED,
                     )?;
                     next.as_object_mut().ok_or(BAD)?.remove("reason");
+                    next.as_object_mut().ok_or(BAD)?.remove("modeProbe");
                 }
                 next["paused"] = json!(action == "pause");
                 self.save(key, Some(&old), &next)?;
@@ -614,8 +628,7 @@ impl Host {
             {
                 let live = self.cloud_mode(ctx)?;
                 require(
-                    live["mode"] == "hub"
-                        && live["hub"]["epoch"] == old["epoch"]
+                    notice::returned_to_hub(&old, &live)
                         && live["hub"]["hubId"] != live["installationId"],
                     MOVED,
                 )?;

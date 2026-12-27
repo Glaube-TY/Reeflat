@@ -6,6 +6,7 @@ const DOWN: Error = Error("bucket_unreachable");
 const PRECONDITION: Error = Error("bucket_precondition");
 const OLD: Error = Error("bucket_unknown_read_only");
 const STALE: Error = Error("bucket_frontier_rejected");
+pub(in crate::workspace) const MIGRATING: Error = Error("sync_mode_pending");
 const REVOKED: Error = Error("device_revoked");
 const HEAD: &str = "head";
 const OBJECT: usize = 4 << 20;
@@ -319,7 +320,7 @@ impl Bucket<'_> {
             let live = account.mode()?;
             self.keys.matches(&account.account, &live)?;
             let (mark, current) = self.pull(root, account, &live)?;
-            require(mark.handover.is_none(), STALE)?;
+            require(mark.handover.is_none(), MIGRATING)?;
             let epoch = self.keys.epoch();
             let ready = mark.ready
                 || !root.stage_workbench_baseline(&root.bucket_binding()?, &Value::Null)?;

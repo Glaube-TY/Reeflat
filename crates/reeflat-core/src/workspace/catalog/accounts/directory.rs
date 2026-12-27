@@ -255,17 +255,7 @@ impl Host {
             self.install_matching_channel(ctx, binding, active, &route, key)?;
             self.probe(ctx, &route, false)?;
             if client {
-                let mut original = binding.clone();
-                for field in [
-                    "address",
-                    "remoteAddress",
-                    "serverKey",
-                    "deviceId",
-                    "displayName",
-                ] {
-                    original[field] = route[field].clone();
-                }
-                original
+                selected_binding(binding, &route)?
             } else {
                 route
             }
@@ -1280,6 +1270,9 @@ impl Host {
         let row = candidates.next().ok_or(Error("hub_not_found"))?;
         require(candidates.next().is_none(), CONFLICT)?;
         let (mut route, key) = open_route(row, &access.account_id, password, saved)?;
+        if active.is_object() {
+            require(is_id(string(active, "generation")), CONFLICT)?;
+        }
         route["generation"] = active["generation"].clone();
         require(
             if active.is_object() {
@@ -1325,21 +1318,67 @@ impl Host {
             Some(SyncKey::import(string(&secret, "key"))?),
             active,
         )?;
+        let next = selected_binding(binding, &route)?;
         self.install_matching_channel(ctx, binding, active, &route, key)?;
-        let mut next = binding.clone();
-        for field in [
-            "address",
-            "remoteAddress",
-            "serverKey",
-            "deviceId",
-            "displayName",
-        ] {
-            next[field] = route[field].clone();
-        }
-        if &next != binding {
-            self.save(BINDING, Some(binding), &next)?;
+        if let Err(error) = self.persist_selected_binding(binding, &next) {
+            if error != CONFLICT {
+                return Err(error);
+            }
+            let latest = self.hub_request(ctx, "hub/selection", None)?;
+            require(
+                ["generation", "term", "hubId", "epoch", "hubIdentity"]
+                    .iter()
+                    .all(|field| latest["active"][*field] == active[*field])
+                    && self.setting(BINDING)?.as_ref() == Some(&next)
+                    && self
+                        .channel
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|current| {
+                            next["generation"] == current.generation
+                                && current.deadline > Instant::now()
+                        }),
+                CONFLICT,
+            )?;
         }
         Ok(next)
+    }
+    fn persist_selected_binding(&self, binding: &Value, next: &Value) -> Result<()> {
+        let selected = |channel: &Channel| {
+            next["generation"] == channel.generation && channel.deadline > Instant::now()
+        };
+        let installed = self
+            .channel
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|c| selected(c))
+            .ok_or(CONFLICT)?;
+        let saved = if binding == next {
+            self.setting(BINDING)
+                .and_then(|value| require(value.as_ref() == Some(binding), CONFLICT))
+        } else {
+            self.save(BINDING, Some(binding), next)
+        };
+        if let Err(error) = saved {
+            let current = self.setting(BINDING);
+            if !matches!(&current, Ok(Some(value)) if value == next) {
+                let mut slot = self.channel.lock().unwrap();
+                if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &installed)) {
+                    slot.take();
+                }
+            }
+            return Err(error);
+        }
+        require(
+            self.channel
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(selected),
+            CONFLICT,
+        )
     }
     pub(in crate::workspace::catalog) fn renewal_channel(
         &self,
@@ -1352,6 +1391,7 @@ impl Host {
             || active["hubId"] != binding["deviceId"]
             || active["hubIdentity"] != identity(binding)?
             || active["generation"] != previous.generation
+            || binding["generation"] != previous.generation
             || active["term"].as_u64() != Some(previous.term)
         {
             return Ok(None);
@@ -1378,6 +1418,21 @@ impl Host {
         Ok(client.session().map_err(failure)?.revision)
     }
 }
+fn selected_binding(binding: &Value, route: &Value) -> Result<Value> {
+    require(is_id(string(route, "generation")), CONFLICT)?;
+    let mut next = binding.clone();
+    for field in [
+        "address",
+        "remoteAddress",
+        "serverKey",
+        "deviceId",
+        "displayName",
+        "generation",
+    ] {
+        next[field] = route[field].clone();
+    }
+    Ok(next)
+}
 fn channel(active: &Value, key: SyncKey, route: &Value) -> Result<Channel> {
     channel_with_key(active, Arc::new(key), route)
 }
@@ -1401,6 +1456,51 @@ fn channel_with_key(active: &Value, key: Arc<SyncKey>, route: &Value) -> Result<
         term,
         deadline: Instant::now() + Duration::from_millis(remaining.min(45000) as u64),
     })
+}
+
+#[test]
+fn selected_channel_generation_is_saved_once_and_late_routes_do_not_replace_it() -> Result<()> {
+    let (dir, _proof, root) = crate::workspace::tests::create()?;
+    let host = super::tests::migration_host(root, &dir.path().join("settings"))?;
+    let binding = json!({"role":"client","epoch":id()?,"generation":id()?,"memberGeneration":id()?,
+        "deviceId":id()?,"serverKey":digest("pin"),"address":"https://example.org",
+        "remoteAddress":"","displayName":"Hub"});
+    host.save(BINDING, None, &binding)?;
+    let mut route = binding.clone();
+    route["generation"] = Value::Null;
+    assert_eq!(selected_binding(&binding, &route), Err(CONFLICT));
+    route["generation"] = json!("bad");
+    assert_eq!(selected_binding(&binding, &route), Err(CONFLICT));
+    route["generation"] = json!(id()?);
+    let next = selected_binding(&binding, &route)?;
+    let lease = json!({"term":2,"generation":route["generation"],"hubId":route["deviceId"],
+        "phase":"active","hubIdentity":identity(&route)?,"leaseUntil":timestamp_ms()+30000});
+    let key = SyncKey::derive("locally-retained", None)?;
+    let active = Arc::new(channel(&lease, key, &route)?);
+    *host.channel.lock().unwrap() = Some(active.clone());
+    host.persist_selected_binding(&binding, &next)?;
+    let revision = host.hub_revision.load(Ordering::Acquire);
+    assert_eq!(host.setting(BINDING)?, Some(route.clone()));
+    host.persist_selected_binding(&next, &next)?;
+    assert_eq!(host.hub_revision.load(Ordering::Acquire), revision);
+    assert_eq!(
+        host.persist_selected_binding(&next, &binding),
+        Err(CONFLICT)
+    );
+    assert!(Arc::ptr_eq(
+        host.channel.lock().unwrap().as_ref().unwrap(),
+        &active
+    ));
+    let mut winner = next.clone();
+    winner["generation"] = json!(id()?);
+    host.save(BINDING, Some(&next), &winner)?;
+    assert_eq!(
+        host.persist_selected_binding(&binding, &next),
+        Err(CONFLICT)
+    );
+    assert_eq!(host.setting(BINDING)?, Some(winner));
+    assert!(host.channel.lock().unwrap().is_none());
+    Ok(())
 }
 
 #[cfg(test)]

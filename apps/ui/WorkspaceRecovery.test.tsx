@@ -2,6 +2,7 @@ import {test,expect,open} from "nsh/test";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
 import {serialize,verifyBaseline,workbenchReceiver,acceptSyncNotice,syncAttention,syncNotice,syncNoticeAction,type Workbench,type SyncNotice} from "./workbench";
 import {actionFailureText} from "./feedback-copy";
+import {settingsReads} from "./AccountSettings";
 
 const original="01000000-0000-7000-8000-000000000001";
 const workspaceId="01000000-0000-7000-8000-000000000002";
@@ -107,6 +108,42 @@ test("同步通知合并重复修订，忽略旧状态，保留正在编辑的�
  expect(syncNoticeAction(current,local,false,false)).toBe("apply");
  acceptSyncNotice(context,"3",local);
  expect(syncAttention(context)).toBe(false);
+});
+
+test("常驻设置按最近一次完整读取发布，跳过迟到的候选中枢和错误",async()=>{
+ let visible=true,owner="a",notice:SyncNotice|undefined;
+ const reads=settingsReads(()=>visible,()=>owner,()=>notice);
+ const shown:string[]=[];
+ let release!:()=>void;
+ const slow=new Promise<void>(resolve=>{release=resolve;});
+ async function list(name:string,targets:Promise<void>){
+  const ticket=reads.begin();
+  if(!ticket)return;
+  try{
+   const devices=await Promise.resolve(name);
+   if(!ticket.current())return;
+   await targets;
+   if(ticket.current())shown.push(devices);
+  }catch{if(ticket.current())shown.push("error");}
+  finally{ticket.finish();}
+ }
+ const stale=list("pending",slow);
+ await Promise.resolve();
+ await list("active",Promise.resolve());
+ release();await stale;
+ expect(shown).toEqual(["active"]);
+ const old=reads.begin()!;
+ notice={local:"bucket",role:"bucket",kind:"s3",attention:true,active:false,paused:true,
+  revoked:false,changed:false,blocked:false,weak:false,unlock:true,moved:false,pending:false,canCancel:false};
+ expect(old.current()).toBe(false);
+ reads.invalidate();
+ visible=false;expect(reads.begin()).toBe(undefined);
+ reads.invalidate();reads.invalidate();
+ visible=true;expect(reads.ready()).toBe(true);
+ const ticket=reads.begin()!;
+ expect(reads.ready()).toBe(false);
+ owner="b";expect(ticket.current()).toBe(false);
+ const same=reads.begin()!;visible=false;expect(same.current()).toBe(false);
 });
 
 test("工作区重排保留手势锚点，拒绝已删除的目标",()=>{

@@ -1,9 +1,9 @@
-import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup,type ViewRef} from "nsh";
+import {View,Scroll,windowSize,Picker,signal,effect,cleanup,type ViewRef} from "nsh";
 import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
-import {allocate,invoke,updateSyncAttention,syncNotice,syncNoticeAction,type SyncNotice} from "./workbench";
+import {allocate,invoke,updateSyncAttention,type SyncNotice} from "./workbench";
 import {Group,native,Pill,Warning,Row,SettingSwitch,Field,Label,Segments,message,dialog,closeDialog,draft,localTime,copyText,type Page,type SettingsScope} from "./SettingsControls";
-import {SyncDevices,type AccountState} from "./AccountSettings";
+import {SyncDevices,watchSettings,type AccountState} from "./AccountSettings";
 import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
 import {TextMergeReview} from "./markdown/MergeReview";
@@ -198,13 +198,20 @@ function restoreFailure(code:string,zh:boolean){
  return messages.find(row=>code.includes(row[0]))?.[zh?1:2];
 }
 type SyncMode="none"|"hub"|"bucket";
-type LanStats={enabled:boolean;originBytes:string;peerBytes:string;localBytes:string;servedBytes:string;fallbacks:number;handshakeMs:number;queueMs:number};
-type Verification={bytes:string;originBytes:string;peerBytes:string;elapsedMs:number;requests:number;storageMs:number};
+type LanStats={enabled:boolean;originBytes?:string;peerBytes?:string;localBytes?:string;servedBytes?:string;fallbacks:number;handshakeMs:number;queueMs:number};
+type Verification={bytes?:string;originBytes?:string;peerBytes?:string;elapsedMs:number;requests:number;storageMs:number};
+export function formatLanBytes(bytes:string|undefined,locale:"zh"|"en",stack=false){
+ const zh=locale==="zh";
+ if(typeof bytes!=="string"||!/^(?:0|[1-9][0-9]{0,19})$/.test(bytes)||bytes.length===20&&bytes>"18446744073709551615")return zh?"未知":"Unknown";
+ const exact=bytes.replace(/\B(?=(?:[0-9]{3})+(?![0-9]))/g,",")+" B";
+ if(bytes.length<4||bytes.length===4&&bytes<"1024")return exact;
+ return (zh?"约 ":"About ")+formatCapacity(bytes)+(stack?"\n":" · ")+exact;
+}
 type LanResult={lan:LanStats;verified?:Verification};
 type Connection={
  mode:SyncMode;local:SyncMode;kind:"s3"|"webdav"|"";active:boolean;paused:boolean;revoked:boolean;unlock:boolean;moved:boolean;
  canHost:boolean;source:boolean;term:number;memberGen:number;revision:number;generation:number;dirty:number;conflicts:number;
- canCancel?:boolean;canRetry?:boolean;pending:boolean;weak:boolean;offline:boolean;empty:boolean;
+ canCancel?:boolean;canRetry?:boolean;pending:boolean;unconfirmed?:boolean;cancelled?:boolean;weak:boolean;offline:boolean;empty:boolean;
  legacyRelay?:boolean;lan?:LanStats;
 };
 type Hosting={role:string;active:boolean;configured:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string;progress:Record<string,number>};
@@ -242,28 +249,23 @@ export function Synchronization(props:Page){
   const columns=Math.min(metrics.length,Math.max(1,Math.floor((available+12)/124)));
   return (available-12*(columns-1))/columns;
  };
- let alive=true,sequence=0;
- cleanup(()=>{alive=false;sequence++;});
+ let alive=true,operation=0;
+ cleanup(()=>{alive=false;operation++;});
  const editing=()=>!!(password()||confirmation()||previous()||preview()||bucketPreview()||Object.keys(storage()).length||remote()!==null);
  draft(scope,"sync",editing);
- let applied=syncNotice(context);
+ const owner=()=>account()?.account?.accountId;
+ const occupied=()=>editing()||transferring()||rotating();
  const deferred=signal<SyncNotice|undefined>(undefined),accessLost=signal(false);
  const describe=(next:SyncNotice)=>next.revoked?s("revokedNotice"):next.blocked?s("signInToReeflat"):next.unlock?s("passwordChanged"):next.pending?s("modeSwitchPending"):next.moved?s("movedMethod"):next.paused?s("methodPaused"):t("settings.checkState");
- effect(()=>{
-  if(scope.active()!=="sync"||!eligible()||!connection())return;
-  const next=syncNotice(context);
-  const action=syncNoticeAction(next,applied,busy(),editing()||transferring()||rotating());
-  if(!next||action==="wait")return;
-  untracked(()=>{
-   if(action==="preserve"){deferred.set(next);return;}
-   applied=next;sequence++;deferred.set(undefined);accessLost.set(next.blocked);
-   const prior=state(),hosting=hub();
-   if(hosting)hub.set({...hosting,role:next.role,active:next.active,changed:next.changed,revoked:next.revoked});
-   const destination=next.moved?"none":next.local===prior.local?prior.mode:next.local;
-   connection.set({...prior,mode:destination,local:next.local,kind:next.kind,offline:next.active?false:prior.offline,
-    paused:next.paused,revoked:next.revoked,active:next.active,unlock:next.unlock,moved:next.moved,
-    canRetry:next.pending,canCancel:next.canCancel,pending:next.pending,weak:next.weak,source:next.role==="hub"});
-  });
+ const reads=watchSettings(scope,"sync",owner,()=>busy()||occupied(),refresh,next=>{
+  if(next.revoked||next.blocked){
+   operation++;forget();clearVerification();advanced.set(false);conflicts.set([]);lan.set(null);
+   deferred.set(undefined);accessLost.set(next.blocked);
+   if(connection())connection.set({...state(),active:false,paused:true,revoked:next.revoked});
+   return;
+  }
+  if(occupied()){deferred.set(next);return;}
+  if(!busy()&&next.unlock&&connection())connection.set({...state(),active:false,paused:true,unlock:true});
  });
  function forget(){
   password.set("");confirmation.set("");previous.set("");previousWrong.set(false);preview.set(null);bucketPreview.set(null);storage.set({});remote.set(null);
@@ -291,21 +293,23 @@ export function Synchronization(props:Page){
  }
  function clearVerification(){verified.set(null);lanError.set("");}
  async function refresh(){
-  const ticket=++sequence,observed=syncNotice(context);
+  const ticket=reads.begin();
+  if(!ticket)return;
   try{
    const identity=await invoke<AccountState>("platform.account.status",{context});
-   if(!alive||ticket!==sequence)return;
-   if(identity.account?.accountId!==account()?.account?.accountId||!identity.signedIn){
-    forget();created.set(null);connection.set(null);hub.set(null);advanced.set(false);conflicts.set([]);clearVerification();lan.set(null);
+   if(!ticket.current())return;
+   if(identity.account?.accountId!==owner()||!identity.signedIn){
+    operation++;forget();created.set(null);connection.set(null);hub.set(null);advanced.set(false);conflicts.set([]);clearVerification();lan.set(null);
    }
-   account.set(identity);
+   account.set(identity);ticket.adopted();
    if(!eligible()){updateSyncAttention(context,false);return;}
    const [snapshot,hosting]=await Promise.all([call<Connection>("bucket.read"),call<Hosting>("hosting.read")]);
-   if(!alive||ticket!==sequence)return;
-   if(observed===syncNotice(context)){applied=observed;deferred.set(undefined);accessLost.set(false);}
+   if(!ticket.current())return;
+   deferred.set(undefined);accessLost.set(false);
    const prior=connection();
    if(!prior||prior.mode!==snapshot.mode||prior.local!==snapshot.local||snapshot.term!==prior.term||snapshot.revoked!==prior.revoked){
-    forget();clearVerification();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
+    if(!occupied()||snapshot.revoked||hosting.revoked)forget();
+    clearVerification();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
    }
    hub.set(hosting);connection.set(snapshot);lan.set(snapshot.lan??null);
    const totals=hosting.progress??{};
@@ -314,28 +318,32 @@ export function Synchronization(props:Page){
    updateSyncAttention(context,snapshot.legacyRelay||mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed),!!(count||totals.validationFailed));
    if(!count||scope.seed.browser&&!mobile){conflicts.set([]);return;}
    const list=await call<{items:Conflict[]}>("conflicts.list");
-   if(alive&&ticket===sequence)conflicts.set(list.items);
-  }catch(reason){if(alive&&ticket===sequence)error.set(connection()?explain(reason):s("statusUnavailable"));}
+   if(ticket.current())conflicts.set(list.items);
+  }catch(reason){if(ticket.current())error.set(connection()?explain(reason):s("statusUnavailable"));}
+  finally{ticket.finish();}
  }
- effect(()=>{if(scope.active()==="sync")untracked(()=>{if(!busy())void refresh();});else clearVerification();});
- async function perform(task:()=>Promise<Outcome|void>,commit=true,onFailure?:(reason:unknown)=>boolean){
-  if(!alive||busy())return;
+ effect(()=>{if(scope.active()!=="sync")clearVerification();});
+ async function perform(task:(current:()=>boolean)=>Promise<Outcome|void>,commit=true,onFailure?:(reason:unknown)=>boolean){
+  if(!alive||busy()||!reads.visible())return;
   if(deferred()){error.set(describe(deferred()!));return;}
   if(scope.writing.has("sync-devices")){error.set(s("modeSwitchPending"));return;}
-  busy.set(true);scope.writing.add("sync");error.set("");sequence++;
+  const ticket=++operation,identity=owner();
+  const current=()=>ticket===operation&&reads.visible()&&identity===owner();
+  reads.invalidate(false);busy.set(true);scope.writing.add("sync");error.set("");
   try{
-   const result=await task();
-   if(!commit||!alive)return;
+   const result=await task(current);
+   if(!current()){if(commit)reads.invalidate();return;}
+   if(!commit)return;
    forget();
-   if(transferring()){transferring.set(false);await closeDialog();}
+   if(transferring()){transferring.set(false);await closeDialog();if(!current())return;}
    if(result&&result.targetDir&&result.spaceId)created.set({targetDir:result.targetDir,spaceId:result.spaceId});
    if(result&&result.restart){restart.set(true);return;}
    await refresh();
   }catch(reason){
-   if(!alive||onFailure?.(reason))return;
+   if(!current()||onFailure?.(reason))return;
    const description=explain(reason);
    if(commit)await refresh();
-   if(alive)error.set(description);
+   if(current())error.set(description);
   }finally{busy.set(false);scope.writing.delete("sync");}
  }
  const reopen=()=>native("lifecycle.startup",{safe:false});
@@ -351,13 +359,16 @@ export function Synchronization(props:Page){
  const copy=()=>confirmAction(scope.locale(),s("copyWarning"),s("copyConfirm"),()=>change("copy"));
  const replace=(local:boolean)=>confirmAction(scope.locale(),local?(zh()?"中枢现有数据将被本机内容替换。":"Replace the content on the hub with local data?"):(zh()?"本机现有数据将被中枢内容替换。":"Replace local content with data from the hub?"),zh()?"确认替换":"Replace",()=>save(local?"publish":"replace"));
  function save(action:string){
-  if(action==="preview")return perform(async()=>{preview.set(await call<ReturnType<typeof preview>>("hosting.activate",{action,password:password()}));password.set("");},false);
+  if(action==="preview")return perform(async current=>{
+   const result=await call<ReturnType<typeof preview>>("hosting.activate",{action,password:password()});
+   if(current()){preview.set(result);password.set("");}
+  },false);
   if(action==="detach"||action==="resume")return perform(()=>call<Outcome>("hosting.activate",{action}));
   if(action==="receiveHosting")return perform(()=>call<Outcome>("hosting.activate",{action,password:password(),remoteAddress:address().trim()}));
   if(["host","address"].includes(action))return perform(()=>call<Outcome>("hosting.activate",{password:action==="address"?"":password(),currentPassword:"",remoteAddress:address().trim()}));
-  return perform(async()=>{
+  return perform(async current=>{
    await call("hosting.activate",{action,review:preview()!.review});
-   await reopen();
+   if(current())await reopen();
   });
  }
  const primary=(label:string,press:()=>unknown,disabled?:()=>boolean)=><Button height={44} variant="primary" label={label} disabled={busy()||!!disabled?.()} press={press}/>;
@@ -391,13 +402,16 @@ export function Synchronization(props:Page){
    credentials:dav()?{username:value("username"),password:value("password")}:{accessKeyId:value("accessKeyId").trim(),secretAccessKey:value("secretAccessKey"),...(token?{sessionToken:token}:{})}
   };
  }
- const probe=()=>perform(async()=>{
+ const probe=()=>perform(async current=>{
   resetProbe();
-  try{strong.set((await bucket<{strong:boolean}>("probe",destination())).strong===true);}
-  catch(reason){if(String(reason).includes("weak"))strong.set(false);else throw Error("storage_probe");}
+  try{
+   const result=await bucket<{strong:boolean}>("probe",destination());
+   if(current())strong.set(result.strong===true);
+  }catch(reason){if(!current())return;if(String(reason).includes("weak"))strong.set(false);else throw Error("storage_probe");}
  },false);
- const previewStorage=()=>perform(async()=>{
+ const previewStorage=()=>perform(async current=>{
   const result=await bucket<Preview>("preview",{...destination(),password:password()});
+  if(!current())return;
   if(!result.digest)throw Error("bucket_integrity");
   bucketPreview.set(result);
  },false);
@@ -532,10 +546,10 @@ export function Synchronization(props:Page){
     {inBucket()&&caution(s("revokeStorage"))}
     {primary(zh()?"重新授权并恢复同步":"Reauthorize and resume sync",()=>inBucket()?change("resume"):save("resume"))}
    </>:state().pending?<>
-    {caution(s("modeSwitchPending"))}
+    {caution(s(state().unconfirmed?"modeUnconfirmed":"modeSwitchPending"))}
     {state().canRetry&&<>{secret()}{primary(s("retry"),()=>change("retry",{password:password()}),()=>!password())}</>}
     {state().canCancel&&link(s("transferCancel"),()=>change("cancel"))}
-   </>:state().moved?moved():changed()||hub()?.role==="receiver"?hubForm():state().unlock?<>{caution(s("passwordChanged"))}{unlock()}</>:active()}
+   </>:state().moved?moved():changed()||hub()?.role==="receiver"?hubForm():state().unlock?<>{caution(s("passwordChanged"))}{unlock()}</>:<>{state().cancelled&&caution(s("modeCancelled"))}{active()}</>}
   </View>
  </Group>;
  const storageReport=signal<(StorageReport&{source:Connection;reclaimed:boolean})|null>(null);
@@ -545,10 +559,10 @@ export function Synchronization(props:Page){
  function inspectStorage(reclaim:boolean){
   if(!inspectable()||reclaim&&!canClean())return;
   const source=state();
-  return perform(async()=>{
+  return perform(async current=>{
    storageReport.set(null);
    const result=await bucket<StorageReport>(reclaim?"reclaim":"analyze");
-   if(alive&&source===connection())storageReport.set({...result,source,reclaimed:reclaim});
+   if(current()&&source===connection())storageReport.set({...result,source,reclaimed:reclaim});
   },false);
  }
  const cleanStorage=()=>confirmAction(scope.locale(),s("confirmStorageCleanup"),t("settings.confirmCleanup"),()=>inspectStorage(true));
@@ -562,25 +576,26 @@ export function Synchronization(props:Page){
  </View>;
  function updateLan(action:"refresh"|"lan"|"verify-attachment",enabled?:boolean){
   const source=state(),current=()=>alive&&connection()===source&&scope.current().context===context;
-  return perform(async()=>{
+  return perform(async active=>{
    clearVerification();verifying.set(action==="verify-attachment");
    const result=action==="refresh"?await call<LanResult>("bucket.read",{scope:"lan"}):await bucket<LanResult>(action,action==="lan"?{enabled}:{});
-   if(!current())return;
+   if(!active()||!current())return;
    lan.set(result.lan);
    if(advanced()&&scope.active()==="sync")verified.set(result.verified??null);
   },false,reason=>{if(current())lanError.set(explain(reason));return true;}).finally(()=>verifying.set(false));
  }
  const metric=(key:string,value:string)=><View style={{width:metricSize(),gap:4}}><Label small text={s(key)}/><Label bold text={value}/></View>;
+ const traffic=(key:string,bytes?:string)=><View style={{width:metricWidth()-2*inset()<460?"100%":(metricWidth()-2*inset()-12)/2,gap:4}}><Label small text={s(key)}/><Label bold text={formatLanBytes(bytes,scope.locale(),true)}/></View>;
  const lanDetails=(stats:LanStats)=><Row stack horizontalPadding={inset()}>
   <Row first inset title={s("lanAcceleration")}>
    <SettingSwitch touch title={s("lanAcceleration")} checked={stats.enabled} disabled={busy()} change={value=>updateLan("lan",value)}/>
   </Row>
   <Label small text={s("lanTotals")}/>
   <View class="flex-row flex-wrap" style={{columnGap:12,rowGap:14}}>
-   {metric("lanOrigin",stats.originBytes+" B")}
-   {metric("lanPeer",stats.peerBytes+" B")}
-   {metric("lanLocal",stats.localBytes+" B")}
-   {metric("lanServed",stats.servedBytes+" B")}
+   {traffic("lanOrigin",stats.originBytes)}
+   {traffic("lanPeer",stats.peerBytes)}
+   {traffic("lanLocal",stats.localBytes)}
+   {traffic("lanServed",stats.servedBytes)}
    {metric("lanFallback",String(stats.fallbacks))}
    {metric("lanHandshake",stats.handshakeMs+" ms")}
    {metric("lanQueue",stats.queueMs+" ms")}
@@ -590,8 +605,8 @@ export function Synchronization(props:Page){
    {link(s("refreshTraffic"),()=>updateLan("refresh"))}
   </View>
   {verified()&&<View style={{gap:4}}>
-   <Label text={s("attachmentVerified",verified()!.bytes,verified()!.elapsedMs)} color={theme().success}/>
-   <Label small text={s("attachmentSources",verified()!.originBytes,verified()!.peerBytes)}/>
+   <Label text={s("attachmentVerified",formatLanBytes(verified()!.bytes,scope.locale()),verified()!.elapsedMs)} color={theme().success}/>
+   <Label small text={s("attachmentSources",formatLanBytes(verified()!.originBytes,scope.locale()),formatLanBytes(verified()!.peerBytes,scope.locale()))}/>
    <Label small text={s("attachmentReads",verified()!.requests,verified()!.storageMs)}/>
   </View>}
   {!!lanError()&&caution(lanError())}
@@ -643,13 +658,13 @@ export function Synchronization(props:Page){
     {status()}
     {busy()&&!transferring()&&!verifying()&&<Label text={s("syncWorking")}/>}
     {!!error()&&!transferring()&&caution(error())}
-    <SyncDevices scope={scope} useHub={!inBucket()&&!state().moved&&!revoked()} refreshStatus={refresh}/>
+    <SyncDevices scope={scope} accountId={owner()} hold={busy()||occupied()||revoked()||accessLost()} useHub={!inBucket()&&!state().moved&&!revoked()} refreshStatus={refresh}/>
     {details()}
    </>:setup()}
   {!transferring()&&deferred()&&<>{caution(describe(deferred()!))}{link(t("workbench.cancel"),forget)}</>}
   {!transferring()&&(!!error()||connection()?.pending&&!connection()?.canRetry)&&<>
    {!!error()&&(!connection()||!mounted())&&caution(error())}
-   {link(s("refresh"),async()=>{error.set("");await refresh();})}
+   {link(s(connection()?.unconfirmed?"modeRecheck":"refresh"),async()=>{error.set("");await refresh();})}
   </>}
  </View>;
 }

@@ -114,6 +114,25 @@ impl Account<'_> {
         let v = (self.request)("sync/mode", None)?;
         let generation = text(&v["bucket"], "generation");
         let baseline = text(&v["bucket"], "digest");
+        let pending = &v["pending"];
+        if v["term"].is_u64()
+            && v["memberGen"].is_u64()
+            && (v["mode"] == "hub"
+                && v.get("pending") == Some(&Value::Null)
+                && is_id(text(&v["hub"], "generation"))
+                && is_id(text(&v["hub"], "epoch"))
+                && hash_valid(text(&v["hub"], "head"))
+                || v["mode"] == "bucket"
+                    && is_id(generation)
+                    && hash_valid(baseline)
+                    && pending["expectedMode"] == "bucket"
+                    && pending["targetMode"] == "hub"
+                    && pending["memberGen"] == v["memberGen"]
+                    && is_id(text(pending, "generation"))
+                    && hash_valid(text(pending, "digest")))
+        {
+            return Err(MIGRATING);
+        }
         require(
             v["mode"] == "bucket"
                 && v.get("pending") == Some(&Value::Null)

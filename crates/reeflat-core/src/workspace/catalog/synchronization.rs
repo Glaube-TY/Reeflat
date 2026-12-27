@@ -791,11 +791,14 @@ impl Host {
 }
 impl Host {
     pub(super) fn synchronize_once(&self, ctx: &Context) -> Result<()> {
+        self.sync_round(ctx, false)
+    }
+    fn sync_round(&self, ctx: &Context, exhausted: bool) -> Result<()> {
         if self.setting(BINDING)?.is_some_and(|b| b["revoked"] == true) {
             return Err(Error("device_revoked"));
         }
         let _guard = self.publishing.lock().unwrap();
-        let outcome = self.synchronize_active(ctx);
+        let outcome = self.sync_current(ctx, exhausted);
         if outcome == Err(Error("hub_selection_changed"))
             && let Some(binding) = self.setting(BINDING)?
             && binding["paused"] != true
@@ -836,6 +839,9 @@ impl Host {
         outcome
     }
     fn synchronize_active(&self, ctx: &Context) -> Result<()> {
+        self.sync_current(ctx, false)
+    }
+    fn sync_current(&self, ctx: &Context, exhausted: bool) -> Result<()> {
         require(self.setting(CROSSING)?.is_none(), UNAVAILABLE)?;
         require(
             !self.closed.load(Ordering::Acquire)
@@ -845,9 +851,26 @@ impl Host {
         )?;
         if let Some(binding) = self.setting(BUCKET)? {
             require(binding["revoked"] != true, Error("device_revoked"))?;
+            if binding["reason"] == notice::CHECKING {
+                return self.verify_return(ctx, &binding, exhausted);
+            }
             require(binding["paused"] != true, UNAVAILABLE)?;
             let account = self.bucket_account()?;
-            self.root.synchronize_bucket(&account)?;
+            if let Err(error) = self.root.synchronize_bucket(&account) {
+                if error == sync::bucket::MIGRATING {
+                    return self.verify_return(ctx, &binding, false);
+                }
+                if error == Error("device_revoked")
+                    && self.setting(BUCKET)?.as_ref() == Some(&binding)
+                {
+                    let mut revoked = binding.clone();
+                    revoked["paused"] = json!(true);
+                    revoked["revoked"] = json!(true);
+                    revoked["reason"] = json!(error.0);
+                    self.save(BUCKET, Some(&binding), &revoked)?;
+                }
+                return Err(error);
+            }
             self.offer_cache(ctx, &binding);
             return Ok(());
         }
@@ -1156,6 +1179,8 @@ impl Host {
         let current = self.setting(BINDING)?.ok_or(DENIED)?;
         require(
             current["epoch"] == binding["epoch"]
+                && current["generation"] == binding["generation"]
+                && current["deviceId"] == binding["deviceId"]
                 && current["serverKey"] == binding["serverKey"]
                 && current["accountId"] == binding["accountId"]
                 && current["paused"] != true,
@@ -1264,7 +1289,8 @@ impl Host {
         Ok(
             (matches!(role["role"].as_str(), Some("receiver" | "hub" | "client"))
                 || role["phase"] == "ready")
-                && role["paused"] != true
+                && (role["paused"] != true
+                    || role["role"] == "bucket" && role["reason"] == notice::CHECKING)
                 && role["revoked"] != true
                 && role["accountId"]
                     .as_str()
@@ -1385,7 +1411,9 @@ impl Host {
                             }
                         });
                     let mut delay = Duration::from_millis(50);
-                let mut failures = 0;
+                    let mut failures = 0;
+                    let mut checks = 0;
+                    let mut check_after = Instant::now();
                     loop {
                         std::thread::park_timeout(delay);
                         let Some(host) = owner.upgrade() else { break };
@@ -1405,16 +1433,26 @@ impl Host {
                         delay = Duration::from_secs(6);
                         let tick = Instant::now();
             let remaining=host.replica_lease.lock().unwrap().as_ref().map_or(Duration::ZERO, |lease| LEASE_WINDOW.saturating_sub(lease.started.elapsed()));
-            let attempt = host
+                        if checks != 0 && tick < check_after {
+                            delay = check_after.saturating_duration_since(tick);
+                            continue;
+                        }
+                        let attempt = host
                             .eligible()
                             .unwrap_or(false)
-                            .then(|| host.synchronize_once(&Context::default()));
+                            .then(|| host.sync_round(&Context::default(), checks >= 24));
                         if matches!(attempt, Some(Err(error)) if error != Error("local_history_pending") && error != Error("device_revoked")) {
                     delay = delay.min(Duration::from_millis(250 << failures));
                     failures = (failures + 1).min(5);
                 } else {
                     failures = 0;
                 }
+                        if attempt == Some(Err(sync::bucket::MIGRATING)) {
+                            checks += 1;
+                            check_after = Instant::now() + delay;
+                        } else {
+                            checks = 0;
+                        }
                 if attempt == Some(Err(Error("local_history_pending"))) {
                             delay = Duration::from_millis(5);
                         } else if attempt == Some(Ok(()))

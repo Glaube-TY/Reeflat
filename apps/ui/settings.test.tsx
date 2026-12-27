@@ -6,7 +6,7 @@ import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
 import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
 import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
-import {readConflictText} from "./SyncSettings";
+import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 
 test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错误",async()=>{
@@ -140,6 +140,10 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     writes.push(input);
     const busy=initial==="maintenance-busy";
     return JSON.stringify({ok:true,result:{complete:!busy,candidates:3,reclaimableBytes:"4294967296",removed:input.reclaim?2:0,removedBytes:input.reclaim?"4294967296":"0",skipped:1,oldestSeconds:2592000,finishedAt:1750000000000,reason:busy?"busy":""}});
+   }
+   if(operationId==="platform.sync.bucket.read"&&initial==="sync-check-return"){
+    const pending=stage==="sync-check-return";stage="verified";
+    return JSON.stringify({ok:true,result:{...results[operationId] as object,mode:pending?"bucket":"hub",local:"bucket",kind:"s3",active:false,paused:true,pending,unconfirmed:pending,moved:!pending}});
    }
    if(operationId==="platform.sync.bucket.read"&&input.scope==="lan"){
     device.push(input);lan.servedBytes="17179873333";
@@ -304,6 +308,19 @@ test("等待其他设备切换时只能刷新，不能代为续办",async()=>{
   expect(writes).toEqual([]);
  }finally{app.dispose();}
 });
+test("独立存储回迁确认前仅允许重新核对，确认后直接继续",async()=>{
+ const {app,writes}=await settingsApp(1280,"sync-check-return");
+ try{
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("id:重新核对");
+  expect(app.shows("id:重试")).toBe(false);
+  expect(app.shows("id:继续同步")).toBe(false);
+  await app.press("id:重新核对");
+  await app.waitFor("text:已切换为数据中枢");
+  await app.waitFor("id:继续同步");
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
 test("改密与对端重新解锁分别提交，详情默认折叠",async()=>{
  for(const unlock of [false,true]){
   const {app,writes}=await settingsApp(1280,unlock?"sync-unlock":"sync-rotate");
@@ -378,6 +395,18 @@ for(const language of ["zh","en"] as const)test("移交方向与迁移目标明�
   }finally{app.dispose();}
  }
 });
+test("局域网流量按原始十进制计数保留精确字节",()=>{
+ for(const locale of ["zh","en"] as const){
+  const about=locale==="zh"?"约 ":"About ";
+  expect(formatLanBytes("0",locale)).toBe("0 B");
+  expect(formatLanBytes("1023",locale)).toBe("1,023 B");
+  expect(formatLanBytes("1024",locale)).toBe(about+"1.0 KiB · 1,024 B");
+  expect(formatLanBytes("4294967296",locale)).toBe(about+"4.0 GiB · 4,294,967,296 B");
+  expect(formatLanBytes("9007199254740993",locale,true)).toBe(about+"8.0 PiB\n9,007,199,254,740,993 B");
+  expect(formatLanBytes("18446744073709551615",locale,true)).toBe(about+"16.0 EiB\n18,446,744,073,709,551,615 B");
+  for(const invalid of [undefined,"","-1","18446744073709551616"])expect(formatLanBytes(invalid,locale)).toBe(locale==="zh"?"未知":"Unknown");
+ }
+});
 test("局域网加速遵守关闭偏好，按需刷新与核验本次字节来源",async()=>{
  const {app,writes,device}=await settingsApp(1280,"sync-lan");
  try{
@@ -386,13 +415,13 @@ test("局域网加速遵守关闭偏好，按需刷新与核验本次字节来�
   expect(app.shows(toggle)).toBe(false);expect(app.shows(verify)).toBe(false);
   await app.press(details);await app.waitFor(toggle);await app.scroll(content,1600);
   expect(app.accessibility(toggle)?.checked).toBe("false");
-  for(const value of ["17179869184 B","4500 B","15 ms","8 ms","失败回源次数"])expect(app.shows("text:"+value)).toBe(true);
-  await app.press("id:刷新统计");await app.waitFor("text:17179873333 B");
+  for(const value of ["约 16.0 GiB\n17,179,869,184 B","约 4.4 KiB\n4,500 B","15 ms","8 ms","失败回源次数"])expect(app.shows("text:"+value)).toBe(true);
+  await app.press("id:刷新统计");await app.waitFor("text:约 16.0 GiB\n17,179,873,333 B");
   expect(device).toEqual([{context:"ctx",scope:"lan"}]);expect(writes).toEqual([]);
-  await app.press(verify);await app.waitFor("text:内容一致 · 12582912 B · 209 ms");await app.waitFor("text:存储读入 12583333 B · 局域网读入 0 B");
+  await app.press(verify);await app.waitFor("text:内容一致 · 约 12.0 MiB · 12,582,912 B · 209 ms");await app.waitFor("text:存储读入 约 12.0 MiB · 12,583,333 B · 局域网读入 0 B");
   await app.press(toggle);await app.waitUntil(()=>app.accessibility(toggle)?.checked==="true");
-  expect(app.shows("text:内容一致 · 12582912 B · 209 ms")).toBe(false);
-  await app.press(verify);await app.waitFor("text:存储读入 0 B · 局域网读入 12583333 B");await app.waitFor("text:存储读取 0 次 · 0 ms");
+  expect(app.shows("text:内容一致 · 约 12.0 MiB · 12,582,912 B · 209 ms")).toBe(false);
+  await app.press(verify);await app.waitFor("text:存储读入 0 B · 局域网读入 约 12.0 MiB · 12,583,333 B");await app.waitFor("text:存储读取 0 次 · 0 ms");
   await app.press(toggle);await app.waitUntil(()=>app.accessibility(toggle)?.checked==="false");
   expect(writes).toEqual([{context:"ctx",action:"verify-attachment"},{context:"ctx",action:"lan",enabled:true},{context:"ctx",action:"verify-attachment"},{context:"ctx",action:"lan",enabled:false}]);
  }finally{app.dispose();}

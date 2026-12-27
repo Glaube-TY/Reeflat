@@ -574,7 +574,7 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
                 .rotate_bucket(&account, &password, &opaque()?)
                 .is_err()
         );
-        assert_eq!(source.synchronize_bucket(&account), Err(STALE));
+        assert_eq!(source.synchronize_bucket(&account), Err(MIGRATING));
         println!(
             "verified 17-entry snapshot, two-part archive, lost ack, competing cut and irreversible seal"
         );
