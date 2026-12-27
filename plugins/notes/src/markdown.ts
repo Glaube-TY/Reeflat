@@ -15,13 +15,7 @@ export interface Note {
 }
 function invalid(): never { throw new Error('Invalid Markdown frontmatter'); }
 function wellFormed(text: string) {
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff) {
-      const next = text.charCodeAt(++i);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) invalid();
-    } else if (c >= 0xdc00 && c <= 0xdfff) invalid();
-  }
+  if (/[\uD800-\uDFFF]/u.test(text)) invalid();
 }
 export function timestamp(value: Value | undefined): bigint {
   if (typeof value !== 'string') invalid();

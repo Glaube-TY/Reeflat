@@ -264,7 +264,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   let result:FileWriteOutcome;
   submitted=true;
   const direct={fileId,requestId,expectedRevision,source,...(expectedVersionId?{expectedVersionId}:{})};
-  if(bytes.length<=8192&&new TextEncoder().encode(JSON.stringify(direct)).length<=12000){
+  if(expectedRevision>0&&bytes.length<=8192&&new TextEncoder().encode(JSON.stringify(direct)).length<=12000){
    result=await preparedCall<FileWriteOutcome>('replace',direct);
   }else{
    const started=await preparedCall<FileWriteProgress|FileWriteOutcome>('source-begin',{fileId,requestId,expectedRevision,totalBytes:bytes.length,...(expectedVersionId?{expectedVersionId}:{})});

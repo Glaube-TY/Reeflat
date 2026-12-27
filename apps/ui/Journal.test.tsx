@@ -9,6 +9,7 @@ test("attachment lengths cross the host boundary without numeric coercion",()=>{
  for(const invalid of [1,"","0","01","1.0","-1","+1"," 1","9223372036854775808"])expect(validAttachmentLength(invalid)).toBe(false);
 });
 import {emptyDay,monthEntries} from "../../plugins/journal/src/month-entries";
+import {fitsBody,reviewBudget} from "../../plugins/capsules/src/limits";
 import {contentLimit,type Entry} from "../../plugins/journal/src/client";
 import {captureSource} from "../../plugins/capsules/src/Capture";
 
@@ -73,4 +74,14 @@ test("捕获区分纯链接与正文，附件下载规避设备名和路径",()=
  expect(safeAttachmentName("a../b?. ")).toBe("a--b-");
  expect(contentLimit({body:"字".repeat(21845)+"a"})).toBe(false);
  expect(contentLimit({body:"字".repeat(21846)})).toBe(true);
+});
+
+test("日记与胶囊独立检查 UTF-8、码元及转义预算",()=>{
+ const entry="🌊".repeat(16384),body="中".repeat(1732)+"\n";
+ expect(contentLimit({body:entry})).toBe(false);
+ expect(contentLimit({body:entry+"a"})).toBe(true);
+ expect(fitsBody("a".repeat(4096),reviewBudget)).toBe(true);
+ expect(fitsBody("a".repeat(4097),reviewBudget)).toBe(false);
+ expect(fitsBody(body,reviewBudget)).toBe(true);
+ expect(fitsBody(body+"a",reviewBudget)).toBe(false);
 });

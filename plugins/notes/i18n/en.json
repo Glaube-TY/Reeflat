@@ -118,6 +118,7 @@
   "notes.notesSidebar": "Notes sidebar",
   "notes.noteTitle": "Note title",
   "notes.noteTree": "Note tree",
+  "notes.shortenNote": "This note exceeds 4 MiB. Shorten it before saving. Your input is kept.",
   "notes.notSavedYourInputIsKeptRetry": "Not saved. Your input is kept. Retry.",
   "notes.notSubmittedYourInputIsKeptRetry": "Not submitted. Your input is kept. Retry.",
   "notes.numberOfNotes": "Number of notes",

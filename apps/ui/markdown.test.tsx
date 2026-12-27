@@ -1,6 +1,8 @@
 import {test,expect,open} from "nsh/test";
+import {codePoints,difference} from "./markdown/revisions";
+import {markdownIndex} from "./adapters";
 import {planTextMerge,resolveTextMerge} from "./markdown/merge";
-import {markdownBlocks,markdownHeadings} from "./markdown/structure";
+import {BlockDirectory,markdownBlocks,markdownHeadings} from "./markdown/structure";
 import {toggleFormat,listFormat,quoteFormat,headingLevel,insertBlock,link} from "./markdown/formatting";
 import {chooseWiki,wikiQuery} from "./markdown/completion";
 import {changeTable,markdownTables,tableCellAt,tableCells} from "./markdown/tables";
@@ -68,4 +70,204 @@ test("原生唯一 Editor 四模式和 MergeReview 冲突选项",async()=>{
   await app.press("id:set-preview");expect(app.texts().includes("image:asset.png:160")).toBe(true);
   await app.press("id:merge");expect(app.texts().includes("本机")).toBe(true);expect(app.texts().includes("远端")).toBe(true);
  }finally{app.dispose();}
+});
+
+for(const [scenario,expected] of [["lateDeletion","true|true|Ax词|true"],["lateCreation","true|1|本地|外部|true"]]){
+ test("笔记在途回包不锁死候选或推进未展示的父版 "+scenario,async()=>{
+  let allocated=33;
+  const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{handlers:{command:(packet:unknown)=>JSON.stringify({ok:true,id:JSON.parse(String(packet)).id,result:"01000000-0000-7000-8000-"+String(++allocated).padStart(12,"0")})}}});
+  try{
+   await app.waitFor("text:opened");await app.host.send(scenario,"");
+   await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
+   expect(app.texts().find(value=>value.includes("|"))).toBe(expected);
+  }finally{app.dispose();}
+ });
+}
+
+test("聚焦后外部换版，继续键入不能以未显示的父版提交",async()=>{
+ for(const external of ["B","A"]){
+  const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{handlers:{command:(packet:unknown)=>JSON.stringify({ok:true,id:JSON.parse(String(packet)).id,result:"01000000-0000-7000-8000-000000000011"})}}});
+  try{
+   await app.waitFor("text:opened");await app.host.send("focus","");await app.keyboard.press("end");
+   await app.host.send("external",external);await app.waitFor("text:read 2");
+   expect(app.texts().includes("A")).toBe(true);await app.type("label:正文","x");await app.host.send("save","");
+   await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
+   expect(app.texts().find(value=>value.includes("|"))).toBe(external==="B"?"false|true|0|Second|B|Ax":"true|false|2|Second|Ax|Ax");
+  }finally{app.dispose();}
+ }
+});
+
+test("实时段落软换行按实际排版增高，删回单行后收拢",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:316,height:720,platform:"windows",host:{handlers:{}}});
+ function height(){
+  const pending=app.layoutTree();
+  while(pending.length){
+   const node=pending.pop()!;
+   if(node.testID==="markdown-input")return node.frame.height;
+   pending.push(...node.children);
+  }
+  return 0;
+ }
+ try{
+  await app.host.send("document",JSON.stringify({body:"a",mode:"live",embedded:true}));
+  await app.host.send("focus","1");await app.waitFor("id:markdown-input");
+  const single=height();
+  await app.type("id:markdown-input","长链接测试".repeat(30));
+  await app.wait(64);
+  if(!single||height()<single+44)throw Error("height "+single+" -> "+height());
+  await app.keyboard.press("mod+a");await app.keyboard.press("backspace");
+  await app.wait(64);expect(height()).toBe(single);
+ }finally{app.dispose();}
+});
+
+test("增量目录在重复段落、围栏和跨页语法变化后与完整扫描一致",()=>{
+ const body="一\n\n一\n\n".repeat(250)+"# 末尾\n\n[注]: https://example.org";
+ const initial=new BlockDirectory(body);
+ for(const inserted of ["新增\n\n","x","~~~\n","~~~\n# 代码\n~~~\n","- 项目\n\n  继续\n\n","|h|\n|---|\n|x|\n\n"]){
+  const at=3*260,next=body.slice(0,at)+inserted+body.slice(at);
+  const catalog=new BlockDirectory(next,initial,difference(body,next,at));
+  const rows=Array.from({length:catalog.length},(_,index)=>catalog.at(index));
+  const key=(row:typeof rows[number])=>[row.from,row.to,row.kind,row.source];
+  expect(rows.map(key)).toEqual(markdownBlocks(next).map(key));
+  expect(new Set(rows.map(row=>row.id)).size).toBe(rows.length);
+  expect(catalog.at(0).id).toBe(initial.at(0).id);
+  if(inserted!=="~~~\n")expect(rows.at(-1)!.id).toBe(initial.at(initial.length-1).id);
+ }
+ const text="🌊\n\n中\n😀\n",index=markdownIndex(text);
+ for(let at=0;at<=text.length;at++)expect(index.offset(index.position(at))).toBe(at);
+ expect(codePoints(text)).toBe(Array.from(text).length);
+});
+
+test("同文档 A 与 B 分段编辑，跨分栏撤销与重做绝不串段",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:960,height:720,platform:"windows",host:{handlers:{}}});
+ async function snapshot(value:string){
+  await app.host.send("snapshot","");
+  expect(app.texts().find(text=>text.includes("|"))).toBe(value.length+"|"+value);
+ }
+ try{
+  await app.host.send("document",JSON.stringify({body:"A\n\nB",mode:"live",embedded:true}));
+  await app.host.send("focus","1");await app.keyboard.press("end");await app.type("id:markdown-input","x");
+  await snapshot("Ax\n\nB");
+  await app.host.send("focus","5");await app.keyboard.press("end");await app.type("id:markdown-input","y");
+  await snapshot("Ax\n\nBy");
+  await app.keyboard.press("mod+z");await snapshot("Ax\n\nB");
+  await app.keyboard.press("mod+shift+z");await snapshot("Ax\n\nBy");
+  await app.press("id:set-split");await app.host.send("focus","6");
+  await app.keyboard.press("mod+z");await snapshot("Ax\n\nB");
+  await app.press("id:set-live");await app.host.send("focus","5");
+  await app.keyboard.press("mod+z");await snapshot("A\n\nB");
+  await app.keyboard.press("mod+y");await snapshot("Ax\n\nB");
+  await app.keyboard.press("mod+y");await snapshot("Ax\n\nBy");
+ }finally{app.dispose();}
+});
+
+test("直接调用共享编辑器遇外部换版保留两份，不提交错版",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:960,height:720,platform:"windows",host:{handlers:{}}});
+ try{
+  await app.host.send("document",JSON.stringify({body:"A",mode:"source"}));
+  await app.host.send("focus","1");await app.keyboard.press("end");
+  await app.host.send("external","B");await app.type("id:markdown-input","x");
+  await app.host.send("snapshot","");
+  expect(app.texts().includes("1|B")).toBe(true);
+  expect(app.texts().includes("Ax")).toBe(true);
+  expect(app.texts().includes("B")).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("长文边界、密集标题、单巨段和长围栏在原生列表保留尾段并可编辑",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:960,height:720,platform:"windows",host:{handlers:{}}});
+ try{
+  for(const length of [65535,65536,65537,100000,500000]){
+   const body="# 标题\n\n一段普通的中文内容和 [[双链]]。\n\n";
+   await app.host.send("document",JSON.stringify({body,length,mode:"preview",embedded:true}));
+   await app.host.send("focus",String(length-1));await app.wait(64);
+   expect(app.texts().some(text=>text.includes("尾部END"))).toBe(true);
+   expect(JSON.stringify(app.layoutTree()).length<300000).toBe(true);
+   await app.press("id:set-live");await app.host.send("focus",String(length));
+   await app.host.send("insert","x");await app.host.send("snapshot","");
+   expect(app.texts().some(text=>text.startsWith((length+1)+"|")&&text.endsWith("尾部ENDx"))).toBe(true);
+  }
+  for(const body of ["海","~~~ts\n"+"代码\n".repeat(166665)]){
+   await app.host.send("document",JSON.stringify({body,length:500000,mode:"live",embedded:true}));
+   await app.host.send("focus","500000");await app.host.send("insert","x");await app.host.send("snapshot","");
+   expect(app.texts().some(text=>text.startsWith("500001|")&&text.endsWith("尾部ENDx"))).toBe(true);
+  }
+ }finally{app.dispose();}
+},30000);
+
+test("组合输入期间不发布候选，不接受外部替换或模式切换",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:890,height:640,platform:"windows",host:{handlers:{}}});
+ try{
+  await app.host.send("document",JSON.stringify({body:"原",mode:"source"}));
+  await app.host.send("focus","1");
+  await app.compose("id:markdown-input","pin");
+  await app.host.send("snapshot","");expect(app.texts().includes("1|原")).toBe(true);
+  await app.host.send("external","另");
+  await app.compose("id:markdown-input","");
+  await app.type("id:markdown-input","拼");
+  await app.host.send("snapshot","");expect(app.texts().includes("1|另")).toBe(true);
+  expect(app.texts().some(value=>value.includes("拼"))).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("分栏长文的最后一段与第一个标题可双向定位",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:1060,height:760,platform:"windows",host:{handlers:{}}});
+ try{
+  await app.host.send("document",JSON.stringify({body:"# 长文标题\n\n"+"正文".repeat(28)+"\n\n",length:500000,mode:"split"}));
+  await app.host.send("focus","500000");await app.wait(100);
+  await app.host.send("insert","x");await app.host.send("snapshot","");
+  expect(app.texts().some(value=>value.startsWith("500001|")&&value.endsWith("尾部ENDx"))).toBe(true);
+  await app.host.send("focus","0");await app.wait(100);
+  expect(app.texts().includes("长文标题")).toBe(true);
+ }finally{app.dispose();}
+},20000);
+
+test("保存确认带回外部改动时，下一键仍以所见正文为准",async()=>{
+ const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{params:{multiline:true},handlers:{command:(packet:unknown)=>JSON.stringify({ok:true,id:JSON.parse(String(packet)).id,result:"01000000-0000-7000-8000-000000000012"})}}});
+ try{
+  await app.waitFor("text:opened");await app.host.send("focus","1");await app.keyboard.press("end");
+  await app.type("id:markdown-input","x");
+  await app.host.send("parallel","");
+  await app.host.send("save","");await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
+  const first=app.texts().find(value=>value.includes("|"))!;
+  expect(first.includes("true|false|2|First|Ax\n=\nB|Ax\n=\nZ")).toBe(true);
+  await app.type("id:markdown-input","y");await app.host.send("save","");
+  await app.waitUntil(()=>app.texts().some(value=>value.includes("|")&&value!==first));
+  expect(app.texts().find(value=>value.includes("|"))?.includes("|First|Ax\n=\nB|Axy\n=\nZ")).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("巨段窗口增删与页首插入保留全部字符与唯一身份",()=>{
+ for(const delta of ["x",""]){
+  const before="甲".repeat(13000),after=before.slice(0,4095)+delta+before.slice(delta?4095:4096);
+  const rows=new BlockDirectory(after,new BlockDirectory(before),difference(before,after,4095));
+  const end=after.length-(before.length-4096),tail=rows.outside(0,end,true);
+  const restored=after.slice(0,end)+Array.from({length:tail.length},(_,i)=>tail.at(i).source).join("");
+  expect(restored===after).toBe(true);
+ }
+ const old=new BlockDirectory("A\n\nB"),next=new BlockDirectory("X\n\nA\n\nB",old,{from:0,removed:"",inserted:"X\n\n"});
+ expect(next.at(0).id===next.at(1).id).toBe(false);
+ expect(next.at(1).id).toBe(old.at(0).id);
+});
+
+test("删除时收齐组合词，另存超限保稿，缩短后按同一新身份分片重试",async()=>{
+ let allocated=1000;
+ const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{handlers:{command:(packet:unknown)=>JSON.stringify({ok:true,id:JSON.parse(String(packet)).id,result:"01000000-0000-7000-8000-"+String(++allocated).padStart(12,"0")})}}});
+ try{
+  await app.waitFor("text:opened");await app.host.send("recover","");
+  await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
+  expect(app.texts().find(value=>value.includes("|"))).toBe("true|2|true|true|true|false");
+ }finally{app.dispose();}
+});
+
+test("跨块引用按需采纳，长文内代码、图片、表格与嵌套大纲各自独立",()=>{
+ const source="# 一\n\n## 二\n\n[读][书]和脚注[^海]\n\n"+"正文\n\n".repeat(18000)+"[书]: note.md\n\n[^海]: 解释\n\n|甲|乙|\n|---|---|\n|丙|丁|\n\n# 三";
+ const directory=new BlockDirectory(source);
+ expect(directory.references("[读][书]和脚注[^海]")).toBe("[书]: note.md\n\n[^海]: 解释");
+ expect(directory.references("不相关")).toBe("");
+ expect(directory.headings().map(item=>[item.text,item.children,item.to])).toEqual([["一",true,source.lastIndexOf("# 三")],["二",false,source.lastIndexOf("# 三")],["三",false,source.length]]);
+ expect(directory.at(directory.length-2).kind).toBe("table");
+ const mixed="`[[隐藏]] ![图](wrong.png)` [[甲]] ![图](a.png)";
+ expect(linkedMarkdown(mixed).anchors).toEqual(["甲"]);
+ expect(imageSpans(mixed).map(image=>image.src)).toEqual(["a.png"]);
 });

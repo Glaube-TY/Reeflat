@@ -1,5 +1,5 @@
 import {TextView,type TextViewBlock,type TextViewListItem} from "nsh/base";
-import {previewLimit} from "./structure";
+
 
 const parse=(source:string)=>TextView.parse(source,{html:false,math:false,alerts:false});
 function tasks(document:ReturnType<typeof parse>){
@@ -18,7 +18,7 @@ function tasks(document:ReturnType<typeof parse>){
  return items;
 }
 export function taskOffset(source:string,index:number,checked:boolean){
- if(!Number.isSafeInteger(index)||index<0||source.length>previewLimit)return;
+ if(!Number.isSafeInteger(index)||index<0)return;
  const document=parse(source),items=tasks(document);
  const target=items[index];
  if(!target||target.checked===checked)return;

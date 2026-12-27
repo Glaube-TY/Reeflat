@@ -74,6 +74,7 @@
   "tasks.deleteThisReminder": "删除此提醒",
   "tasks.descending": "降序",
   "tasks.descendingSwitchToAscending": "降序，切换为升序",
+  "tasks.shortenDescription": "正文超过 1 MiB。请缩短后保存，输入已保留。",
   "tasks.descriptionSaveOrReadUnconfirmedInputKept": "正文保存或读取未确认，输入已保留。",
   "tasks.discardProposedChanges": "放弃拟定的规则变更",
   "tasks.done": "完成",

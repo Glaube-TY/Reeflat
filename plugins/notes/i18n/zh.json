@@ -118,6 +118,7 @@
   "notes.notesSidebar": "笔记侧栏",
   "notes.noteTitle": "文档标题",
   "notes.noteTree": "文档树",
+  "notes.shortenNote": "笔记超过 4 MiB。请缩短后保存，输入已保留。",
   "notes.notSavedYourInputIsKeptRetry": "尚未保存，输入已保留。请重试。",
   "notes.notSubmittedYourInputIsKeptRetry": "尚未提交，输入已保留。请重试。",
   "notes.numberOfNotes": "显示篇数",

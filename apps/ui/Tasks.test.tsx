@@ -1,7 +1,7 @@
 import {createTasksClient} from "../../plugins/tasks/src/client";
 import {todayTime} from "../../plugins/tasks/src/views/today";
 import {needsTaskRefresh,recurrenceZone} from "../../plugins/tasks/src/views/main";
-import {expect,test} from "nsh/test";
+import {expect,open,test} from "nsh/test";
 import {resetSelection,selectRange,deadlineDraft} from "../../plugins/tasks/src/Batch";
 import {taskError,taskMoment} from "../../plugins/tasks/src/Details";
 import {localDate,utcDate} from "./Dialog";
@@ -93,4 +93,46 @@ test("任务同版本返回保留已呈现列表，首次、变化和失败允�
  expect(needsTaskRefresh(2,2,false)).toBe(false);
  expect(needsTaskRefresh(2,3,false)).toBe(true);
  expect(needsTaskRefresh(2,2,true)).toBe(true);
+});
+
+test("正文拒绝异版分页、保存后回读换版与超限输入",async()=>{
+ let reads=0;
+ const mixed=createTasksClient(async()=>({fileId:"f",revision:7,versionId:++reads===1?"a":"b",text:"x",nextOffset:reads===1?1:null}));
+ expect(await mixed.body("t").then(()=>false,()=>true)).toBe(true);
+ const sent:string[]=[],calls:string[]=[],text="a".repeat(1023)+"🌊\ufeff";
+ const api=createTasksClient(async(operation,input)=>{
+  calls.push(operation);
+  if(operation==="body-begin")return null;
+  if(operation==="body-state")return {status:"uploading",revision:1,receivedBytes:0,ready:false};
+  if(operation==="body-append"){
+   sent.push((input as {text:string}).text);
+   return {status:"uploading",revision:sent.length+1,receivedBytes:new TextEncoder().encode(sent.join("")).length,ready:sent.length===2};
+  }
+  if(operation==="body-commit")return {status:"committed",fileId:"f",revision:8};
+  if(operation==="body-read")return {fileId:"f",revision:9,text:"其他正文",nextOffset:null};
+  throw Error(operation);
+ },{allocateId:async()=>"request"});
+ const before={fileId:"f",revision:7};
+ expect(await api.saveBody("t",before,"🌊".repeat(262144)+"x").then(()=>"",e=>e.code)).toBe("body_too_large");
+ expect(calls).toEqual([]);
+ const saved=await api.saveBody("t",before,text);
+ expect(sent.join("")).toBe(text);
+ expect("superseded" in saved&&saved.superseded).toBe(true);
+ expect(saved.text).toBe("其他正文");
+});
+
+test("任务正文聚焦换版时保留两份，输入追平后继续以已见版保存",async()=>{
+ for(const latest of ["B","Ax"]){
+  const app=await open("./TaskBodyWitness.tsx",{platform:"windows",width:780,height:700,host:{handlers:{}}});
+  try{
+   await app.waitFor("text:read 1");await app.press("text:A");
+   await app.waitFor("id:markdown-input");await app.keyboard.press("end");
+   await app.host.send("external",latest);await app.waitFor("text:read 2");
+   await app.type("id:markdown-input","x");
+   if(latest==="Ax")await app.type("id:markdown-input","y");
+   await app.host.send("flush","");await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
+   expect(app.texts().find(value=>value.includes("|"))).toBe(latest==="Ax"?"true|2|Axy":"false|0|B");
+   if(latest==="B")expect(app.texts().includes("Ax")).toBe(true);
+  }finally{app.dispose();}
+ }
 });

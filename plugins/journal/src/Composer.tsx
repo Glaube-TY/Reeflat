@@ -5,6 +5,7 @@ import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {DateInput,TimeInput,anchored} from "../../../apps/ui/DateControls";
 import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
 import {Editor,type MarkdownHandle} from "../../../apps/ui/markdown/Editor";
+import {codePoints} from "../../../apps/ui/markdown/revisions";
 import {AttachmentIcon,journalResources} from "./Attachments";
 import {dateInput,timeLabel} from "./dates.js";
 import {AssetImportError,blankEntry,contentLimit,draftFrom,isRejected,sameInput,type Draft,type Entry,type JournalClient,type Translate} from "./client";
@@ -341,13 +342,13 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
     </View>
    </View>
    {!p.readOnly&&!item().revision&&!item().body.trim()&&!item().attempt&&<Templates t={t} touch={touch} insert={insert}/>}
-   <Editor embedded bind={value=>editor=value} source={item().body} onChange={body=>{if(item().body!==body)change({body});}} label={t("journal.journalBody")}
+   <Editor embedded resetToken={item().entryId} bind={value=>editor=value} source={item().body} onChange={body=>{if(item().body!==body)change({body});}} label={t("journal.journalBody")}
     profile="compact" touch={touch} locale={p.locale} readOnly={p.readOnly||!!removalRequest()} onCompositionChange={composition}
     options={{mode:p.readOnly?"preview":"live",toolbar:toolbar(),placeholder:t("journal.captureThisMoment")}}
     onFiles={(files,uri,large)=>{if(large||uri)message.set(t("journal.chooseAttachmentsUpTo1Mb"));else void importFiles(files);}}
     onLink={resources.link} image={resources.image}/>
    <View class="flex-row items-center" style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:6,paddingBottom:12,flexWrap:"wrap",gap:6}}>
-    {picker()}<Text role="status" style={{marginLeft:"auto",fontSize:12,color:theme()["text-muted"]}}>{Array.from(item().body).length+t("journal.chars")+"  "+(saving()?t("journal.saving"):state()==="saved"&&!dirty()?t("journal.savedLocally"):"")}</Text>
+    {picker()}<Text role="status" style={{marginLeft:"auto",fontSize:12,color:theme()["text-muted"]}}>{codePoints(item().body)+t("journal.chars")+"  "+(saving()?t("journal.saving"):state()==="saved"&&!dirty()?t("journal.savedLocally"):"")}</Text>
    </View>
    {problem()}
   </View>;

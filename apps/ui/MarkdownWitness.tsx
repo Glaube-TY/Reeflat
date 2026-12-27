@@ -1,15 +1,25 @@
-import {mount,signal,Text,View} from "nsh";
-import {Editor} from "./markdown/Editor";
+import {host,cleanup,mount,signal,Text,View} from "nsh";
+import {Editor,type MarkdownHandle} from "./markdown/Editor";
 import {TextMergeReview} from "./markdown/MergeReview";
 import {LayerHost} from "./LayerHost";
 import type {EditorMode} from "./editor-options";
 
 function Witness(){
  const mode=signal<EditorMode>("live"),source=signal("# 原题\n\n🌊正文\n\n<img src=\"asset.png\" alt=\"图\" width=\"160\">"),merge=signal(false),saved=signal("");
+ const documentId=signal(0),embedded=signal(false);
+ let editor:MarkdownHandle;
+ cleanup(host.on("document",value=>{
+  const next=JSON.parse(String(value));
+  mode.set(next.mode);embedded.set(!!next.embedded);source.set(next.length?next.body.repeat(Math.ceil(next.length/next.body.length)).slice(0,next.length-5)+"尾部END":next.body);documentId.set(documentId()+1);
+ }));
+ cleanup(host.on("insert",value=>{if(!editor.insert(String(value)))throw Error("insert");}));
+ cleanup(host.on("focus",value=>editor.navigate(Number(value))));
+ cleanup(host.on("external",value=>source.set(String(value))));
+ cleanup(host.on("snapshot",()=>saved.set(source().length+"|"+source().slice(-16))));
  return <View class="flex-1">{(["source","live","preview","split"] as const).map(value=><View role="button" testID={"set-"+value} onPress={()=>{merge.set(false);mode.set(value);}}><Text>{value}</Text></View>)}
  <View role="button" testID="merge" onPress={()=>merge.set(true)}><Text>merge</Text></View>
  {merge()?<TextMergeReview base="旧稿" local="本机" remote="远端" locale="zh" onApply={async body=>{saved.set(body);}}/>:
- <Editor label="正文" profile="full" locale="zh" options={{mode:mode()}} source={source()} image={image=><Text>{"image:"+image.src+":"+image.width}</Text>} onChange={next=>source.set(next)}/>}
+ <Editor resetToken={documentId()} embedded={embedded()} bind={actions=>editor=actions} label="正文" profile="full" locale="zh" options={{mode:mode(),toolbar:!embedded()}} source={source()} image={image=><Text>{"image:"+image.src+":"+image.width}</Text>} onChange={next=>source.set(next)}/>}
  <Text>{saved()}</Text><LayerHost/></View>;
 }
 mount(Witness);

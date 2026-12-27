@@ -107,3 +107,30 @@ test("仅移动卡片的显式交互携带当前代次，拒绝后不重发",asy
   session.close();
  }
 });
+
+test("新身份分片保存跨 UTF-8 边界，超限一字节不提交",async()=>{
+ const fileId=newReeflatId(),requestId=newReeflatId(),limit=4194304;
+ const raw=createNote(fileId,"文档",new Date().toISOString(),"",["标签"],null).source;
+ const source=raw+"a".repeat(8191-new TextEncoder().encode(raw).length)+"🌊"+"b".repeat(limit-8195),received=new Uint8Array(limit);
+ let offset=0,revision=0,calls=0;
+ const client=createNotesClient(async(operation,input)=>{
+  calls++;
+  const part=input as {revision:number;offset:number;contentBase64:string};
+  if(operation==="workspace")return {items:[],totalCount:0,nextCursor:null};
+  if(operation==="check-title")return {error:null};
+  if(operation==="publish")return {status:"ready",fileId,revision:1};
+  if(operation==="source-commit")return {status:"committed",fileId,requestId,revision:1,versionId:newReeflatId()};
+  if(operation==="source-append"){
+   const bytes=Uint8Array.from(atob(part.contentBase64),char=>char.charCodeAt(0));
+   if(part.offset!==offset||part.revision!==revision||bytes.length!==8192)throw Error("slice");
+   received.set(bytes,offset);offset+=bytes.length;revision++;
+   if(revision%16===0)await new Promise(resolve=>setTimeout(resolve,0));
+  }else if(operation!=="source-begin")throw Error(operation);
+  return {status:"uploading",fileId,requestId,revision,expectedRevision:0,totalBytes:limit,receivedBytes:offset,ready:offset===limit};
+ });
+ expect((await client.writeSource(fileId,requestId,0,source)).status).toBe("committed");
+ expect(revision).toBe(512);expect(new TextDecoder().decode(received)===source).toBe(true);
+ const before=calls;
+ const failure=await client.writeSource(fileId,newReeflatId(),0,source+"x").catch(error=>error);
+ expect(failure.phase).toBe("not-submitted");expect(failure.cause.code).toBe("body_too_large");expect(calls).toBe(before);
+},30000);

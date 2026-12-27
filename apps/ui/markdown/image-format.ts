@@ -1,4 +1,4 @@
-import {markdownBlocks} from "./structure";
+import {inlineCode,markdownBlocks} from "./structure";
 export type ImageAlignment='left'|'center'|'right';
 export interface ImageSpan {from:number;to:number;srcFrom?:number;srcTo?:number}
 export interface MarkdownImage extends ImageSpan {src:string;alt:string;title:string;width?:number;height?:number;align?:ImageAlignment}
@@ -11,16 +11,14 @@ function decoded(value:string){
 }
 export function imageSpans(source:string):MarkdownImage[]{
  const images:MarkdownImage[]=[];
+ if(!/!\[|<img/i.test(source))return images;
  for(const block of markdownBlocks(source)){
   if(block.kind==="codeBlock")continue;
+  const inline=inlineCode(block.source);
   const pattern=/<img\s+((?:[^<>"'\r\n]|"[^"\r\n]*"|'[^'\r\n]*'){1,4090})\/?\s*>|!\[((?:\\.|[^\]\\\r\n]){0,512})\]\(\s*(<[^>\r\n]{1,2048}>|(?:\\.|[^\s)\\]){1,2048})(?:\s+["']([^"'\r\n]{0,512})["'])?\s*\)/gi;
   for(const match of block.source.matchAll(pattern)){
    const from=block.from+match.index!,to=from+match[0].length;
-   const prefix=block.source.slice(0,match.index);
-   if(/(^|[^\\])(?:\\\\)*\\$/.test(prefix))continue;
-   const code=prefix.match(/(?<!\\)\x60+/g)??[];
-   let open=0;for(const marker of code){if(open===marker.length)open=0;else if(open===0)open=marker.length;}
-   if(open)continue;
+   if(inline(match.index!))continue;
    if(match[1]===undefined){
     const href=match[3].startsWith("<")?match[3].slice(1,-1):match[3];
     images.push({from,to,src:decoded(href),alt:decoded(match[2]),title:decoded(match[4]??"")});

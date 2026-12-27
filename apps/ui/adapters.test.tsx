@@ -97,3 +97,13 @@ test("只允许关闭最上层", () => {
   expect(layers.close("mode")).toBe(false);
   expect(layers.top()?.kind).toBe("dialog");
 });
+
+test("保留展示基线、最近提交和焦点内的待采纳快照",()=>{
+ const state=sharedDraft("A");
+ state.focus(true);state.input("Ax");
+ expect(state.submitted()).toBe("Ax");
+ state.receive("Ax");state.receive("B");
+ expect(state.input("Axy")).toEqual({displayed:"Ax",pending:"B"});
+ expect(state.snapshot().local).toBe("Axy");
+ state.resolve("B");expect(state.snapshot().pending).toBe(undefined);
+});

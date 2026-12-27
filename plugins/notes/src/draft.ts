@@ -4,7 +4,7 @@ import {OperationError} from "../../../packages/contracts/src/index";
 import {editorProtection} from "../../../apps/ui/view-host";
 import {WriteAttemptError,sameValue} from "../../../sdk/plugin/sync.js";
 import {NoteMergeError,NoteTitleError,titleErrorText,type OpenNote,type NotesClient} from "./client";
-import {createNote,editNote,parseNote} from "./markdown";
+import {createNote,editNote,parseNote,type Note} from "./markdown";
 import {mergeNote} from "./merge.ts";
 import {noteNameError} from "./paths";
 
@@ -14,7 +14,20 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  const current=signal<OpenNote|null>(null),pending=signal(false),status=signal(""),problem=signal(""),titleError=signal(""),deleted=signal(false),merge=signal(false);
  const saving=signal(false),creating=signal(false),reading=signal(false),attempt=signal<Attempt|undefined>(undefined),failedCreation=signal(false),parked=signal(new Map<string,Parked>());
  const composing=signal(false),blocked=signal(false),invalid=signal(false);
+ const offered=signal<OpenNote|null>(null);
+ let focused=false,removed=false;
+ function markDeleted(){
+  removed=false;offered.set(null);deleted.set(true);pending.set(true);problem.set(t("deletedDraftKept"));
+ }
  const protect=editorProtection();
+ const headers=new WeakMap<Note,Note>();
+ function editDraft(note:Note,fields:Parameters<typeof editNote>[1],body:string){
+  const prefix=headers.get(note)??{...note,source:note.source.slice(0,note.bodyStart),body:""};
+  const stamped=editNote(prefix,fields,"",new Date().toISOString());
+  const header=body&&!stamped.source.endsWith("\n")?parseNote(stamped.source+"\n"):stamped;
+  const next=Object.freeze({...header,source:header.source+body,body});
+  headers.set(next,header);return next;
+ }
  let generation=0,conflicts=0,alive=true,timer:ReturnType<typeof setTimeout>,observeTimer:ReturnType<typeof setTimeout>,flight:Promise<boolean>|undefined;
  let reader:AbortController|undefined;
  const unsaved=()=>pending()||!!attempt()||creating()||saving()||composing()||invalid()||blocked()||!!parked().size;
@@ -26,6 +39,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  }
  function show(value:OpenNote|null,dirty=false){
   clearTimeout(timer);clearTimeout(observeTimer);generation++;conflicts=0;
+  offered.set(null);removed=false;
   current.set(value);pending.set(dirty);merge.set(!!value?.conflict);deleted.set(false);attempt.set(undefined);failedCreation.set(false);
   problem.set("");titleError.set("");invalid.set(false);status.set(t(dirty?"unsaved":"saved"));
  }
@@ -35,8 +49,15 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   if(body===before.note.body&&!Object.keys(fields).length)return true;
   pending.set(true);status.set(t("unsaved"));problem.set("");titleError.set("");
   try{
-   const note=editNote(before.note,fields,body??before.note.body,new Date().toISOString());
-   current.set({...before,note});invalid.set(false);
+   const note=editDraft(before.note,fields,body??before.note.body);
+   const latest=offered();
+   offered.set(null);
+   if(latest){
+    const merged=mergeNote(before.baseline??before.note,note,latest.note);
+    if(merged&&merged.body===note.body)current.set({...latest,note:merged});
+    else{current.set({...before,note});merge.set(true);problem.set(t("mergeRequired"));}
+   }else current.set({...before,note});
+   invalid.set(false);
    if(fields.title!==undefined){
     const error=noteNameError(fields.title);
     if(error)titleError.set(titleErrorText(error,zh));
@@ -49,6 +70,10 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  function accept(before:OpenNote,canonical:OpenNote,creating=false){
   const latest=current();
   if(!latest||latest.file.fileId!==before.file.fileId)return false;
+  if(creating&&(canonical.file.revision>1||canonical.note.body!==before.note.body)){
+   current.set({...latest,file:{fileId:before.file.fileId,revision:1},baseline:before.note});
+   creating=false;
+  }
   let note=canonical.note;
   if(creating){
    const changes=Object.fromEntries(["title","tags","parentId","icon"].filter(key=>!sameValue(before.note.fields[key],latest.note.fields[key])||key==="icon"&&latest.note.fields.icon).map(key=>[key,latest.note.fields[key]]));
@@ -58,8 +83,12 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    if(!merged){merge.set(true);pending.set(true);problem.set(t("mergeRequired"));return false;}
    note=merged;
   }
-  current.set({...canonical,note,baseline:canonical.note});
   const dirty=note.source!==canonical.note.source;
+  const confirmed={...canonical,note,baseline:canonical.note};
+  if(note.body!==latest.note.body&&!creating){
+   if(dirty){merge.set(true);pending.set(true);problem.set(t("mergeRequired"));return false;}
+   offered.set(confirmed);
+  }else current.set(confirmed);
   conflicts=0;pending.set(dirty);merge.set(!!canonical.conflict);problem.set("");status.set(t(dirty?"unsaved":"saved"));refresh();
   if(dirty)schedule();
   return !dirty&&!canonical.conflict;
@@ -78,7 +107,9 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    if(result.status==="superseded"&&"expectedRevision" in result&&result.expectedRevision===revision&&result.currentRevision>revision){
     const prepared=await api.prepareEdit(current()!);
     if(!alive||attempt()!==original)return;
-    current.set(prepared);attempt.set(undefined);pending.set(true);problem.set("");schedule();return;
+    attempt.set(undefined);pending.set(true);
+    if(prepared.note.body!==current()?.note.body){merge.set(true);problem.set(t("mergeRequired"));return;}
+    current.set(prepared);problem.set("");schedule();return;
    }
    if(result.status!=="committed"||result.revision!==revision+1)throw Error("unknown");
    await api.acknowledge(result);
@@ -111,11 +142,13 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    const reason=error instanceof WriteAttemptError?error.cause:error;
    status.set(t("unsaved"));
    if(error instanceof NoteMergeError){merge.set(true);problem.set(t("mergeRequired"));}
+   else if(reason instanceof OperationError&&reason.code==="body_too_large")problem.set(t("shortenNote"));
    else if(reason instanceof NoteTitleError)titleError.set(titleErrorText(reason.reason,zh));
    else if(error instanceof WriteAttemptError&&["committed","unknown"].includes(error.phase))watch({before,submitted,requestId,creating:false});
    else if(reason instanceof OperationError&&reason.code==="conflict"&&++conflicts<=3){status.set(t("mergingChanges"));schedule(350);}
    else if(reason instanceof OperationError&&reason.code==="not_found"&&await api.currentIsMissing(before.file.fileId).catch(()=>false)){
-    deleted.set(true);problem.set(t("deletedDraftKept"));
+    if(ticket!==generation||!alive)return false;
+    if(composing())removed=true;else markDeleted();
    }else problem.set(t("notSavedYourInputIsKeptRetry"));
    return false;
   }finally{saving.set(false);}
@@ -131,13 +164,13 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  }
  async function select(fileId:string){
   if(current()?.file.fileId===fileId)return true;
-  if(!await save()||!alive)return false;
+  if(!await save()||!alive||pending()||composing()||deleted())return false;
   reader?.abort();reader=new AbortController();
   const abort=reader;
   reading.set(true);
   try{
    const retained=parked().get(fileId),value=retained?.value??await api.read(fileId,undefined,abort.signal);
-   if(!alive||abort.signal.aborted||pending())return false;
+   if(!alive||abort.signal.aborted||pending()||composing()||deleted())return false;
    show(value,!!retained);
    if(retained){
     const others=new Map(parked());others.delete(fileId);parked.set(others);
@@ -154,29 +187,36 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   creating.set(true);
   let id:string,requestId:string;
   try{
+   if(source?.file.revision&&!recovering)title=await api.suggestTitle(title,parentId);
    [id,requestId]=await Promise.all([source&&!source.file.revision?source.file.fileId:allocate(),allocate()]);
   }catch{problem.set(t("notSavedYourInputIsKeptRetry"));return false;}
   finally{creating.set(false);}
   if(!alive||!writable()||blocked()||current()!==previous)return false;
-  const initial:OpenNote=source&&!source.file.revision?source:{file:{fileId:id,revision:0},note:createNote(id,title,new Date().toISOString(),source?.note.body??"",source?.note.fields.tags as string[]??[],parentId)};
+  let initial:OpenNote;
+  try{
+   initial=source&&!source.file.revision?source:{file:{fileId:id,revision:0},note:createNote(id,title,new Date().toISOString(),source?.note.body??"",source?.note.fields.tags as string[]??[],parentId)};
+   if(source?.file.revision&&source.note.fields.icon)initial={...initial,note:editNote(initial.note,{icon:source.note.fields.icon},initial.note.body,String(initial.note.fields.updated))};
+  }catch{problem.set(t("notSavedYourInputIsKeptRetry"));return false;}
   if(previous&&!recovering&&previous.file.fileId!==id&&!await save()){
    if(!current())return false;
    parked.set(new Map(parked()).set(previous.file.fileId,{value:current()!,attempt:attempt(),failedCreation:failedCreation()}));
   }
-  if(!alive)return false;
+  if(!alive||composing()||previous&&current()?.file.fileId!==previous.file.fileId)return false;
   show(initial,true);creating.set(true);status.set(t("saving2"));
   try{
-   const result=await api.create({noteId:id,requestId,title,body:initial.note.body,tags:initial.note.fields.tags as string[],parentId,autoTitle:!source});
+   const created=source?undefined:await api.create({noteId:id,requestId,title,body:initial.note.body,tags:initial.note.fields.tags as string[],parentId,autoTitle:true});
+   const result=created??await api.writeSource(id,requestId,0,initial.note.source);
    if(!alive)return false;
    if(result.status!=="committed")throw new WriteAttemptError("unknown",result.status);
-   const canonical={file:result,note:parseNote(result.source,id)};
-   if(recovering&&source?.note.fields.icon)change({icon:String(source.note.fields.icon)});
+   const canonical=result.conflicted||"publishedRevision" in result&&Number(result.publishedRevision)>result.revision?await api.read(id):{file:result,note:created?parseNote(created.source,id):initial.note};
+   if(!alive)return false;
    accept(initial,canonical,true);
-   if(!result.published)void api.acknowledge(result).catch(()=>problem.set(t("contentSavedDocumentUpdatesArePending")));
+   if(created&&!created.published)void api.acknowledge(created).catch(()=>problem.set(t("contentSavedDocumentUpdatesArePending")));
    return true;
   }catch(error){
-   if(error instanceof WriteAttemptError&&["not-submitted","rejected"].includes(error.phase)){
-    failedCreation.set(true);problem.set(t("notSavedYourInputIsKeptRetry"));status.set(t("unsaved"));
+   if(error instanceof NoteTitleError||error instanceof WriteAttemptError&&["not-submitted","rejected"].includes(error.phase)){
+    if(error instanceof NoteTitleError)titleError.set(titleErrorText(error.reason,zh));
+    failedCreation.set(true);problem.set(t(error instanceof WriteAttemptError&&error.cause instanceof OperationError&&error.cause.code==="body_too_large"?"shortenNote":"notSavedYourInputIsKeptRetry"));status.set(t("unsaved"));
    }else watch({before:initial,submitted:initial,requestId,creating:true});
    return false;
   }finally{creating.set(false);if(!failedCreation()&&pending())schedule();}
@@ -189,15 +229,22 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    const latest=await api.read(before.file.fileId);
    if(ticket!==generation||current()!==before||saving()||composing()||blocked())return;
    if(latest.conflict){current.set({...before,conflict:latest.conflict});merge.set(true);return;}
-   if(!pending()&&latest.file.revision>=before.file.revision)show(latest);
+   if(!pending()&&latest.file.revision>=Math.max(before.file.revision,offered()?.file.revision??0)){
+    if(latest.note.body===before.note.body)show(latest);else offered.set(latest);
+   }
   }catch(error){
    if(error instanceof OperationError&&error.code==="not_found"&&await api.currentIsMissing(before.file.fileId).catch(()=>false)&&ticket===generation){
-    if(unsaved()){deleted.set(true);problem.set(t("deletedDraftKept"));}else show(null);
+    offered.set(null);
+    if(composing())removed=true;else if(unsaved()||focused)markDeleted();else show(null);
    }
   }
  }
- function resume(){composing.set(false);if(pending())schedule();}
+ function resume(){composing.set(false);if(removed)markDeleted();else if(pending())schedule();}
  function resolved(value:OpenNote){show(value,value.note.source!==value.baseline?.source);if(pending())schedule(0);refresh();}
  return {current,creating,reading,composing,saving,attempt,status,problem,titleError,deleted,merge,failedCreation,blocked,pending,parked,
+  body:()=>offered()?.note.body??current()?.note.body??"",
+  focus:(active:boolean)=>focused=active,
+  adopt:(body:string)=>{const next=offered();if(next&&next.note.body===body&&!pending()&&next.file.fileId===current()?.file.fileId)show(next);},
+  edit:(body:string)=>change({},body),
   canLeave:()=>!reading()&&!unsaved()&&!deleted()&&!flight,leave,save,select,create,change,refreshCurrent,resume,resolved,clear:()=>untracked(()=>show(null))};
 }

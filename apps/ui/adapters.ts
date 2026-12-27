@@ -14,22 +14,13 @@ export function markdownSource(doc: RichNodeJSON) {
       return span.text ?? "";
     }).join("");
   });
-  function offset(position: number) {
-    let start = 1;
-    let previous = 0;
-    for (const line of lines) {
-      if (position <= start + line.length) return previous + Math.max(0, position - start);
-      start += line.length + 2;
-      previous += line.length + 1;
-    }
-    return Math.max(0, previous - 1);
-  }
-  return { text: lines.join("\n"), offset };
+  return markdownIndex(lines.join("\n"));
 }
 
 export function sharedDraft(source: string) {
   let base = source;
   let local = source;
+  let submitted: string | undefined;
   let pending: string | undefined;
   let composing = false;
   let focused = false;
@@ -39,14 +30,31 @@ export function sharedDraft(source: string) {
     if (local !== pending && (focused || composing || canRedo || local !== base)) return;
     const replacement = local === pending ? undefined : pending;
     base = local = pending;
+    submitted = undefined;
     pending = undefined;
     return replacement;
   }
   return {
-    input(value: string, redoAvailable = false) { local = value; canRedo = redoAvailable; },
+    input(value: string, redoAvailable = false) {
+      local = value;
+      canRedo = redoAvailable;
+      if (pending !== undefined && pending !== value) return {displayed:base, pending};
+      if (pending === value) settle();
+      submitted = value;
+    },
+    resolve(value: string) { pending = undefined; base = local = value; submitted = undefined; canRedo = false; },
+    submitted: () => submitted,
     focus(active: boolean) { focused = active; return settle(); },
     composition(active: boolean) { composing = active; return settle(); },
-    receive(value: string) { pending = value; return settle(); },
+    receive(value: string) {
+      if (value === submitted && local !== value) {
+        base = value;
+        submitted = undefined;
+        return;
+      }
+      pending = value;
+      return settle();
+    },
     snapshot: () => ({ local, pending, composing })
   };
 }
@@ -73,4 +81,26 @@ export function layerStack() {
       return true;
     }
   };
+}
+
+export function markdownIndex(text:string) {
+  const starts=[0];
+  for(let at=text.indexOf("\n");at!==-1;at=text.indexOf("\n",at+1))starts.push(at+1);
+  function lineAt(value:number,tree:boolean){
+    let low=0,high=starts.length;
+    while(low+1<high){
+      const middle=(low+high)>>1;
+      if(starts[middle]+(tree?middle:0)<=value)low=middle;else high=middle;
+    }
+    return low;
+  }
+  function offset(position:number){
+    const line=lineAt(position,true);
+    return Math.min(text.length,Math.max(starts[line],position-1-line));
+  }
+  function position(offset:number){
+    const bounded=Math.max(0,Math.min(text.length,offset));
+    return bounded+1+lineAt(bounded,false);
+  }
+  return {text,offset,position};
 }

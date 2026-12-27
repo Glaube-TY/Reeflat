@@ -1,21 +1,20 @@
-import { Text, View, type ViewRef } from "nsh";
+import { computed, Text, View, type ViewRef } from "nsh";
 import { TextView, type TextViewImage } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import {isRelativeLink,isWebLink,wikiSpans} from "./references";
-import {markdownBlocks} from "./structure";
+import {inlineCode,markdownBlocks} from "./structure";
 import {trackImages,type MarkdownImage} from "./image-format";
 
 export function linkedMarkdown(source:string) {
   const anchors:string[]=[];
+  if(!source.includes("[["))return {source,anchors};
   let output="",at=0;
   for(const group of markdownBlocks(source)){
     if(group.kind==="codeBlock")continue;
+    const inline=inlineCode(group.source);
     for(const link of wikiSpans(group.source)){
       const from=group.from+link.from,to=group.from+link.to;
-      const previous=group.source.slice(0,link.from);
-      let inline=false;
-      for (const run of previous.matchAll(/`+/g)) { if(run[0].length) inline=!inline; }
-      if(inline)continue;
+      if(inline(link.from))continue;
       const label=link.label.replace(/[\\[\]]/g,"\\$&");
       output+=source.slice(at,from)+"["+label+"](reeflat-wiki:"+anchors.length+")";
       anchors.push(link.target);at=to;
@@ -25,13 +24,31 @@ export function linkedMarkdown(source:string) {
 }
 import {appearanceTokens} from "../native-appearance";
 import {taskOffset} from "./tasks";
-export function Preview(props:{source:string;onTask?:(offset:number,checked:boolean)=>void;onHoverLink?:(target:string,origin:ViewRef,enter:boolean)=>void;onLink?:(target:string,wiki?:boolean)=>void;image?:(image:TextViewImage)=>JSX.Element;onImageContext?:(image:MarkdownImage,ref:ViewRef)=>void}){
-  const document=()=>{const tracked=trackImages(props.source);return {...linkedMarkdown(tracked.source),images:tracked.images};};
+function preparePreview(value:string,code:boolean,definitions:string){
+  if(code)return {images:[],anchors:[],tree:{blocks:[{type:"codeBlock" as const,code:value,wrap:true}]}};
+  const tracked=trackImages(value),linked=linkedMarkdown(tracked.source);
+  const source=linked.source+definitions;
+  return {images:tracked.images,anchors:linked.anchors,tree:TextView.parse(source,{html:false,math:false,alerts:false})};
+}
+export function previewCache(){
+  const cache=new Map<string,ReturnType<typeof preparePreview>>();
+  return (source:string,code=false,references="")=>{
+    const definitions=references&&source.includes("[")&&!references.includes(source)?"\n\n"+references:"";
+    const key=(code?"c":"m")+source.length+":"+source+definitions;
+    const found=cache.get(key);
+    if(found)return found;
+    const prepared=preparePreview(source,code,definitions);
+    if(cache.size>=96)cache.delete(cache.keys().next().value!);
+    cache.set(key,prepared);return prepared;
+  };
+}
+export function Preview(props:{source:string;cache?:ReturnType<typeof previewCache>;code?:boolean;definitions?:string;onTask?:(offset:number,checked:boolean)=>void;onHoverLink?:(target:string,origin:ViewRef,enter:boolean)=>void;onLink?:(target:string,wiki?:boolean)=>void;image?:(image:TextViewImage)=>JSX.Element;onImageContext?:(image:MarkdownImage,ref:ViewRef)=>void}){
+  const parse=props.cache??previewCache();
+  const document=computed(()=>parse(props.source,props.code,props.definitions));
   function open(url:string){const wiki=/^reeflat-wiki:(\d+)$/.exec(url);if(wiki){const target=document().anchors[Number(wiki[1])];if(target)props.onLink?.(target,true);}
     else if(isWebLink(url)||isRelativeLink(url)||url.startsWith("#"))props.onLink?.(url);}
   function rendered(){
-    const {source,anchors}=document();
-    const tree=TextView.parse(source,{html:false,math:false,alerts:false});
+    const {tree,anchors}=document();
     if(!props.onHoverLink||!anchors.length)return tree;
     return JSON.parse(JSON.stringify(tree,(_,value)=>{
       const match=value?.type==="link"&&/^reeflat-wiki:(\d+)$/.exec(value.url);
@@ -39,7 +56,7 @@ export function Preview(props:{source:string;onTask?:(offset:number,checked:bool
       return {type:"custom",name:"wiki",attributes:{target:anchors[+match[1]]},text:TextView.plainText({blocks:[{type:"paragraph",content:value.content}]})};
     }));
   }
-  return <View class="flex-1"><TextView styles={{root:{fontSize:15,lineHeight:27,color:appearanceTokens()["editor-text"]},link:{color:appearanceTokens().accent},heading1:{fontSize:24,lineHeight:36,fontWeight:600},heading2:{fontSize:16,lineHeight:30,fontWeight:600}}} document={rendered()} renderCustom={node=>{
+  return <View><TextView styles={{root:{fontSize:15,lineHeight:27,color:appearanceTokens()["editor-text"]},link:{color:appearanceTokens().accent},heading1:{fontSize:24,lineHeight:36,fontWeight:600},heading2:{fontSize:16,lineHeight:30,fontWeight:600}}} document={rendered()} renderCustom={node=>{
     const target=node.attributes?.target;
     let anchor:ViewRef;
     if(node.name!=="wiki"||!target)return <Text>{node.text??""}</Text>;

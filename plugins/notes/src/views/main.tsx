@@ -186,8 +186,8 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  }
  const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
    options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
-   status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} count={compact?()=>null:count}
-   source={current()?.note.body??""} onChange={body=>draft.change({},body)} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
+   status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} visible={visible()} count={compact?false:count}
+   source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
    onLink={resources.link} onFiles={resources.files} onSave={draft.save} image={resources.image} onHoverLink={hoverLink} completions={resources.completions}/>;
  if(compact)return <View class="flex-1" style={{padding:16,gap:8}}>
   {id()?<><View role="button" focusable accessibilityLabel={title()} onPress={()=>compact.open(id())} class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text></View>

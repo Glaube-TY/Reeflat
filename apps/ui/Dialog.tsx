@@ -80,7 +80,7 @@ export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;loca
  }
  void DialogSession.open(props.call).then(value=>{if(!mounted)return;saving=protectedDraft(value,fail);session.set(value);input.set(value.saved);busy.set(value.metadata.phase!=="waiting");requestAnimationFrame(()=>{if(mounted)(props.focus?.target(value.metadata.prompt.fields?.[0]?.key??"title")??props.focus?.items()[0])?.focus();});timer=setTimeout(()=>void check(value),300);}).catch(fail);
  cleanup(()=>{mounted=false;saving?.dispose();if(timer!==undefined)clearTimeout(timer);});
- function change(next:Inputs){if(!saving||!session()||busy()||fault())return;input.set(next);error.set("");saving.change(next);}
+ function change(next:Inputs){if(!saving||!session()||busy()||fault())return;input.set(next);error.set("");if(!composing)saving.change(next);}
  async function choose(confirmed:boolean){
   if(confirmed&&invalid()||composing||choosing||busy()&&!completed()&&!fault())return false;
   const active=session();choosing=true;let accepted=false;
@@ -98,8 +98,8 @@ export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;loca
  const prompt=()=>session()?.metadata.prompt;
  const locked=()=>!!session()?.metadata.readOnly||busy()||completed()||!!fault();
  const setField=(key:string,value:string|boolean)=>change({...input(),values:{...input().values,[key]:value}});
- const composingNow=(value:boolean)=>{composing=value;layers.composition(value);};
- const editor=(label:string,source:string,send:(value:string)=>void,profile:Prompt["editorProfile"],options:Prompt["editorOptions"])=><Editor label={label} locale={props.locale} source={source} onChange={send} onCompositionChange={composingNow} profile={profile??"compact"} options={options} readOnly={locked()||prompt()?.kind==="markdown"}/>;
+ const composingNow=(value:boolean)=>{composing=value;layers.composition(value);if(!value&&!busy()&&!fault())saving?.change(input());};
+ const editor=(label:string,source:()=>string,send:(value:string)=>void,profile:Prompt["editorProfile"],options:Prompt["editorOptions"])=><Editor label={label} locale={props.locale} source={source()} onChange={send} onCompositionChange={composingNow} profile={profile??"compact"} options={options} readOnly={locked()||prompt()?.kind==="markdown"}/>;
  const button=(label:string,confirm:boolean,disabled=false)=><Button label={label} variant={confirm?"primary":undefined} disabled={disabled} height={props.sheet?48:40} bind={node=>props.focus?.register(label,disabled?undefined:node)} focus={()=>props.focus?.focus(label)} press={()=>choose(confirm)}/>;
  const large=()=>prompt()?.kind==="editor"||prompt()?.kind==="markdown";
  return <View role="dialog" style={{width:props.sheet?Math.min(480,windowSize().width):Math.min(large()?760:420,windowSize().width-48),maxHeight:height(),height:large()?Math.min(640,height()):undefined,borderWidth:1,borderColor:theme().border,borderRadius:props.sheet?0:10,borderTopLeftRadius:props.sheet?20:10,borderTopRightRadius:props.sheet?20:10,backgroundColor:theme()["dialog-bg"],paddingHorizontal:props.sheet?16:24,paddingTop:props.sheet?8:20,paddingBottom:16,gap:12}} focusable ref={node=>{if(node)void Promise.resolve().then(()=>{if(mounted)node.focus();});}} accessibilityLabel={prompt()?.title[props.locale]??t("opening")}>
@@ -108,10 +108,10 @@ export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;loca
   <Scroll style={{flexShrink:1}}><View style={{gap:10,paddingRight:12,paddingVertical:6}}>
   {prompt()?.message&&<Text style={{color:theme()["text-secondary"]}}>{prompt()?.message?.[props.locale]}</Text>}
   {prompt()?.kind==="editor"&&prompt()?.documentTitle!==undefined&&<Input ref={node=>props.focus?.register("title",node)} onFocus={()=>props.focus?.focus("title")} accessibilityLabel={t("title")} readonly={locked()} maxLength={512} value={String(input().values.title??prompt()?.documentTitle??"")} onChange={event=>setField("title",event.value)}/>}
-  {(prompt()?.kind==="editor"||prompt()?.kind==="markdown")&&<View style={{height:Math.max(180,height()-204)}}>{editor(t("markdownContent"),input().text,value=>change({...input(),text:value}),prompt()?.editorProfile,prompt()?.editorOptions)}</View>}
+  {(prompt()?.kind==="editor"||prompt()?.kind==="markdown")&&<View style={{height:Math.max(180,height()-204)}}>{editor(t("markdownContent"),()=>input().text,value=>change({...input(),text:value}),prompt()?.editorProfile,prompt()?.editorOptions)}</View>}
   {prompt()?.fields?.map(field=><View onKeyDown={event=>{if(field.kind==="choice"&&!locked()&&!choice()&&!event.repeat&&!event.isComposing&&["Enter"," ","ArrowDown"].includes(event.key)){choice.set(field.key);layers.childPopup(true);}}}
    class={field.kind==="toggle"?"flex-row items-center justify-between":""} style={{gap:6,minHeight:field.kind==="toggle"?36:undefined}}><Text style={{flexShrink:1,color:theme().text}}>{field.label[props.locale]}</Text>
-  {field.kind==="markdown"?editor(field.label[props.locale],String(input().values[field.key]??""),value=>setField(field.key,value),field.editorProfile,field.editorOptions):
+  {field.kind==="markdown"?editor(field.label[props.locale],()=>String(input().values[field.key]??""),value=>setField(field.key,value),field.editorProfile,field.editorOptions):
    field.kind==="toggle"?<SettingSwitch touch={props.touch} bind={node=>props.focus?.register(field.key,node)} focus={()=>props.focus?.focus(field.key)} title={field.label[props.locale]} disabled={locked()} checked={input().values[field.key]===true} change={checked=>setField(field.key,checked)}/>:
    field.kind==="choice"?<Select focusable focusVisibleStyle={ring()} open={choice()===field.key}
     onOpenChange={event=>{choice.set(event.open?field.key:"");layers.childPopup(event.open);}} ref={node=>props.focus?.register(field.key,node)} onFocusIn={()=>props.focus?.focus(field.key)} accessibilityLabel={field.label[props.locale]} style={{height:40,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"]}}

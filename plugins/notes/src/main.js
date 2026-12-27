@@ -892,7 +892,7 @@ registerNotes('source-begin',async input=>{
   const snapshot=await listFiles({limit:1,fileExtension:'md'}),original=input.expectedRevision>0?await readNoteHeader(input.fileId):null;
   if(original&&(original.file.revision!==input.expectedRevision||input.expectedVersionId!==undefined&&input.expectedVersionId!==original.file.versionId))rejectOperation('conflict');
   const {expectedVersionId,...request}=input;
-  return progress(await beginFileWrite({...request,expectedState:snapshot.state,fileExtension:'md',mime:'text/markdown'}));
+  return progress(await beginFileWrite({...request,...(request.expectedRevision===0?{path:'docs/'+request.fileId+'.md'}:{}),expectedState:snapshot.state,fileExtension:'md',mime:'text/markdown'}));
 });
 registerNotes('source-append',input=>appendFileWrite(input));
 registerNotes('source-state',async ({requestId})=>progress(await fileWriteState(requestId)));

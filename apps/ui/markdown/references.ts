@@ -6,9 +6,12 @@ export function isWebLink(value:string) {
 }
 export function wikiSpans(source:string) {
   const matches:{target:string;label:string;from:number;to:number}[]=[];
-  for(let start=0;start<source.length-1;start++){
-    if(source.slice(start,start+2)!=="[["||(start>0&&"!\\[".includes(source[start-1])))continue;
-    const close=source.indexOf("]]",start+2);if(close<0||close-start>4096)continue;
+  let close=-1;
+  for(let start=source.indexOf("[[");start>=0;start=source.indexOf("[[",start+1)){
+    if(start>0&&"!\\[".includes(source[start-1]))continue;
+    if(close<start+2)close=source.indexOf("]]",start+2);
+    if(close<0)break;
+    if(close-start>4096)continue;
     const body=source.slice(start+2,close); if(/[\r\n]/.test(body))continue;
     let separator=-1;
     for(let i=0;i<body.length;i++){if(body[i]==="\\"){i++;continue;}if(body[i]==="|"){separator=i;break;}}
