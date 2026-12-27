@@ -20,7 +20,7 @@ export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown
  cleanup(()=>{cancelDrag();live=false;clearInterval(poll);});
  function key(label:string,icon:SymbolName,action:string){
   const close=action==="close";
-  return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
+  return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" testID={"titlebar-"+action} focusable accessibilityLabel={label} class="items-center justify-center" style={{width:46,height:33}} focusVisibleStyle={ring()}
    hoverStyle={{backgroundColor:theme()[close?"titlebar-close-bg":"titlebar-hover-bg"]}} activeStyle={{backgroundColor:theme()["titlebar-active-bg"]}}
    onMouseEnter={()=>{if(close)hoverClose.set(true);}} onMouseLeave={()=>{if(close)hoverClose.set(false);}}
    onPress={()=>run(()=>action==="assistant"?props.assistant?.():control(action))}>

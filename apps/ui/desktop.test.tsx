@@ -169,12 +169,15 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   expect(app.layout("id:layer-backdrop")?.y).toBe(34);
   expect(app.layout("id:confirmation")?.y).toBe(358);
   await app.drag("text:Example >> nth=0",{x:48,y:0});
-  await app.press("role:button[最小化]");
-  await app.press("role:button[最大化]");
-  await app.press("role:button[关闭窗口]");
+  expect(JSON.stringify(app.accessibility()).includes("最小化")).toBe(false);
+  await app.press("id:titlebar-minimize");
+  await app.press("id:titlebar-toggle-maximize");
+  await app.press("id:titlebar-close");
   expect(calls.filter(action=>["drag","minimize","toggle-maximize","close"].includes(action))).toEqual(["drag","minimize","toggle-maximize","close"]);
   expect(app.shows("id:confirmation")).toBe(true);
   await app.keyboard.press("escape");
+  await app.waitUntil(()=>!app.shows("id:confirmation"));
+  expect(app.accessibility("role:button[最小化]")?.name).toBe("最小化");
   await app.waitFor("id:完成编辑");
   await app.press("id:完成编辑");
   expect(app.shows("id:confirmation")).toBe(false);

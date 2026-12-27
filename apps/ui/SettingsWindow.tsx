@@ -14,6 +14,13 @@ import {Network,About} from "./ServiceSettings";
 
 export const tabs:[string,SymbolName][]=[["general","reeflat-settings"],["agent","reeflat-assistant"],["data","reeflat-database"],["extensions","reeflat-component"],["account","reeflat-account"],["sync","reeflat-sync"],["network","reeflat-network"],["api","reeflat-api"],["about","reeflat-info"]];
 export const pages=[General,AgentSettings,DataSpace,Extensions,Account,Synchronization,Network,PluginAPI,About];
+const navigationKeys=["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"];
+export function settingsTab(index:number,key:string,composing:boolean){
+ if(composing||!navigationKeys.includes(key))return;
+ if(key==="Home")return 0;
+ if(key==="End")return tabs.length-1;
+ return (index+(key==="ArrowRight"||key==="ArrowDown"?1:-1)+tabs.length)%tabs.length;
+}
  export function discardChanges(zh:()=>boolean,top:number,focus:()=>void,next:()=>void){
   const buttons=focusRing();
   presentLayer({key:"discard-settings",kind:"confirm",placement:"center",titlebar:top,focusables:buttons.items,focusedIndex:buttons.index,returnFocus:focus,content:()=>
@@ -73,9 +80,9 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
    {tabs.map(([key,icon],index)=>{
     const label=()=>t(key==="account"?"account.title":"settings.section."+key);
     const active=()=>key===selected();
-    return <View ref={node=>nodes.set(key,node)} role="tab" testID={"settings-tab-"+key} accessibilityLabel={label()} accessibilityState={{selected:active()}} focusable={active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"]} onKeyDown={event=>{
-     const next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(/Right|Down/.test(event.key)?1:-1)+tabs.length)%tabs.length;
-     select(tabs[next][0]);
+    return <View ref={node=>nodes.set(key,node)} role="tab" testID={"settings-tab-"+key} accessibilityLabel={label()} accessibilityState={{selected:active()}} focusable={active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={navigationKeys} onKeyDown={event=>{
+     const next=settingsTab(index,event.key,event.isComposing);
+     if(next!==undefined)select(tabs[next][0]);
     }} class="flex-row items-center" style={{gap:8,height:compact()?44:36,paddingHorizontal:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
     <Icon name={icon} color={active()?theme().accent:theme()["tab-text"]}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,color:active()?theme().text:theme()["tab-text"],fontSize:14}}>{label()}</Text>

@@ -8,6 +8,16 @@ import {secureAddress,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
 import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
+import {settingsTab,tabs} from "./SettingsWindow";
+
+test("分区导航只认六个键，组合输入不抢键",()=>{
+ for(const key of ["Tab","Shift"," ","a","Escape","Right","ArrowDownExtra","Process"])expect(settingsTab(2,key,false)).toBe(undefined);
+ for(const key of ["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"])expect(settingsTab(2,key,true)).toBe(undefined);
+ for(const key of ["ArrowUp","ArrowLeft"])expect(settingsTab(0,key,false)).toBe(tabs.length-1);
+ for(const key of ["ArrowDown","ArrowRight"])expect(settingsTab(tabs.length-1,key,false)).toBe(0);
+ expect(settingsTab(3,"End",false)).toBe(tabs.length-1);
+ expect(settingsTab(3,"Home",false)).toBe(0);
+});
 
 test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错误",async()=>{
  const prefix="a".repeat(65535),offsets:number[]=[];
@@ -208,6 +218,27 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("Tab 不切分区，子确认独占辅助树且 Escape 只关闭最上层",async()=>{
+ const {app,writes}=await settingsApp(1280,"maintenance");
+ try{
+  const tab="id:settings-tab-general";
+  for(const key of ["tab","shift+tab","f2"]){
+   await app.keyboard.press(key);
+   expect(app.accessibility(tab)?.selected).toBe(true);
+  }
+  await app.press("id:settings-tab-data");
+  await app.press("id:分析本机空间");
+  await app.waitFor("id:清理过期文件");
+  await app.press("id:清理过期文件");
+  await app.waitFor("id:确认清理");
+  expect(JSON.stringify(app.accessibility()).includes("分析本机空间")).toBe(false);
+  for(const key of ["tab","shift+tab"])for(let i=0;i<4;i++)await app.keyboard.press(key);
+  await app.keyboard.press("escape");
+  await app.waitUntil(()=>!app.shows("id:确认清理"));
+  expect(app.accessibility("id:settings-tab-data")?.selected).toBe(true);
+  expect(writes).toEqual([{context:"ctx",reclaim:false}]);
+ }finally{app.dispose();}
+});
 test("本机空间先分析再确认，取消及扫描不完整时不清理",async()=>{
  const {app,writes}=await settingsApp(1280,"maintenance");
  try{

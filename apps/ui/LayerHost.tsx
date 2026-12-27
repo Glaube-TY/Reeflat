@@ -1,4 +1,5 @@
-import {keyboardFrame,safeAreaInsets,Overlay, View, cleanup, effect, keymap, signal, windowSize, type GestureResponderEvent} from "nsh";
+import {keyboardFrame,safeAreaInsets,Overlay, View, cleanup, effect, keymap, signal, windowSize, type ViewRef,type GestureResponderEvent} from "nsh";
+import {Dialog} from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import {appearanceTokens} from "./native-appearance";
 import {createLayerRegistry, placeLayer, type Anchor, type LayerEntry, type Placement, type Point} from "./layers";
@@ -22,6 +23,8 @@ interface NativeEntry extends LayerEntry {
 const revision=signal(0);
 const slots:ReturnType<typeof signal<NativeEntry|undefined>>[]=[];
 const visible=signal(false);
+export const modalActive=signal(false);
+const modal=(entry:LayerEntry)=>entry.kind==="modal"||entry.kind==="confirm";
 export const layers=createLayerRegistry(()=>{
   const current=layers.snapshot() as NativeEntry[];
   for(let index=0;index<Math.max(current.length,slots.length);index++){
@@ -29,12 +32,13 @@ export const layers=createLayerRegistry(()=>{
     if(slots[index]()!==current[index])slots[index].set(current[index]);
   }
   if(visible()!==!!current.length)visible.set(!!current.length);
+  modalActive.set(current.some(modal));
   revision.set(revision()+1);
 });
 export function presentLayer(entry:NativeEntry){layers.open(entry);}
 export const layersVisible=()=>visible();
 export function layerOpen(key:string){revision();return layers.snapshot().some(entry=>entry.key===key);}
-export function LayerHost(props:{titlebar?:number}){
+export function LayerHost(props:{titlebar?:number;browser?:boolean}){
   const entries=()=>{revision();return layers.snapshot() as NativeEntry[];};
   const recorded=new Map<string,{width:number;height:number}>();
   const initialized=new WeakSet<NativeEntry>();
@@ -46,7 +50,7 @@ export function LayerHost(props:{titlebar?:number}){
     const viewport=entry.keyboard?{...size,height:size.height-Math.max(safe().bottom,keyboardFrame().height)}:size;
     return placeLayer(entry.placement,viewport,bounds(entry),Math.max(entry.titlebar??0,entry.keyboard?safe().top:0),entry.anchor,entry.point);
   };
-  const shade=()=>entries().find(entry=>entry.kind==="modal"||entry.kind==="confirm");
+  const shade=()=>entries().find(modal);
   const shadeTop=()=>props.titlebar||shade()?.titlebar||0;
   function inside(event:GestureResponderEvent){
     const top=layers.top() as NativeEntry|undefined;if(!top)return false;
@@ -54,30 +58,43 @@ export function LayerHost(props:{titlebar?:number}){
     return event.pageX>=at.x&&event.pageX<=at.x+size.width&&event.pageY>=at.y&&event.pageY<=at.y+size.height;
   }
   let removeEscape:(()=>void)|undefined;
-  let removeTab:(()=>void)|undefined;
-  function step(reverse:boolean){
-    const active=layers.top() as NativeEntry|undefined;
-    const items=active?.focusables?.();
-    if(!items?.length)return;
-    const old=active?.focusedIndex?.()??-1;
-    const next=old<0?(reverse?items.length-1:0):(old+(reverse?-1:1)+items.length)%items.length;
-    items[next]?.focus();
-  }
+  const browserDialog=()=>!!props.browser&&modalActive();
   effect(()=>{
     const active=entries().at(-1);
-    removeEscape?.();removeTab?.();
-    removeEscape=undefined;removeTab=undefined;
+    removeEscape?.();
+    removeEscape=undefined;
     if(!active){layers.composition(false);return;}
     removeEscape=keymap.bind("escape",()=>layers.escapeKey(false,false),{when:"always",repeat:false,overFocused:true});
-    if((active.kind==="modal"||active.kind==="confirm")&&active.focusables)removeTab=keymap.bind({tab:()=>step(false),"shift+tab":()=>step(true)},{when:"always",repeat:false,overFocused:true});
   });
-  cleanup(()=>{removeEscape?.();removeTab?.();layers.cancelPointer();layers.composition(false);recorded.clear();});
+  cleanup(()=>{removeEscape?.();layers.cancelPointer();layers.composition(false);recorded.clear();});
 
 
   function Frame(props:{entry:NativeEntry}){
     const entry=props.entry;
-    const inert=()=>{revision();return layers.isInert(entry.key);};
-    return <View testID={entry.key} importantForAccessibility={inert()?"no-hide-descendants":"auto"}
+    const inert=()=>{revision();return layers.isInert(entry.key)||modalActive()&&layers.top()!==entry;};
+    const fallback=signal(false);
+    let frame:ViewRef,within=false,disposed=false;
+    cleanup(()=>{disposed=true;});
+    function ensureFocus(){
+      if(disposed||within||layers.top()!==entry||!modalActive())return;
+      if(entry.initialFocus)entry.initialFocus();
+      else {
+        const targets=entry.focusables?.();
+        (targets?.[entry.focusedIndex?.()??-1]??targets?.[0])?.focus();
+      }
+      requestAnimationFrame(()=>{
+        if(disposed||within||layers.top()!==entry)return;
+        fallback.set(true);
+        frame.focus();
+      });
+    }
+    effect(()=>{
+      if(!inert()&&initialized.has(entry)&&modalActive())requestAnimationFrame(ensureFocus);
+    });
+    return <View ref={node=>frame=node} focusable={fallback()} accessibilityState={{disabled:inert()}}
+        onFocusIn={()=>{within=true;}} onBlur={()=>fallback.set(false)}
+        onFocusOut={()=>{within=false;requestAnimationFrame(ensureFocus);}}
+        testID={entry.key} importantForAccessibility={inert()?"no-hide-descendants":"auto"}
         style={{pointerEvents:inert()?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y-shadeTop(),maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:10,boxShadow:appearanceTokens()[entry.kind==="modal"||entry.kind==="confirm"?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
         onLayout={event=>{
           const size=event.bounds.size,old=recorded.get(entry.key);
@@ -86,27 +103,34 @@ export function LayerHost(props:{titlebar?:number}){
           initialized.add(entry);
           requestAnimationFrame(()=>{
             if(layers.top()!==entry)return;
-            if(entry.initialFocus)entry.initialFocus();
-            else if(entry.kind==="modal"||entry.kind==="confirm")entry.focusables?.()[0]?.focus();
+            if(modalActive())ensureFocus();
+            else entry.initialFocus?.();
           });
         }}>
         {entry.content()}
       </View>;
   }
-  function Branch(props:{index:number}):JSX.Element{
+  function Branch(props:{index:number;root?:boolean}):JSX.Element{
     const current=slots[props.index]??=signal<NativeEntry|undefined>(undefined);
 
-    return <>{props.index>0&&(current()?.kind==="modal"||current()?.kind==="confirm")&&<View class="absolute inset-0" style={{pointerEvents:"none",backgroundColor:appearanceTokens()["dialog-backdrop"]}}/>}
-     {!!current()&&<Frame entry={current()!}/>}{!!current()&&<Branch index={props.index+1}/>}</>;
+    const portal=()=>web()&&!props.root&&!!current()&&current()===shade();
+    return <>{portal()?<WebModal start={props.index}/>:<>{!props.root&&(current()?.kind==="modal"||current()?.kind==="confirm")&&<View class="absolute inset-0" style={{pointerEvents:"none",backgroundColor:appearanceTokens()["dialog-backdrop"]}}/>}
+     {!!current()&&<Frame entry={current()!}/>}{!!current()&&<Branch index={props.index+1}/>}</>}</>;
   }
-  function Backdrop(){
-   return <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={["Escape"]} accessible={false}
+  const web=()=>!!props.browser;
+  function WebModal(p:{start:number}){
+    return <Dialog animation="none" class="absolute inset-0" autoFocus={false} closeOnEscape={false} closeOnBackdropPress={false} closeOnSwipe={false} onCancel={()=>layers.escapeKey(false,false)}><Backdrop start={p.start}/></Dialog>;
+  }
+  function Backdrop(p:{start?:number}){
+   return <View testID="layer-backdrop" class="absolute" style={{top:shadeTop(),bottom:0,left:0,right:0,backgroundColor:shade()&&(!web()||p.start!==undefined)?appearanceTokens()["dialog-backdrop"]:"transparent"}} captureKeys={browserDialog()?"none":["Escape"]} accessible={false}
       onTouchStartCapture={event=>{if(layers.press(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchEndCapture={event=>{if(layers.release(event.identifier,{x:event.pageX,y:event.pageY},inside(event)))event.stopPropagation();}}
       onTouchCancelCapture={()=>layers.cancelPointer()}
-      onKeyDown={event=>{if(event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
-      <Branch index={0}/>
+      onKeyDown={event=>{if(!browserDialog()&&event.key==="Escape")layers.escapeKey(event.repeat,event.isComposing);}}>
+      <Branch index={p.start??0} root/>
     </View>;
   }
-  return <>{visible()&&(props.titlebar?<Backdrop/>:<Overlay class="absolute inset-0"><Backdrop/></Overlay>)}</>;
+  return <>{visible()&&(props.titlebar?<Backdrop/>:web()&&slots[0]?.()&&modal(slots[0]()!)?
+    <WebModal start={0}/>:
+    <Overlay class="absolute inset-0"><Backdrop/></Overlay>)}</>;
 }

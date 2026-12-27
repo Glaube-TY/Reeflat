@@ -15,10 +15,15 @@ test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失�
   await app.type("id:origin","原");
   await app.press("id:open");
   await app.waitFor("text:focus:first");
-  await app.keyboard.press("tab");
-  await app.waitFor("text:focus:second");
-  await app.keyboard.press("tab");
-  await app.waitFor("text:focus:first");
+  expect(JSON.stringify(app.accessibility()).includes("原焦点")).toBe(false);
+  for(const direction of ["tab","shift+tab"]){
+   for(let round=0;round<2;round++){
+    await app.keyboard.press(direction);
+    await app.waitFor("text:focus:second");
+    await app.keyboard.press(direction);
+    await app.waitFor("text:focus:first");
+   }
+  }
   await app.keyboard.press("shift+tab");
   await app.waitFor("text:focus:second");
   await app.type("id:second","🌊中文");

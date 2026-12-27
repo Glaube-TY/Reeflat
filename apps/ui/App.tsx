@@ -4,7 +4,7 @@ import type {NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
 import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChanges,type DomainChange,type Controls} from "./view-host";
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
-import {LayerHost} from "./LayerHost";
+import {LayerHost,modalActive} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
 import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore,startupMode,windowCanvas} from "./native-appearance";
 import {themeDirectory} from "./theme-resources";
@@ -212,6 +212,7 @@ function StartupScreen() {
   }
   void start();
   return <View class="flex-1" style={{backgroundColor:tokens().canvas}}>
+    <View class="flex-1" accessibilityState={{disabled:modalActive()}} importantForAccessibility={modalActive()?"no-hide-descendants":"auto"}>
     {seed().picker?<DataSpacePicker seed={seed()} locale={language()} language={appearance.writeLanguage}/>:
     session()?seed().mobile?<MobileWorkbench snapshots={snapshots} recovery={recovery} registerNotice={registerNotice} refreshSequence={homeRefresh()} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()} apply={applyWorkbench} refreshNotices={async()=>{const result=await invoke("list",{feed:"pending",limit:10});unread.set(result.unreadCount);}}/>:<Desktop snapshots={snapshots} recovery={recovery} registerNotice={registerNotice} appearance={appearance} seed={seed()} initial={session()!.current} plugins={session()!.plugins} locale={language()} unread={unread()}/>:
     <>{seed().desktop&&<Titlebar name={seed().spaceName||"Reeflat"} locale={language()} fullscreen={()=>{}}/>}
@@ -219,7 +220,8 @@ function StartupScreen() {
       <Text class="font-semibold" style={{color:tokens().text,fontSize:parseFloat(tokens()["type-size-title"])}}>Reeflat</Text>
       {!!state()&&<><Text role="alert" style={{color:tokens().danger}}>{state()}</Text><Button label={language()==="zh"?"重试":"Retry"} variant="primary" press={start}/></>}
     </View></>}
-    <LayerHost titlebar={seed().desktop?34:0}/><FeedbackHost mobile={seed().mobile} locale={language()} titlebar={seed().desktop?34:0}/>
+    </View>
+    <LayerHost browser={seed().browser} titlebar={seed().desktop?34:0}/><FeedbackHost mobile={seed().mobile} locale={language()} titlebar={seed().desktop?34:0}/>
   </View>;
 }
 mount(StartupScreen);
