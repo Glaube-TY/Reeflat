@@ -510,6 +510,11 @@ impl Host {
                 let changed = s.sequence > after;
                 let mut response = json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}});
                 drop(h);
+                if shell {
+                    response["themeRevision"] =
+                        json!(self.theme_revision.load(Ordering::Acquire).to_string());
+                    response["themeSafe"] = json!(self.options.force_safe || !self.permitted());
+                }
                 if notify && let Ok(summary) = self.sync_summary() {
                     ctx.check_current().map_err(|_| DENIED)?;
                     let mut subscriptions = self.hub.lock().unwrap();

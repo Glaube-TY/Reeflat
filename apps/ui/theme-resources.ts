@@ -1,7 +1,7 @@
 import {host} from "nsh";
 import {icons} from "./icons";
 import {light} from "./kestrel";
-import type {IconAsset, Mode, ThemePackage} from "./appearance";
+import {defaultTheme,type IconAsset,type Mode,type ThemePackage} from "./appearance";
 
 type Token=keyof typeof light;
 type Icon=keyof typeof icons;
@@ -17,6 +17,7 @@ async function invoke(operation:string,input:Record<string,unknown>){
 function availableStyle(source:string,mode:Mode,system:"light"|"dark"){
  if(source.length>262144)throw Error("appearance_budget");
  const input=source.replace(/\/\*[\s\S]*?\*\//g,"");
+ if(/@import\b/i.test(input))throw Error("invalid_appearance");
  const values:Partial<Record<Token,string>>={};
  function read(block:string,enabled:boolean,level=0){
   let cursor=0,count=0;
@@ -50,16 +51,28 @@ function availableStyle(source:string,mode:Mode,system:"light"|"dark"){
  read(input,true);
  return values;
 }
+function pictureMatches(mime:string, bytes:Uint8Array) {
+  const header = String.fromCharCode(...bytes.slice(0,12));
+  if (mime === "image/png") return header.startsWith("\x89PNG\r\n\x1a\n");
+  if (mime === "image/jpeg") return header.startsWith("\xff\xd8\xff");
+  if (mime === "image/webp") return header.startsWith("RIFF") && header.endsWith("WEBP");
+  if (mime !== "image/svg+xml") return false;
+  const svg = new TextDecoder("utf-8",{fatal:true}).decode(bytes).trim();
+  return /^(?:<\?xml[^>]*>\s*)?<svg\b/i.test(svg) && /(?:<\/svg>|\/>)$/i.test(svg)
+    && !/<!|<script|foreignobject|javascript:|\bhref\s*=|\bon\w+\s*=|url\s*\(|@import/i.test(svg);
+}
 export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage{
- return {...row,revision:String(row.revision),issue:row.issue??row.syncError,async load(mode="system",system="light"){
+ return {...row,revision:String(row.revision),issue:row.issue??row.syncError,async load(mode="system",system="light",current=()=>true){
   const definition=row.appearance;
   if(!definition||definition.resources.length>256)throw Error("appearance_unavailable");
   const assets:Partial<Record<Icon,IconAsset>>={};
   let total=0;
   async function resource(path:string){
+   if(!current())throw Error("appearance_cancelled");
    if(!definition?.resources.includes(path))throw Error("appearance_unavailable");
    const reply=await command("platform.plugins.resources.read",{context:row.context,key:row.key,
       installationId:row.installationId,installationRevision:row.revision,path});
+   if(!current())throw Error("appearance_cancelled");
    const result=reply.result as {mime:string;base64:string}|undefined;
    if(!reply.ok||!result||typeof result.base64!=="string"||result.base64.length>5592408)throw Error("appearance_unavailable");
    const bytes=Uint8Array.from(atob(result.base64),letter=>letter.charCodeAt(0));
@@ -76,23 +89,52 @@ export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage
    if(!Object.hasOwn(icons,name)||typeof path!=="string")continue;
    try{
     const picture=await resource(path);
-    if(!/^image\/(?:svg\+xml|png|webp|jpeg)$/.test(picture.mime)||picture.bytes.length===0)continue;
+    if(!pictureMatches(picture.mime,picture.bytes))continue;
     assets[name as Icon]={url:"data:"+picture.mime+";base64,"+picture.base64} as IconAsset;
-   }catch(error){if(error instanceof Error&&error.message==="appearance_budget")throw error;}
+   }catch(error){if(!current()||(error instanceof Error&&error.message==="appearance_budget"))throw error;}
   }
   return {style,icons:assets};
  }};
 }
-export async function listThemes(command:Command=invoke){
+export async function listThemes(command:Command=invoke,current:()=>boolean=()=>true){
  const packages:ThemePackage[]=[];
  let cursor:string|undefined;
+ const cursors=new Set<string>();
  do{
+  if(!current())throw Error("appearance_cancelled");
   const result=await command("platform.plugins.list",{kind:"theme",limit:16,...(cursor?{cursor}:{})});
   const page=result.result as {items:ThemeRow[];nextCursor?:string}|undefined;
   if(!result.ok||!page||!Array.isArray(page.items))throw Error("appearance_unavailable");
   for(const row of page.items)packages.push(installedTheme(row,command));
-  if(page.nextCursor&&page.nextCursor===cursor||packages.length>256)throw Error("appearance_budget");
+  if(packages.length>256||page.nextCursor&&(cursors.has(page.nextCursor)||!page.items.length))throw Error("appearance_budget");
   cursor=page.nextCursor||undefined;
+  if(cursor)cursors.add(cursor);
  }while(cursor);
  return packages;
+}
+
+export function themeDirectory(publish:(rows:ThemePackage[])=>void,command:Command=invoke){
+ let generation=0,identity="",loaded="";
+ return async (context:string,key:string|undefined,revision:string,allowed:boolean,visible=true)=>{
+  const wanted=allowed&&context&&key&&key!==defaultTheme?JSON.stringify([context,key,revision]):"";
+  const next=visible?wanted:"";
+  if(loaded&&loaded!==wanted){
+   loaded="";
+   publish([]);
+  }
+  if(identity===next)return;
+  identity=next;
+  const ticket=++generation;
+  if(!next||loaded===next)return;
+  const current=()=>ticket===generation;
+  try{
+   const rows=await listThemes(command,current);
+   if(!current())return;
+   if(rows.some(row=>row.context!==context))throw Error("appearance_context");
+   loaded=next;
+   publish(rows);
+  }catch{
+   if(current())identity="";
+  }
+ };
 }

@@ -1,6 +1,6 @@
 import rules from "./kestrel-rules.json";
 import { icons } from "./icons";
-import { light } from "./kestrel";
+import { dark, light } from "./kestrel";
 import { preferredLanguage, type LanguagePreference } from "./language";
 
 export type Mode = "system" | "light" | "dark";
@@ -9,6 +9,7 @@ type Icon = keyof typeof icons;
 export type IconAsset = (typeof icons)[Icon];
 export interface ThemePackage {
   key: string;
+  context?: string;
   installationId: string;
   revision: string;
   installed: boolean;
@@ -16,66 +17,121 @@ export interface ThemePackage {
   registered: boolean;
   issue?: string;
   available?: boolean;
-  load(mode?:Mode, system?:"light"|"dark"): Promise<{ style?: Partial<Record<Token,string>>; icons?: Partial<Record<Icon,IconAsset>> }>;
+  load(mode?:Mode, system?:"light"|"dark", current?:()=>boolean): Promise<{ style?: Partial<Record<Token,string>>; icons?: Partial<Record<Icon,IconAsset>> }>;
 }
 export const defaultTheme = "reeflat-default";
 export const builtinTheme = { key: "kestrel-web", minAppVersion: "0.0.1" } as const;
-const keys = new Set(Object.keys(light));
-const color = (value: number) => Math.round(value).toString(16).padStart(2,"0");
+const expressionLimit = 2048;
+const expansionLimit = 256 * 1024;
+const dependencyLimit = 32;
+const variable = /var\(--rf-([\w-]+)\)/g;
+
+function color(value: number) {
+  if (!Number.isFinite(value) || value < 0 || value > 255) throw Error("invalid_theme_color");
+  return Math.round(value).toString(16).padStart(2,"0");
+}
+
+function resolveValue(key: Token, expression: string, original: string) {
+  const result = expression
+    .replace(/calc\(([\d.]+)px ([+*/]) ([\d.]+)(px)?\)/g, (_,first:string,op:string,second:string,unit:string) => {
+      if ((op === "+") !== !!unit) throw Error("invalid_theme_unit");
+      return String(op === "+" ? +first + +second : op === "*" ? +first * +second : +first / +second) + "px";
+    })
+    .replace(/rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)%\)/g, (_,r:string,g:string,b:string,a:string) => "#" + color(+r) + color(+g) + color(+b) + color(+a*255/100))
+    .replace(/color-mix\(in srgb,(#[0-9a-fA-F]{6}) (\d+)%,transparent\)/g, (_,rgb:string,a:string) => rgb + color(+a*255/100));
+  if (/Infinity|NaN|[{};\\@\x00-\x1f]/.test(result)) throw Error("invalid_theme_expression");
+  if (/[()]/.test(result) && !/^(?:min|cubic-bezier)\([0-9., \-a-z%]+\)$/.test(result)) throw Error("invalid_theme_function");
+  if (original.startsWith("#") && !/^#(?:[\da-fA-F]{3,4}|[\da-fA-F]{6}|[\da-fA-F]{8})$/.test(result)) throw Error("invalid_theme_color");
+  const dimension = /^(-?(?:\d*\.)?\d+)(px|em|rem|dvh|ms|%)?$/;
+  const unit = dimension.exec(original);
+  if (unit) {
+    const value = dimension.exec(result);
+    if (!value || value[2] !== unit[2] || !Number.isFinite(+value[1])) throw Error("invalid_theme_unit");
+    if (key === "disabled-opacity" && (+value[1] < 0 || +value[1] > 1)) throw Error("invalid_theme_opacity");
+  }
+  return result;
+}
 
 export function resolveTokens(mode: Mode, system: "light" | "dark", overrides: Partial<Record<Token,string>> = {}) {
-  const inputs = new Map<string,string>();
+  const defaults = (mode === "system" ? system : mode) === "dark" ? dark : light;
+  const tokens: Record<Token,string> = {...defaults};
+  if (!Object.keys(overrides).length) return tokens;
+  const inputs = new Map<Token,string>();
   for (const rule of rules) {
     if (rule.media && rule.media !== system) continue;
     if (rule.selector === ":where(:root[data-rf-mode=dark])" && mode !== "dark") continue;
     if (rule.selector === ":where(:root:not([data-rf-mode=light]))" && mode === "light") continue;
-    for (const [key,expression] of rule.declarations) inputs.set(key,expression);
+    for (const [name,expression] of rule.declarations) inputs.set(name as Token,expression);
   }
-  const accepted = new Map(inputs);
-  for (const [key,expression] of Object.entries(overrides)) {
-    if (keys.has(key) && typeof expression === "string" && expression.length > 0 && expression.length <= 2048 && !/[{};\x00-\x1f]/.test(expression) && !/(?:url|expression|attr)\s*\(/i.test(expression)) accepted.set(key,expression);
-  }
-  function evaluate(key: string, stack: Set<string>): string {
-    if (!accepted.has(key) || stack.has(key)) throw new Error("unresolved_theme_token");
-    const expression = accepted.get(key)!;
-    const next = new Set(stack).add(key);
-    const result = expression.replace(/var\(--rf-([\w-]+)\)/g, (_,dependency:string) => evaluate(dependency,next))
-      .replace(/calc\(([\d.]+)px ([+*/]) ([\d.]+)(?:px)?\)/g, (_,first:string,op:string,second:string) => String(op === "+" ? +first + +second : op === "*" ? +first * +second : +first / +second) + "px")
-      .replace(/rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)%\)/g, (_,r:string,g:string,b:string,a:string) => "#" + color(+r) + color(+g) + color(+b) + color(+a*255/100))
-      .replace(/color-mix\(in srgb,(#[0-9a-fA-F]{6}) (\d+)%,transparent\)/g, (_,rgb:string,a:string) => rgb + color(+a*255/100));
-    if (/(?:var|calc|rgb|color-mix)\(|(?:Infinity|NaN)px/.test(result)) throw new Error("unresolved_theme_token");
-    return result;
-  }
-  for (const [key] of Object.entries(overrides)) {
-    if (accepted.get(key) === inputs.get(key)) continue;
-    try {
-      const resolved = evaluate(key,new Set());
-      const original = light[key as Token];
-      if (original?.startsWith("#") && !/^#(?:[\da-fA-F]{3,4}|[\da-fA-F]{6}|[\da-fA-F]{8})$/.test(resolved)) throw new Error("invalid_theme_color");
-      if (/^-?[\d.]+px$/.test(original) && !/^-?[\d.]+px$/.test(resolved)) throw new Error("invalid_theme_length");
-    } catch {
-      if (inputs.has(key)) accepted.set(key,inputs.get(key)!); else accepted.delete(key);
+  const remaining = new Map<Token,number>();
+  const dependents = new Map<Token,Token[]>();
+  const ready: Token[] = [];
+  for (const [key,original] of inputs) {
+    const override = Object.hasOwn(overrides,key) ? overrides[key] : undefined;
+    const expression = typeof override === "string" && override.length > 0 && override.length <= expressionLimit ? override : original;
+    inputs.set(key,expression);
+    const references = new Set(Array.from(expression.matchAll(variable),match => match[1] as Token));
+    remaining.set(key,references.size);
+    if (!references.size) ready.push(key);
+    for (const reference of references) {
+      if (!dependents.has(reference)) dependents.set(reference,[]);
+      dependents.get(reference)!.push(key);
     }
   }
-  const tokens = {} as Record<Token,string>;
-  for (const key of inputs.keys()) tokens[key as Token] = evaluate(key,new Set());
+  const depth = new Map<Token,number>();
+  let budget = expansionLimit;
+  for (const key of ready) {
+    const expression = inputs.get(key)!;
+    let length = expression.length;
+    let height = 1;
+    try {
+      const expanded = expression.replace(variable, (match,dependency:Token) => {
+        height = Math.max(height,1 + depth.get(dependency)!);
+        const value = tokens[dependency];
+        length += value.length - match.length;
+        if (height > dependencyLimit || length > expressionLimit) throw Error("appearance_budget");
+        return value;
+      });
+      budget -= expanded.length;
+      if (budget < 0) return {...defaults};
+      tokens[key] = resolveValue(key,expanded,defaults[key]);
+    } catch {
+      continue;
+    }
+    depth.set(key,height);
+    for (const child of dependents.get(key) ?? []) {
+      const count = remaining.get(child)! - 1;
+      remaining.set(child,count);
+      if (count === 0) ready.push(child);
+    }
+  }
   return tokens;
 }
 
 export function themeSession(publish: (snapshot: ReturnType<typeof compose>) => void) {
   let epoch = 0, identity = "";
-  return async (selected:string, packages: readonly ThemePackage[], mode:Mode, system:"light"|"dark", safeMode:boolean) => {
-    const current = selected !== defaultTheme && !safeMode ? packages.find(row => row.key === selected && row.installed && row.enabled && row.registered && row.available !== false && !row.issue) : undefined;
-    const next=JSON.stringify([selected,current?.installationId,current?.revision,mode,system,safeMode]);
-    if(next===identity)return;
-    identity=next;
-    const revision=++epoch;
+  let pending: (() => boolean) | undefined;
+  return async (selected:string, packages: readonly ThemePackage[], mode:Mode, system:"light"|"dark", safeMode:boolean, current:()=>boolean=()=>true) => {
+    const theme = selected !== defaultTheme && !safeMode ? packages.find(row => row.key === selected && row.installed && row.enabled && row.registered && row.available !== false && !row.issue) : undefined;
+    const next = JSON.stringify([selected,theme?.context,theme?.installationId,theme?.revision,mode,system,safeMode]);
+    if (!current() || (next === identity && (!pending || pending()))) return;
+    identity = next;
+    const revision = ++epoch;
+    const active = () => revision === epoch && current();
+    pending = active;
     try {
-      const assets = await current?.load(mode,system);
-      const snapshot = compose(selected,mode,system,current,assets);
-      if (revision === epoch) publish(snapshot);
+      const assets = await theme?.load(mode,system,active);
+      if (active()) publish(compose(selected,mode,system,theme,assets));
     } catch {
-      if (revision === epoch) {identity="";publish(compose(selected,mode,system));}
+      if (active()) {
+        identity = "";
+        publish(compose(selected,mode,system));
+      }
+    } finally {
+      if (revision === epoch) {
+        pending = undefined;
+        if (!current()) identity = "";
+      }
     }
   };
 }

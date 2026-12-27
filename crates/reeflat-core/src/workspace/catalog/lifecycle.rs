@@ -239,6 +239,9 @@ impl Host {
             .lock()
             .unwrap()
             .insert(key.into(), value.clone());
+        if p.manifest["runtime"] == "static" {
+            self.theme_revision.fetch_add(1, Ordering::Release);
+        }
         if !installed || old.is_some_and(|v| v["installed"] != true) {
             self.root.detach_file_bindings(key, &installation)?
         }
@@ -545,6 +548,9 @@ impl Host {
             .lock()
             .unwrap()
             .insert(b.key().into(), b.clone());
+        if record["descriptor"]["runtime"] == "static" {
+            self.theme_revision.fetch_add(1, Ordering::Release);
+        }
         self.schedule(&b);
         Ok(())
     }
@@ -587,6 +593,9 @@ impl Host {
                 self.bindings.lock().unwrap().remove(&key);
                 self.views.lock().unwrap().retire(&key);
                 self.hub.lock().unwrap().retire(&key);
+                if b.package.manifest["runtime"] == "static" {
+                    self.theme_revision.fetch_add(1, Ordering::Release);
+                }
                 retired = true;
             }
             if !retired {
@@ -888,6 +897,9 @@ impl Host {
                 .lock()
                 .unwrap()
                 .insert(key.into(), next.clone());
+            if next["descriptor"]["runtime"] == "static" {
+                self.theme_revision.fetch_add(1, Ordering::Release);
+            }
             if !installed {
                 self.root
                     .detach_file_bindings(key, string(&next, "installationId"))?

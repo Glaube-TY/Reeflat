@@ -641,6 +641,11 @@ fn independent_services_and_revocation() -> Result<()> {
     let mut controls = poll.clone();
     controls["surfaceIds"] = json!([id()?]);
     let controlled = call(&api, "platform.events.next", controls.clone());
+    assert_eq!(controlled["themeSafe"], h.appearance_seed()?["safe"]);
+    let revision = controlled["themeRevision"].as_str().unwrap();
+    h.theme_revision.fetch_add(1, Ordering::Release);
+    let newer = call(&api, "platform.events.next", controls.clone());
+    assert_ne!(newer["themeRevision"].as_str().unwrap(), revision);
     assert_eq!(controlled["controls"], json!([]));
     assert_eq!(controlled["accessGeneration"], h.accounts.generation());
     controls["surfaceIds"] = json!([]);

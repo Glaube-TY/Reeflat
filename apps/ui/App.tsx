@@ -6,8 +6,8 @@ import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChange
 import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
-import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore} from "./native-appearance";
-import {listThemes} from "./theme-resources";
+import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore,startupMode,windowCanvas} from "./native-appearance";
+import {themeDirectory} from "./theme-resources";
 import type {ThemePackage} from "./appearance";
 import {MobileWorkbench} from "./MobileWorkbench";
 import {Desktop} from "./Desktop";
@@ -20,7 +20,7 @@ type Reminder = {jobId:string, status:string, deliveryState:string, scheduleStat
 
 function StartupScreen() {
   const state = signal("");
-  const seed=signal<HostSeed>({safe:true});
+  const seed=signal<HostSeed>({safe:true,mode:startupMode});
   const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
   const shared=signal<Workbench["preferences"]|undefined>(undefined);
   const recovery=createWorkspaceRecovery();
@@ -31,10 +31,17 @@ function StartupScreen() {
   });
   let snapshots:Receiver|undefined;
   let context="",request=0,subscription="",afterSequence=0,checking=false;
+  const packages=signal<ThemePackage[]>([]);
+  const safe=signal(true);
+  const directory=themeDirectory(rows=>packages.set(rows));
+  let themeRevision="";
+  function refreshDirectory(){
+    void directory(context,shared()?.globalThemeKey,themeRevision,active&&!safe(),lifecycle()==="active");
+  }
   function applyWorkbench(current:Workbench){
     if(!active||!acceptsTheme(context,shared()?.revision??-1,current))return;
-    if(shared()?.globalThemeKey!==current.preferences.globalThemeKey&&!seed().safe)void listThemes().then(rows=>{if(active&&context===current.context&&shared()?.globalThemeKey===current.preferences.globalThemeKey)packages.set(rows);}).catch(()=>{});
     shared.set(current.preferences);
+    refreshDirectory();
   }
   async function refreshTheme(){
     const ticket=++request;
@@ -43,7 +50,7 @@ function StartupScreen() {
   }
   let checkedAt=0;
   const monitor=controlMonitor();
-  type Events={controlVersion?:string;syncRevision?:string;syncNotice?:SyncNotice;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
+  type Events={controlVersion?:string;themeRevision?:string;themeSafe?:boolean;syncRevision?:string;syncNotice?:SyncNotice;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
   async function updates(){
     if(checking||!context||!active)return;
     checking=true;
@@ -55,6 +62,11 @@ function StartupScreen() {
         const controls:ReturnType<typeof monitor>|undefined=inspect&&subscription?monitor():undefined;
         const result:Events=subscription?await command("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0,...(controls?{surfaceIds:controls.ids}:{})}):await command("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
         subscription=result.subscriptionId;
+        if(active&&result.themeRevision&&typeof result.themeSafe==="boolean"&&(result.themeRevision!==themeRevision||result.themeSafe!==safe())){
+          themeRevision=result.themeRevision;
+          safe.set(result.themeSafe);
+          refreshDirectory();
+        }
         if(active&&controls&&result.controls&&result.accessGeneration!==undefined)
           inspect=controls.accept(result.controlVersion??"",result.controls,result.accessGeneration);
         if(active&&result.syncRevision&&result.syncNotice)acceptSyncNotice(context,result.syncRevision,result.syncNotice);
@@ -84,11 +96,11 @@ function StartupScreen() {
     }
   }
   const unread=signal(0),homeRefresh=signal(0);
-  const packages=signal<ThemePackage[]>([]);
   const appearance=attachAppearance({
     source:()=>seed().systemLanguage??"system",
     sharedTheme:()=>shared()?.globalThemeKey,
-    safe:()=>seed().safe!==false,
+    safe,
+    active:()=>lifecycle()==="active",
     locales:()=>[seed().systemLanguage??"zh"],
     packages,
     store:hostAppearanceStore(seed,async globalThemeKey=>{
@@ -126,13 +138,15 @@ function StartupScreen() {
   }
   let refresh: ReturnType<typeof setTimeout>;
   effect(()=>{
-    if(lifecycle()!=="active"||!session())return;
+    if(!session())return;
+    if(lifecycle()!=="active"){refreshDirectory();return;}
+    refreshDirectory();
     const refreshViews=()=>void updates().catch(()=>{});
     void Promise.resolve().then(refreshViews);
     const timer=setInterval(refreshViews,400);
     cleanup(()=>clearInterval(timer));
   });
-  effect(()=>{if(seed().android)void host.call("surface.appearance",JSON.stringify({color:tokens().canvas,dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
+  effect(()=>{if(seed().android&&lifecycle()==="active")void host.call("surface.appearance",JSON.stringify({color:windowCanvas(appearance.mode()),dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
   cleanup(()=>{active=false;if(subscription&&!checking)void command("platform.events.close",{subscriptionId:subscription}).catch(()=>{});appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
   async function invoke(operation:string,input:object) {
@@ -176,6 +190,7 @@ function StartupScreen() {
       const next:HostSeed=value==="zh"||value==="en"?{language:value,safe:true}:typeof value==="string"?JSON.parse(value):{safe:true};
       shellTitlebar.set(next.desktop?34:0);
       seed.set(next);
+      safe.set(next.safe!==false);
       if(next.picker)return;
       const packet=JSON.stringify({format:1,id:"startup",operationId:"system.status",input:{}});
       const receipt=JSON.parse(await host.call<string>("command",packet));
