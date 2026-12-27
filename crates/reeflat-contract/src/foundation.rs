@@ -15,7 +15,6 @@ pub const REQUIRED: &str = "required_on_create";
 pub const SUCCESSOR: &str = "successor_required";
 pub const BASIS: &str = "missing_read_basis";
 pub const PARENT: &str = "missing_parent";
-pub const MAX_OBJECT_BYTES: i64 = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,9 +116,6 @@ pub struct Manifest {
 }
 impl Manifest {
     pub fn validate(&self) -> Checked<()> {
-        if self.bytes > MAX_OBJECT_BYTES {
-            return Err("object_too_large");
-        }
         let ids = BTreeSet::from([&self.attachment_id, &self.version_id, &self.object_id]);
         if self.layout != "whole"
             || self.bytes < 0

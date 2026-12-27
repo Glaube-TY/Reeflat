@@ -932,6 +932,9 @@ fn publish_table(root: &Arc<Root>, rows: &Session<'_>, contents: &str) -> Result
     let grant = root
         .attachment_writer(Some(contents.len() as u64))?
         .import(contents.as_bytes())?;
+    commit_table(rows, grant)
+}
+fn commit_table(rows: &Session<'_>, grant: Value) -> Result<(String, String)> {
     let file = id()?;
     let hash = grant["hash"].as_str().ok_or(BAD)?;
     let path = format!("attachments/{}/{file}.csv", &hash[..2]);
@@ -942,6 +945,56 @@ fn publish_table(root: &Arc<Root>, rows: &Session<'_>, contents: &str) -> Result
     )?;
     assert_eq!(status["status"], "committed");
     Ok((file, path))
+}
+#[test]
+fn native_stream_capacity_boundaries() -> Result<()> {
+    for size in [(64 << 20) - 1, (64 << 20) + 37] {
+        native_stream(size)?;
+    }
+    Ok(())
+}
+#[test]
+#[ignore]
+fn large_native_object_over_four_gib() -> Result<()> {
+    native_stream((4u64 << 30) + 37)
+}
+fn native_stream(size: u64) -> Result<()> {
+    let (parent, secrets, root) = capacity_space(size)?;
+    let root = Arc::new(root);
+    let rows = session(&root)?;
+    let started = std::time::Instant::now();
+    let grant = root
+        .attachment_writer(Some(size))?
+        .import(std::io::repeat(65).take(size))?;
+    assert_eq!(grant["size"], size.to_string());
+    let expected = repeated_hash(size);
+    assert_eq!(grant["hash"], expected);
+    let (key, _) = commit_table(&rows, grant)?;
+    let relative:String=root.inner.lock().unwrap().db[1].query_row("SELECT relative_path FROM managed_file_versions JOIN file_objects USING(object_id) WHERE file_id=?",[key],|row|row.get(0))?;
+    let relative = Path::new("files").join(relative);
+    assert_eq!(
+        recovery::hash_file(&parent.path().join("active").join(&relative))?,
+        (size, expected.clone())
+    );
+    println!(
+        "managed bytes={size} sha256={expected} elapsed={:?}",
+        started.elapsed()
+    );
+    let archive = parent.path().join("backup.zip");
+    root.create_backup(&archive)?;
+    drop(rows);
+    drop(root);
+    let restored = parent.path().join("empty");
+    restore_backup(&archive, &restored, secrets.as_ref())?;
+    assert_eq!(
+        recovery::hash_file(&restored.join(relative))?,
+        (size, expected.clone())
+    );
+    println!(
+        "restored bytes={size} sha256={expected} elapsed={:?}",
+        started.elapsed()
+    );
+    Ok(())
 }
 #[test]
 fn independent_attachment_writers() -> Result<()> {
@@ -1547,6 +1600,15 @@ fn object_lease_and_path_substitution() -> Result<()> {
     );
     assert_eq!(
         root.collect_sparse_objects(|_| Ok(records::Retention::default()))?,
+        0
+    );
+    assert_eq!(
+        root.maintain(
+            true,
+            now() + 30 * 86400,
+            std::time::Instant::now() + Duration::from_secs(30 * 86400 + 1),
+            |_| Ok(false)
+        )?["removed"],
         1
     );
     assert!(!orphan.exists());
@@ -1887,6 +1949,7 @@ fn local_history_migrates_exact_previous_shape_and_keeps_records() -> Result<()>
             )?;
             state.execute_batch(&format!("DROP TRIGGER {name}"))?;
         }
+        database::create_bounded_table(&state, 1)?;
         state.execute_batch("DROP TABLE local_commit_edits; DROP TABLE local_commits; DROP TABLE managed_file_branches; DROP TABLE workbench_merge_status;")?;
         state.execute(
             "UPDATE shared_state_schema_identity SET schema_shape_fingerprint=?",

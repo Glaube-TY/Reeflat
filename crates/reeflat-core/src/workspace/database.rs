@@ -17,13 +17,15 @@ const SQL: [&str; 4] = [
 ];
 const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
-    "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df",
+    "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c",
     "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512",
-    "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d",
+    "d5613596dc8122dd922d0bdbfa71d7c0d0e43d7d7375131add9972209f3e4df1",
 ];
-pub(super) const STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
+pub(super) const STATE: &str = "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c";
 pub(super) const PREVIOUS_STATE: &str =
     "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
+const BOUNDED_STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
+const BOUNDED_RUNTIME: &str = "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d";
 const HISTORY_START: &str = "CREATE TABLE local_commits (";
 pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
     let mut output = Vec::new();
@@ -330,22 +332,27 @@ pub(super) fn verify_known(db: &Connection, i: usize, g: &Generation) -> Result<
 fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> Result<bool> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let fingerprint = digest(canonical(&shape(db)?)?);
-    let state = if previous && i == 1 && fingerprint == PREVIOUS_STATE {
-        PREVIOUS_STATE
-    } else {
-        STATE
+    let state = match (i, previous, fingerprint.as_str()) {
+        (1, true, PREVIOUS_STATE) => PREVIOUS_STATE,
+        (1, true, BOUNDED_STATE) => BOUNDED_STATE,
+        _ => STATE,
     };
+    let bounded_runtime = previous && i == 3 && fingerprint == BOUNDED_RUNTIME;
     require(
-        version == 1 && fingerprint == if i == 1 { state } else { HASHES[i] },
+        version == 1 && (bounded_runtime || fingerprint == if i == 1 { state } else { HASHES[i] }),
         BAD,
     )?;
-    let index_state = if previous
-        && i == 2
-        && db
-            .prepare("SELECT 1 FROM index_metadata WHERE source_shape_fingerprint=?")?
-            .exists([PREVIOUS_STATE])?
-    {
-        PREVIOUS_STATE
+    let index_state = if previous && i == 2 {
+        let stored: String = db.query_row(
+            "SELECT source_shape_fingerprint FROM index_metadata",
+            [],
+            |r| r.get(0),
+        )?;
+        match stored.as_str() {
+            PREVIOUS_STATE => PREVIOUS_STATE,
+            BOUNDED_STATE => BOUNDED_STATE,
+            _ => STATE,
+        }
     } else {
         STATE
     };
@@ -365,14 +372,14 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
     if i == 0 {
         preferences::validate_layouts(db, g)?
     }
-    if i == 1 && state == STATE {
+    if i == 1 && state != PREVIOUS_STATE {
         require(
             !db.prepare("SELECT 1 FROM local_commits c LEFT JOIN local_command_receipts r ON r.device_id=c.device_id AND r.request_id=c.request_id AND r.owner_domain_key=c.owner_domain_key WHERE c.finished<>1 OR c.device_id<>? OR r.request_id IS NULL OR json_extract(r.result_json,'$.outcome') IS NOT 'confirmed'")?
                 .exists([&g.device_id])?,
             BAD,
         )?;
     }
-    Ok(state == PREVIOUS_STATE || index_state == PREVIOUS_STATE)
+    Ok(state != STATE || index_state != STATE || bounded_runtime)
 }
 
 pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
@@ -380,26 +387,89 @@ pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn bounded_schema(sql: &str) -> String {
+    sql.replace("CHECK(bytes>=0)", "CHECK(bytes BETWEEN 0 AND 67108864)")
+}
+
+fn replace_attachment_table(db: &Connection, role: usize, sql: &str) -> Result<()> {
+    let table = match role {
+        1 => "sparse_objects",
+        3 => "sparse_uploads",
+        _ => return Err(BAD),
+    };
+    let prefix = format!("CREATE TABLE {table}(");
+    let definition = sql
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .ok_or(BAD)?;
+    db.execute_batch(&format!(
+        "CREATE TEMP TABLE capacity_source AS SELECT rowid AS original_row,* FROM {table};
+         DROP TABLE {table};
+         {definition}
+         INSERT INTO {table}(rowid,{}) SELECT * FROM capacity_source;
+         DROP TABLE capacity_source;",
+         if role == 1 {"object_id,sha256,bytes,layout"} else {"request,subject,dataset,attachment,version_id,object_id,sha256,bytes,received,prefix_hash,stage,lease"}
+    ))?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn create_bounded_table(db: &Connection, role: usize) -> Result<()> {
+    db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN IMMEDIATE")?;
+    replace_attachment_table(db, role, &bounded_schema(SQL[role]))?;
+    db.execute_batch("COMMIT;PRAGMA foreign_keys=ON")?;
+    Ok(())
+}
+
 pub(super) fn upgrade_history(dir: &Path, g: &Generation) -> Result<()> {
-    let mut state = connect(dir, 1, false)?;
-    let mut index = connect(dir, 2, false)?;
+    upgrade_connections(
+        connect(dir, 1, false)?,
+        connect(dir, 2, false)?,
+        connect(dir, 3, false)?,
+        g,
+    )
+}
+
+pub(super) fn upgrade_connections(
+    mut state: Connection,
+    mut index: Connection,
+    mut runtime: Connection,
+    g: &Generation,
+) -> Result<()> {
     let upgrade_state = verify_schema(&state, 1, g, true)?;
     let upgrade_index = verify_schema(&index, 2, g, true)?;
+    let upgrade_runtime = verify_schema(&runtime, 3, g, true)?;
     if upgrade_state {
-        let tx = state.transaction()?;
+        state.execute_batch("PRAGMA foreign_keys=OFF")?;
+        let tx = state.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         verify_known(&tx, 1, g)?;
-        let boundary = previous_state_sql().len();
-        tx.execute_batch(&SQL[1][boundary..])?;
-        tx.execute("INSERT INTO workbench_merge_status SELECT type,entity_id,json_array_length(CAST(conflicts AS TEXT)) FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','user-preferences')",[])?;
-        verify_merge_projection(&tx)?;
-        require(tx.execute("UPDATE shared_state_schema_identity SET schema_shape_fingerprint=? WHERE schema_shape_fingerprint=?", [STATE,PREVIOUS_STATE])? == 1, BAD)?;
+        let prior: String = tx.query_row(
+            "SELECT schema_shape_fingerprint FROM shared_state_schema_identity",
+            [],
+            |r| r.get(0),
+        )?;
+        replace_attachment_table(&tx, 1, SQL[1])?;
+        if prior == PREVIOUS_STATE {
+            tx.execute_batch(&SQL[1][previous_state_sql().len()..])?;
+            tx.execute("INSERT INTO workbench_merge_status SELECT type,entity_id,json_array_length(CAST(conflicts AS TEXT)) FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','user-preferences')",[])?;
+            verify_merge_projection(&tx)?;
+        }
+        require(tx.execute("UPDATE shared_state_schema_identity SET schema_shape_fingerprint=? WHERE schema_shape_fingerprint=?", [STATE,&prior])? == 1, BAD)?;
         verify(&tx, 1, g)?;
+        tx.commit()?;
+        state.execute_batch("PRAGMA foreign_keys=ON")?;
+    }
+    if upgrade_runtime {
+        let tx = runtime.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        verify_known(&tx, 3, g)?;
+        replace_attachment_table(&tx, 3, SQL[3])?;
+        verify(&tx, 3, g)?;
         tx.commit()?;
     }
     if upgrade_index {
         let tx = index.transaction()?;
-        require(tx.execute("UPDATE index_metadata SET source_shape_fingerprint=? WHERE source_shape_fingerprint=?", [STATE, PREVIOUS_STATE])? == 1, BAD)?;
-        tx.execute("UPDATE domain_search_metadata SET source_shape_fingerprint=? WHERE source_state_database_id=? AND source_shape_fingerprint=?", params![STATE,g.state_id,PREVIOUS_STATE])?;
+        require(tx.execute("UPDATE index_metadata SET source_shape_fingerprint=? WHERE source_shape_fingerprint IN (?,?)", [STATE, PREVIOUS_STATE,BOUNDED_STATE])? == 1, BAD)?;
+        tx.execute("UPDATE domain_search_metadata SET source_shape_fingerprint=? WHERE source_state_database_id=? AND source_shape_fingerprint IN (?,?)", params![STATE,g.state_id,PREVIOUS_STATE,BOUNDED_STATE])?;
         verify(&tx, 2, g)?;
         tx.commit()?;
     }

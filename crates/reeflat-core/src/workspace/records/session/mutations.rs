@@ -459,9 +459,6 @@ impl Session<'_> {
         let request = string(v, "requestId");
         let runtime = &s.db[3];
         match op {
-            "data.attachment.read" | "data.attachment.write" => {
-                self.asset(s, v, op.ends_with("write"))
-            }
             "data.get" | "data.list" => self.query_records(s, v, op == "data.list"),
             "data.pending" => Ok(json!(ids(
                 runtime,

@@ -1,6 +1,6 @@
 import {test,expect,open} from "nsh/test";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
-import {serialize,verifyBaseline,workbenchReceiver,type Workbench} from "./workbench";
+import {serialize,verifyBaseline,workbenchReceiver,acceptSyncNotice,syncAttention,syncNotice,syncNoticeAction,type Workbench,type SyncNotice} from "./workbench";
 import {actionFailureText} from "./feedback-copy";
 
 const original="01000000-0000-7000-8000-000000000001";
@@ -88,6 +88,35 @@ test("写前重读允许等值推进，拒绝目标、成员、权限和信封�
  for(const patch of [{context:"other"},{workspaces:[]},{workspaces:[{id:workspaceId,name:"Saved",conflicted:true}]},{workspaces:[{id:workspaceId,name:"Remote"}]}])expect(accepts({...workbench,...patch})).toBe(false);
  expect(accepts(workbench,{action:"createPanel",workspaceId,panelId:"new",moduleKey:"disabled",viewKey:"main"})).toBe(false);
  for(const locale of ["en","zh"] as const)expect(actionFailureText(locale,"private/path?secret=abc")).toBe(actionFailureText(locale,"operation_failed"));
+});
+
+test("同步通知合并重复修订，忽略旧状态，保留正在编辑的输入",()=>{
+ const local:SyncNotice={local:"bucket",role:"bucket",kind:"s3",attention:false,active:true,paused:false,
+  revoked:false,changed:false,blocked:false,weak:false,unlock:false,moved:false,pending:false,canCancel:false};
+ const paused={...local,paused:true,active:false,unlock:true,attention:true};
+ const context="settings";
+ acceptSyncNotice(context,"2",paused);
+ expect(syncAttention(context)).toBe(true);
+ expect(syncNotice("elsewhere")).toBe(undefined);
+ for(const revision of ["2","1","0","invalid"])acceptSyncNotice(context,revision,local);
+ const current=syncNotice(context);
+ expect(current).toBe(paused);
+ expect(syncNoticeAction(current,current,false,false)).toBe("wait");
+ expect(syncNoticeAction(current,local,true,false)).toBe("wait");
+ expect(syncNoticeAction(current,local,false,true)).toBe("preserve");
+ expect(syncNoticeAction(current,local,false,false)).toBe("apply");
+ acceptSyncNotice(context,"3",local);
+ expect(syncAttention(context)).toBe(false);
+});
+
+test("工作区重排保留手势锚点，拒绝已删除的目标",()=>{
+ const before={...workbench,listGeneration:"before"};
+ const latest={...workbench,listGeneration:"after"};
+ const payload={action:"reorder",workspaceId,listGeneration:"before",leftId:"",rightId:""};
+ verifyBaseline(before,latest,"change",payload);
+ let rejected=false;
+ try{verifyBaseline(before,{...latest,workspaces:[]},"change",payload);}catch{rejected=true;}
+ expect(rejected).toBe(true);
 });
 
 test("同一上下文串行，拒绝不阻塞后续命令，回包不明只能核对",async()=>{

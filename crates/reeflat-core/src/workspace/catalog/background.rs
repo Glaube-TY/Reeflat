@@ -17,6 +17,7 @@ struct Watch {
 #[derive(Clone)]
 struct Subscription {
     binding: Option<Arc<Binding>>,
+    sync_revision: u64,
     entities: VecDeque<Value>,
     waiting: Arc<Mutex<()>>,
     transport: String,
@@ -382,6 +383,7 @@ impl Host {
                 id.clone(),
                 Subscription {
                     binding,
+                    sync_revision: 0,
                     entities: VecDeque::new(),
                     waiting: Arc::default(),
                     transport: ctx.transport.clone(),
@@ -492,10 +494,32 @@ impl Host {
                 }
                 continue;
             }
-            if s.sequence > after || Instant::now() >= deadline {
+            let shell = surfaces.is_some()
+                && s.binding.is_none()
+                && ctx.session().is_none()
+                && !ctx.external_agent
+                && (ctx.transport.is_empty()
+                    || ctx.browser_session && ctx.transport == "http" && ctx.view_client.is_some());
+            let stamp = if shell {
+                self.sync_revision.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let notify = stamp != 0 && stamp != s.sync_revision;
+            if notify || s.sequence > after || Instant::now() >= deadline {
                 let changed = s.sequence > after;
                 let mut response = json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}});
                 drop(h);
+                if notify && let Ok(summary) = self.sync_summary() {
+                    ctx.check_current().map_err(|_| DENIED)?;
+                    let mut subscriptions = self.hub.lock().unwrap();
+                    let current = subscriptions.subscriptions.get_mut(id).ok_or(MISSING)?;
+                    if self.sync_revision.load(Ordering::Acquire) == stamp {
+                        current.sync_revision = stamp;
+                        response["syncRevision"] = json!(stamp.to_string());
+                        response["syncNotice"] = summary;
+                    }
+                }
                 if let Some(ids) = surfaces {
                     let revision = self.control_revision.load(Ordering::Acquire);
                     let access = self.accounts.generation();
@@ -660,6 +684,7 @@ impl Host {
                 age.to_string(),
                 Subscription {
                     binding: None,
+                    sync_revision: 0,
                     entities: VecDeque::new(),
                     waiting: Arc::default(),
                     transport: String::new(),

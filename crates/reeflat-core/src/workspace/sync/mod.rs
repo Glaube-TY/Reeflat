@@ -2,7 +2,14 @@ use super::*;
 pub(super) use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::io::Write;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubFence {
+    pub mode_term: u64,
+    pub member_gen: u64,
+}
 pub(crate) struct Channel {
+    pub fence: HubFence,
     pub key: Arc<SyncKey>,
     pub generation: String,
     pub term: u64,
@@ -14,7 +21,33 @@ impl Channel {
             self.deadline > std::time::Instant::now(),
             Error("hub_lease_expired"),
         )?;
-        encode(&("hub", purpose, &self.generation, self.term))
+        encode(&("hub", purpose, &self.generation, self.term, self.fence))
+    }
+    pub(crate) fn binding(&self) -> Result<String> {
+        Ok(digest(self.scope("lease")?))
+    }
+    fn release_message(&self, target: &str, token: &str, body: &[u8]) -> Result<Vec<u8>> {
+        encode(&(
+            self.scope("publication")?,
+            target,
+            digest(token),
+            digest(body),
+        ))
+    }
+    pub(crate) fn verify_release<'a>(
+        &self,
+        target: &str,
+        token: &str,
+        public: &str,
+        packet: &'a [u8],
+    ) -> Result<&'a [u8]> {
+        let (signature, body) = packet.split_at_checked(64).ok_or(INVALID)?;
+        verify_signature(
+            &B64.decode(public).map_err(|_| DENY)?,
+            &self.release_message(target, token, body)?,
+            signature,
+        )?;
+        Ok(body)
     }
     fn request(&self, target: &str, bearer: &str, body: Option<&[u8]>) -> Result<Vec<u8>> {
         let header = encode(&(target, bearer, body.is_some()))?;

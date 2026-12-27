@@ -89,7 +89,10 @@ impl Root {
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
         require(stores.db[0].execute("UPDATE app_settings SET value_json=? WHERE scope=? AND setting_key='bucket-binding' AND value_json=?",params![canonical(&binding)?,format!("device:{}",stores.g.device_id),canonical(old)?])?==1,CONFLICT)?;
-        stores.refresh_publication()
+        stores.refresh_publication()?;
+        drop(stores);
+        self.sync_settings_changed();
+        Ok(())
     }
     pub(in crate::workspace) fn rotate_bucket(
         &self,
@@ -114,6 +117,7 @@ impl Root {
             paused: None,
         };
         let page = Page {
+            index: None,
             snapshot: None,
             handover: None,
             previous: Some(Head::parse(&current.body)?),

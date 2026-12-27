@@ -109,7 +109,7 @@ pub(super) fn metadata(raw: &[u8], count: usize, index: u64) -> Result<BackupMet
     Ok(m)
 }
 fn transfer(mut input: impl Read, mut out: impl Write, limit: u64) -> Result<(u64, String)> {
-    let mut sum = Sha256::new();
+    let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
     let mut total = 0;
     let mut buffer = [0; 32768];
     loop {
@@ -122,12 +122,7 @@ fn transfer(mut input: impl Read, mut out: impl Write, limit: u64) -> Result<(u6
         sum.update(&buffer[..n]);
         out.write_all(&buffer[..n])?;
     }
-    use std::fmt::Write as _;
-    let mut hash = String::with_capacity(64);
-    for byte in sum.finalize() {
-        write!(hash, "{byte:02x}").unwrap()
-    }
-    Ok((total, hash))
+    Ok((total, attachments::hex_digest(sum)))
 }
 fn immutable_object(name: &str) -> bool {
     name.starts_with(OBJECTS)
@@ -275,7 +270,7 @@ impl Archive<'_> {
             require(valid(&name) && names.insert(name.to_lowercase()), UNSAFE)?;
             let mut file = open_file(path)?;
             let before = file.metadata()?;
-            let method = if snapshot || name.starts_with(OBJECTS) {
+            let method = if snapshot || immutable_object(&name) || name.starts_with(INCOMING) {
                 CompressionMethod::Stored
             } else {
                 CompressionMethod::Deflated
@@ -484,21 +479,12 @@ pub(super) fn unpack(
     raw.clear();
     transfer(zip.by_name(INDEX)?, &mut raw, idx)?;
     let list = members(&raw, &m, &sizes)?;
-    let mut total = 0u64;
     let mut required = 64u64 << 20;
     for entry in &list {
         required = required.checked_add(entry.bytes).ok_or(BAD)?;
         let name = entry.path.to_lowercase();
         if name.starts_with(OBJECTS) || name.starts_with(INCOMING) {
-            require(
-                name.rsplit('/').next().is_some_and(valid_digest) && entry.bytes <= 64 << 20,
-                BAD,
-            )?;
-            total = total.checked_add(entry.bytes).ok_or(BAD)?;
-            require(
-                total <= (8 << 30) + (256 << 20),
-                Error("insufficient_storage"),
-            )?
+            require(name.rsplit('/').next().is_some_and(valid_digest), BAD)?
         }
     }
     require(
@@ -585,6 +571,7 @@ pub(super) fn restore(
 }
 impl Root {
     pub fn create_backup(&self, output: &Path) -> Result<BackupMetadata> {
+        let _reader = self.snapshot_writer.lock().unwrap();
         self.inner.lock().unwrap().backup(output, false)
     }
     pub fn prepare_restore(&self, source: &Path, target: &Path) -> Result<BackupMetadata> {

@@ -1,5 +1,6 @@
 use super::*;
 pub const STREAM_FORMAT: &str = "authenticated-windows-v1";
+pub const LIST_FORMAT: &str = "workspace-order-v1";
 pub const BLOCK_BYTES: usize = 256 << 10;
 pub const WINDOW_BYTES: usize = 4 * BLOCK_BYTES;
 pub const WIRE_LIMIT: usize = MAX_PULL + 65536;
@@ -200,7 +201,7 @@ pub fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
 pub(crate) fn check_protocol(request: &Value) -> Result<()> {
     require(
         request["protocol"] == 2
-            && request["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT]),
+            && request["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT, LIST_FORMAT]),
         VERSION,
     )
 }

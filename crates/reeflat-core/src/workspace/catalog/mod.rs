@@ -158,6 +158,7 @@ pub struct Host {
     startup: Mutex<sync::Startup>,
     authority: Mutex<Option<(String, Arc<sync::SyncHub>)>>,
     hosted_pin: std::sync::OnceLock<String>,
+    hub_revision: AtomicU64,
     channel: Mutex<Option<Arc<sync::Channel>>>,
     replica_lease: Mutex<Option<synchronization::ReplicaLease>>,
     window_queue: Mutex<sync::WindowQueue>,
@@ -186,6 +187,8 @@ pub struct Host {
     content: Mutex<BTreeMap<String, u64>>,
     revision: AtomicU64,
     control_revision: AtomicU64,
+    sync_revision: AtomicU64,
+    sync_contact: AtomicBool,
     reminders: Mutex<notifications::Reminders>,
     views: Mutex<Views>,
     dialog_deliveries: Mutex<std::collections::VecDeque<Arc<dialogs::DialogDelivery>>>,
@@ -366,6 +369,7 @@ impl Host {
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
             hosted_pin: Default::default(),
+            hub_revision: AtomicU64::default(),
             channel: Mutex::default(),
             replica_lease: Mutex::default(),
             window_queue: Mutex::default(),
@@ -382,6 +386,8 @@ impl Host {
             content: Mutex::default(),
             revision: AtomicU64::new(1),
             control_revision: AtomicU64::new(1),
+            sync_revision: AtomicU64::default(),
+            sync_contact: AtomicBool::default(),
             reminders: Mutex::default(),
             views: Mutex::default(),
             dialog_deliveries: Mutex::default(),
@@ -583,8 +589,14 @@ impl Host {
                     };
                     let bytes = input.map_or(&[][..], |v| v.get().as_bytes());
                     if let Some(operation) = name.strip_prefix("platform.account.") {
+                        let access = h.accounts.generation();
                         let response = h.accounts.invoke(&h, ctx, operation, bytes);
                         let _ = h.reconcile_replication();
+                        if h.sync_revision.load(Ordering::Acquire) != 0
+                            && access != h.accounts.generation()
+                        {
+                            h.signal_sync_revision();
+                        }
                         return response;
                     }
                     let guard = match h.sync_guard(&name) {

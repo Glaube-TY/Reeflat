@@ -3,6 +3,7 @@ import {Button,confirmAction} from "./ShellControls";
 import {Group,Warning,localTime,Label,Row,Segments,SettingSelect,Toggle,dialog,closeDialog,guarded,message,native,type Page} from "./SettingsControls";
 import {invoke} from "./workbench";
 import {RecoveryEntry} from "./WorkspaceRecovery";
+import {formatCapacity} from "./view-resources";
 
 interface WindowPreferences {minimizeToTray:boolean;startupBehavior:string;state:string;login:{supported:boolean}}
 const zoomLevels=[80,90,100,110,125,150];
@@ -76,6 +77,42 @@ export function General(props:Page){
 }
 interface Snapshot {id:string;kind:string;createdAt:number}
 interface SnapshotList {items:Snapshot[];offline:boolean;lastFailure:number;snapshotsSupported:boolean}
+type SpaceReport={complete:boolean;candidates:number;reclaimableBytes:string;removed:number;removedBytes:string;skipped:number;oldestSeconds:number;finishedAt:number;reason:string};
+function SpaceMaintenance(props:Page){
+ const scope=props.scope;
+ const t=message(scope),context=scope.current().context;
+ const report=signal<(SpaceReport&{reclaimed:boolean})|null>(null);
+ const running=signal(false),failed=signal(false);
+ const canClean=()=>!!report()?.complete&&!report()?.reclaimed&&Number(report()?.reclaimableBytes)>0;
+ async function inspect(reclaim:boolean){
+  if(running()||scope.current().context!==context||reclaim&&!canClean())return;
+  running.set(true);failed.set(false);report.set(null);
+  if(reclaim)scope.writing.add("space-maintenance");
+  try{
+   const result=await invoke<SpaceReport>("platform.backup.maintenance",{context,reclaim});
+   if(scope.current().context===context)report.set({...result,reclaimed:reclaim});
+  }catch{failed.set(true);}
+  finally{running.set(false);if(reclaim)scope.writing.delete("space-maintenance");}
+ }
+ const clean=()=>confirmAction(scope.locale(),t("settings.confirmSpaceCleanup"),t("settings.confirmCleanup"),()=>inspect(true));
+ const summary=(result:SpaceReport&{reclaimed:boolean})=><View style={{gap:4}}>
+  {result.complete&&!result.reclaimed&&<Label text={t("settings.cleanupEstimate",result.candidates,formatCapacity(result.reclaimableBytes))}/>}
+  {result.reclaimed&&(result.complete||result.removed>0)&&<Label text={t("settings.cleanupRemoved",result.removed,formatCapacity(result.removedBytes))}/>}
+  {!result.complete&&<Warning text={t("settings.cleanupUnverified")}/>}
+  {result.skipped>0&&<Label small text={t("settings.cleanupSkipped",result.skipped)}/>}
+  {!!result.reason&&<Label small text={t(result.reason==="busy"?"settings.cleanupBusy":"settings.cleanupUncertain")}/>}
+  {result.oldestSeconds>0&&<Label small text={t("settings.cleanupAge",result.oldestSeconds<86400?t("settings.cleanupToday"):t("settings.cleanupDays",Math.floor(result.oldestSeconds/86400)))}/>}
+  {result.finishedAt>0&&<Label small text={t("settings.cleanupFinished",localTime(result.finishedAt,scope.locale()))}/>}
+ </View>;
+ return <Row title={t("settings.localStorage")} stack>
+  {report()&&summary(report()!)}
+  {failed()&&<Warning text={t("settings.cleanupFailed")}/>}
+  <View class="flex-row flex-wrap" style={{gap:8}}>
+   <Button height={44} label={t(running()?"settings.cleanupWorking":"settings.analyzeSpace")} disabled={running()} press={()=>inspect(false)}/>
+   {canClean()&&<Button height={44} label={t("settings.cleanSpace")} press={clean}/>}
+  </View>
+ </Row>;
+}
 export function DataSpace(props:Page){
  const scope=props.scope;
  const t=message(scope),context=scope.current().context;
@@ -103,6 +140,7 @@ export function DataSpace(props:Page){
      <Button label={t("workbench.openAnotherWorkspace")} press={()=>native("spaces.manage")}/>
     </View>}
    </Row>
+   <SpaceMaintenance scope={scope}/>
   </Group>
   <Group title={t("settings.snapshotTitle")}>
    <Row first title={t(snapshots.value().snapshotsSupported?"settings.snapshotSchedule":"settings.snapshotLegacy")} detail={t("settings.snapshotRetention")}>

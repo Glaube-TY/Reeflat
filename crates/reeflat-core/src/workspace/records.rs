@@ -406,7 +406,13 @@ impl Root {
         if let Some(b) = existing {
             if b != *binding {
                 require(previous.as_deref() == Some(&b), ACCESS)?;
-                replica.advance(&stores, seals.last().ok_or(ACCESS)?)?;
+                let seal = seals.last().ok_or(ACCESS)?;
+                drop(stores);
+                let mut stores = replica.verified_stores(
+                    seal.cut.checkpoint.entries.as_deref().unwrap_or_default(),
+                    &b,
+                )?;
+                replica.advance(&stores, seal)?;
                 stores.changed()
             }
         } else {
@@ -514,26 +520,7 @@ impl Replica<'_> {
         basis: Option<&str>,
         expected: Option<&SparseCheckpoint>,
     ) -> Result<Outcome> {
-        let mut stores = self.root.inner.lock().unwrap();
-        stores.check()?;
-        for e in entries {
-            self.verify(e)?;
-            for m in e
-                .transaction
-                .operations
-                .iter()
-                .filter_map(|op| op.manifest.as_ref())
-            {
-                let file = stores
-                    .path
-                    .join("files/.platform/attachments")
-                    .join(&m.sha256);
-                require(
-                    recovery::hash_file(&file)? == (m.bytes as u64, m.sha256.clone()),
-                    BAD,
-                )?
-            }
-        }
+        let mut stores = self.verified_stores(entries, &self.binding)?;
         let db = stores.db[1].unchecked_transaction()?;
         let (mut outcome, mut old) = self.load(&db)?;
         let count = old.len();
@@ -601,6 +588,16 @@ impl Replica<'_> {
             )?;
         }
         db.commit()?;
+        for envelope in entries {
+            for manifest in envelope
+                .transaction
+                .operations
+                .iter()
+                .filter_map(|operation| operation.manifest.as_ref())
+            {
+                upload::finish(&stores.db[3], &envelope.transaction.request, manifest)?;
+            }
+        }
         if outcome.status != "duplicate" {
             stores.changed()
         }

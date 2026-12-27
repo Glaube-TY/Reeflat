@@ -47,7 +47,7 @@ pub(super) struct Keyring {
 #[serde(deny_unknown_fields)]
 pub(super) struct Object {
     pub(super) key: String,
-    hash: String,
+    pub(super) hash: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -245,8 +245,16 @@ impl Keyring {
         plain: &[u8],
         offset: Option<u64>,
     ) -> Result<Object> {
+        self.upload_as(endpoint, plain, offset, opaque()?)
+    }
+    pub(super) fn upload_as(
+        &self,
+        endpoint: &Endpoint,
+        plain: &[u8],
+        offset: Option<u64>,
+        key: String,
+    ) -> Result<Object> {
         require(plain.len() <= OBJECT, LIMIT)?;
-        let key = opaque()?;
         let scope = self.scope(
             if offset.is_some() {
                 "object"
@@ -285,13 +293,19 @@ impl Keyring {
         offset: Option<u64>,
     ) -> Result<Vec<u8>> {
         require(
-            object.key.len() == 48
-                && object.key.bytes().all(|b| b.is_ascii_hexdigit())
-                && hash_valid(&object.hash),
+            collection::valid_key(&object.key) && hash_valid(&object.hash),
             INTEGRITY,
         )?;
         let response = endpoint.get(&object.key, MAX_PACKET)?.ok_or(MISSING)?;
-        require(digest(&response.body) == object.hash, INTEGRITY)?;
+        self.open_object(object, &response.body, offset)
+    }
+    pub(super) fn open_object(
+        &self,
+        object: &Object,
+        packet: &[u8],
+        offset: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        require(digest(packet) == object.hash, INTEGRITY)?;
         let scope = self.scope(
             if offset.is_some() {
                 "object"
@@ -301,13 +315,14 @@ impl Keyring {
             &object.key,
             offset.unwrap_or(0),
         )?;
-        self.key.open_frames(11, &scope, &response.body)
+        self.key.open_frames(11, &scope, packet)
     }
     pub(super) fn upload_file(
         &self,
         endpoint: &Endpoint,
         blob: &Blob,
         mut input: impl Read,
+        batch: &str,
     ) -> Result<FileMap> {
         let mut parts = vec![];
         let mut offset = 0u64;
@@ -318,7 +333,12 @@ impl Keyring {
             let size = (total - offset).min(OBJECT as u64) as usize;
             input.read_exact(&mut buf[..size])?;
             hash.update(&buf[..size]);
-            parts.push(self.upload(endpoint, &buf[..size], Some(offset))?);
+            parts.push(self.upload_as(
+                endpoint,
+                &buf[..size],
+                Some(offset),
+                collection::part_key(batch)?,
+            )?);
             offset += size as u64;
         }
         require(

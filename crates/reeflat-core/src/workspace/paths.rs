@@ -192,6 +192,34 @@ pub(super) fn identity(file: &File) -> Result<Identity> {
         (u64::from(info.high) << 32) | u64::from(info.low),
     ))
 }
+pub(super) fn referenced(base: &Path, hash: &str, relative: &str) -> Result<PathBuf> {
+    require(valid_digest(hash), UNSAFE)?;
+    let parts = relative.split('/').collect::<Vec<_>>();
+    require(
+        match parts.as_slice() {
+            [".platform", "attachments", name] => *name == hash,
+            [owner, ".reeflat", "versions", object] => {
+                reeflat_contract::schema::plugin_key(owner) && leaf(owner) && is_id(object)
+            }
+            _ => false,
+        },
+        UNSAFE,
+    )?;
+    Ok(base.join("files").join(relative))
+}
+
+pub(super) fn resolve_object(base: &Path, dest: PathBuf, hash: &str) -> Result<PathBuf> {
+    let reference = dest.with_extension("ref");
+    if !present(&dest)? && present(&reference)? {
+        let relative = String::from_utf8(read(&reference, 512)?).map_err(|_| UNSAFE)?;
+        let path = referenced(base, hash, &relative)?;
+        if present(&path)? {
+            return Ok(path);
+        }
+    }
+    Ok(dest)
+}
+
 pub(super) fn open_file(path: &Path) -> Result<File> {
     ancestry(path)?;
     let m = path.symlink_metadata()?;
@@ -303,6 +331,33 @@ pub(super) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+pub(super) fn move_private(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    rename_noreplace(source, target)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, destination: *const u16, flags: u32) -> i32;
+        }
+        let wide = |p: &Path| -> Result<Vec<u16>> {
+            let dir = p.parent().ok_or(UNSAFE)?;
+            let full = dir.canonicalize()?.join(p.file_name().ok_or(UNSAFE)?);
+            Ok(full.as_os_str().encode_wide().chain([0]).collect())
+        };
+        let source = wide(source)?;
+        let target = wide(target)?;
+        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 8) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    {
+        require(!present(target)?, CONFLICT)?;
+        fs::rename(source, target)?;
+    }
+    Ok(())
 }
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let pin = Pin::new(path.parent().ok_or(UNSAFE)?)?;

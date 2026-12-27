@@ -77,7 +77,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  const recovery=initial.startsWith("resume-"),role=initial.split("-")[1],switching=initial==="switch-race";
  const sync=recovery||initial.startsWith("sync-")||["","pending","retired"].includes(initial);
  const fresh=["sync-first","sync-weak","sync-strong","sync-join"].includes(initial);
- const bucket=["sync-weak","sync-strong","sync-rotate","sync-unlock"].includes(initial);
+ const bucket=["sync-weak","sync-strong","sync-rotate","sync-unlock","sync-clean","sync-limited","sync-empty"].includes(initial);
  const local=fresh?"none":bucket?"bucket":"hub",mode=initial==="sync-first"?"none":bucket?"bucket":"hub";
  const progress={protocol:2,received:3,materialized:2,pendingMaterialization:0,conflicts:initial?0:1,validationFailed:0,pendingSend:0,pendingReceive:0};
  let stage=initial,fail=true,issued=false,resumed=false,switched=false;
@@ -109,7 +109,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.backup.snapshots":{items:[],snapshotsSupported:true},
     "platform.sync.maintenance.read":initial?review():{role:"client",stage:"pending",pending:0,unknown:0,drafts:0,conflicts:0},
     "platform.sync.status.read":progress,
-    "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved:false,weak:false,pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
+    "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved:false,weak:initial==="sync-limited",pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
     "platform.sync.hosting.read":{role:recovery?role:local==="hub"?"hub":"",configured:!fresh,revoked:recovery&&!resumed,active:!fresh&&(!recovery||resumed),remoteAddress:"",progress},
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
@@ -134,8 +134,18 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "identity.allocate":"request"
    };
    if(initial==="guest"&&["platform.sync.bucket.read","platform.sync.hosting.read"].includes(operationId))device.push(operationId);
+   if(operationId==="platform.backup.maintenance"){
+    writes.push(input);
+    const busy=initial==="maintenance-busy";
+    return JSON.stringify({ok:true,result:{complete:!busy,candidates:3,reclaimableBytes:"4294967296",removed:input.reclaim?2:0,removedBytes:input.reclaim?"4294967296":"0",skipped:1,oldestSeconds:2592000,finishedAt:1750000000000,reason:busy?"busy":""}});
+   }
    if(operationId==="platform.sync.bucket.change"){
     writes.push(input);
+    if(["analyze","reclaim"].includes(input.action)){
+     const clean=input.action==="reclaim";
+     return JSON.stringify({ok:true,result:{complete:true,objects:5,retained:3,candidates:2,owned:initial==="sync-empty"?0:1,removed:clean?1:0,removedBytes:clean?"2048":"0",conditionalDelete:clean}});
+    }
+    if(input.action==="check"&&initial==="sync-clean")return JSON.stringify({ok:false,code:"bucket_page_too_large"});
     if(input.action==="unlock")resumed=true;
     const result=input.action==="copy"?{spaceId:"example-space",targetDir:"example-directory"}:input.action==="probe"?{strong:initial==="sync-strong"}:input.action==="preview"?{space:"Shared",updated:1750000000000,revision:4,digest:"root"}:{ok:true};
     return JSON.stringify({ok:true,result});
@@ -176,6 +186,45 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device};
 }
+test("本机空间先分析再确认，取消及扫描不完整时不清理",async()=>{
+ const {app,writes}=await settingsApp(1280,"maintenance");
+ try{
+  await app.press("id:settings-tab-data");await app.waitFor("id:分析本机空间");
+  expect(writes).toEqual([]);await app.press("id:分析本机空间");
+  await app.waitFor("text:候选 3 项 · 可回收 4.0 GiB");
+  expect(app.shows("text:最早待处理项已保留 30 天")).toBe(true);
+  await app.press("id:清理过期文件");await app.waitFor("id:取消");await app.press("id:取消");
+  expect(writes).toEqual([{context:"ctx",reclaim:false}]);
+  await app.press("id:清理过期文件");await app.waitFor("id:确认清理");await app.press("id:确认清理");
+  await app.waitFor("text:已移除 2 项 · 已释放 4.0 GiB");
+  expect(writes).toEqual([{context:"ctx",reclaim:false},{context:"ctx",reclaim:true}]);
+  expect(app.shows("id:清理过期文件")).toBe(false);
+ }finally{app.dispose();}
+ const busy=await settingsApp(1280,"maintenance-busy",false,undefined,"en");
+ try{
+  await busy.app.press("id:settings-tab-data");await busy.app.waitFor("id:Analyze local storage");await busy.app.press("id:Analyze local storage");
+  await busy.app.waitFor("text:Incomplete scan. Analyze again later.");
+  expect(busy.app.shows("text:Some files are in use.")).toBe(true);
+  expect(busy.app.shows("id:Remove expired files")).toBe(false);
+ }finally{busy.app.dispose();}
+});
+test("独立存储只清理确认的上传残留，弱存储和无残留时隐藏清理",async()=>{
+ for(const initial of ["sync-clean","sync-empty","sync-limited"]){
+  const {app,writes}=await settingsApp(1280,initial);
+  try{
+   await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
+   await app.waitFor("id:分析存储空间");await app.scroll("id:settings-content-sync",1200);await app.press("id:分析存储空间");
+   await app.waitFor("text:候选 2 项 · 已确认废弃 "+(initial==="sync-empty"?0:1)+" 项");
+   expect(writes).toEqual([{context:"ctx",action:"analyze"}]);
+   expect(app.shows("id:清理上传残留")).toBe(initial==="sync-clean");
+   if(initial!=="sync-clean")continue;
+   await app.scroll("id:settings-content-sync",1200);await app.press("id:清理上传残留");await app.waitFor("id:确认清理");
+   expect(writes.length).toBe(1);await app.press("id:确认清理");await app.waitFor("text:已移除 1 项 · 已释放 2.0 KiB");
+   expect(writes).toEqual([{context:"ctx",action:"analyze"},{context:"ctx",action:"reclaim"}]);
+   await app.scroll("id:settings-content-sync",-1200);await app.press("id:立即同步");await app.waitFor("text:同步清单过大。请分批提交。");
+  }finally{app.dispose();}
+ }
+});
 test("未登录时仅引导至个人账号，不请求中枢与存储配置",async()=>{
  const {app,writes,device}=await settingsApp(1280,"guest");
  try{

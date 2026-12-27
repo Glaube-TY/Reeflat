@@ -207,11 +207,21 @@ impl Root {
         Ok(None)
     }
 
+    #[cfg(test)]
     pub(in crate::workspace::sync) fn receive_window(
         &self,
         epoch: &str,
         page: &Value,
         authors: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        self.receive_window_checked(epoch, page, authors, &|| Ok(()))
+    }
+    pub(in crate::workspace::sync) fn receive_window_checked(
+        &self,
+        epoch: &str,
+        page: &Value,
+        authors: &BTreeMap<String, Vec<u8>>,
+        current: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         require(
             page["epoch"] == epoch && encode(page)?.len() <= MAX_PULL,
@@ -350,6 +360,7 @@ impl Root {
             None
         };
         tx.execute("INSERT INTO sync_cursor(space_id,epoch,last_applied_seq,latest_seq,visible_seq,floor_seq,last_confirmed_at,pending_entry) VALUES(?1,?2,?3,?4,?3,?5,?6,?7) ON CONFLICT(space_id,epoch) DO UPDATE SET last_applied_seq=?3,latest_seq=?4,visible_seq=?3,floor_seq=?5,last_confirmed_at=?6,pending_entry=?7",params![space,epoch,after,latest.0,floor.0.min(after),now(),pending])?;
+        current()?;
         tx.commit()?;
         stores.changed();
         drop(stores);

@@ -124,6 +124,18 @@ fn signed_record_histories() -> Result<()> {
 }
 #[test]
 fn large_object_stream_offset_and_signature() -> Result<()> {
+    for size in [(64 << 20) - 1, (64 << 20) + 17] {
+        sparse_stream(size)?;
+    }
+    Ok(())
+}
+#[test]
+#[ignore]
+fn large_sparse_object_over_four_gib() -> Result<()> {
+    sparse_stream((4_i64 << 30) + 37)
+}
+fn sparse_stream(limit: i64) -> Result<()> {
+    let started = std::time::Instant::now();
     let raw = include_bytes!("../../../tests/records/cases.json");
     let mut scenario = serde_json::from_slice::<Vec<Scenario>>(raw)?
         .into_iter()
@@ -141,7 +153,7 @@ fn large_object_stream_offset_and_signature() -> Result<()> {
         })
         .collect();
     let key = SigningKey::from_bytes(&[7; 32]);
-    let (_parent, _secrets, root) = create()?;
+    let (parent, secrets, root) = capacity_space(limit as u64)?;
     let replica = root.bind_sparse(
         Hello {
             space: uid(1),
@@ -168,28 +180,76 @@ fn large_object_stream_offset_and_signature() -> Result<()> {
         replica.receive(&step.entries, None)?;
     }
     let mut tx = scenario.steps[2].entries.remove(0).transaction;
-    let limit = 64_i64 << 20;
     let block = records::OBJECT_BLOCK as i64;
     let source = |length: i64| std::io::repeat(65).take(length as u64);
-    for size in [0, limit + 1] {
+    for size in [0, i64::MAX] {
         tx.operations[0].manifest.as_mut().unwrap().bytes = size;
         let invalid = tx.clone().sign(&key)?;
         assert!(replica.upload(&invalid, 0, 0, source(size)).is_err())
     }
     let m = tx.operations[0].manifest.as_mut().unwrap();
     m.bytes = limit;
-    m.sha256 = reeflat_contract::sha256(source(limit)).unwrap();
+    let expected = repeated_hash(limit as u64);
+    m.sha256 = expected.clone();
     let mut forged = tx.clone().sign(&key)?;
     forged.transaction.operations[0].name = "altered".into();
     assert!(replica.upload(&forged, 0, 0, source(1)).is_err());
     let entry = tx.sign(&key)?;
     assert_eq!(replica.upload(&entry, 0, 0, source(block))?, block);
     assert!(replica.upload(&entry, 0, 0, source(block)).is_err());
-    assert!(replica.upload(&entry, 0, block, source(limit)).is_err());
     let resumed = limit - block;
+    assert_eq!(
+        replica.upload(&entry, 0, block, source(resumed - block))?,
+        resumed
+    );
+    assert!(
+        replica
+            .upload(&entry, 0, resumed, source(block + 1))
+            .is_err()
+    );
     assert_eq!(replica.upload(&entry, 0, resumed, source(block))?, limit);
+    let file = format!("files/.platform/attachments/{expected}");
+    let original = parent.path().join("active").join(&file);
+    assert_eq!(
+        recovery::hash_file(&original)?,
+        (limit as u64, expected.clone())
+    );
+    assert_eq!(
+        root.inner.lock().unwrap().db[3].query_row(
+            "SELECT count(*) FROM sparse_uploads WHERE received=bytes",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
     let outcome = replica.receive(&[entry], None)?;
     assert_eq!(outcome.watermark, 3);
+    assert_eq!(
+        root.inner.lock().unwrap().db[3].query_row(
+            "SELECT count(*) FROM sparse_uploads",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        0
+    );
+    println!(
+        "sparse bytes={limit} sha256={expected} resumed={resumed} elapsed={:?}",
+        started.elapsed()
+    );
+    drop(replica);
+    let archive = parent.path().join("backup.zip");
+    root.create_backup(&archive)?;
+    drop(root);
+    let restored = parent.path().join("restored");
+    restore_backup(&archive, &restored, secrets.as_ref())?;
+    assert_eq!(
+        recovery::hash_file(&restored.join(file))?,
+        (limit as u64, expected.clone())
+    );
+    println!(
+        "restored bytes={limit} sha256={expected} elapsed={:?}",
+        started.elapsed()
+    );
     Ok(())
 }
 #[test]

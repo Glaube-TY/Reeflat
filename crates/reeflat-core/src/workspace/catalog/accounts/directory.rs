@@ -252,7 +252,7 @@ impl Host {
                 CONFLICT,
             )?;
             let (route, key) = self.preview_selected_hub(ctx, "", Some(key), active)?;
-            self.install_matching_channel(binding, active, &route, key)?;
+            self.install_matching_channel(ctx, binding, active, &route, key)?;
             self.probe(ctx, &route, false)?;
             if client {
                 let mut original = binding.clone();
@@ -330,9 +330,20 @@ impl Host {
                 && number(leader, "leaseUntil") > timestamp_ms(),
             CONFLICT,
         )?;
-        self.verify_restored_writer(ctx, account, current.term, &restored)?;
+        self.verify_restored_writer(ctx, account, current.fence, &restored)?;
+        let live = self.cloud_mode(ctx)?;
         require(
-            access.current()
+            live["pending"].is_null()
+                && live["accountId"] == *account
+                && live["hub"]["hubId"] == leader["hubId"]
+                && live["hub"]["epoch"] == epoch
+                && live["hub"]["generation"] == current.generation
+                && number(&live["hub"], "leaseUntil") > timestamp_ms()
+                && sync::HubFence::from_mode(&live)? == current.fence,
+            CONFLICT,
+        )?;
+        require(
+            access.permits(current.fence)
                 && self.session_revision()? == revision
                 && current.deadline > Instant::now()
                 && self.setting(BINDING)?.as_ref() == Some(binding),
@@ -441,6 +452,8 @@ impl Host {
             if selection["handover"] == "online" {
                 if selection["baseline"] == "" {
                     self.probe_selected_peer(ctx, binding, selection)?;
+                    let key = SyncKey::import(string(&self.local_secret(account)?, "key"))?;
+                    self.install_channel(ctx, active, key, &self.candidate_route(binding)?)?;
                     self.flush_hosted(binding)?;
                     let cut = self.root.inner.lock().unwrap().verified_cut(epoch)?;
                     let staged = self.hub_request(
@@ -449,7 +462,12 @@ impl Host {
                         Some(json!({"generation":selection["generation"],"digest":cut})),
                     )?;
                     let key = SyncKey::import(string(&self.local_secret(account)?, "key"))?;
-                    self.install_channel(&staged["active"], key, &self.candidate_route(binding)?)?;
+                    self.install_channel(
+                        ctx,
+                        &staged["active"],
+                        key,
+                        &self.candidate_route(binding)?,
+                    )?;
                 }
                 return Ok(json!({"frozen":true}));
             }
@@ -649,6 +667,7 @@ impl Host {
                     && self.channel.lock().unwrap().as_ref().is_some_and(|active| {
                         active.generation == channel.generation
                             && active.term == channel.term
+                            && active.fence == channel.fence
                             && active.deadline > Instant::now()
                             && channel.deadline > Instant::now()
                     }),
@@ -738,18 +757,82 @@ impl Host {
         .map(drop)
         .map_err(failure)
     }
+    pub(super) fn bucket_request(
+        &self,
+        access: &SyncAccess,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        require(access.current(), DENIED)?;
+        let ctx = Context::default();
+        let request =
+            |path: &str, body| self.directory_request(&ctx, path, body, Some(&access.account_id));
+        let proof = body
+            .as_ref()
+            .filter(|_| path == "sync/writer-proof")
+            .cloned();
+        let response = request(path, body);
+        if response == Err(Error("authentication_required"))
+            && let Some(proof) = proof
+        {
+            let space = string(&proof, "dataSpaceId");
+            let device = string(&proof, "deviceId");
+            require(is_id(space) && is_id(device), DENIED)?;
+            let overview = display::devices(&request(
+                &format!("account/devices?dataSpaceId={space}"),
+                None,
+            )?)
+            .map_err(failure)?;
+            let seats = overview["installations"].as_array().ok_or(BAD)?;
+            let devices = overview["workspaceDevices"].as_array().ok_or(BAD)?;
+            let installation = self.vault()?.installation.clone();
+            if devices.len() < 100
+                && seats.iter().any(|entry| {
+                    entry["current"] == true && entry["installationId"] == installation
+                })
+                && !devices.iter().any(|entry| entry["deviceId"] == device)
+            {
+                let live = self.cloud_mode(&ctx)?;
+                require(
+                    access.current()
+                        && live["accountId"] == access.account_id
+                        && live["installationId"] == installation,
+                    DENIED,
+                )?;
+                require(
+                    live["mode"] == "bucket"
+                        && live["pending"].is_null()
+                        && live["memberGen"].as_u64() == string(&proof, "memberGen").parse().ok()
+                        && live["term"].as_u64() == string(&proof, "term").parse().ok(),
+                    Error("hub_selection_changed"),
+                )?;
+                return Err(Error("device_revoked"));
+            }
+        }
+        let result = response?;
+        if path == "sync/mode" {
+            access.observe(sync::HubFence::from_mode(&result)?)?;
+        }
+        require(access.current(), DENIED)?;
+        Ok(result)
+    }
     pub fn bucket_account(&self) -> Result<sync::bucket::Account<'_>> {
         let access = self.sync_access().map_err(failure)?;
         let vault = self.vault()?;
         let account = access.account_id.clone();
+        let witness = access.clone();
         Ok(sync::bucket::Account {
-            account: account.clone(),
+            permits: Box::new(move |mode_term, member_gen| {
+                witness.permits(sync::HubFence {
+                    mode_term,
+                    member_gen,
+                })
+            }),
+            account,
             issuer: ORIGIN.to_string(),
             installation: vault.installation.clone(),
             keys: self.accounts.signing_history()?,
-            request: Box::new(move |path, body| {
-                self.directory_request(&Context::default(), path, body, Some(&account))
-            }),
+            request: Box::new(move |path, body| self.bucket_request(&access, path, body)),
         })
     }
     fn directory_request(
@@ -955,12 +1038,75 @@ impl Host {
         }
         self.publish_directory(ctx, &self.setting(BINDING)?.ok_or(CONFLICT)?)
     }
-    fn install_channel(&self, active: &Value, key: SyncKey, route: &Value) -> Result<()> {
-        let next = channel(active, key, route)?;
+    fn channel_fence(
+        &self,
+        ctx: &Context,
+        generation: &str,
+        epoch: &str,
+        hub_id: &str,
+    ) -> Result<sync::HubFence> {
+        let live = self.cloud_mode(ctx)?;
+        let peer = &live["hub"];
+        let pending = &live["pending"];
+        require(
+            live["mode"] == "hub"
+                && peer["hubId"] == hub_id
+                && peer["epoch"] == epoch
+                && peer["generation"] == generation
+                && number(peer, "leaseUntil") > timestamp_ms()
+                && (pending.is_null()
+                    || shape(pending, "targetMode generation hubId", "")
+                        && pending["targetMode"] == "hub"),
+            Error("hub_selection_changed"),
+        )?;
+        sync::HubFence::from_mode(&live)
+    }
+    pub(in crate::workspace::catalog) fn confirm_hub_channel(
+        &self,
+        ctx: &Context,
+        channel: &Channel,
+        binding: &Value,
+    ) -> Result<()> {
+        let hub_id = if binding["role"] == "hub" {
+            self.vault()?.installation.as_str()
+        } else {
+            string(binding, "deviceId")
+        };
+        let live =
+            self.channel_fence(ctx, &channel.generation, string(binding, "epoch"), hub_id)?;
+        require(
+            live == channel.fence
+                && channel.deadline > Instant::now()
+                && self.sync_access().map_err(failure)?.account_id == binding["accountId"],
+            EXPIRED,
+        )
+    }
+    fn install_channel(
+        &self,
+        ctx: &Context,
+        active: &Value,
+        key: SyncKey,
+        route: &Value,
+    ) -> Result<()> {
+        let mut next = channel(active, key, route)?;
+        next.fence = self.channel_fence(
+            ctx,
+            &next.generation,
+            string(route, "epoch"),
+            string(route, "deviceId"),
+        )?;
+        require(
+            next.term <= next.fence.mode_term && next.deadline > Instant::now(),
+            CONFLICT,
+        )?;
         let mut slot = self.channel.lock().unwrap();
         require(
             slot.as_ref().is_none_or(|c| {
-                c.term < next.term || c.term == next.term && c.generation == next.generation
+                c.term < next.term
+                    || c.term == next.term
+                        && c.generation == next.generation
+                        && c.fence.member_gen <= next.fence.member_gen
+                        && c.fence.mode_term <= next.fence.mode_term
             }),
             CONFLICT,
         )?;
@@ -1044,7 +1190,7 @@ impl Host {
             active["active"]["generation"] == selection["generation"],
             CONFLICT,
         )?;
-        self.install_channel(&active["active"], key, &route)
+        self.install_channel(ctx, &active["active"], key, &route)
     }
     pub fn sealed_header(&self, challenge: &[u8]) -> Result<sync::Response> {
         require(challenge.len() == 32, DENIED)?;
@@ -1077,7 +1223,7 @@ impl Host {
         let summary = space_summary(&s)?;
         let body = key.seal(
             &scope,
-            &encode(&json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT],"waiting":waiting,"stamp":transfer_stamp(&s)?,"spaceId":self.space,"epoch":binding["epoch"],"transferReceipt":binding["transferReceipt"],"summary":summary}))?,
+            &encode(&json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"waiting":waiting,"stamp":transfer_stamp(&s)?,"spaceId":self.space,"epoch":binding["epoch"],"transferReceipt":binding["transferReceipt"],"summary":summary}))?,
         )?;
         Ok(sync::Response {
             status: 200,
@@ -1160,7 +1306,7 @@ impl Host {
             Some(SyncKey::import(string(&secret, "key"))?),
             active,
         )?;
-        self.install_matching_channel(binding, active, &route, key)?;
+        self.install_matching_channel(ctx, binding, active, &route, key)?;
         let mut next = binding.clone();
         for field in [
             "address",
@@ -1178,6 +1324,7 @@ impl Host {
     }
     pub(in crate::workspace::catalog) fn renewal_channel(
         &self,
+        ctx: &Context,
         active: &Value,
         binding: &Value,
         previous: &Arc<Channel>,
@@ -1190,7 +1337,16 @@ impl Host {
         {
             return Ok(None);
         }
-        let next = channel_with_key(active, previous.key.clone(), binding)?;
+        let mut next = channel_with_key(active, previous.key.clone(), binding)?;
+        next.fence = self.channel_fence(
+            ctx,
+            &next.generation,
+            string(binding, "epoch"),
+            string(binding, "deviceId"),
+        )?;
+        if previous.fence != next.fence {
+            return Ok(None);
+        }
         if previous.deadline > Instant::now() + Duration::from_secs(11)
             && previous.deadline <= next.deadline
         {
@@ -1220,6 +1376,7 @@ fn channel_with_key(active: &Value, key: Arc<SyncKey>, route: &Value) -> Result<
     let remaining = number(active, "leaseUntil").saturating_sub(timestamp_ms());
     require((1..=75000).contains(&remaining), EXPIRED)?;
     Ok(Channel {
+        fence: sync::HubFence::default(),
         key,
         generation: generation.into(),
         term,
@@ -1277,6 +1434,7 @@ impl Host {
             DENIED,
         )?;
         let client = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
+        let revision = self.hub_revision.load(Ordering::Acquire);
         let access = self.sync_access().map_err(failure)?;
         let account = &access.account_id;
         let (parent, secrets, old, blank, stamp, local, initial) = {
@@ -1367,6 +1525,7 @@ impl Host {
         let stage = Staging::new(parent.parent().ok_or(UNSAFE)?)?;
         let device = review.as_str();
         let generation;
+        let admission;
         let space = string(route, "spaceId");
         {
             let root = Arc::new(Root::open(
@@ -1453,9 +1612,14 @@ impl Host {
                 )?;
                 generation = stores.g.clone();
             }
+            admission = host.replica_lease.lock().unwrap().clone().ok_or(EXPIRED)?;
             host.close();
         }
         let prepared = PreparedJoin::inspect(&parent, &stage, &generation)?;
+        let channel = &admission.channel;
+        self.confirm_hub_channel(ctx, channel, route)?;
+        admission.confirm()?;
+        let approved = Instant::now();
         ctx.check_current().map_err(|_| DENIED)?;
         let _account = client.state.lock().unwrap();
         require(
@@ -1475,7 +1639,13 @@ impl Host {
         )?;
         prepared.publish(&mut stores, || {
             ctx.check_current().map_err(|_| DENIED)?;
-            require(access.current(), CONFLICT)
+            require(
+                access.permits(channel.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision
+                    && channel.deadline > Instant::now()
+                    && approved.elapsed() < Duration::from_secs(2),
+                CONFLICT,
+            )
         })?;
         if self.options.backend == "windows" {
             WorkspaceIndex::open(&self.options.settings)?.remember(&parent, &stores.g.space_id)?;
@@ -1523,7 +1693,7 @@ impl PreparedFile {
             let folder = self.destination.parent().ok_or(UNSAFE)?;
             backup::ensure_dir(folder)?;
             let pin = Pin::new(folder)?;
-            sync::move_private(&self.origin, &self.destination)?;
+            move_private(&self.origin, &self.destination)?;
             pin.sync()?;
         }
         Ok(())
@@ -1564,7 +1734,7 @@ impl PreparedJoin {
             if let Some(hash) = name.strip_suffix(".ref").filter(|h| valid_digest(h)) {
                 let bytes = read(&file, 512)?;
                 let relative = std::str::from_utf8(&bytes).map_err(|_| UNSAFE)?;
-                let path = sync::referenced(parent, hash, relative)?;
+                let path = referenced(parent, hash, relative)?;
                 if let Some(target) = files.get(&path) {
                     require(target.hash == hash, CONFLICT)?;
                     references.push((destination, bytes));

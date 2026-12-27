@@ -83,7 +83,8 @@ fn baseline_workbench_row(
     let raw: Value = serde_json::from_str(&prior.ok_or(CONFLICT)?)?;
     let row = match kind {
         "workspace" => {
-            let position=db.query_row("SELECT json_object('key',m.position,'logicalSeq',m.logical_seq,'writerGen',m.writer_gen,'opId',m.op_id,'leftId',m.left_id,'rightId',m.right_id,'listGeneration',m.list_generation) FROM workspace_moves m WHERE m.workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?2 AND e.entity_kind='workspace-move' AND e.entity_id=m.op_id) ORDER BY m.logical_seq DESC,m.writer_gen DESC,m.op_id DESC LIMIT 1",params![id,boundary],|r|r.get::<_,String>(0)).optional()?.map(|raw|serde_json::from_str::<Value>(&raw)).transpose()?.unwrap_or(json!({"key":raw["position"],"logicalSeq":0,"opId":id,"writerGen":id}));
+            let position=db.query_row("SELECT json_object('key',m.position,'logicalSeq',m.logical_seq,'writerGen',m.writer_gen,'opId',m.op_id,'leftId',m.left_id,'rightId',m.right_id,'listGeneration',m.list_generation) FROM workspace_moves m WHERE m.workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?2 AND e.entity_kind='workspace-move' AND e.entity_id=m.op_id) ORDER BY m.logical_seq DESC,m.writer_gen DESC,m.op_id DESC LIMIT 1",params![id,boundary],|r|r.get::<_,String>(0)).optional()?.map(|raw|serde_json::from_str::<Value>(&raw)).transpose()?.unwrap_or(json!({"key":"8","logicalSeq":0,"opId":id,"writerGen":id}));
+            let position = position::attach(db, position)?;
             json!({"name":raw["name"],"created":raw["created_at"],"updated":raw["updated_at"],"removed":raw["deleted_at"],"placement":position})
         }
         "workspace-panel" => {
@@ -729,6 +730,13 @@ pub(super) fn materialize(
             )
     }) {
         project_workbench(db, &change.kind, &change.entity_id)?;
+    }
+    if unit
+        .changes
+        .iter()
+        .any(|change| change.domain == "platform" && change.kind == "workspace")
+    {
+        position::project(db)?;
     }
     let mut installed = None;
     for (index, change) in unit
@@ -1638,11 +1646,18 @@ impl Stores {
                     if let Some(placement) = change.fields.get_mut("placement")
                         && placement.value["logicalSeq"] != 0
                     {
-                        require(
-                            placement.value["listGeneration"] == source.space_id,
-                            INVALID,
-                        )?;
-                        placement.value["listGeneration"] = json!(destination);
+                        if placement.value["listGeneration"] == source.space_id {
+                            placement.value["listGeneration"] = json!(destination);
+                        } else {
+                            require(
+                                placement.value["basis"]["generation"]
+                                    == placement.value["listGeneration"],
+                                INVALID,
+                            )?;
+                            if placement.value["basis"]["parent"] == source.space_id {
+                                placement.value["basis"]["parent"] = json!(destination);
+                            }
+                        }
                     }
                 }
                 emit(request, changes)?;

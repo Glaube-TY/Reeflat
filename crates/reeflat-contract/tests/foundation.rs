@@ -85,14 +85,15 @@ fn typed_ids_and_reserved_sources() {
         object_id: id(2),
         version_id: id(3),
         layout: "whole".into(),
-        bytes: MAX_OBJECT_BYTES,
+        bytes: (4_i64 << 30) + 1,
         sha256: "f".repeat(64),
     };
     manifest.validate().unwrap();
     manifest.object_id = manifest.attachment_id.clone();
     assert_eq!(manifest.validate(), Err(INVALID));
-    manifest.bytes += 1;
-    assert_eq!(manifest.validate(), Err("object_too_large"));
+    manifest.object_id = id(2);
+    manifest.bytes = -1;
+    assert_eq!(manifest.validate(), Err(INVALID));
     assert_eq!(
         check_features("sync", Some(br#"["a@1","a@1"]"#), &Default::default()),
         Err("duplicate_required_feature")

@@ -10,7 +10,7 @@ pub(super) struct Handover {
 }
 
 impl Handover {
-    fn new(keys: &Keyring, hash: &str, operation: &str, target: &str) -> Result<Self> {
+    pub(super) fn new(keys: &Keyring, hash: &str, operation: &str, target: &str) -> Result<Self> {
         require(
             is_id(operation) && hash_valid(hash) && !target.is_empty(),
             INVALID,
@@ -35,6 +35,17 @@ impl Handover {
             *self == Self::new(keys, hash, &self.handover_id, &self.target_hub_id)?,
             STALE,
         )
+    }
+    pub(super) fn authorize_retry(
+        &self,
+        root: &Root,
+        account: &Account<'_>,
+        mode: &Barrier,
+    ) -> Result<()> {
+        require(self.target_hub_id == account.installation, STALE)?;
+        let permit = authority::Reader::admit(root, root, account, mode)?;
+        require(account.mode()? == *mode, STALE)?;
+        permit.check(&root.inner.lock().unwrap())
     }
 }
 
@@ -126,6 +137,7 @@ impl Root {
                 paused: None,
             };
             let page = Page {
+                index: None,
                 previous: None,
                 batches: vec![],
                 files: vec![],
@@ -182,8 +194,14 @@ impl Root {
             },
             protector,
         )?;
-        endpoint.pull_candidate(preview, account, &candidate)?;
-        Ok(())
+        let expected = preview.hash.clone();
+        let bucket = endpoint.prepare_candidate(preview, account, &candidate)?;
+        let mode = account.mode()?;
+        let (mark, _) = bucket.pull_as(&candidate, self, account, &mode)?;
+        require(
+            mark.hash == expected && mark.handover.is_none() && mode == account.mode()?,
+            STALE,
+        )
     }
 
     pub(in crate::workspace) fn adopt_bucket(
@@ -201,11 +219,11 @@ impl Root {
                 && (epoch.is_empty() || preview.keys.epoch() == epoch),
             STALE,
         )?;
+        self.prepare_sync_identity()?;
+        account.bind(self)?;
         self.validate_candidate(endpoint, preview, account)?;
         let preview = endpoint.preview(account, password)?;
         require(preview.hash == expected, STALE)?;
-        self.prepare_sync_identity()?;
-        account.bind(self)?;
         self.binding_for(
             &Bucket {
                 endpoint,
@@ -256,9 +274,11 @@ impl Root {
         };
         let mode = account.mode()?;
         let (mark, current) = bucket.pull(self, account, &mode)?;
+        require(cut.target_hub_id == account.installation, STALE)?;
         if mark.handover.is_none() {
             cut.verify(&bucket.keys, &mark.hash)?;
             let page = Page {
+                index: None,
                 previous: Some(Head::parse(&current.body)?),
                 snapshot: None,
                 handover: Some(cut.clone()),
@@ -280,7 +300,11 @@ impl Root {
         require(
             bucket.pull(self, account, &mode)?.0.handover.as_ref() == Some(&cut),
             STALE,
-        )
+        )?;
+        if mark.handover.is_some() {
+            cut.authorize_retry(self, account, &mode)?;
+        }
+        Ok(())
     }
     pub(in crate::workspace) fn superseded_return(
         &self,

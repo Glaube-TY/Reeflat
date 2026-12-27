@@ -32,7 +32,6 @@ pub struct Session<'a> {
     write: bool,
     authority: &'a dyn Authority,
     grants: Mutex<Map<Pin>>,
-    prefixes: Mutex<Map<Sha256>>,
     #[cfg(test)]
     pub interrupt: Option<&'static str>,
 }
@@ -60,7 +59,6 @@ impl Root {
             write,
             authority,
             grants: Mutex::new(Map::new()),
-            prefixes: Mutex::new(Map::new()),
             #[cfg(test)]
             interrupt: None,
         })
@@ -220,6 +218,9 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                 | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
                 }
+                "offset" if operation.starts_with("data.attachment.") => {
+                    attachment_length(item).is_ok()
+                }
                 "revision" | "expectedRevision" | "offset" | "totalBytes" | "ascendingWindow" => {
                     item.as_i64().is_some_and(|n| n >= 0)
                 }
@@ -243,6 +244,17 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
 }
 fn string<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
+}
+fn attachment_length(value: &Value) -> Result<i64> {
+    if let Some(text) = value.as_str() {
+        let length = text.parse::<i64>().map_err(|_| ARG)?;
+        require(length >= 0 && text == length.to_string(), ARG)?;
+        return Ok(length);
+    }
+    value
+        .as_i64()
+        .filter(|n| (0..=9_007_199_254_740_991).contains(n))
+        .ok_or(ARG)
 }
 fn number(v: &Value, k: &str) -> i64 {
     v[k].as_i64().unwrap_or_default()
@@ -290,6 +302,9 @@ impl Session<'_> {
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
         let (write, request) = arguments(operation, input)?;
         self.check(write)?;
+        if operation.starts_with("data.attachment.") {
+            return self.asset(&request, write);
+        }
         #[cfg(test)]
         let wait = std::time::Instant::now();
         let mut stores = if write {

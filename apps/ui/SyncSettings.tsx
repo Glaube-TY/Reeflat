@@ -1,12 +1,13 @@
 import {View,Scroll,windowSize,Picker,signal,effect,untracked,cleanup} from "nsh";
 import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
-import {allocate,invoke,updateSyncAttention} from "./workbench";
+import {allocate,invoke,updateSyncAttention,syncNotice,syncNoticeAction,type SyncNotice} from "./workbench";
 import {Group,native,Pill,Warning,Row,SettingSwitch,Field,Label,Segments,message,dialog,closeDialog,draft,localTime,copyText,type Page,type SettingsScope} from "./SettingsControls";
 import {SyncDevices,type AccountState} from "./AccountSettings";
 import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
 import {TextMergeReview} from "./markdown/MergeReview";
+import {formatCapacity} from "./view-resources";
 
 const metrics=["received","materialized","pendingMaterialization","conflicts","validationFailed","pendingSend","pendingReceive"];
 type Maintenance={role:string;stage:string;sealSeq?:string;sealHash?:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;deviceId:string;count:number}[]};
@@ -205,6 +206,7 @@ type Connection={
 type Hosting={role:string;active:boolean;configured:boolean;changed?:boolean;blank?:boolean;revoked?:boolean;remoteAddress:string;progress:Record<string,number>};
 type Preview={space:string;updated:number|string;revision:number;digest:string};
 type Outcome={restart?:boolean;targetDir?:string;spaceId?:string};
+type StorageReport={complete:boolean;objects:number;retained:number;candidates:number;owned:number;removed:number;removedBytes:string;conditionalDelete:boolean};
 const modes:SyncMode[]=["none","hub","bucket"];
 export function Synchronization(props:Page){
  const scope=props.scope,zh=()=>scope.locale()==="zh",t=message(scope),s=(name:string,...args:(number|string)[])=>t("sync."+name,...args),call=client(scope);
@@ -235,7 +237,27 @@ export function Synchronization(props:Page){
  };
  let alive=true,sequence=0;
  cleanup(()=>{alive=false;sequence++;});
- draft(scope,"sync",()=>!!(password()||confirmation()||previous()||preview()||bucketPreview()||Object.keys(storage()).length||remote()!==null));
+ const editing=()=>!!(password()||confirmation()||previous()||preview()||bucketPreview()||Object.keys(storage()).length||remote()!==null);
+ draft(scope,"sync",editing);
+ let applied=syncNotice(context);
+ const deferred=signal<SyncNotice|undefined>(undefined),accessLost=signal(false);
+ const describe=(next:SyncNotice)=>next.revoked?s("revokedNotice"):next.blocked?s("signInToReeflat"):next.unlock?s("passwordChanged"):next.pending?s("modeSwitchPending"):next.moved?s("movedMethod"):next.paused?s("methodPaused"):t("settings.checkState");
+ effect(()=>{
+  if(scope.active()!=="sync"||!eligible()||!connection())return;
+  const next=syncNotice(context);
+  const action=syncNoticeAction(next,applied,busy(),editing()||transferring()||rotating());
+  if(!next||action==="wait")return;
+  untracked(()=>{
+   if(action==="preserve"){deferred.set(next);return;}
+   applied=next;sequence++;deferred.set(undefined);accessLost.set(next.blocked);
+   const prior=state(),hosting=hub();
+   if(hosting)hub.set({...hosting,role:next.role,active:next.active,changed:next.changed,revoked:next.revoked});
+   const destination=next.moved&&next.local==="hub"?"bucket":next.local===prior.local?prior.mode:next.local;
+   connection.set({...prior,mode:destination,local:next.local,kind:next.kind,offline:next.active?false:prior.offline,
+    paused:next.paused,revoked:next.revoked,active:next.active,unlock:next.unlock,moved:next.moved,
+    canRetry:next.pending,canCancel:next.canCancel,pending:next.pending,weak:next.weak,source:next.role==="hub"});
+  });
+ });
  function forget(){
   password.set("");confirmation.set("");previous.set("");preview.set(null);bucketPreview.set(null);storage.set({});remote.set(null);
   strong.set(null);virtual.set(false);options.set(false);rotating.set(false);continuing.set(false);error.set("");
@@ -243,6 +265,7 @@ export function Synchronization(props:Page){
  function explain(reason:unknown){
   const code=String(reason),restore=restoreFailure(code,zh());
   if(restore)return restore;
+  if(code.includes("bucket_page_too_large"))return s("manifestTooLarge");
   if(code.includes("authentication_required"))return s("signInToReeflat");
   if(code.includes("device_revoked"))return s("revokedNotice");
   if(code.includes("password")||code.includes("bucket_unlock"))return s("passwordWrong");
@@ -255,7 +278,7 @@ export function Synchronization(props:Page){
   return (code.includes("merge_identity_conflict")?(zh()?"两边有相同标识的不同内容，合并已停止。本机数据已保留。":"Conflicting items share an ID. Merge stopped. Local data is intact."):code.includes("space_not_empty")?(zh()?"请使用空白数据空间加入":"Open an empty space to join"):code.includes("hub_not_found")?(zh()?"请先在另一台设备上设为中枢":"Set up a hub on another device first"):code.includes("hub_lease_expired")?(zh()?"中枢暂时离线，请稍后重试":"Hub offline. Try again."):code.includes("sync_password_mismatch")?(zh()?"同步密码不正确，请重新输入":"Incorrect sync password. Try again."):code.includes("device_binding_conflict")?(zh()?"账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。":"The account service refused this device binding. Sync remains paused. Local data is safe."):code.includes("hub_selection_changed")?(zh()?"已有其他中枢，请先确认切换":"Another hub is active"):code.includes("entitlement")?(zh()?"请检查会员状态":"Check your membership"):(zh()?"未能开启同步，请检查连接后重试":"Could not enable sync. Check your connection."));
  }
  async function refresh(){
-  const ticket=++sequence;
+  const ticket=++sequence,observed=syncNotice(context);
   try{
    const identity=await invoke<AccountState>("platform.account.status",{context});
    if(!alive||ticket!==sequence)return;
@@ -266,6 +289,7 @@ export function Synchronization(props:Page){
    if(!eligible()){updateSyncAttention(context,false);return;}
    const [snapshot,hosting]=await Promise.all([call<Connection>("bucket.read"),call<Hosting>("hosting.read")]);
    if(!alive||ticket!==sequence)return;
+   if(observed===syncNotice(context)){applied=observed;deferred.set(undefined);accessLost.set(false);}
    const prior=connection();
    if(!prior||prior.mode!==snapshot.mode||prior.local!==snapshot.local||snapshot.term!==prior.term||snapshot.revoked!==prior.revoked){
     forget();mode.set(snapshot.mode);dav.set(snapshot.kind==="webdav");
@@ -274,7 +298,7 @@ export function Synchronization(props:Page){
    const totals=hosting.progress??{};
    const count=Math.max(snapshot.conflicts,totals.conflicts??0);
    counters.set(totals.protocol===2&&metrics.every(key=>Number.isSafeInteger(totals[key])&&totals[key]>=0)?totals:{});
-   updateSyncAttention(context,mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed));
+   updateSyncAttention(context,mounted()&&!!(revoked()||changed()||snapshot.moved||snapshot.pending||snapshot.unlock||snapshot.weak||count||totals.validationFailed),!!(count||totals.validationFailed));
    if(!count||scope.seed.browser&&!mobile){conflicts.set([]);return;}
    const list=await call<{items:Conflict[]}>("conflicts.list");
    if(alive&&ticket===sequence)conflicts.set(list.items);
@@ -283,6 +307,7 @@ export function Synchronization(props:Page){
  effect(()=>{if(scope.active()==="sync")untracked(()=>{if(!busy())void refresh();});});
  async function perform(task:()=>Promise<Outcome|void>,commit=true){
   if(!alive||busy())return;
+  if(deferred()){error.set(describe(deferred()!));return;}
   if(scope.writing.has("sync-devices")){error.set(s("modeSwitchPending"));return;}
   busy.set(true);scope.writing.add("sync");error.set("");sequence++;
   try{
@@ -487,6 +512,28 @@ export function Synchronization(props:Page){
    </>:state().moved?moved():changed()||hub()?.role==="receiver"?hubForm():state().unlock?<>{caution(s("passwordChanged"))}{unlock()}</>:active()}
   </View>
  </Group>;
+ const storageReport=signal<(StorageReport&{source:Connection;reclaimed:boolean})|null>(null);
+ const checkedStorage=()=>storageReport()?.source===connection()?storageReport():null;
+ const inspectable=()=>!!connection()&&scope.current().context===context&&inBucket()&&!revoked()&&!state().moved&&!state().pending&&!state().paused&&!state().unlock&&!state().offline;
+ const canClean=()=>inspectable()&&state().active&&!state().weak&&!!checkedStorage()?.complete&&!checkedStorage()?.reclaimed&&Number(checkedStorage()?.owned)>0;
+ function inspectStorage(reclaim:boolean){
+  if(!inspectable()||reclaim&&!canClean())return;
+  const source=state();
+  return perform(async()=>{
+   storageReport.set(null);
+   const result=await bucket<StorageReport>(reclaim?"reclaim":"analyze");
+   if(alive&&source===connection())storageReport.set({...result,source,reclaimed:reclaim});
+  },false);
+ }
+ const cleanStorage=()=>confirmAction(scope.locale(),s("confirmStorageCleanup"),t("settings.confirmCleanup"),()=>inspectStorage(true));
+ const storageSummary=(report:StorageReport&{reclaimed:boolean})=><View style={{gap:4}}>
+  {!report.complete&&<Warning text={t("settings.cleanupUnverified")}/>}
+  {report.complete&&!report.reclaimed&&<>
+   <Label small text={s("storageInventory",report.objects,report.retained)}/>
+   <Label text={s("storageCandidates",report.candidates,report.owned)}/>
+  </>}
+  {report.reclaimed&&report.complete&&report.owned>0&&!report.conditionalDelete?<Warning text={s("storageNoDelete")}/>:report.reclaimed&&(report.complete||report.removed>0)&&<Label text={t("settings.cleanupRemoved",report.removed,formatCapacity(report.removedBytes))}/>}
+ </View>;
  const details=()=> <>
   <Button height={44} variant="text" selected={advanced()} label={s("methodReview")} press={()=>advanced.set(!advanced())}/>
   {advanced()&&<Group title={s("protocolSummary",counters().protocol??"—",state().term,state().generation)}>
@@ -497,6 +544,13 @@ export function Synchronization(props:Page){
     {addressField()}
     <Button height={44} label={zh()?"保存地址":"Save address"} disabled={busy()||address()===(hub()?.remoteAddress??"")} press={()=>save("address")}/>
    </View>}
+   {inspectable()&&<Row title={s("storageMaintenance")} stack>
+    {checkedStorage()&&storageSummary(checkedStorage()!)}
+    <View class="flex-row flex-wrap" style={{gap:8}}>
+     <Button height={44} label={s("analyzeStorage")} disabled={busy()} press={()=>inspectStorage(false)}/>
+     {canClean()&&<Button height={44} label={s("cleanStorage")} disabled={busy()} press={cleanStorage}/>}
+    </View>
+   </Row>}
    {!inBucket()&&!state().pending&&<Button height={44} variant="text" label={s("maintenance")} disabled={busy()} press={()=>maintenance(scope)}/>}
    {!inBucket()&&!hubSource()&&!state().pending&&!revoked()&&!state().moved&&!changed()&&link(s("onlyLocal"),local)}
   </Group>}
@@ -517,7 +571,7 @@ export function Synchronization(props:Page){
     </View>
    </View>
   </Group>}
-  {restart()?<Group title={s("openAgain")}>{primary(s("reopen"),reopen)}</Group>:!account()?!error()&&<Label text={s("loading")}/>:!eligible()?
+  {restart()?<Group title={s("openAgain")}>{primary(s("reopen"),reopen)}</Group>:!account()?!error()&&<Label text={s("loading")}/>:!eligible()||accessLost()&&!connection()?.revoked?
    <Group title={s("syncGuide")}><View style={{padding:16,gap:12}}>
     <Label text={s(signed()?"hubAccessRequired":"syncGuideDetail")}/>
     {primary(s(signed()?"guideAccount":"guideLogin"),()=>scope.select("account"))}
@@ -529,6 +583,7 @@ export function Synchronization(props:Page){
     <SyncDevices scope={scope} useHub={!inBucket()&&!state().moved&&!revoked()} refreshStatus={refresh}/>
     {details()}
    </>:setup()}
+  {!transferring()&&deferred()&&<>{caution(describe(deferred()!))}{link(t("workbench.cancel"),forget)}</>}
   {!transferring()&&(!!error()||connection()?.pending&&!connection()?.canRetry)&&<>
    {!!error()&&(!connection()||!mounted())&&caution(error())}
    {link(s("refresh"),async()=>{error.set("");await refresh();})}

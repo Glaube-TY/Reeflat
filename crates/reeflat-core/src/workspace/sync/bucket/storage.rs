@@ -14,6 +14,7 @@ pub(super) struct Faults {
     pub wait: std::sync::atomic::AtomicUsize,
     pub lost: std::sync::atomic::AtomicBool,
     pub conflicts: std::sync::atomic::AtomicUsize,
+    pub lost_delete: std::sync::atomic::AtomicBool,
 }
 pub struct Endpoint {
     #[cfg(test)]
@@ -418,13 +419,20 @@ impl Endpoint {
         Ok(Some(names))
     }
     pub(super) fn empty(&self) -> Result<bool> {
+        Ok(self.inventory(true)?.is_empty())
+    }
+    pub(super) fn inventory(&self, first: bool) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
         if matches!(self.auth, Auth::Dav(_)) {
-            return Ok(self
-                .dav_list(self.path("")?, 1)?
-                .is_none_or(|v| v.is_empty()));
+            for name in self.dav_list(self.path("")?, 1)?.unwrap_or_default() {
+                require(names.insert(name), OLD)?;
+            }
+            return Ok(names);
         }
         let mut token = String::new();
-        for _ in 0..16 {
+        let mut seen = BTreeSet::new();
+        let directory = format!("{}/", self.prefix);
+        for _ in 0..2048 {
             let mut url = self.base.clone();
             let prefix = relay::escape(&format!("{}/", self.prefix), false);
             let page = if token.is_empty() {
@@ -440,11 +448,23 @@ impl Endpoint {
             let doc = xml(&reply.body)?;
             let root = doc.root_element();
             require(root.tag_name().name() == "ListBucketResult", OLD)?;
-            if root
+            for item in root
                 .children()
-                .any(|n| matches!(n.tag_name().name(), "Contents" | "CommonPrefixes"))
+                .filter(|node| matches!(node.tag_name().name(), "Contents" | "CommonPrefixes"))
             {
-                return Ok(false);
+                if first {
+                    return Ok(BTreeSet::from([String::new()]));
+                }
+                let path = item
+                    .children()
+                    .find(|child| child.tag_name().name() == "Key")
+                    .and_then(|key| key.text())
+                    .and_then(|key| key.strip_prefix(&directory))
+                    .ok_or(OLD)?;
+                require(
+                    path.len() <= 768 && names.len() < 131072 && names.insert(path.to_owned()),
+                    OLD,
+                )?;
             }
             let field = |key: &str| {
                 root.children()
@@ -453,10 +473,13 @@ impl Endpoint {
                     .ok_or(OLD)
             };
             match field("IsTruncated")? {
-                "false" => return Ok(true),
+                "false" => return Ok(names),
                 "true" => {
                     let next = field("NextContinuationToken")?;
-                    require(next != token && !next.is_empty() && next.len() <= 4096, OLD)?;
+                    require(
+                        !next.is_empty() && next.len() <= 4096 && seen.insert(next.to_owned()),
+                        OLD,
+                    )?;
                     token = next.into()
                 }
                 _ => return Err(OLD),
@@ -464,6 +487,63 @@ impl Endpoint {
         }
         Err(LIMIT)
     }
+    pub(super) fn conditional_delete(&self, key: &str, tag: &str) -> Result<()> {
+        require(strong(tag), WEAK)?;
+        let answer = self.call("DELETE", key, tag, &[], 65536);
+        #[cfg(test)]
+        let answer = if self
+            .faults
+            .lost_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            require(
+                matches!(&answer, Ok(reply) if matches!(reply.status, 200 | 204)),
+                BAD,
+            )?;
+            Err(DOWN)
+        } else {
+            answer
+        };
+        match answer {
+            Ok(reply) if matches!(reply.status, 200 | 204) => (),
+            Ok(reply) if reply.status == 412 => return Err(PRECONDITION),
+            Err(DOWN) => (),
+            Ok(_) => return Err(WEAK),
+            Err(error) => return Err(error),
+        }
+        require(self.get(key, MAX_PACKET)?.is_none(), WEAK)
+    }
+
+    pub(super) fn probe_delete(&self) -> Result<bool> {
+        if self.probe()? != Grade::Strong {
+            return Ok(false);
+        }
+        let key = opaque()?;
+        let sentinel = random::<16>()?;
+        self.put(&key, "*", &sentinel)?;
+        let first = self.get(&key, 65536)?.ok_or(WEAK)?;
+        require(first.body == sentinel && strong(&first.tag), WEAK)?;
+        let mut previous = first.tag;
+        for repeat in [false, true] {
+            let bytes = random::<64>()?;
+            self.put(&key, if repeat { "*" } else { &previous }, &bytes)?;
+            let current = self.get(&key, 65536)?.ok_or(WEAK)?;
+            require(current.body == bytes && strong(&current.tag), WEAK)?;
+            let refused = previous != current.tag
+                && self.call("DELETE", &key, &previous, &[], 65536)?.status == 412;
+            let Some(intact) = self.get(&key, 65536)? else {
+                return Ok(false);
+            };
+            require(intact.tag == current.tag && intact.body == bytes, WEAK)?;
+            self.conditional_delete(&key, &current.tag)?;
+            if !refused {
+                return Ok(false);
+            }
+            previous = current.tag;
+        }
+        Ok(true)
+    }
+
     pub fn inspect(&self) -> Result<bool> {
         match self.get(HEAD, 65536)? {
             Some(response) => {

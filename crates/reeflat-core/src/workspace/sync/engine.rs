@@ -5,7 +5,7 @@ mod gaps;
 mod history;
 pub(in crate::workspace) use history::{HistoryRecord, accept_bucket_batch, accept_history};
 mod windows;
-pub(in crate::workspace) use windows::{FileProof, move_private, proof, referenced};
+pub(in crate::workspace) use windows::{FileProof, proof};
 pub(crate) use windows::{part_size, read_part, relocate_object};
 mod hub;
 mod maintenance;
@@ -800,8 +800,32 @@ impl Root {
     }
 }
 impl Stores {
+    pub(in crate::workspace) fn allow_order_maintenance(&self) -> Result<bool> {
+        if !self.publication_configured {
+            return Ok(true);
+        }
+        let Some(binding) = self.publication_binding()? else {
+            return Ok(false);
+        };
+        if binding["paused"] == true || binding["revoked"] == true || binding["role"] == "receiver"
+        {
+            return Ok(false);
+        }
+        if self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND setting_key IN ('bucket-crossing','sync-mode-switch') AND value_json<>'null'")?.exists([format!("device:{}", self.g.device_id)])? {
+            return Ok(false);
+        }
+        self.check_sync_write(text(&binding, "epoch"))?;
+        Ok(true)
+    }
+
     pub(in crate::workspace) fn refresh_publication(&mut self) -> Result<()> {
         self.publication_configured = self.db[0].prepare_cached("SELECT 1 FROM app_settings WHERE scope=? AND (setting_key='sync-v1-binding' AND value_json<>'null' OR setting_key IN ('s3-relay','bucket-binding') AND json_extract(value_json,'$.phase') IN ('ready','join'))")?.exists([format!("device:{}", self.g.device_id)])?;
+        self.maintenance_guard = self
+            .publication_configured
+            .then_some(Self::allow_order_maintenance);
+        self.retention_reader = self
+            .publication_configured
+            .then_some(local_commit::read_retained);
         if let Some(binding) = self.publication_binding()? {
             let epoch = text(&binding, "epoch");
             if is_id(epoch) {
@@ -1186,7 +1210,7 @@ impl Root {
     }
 }
 fn object(path: &Path, hash: &str) -> Result<PathBuf> {
-    windows::resolve(path, transfer_path(path, hash)?, hash)
+    resolve_object(path, transfer_path(path, hash)?, hash)
 }
 fn transfer_path(path: &Path, hash: &str) -> Result<PathBuf> {
     require(hash_valid(hash), INVALID)?;

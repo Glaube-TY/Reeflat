@@ -393,6 +393,7 @@ pub(super) fn retirement_details(db: &Connection, epoch: &str) -> Result<Value> 
     Ok(seal_fields(&decision(db, epoch, "hub")?))
 }
 impl Root {
+    #[cfg(test)]
     pub(in crate::workspace) fn accept_seal(
         &self,
         epoch: &str,
@@ -401,8 +402,20 @@ impl Root {
         position: &Value,
         retired: bool,
     ) -> Result<()> {
+        self.accept_seal_checked(epoch, server, seal, position, retired, &|| Ok(()))
+    }
+    pub(in crate::workspace) fn accept_seal_checked(
+        &self,
+        epoch: &str,
+        server: &str,
+        seal: &Value,
+        position: &Value,
+        retired: bool,
+        current: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let s = self.inner.lock().unwrap();
         s.check()?;
+        current()?;
         require(!s.offline, DENIED)?;
         let binding = s.sync_binding()?;
         require(

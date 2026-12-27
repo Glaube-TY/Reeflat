@@ -321,18 +321,21 @@ impl HubClient {
         root: &Root,
         probe: &Value,
         bound: bool,
+        current: impl Fn() -> Result<()>,
     ) -> Result<Value> {
         let (status, bytes) = self.response("/api/sync/handshake", "", Some(&encode(probe)?))?;
+        current()?;
         let response = parse(&bytes)?;
         let epoch = text(probe, "epoch");
         if status == 403 && response["error"] == "device_retired" {
             if bound && !response["details"].is_null() {
-                root.accept_seal(
+                root.accept_seal_checked(
                     epoch,
                     &self.server_key,
                     &response["details"],
                     &probe["position"],
                     true,
+                    &current,
                 )?;
             }
             return Err(Error("device_retired"));
@@ -346,19 +349,21 @@ impl HubClient {
         }
         require(
             response["protocol"] == 2
-                && response["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT])
+                && response["requiredFeatures"]
+                    == json!([SPARSE_FORMAT, STREAM_FORMAT, LIST_FORMAT])
                 && response["spaceId"] == probe["spaceId"]
                 && (epoch.is_empty() || response["epoch"] == epoch)
                 && !text(&response, "lease").is_empty(),
             DENY,
         )?;
         if bound {
-            root.accept_seal(
+            root.accept_seal_checked(
                 epoch,
                 &self.server_key,
                 &response["maintenance"],
                 &probe["position"],
                 false,
+                &current,
             )?;
         }
         Ok(response)
@@ -633,7 +638,14 @@ impl HubClient {
             &key,
         )?;
         let id = cut.id()?;
-        let mut position = root.receive_part(&id, &blob, None)?;
+        let download_id = digest(encode(&(
+            &id,
+            self.channel
+                .as_ref()
+                .map(|channel| channel.binding())
+                .transpose()?,
+        ))?);
+        let mut position = root.receive_part(&download_id, &blob, None)?;
         while position < blob.bytes.0 as u64 {
             active()?;
             let bytes = self.exchange(
@@ -642,13 +654,19 @@ impl HubClient {
                 None,
             )?;
             active()?;
-            let next = root.receive_part(&id, &blob, Some((position, &bytes)))?;
+            let next = root.receive_part(&download_id, &blob, Some((position, &bytes)))?;
             require(next > position, MISSING)?;
             position = next;
         }
         active()?;
         let base = root.inner.lock().unwrap().path.clone();
         let capacity = snapshots::available(&base)?.1.saturating_sub(64 << 20);
+        let approve = || {
+            active()?;
+            self.request("/api/sync/capabilities", bearer, None)?;
+            active()?;
+            Ok(std::time::Instant::now())
+        };
         root.install_stream(
             &cut,
             Anchor {
@@ -660,6 +678,11 @@ impl HubClient {
             root.sync_object(&blob)?,
             capacity,
             Some(&|blob| self.retrieve(root, epoch, bearer, blob, active)),
+            Some(WriteApproval {
+                remote: &approve,
+                current: active,
+                order: None,
+            }),
         )?;
         Ok(())
     }
@@ -935,7 +958,17 @@ impl HubClient {
             })?;
             let send = |window: &[u8]| {
                 active()?;
-                let reply = self.request("/api/sync/push-window", bearer, Some(window))?;
+                let target = "/api/sync/push-window";
+                let release;
+                let packet = if let Some(channel) = &self.channel {
+                    let challenge = channel.release_message(target, bearer, window)?;
+                    let signature = root.signing_identity()?.sign(&challenge).to_bytes();
+                    release = [signature.as_slice(), window].concat();
+                    release.as_slice()
+                } else {
+                    window
+                };
+                let reply = self.request(target, bearer, Some(packet))?;
                 active()?;
                 Ok(reply)
             };
@@ -1046,7 +1079,7 @@ impl HubClient {
             if !page["entries"].as_array().ok_or(INVALID)?.is_empty()
                 || root.watermark(epoch)?.2 < after
             {
-                root.receive_window(epoch, &page, &authors)?;
+                root.receive_window_checked(epoch, &page, &authors, &active)?;
             }
             require(!behind, Error("local_history_pending"))?;
             if page["hasMore"] != true {

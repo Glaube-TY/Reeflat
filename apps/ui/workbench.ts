@@ -17,10 +17,28 @@ export interface Plugin {installationId?:string;revision?:number;context?:string
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
 export const authorization=signal(0);
+export type SyncNotice={
+ local:"none"|"bucket"|"hub";kind:""|"webdav"|"s3";role:string;attention:boolean;active:boolean;
+ paused:boolean;revoked:boolean;changed:boolean;blocked:boolean;weak:boolean;unlock:boolean;moved:boolean;pending:boolean;canCancel:boolean;
+};
+const notice=signal<{context:string;revision:number;value:SyncNotice}|null>(null);
+export const syncNotice=(context:string)=>notice()?.context===context?notice()?.value:undefined;
+export function acceptSyncNotice(context:string,stamp:string,value:SyncNotice){
+ const revision=Number(stamp),prior=notice();
+ if(!context||!Number.isSafeInteger(revision)||revision<1||prior?.context===context&&revision<=prior.revision)return;
+ notice.set({context,revision,value});
+ updateSyncAttention(context,value.attention||conflictContext===context,conflictContext===context);
+}
+export function syncNoticeAction(current:SyncNotice|undefined,prior:SyncNotice|undefined,busy:boolean,editing:boolean){
+ if(!current||current===prior||busy)return "wait";
+ return editing?"preserve":"apply";
+}
 const attention=signal("");
+let conflictContext="";
 let attentionRequest=0;
 export const syncAttention=(context:string)=>!!context&&attention()===context;
-export function updateSyncAttention(context:string,needed:boolean){
+export function updateSyncAttention(context:string,needed:boolean,conflicts=false){
+ conflictContext=conflicts?context:"";
  attentionRequest++;
  attention.set(needed?context:"");
 }
@@ -29,7 +47,7 @@ export async function refreshSyncAttention(context:string,browser?:boolean){
  type Progress={attention?:boolean;conflicts?:number;validationFailed?:number};
  try{
   const status=browser?(await invoke<{progress:Progress}>("platform.sync.hosting.read",{context})).progress:await invoke<Progress>("platform.sync.status.read",{context});
-  if(sequence===attentionRequest)updateSyncAttention(context,status.attention??!!(status.conflicts||status.validationFailed));
+  if(sequence===attentionRequest)updateSyncAttention(context,status.attention??!!(status.conflicts||status.validationFailed),!!(status.conflicts||status.validationFailed));
  }catch{}
 }
 const projections=new Map<string,unknown>();
@@ -236,7 +254,7 @@ export function verifyBaseline(original:Workbench,latest:Workbench,operation:"ch
  if(action==="create"){
   if(!workspaceId||latest.workspaces.some(w=>w.id===workspaceId))throw Error("conflict");
  }else if(action==="reorder"){
-  if(!validTarget(latest,workspaceId)||original.listGeneration!==latest.listGeneration)throw Error("conflict");
+  if(!validTarget(latest,workspaceId)||!validTarget(original,workspaceId)||(payload as {listGeneration?:string}).listGeneration!==original.listGeneration)throw Error("conflict");
  }else{
   const target=(snapshot:Workbench)=>snapshot.workspaces.find(w=>w.id===workspaceId);
   const members=(snapshot:Workbench)=>snapshot.panels.filter(p=>p.workspaceId===workspaceId);

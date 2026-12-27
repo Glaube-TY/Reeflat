@@ -29,6 +29,210 @@ fn configuration_boundaries() {
     }
 }
 #[test]
+fn bounded_publication_and_batch_ownership() -> Result<()> {
+    let previous: Head = serde_json::from_value(json!({
+        "header": {"format": 1, "kdf": 1, "slot": opaque()?, "directory": ""},
+        "control":""
+    }))?;
+    let packet = encode(&Batch {
+        epoch: id()?,
+        request_id: "x".repeat(1 << 20),
+        units: vec![],
+    })?;
+    let page = Page::pending(previous.clone(), &vec![packet; 5])?;
+    assert_eq!(page.batches.len(), 3);
+    assert!(encode(&page)?.len() < OBJECT);
+    let oversized = encode(&Batch {
+        epoch: id()?,
+        request_id: "x".repeat(OBJECT),
+        units: vec![],
+    })?;
+    assert!(matches!(
+        Page::pending(previous, &[oversized]),
+        Err(Error("bucket_page_too_large"))
+    ));
+    let files = |bytes| {
+        let blob = Blob {
+            sha256: digest("file"),
+            bytes: Sequence(bytes),
+        };
+        BTreeMap::from([(blob.sha256.clone(), blob)])
+    };
+    assert!(!page.needs_index(&files((1i64 << 32) + 1))?);
+    assert!(page.needs_index(&files((1i64 << 34) + 1))?);
+    let first = collection::batch_key(7)?;
+    let sibling = collection::batch_key(7)?;
+    let next = collection::batch_key(8)?;
+    let block = Object {
+        key: collection::part_key(&first)?,
+        hash: digest("part"),
+    };
+    collection::member(&block, Some(&first))?;
+    assert_eq!(collection::member(&block, Some(&sibling)), Err(INTEGRITY));
+    assert_eq!(collection::member(&block, Some(&next)), Err(INTEGRITY));
+    assert_eq!(collection::member(&block, None), Err(INTEGRITY));
+    assert!(!collection::valid_key("../head"));
+    let mut front = Front {
+        revision: 7,
+        list_format: Some(LIST_FORMAT.into()),
+        recycle_generation: Some(7),
+        page: Object {
+            key: first,
+            hash: digest("page"),
+        },
+        mode: Office::new()?.session()?.mode()?,
+        previous: digest("previous"),
+        writers: BTreeMap::new(),
+        ready: true,
+        updated: utc()?,
+        request: id()?,
+    };
+    front.validate_format()?;
+    front.recycle_generation = Some(8);
+    assert_eq!(front.validate_format(), Err(OLD));
+    front.recycle_generation = None;
+    front.list_format = None;
+    assert_eq!(front.validate_format(), Err(OLD));
+    front.page.key = opaque()?;
+    front.validate_format()?;
+    front.list_format = Some("unknown".into());
+    assert_eq!(front.validate_format(), Err(OLD));
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn isolated_collection() -> Result<()> {
+    let config = std::env::var("BUCKET_FIXTURES").map_err(|_| BAD)?;
+    let fixtures: Value = serde_json::from_str(&config)?;
+    for fixture in fixtures.as_array().ok_or(BAD)? {
+        let mut location = fixture["location"].clone();
+        let weak = fixture["weak"] == true;
+        location["prefix"] = json!(format!("collection/{}", opaque()?));
+        let endpoint = Endpoint::new(&location, &fixture["credentials"])?;
+        if location["kind"] == "s3" {
+            endpoint.create_test_bucket()?;
+        }
+        let grade = endpoint.probe()?;
+        println!("{} grade={grade:?}", location["kind"]);
+        assert_eq!(grade == Grade::RecoveryOnly, weak);
+        if weak {
+            let unknown = opaque()?;
+            endpoint.put(&unknown, "*", b"retained")?;
+            assert!(!endpoint.probe_delete()?);
+            assert_eq!(endpoint.get(&unknown, 256)?.unwrap().body, b"retained");
+            println!("recovery only, no business objects removed");
+        } else {
+            collect_losing_batch(&endpoint)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_losing_batch(endpoint: &Endpoint) -> Result<()> {
+    let office = Office::new()?;
+    let alice = office.session()?;
+    let (folder, protector, root) = create()?;
+    let root = Arc::new(root);
+    let password = opaque()?;
+    let mut bucket = endpoint.host_empty(&root, &alice, &password)?;
+    let file = sized_attachment(&root, 2 * BLOCK_BYTES as u64)?;
+    let mode = alice.mode()?;
+    let (mark, current) = bucket.pull(&root, &alice, &mode)?;
+    let packets = root.pending_batches(bucket.keys.epoch())?;
+    let proposed = || Page::pending(Head::parse(&current.body)?, &packets);
+    assert!(blobs(&proposed()?.batches)?.contains_key(&file.sha256));
+    let publish = || {
+        bucket.publish(
+            &root,
+            &alice,
+            &mode,
+            (&mark, Some(&current.tag)),
+            proposed()?,
+            true,
+        )
+    };
+    assert!(publish()?);
+    let winner = endpoint.inventory(false)?;
+    assert!(!publish()?);
+    let after_conflict = endpoint.inventory(false)?;
+    let orphaned = after_conflict
+        .difference(&winner)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(orphaned.len() >= 2);
+    assert_eq!(endpoint.faults.conflicts.load(Ordering::SeqCst), 1);
+    println!(
+        "412 orphaned={}, uploaded in a distinct batch",
+        orphaned.len()
+    );
+    bucket.step(&root, &alice)?;
+    let prior = opaque()?;
+    endpoint.put(&prior, "*", b"unowned")?;
+    let before = endpoint.inventory(false)?;
+    let analysis = root.bucket_maintenance(&alice, false)?;
+    println!("analysis {analysis}");
+    assert_eq!(analysis["complete"], true);
+    assert_eq!(analysis["owned"], orphaned.len());
+    assert_eq!(analysis["removed"], 0);
+    assert_eq!(endpoint.inventory(false)?, before);
+    office.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(bucket.maintain(&root, &alice, true), Err(REVOKED));
+    office.revoked.store(false, Ordering::SeqCst);
+    endpoint.faults.lost_delete.store(true, Ordering::SeqCst);
+    let result = bucket.maintain(&root, &alice, true)?;
+    println!("conditional deletion {result}");
+    if result["conditionalDelete"] == true {
+        assert_eq!(result["removed"], orphaned.len());
+        assert!(!endpoint.faults.lost_delete.load(Ordering::SeqCst));
+        for key in &orphaned {
+            assert!(endpoint.get(key, MAX_PACKET)?.is_none());
+        }
+        assert_eq!(root.bucket_maintenance(&alice, true)?["removed"], 0);
+        println!(
+            "stale ETag refused, body intact, lost response reconciled, same-name recreation checked"
+        );
+    } else {
+        assert_eq!(result["removed"], 0);
+        assert_eq!(endpoint.inventory(false)?, before);
+        println!("conditional deletion unsupported, preserved all objects");
+    }
+    assert_eq!(endpoint.get(&prior, 256)?.unwrap().body, b"unowned");
+    let bob = office.session()?;
+    let dest = folder.path().join("after-collection");
+    endpoint.join(
+        endpoint.preview(&bob, &password)?,
+        &bob,
+        &id()?,
+        &dest,
+        protector.clone(),
+    )?;
+    let peer = Root::open(
+        &dest,
+        Intent::Resume {
+            expected: &root.generation().space_id,
+        },
+        protector,
+    )?;
+    let mut stored = peer.sync_object(&file)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; BLOCK_BYTES];
+    let mut length = 0u64;
+    loop {
+        let read = stored.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        length += read as u64;
+        hash.update(&buffer[..read]);
+    }
+    assert_eq!(length, file.bytes.0 as u64);
+    assert_eq!(hex(&hash.finalize()), file.sha256);
+    println!("genesis to latest verified on a blank peer, bytes={length}");
+    Ok(())
+}
+
+#[test]
 #[ignore]
 fn isolated_services() -> Result<()> {
     let config = std::env::var("BUCKET_FIXTURES").map_err(|_| BAD)?;
@@ -281,11 +485,17 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         )?;
         blank.prepare_sync_identity()?;
         blank.connect_bucket(&bucket, &account)?;
+        account.bind(&blank)?;
+        let live = account.mode()?;
+        let mut permit = authority::Reader::admit(&blank, &blank, &account, &live)?;
         let mut altered = snapshot.clone();
         altered.through = Sequence(16);
-        assert_eq!(bucket.restore_snapshot(&blank, &altered), Err(STALE));
+        assert_eq!(
+            bucket.restore_snapshot(&blank, &altered, &mut permit),
+            Err(STALE)
+        );
         assert_eq!(blank.watermark(&epoch)?.0, 0);
-        bucket.restore_snapshot(&blank, &snapshot)?;
+        bucket.restore_snapshot(&blank, &snapshot, &mut permit)?;
         assert_eq!(blank.watermark(&epoch)?.0, 17);
         assert_eq!(
             blank.entity("content", "entry", &entity)?,
@@ -301,7 +511,9 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         );
         blank.sync_object(&blob)?;
         peer.connect_bucket(&bucket, &account)?;
-        bucket.restore_snapshot(&peer, &snapshot)?;
+        account.bind(&peer)?;
+        let mut peer_permit = authority::Reader::admit(&peer, &peer, &account, &live)?;
+        bucket.restore_snapshot(&peer, &snapshot, &mut peer_permit)?;
         assert_eq!(peer.pending_batches(&epoch)?, pending);
         assert_eq!(peer.watermark(&epoch)?.0, 17);
         let (mut location, credentials): (Value, Value) =
@@ -347,6 +559,10 @@ fn exercise_mode_history(archive: Option<&Endpoint>) -> Result<()> {
         assert!(source.superseded_return(&account, &attempt)?);
         let cut = source.stage_return(&account, &password, &id()?)?;
         source.seal_return(&account, &cut, &password)?;
+        office.unbound.store(true, Ordering::SeqCst);
+        assert_eq!(source.seal_return(&account, &cut, &password), Err(REVOKED));
+        assert!(!source.superseded_return(&account, &cut)?);
+        office.unbound.store(false, Ordering::SeqCst);
         source.seal_return(&account, &cut, &password)?;
         assert!(!source.superseded_return(&account, &cut)?);
         assert!(
@@ -376,6 +592,7 @@ struct Office {
     account: String,
     members: AtomicU64,
     revoked: AtomicBool,
+    unbound: AtomicBool,
     age: AtomicU64,
 }
 impl Office {
@@ -386,6 +603,7 @@ impl Office {
             account: id()?,
             members: AtomicU64::new(3),
             revoked: AtomicBool::new(false),
+            unbound: AtomicBool::new(false),
             age: AtomicU64::new(0),
         })
     }
@@ -437,6 +655,7 @@ impl Office {
                     Ok(json!({"bound":true}))
                 }
                 "sync/writer-proof" => {
+                    require(!self.unbound.load(Ordering::SeqCst), REVOKED)?;
                     require(
                         input.as_object().unwrap().len() == 6
                             && input["term"] == "7"
@@ -458,6 +677,11 @@ impl Office {
             }
         };
         Ok(Account {
+            permits: Box::new(|term, members| {
+                term == 7
+                    && self.members.load(Ordering::SeqCst) == members
+                    && !self.revoked.load(Ordering::SeqCst)
+            }),
             account: self.account.clone(),
             issuer: "https://issuer.example".into(),
             installation,
@@ -700,7 +924,9 @@ unsafe impl GlobalAlloc for Tracked {
     }
 }
 fn attachment(root: &Arc<Root>) -> Result<Blob> {
-    let size = 72 * 1024 * 1024;
+    sized_attachment(root, 72 * 1024 * 1024)
+}
+fn sized_attachment(root: &Arc<Root>, size: u64) -> Result<Blob> {
     let mut writer = root.attachment_writer(Some(size))?;
     let mut chunk = vec![0; BLOCK_BYTES];
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
@@ -795,6 +1021,72 @@ fn large(
     assert_eq!(actual, blob.sha256);
     assert_eq!(file.metadata()?.len(), blob.bytes.0 as u64);
     assert!(peak < base + 48 * 1024 * 1024);
+    Ok(())
+}
+
+#[test]
+fn reader_requires_space_membership_even_with_an_active_seat() -> Result<()> {
+    let office = Office::new()?;
+    let account = office.session()?;
+    let (_folder, _, root) = create()?;
+    account.bind(&root)?;
+    let endpoint = Endpoint::new(
+        &json!({"kind":"webdav","endpoint":"https://host","prefix":"private"}),
+        &json!({"username":"example","password":"testing"}),
+    )?;
+    let live = account.mode()?;
+    let bucket = Bucket {
+        keys: Keyring::create(
+            &opaque()?,
+            &account.account,
+            &root.generation().space_id,
+            &live,
+        )?,
+        endpoint: &endpoint,
+        paused: None,
+    };
+    root.connect_bucket(&bucket, &account)?;
+    let mut reader = authority::Reader::admit(&root, &root, &account, &live)?;
+    let cut = Handover::new(&bucket.keys, &digest("cut"), &id()?, &account.installation)?;
+    cut.authorize_retry(&root, &account, &live)?;
+    office.unbound.store(true, Ordering::SeqCst);
+    assert!(account.mode()? == live);
+    assert_eq!(reader.renew(&root), Err(REVOKED));
+    assert_eq!(cut.authorize_retry(&root, &account, &live), Err(REVOKED));
+    office.members.fetch_add(1, Ordering::SeqCst);
+    office.unbound.store(false, Ordering::SeqCst);
+    assert_eq!(cut.authorize_retry(&root, &account, &live), Err(STALE));
+    assert_eq!(reader.valid(), Err(STALE));
+    assert_eq!(reader.renew(&root), Err(STALE));
+    let latest = account.mode()?;
+    cut.authorize_retry(&root, &account, &latest)?;
+    let permit = authority::Reader::admit(&root, &root, &account, &latest)?;
+    root.pause_bucket(&bucket.keys, REVOKED, None)?;
+    assert_eq!(permit.check(&root.inner.lock().unwrap()), Err(STALE));
+    Ok(())
+}
+
+#[test]
+fn blank_candidate_rechecks_its_device_after_inspection_and_before_publish() -> Result<()> {
+    let office = Office::new()?;
+    let account = office.session()?;
+    let (_folder, _, root) = create()?;
+    account.bind(&root)?;
+    let generation = root.generation();
+    let key = root.signing_identity()?;
+    let original = account.mode()?;
+    let confirm = || account.confirm_candidate(&generation, &key, &original);
+    office.unbound.store(true, Ordering::SeqCst);
+    assert!(matches!(confirm(), Err(REVOKED)));
+    office.unbound.store(false, Ordering::SeqCst);
+    office.age.store(3600000, Ordering::SeqCst);
+    assert!(matches!(confirm(), Err(DENY)));
+    office.age.store(0, Ordering::SeqCst);
+    let authorized = confirm()?;
+    authorized()?;
+    office.members.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(authorized(), Err(STALE));
+    assert!(matches!(confirm(), Err(STALE)));
     Ok(())
 }
 

@@ -44,7 +44,10 @@ fn committed(journal: &Value, live: &Value) -> bool {
         }
 }
 fn continuing(journal: &Value, live: &Value, explicit: bool) -> Result<Value> {
-    require(matches_source(journal, live), MOVED)?;
+    require(
+        matches_source(journal, live) && journal["members"].is_u64() && live["memberGen"].is_u64(),
+        MOVED,
+    )?;
     let mut next = journal.clone();
     let intent = &mut next["intent"];
     let term = string(intent, "expectedTerm")
@@ -56,6 +59,7 @@ fn continuing(journal: &Value, live: &Value, explicit: bool) -> Result<Value> {
         require(
             current == term + 1
                 && pending["initiatedBy"] == live["installationId"]
+                && journal["members"] == pending["memberGen"]
                 && pending["memberGen"] == live["memberGen"]
                 && pending["expectedTerm"] == term
                 && pending["offline"] == false
@@ -224,10 +228,12 @@ impl Host {
             put(&tx, &scope, "embedded-hub", &json!({"enabled":true}))?;
         }
         tx.commit()?;
+        self.hub_revision.fetch_add(1, Ordering::AcqRel);
         stores.refresh_publication()?;
         stores.changed();
         drop(stores);
         self.stop_mode_hub();
+        self.root.sync_settings_changed();
         Ok(())
     }
     fn settled_cut(&self, epoch: &str) -> Result<()> {
@@ -373,7 +379,12 @@ impl Host {
                     self.stop_mode_hub();
                 }
                 require(continuing(&journal, &live, false)? == journal, MOVED)?;
-                live = self.cloud_transition(ctx, "handover", intent)?;
+                live = self.cloud_transition(
+                    ctx,
+                    "handover",
+                    intent,
+                    journal["members"].as_u64().ok_or(BAD)?,
+                )?;
             }
             continuing(&journal, &live, false)?;
             let delay = wait_for_cut(&live["pending"], issued, timestamp_ms());
@@ -381,9 +392,19 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(delay as u64 + 120));
             }
             ctx.check_current().map_err(|_| DENIED)?;
-            live = self.cloud_transition(ctx, "commit", &journal["intent"])?;
+            live = self.cloud_transition(
+                ctx,
+                "commit",
+                &journal["intent"],
+                journal["members"].as_u64().ok_or(BAD)?,
+            )?;
             require(committed(&journal, &live), MOVED)?;
         }
+        require(
+            live["memberGen"] == journal["members"]
+                || explicit && live["memberGen"].as_u64() > journal["members"].as_u64(),
+            MOVED,
+        )?;
         let target = if returning {
             self.mode_hub_binding(ctx, &epoch, string(&live["hub"], "generation"), password)?
         } else {
@@ -394,6 +415,11 @@ impl Host {
                 string(&live["bucket"], "generation"),
             )?
         };
+        let confirmed = self.cloud_mode(ctx)?;
+        require(
+            committed(&journal, &confirmed) && confirmed["memberGen"] == live["memberGen"],
+            MOVED,
+        )?;
         self.install_connection(old, Some(&journal), target)?;
         if returning {
             self.start_mode_hub(ctx)
@@ -453,6 +479,19 @@ impl Host {
                 self.advance_crossing(ctx, &old, journal, password, true)?;
             }
             return Ok(json!({"ok":true}));
+        }
+        if matches!(action, "analyze" | "reclaim") {
+            require(shape(v, "context action", ""), INVALID)?;
+            require(
+                bucket
+                    && old["revoked"] != true
+                    && old["phase"] == "ready"
+                    && old["paused"] != true,
+                DENIED,
+            )?;
+            return self
+                .root
+                .bucket_maintenance(&self.bucket_account()?, action == "reclaim");
         }
         if bucket && action == "resume" && old["revoked"] == true {
             require(shape(v, "context action", ""), INVALID)?;
@@ -591,6 +630,14 @@ fn expired_or_revoked_cut_requires_explicit_continuation() -> Result<()> {
     assert_eq!(wait_for_cut(pending, true, 80000), 45000);
     assert_eq!(wait_for_cut(pending, false, 80000), 0);
     assert_eq!(continuing(&journal, &live, true)?, journal);
+    live["memberGen"] = json!(8);
+    live["pending"]["memberGen"] = json!(8);
+    for explicit in [true, false] {
+        assert_eq!(continuing(&journal, &live, explicit), Err(MOVED));
+    }
+    live["memberGen"] = json!(7);
+    assert_eq!(continuing(&journal, &live, false), Err(MOVED));
+    live["pending"]["memberGen"] = json!(7);
     live["pending"]["requestId"] = json!(id()?);
     assert!(continuing(&journal, &live, true).is_err());
     live["pending"] = Value::Null;

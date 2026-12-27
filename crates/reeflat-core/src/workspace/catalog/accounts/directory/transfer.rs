@@ -75,12 +75,13 @@ mod tests {
         let binding = json!({"role":"client","accountId":account,"epoch":id()?,"spaceId":host.space,"serverKey":digest("pin"),"deviceId":id()?});
         let lease = json!({"term":1,"generation":id()?,"hubId":binding["deviceId"],"phase":"active","hubIdentity":identity(&binding)?,"leaseUntil":timestamp_ms()+30000});
         let key = SyncKey::derive("locally-retained", None)?;
-        host.install_matching_channel(&binding, &lease, &binding, SyncKey::import(&key.export())?)?;
+        let initial = channel(&lease, SyncKey::import(&key.export())?, &binding)?;
+        *host.channel.lock().unwrap() = Some(Arc::new(initial));
         assert!(host.channel.lock().unwrap().is_some());
         let mut changed = binding.clone();
         changed["spaceId"] = json!(id()?);
         assert_eq!(
-            host.install_matching_channel(&binding, &lease, &changed, key),
+            host.install_matching_channel(&Context::default(), &binding, &lease, &changed, key),
             Err(Error("hub_space_changed"))
         );
         assert!(host.channel.lock().unwrap().is_none());
@@ -149,6 +150,7 @@ mod tests {
         let staging = Staging::new(dir.path())?;
         let (manifest, mut source) = manifest::build(&host.root, &host.space, &staging.path)?;
         let mut snapshot = Snapshot {
+            fence: sync::HubFence::default(),
             space: id()?,
             device: id()?,
             token: String::new(),
@@ -168,6 +170,12 @@ mod tests {
         let total = snapshot.manifest.bytes.0 as u64;
         let bytes = sync::read_part(&mut source, total, 0)?;
         let receipt = snapshot.receipt(&scope)?;
+        let live = json!({"term":0,"memberGen":0,"accountId":account,"pending":null,"mode":"none"});
+        snapshot.check_mode(&live, &account, "receiver")?;
+        snapshot.fence.member_gen = 1;
+        assert!(snapshot.check_mode(&live, &account, "receiver").is_err());
+        assert_ne!(receipt, snapshot.receipt(&scope)?);
+        snapshot.fence.member_gen = 0;
         snapshot.token = "renewed".to_string();
         assert_eq!(receipt, snapshot.receipt(&scope)?);
         snapshot.stamp = digest("changed");
@@ -356,6 +364,7 @@ pub(super) fn apply_import(
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    fence: sync::HubFence,
     space: String,
     device: String,
     token: String,
@@ -366,9 +375,25 @@ struct Snapshot {
 }
 type Message = (Snapshot, Option<sync::Blob>, Option<sync::Sequence>);
 impl Snapshot {
+    fn check_mode(&self, live: &Value, account: &str, recipient: &str) -> Result<()> {
+        require(
+            sync::HubFence::from_mode(live)? == self.fence
+                && live["accountId"] == account
+                && live["pending"].is_null()
+                && if self.previous.is_null() {
+                    live["mode"] == "none"
+                } else {
+                    live["mode"] == "hub"
+                        && live["hub"]["hubId"] == recipient
+                        && live["hub"]["generation"] == self.previous
+                },
+            Error("hub_selection_changed"),
+        )
+    }
     fn receipt(&self, session: &[u8]) -> Result<String> {
         Ok(digest(encode(&(
             session,
+            self.fence,
             &self.space,
             &self.device,
             &self.previous,
@@ -450,6 +475,7 @@ impl Host {
     }
     pub(super) fn install_matching_channel(
         &self,
+        ctx: &Context,
         binding: &Value,
         active: &Value,
         route: &Value,
@@ -462,7 +488,7 @@ impl Host {
             self.channel.lock().unwrap().take();
             return Err(Error("hub_space_changed"));
         }
-        self.install_channel(active, key, route)
+        self.install_channel(ctx, active, key, route)
     }
     pub(in crate::workspace::catalog) fn detach_changed_space(&self) -> Result<Value> {
         let mut stores = self.root.inner.lock().unwrap();
@@ -475,6 +501,7 @@ impl Host {
             DENIED,
         )?;
         let tx = stores.db[0].transaction()?;
+        self.hub_revision.fetch_add(1, Ordering::AcqRel);
         tx.execute("DELETE FROM app_settings WHERE scope=? AND setting_key IN ('sync-v1-binding','sync-mode-switch')",[format!("device:{}",self.device)])?;
         tx.commit()?;
         stores.refresh_publication()?;
@@ -482,6 +509,7 @@ impl Host {
         drop(stores);
         self.channel.lock().unwrap().take();
         self.preview.lock().unwrap().take();
+        self.root.sync_settings_changed();
         self.hosting_status()
     }
     pub(in crate::workspace::catalog) fn prepare_receiver(
@@ -533,9 +561,11 @@ impl Host {
         key: &SyncKey,
         stamp: u64,
     ) -> Result<Value> {
+        let revision = self.hub_revision.load(Ordering::Acquire);
         let account = string(route, "accountId");
         let recipient = string(route, "deviceId");
         let proof = self.sync_credentials(ctx, false)?;
+        let live = self.cloud_mode(ctx)?;
         let mut issued = Instant::now();
         if self.setting(BINDING)?.is_none() {
             self.root.preflight_workbench_baseline()?;
@@ -546,6 +576,7 @@ impl Host {
         let stores = self.root.inner.lock().unwrap();
         require(stores.db[1].total_changes() == stamp, CONFLICT)?;
         let mut snapshot = Snapshot {
+            fence: sync::HubFence::from_mode(&live)?,
             space: self.space.clone(),
             device: self.device.clone(),
             token: string(&proof, "token").into(),
@@ -555,6 +586,7 @@ impl Host {
             manifest: manifest.clone(),
         };
         drop(stores);
+        snapshot.check_mode(&live, account, recipient)?;
         let session = scope(account, recipient, string(route, "epoch"))?;
         let receipt = snapshot.receipt(&session)?;
         let client = sync::HubClient {
@@ -568,11 +600,13 @@ impl Host {
             |object: Option<&sync::Blob>, offset: Option<u64>, bytes: &[u8]| -> Result<Vec<u8>> {
                 ctx.check_current().map_err(|_| DENIED)?;
                 require(
-                    self.sync_access().map_err(failure)?.account_id == account,
+                    self.sync_access().map_err(failure)?.account_id == account
+                        && self.hub_revision.load(Ordering::Acquire) == revision,
                     DENIED,
                 )?;
                 let renewed = issued.elapsed() >= Duration::from_secs(60) || object.is_none();
                 if renewed {
+                    snapshot.check_mode(&self.cloud_mode(ctx)?, account, recipient)?;
                     snapshot.token =
                         string(&self.sync_proof(ctx, false, true)?, "token").to_owned();
                     issued = Instant::now();
@@ -626,9 +660,12 @@ impl Host {
         let ctx = &Context::default();
         let access = self.sync_access().map_err(failure)?;
         let account = &access.account_id;
+        let revision = self.hub_revision.load(Ordering::Acquire);
         let binding = self.setting(BINDING)?.ok_or(DENIED)?;
         require(
             binding["accountId"] == *account
+                && binding["paused"] != true
+                && binding["revoked"] != true
                 && matches!(string(&binding, "role"), "receiver" | "hub"),
             DENIED,
         )?;
@@ -684,6 +721,15 @@ impl Host {
             )
             .map_err(|_| DENIED)?;
         require(claims.issued_at + 120 > now(), DENIED)?;
+        let check_mode = || {
+            snapshot.check_mode(&self.cloud_mode(ctx)?, account, &self.vault()?.installation)?;
+            require(
+                access.permits(snapshot.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision,
+                CONFLICT,
+            )
+        };
+        check_mode()?;
         let confirm = self.writer_confirmation(format!(
             "hub/devices?writer={}&spaceId={}&transfer={}",
             snapshot.device,
@@ -693,6 +739,7 @@ impl Host {
         let admission = digest(encode(&(
             account,
             &snapshot.device,
+            snapshot.fence,
             &snapshot.space,
             &snapshot.previous,
             &snapshot.token,
@@ -716,6 +763,8 @@ impl Host {
             let counts = stores.sync_counts(string(&binding, "epoch"))?;
             require(
                 stores.g.device_id == self.device
+                    && access.permits(snapshot.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision
                     && transfer_stamp(stores)? == snapshot.stamp
                     && stores.sync_binding()? == binding
                     && counts["unknown"] == 0
@@ -742,6 +791,7 @@ impl Host {
         let scope = digest(encode(&(
             account,
             &self.device,
+            snapshot.fence,
             &binding["epoch"],
             &snapshot.device,
             &snapshot.space,
@@ -758,7 +808,11 @@ impl Host {
                 offset.map(|o| (o.0 as u64, bytes)),
                 Some(&folder),
             )?;
-            require(access.current(), DENIED)?;
+            require(
+                access.permits(snapshot.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision,
+                DENIED,
+            )?;
             return Ok(sync::Response {
                 status: 200,
                 media: "application/octet-stream",
@@ -829,7 +883,7 @@ impl Host {
             let mut candidate = original.clone();
             candidate["transferReceipt"] = json!(snapshot.receipt(&session)?);
             if !waiting {
-                candidate["replaces"] = snapshot.previous;
+                candidate["replaces"] = snapshot.previous.clone();
             }
             host.save(BINDING, Some(&original), &candidate)?;
             let (member, _) = host
@@ -859,6 +913,7 @@ impl Host {
             epoch.as_bytes(),
         )?;
         let prepared = PreparedJoin::inspect(&parent, &stage, &generation)?;
+        check_mode()?;
         let approved = confirm()?;
         let _guard = self.publishing.lock().unwrap();
         let _account = client.state.lock().unwrap();
@@ -869,7 +924,11 @@ impl Host {
         let mut stores = self.root.inner.lock().unwrap();
         unchanged(&stores)?;
         prepared.publish(&mut stores, || {
-            require(access.current(), DENIED)?;
+            require(
+                access.permits(snapshot.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision,
+                DENIED,
+            )?;
             require(
                 approved.elapsed() < Duration::from_millis(100),
                 Error("sync_switch_pending"),

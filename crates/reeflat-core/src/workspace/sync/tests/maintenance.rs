@@ -5,6 +5,47 @@ impl records::Authority for Writer {
         true
     }
 }
+#[test]
+fn events_after_wait_and_handshake_require_current_grants() -> Result<()> {
+    let pair = Pair::new()?;
+    let request = pair.probe()?;
+    let denied = WriteApproval {
+        remote: &|| Ok(std::time::Instant::now()),
+        order: None,
+        current: &|| Err(Error("device_revoked")),
+    };
+    let ms = now() * 1000;
+    let rejected = pair.hub.serve_checked(
+        "POST",
+        "/api/sync/handshake",
+        "",
+        &encode(&request)?,
+        Some(denied),
+        ms,
+    );
+    assert_eq!(rejected.status, 403);
+    let welcome = pair.handshake()?;
+    let admission = WriteApproval {
+        remote: &|| {
+            assert!(pair.root.inner.try_lock().is_ok());
+            Err(Error("device_revoked"))
+        },
+        order: None,
+        current: &|| Ok(()),
+    };
+    let result = pair.hub.serve_checked(
+        "GET",
+        "/api/sync/events?afterSeq=0&waitMs=1",
+        &format!("Bearer {}", text(&welcome, "lease")),
+        &[],
+        Some(admission),
+        ms,
+    );
+    assert_eq!(result.status, 403);
+    assert_eq!(parse(&result.body)?["error"], "device_revoked");
+    Ok(())
+}
+
 struct Pair {
     _dir: tempfile::TempDir,
     root: Arc<Root>,
@@ -289,18 +330,34 @@ fn packed_baseline_survives_compaction_and_empty_install() -> Result<()> {
         offset = next;
     }
     let key = decode(text(&recipient, "hubSigningKey"))?;
-    receiver.install_stream(
-        &remote,
-        Anchor {
-            epoch,
-            hub: &source.device_id,
-            generation: text(&recipient["maintenance"], "memberGeneration"),
-            key: &key,
-        },
-        receiver.sync_object(&index)?,
-        1 << 24,
-        Some(&|_| Err(MISSING)),
-    )?;
+    let before = receiver.generation();
+    let attempt = |approval| {
+        receiver.install_stream(
+            &remote,
+            Anchor {
+                epoch,
+                hub: &source.device_id,
+                generation: text(&recipient["maintenance"], "memberGeneration"),
+                key: &key,
+            },
+            receiver.sync_object(&index)?,
+            1 << 24,
+            Some(&|_| Err(MISSING)),
+            approval,
+        )
+    };
+    let recheck = || {
+        assert!(receiver.inner.try_lock().is_ok());
+        Ok(std::time::Instant::now())
+    };
+    let revoked = WriteApproval {
+        remote: &recheck,
+        current: &|| Err(Error("device_revoked")),
+        order: None,
+    };
+    assert_eq!(attempt(Some(revoked)), Err(Error("device_revoked")));
+    assert_eq!(receiver.generation(), before);
+    attempt(None)?;
     assert_eq!(receiver.watermark(epoch)?.2, remote.latest_seq.0);
     let receiver = Root::open(
         &pair._dir.path().join("archive-import"),
@@ -2068,6 +2125,7 @@ fn previous_mobile_space_loads_workbench_and_catalog_with_confirmed_history() ->
             )?;
             state.execute_batch(&format!("DROP TRIGGER {name}"))?;
         }
+        database::create_bounded_table(&state, 1)?;
         state.execute_batch("DROP TABLE local_commit_edits; DROP TABLE local_commits; DROP TABLE managed_file_branches; DROP TABLE workbench_merge_status;")?;
         state.execute(
             "UPDATE shared_state_schema_identity SET schema_shape_fingerprint=?",

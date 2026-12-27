@@ -312,6 +312,7 @@ impl Services<'_> {
             "platform.storage.choose"
                 | "platform.storage.revoke"
                 | "platform.backup.recover"
+                | "platform.backup.maintenance"
                 | "platform.backup.restore"
                 | "platform.backup.create"
                 | "platform.workspaces.forget"
@@ -471,7 +472,7 @@ impl Services<'_> {
         let dir = path.join("backups");
         let agent = self.agent_request;
         match op {
-            "snapshots" | "recover" => {
+            "snapshots" | "recover" | "maintenance" => {
                 require(
                     agent.is_empty()
                         && !self.external_transport
@@ -481,6 +482,16 @@ impl Services<'_> {
                                 && matches!(self.frontend, "browser-desktop" | "browser-mobile")),
                     DENIED,
                 )?;
+                if op == "maintenance" {
+                    let v = object(raw, &["context", "reclaim"])?;
+                    require(
+                        v["context"] == self.catalog_context && !self.root.offline(),
+                        DENIED,
+                    )?;
+                    return Ok(self
+                        .root
+                        .maintenance(v["reclaim"].as_bool().ok_or(INVALID)?));
+                }
                 if op == "recover" {
                     let v = object(raw, &["context", "id", "createdAt"])?;
                     let key = field(&v, "id")?;

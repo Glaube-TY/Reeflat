@@ -172,7 +172,9 @@ pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Res
     Ok(())
 }
 pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
-    let mut file = open_file(path)?;
+    hash_input(&mut open_file(path)?)
+}
+pub(super) fn hash_input(file: &mut File) -> Result<(u64, String)> {
     let before = file.metadata()?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0; before.len().clamp(1, 256 << 10) as usize];
@@ -184,7 +186,7 @@ pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
         hash.update(&buffer[..n]);
     }
     let sum = attachments::hex_digest(hash);
-    let size = std::io::Seek::stream_position(&mut file)?;
+    let size = std::io::Seek::stream_position(file)?;
     require(
         size == before.len() && before.modified()? == file.metadata()?.modified()?,
         CHANGED,
@@ -449,7 +451,7 @@ pub(super) fn closure(path: &Path, db: &Connection, g: &Generation) -> Result<()
                        AND json_extract(CAST(v.fields AS TEXT),'$.objectId.value')=?4
                        AND json_extract(CAST(o.fields AS TEXT),'$.contentHash.value')=?6
                        AND EXISTS(SELECT 1 FROM managed_files WHERE file_id=?2)"
-                )?.exists(params![request,file,version,object,g.device_id,sha])? && hash_file(&path.join("files/.platform/transfers").join(sha))?==(size,sha.to_owned()),BAD)?;
+                )?.exists(params![request,file,version,object,g.device_id,sha])? && hash_file(&resolve_object(path,path.join("files/.platform/transfers").join(sha),sha)?)?==(size,sha.to_owned()),BAD)?;
             }
         }
         Ok(())
@@ -614,7 +616,7 @@ struct Clean {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snapshot_pending: bool,
 }
-fn scope_with_state(path: &Path, state_schema: &str) -> String {
+fn scope_with_state(path: &Path, state_schema: &str, runtime_schema: &str) -> String {
     format!(
         "reeflat-workspace-clean-admission:1:{}:{}",
         digest(path.to_string_lossy().as_bytes()),
@@ -624,7 +626,7 @@ fn scope_with_state(path: &Path, state_schema: &str) -> String {
                 include_str!("core.sql"),
                 state_schema,
                 include_str!("index.sql"),
-                include_str!("runtime.sql")
+                runtime_schema
             ]
             .concat()
         )
@@ -632,15 +634,22 @@ fn scope_with_state(path: &Path, state_schema: &str) -> String {
 }
 
 fn scope(path: &Path) -> String {
-    scope_with_state(path, include_str!("state.sql"))
+    scope_with_state(path, include_str!("state.sql"), include_str!("runtime.sql"))
 }
+
+#[cfg(test)]
+mod capacity;
 
 fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Result<Clean> {
     let raw = secrets.unprotect(&scope(path), sealed).or_else(|_| {
-        secrets.unprotect(
-            &scope_with_state(path, database::previous_state_sql()),
-            sealed,
-        )
+        let runtime = database::bounded_schema(include_str!("runtime.sql"));
+        let legacy = |state: &str| {
+            secrets.unprotect(
+                &scope_with_state(path, &database::bounded_schema(state), &runtime),
+                sealed,
+            )
+        };
+        legacy(include_str!("state.sql")).or_else(|_| legacy(database::previous_state_sql()))
     })?;
     wire::decode(&raw).map_err(|_| GROUP)
 }

@@ -176,6 +176,8 @@ fn old_transport_is_rejected_before_admission() -> Result<()> {
         &ticket(&root, &account, ms)?,
         Some(json!({"platform":1,"content":1})),
     )?;
+    old["requiredFeatures"] = json!([SPARSE_FORMAT, STREAM_FORMAT]);
+    assert_eq!(hub.handshake(&old, false, true, ms), Err(VERSION));
     old["requiredFeatures"] = json!([SPARSE_FORMAT]);
     assert_eq!(hub.handshake(&old, false, true, ms), Err(VERSION));
     Ok(())

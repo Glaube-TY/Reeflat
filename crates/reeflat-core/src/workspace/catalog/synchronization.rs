@@ -8,11 +8,13 @@ mod crossing;
 const CROSSING: &str = "bucket-crossing";
 mod mobile_home;
 pub(super) mod mode;
+mod notice;
 mod relay;
 use mode::*;
 #[derive(Clone)]
 pub(super) struct ReplicaLease {
-    channel: Arc<sync::Channel>,
+    pub(super) channel: Arc<sync::Channel>,
+    revision: u64,
     binding: Value,
     welcome: Value,
     started: Instant,
@@ -21,6 +23,19 @@ const LEASE_WINDOW: Duration = Duration::from_secs(8);
 const RENEW_AHEAD: Duration = Duration::from_secs(3);
 
 impl ReplicaLease {
+    pub(super) fn confirm(&self) -> Result<()> {
+        require(
+            self.channel.deadline > Instant::now()
+                && !sync::renewal_due(&self.welcome, timestamp_ms())?,
+            Error("hub_lease_expired"),
+        )?;
+        self.client().request(
+            "/api/sync/capabilities",
+            string(&self.welcome, "lease"),
+            None,
+        )?;
+        Ok(())
+    }
     fn refresh_in(&self, at: Instant, ms: i64) -> Duration {
         let bearer = serde_json::from_value::<Sequence>(self.welcome["leaseExpiresAtMs"].clone())
             .map(|expires| expires.0.saturating_sub(ms).saturating_sub(12000).max(0))
@@ -51,11 +66,13 @@ fn admission_lease_refresh_preserves_all_expiry_boundaries() -> Result<()> {
     let ms = timestamp_ms();
     let mut lease = ReplicaLease {
         channel: Arc::new(sync::Channel {
+            fence: sync::HubFence::default(),
             key: Arc::new(sync::SyncKey::derive("lease-refresh-fixture", None)?),
             generation: id()?,
             term: 1,
             deadline: start + Duration::from_secs(45),
         }),
+        revision: 0,
         binding: Value::Null,
         welcome: json!({"leaseExpiresAtMs":Sequence(ms + 120000)}),
         started: start,
@@ -465,7 +482,7 @@ impl Host {
                 require(
                     welcome["protocol"] == 2
                         && welcome["requiredFeatures"]
-                            == json!([SPARSE_FORMAT, sync::STREAM_FORMAT])
+                            == json!([SPARSE_FORMAT, sync::STREAM_FORMAT, sync::LIST_FORMAT])
                         && is_id(string(&welcome, "epoch")),
                     Error("protocol_version"),
                 )?;
@@ -516,12 +533,24 @@ impl Host {
                 }
                 self.save(BINDING, previous.as_ref(), &next)?;
                 if !join && !already_bound {
-                    self.root.accept_seal(
+                    let revision = self.hub_revision.load(Ordering::Acquire);
+                    let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
+                    self.root.accept_seal_checked(
                         string(&next, "epoch"),
                         string(&next, "serverKey"),
                         &welcome["maintenance"],
                         &Value::Null,
                         false,
+                        &|| {
+                            require(
+                                !ctx.cancelled()
+                                    && !self.closed.load(Ordering::Acquire)
+                                    && account.permits(channel.fence)
+                                    && channel.deadline > Instant::now()
+                                    && self.hub_revision.load(Ordering::Acquire) == revision,
+                                CONFLICT,
+                            )
+                        },
                     )?;
                 }
             }
@@ -543,11 +572,12 @@ impl Host {
         require(valid_digest(&client.server_key), INVALID)?;
         let credential =
             self.sync_proof(ctx, false, !join && is_id(string(b, "memberGeneration")))?;
-        let probe = self.root.signed_probe(
+        let probe = self.root.signed_channel_probe(
             &client.server_key,
             b["epoch"].as_str(),
             string(&credential, "token"),
             (!join).then(|| json!({"platform":1,"content":1})),
+            client.channel.as_deref(),
         )?;
         if join {
             return client.request("/api/sync/space-join", "", Some(&encode(&probe)?));
@@ -557,7 +587,19 @@ impl Host {
                 && current["epoch"] == b["epoch"]
                 && current["serverKey"] == b["serverKey"]
         });
-        client.handshake(&self.root, &probe, bound)
+        let access = self.sync_access().map_err(|_| DENIED)?;
+        let revision = self.hub_revision.load(Ordering::Acquire);
+        client.handshake(&self.root, &probe, bound, || {
+            require(
+                !ctx.cancelled()
+                    && self.hub_revision.load(Ordering::Acquire) == revision
+                    && !self.closed.load(Ordering::Acquire)
+                    && client.channel.as_ref().is_some_and(|channel| {
+                        access.permits(channel.fence) && channel.deadline > Instant::now()
+                    }),
+                Error("hub_lease_expired"),
+            )
+        })
     }
     fn join_space(&self, ctx: &Context, w: &Value, b: &Value) -> Result<Value> {
         let target = string(w, "spaceId");
@@ -874,12 +916,24 @@ impl Host {
             self.root.enqueue_file(epoch, &generation, &request)?;
         }
         let account = self.sync_access().map_err(|_| DENIED)?;
+        let revision = self.hub_revision.load(Ordering::Acquire);
+        let channel = self.channel.lock().unwrap().clone();
         server.consume_ready(
             self.streaming
                 .load(Ordering::Acquire)
                 .then_some(&self.window_queue),
             &lease,
-            &|| require(account.current(), DENIED),
+            &|| {
+                require(
+                    account.current()
+                        && !self.closed.load(Ordering::Acquire)
+                        && self.hub_revision.load(Ordering::Acquire) == revision
+                        && channel.as_ref().is_none_or(|channel| {
+                            account.permits(channel.fence) && channel.deadline > Instant::now()
+                        }),
+                    DENIED,
+                )
+            },
             timestamp_ms(),
         )?;
         Ok(())
@@ -888,6 +942,7 @@ impl Host {
         let lease = self.replica_lease.lock().unwrap().clone()?;
         let current = self.channel.lock().unwrap().clone()?;
         (lease.binding == *binding
+            && lease.revision == self.hub_revision.load(Ordering::Acquire)
             && lease.started.elapsed() < LEASE_WINDOW
             && Arc::ptr_eq(&current, &lease.channel)
             && current.deadline > Instant::now() + Duration::from_secs(2)
@@ -920,11 +975,13 @@ impl Host {
             );
         }
         let lease = self.current_lease(&binding).ok_or(UNAVAILABLE)?;
+        let revision = self.hub_revision.load(Ordering::Acquire);
         let active = || {
             require(
                 !self.closed.load(Ordering::Acquire)
                     && self.replication_mounted()
-                    && access.current()
+                    && access.permits(lease.channel.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision
                     && self.setting(BINDING)?.as_ref() == Some(&binding)
                     && self
                         .current_lease(&binding)
@@ -990,7 +1047,8 @@ impl Host {
         access: &SyncAccess,
     ) -> Result<Option<ReplicaLease>> {
         let binding = &prior.binding;
-        let Some(channel) = self.renewal_channel(&selected["active"], binding, &prior.channel)?
+        let Some(channel) =
+            self.renewal_channel(ctx, &selected["active"], binding, &prior.channel)?
         else {
             return Ok(None);
         };
@@ -999,18 +1057,20 @@ impl Host {
         let mut client = prior.client();
         client.channel = Some(channel.clone());
         let epoch = string(binding, "epoch");
-        let probe = self.root.signed_probe(
+        let probe = self.root.signed_channel_probe(
             &client.server_key,
             Some(epoch),
             string(&credential, "token"),
             Some(json!({"platform":1,"content":1})),
+            Some(&channel),
         )?;
         let started = Instant::now();
-        let response = client.handshake(&self.root, &probe, false);
+
         let current = || -> Result<()> {
             require(
                 !self.closed.load(Ordering::Acquire)
-                    && access.current()
+                    && prior.revision == self.hub_revision.load(Ordering::Acquire)
+                    && access.permits(channel.fence)
                     && self.session_revision()? == revision
                     && self.setting(BINDING)?.as_ref() == Some(binding)
                     && self
@@ -1025,6 +1085,7 @@ impl Host {
                 CONFLICT,
             )
         };
+        let response = client.handshake(&self.root, &probe, false, current);
         current()?;
         let welcome = response?;
         require(
@@ -1035,15 +1096,26 @@ impl Host {
                 && !sync::renewal_due(&welcome, timestamp_ms())?,
             CONFLICT,
         )?;
-        self.root.accept_seal(
+        self.root.accept_seal_checked(
             epoch,
             &client.server_key,
             &welcome["maintenance"],
             &probe["position"],
             false,
+            &|| {
+                require(
+                    !ctx.cancelled()
+                        && !self.closed.load(Ordering::Acquire)
+                        && access.permits(channel.fence)
+                        && channel.deadline > Instant::now()
+                        && prior.revision == self.hub_revision.load(Ordering::Acquire),
+                    CONFLICT,
+                )
+            },
         )?;
         current()?;
         let next = ReplicaLease {
+            revision: prior.revision,
             channel,
             binding: binding.clone(),
             welcome,
@@ -1052,7 +1124,7 @@ impl Host {
         let mut active = self.channel.lock().unwrap();
         let mut slot = self.replica_lease.lock().unwrap();
         require(
-            access.current()
+            access.permits(next.channel.fence)
                 && active
                     .as_ref()
                     .is_some_and(|value| Arc::ptr_eq(value, &prior.channel))
@@ -1102,6 +1174,7 @@ impl Host {
             let welcome = self.probe(ctx, &binding, false)?;
             if !pull_only && let Some(channel) = self.channel.lock().unwrap().clone() {
                 *self.replica_lease.lock().unwrap() = Some(ReplicaLease {
+                    revision: self.hub_revision.load(Ordering::Acquire),
                     channel,
                     binding: binding.clone(),
                     welcome: welcome.clone(),
@@ -1129,8 +1202,11 @@ impl Host {
                 .remove("publishBaseline");
             self.save(BINDING, Some(&previous), &binding)?;
         }
+        let revision = self.hub_revision.load(Ordering::Acquire);
+        require(self.setting(BINDING)?.as_ref() == Some(&binding), CONFLICT)?;
+        let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
         let client = HubClient {
-            channel: self.channel.lock().unwrap().clone(),
+            channel: Some(channel.clone()),
             address: string(&binding, "address").into(),
             remote_address: string(&binding, "remoteAddress").into(),
             server_key: string(&binding, "serverKey").into(),
@@ -1142,11 +1218,16 @@ impl Host {
             pull_only,
             (!pull_only && self.streaming.load(Ordering::Acquire)).then_some(&self.window_queue),
             || {
-                !self.closed.load(Ordering::Acquire)
-                    && account.current()
-                    && self
-                        .setting(BINDING)
-                        .is_ok_and(|s| s.as_ref() == Some(&binding))
+                ctx.check_current().is_ok()
+                    && !self.closed.load(Ordering::Acquire)
+                    && account.permits(channel.fence)
+                    && self.hub_revision.load(Ordering::Acquire) == revision
+                    && channel.deadline > Instant::now()
+                    && self.channel.try_lock().is_ok_and(|active| {
+                        active
+                            .as_ref()
+                            .is_some_and(|item| Arc::ptr_eq(item, &channel))
+                    })
             },
         )
     }
@@ -1242,10 +1323,12 @@ impl Host {
         }
         if !want {
             self.mounted.store(false, Ordering::Release);
+            self.sync_contact.store(false, Ordering::Release);
             self.streaming.store(false, Ordering::Release);
             let worker = slot.take();
             drop(slot);
             self.listener_changed();
+            self.signal_sync_revision();
             if let Some(worker) = worker {
                 worker.thread().unpark();
                 if worker.thread().id() != std::thread::current().id() {
@@ -1390,6 +1473,9 @@ impl Host {
                             delay = delay.min(until.max(Duration::from_millis(50)));
                         }
                         if let Some(result)=attempt {
+                            if result != Err(Error("local_history_pending")) && host.replication_mounted() {
+                                host.observe_sync_contact(result.is_ok());
+                            }
                 accounts::hub_timing("round",result.err().map_or("ok",|error|error.0),tick,remaining);
                 accounts::hub_timing("round","backoff",tick,delay);
             }
@@ -1409,11 +1495,19 @@ impl Host {
         self.mounted.store(true, Ordering::Release);
         drop(slot);
         self.listener_changed();
+        self.signal_sync_revision();
         Ok(())
     }
 }
+fn reply_needs_confirmation(endpoint: &str, status: u16, elapsed: Duration) -> bool {
+    matches!(status, 200 | 204 | 410)
+        && !matches!(endpoint, "push" | "push-window" | "events")
+        && elapsed >= Duration::from_millis(100)
+}
 impl Host {
     pub fn sealed_request(&self, packet: &[u8], ms: i64) -> Result<sync::Response> {
+        let revision = self.hub_revision.load(Ordering::Acquire);
+        let binding = self.setting(BINDING)?.ok_or(DENIED)?;
         let hub = self.authority()?.ok_or(DENIED)?;
         let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
         let plain = channel
@@ -1460,6 +1554,15 @@ impl Host {
         };
         let device = string(&writer, "deviceId");
         require(is_id(device), INVALID)?;
+        require(
+            writer["hubBinding"] == channel.binding()?,
+            Error("hub_lease_expired"),
+        )?;
+        let body = if matches!(endpoint, "push" | "push-window") {
+            channel.verify_release(&path, &bearer, string(&writer, "writerKey"), body)?
+        } else {
+            body
+        };
         let query = format!(
             "hub/devices?writer={device}&spaceId={}&generation={}&term={}&publish={}",
             self.space,
@@ -1467,6 +1570,9 @@ impl Host {
             channel.term,
             u8::from(publish)
         );
+        let ctx = Context::default();
+        let observed = self.confirm_hub_channel(&ctx, &channel, &binding);
+        let (admission, admitted) = self.writer_admission(&ctx, &query)?;
         let _gate = (upload && endpoint != "object-window").then(|| {
             let wait = Instant::now();
             let guard = self.publishing.lock().unwrap();
@@ -1478,20 +1584,30 @@ impl Host {
             );
             guard
         });
-        let (admission, admitted) = self.writer_admission(&Context::default(), &query)?;
         let reply = if admission["admitted"] == false {
             sync::Response::revoked()?
         } else {
+            observed?;
             require(admission["admitted"] == true, DENIED)?;
-            let confirm = self.writer_confirmation(query)?;
+            let approve = self.writer_confirmation(query)?;
+            let confirm = || {
+                self.confirm_hub_channel(&ctx, &channel, &binding)?;
+                approve()
+            };
             let access = self.sync_access().map_err(|_| DENIED)?;
             let current = || {
-                require(access.current(), DENIED)?;
+                require(
+                    !self.closed.load(Ordering::Acquire)
+                        && access.permits(channel.fence)
+                        && self.hub_revision.load(Ordering::Acquire) == revision,
+                    DENIED,
+                )?;
                 let active = self.channel.try_lock().map_err(|_| UNAVAILABLE)?;
                 require(
                     active.as_ref().is_some_and(|active| {
                         active.generation == channel.generation
                             && active.term == channel.term
+                            && active.fence == channel.fence
                             && active.deadline > std::time::Instant::now()
                     }),
                     DENIED,
@@ -1512,9 +1628,10 @@ impl Host {
             };
             let at = ms.max(reeflat_contract::now_ms() as i64);
             let response = hub.serve_checked(method, &path, &auth, body, Some(approval), at);
-            if upload {
-                current()?;
+            if reply_needs_confirmation(endpoint, response.status, admitted.elapsed()) {
+                confirm()?;
             }
+            current()?;
             response
         };
         self.seal_reply(&channel, packet, reply)
@@ -1536,6 +1653,7 @@ impl Host {
             active.as_ref().is_some_and(|c| {
                 c.generation == channel.generation
                     && c.term == channel.term
+                    && c.fence == channel.fence
                     && c.deadline > Instant::now()
             }),
             DENIED,

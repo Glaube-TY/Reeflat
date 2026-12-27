@@ -2,7 +2,7 @@ use super::*;
 use engine::HistoryRecord;
 use serde::de::DeserializeOwned;
 
-const PARTS_PER_PAGE: usize = 4096;
+pub(super) const PARTS_PER_PAGE: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,7 +11,7 @@ pub(super) struct Snapshot {
     epoch: String,
     slot: String,
     pub(super) through: Sequence,
-    last: Option<Object>,
+    pub(super) last: Option<Object>,
 }
 
 impl Snapshot {
@@ -22,17 +22,17 @@ impl Snapshot {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HistoryPage {
-    previous: Option<Object>,
-    records: Vec<HistoryRecord>,
-    files: Option<Object>,
+pub(super) struct HistoryPage {
+    pub(super) previous: Option<Object>,
+    pub(super) records: Vec<HistoryRecord>,
+    pub(super) files: Option<Object>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IndexPage {
-    previous: Option<Object>,
-    parts: Vec<Object>,
+pub(super) struct IndexPage {
+    pub(super) previous: Option<Object>,
+    pub(super) parts: Vec<Object>,
 }
 
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl Spool {
     }
 }
 
-fn attachments(records: &[HistoryRecord]) -> Result<BTreeMap<&str, &Blob>> {
+pub(super) fn attachments(records: &[HistoryRecord]) -> Result<BTreeMap<&str, &Blob>> {
     let mut files = BTreeMap::new();
     for blob in records.iter().flat_map(HistoryRecord::blobs) {
         require(
@@ -85,13 +85,30 @@ impl Bucket<'_> {
         Ok(object)
     }
 
-    fn archive_files(&self, root: &Root, records: &[HistoryRecord]) -> Result<Option<Object>> {
+    fn store_part_index(&self, page: &IndexPage, batch: Option<&str>) -> Result<Object> {
+        match batch {
+            Some(owner) => self.keys.upload_as(
+                self.endpoint,
+                &encode(page)?,
+                None,
+                collection::part_key(owner)?,
+            ),
+            None => self.store_archive_page(page),
+        }
+    }
+
+    pub(super) fn store_parts<'a>(
+        &self,
+        root: &Root,
+        files: impl IntoIterator<Item = &'a Blob>,
+        batch: Option<&str>,
+    ) -> Result<Option<Object>> {
         let mut index = IndexPage {
             previous: None,
             parts: vec![],
         };
         let mut buffer = Vec::new();
-        for blob in attachments(records)?.into_values() {
+        for blob in files {
             let mut source = root.sync_object(blob)?;
             let total = blob.bytes.0 as u64;
             let mut offset = 0;
@@ -100,14 +117,24 @@ impl Bucket<'_> {
                 let size = (total - offset).min(OBJECT as u64) as usize;
                 buffer.resize(size, 0);
                 source.read_exact(&mut buffer)?;
-                let object = self.keys.upload(self.endpoint, &buffer, Some(offset))?;
-                let returned = self.keys.download(self.endpoint, &object, Some(offset))?;
-                require(returned == buffer, INTEGRITY)?;
-                hash.update(&returned);
+                let object = if let Some(owner) = batch {
+                    self.keys.upload_as(
+                        self.endpoint,
+                        &buffer,
+                        Some(offset),
+                        collection::part_key(owner)?,
+                    )?
+                } else {
+                    let object = self.keys.upload(self.endpoint, &buffer, Some(offset))?;
+                    let returned = self.keys.download(self.endpoint, &object, Some(offset))?;
+                    require(returned == buffer, INTEGRITY)?;
+                    object
+                };
+                hash.update(&buffer);
                 offset += size as u64;
                 index.parts.push(object);
                 if index.parts.len() == PARTS_PER_PAGE {
-                    index.previous = Some(self.store_archive_page(&index)?);
+                    index.previous = Some(self.store_part_index(&index, batch)?);
                     index.parts.clear();
                 }
             }
@@ -117,7 +144,7 @@ impl Bucket<'_> {
             )?;
         }
         if !index.parts.is_empty() {
-            index.previous = Some(self.store_archive_page(&index)?);
+            index.previous = Some(self.store_part_index(&index, batch)?);
         }
         Ok(index.previous)
     }
@@ -136,7 +163,7 @@ impl Bucket<'_> {
         let mut last = None;
         while after < through {
             let records = root.bucket_history(epoch, after, through)?;
-            let files = self.archive_files(root, &records)?;
+            let files = self.store_parts(root, attachments(&records)?.into_values(), None)?;
             after = records.last().ok_or(MISSING)?.sequence();
             last = Some(self.store_archive_page(&HistoryPage {
                 previous: last,
@@ -157,33 +184,37 @@ impl Bucket<'_> {
         })
     }
 
-    fn receive_archive_files(
+    pub(super) fn receive_parts<'a>(
         &self,
         root: &Root,
         stage: &Staging,
-        page: &HistoryPage,
+        files: impl Iterator<Item = &'a Blob> + Clone,
+        mut next: Option<Object>,
+        batch: Option<&str>,
     ) -> Result<()> {
-        let files = attachments(&page.records)?;
-        let mut remaining = files.values().try_fold(0u64, |count, blob| {
+        let mut remaining = files.clone().try_fold(0u64, |count, blob| {
             count
                 .checked_add((blob.bytes.0 as u64).div_ceil(OBJECT as u64))
                 .ok_or(LIMIT)
         })?;
         let mut index = Spool::default();
-        let mut next = page.files.clone();
         while let Some(object) = next {
+            collection::member(&object, batch)?;
             require(remaining != 0, INTEGRITY)?;
             let bytes = self.keys.download(self.endpoint, &object, None)?;
             let group: IndexPage = serde_json::from_slice(&bytes)?;
             let expected = (remaining - 1) % PARTS_PER_PAGE as u64 + 1;
             require(group.parts.len() as u64 == expected, INTEGRITY)?;
             remaining -= expected;
+            for part in &group.parts {
+                collection::member(part, batch)?;
+            }
             index.push(stage, &self.keys, group.parts)?;
             next = group.previous;
         }
         require(remaining == 0, MISSING)?;
         let mut parts = Vec::new().into_iter();
-        for blob in files.into_values() {
+        for blob in files {
             let total = blob.bytes.0 as u64;
             let scope = digest(self.keys.scope("transfer", &blob.sha256, total)?);
             let mut position = root.receive_part(&scope, blob, None)?;
@@ -226,7 +257,12 @@ impl Bucket<'_> {
         )
     }
 
-    pub(super) fn restore_snapshot(&self, root: &Root, snapshot: &Snapshot) -> Result<()> {
+    pub(super) fn restore_snapshot(
+        &self,
+        root: &Root,
+        snapshot: &Snapshot,
+        permit: &mut authority::Reader<'_>,
+    ) -> Result<()> {
         let origin = root.generation();
         let epoch = self.keys.epoch();
         let through = snapshot.through.0;
@@ -253,6 +289,7 @@ impl Bucket<'_> {
         let mut next = snapshot.last.clone();
         let mut before = through;
         while let Some(object) = next {
+            collection::member(&object, None)?;
             let bytes = self.keys.download(self.endpoint, &object, None)?;
             let page: HistoryPage = serde_json::from_slice(&bytes)?;
             require((1..=16).contains(&page.records.len()), LIMIT)?;
@@ -261,7 +298,13 @@ impl Bucket<'_> {
                 before -= 1;
             }
             require(page.previous.is_none() == (before == 0), MISSING)?;
-            self.receive_archive_files(root, &stage, &page)?;
+            self.receive_parts(
+                root,
+                &stage,
+                attachments(&page.records)?.values().copied(),
+                page.files,
+                None,
+            )?;
             pages.push(&stage, &self.keys, page.records)?;
             next = page.previous;
         }
@@ -269,7 +312,9 @@ impl Bucket<'_> {
         while !pages.head.is_empty() {
             let records: Vec<HistoryRecord> = pages.pop(&stage, &self.keys)?;
             let cursor = root.drain_history(epoch)?;
+            permit.renew(root)?;
             let mut stores = root.inner.lock().unwrap();
+            permit.check(&stores)?;
             self.archive_binding(&stores, &origin)?;
             Root::history_drained(&stores, cursor)?;
             let path = stores.path.clone();
@@ -284,6 +329,7 @@ impl Bucket<'_> {
                     &record,
                 )?);
             }
+            permit.valid()?;
             tx.commit()?;
             stores.changed();
             drop(stores);

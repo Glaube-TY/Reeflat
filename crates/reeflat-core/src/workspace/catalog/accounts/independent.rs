@@ -79,8 +79,9 @@ fn copy_state(
     source: &Connection,
     destination: &mut Connection,
     original: &Generation,
-    device: &str,
+    target: &Generation,
 ) -> Result<()> {
+    let device = &target.device_id;
     let transaction = destination.transaction()?;
     transaction.execute_batch("PRAGMA defer_foreign_keys=ON;DELETE FROM sparse_clock;DELETE FROM plugin_metadata;DELETE FROM domain_query_states")?;
     copy_tables(
@@ -91,8 +92,15 @@ fn copy_state(
          sparse_objects sparse_attachments sparse_assets sparse_journal
          entity_ownerships workspaces workspace_panels file_objects platform_user_preferences
          managed_files managed_object_retirements managed_file_versions managed_file_branches
-         domain_query_states file_payloads workspace_moves panel_removals record_collections
+         domain_query_states file_payloads panel_removals record_collections
          plugin_unique_keys plugin_record_references sync_entity_clock",
+    )?;
+    copy_rows(
+        source,
+        &transaction,
+        "workspace_moves",
+        "SELECT op_id,workspace_id,position,logical_seq,writer_gen,left_id,right_id,CASE WHEN list_generation=? THEN ? ELSE list_generation END FROM workspace_moves",
+        params![original.space_id, target.space_id],
     )?;
     transaction.execute_batch("DELETE FROM file_catalog_revisions")?;
     copy_tables(source, &transaction, "file_catalog_revisions")?;
@@ -103,6 +111,7 @@ fn copy_state(
         "SELECT * FROM plugin_metadata WHERE plugin_key<>'platform' OR setting_key NOT GLOB 'bucket-mark:*'",
         [],
     )?;
+    transaction.execute("UPDATE plugin_metadata SET value=json_set(value,'$.parent',?1) WHERE plugin_key='platform' AND setting_key GLOB 'workspace-order:*' AND json_extract(value,'$.parent')=?2",params![target.space_id,original.space_id])?;
     copy_rows(
         source,
         &transaction,
@@ -166,7 +175,7 @@ fn copy_local(
     copy_tables(
         runtime,
         &drafts,
-        "editor_recovery_drafts plugin_dialog_drafts plugin_file_projections",
+        "editor_recovery_drafts plugin_dialog_drafts plugin_file_projections sparse_uploads",
     )?;
     for table in ["plugin_dialog_drafts", "plugin_file_projections"] {
         drafts.execute(
@@ -274,7 +283,7 @@ impl Host {
         drop(source);
 
         require(
-            !runtime.prepare("SELECT 1 FROM sparse_import UNION ALL SELECT 1 FROM sparse_uploads UNION ALL SELECT 1 FROM plugin_file_uploads UNION ALL SELECT 1 FROM plugin_file_projections WHERE phase<>'ready' UNION ALL SELECT 1 FROM plugin_file_write_intents UNION ALL SELECT 1 FROM plugin_data_write_intents WHERE outcome='unknown' LIMIT 1")?.exists([])?,
+            !runtime.prepare("SELECT 1 FROM sparse_import UNION ALL SELECT 1 FROM sparse_uploads WHERE received<bytes UNION ALL SELECT 1 FROM plugin_file_uploads UNION ALL SELECT 1 FROM plugin_file_projections WHERE phase<>'ready' UNION ALL SELECT 1 FROM plugin_file_write_intents UNION ALL SELECT 1 FROM plugin_data_write_intents WHERE outcome='unknown' LIMIT 1")?.exists([])?,
             Error("local_history_pending"),
         )?;
         let parent = path.parent().ok_or(UNSAFE)?;
@@ -308,7 +317,7 @@ impl Host {
         require(!present(&target)?, CONFLICT)?;
         {
             let mut stores = replica.inner.lock().unwrap();
-            copy_state(&state, &mut stores.db[1], &original, &generation.device_id)?;
+            copy_state(&state, &mut stores.db[1], &original, &generation)?;
             copy_local(&core, &runtime, &original, &mut stores)?;
             stores.refresh_publication()?;
             require(!stores.publication_configured, BAD)?;

@@ -78,11 +78,24 @@ pub fn sync_account_required(operation: &str) -> bool {
 pub struct SyncAccess {
     pub account_id: String,
     valid: Arc<AtomicBool>,
+    mode_term: Arc<AtomicU64>,
+    member_gen: Arc<AtomicU64>,
     expires: Option<i64>,
 }
 impl SyncAccess {
     pub fn current(&self) -> bool {
         self.valid.load(Ordering::Acquire) && self.expires.is_none_or(|at| now() < at)
+    }
+    fn observe(&self, fence: sync::HubFence) -> Result<()> {
+        self.member_gen
+            .fetch_max(fence.member_gen, Ordering::AcqRel);
+        self.mode_term.fetch_max(fence.mode_term, Ordering::AcqRel);
+        require(self.permits(fence), Error("hub_lease_expired"))
+    }
+    pub(super) fn permits(&self, fence: sync::HubFence) -> bool {
+        self.current()
+            && self.mode_term.load(Ordering::Acquire) == fence.mode_term
+            && self.member_gen.load(Ordering::Acquire) == fence.member_gen
     }
 }
 struct Browser {
@@ -198,6 +211,13 @@ impl Accounts {
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+    pub(super) fn permits_sync_display(&self, account: &str) -> bool {
+        self.access
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|access| access.current() && access.account_id == account)
+    }
     pub(super) fn invalidate(&self) {
         self.update(&Value::Null)
     }
@@ -220,6 +240,8 @@ impl Accounts {
             *access = Some(SyncAccess {
                 account_id: id.into(),
                 valid: Arc::new(AtomicBool::new(allowed)),
+                mode_term: Arc::default(),
+                member_gen: Arc::default(),
                 expires,
             })
         }

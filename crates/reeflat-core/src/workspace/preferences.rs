@@ -516,19 +516,18 @@ impl Root {
         let conflicts=tx.prepare("SELECT type,entity_id FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','workspace-panel','user-preferences') AND length(conflicts)>4")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let mut workspaces = database::rows(
             &tx,
-            "SELECT workspace_id AS id,name FROM workspaces WHERE deleted_at IS NULL ORDER BY position,workspace_id LIMIT 129",
+            "SELECT workspace_id AS id,name FROM workspaces WHERE deleted_at IS NULL ORDER BY position,workspace_id",
         )?;
         let mut panels = database::rows(
             &tx,
             "SELECT p.workspace_id AS workspaceId,p.panel_id AS panelId,p.module_key AS moduleKey,p.view_key AS viewKey FROM workspace_panels p JOIN workspaces w ON w.workspace_id=p.workspace_id WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL ORDER BY p.created_at,p.panel_id LIMIT 2049",
         )?;
-        require(
-            workspaces.len() <= 128 && panels.len() <= 2048,
-            Error("body_too_large"),
-        )?;
+        require(panels.len() <= 2048, Error("body_too_large"))?;
+        let order = position::slots(&tx)?;
         for w in &mut workspaces {
-            if let Some(rank)=tx.query_row("SELECT (SELECT count(*) FROM workspaces w WHERE w.deleted_at IS NULL AND w.workspace_id<>m.workspace_id AND w.position<m.position) FROM workspace_moves m WHERE workspace_id=? ORDER BY logical_seq DESC,writer_gen DESC,op_id DESC LIMIT 1 OFFSET 1",[w["id"].as_str().ok_or(BAD)?],|row|row.get::<_,usize>(0)).optional()?{
-                w["previousIndex"]=json!(rank);
+            if let Some(rank) = position::previous_index(&tx, &order, w["id"].as_str().ok_or(BAD)?)?
+            {
+                w["previousIndex"] = json!(rank);
             }
             if conflicts.contains(&("workspace".into(), w["id"].as_str().ok_or(BAD)?.into())) {
                 w["conflicted"] = json!(true)
@@ -546,7 +545,7 @@ impl Root {
             &tx,
             "SELECT p.workspace_id AS workspaceId,w.name AS parentName,p.panel_id AS panelId,p.module_key AS moduleKey,p.view_key AS viewKey FROM workspace_panels p JOIN workspaces w USING(workspace_id) WHERE p.deleted_at IS NULL AND w.deleted_at IS NOT NULL ORDER BY p.panel_id",
         )?;
-        let mut result = json!({"listGeneration":stores.g.space_id,"displaced":displaced,"preferences":preferences,"state":workbench_state(&stores.g,&tx)?,"workspaces":workspaces,"panels":panels});
+        let mut result = json!({"listGeneration":position::generation(&tx, &stores.g.space_id)?,"displaced":displaced,"preferences":preferences,"state":workbench_state(&stores.g,&tx)?,"workspaces":workspaces,"panels":panels});
         if !conflicts.is_empty() {
             result["conflictCount"] = json!(conflicts.len())
         }

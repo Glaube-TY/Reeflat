@@ -1,4 +1,5 @@
 import {translate} from "./language";
+import {acceptSyncNotice,type SyncNotice} from "./workbench";
 import type {NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
 import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChanges,type DomainChange,type Controls} from "./view-host";
@@ -42,7 +43,7 @@ function StartupScreen() {
   }
   let checkedAt=0;
   const monitor=controlMonitor();
-  type Events={controlVersion?:string;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
+  type Events={controlVersion?:string;syncRevision?:string;syncNotice?:SyncNotice;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
   async function updates(){
     if(checking||!context||!active)return;
     checking=true;
@@ -56,6 +57,7 @@ function StartupScreen() {
         subscription=result.subscriptionId;
         if(active&&controls&&result.controls&&result.accessGeneration!==undefined)
           inspect=controls.accept(result.controlVersion??"",result.controls,result.accessGeneration);
+        if(active&&result.syncRevision&&result.syncNotice)acceptSyncNotice(context,result.syncRevision,result.syncNotice);
         afterSequence=result.sequence;
         if(result.kind==="idle"){if(inspect&&controls&&result.controls)continue;break;}
         if(result.kind==="snapshot"){reconcile=true;resubscribed=checkedAt!==0;continue;}

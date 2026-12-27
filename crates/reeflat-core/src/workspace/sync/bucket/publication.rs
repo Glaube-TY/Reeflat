@@ -108,7 +108,10 @@ impl Root {
                 now()
             ],
         )?;
-        stores.refresh_publication()
+        stores.refresh_publication()?;
+        drop(stores);
+        self.sync_settings_changed();
+        Ok(())
     }
     pub(super) fn pause_bucket(
         &self,
@@ -136,6 +139,8 @@ impl Root {
                 format!("device:{}", stores.g.device_id)
             ],
         )?;
+        drop(stores);
+        self.sync_settings_changed();
         Ok(())
     }
     pub(super) fn bucket_mark(&self, keys: &Keyring) -> Result<Mark> {
@@ -197,11 +202,14 @@ impl Root {
         mark: &Mark,
         batches: &[Batch],
         public: &[u8],
+        permit: &mut authority::Reader<'_>,
     ) -> Result<()> {
         let epoch = keys.epoch();
         let cursor = self.drain_history(epoch)?;
+        permit.renew(self)?;
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
+        permit.check(&stores)?;
         Self::history_drained(&stores, cursor)?;
         let binding = stores.publication_binding()?.ok_or(STALE)?;
         require(
@@ -230,6 +238,7 @@ impl Root {
             "INSERT OR REPLACE INTO plugin_metadata VALUES('platform',?,?)",
             params![mark_key(epoch), serde_json::to_string(mark)?],
         )?;
+        permit.valid()?;
         db.commit()?;
         stores.changed();
         drop(stores);
@@ -263,6 +272,15 @@ impl<'a> Bucket<'a> {
         account: &Account<'_>,
         live: &Barrier,
     ) -> Result<(Mark, storage::Response)> {
+        self.pull_as(root, root, account, live)
+    }
+    pub(super) fn pull_as(
+        &self,
+        root: &Root,
+        principal: &Root,
+        account: &Account<'_>,
+        live: &Barrier,
+    ) -> Result<(Mark, storage::Response)> {
         let mut mark = root.bucket_mark(&self.keys)?;
         let current = self.endpoint.head()?.ok_or(STALE)?;
         require(
@@ -272,6 +290,9 @@ impl<'a> Bucket<'a> {
         if digest(&current.body) == mark.hash {
             return Ok((mark, current));
         }
+        self.keys.matches(&account.account, live)?;
+        root.check_bucket(&self.keys, account)?;
+        let mut permit = authority::Reader::admit(root, principal, account, live)?;
         let mut head = Head::parse(&current.body)?;
         if head.header != self.keys.header {
             head.check_rotation(&self.keys, account, live, &mark)?;
@@ -356,6 +377,17 @@ impl<'a> Bucket<'a> {
                 STALE,
             )?;
             require(mark.handover.is_none(), STALE)?;
+            require(!mark.fenced || front.recycle_generation.is_some(), STALE)?;
+            let owner = front.recycle_generation.map(|_| front.page.key.as_str());
+            if page.index.is_some() {
+                require(
+                    owner.is_some()
+                        && page.files.is_empty()
+                        && page.handover.is_none()
+                        && page.snapshot.is_none(),
+                    INTEGRITY,
+                )?;
+            }
             if let Some(cut) = &page.handover {
                 require(
                     index == 0
@@ -384,7 +416,7 @@ impl<'a> Bucket<'a> {
                     endpoint: self.endpoint,
                     paused: None,
                 }
-                .restore_snapshot(root, snapshot)?;
+                .restore_snapshot(root, snapshot, &mut permit)?;
             }
             require(page.batches.len() <= 16, LIMIT)?;
             for batch in &page.batches {
@@ -402,7 +434,25 @@ impl<'a> Bucket<'a> {
                 }
             }
             let mut expected = blobs(&page.batches)?;
+            if page.index.is_some() {
+                Bucket {
+                    keys: reader.ancestor(&head.header)?,
+                    endpoint: self.endpoint,
+                    paused: None,
+                }
+                .receive_parts(
+                    root,
+                    &spool,
+                    expected.values(),
+                    page.index.clone(),
+                    owner,
+                )?;
+                expected.clear();
+            }
             for map in &page.files {
+                for part in &map.parts {
+                    collection::member(part, owner)?;
+                }
                 require(
                     expected.remove(&map.blob().sha256).as_ref() == Some(map.blob()),
                     INTEGRITY,
@@ -410,10 +460,8 @@ impl<'a> Bucket<'a> {
                 reader.receive(self.endpoint, map, root)?;
             }
             require(expected.is_empty(), MISSING)?;
-            if !page.files.is_empty() || index == 0 {
-                require(account.mode()? == *live, STALE)?;
-            }
             let updated = Mark {
+                fenced: front.recycle_generation.is_some(),
                 handover: page.handover,
                 hash: verified.hash,
                 revision: front.revision,
@@ -423,7 +471,14 @@ impl<'a> Bucket<'a> {
                 incarnation: self.keys.incarnation().into(),
                 ready: front.ready,
             };
-            root.apply_bucket_page(&self.keys, &mark, &updated, &page.batches, &verified.public)?;
+            root.apply_bucket_page(
+                &self.keys,
+                &mark,
+                &updated,
+                &page.batches,
+                &verified.public,
+                &mut permit,
+            )?;
             mark = updated
         }
         Ok((mark, current))

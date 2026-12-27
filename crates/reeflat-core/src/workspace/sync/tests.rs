@@ -27,7 +27,7 @@ fn ticket(r: &Root, account: &str, at: i64) -> Result<String> {
 }
 #[test]
 fn oracle() -> Result<()> {
-    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
+    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
     for v in [
         json!("01"),
         json!("-1"),
@@ -360,6 +360,7 @@ fn sealed_admission_rejects_write_query_and_unsigned_revocation() -> Result<()> 
         ("pull", "limit=2")
     );
     let channel = Channel {
+        fence: HubFence::default(),
         generation: id()?,
         term: 1,
         deadline: std::time::Instant::now() + Duration::from_secs(30),
@@ -383,6 +384,54 @@ fn sealed_admission_rejects_write_query_and_unsigned_revocation() -> Result<()> 
     assert_eq!(
         channel.reply(&request, 200, &sealed),
         Err(Error("device_revoked"))
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_proofs_do_not_cross_members_or_mode_terms() -> Result<()> {
+    let author = SigningKey::from_bytes(&[2; 32]);
+    let mut channel = Channel {
+        generation: id()?,
+        term: 5,
+        fence: HubFence {
+            mode_term: 7,
+            member_gen: 3,
+        },
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
+        key: Arc::new(SyncKey::derive("proof-scope", None)?),
+    };
+    let target = "/api/sync/push-window";
+    let key = B64.encode(author.verifying_key().as_bytes());
+    let original = channel.binding()?;
+    let body = b"request";
+    let signature = author
+        .sign(&channel.release_message(target, "lease", body)?)
+        .to_bytes();
+    let packet = [signature.as_slice(), body].concat();
+    assert_eq!(
+        channel.verify_release(target, "lease", &key, &packet)?,
+        body
+    );
+    assert!(
+        channel
+            .verify_release(target, "other", &key, &packet)
+            .is_err()
+    );
+    channel.fence.member_gen += 1;
+    assert_ne!(channel.binding()?, original);
+    assert!(
+        channel
+            .verify_release(target, "lease", &key, &packet)
+            .is_err()
+    );
+    channel.fence.member_gen -= 1;
+    channel.fence.mode_term += 1;
+    assert_ne!(channel.binding()?, original);
+    assert!(
+        channel
+            .verify_release(target, "lease", &key, &packet)
+            .is_err()
     );
     Ok(())
 }
@@ -764,7 +813,7 @@ fn pinned_blob_resume_and_download() -> Result<()> {
             &ticket(peer, &account, now() * 1000)?,
             Some(json!({"platform":1,"content":1})),
         )?;
-        client.handshake(peer, &probe, false)
+        client.handshake(peer, &probe, false, || Ok(()))
     };
     let first = welcome(&sender)?;
     let bytes = b"\0\xffbinary";

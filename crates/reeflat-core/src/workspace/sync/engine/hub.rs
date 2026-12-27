@@ -235,6 +235,16 @@ impl SyncHub {
         transport_allowed: bool,
         ms: i64,
     ) -> Result<Value> {
+        self.handshake_checked(r, join, transport_allowed, ms, &|| Ok(()))
+    }
+    fn handshake_checked(
+        &self,
+        r: &Value,
+        join: bool,
+        transport_allowed: bool,
+        ms: i64,
+        current: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
         let message = signing_bytes(r, &self.server_key(), join)?;
         let device = text(r, "deviceId");
         let nonce = text(r, "nonce");
@@ -294,7 +304,7 @@ impl SyncHub {
                 AUTH,
             )?;
             return Ok(
-                json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT],"protocol":2,"spaceId":g.space_id,"epoch":self.epoch}),
+                json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":g.space_id,"epoch":self.epoch}),
             );
         }
         let after: Sequence = serde_json::from_value(r["afterSeq"].clone())?;
@@ -315,6 +325,7 @@ impl SyncHub {
         let s = self.root.inner.lock().unwrap();
         s.check()?;
         s.check_peer(&self.epoch, device)?;
+        current()?;
         require(
             s.sync_binding()?.is_null() || s.g.device_id != device,
             REVOKED,
@@ -337,11 +348,12 @@ impl SyncHub {
                 self.epoch
             )
         )?);
+        current()?;
         core.commit()?;
         let (latest, floor, _) = cursor(&s.db[1], space, &self.epoch)?;
-        let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"expires":expires}))?;
+        let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"writerKey":key,"hubBinding":r["hubBinding"],"expires":expires}))?;
         Ok(
-            json!({"inlineFile":1,"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":2,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"hubDevice":s.g.device_id,"hubSigningKey":STANDARD.encode(self.signing.verifying_key().as_bytes()),"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
+            json!({"inlineFile":1,"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":2,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"hubDevice":s.g.device_id,"hubSigningKey":STANDARD.encode(self.signing.verifying_key().as_bytes()),"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
         )
     }
     pub(crate) fn local_publication(&self, ms: i64) -> Result<(String, String)> {
@@ -731,7 +743,7 @@ impl SyncHub {
                 .prepare("SELECT 1 FROM hub_sync_log WHERE server_seq=? AND published=1")?
                 .exists([after.0 + 1])?;
         if archived && after.0 == 0 && generation::history_base(db, &self.epoch)? == 1 {
-            let baseline=self.token("baseline",&json!({"deviceId":grant["deviceId"],"epoch":self.epoch,"spaceId":s.g.space_id,"accountId":self.account,"sequence":Sequence(1),"after":"","expires":ms/1000+600}))?;
+            let baseline=self.token("baseline",&json!({"deviceId":grant["deviceId"],"epoch":self.epoch,"hubBinding":grant["hubBinding"],"spaceId":s.g.space_id,"accountId":self.account,"sequence":Sequence(1),"after":"","expires":ms/1000+600}))?;
             return Ok(
                 json!({"error":"baseline_required","epoch":self.epoch,"checkpointSeq":Sequence(1),"baselineToken":baseline,"expiresInSeconds":600}),
             );
@@ -1153,11 +1165,12 @@ impl SyncHub {
             .collect::<BTreeMap<_, _>>();
         if method == "POST" && matches!(endpoint, "handshake" | "space-join") {
             require(body.len() <= 16384, LIMIT)?;
-            return match self.handshake(
+            return match self.handshake_checked(
                 &parse(body)?,
                 endpoint == "space-join",
                 confirm.is_some(),
                 ms,
+                &|| (confirm.ok_or(AUTH)?.current)(),
             ) {
                 Err(RETIRED) if endpoint == "handshake" => {
                     let s = self.root.inner.lock().unwrap();
@@ -1199,6 +1212,7 @@ impl SyncHub {
                     require(
                         baseline["deviceId"] == grant["deviceId"]
                             && baseline["spaceId"] == grant["spaceId"]
+                            && baseline["hubBinding"] == grant["hubBinding"]
                             && baseline["epoch"] == self.epoch
                             && baseline["accountId"] == self.account
                             && baseline["expires"].as_i64().is_some_and(|n| n > ms / 1000),
@@ -1280,6 +1294,8 @@ impl SyncHub {
                     let latest = *hint;
                     drop(hint);
                     self.grant(token, ms.checked_add(wait as i64).ok_or(LIMIT)?)?;
+                    let confirmed = (confirm.remote)()?;
+                    require(confirmed.elapsed() < Duration::from_millis(100), PENDING)?;
                     (confirm.current)()?;
                     return answer(
                         200,
@@ -1437,10 +1453,23 @@ impl Root {
         entitlement: &str,
         domains: Option<Value>,
     ) -> Result<Value> {
+        self.signed_channel_probe(server, epoch, entitlement, domains, None)
+    }
+    pub(in crate::workspace) fn signed_channel_probe(
+        &self,
+        server: &str,
+        epoch: Option<&str>,
+        entitlement: &str,
+        domains: Option<Value>,
+        channel: Option<&Channel>,
+    ) -> Result<Value> {
         let public = self.prepare_sync_identity()?;
         let g = self.generation();
-        let mut r = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT],"protocol":2,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
+        let mut r = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
         let join = domains.is_none();
+        if let Some(channel) = channel {
+            r["hubBinding"] = json!(channel.binding()?);
+        }
         if let Some(domains) = domains {
             r["domains"] = domains;
             let epoch_name = epoch.unwrap_or_default();

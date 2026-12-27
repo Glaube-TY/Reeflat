@@ -75,6 +75,7 @@ impl Public<'_> {
                         id,
                         "platform.storage.choose"
                             | "platform.storage.revoke"
+                            | "platform.backup.maintenance"
                             | "platform.backup.snapshots"
                             | "platform.backup.recover"
                     )

@@ -197,6 +197,7 @@
   {"operationId":"api.invoke","domainOperationKey":"read"},
   {"operationId":"platform.plugins.api-access.operations","domainOperationKey":"read","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":[],"additionalProperties":false},"description":"List the available API access settings for a plugin or the platform."},
   {"operationId":"platform.plugins.resources.read","domainOperationKey":"read"},
+  {"operationId":"platform.backup.maintenance","domainOperationKey":"write"},
   {"operationId":"platform.backup.snapshots","domainOperationKey":"read"},
   {"operationId":"platform.backup.recover","domainOperationKey":"write"},
   {"operationId":"platform.backup.list","domainOperationKey":"read","inputSchema":{"type":"object","additionalProperties":false},"description":"List archives in this workspace's backup directory.","agent":{"safety":"read"}},

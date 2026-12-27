@@ -63,6 +63,34 @@ pub(super) fn create() -> Result<(tempfile::TempDir, Arc<Proof>, Root)> {
     )?;
     Ok((parent, secrets, root))
 }
+fn capacity_space(size: u64) -> Result<(tempfile::TempDir, Arc<Proof>, Root)> {
+    if size < 1 << 30 {
+        return create();
+    }
+    let folder = std::env::var_os("REEFLAT_LARGE_TEST_ROOT").ok_or(DENIED)?;
+    let parent = tempfile::tempdir_in(folder)?;
+    require(
+        snapshots::available(parent.path())?.1 >= size * 4 + (20 << 30),
+        Error("insufficient_storage"),
+    )?;
+    let secrets = Arc::new(Proof::default());
+    let root = Root::open(
+        &parent.path().join("active"),
+        Intent::Create,
+        secrets.clone(),
+    )?;
+    Ok((parent, secrets, root))
+}
+fn repeated_hash(mut size: u64) -> String {
+    let buffer = vec![65; 256 << 10];
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    while size > 0 {
+        let count = size.min(buffer.len() as u64) as usize;
+        hash.update(&buffer[..count]);
+        size -= count as u64;
+    }
+    attachments::hex_digest(hash)
+}
 #[test]
 fn database_schema_and_pragmas() -> Result<()> {
     let parent = tempfile::tempdir()?;

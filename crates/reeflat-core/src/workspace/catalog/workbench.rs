@@ -341,7 +341,7 @@ impl Host {
         let result = if op == "preferences" {
             set_preferences(&tx, input, &mut changed)
         } else {
-            Self::change_workspace(&tx, &stores.g, input, &mut changed, binding)
+            Self::change_workspace(&tx, &stores, input, &mut changed, binding)
         };
         match &result {
             Ok(value) => {
@@ -356,6 +356,9 @@ impl Host {
                     )?;
                 }
                 local_history::finish(&tx)?;
+                if changed.iter().any(|(kind, _)| *kind == "workspace") {
+                    position::project(&tx)?;
+                }
                 record(&tx, &receipt)?;
                 tx.commit()?;
             }
@@ -381,11 +384,12 @@ impl Host {
 
     fn change_workspace(
         db: &Connection,
-        g: &Generation,
+        stores: &Stores,
         input: &Value,
         changed: &mut Vec<(&'static str, String)>,
         binding: Option<Result<Arc<Binding>>>,
     ) -> Result<Value> {
+        let g = &stores.g;
         let action = string(input, "action");
         let workspace = string(input, "workspaceId");
         let panel = string(input, "panelId");
@@ -408,7 +412,7 @@ impl Host {
                     LARGE,
                 )?;
                 reserve(db, workspace, "workspace")?;
-                let position = position::place(db, g, input)?;
+                let position = position::place(db, stores, input)?;
                 db.execute(
                     "INSERT INTO workspaces VALUES(?,?,NULL,?,?,?,NULL)",
                     params![workspace, string(input, "name"), position, stamp, stamp],
@@ -435,7 +439,7 @@ impl Host {
                 db.execute("UPDATE workspaces SET deleted_at=max(updated_at,?),updated_at=max(updated_at,?) WHERE workspace_id=?",params![stamp,stamp,workspace])?;
             }
             "reorder" => {
-                let position = position::place(db, g, input)?;
+                let position = position::place(db, stores, input)?;
                 require(db.execute("UPDATE workspaces SET position=?,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NULL",params![position,stamp,workspace])?==1,CONFLICT)?;
                 changed.push(("workspace", workspace.into()));
             }

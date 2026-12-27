@@ -25,6 +25,7 @@ mod position;
 mod preferences;
 pub mod records;
 mod recovery;
+mod retention;
 mod service;
 mod snapshots;
 pub mod sync;
@@ -353,6 +354,9 @@ pub struct Root {
     writes: WriteTurns,
     listeners: Mutex<Vec<std::sync::Weak<catalog::Host>>>,
     history_consumer: Mutex<()>,
+    sparse_writer: Mutex<()>,
+    sparse_cache: Mutex<records::SparseCache>,
+    retention_start: Mutex<std::time::Instant>,
     inner: Arc<Mutex<Stores>>,
     pub gate: UpdateGate,
     stop: std::sync::mpsc::Sender<()>,
@@ -362,6 +366,8 @@ pub struct Root {
 struct Stores {
     attachments: attachments::Grants,
     publication_configured: bool,
+    maintenance_guard: Option<fn(&Self) -> Result<bool>>,
+    retention_reader: Option<retention::Reader>,
     db: [Connection; 4],
     path: PathBuf,
     g: Generation,
@@ -519,6 +525,7 @@ impl Root {
         };
         let folder = Pin::new(&g.directory(path))?;
         let device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
+        retention::recover(path, &g, secrets.as_ref())?;
         recovery::inspect(path, &g, true)?;
         pin.verify()?;
         folder.verify()?;
@@ -553,6 +560,8 @@ impl Root {
         let mut stores = Stores {
             attachments: Default::default(),
             publication_configured: true,
+            maintenance_guard: None,
+            retention_reader: None,
             db,
             path: path.into(),
             offline: present(&path.join(RECOVERY))?,
@@ -566,6 +575,7 @@ impl Root {
             rotation: Rotation::default(),
         };
         stores.check()?;
+        stores.settle_sparse_uploads()?;
         if pending {
             stores.changed()
         }

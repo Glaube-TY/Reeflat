@@ -13,6 +13,7 @@ impl Host {
         let access = self.sync_access().map_err(failure)?;
         let client = self.accounts.client.as_ref().ok_or(UNAVAILABLE)?;
         let vault = &client.vault;
+        let revision = self.hub_revision.load(Ordering::Acquire);
         require(
             access.account_id == account.account && vault.installation == account.installation,
             DENIED,
@@ -48,6 +49,7 @@ impl Host {
             Error("bucket_recovery_only"),
         )?;
         let mut generation;
+        let mut barrier = None;
         {
             let candidate = Root::open(
                 &stage.path,
@@ -62,14 +64,12 @@ impl Host {
                 let stores = candidate.inner.lock().unwrap();
                 store_identity(&stores.db[0], &generation, secrets.as_ref(), &signer)?;
             }
-            endpoint.pull_candidate(preview, account, &candidate)?;
+            let bucket = endpoint.prepare_candidate(preview, account, &candidate)?;
             require(
                 generation.device_id == device
                     && candidate.signing_identity()?.verifying_key() == signer.verifying_key(),
                 DENIED,
             )?;
-            let (_, accepted) = candidate.saved_bucket(account)?;
-            require(accepted.summary()["digest"] == expected, CONFLICT)?;
             let binding = {
                 let stores = candidate.inner.lock().unwrap();
                 stores.check()?;
@@ -108,7 +108,9 @@ impl Host {
         }
             }
             self.queue_join(ctx, &space, &device, &binding, || {
-                account.bind(&candidate)?;
+                barrier = Some(bucket.finish_candidate(account, &candidate, expected)?);
+                let (_, accepted) = candidate.saved_bucket(account)?;
+                require(accepted.summary()["digest"] == expected, CONFLICT)?;
                 let current = endpoint.preview(account, password)?;
                 require(
                     current.summary()["digest"] == expected && current.space == space,
@@ -124,6 +126,8 @@ impl Host {
         let sealed = read(&journal, 16384)?;
         generation.join_receipt = digest(&sealed);
         let prepared = PreparedJoin::inspect(&parent, &stage, &generation)?;
+        let barrier = barrier.ok_or(CONFLICT)?;
+        let authorized = account.confirm_candidate(&generation, &signer, &barrier)?;
         let _account = client.state.lock().unwrap();
         require(
             access.current() && vault.load(SESSION, "")?.revision == session.revision,
@@ -140,7 +144,13 @@ impl Host {
         )?;
         prepared.publish(&mut stores, || {
             ctx.check_current().map_err(|_| DENIED)?;
-            require(access.current(), CONFLICT)
+            require(
+                !self.closed.load(Ordering::Acquire)
+                    && self.hub_revision.load(Ordering::Acquire) == revision
+                    && access.current(),
+                CONFLICT,
+            )?;
+            authorized()
         })?;
         if self.options.backend == "windows" {
             WorkspaceIndex::open(&self.options.settings)?.remember(&parent, &stores.g.space_id)?;

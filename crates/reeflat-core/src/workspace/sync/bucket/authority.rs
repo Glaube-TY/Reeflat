@@ -3,7 +3,7 @@ use crate::account::KeyHistory;
 use std::time::Instant;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Barrier {
+pub(in crate::workspace) struct Barrier {
     pub term: u64,
     pub member_gen: u64,
     pub generation: String,
@@ -29,7 +29,74 @@ pub struct Account<'a> {
     pub(crate) issuer: String,
     pub(crate) keys: KeyHistory,
     pub(crate) request: Box<Request<'a>>,
+    pub(crate) permits: Box<dyn Fn(u64, u64) -> bool + Sync + 'a>,
 }
+pub(super) struct Reader<'a> {
+    account: &'a Account<'a>,
+    live: &'a Barrier,
+    generation: Generation,
+    principal: &'a Root,
+    identity: Generation,
+    binding: Value,
+    deadline: Instant,
+}
+impl<'a> Reader<'a> {
+    pub(super) fn admit(
+        root: &Root,
+        principal: &'a Root,
+        account: &'a Account<'a>,
+        live: &'a Barrier,
+    ) -> Result<Self> {
+        let mut reader = Self {
+            account,
+            principal,
+            identity: principal.generation(),
+            live,
+            generation: root.generation(),
+            binding: root.bucket_binding()?,
+            deadline: Instant::now(),
+        };
+        reader.renew(root)?;
+        Ok(reader)
+    }
+    pub(super) fn renew(&mut self, root: &Root) -> Result<()> {
+        require(
+            root.generation() == self.generation && self.account.mode()? == *self.live,
+            STALE,
+        )?;
+        require(
+            self.identity.space_id == self.generation.space_id
+                && self.principal.generation() == self.identity,
+            STALE,
+        )?;
+        let key = self.principal.signing_identity()?;
+        let (_, deadline) = self.account.proof(&self.identity, self.live, &key)?;
+        require(self.principal.generation() == self.identity, STALE)?;
+        self.deadline = deadline;
+        self.check(&root.inner.lock().unwrap())
+    }
+    pub(super) fn valid(&self) -> Result<()> {
+        require(
+            Instant::now() < self.deadline
+                && (self.account.permits)(self.live.term, self.live.member_gen),
+            STALE,
+        )
+    }
+    pub(super) fn check(&self, stores: &Stores) -> Result<()> {
+        let binding = stores.publication_binding()?.ok_or(STALE)?;
+        require(
+            stores.g == self.generation
+                && !stores.offline
+                && self.binding == binding
+                && binding["accountId"] == self.account.account
+                && binding["paused"] != true
+                && binding["revoked"] != true,
+            STALE,
+        )?;
+        self.valid()
+    }
+}
+
 fn millis() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,7 +178,7 @@ impl Account<'_> {
             Some(json!({"purpose":"bind","publicKey":public})),
         );
         if challenge == Err(Error("key_challenge_rejected")) {
-            self.proof(root, barrier, &key)?;
+            self.proof(&root.generation(), barrier, &key)?;
             return Ok(key);
         }
         let challenge = challenge?;
@@ -161,7 +228,7 @@ impl Account<'_> {
             STALE,
         )?;
         let key = self.identity(root, &barrier)?;
-        let (_, deadline) = self.proof(root, &barrier, &key)?;
+        let (_, deadline) = self.proof(&root.generation(), &barrier, &key)?;
         require(self.mode()? == barrier && Instant::now() < deadline, STALE)
     }
     pub(super) fn sign(
@@ -172,15 +239,37 @@ impl Account<'_> {
     ) -> Result<(Seal, Instant)> {
         require(self.mode()? == *barrier, STALE)?;
         let key = root.signing_identity()?;
-        let (proof, deadline) = self.proof(root, barrier, &key)?;
+        let (proof, deadline) = self.proof(&root.generation(), barrier, &key)?;
         let signature = B64.encode(
             key.sign(format!("Reeflat manifest v1\n{}\n{digest}", proof.payload).as_bytes())
                 .to_bytes(),
         );
         Ok((Seal { proof, signature }, deadline))
     }
-    fn proof(&self, root: &Root, barrier: &Barrier, key: &SigningKey) -> Result<(Proof, Instant)> {
-        let g = root.generation();
+    pub(in crate::workspace) fn confirm_candidate(
+        &self,
+        generation: &Generation,
+        key: &SigningKey,
+        barrier: &Barrier,
+    ) -> Result<impl Fn() -> Result<()>> {
+        require(self.mode()? == *barrier, STALE)?;
+        let (_, deadline) = self.proof(generation, barrier, key)?;
+        require(self.mode()? == *barrier, STALE)?;
+        let current = move || {
+            require(
+                Instant::now() < deadline && (self.permits)(barrier.term, barrier.member_gen),
+                STALE,
+            )
+        };
+        current()?;
+        Ok(current)
+    }
+    fn proof(
+        &self,
+        g: &Generation,
+        barrier: &Barrier,
+        key: &SigningKey,
+    ) -> Result<(Proof, Instant)> {
         let public = B64.encode(key.verifying_key().as_bytes());
         let body = json!({"deviceId":g.device_id,"dataSpaceId":g.space_id,"publicKey":public,"memberGen":barrier.member_gen.to_string(),"mode":"bucket","term":barrier.term.to_string()});
         let start = Instant::now();

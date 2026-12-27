@@ -20,6 +20,7 @@ fn opaque() -> Result<String> {
 }
 
 mod authority;
+mod collection;
 mod crossing;
 mod format;
 mod publication;
@@ -56,6 +57,10 @@ struct Tip {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Front {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recycle_generation: Option<u64>,
     mode: Barrier,
     revision: u64,
     previous: String,
@@ -69,6 +74,8 @@ struct Front {
 #[serde(deny_unknown_fields)]
 struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<Object>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handover: Option<Handover>,
@@ -78,6 +85,8 @@ struct Page {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Mark {
+    #[serde(default)]
+    fenced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handover: Option<Handover>,
     revision: u64,
@@ -126,6 +135,7 @@ impl Head {
         keys.matches(&account.account, live)?;
         let signed: Signed = serde_json::from_slice(&keys.read_control(&self.control)?)?;
         let front = signed.front;
+        front.validate_format()?;
         require(
             (front.mode == *live
                 || ancestor
@@ -196,6 +206,7 @@ impl Endpoint {
             &mode,
             (&Mark::default(), None),
             Page {
+                index: None,
                 snapshot: None,
                 handover: None,
                 previous: None,
@@ -237,14 +248,16 @@ impl Endpoint {
             },
             protector,
         )?;
-        let bucket = self.pull_candidate(preview, account, &root)?;
+        let expected = preview.hash.clone();
+        let bucket = self.prepare_candidate(preview, account, &root)?;
+        bucket.finish_candidate(account, &root, &expected)?;
         drop(root);
         require(!present(destination)?, CONFLICT)?;
         fs::rename(&candidate, destination)?;
         Pin::new(parent)?.sync()?;
         Ok(bucket)
     }
-    pub(in crate::workspace) fn pull_candidate<'a>(
+    pub(in crate::workspace) fn prepare_candidate<'a>(
         &'a self,
         preview: Preview,
         account: &Account<'_>,
@@ -257,16 +270,25 @@ impl Endpoint {
         };
         root.prepare_sync_identity()?;
         root.connect_bucket(&bucket, account)?;
-        let mode = account.mode()?;
-        let (mark, _) = bucket.pull(root, account, &mode)?;
-        require(
-            mark.handover.is_none() && mark.hash == preview.hash && mode == account.mode()?,
-            STALE,
-        )?;
         Ok(bucket)
     }
 }
 impl Bucket<'_> {
+    pub(in crate::workspace) fn finish_candidate(
+        &self,
+        account: &Account<'_>,
+        root: &Root,
+        expected: &str,
+    ) -> Result<Barrier> {
+        account.bind(root)?;
+        let mode = account.mode()?;
+        let (mark, _) = self.pull(root, account, &mode)?;
+        require(
+            mark.handover.is_none() && mark.hash == expected && mode == account.mode()?,
+            STALE,
+        )?;
+        Ok(mode)
+    }
     pub fn status(&self) -> Option<Error> {
         self.paused
     }
@@ -291,7 +313,6 @@ impl Bucket<'_> {
     }
     fn advance(&self, root: &Root, account: &Account<'_>) -> Result<bool> {
         root.check_bucket(&self.keys, account)?;
-        let mut sent = BTreeMap::new();
         for retry in 0..5 {
             let live = account.mode()?;
             self.keys.matches(&account.account, &live)?;
@@ -308,30 +329,7 @@ impl Bucket<'_> {
             {
                 return Ok(false);
             }
-            let batches = packets
-                .iter()
-                .map(|p| serde_json::from_slice::<Batch>(p))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut files = Vec::new();
-            for blob in blobs(&batches)?.values() {
-                if !sent.contains_key(&blob.sha256) {
-                    sent.insert(
-                        blob.sha256.clone(),
-                        self.keys
-                            .upload_file(self.endpoint, blob, root.sync_object(blob)?)?,
-                    );
-                }
-                let map = sent.get(&blob.sha256).ok_or(BAD)?;
-                require(map.blob() == blob, INTEGRITY)?;
-                files.push(map.clone());
-            }
-            let page = Page {
-                snapshot: None,
-                handover: None,
-                previous: Some(Head::parse(&current.body)?),
-                batches,
-                files,
-            };
+            let page = Page::pending(Head::parse(&current.body)?, &packets)?;
             if self.publish(
                 root,
                 account,
@@ -353,22 +351,27 @@ impl Bucket<'_> {
         account: &Account<'_>,
         mode: &Barrier,
         prior: (&Mark, Option<&str>),
-        page: Page,
+        mut page: Page,
         ready: bool,
     ) -> Result<bool> {
         let (mark, tag) = prior;
         require(mark.handover.is_none(), STALE)?;
         let writer = root.generation().device_id;
+        let revision = mark.revision.checked_add(1).ok_or(LIMIT)?;
+        let batch = collection::batch_key(revision)?;
+        page.prepare(self, root, &batch)?;
         let mut writers = mark.writers.clone();
         let bytes = encode(&page)?;
         let tip = next_tip(writers.get(&writer), &bytes)?;
         writers.insert(writer, tip);
         let front = Front {
+            list_format: Some(super::LIST_FORMAT.into()),
+            recycle_generation: Some(revision),
             mode: mode.clone(),
-            revision: mark.revision.checked_add(1).ok_or(LIMIT)?,
+            revision,
             previous: mark.hash.clone(),
             writers,
-            page: self.keys.upload(self.endpoint, &bytes, None)?,
+            page: self.keys.upload_as(self.endpoint, &bytes, None, batch)?,
             ready,
             updated: utc()?,
             request: id()?,
@@ -380,6 +383,7 @@ impl Bucket<'_> {
         let packet = encode(&next)?;
         require(packet.len() <= 65536, LIMIT)?;
         require(Instant::now() < deadline, Error("writer_proof_expired"))?;
+        require((account.permits)(mode.term, mode.member_gen), STALE)?;
         let result = self.endpoint.put(HEAD, tag.unwrap_or("*"), &packet);
         if result == Err(PRECONDITION) {
             return Ok(false);

@@ -234,20 +234,6 @@ impl Replica<'_> {
                 )?;
             }
         }
-        for manifest in events
-            .iter()
-            .flat_map(|e| &e.envelope.transaction.operations)
-            .filter_map(|op| op.manifest.as_ref())
-        {
-            require(
-                recovery::hash_file(
-                    &s.path
-                        .join("files/.platform/attachments")
-                        .join(&manifest.sha256),
-                )? == (manifest.bytes as u64, manifest.sha256.clone()),
-                BAD,
-            )?
-        }
         let (proof, _) = project(&db, &events)?;
 
         require(cp.proof == if events.is_empty() { "" } else { &proof }, REV)?;

@@ -34,6 +34,56 @@ impl SendTask {
     }
 }
 
+pub(super) fn read_retained(
+    base: &Path,
+    g: &Generation,
+    secrets: &dyn SecretProtector,
+) -> Result<(Connection, PathBuf)> {
+    let path = g.directory(base).join("sync.sqlite");
+    require(
+        !open_file(&path)?.metadata()?.permissions().readonly(),
+        INTEGRITY,
+    )?;
+    let db = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(CURSOR_SCHEMA)?;
+    require(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 1
+            && database::shape(&db)? == database::shape(&expected)?,
+        INTEGRITY,
+    )?;
+    {
+        let mut stmt = db.prepare("SELECT epoch,commit_seq,proof FROM consumers")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let epoch: String = r.get(0)?;
+            let scope = format!(
+                "local-commit-cursor:1:{}:{}:{}",
+                g.state_id, g.generation, epoch
+            );
+            require(
+                secrets.unprotect(&scope, &r.get::<_, Vec<u8>>(2)?)?
+                    == r.get::<_, i64>(1)?.to_le_bytes(),
+                INTEGRITY,
+            )?;
+        }
+        let mut stmt = db.prepare("SELECT body,body_sha256 FROM held_pages")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            require(
+                digest(r.get::<_, Vec<u8>>(0)?) == r.get::<_, String>(1)?,
+                INTEGRITY,
+            )?;
+        }
+    }
+    Ok((db, path))
+}
+
 struct Consumer {
     db: Connection,
     scope: String,
@@ -772,6 +822,39 @@ impl Root {
 }
 
 #[cfg(test)]
+#[test]
+fn retention_refuses_incomplete_or_unverified_reader_state() -> Result<()> {
+    let (parent, proof, root) = crate::workspace::tests::create()?;
+    let base = parent.path().join("active");
+    let g = root.generation();
+    let sidecar = g.directory(&base).join("sync.sqlite");
+    let folder = base.join("files/.platform/attachments");
+    fs::create_dir_all(&folder)?;
+    let object = folder.join(digest("on hold"));
+    write_new(&object, b"on hold")?;
+    assert_eq!(root.maintenance(false)["candidates"], 1);
+    root.inner.lock().unwrap().retention_reader = Some(read_retained);
+    assert_eq!(root.maintenance(true)["complete"], false);
+    assert!(!sidecar.exists());
+    let epoch = id()?;
+    let consumer = Consumer::open(&base, &g, &epoch, proof)?;
+    consumer.store_held(0, &[json!({"sha256":digest("on hold")})])?;
+    assert_eq!(root.maintenance(false)["candidates"], 0);
+    drop(consumer);
+    let original = sidecar.metadata()?.permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&sidecar, readonly)?;
+    assert_eq!(root.maintenance(true)["complete"], false);
+    fs::set_permissions(&sidecar, original)?;
+    fs::write(&sidecar, b"torn")?;
+    assert_eq!(root.maintenance(true)["complete"], false);
+    root.inner.lock().unwrap().retention_reader = None;
+    assert_eq!(root.maintenance(false)["complete"], true);
+    assert_eq!(fs::read(sidecar)?, b"torn");
+    assert!(object.exists());
+    Ok(())
+}
 #[test]
 fn history_survives_derived_full_readonly_and_reopen() -> Result<()> {
     struct LargeProof;

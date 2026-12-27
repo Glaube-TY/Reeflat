@@ -91,8 +91,7 @@ impl Session<'_> {
                 let pin = Pin::new(path.parent().ok_or(UNSAFE)?)?;
                 require(recovery::hash_file(&path)? == (size, hash), EXTERNAL)?;
                 self.check(true)?;
-                fs::remove_file(&path)?;
-                pin.sync()?
+                pin.verify()?
             }
             db.execute(
                 "DELETE FROM managed_object_retirements WHERE object_id=?",

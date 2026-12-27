@@ -32,6 +32,7 @@ fn remember(blob: &Blob, observed: FileProof) {
 }
 pub(super) fn authenticate(path: &Path, blob: &Blob) -> Result<File> {
     let mut source = open_file(path).map_err(|_| MISSING)?;
+    source.try_lock_shared().map_err(|_| IN_USE)?;
     let observed = proof(&source)?;
     require(
         blob.bytes.0 >= 0 && observed.size == blob.bytes.0 as u64,
@@ -55,33 +56,6 @@ pub(super) fn authenticate(path: &Path, blob: &Blob) -> Result<File> {
         remember(blob, observed);
     }
     Ok(source)
-}
-
-pub(in crate::workspace) fn referenced(base: &Path, hash: &str, relative: &str) -> Result<PathBuf> {
-    let parts = relative.split('/').collect::<Vec<_>>();
-    require(
-        match parts.as_slice() {
-            [".platform", "attachments", name] => *name == hash,
-            [owner, ".reeflat", "versions", object] => {
-                plugin_key(owner) && leaf(owner) && is_id(object)
-            }
-            _ => false,
-        },
-        UNSAFE,
-    )?;
-    Ok(base.join("files").join(relative))
-}
-
-pub(super) fn resolve(base: &Path, dest: PathBuf, hash: &str) -> Result<PathBuf> {
-    let reference = dest.with_extension("ref");
-    if !present(&dest)? && present(&reference)? {
-        let relative = String::from_utf8(read(&reference, 512)?).map_err(|_| UNSAFE)?;
-        let path = referenced(base, hash, &relative)?;
-        if present(&path)? {
-            return Ok(path);
-        }
-    }
-    Ok(dest)
 }
 
 pub(super) fn register(base: &Path, blob: &Blob, relative: &str) -> Result<()> {
@@ -143,17 +117,6 @@ pub(crate) fn relocate_object(from: &Path, to: &Path, blob: &Blob) -> Result<()>
     after.sync()?;
     before.sync()?;
     verify_object(to, blob)
-}
-
-pub(in crate::workspace) fn move_private(source: &Path, target: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    rename_noreplace(source, target)?;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        require(!present(target)?, CONFLICT)?;
-        fs::rename(source, target)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn part_size(total: u64, position: u64) -> Result<usize> {

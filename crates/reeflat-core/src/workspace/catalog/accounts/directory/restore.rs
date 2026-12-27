@@ -60,7 +60,7 @@ impl Host {
         if live["mode"] == "hub" {
             require(live["hub"]["epoch"] == binding["epoch"], CONFLICT)?;
             let signer = self.enroll_hub_writer(ctx, account, &live)?;
-            self.verify_restored_writer(ctx, account, live["term"].as_u64().ok_or(BAD)?, &signer)?;
+            self.verify_restored_writer(ctx, account, sync::HubFence::from_mode(&live)?, &signer)?;
         } else {
             self.bucket_account()?
                 .confirm_restored_writer(&self.root, &live)?;
@@ -91,7 +91,7 @@ impl Host {
         let signing = self.root.signing_identity()?;
         let public = B64.encode(signing.verifying_key().as_bytes());
         require(
-            matches!(mode["mode"].as_str(), Some("hub" | "none")),
+            matches!(mode["mode"].as_str(), Some("hub" | "none")) && mode["pending"].is_null(),
             CONFLICT,
         )?;
         let members = mode["memberGen"].as_u64().ok_or(BAD)?;
@@ -145,12 +145,15 @@ impl Host {
         &self,
         ctx: &Context,
         account: &str,
-        term: u64,
+        fence: sync::HubFence,
         identity: &RestoredIdentity,
     ) -> Result<()> {
         let vault = self.vault()?;
+        let term = fence.mode_term;
         require(
-            term >= identity.term && vault.public_key()? == identity.public,
+            term >= identity.term
+                && fence.member_gen == identity.members
+                && vault.public_key()? == identity.public,
             CONFLICT,
         )?;
         let body = json!({"deviceId":self.device,"dataSpaceId":self.space,"publicKey":identity.public,

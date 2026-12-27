@@ -1,25 +1,49 @@
 use super::*;
 impl Session<'_> {
-    pub(super) fn asset(&self, s: &Stores, v: &Value, write: bool) -> Result<Value> {
-        let offset = number(v, "offset");
+    pub(in crate::workspace::records::session) fn asset(
+        &self,
+        v: &Value,
+        write: bool,
+    ) -> Result<Value> {
+        let offset = attachment_length(&v["offset"])?;
+        let decimal = v["offset"].is_string() || v["manifest"]["bytes"].is_string();
+        let length = |size: i64| {
+            if decimal || size > 9_007_199_254_740_991 {
+                json!(size.to_string())
+            } else {
+                json!(size)
+            }
+        };
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        self.check(write)?;
+        let generation = stores.g.clone();
+        let base = stores.path.clone();
         if !write {
-            let (hash,size):(String,i64)=s.db[1].query_row("SELECT o.sha256,o.bytes FROM sparse_assets a JOIN sparse_attachments b USING(version_id) JOIN sparse_objects o USING(object_id) JOIN sparse_records r ON r.entity_id=a.entity WHERE a.entity=? AND a.version_id=? AND r.collection=? AND r.deleted=0 AND b.deleted=0",params![string(v,"attachmentId"),string(v,"versionId"),collection(&self.module,ASSETS)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(MISS)?;
+            let lookup = |s: &Stores| -> Result<(String, i64)> {
+                s.db[1].query_row("SELECT o.sha256,o.bytes FROM sparse_assets a JOIN sparse_attachments b USING(version_id) JOIN sparse_objects o USING(object_id) JOIN sparse_records r ON r.entity_id=a.entity WHERE a.entity=? AND a.version_id=? AND r.collection=? AND r.deleted=0 AND b.deleted=0",params![string(v,"attachmentId"),string(v,"versionId"),collection(&self.module,ASSETS)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(MISS)
+            };
+            let (hash, size) = lookup(&stores)?;
             require(offset <= size && valid_digest(&hash), ARG)?;
-            let path = s.path.join("files/.platform/attachments").join(&hash);
-            let mut input = open_file(&path)?;
+            drop(stores);
+            let path = base.join("files/.platform/attachments").join(&hash);
+            let mut object = self.root.sparse_object(path, &hash, size as u64)?;
+            let chunk = object.frame(offset as u64)?;
+            let stores = self.root.inner.lock().unwrap();
+            stores.check()?;
             require(
-                input.metadata()?.len() == size as u64
-                    && reeflat_contract::sha256(&mut input).map_err(|_| BAD)? == hash,
-                BAD,
+                stores.g == generation && lookup(&stores)? == (hash.clone(), size),
+                CHANGED,
             )?;
-            std::io::Seek::seek(&mut input, std::io::SeekFrom::Start(offset as u64))?;
-            let mut chunk = vec![0; FRAME.min((size - offset) as usize)];
-            input.read_exact(&mut chunk)?;
+            self.check(false)?;
             return Ok(
-                json!({"contentBase64":STANDARD.encode(chunk),"offset":offset,"totalBytes":size,"sha256":hash}),
+                json!({"contentBase64":STANDARD.encode(chunk),"offset":length(offset),"totalBytes":length(size),"sha256":hash}),
             );
         }
-        let m: Manifest = serde_json::from_value(v["manifest"].clone()).map_err(|_| ARG)?;
+        let mut manifest = v["manifest"].clone();
+        let size = attachment_length(&manifest["bytes"])?;
+        manifest["bytes"] = json!(size);
+        let m: Manifest = serde_json::from_value(manifest).map_err(|_| ARG)?;
         let name = string(v, "name");
         let mime = string(v, "mime");
         let prior = string(v, "predecessor");
@@ -39,6 +63,7 @@ impl Session<'_> {
         let request = string(v, "requestId");
         let mut ticket = v.clone();
         ticket["offset"] = json!(0);
+        ticket["manifest"]["bytes"] = json!(size);
         ticket.as_object_mut().ok_or(ARG)?.remove("contentBase64");
         let key = hash(&(&self.module, &self.installation, ticket))?;
         let t = Transaction {
@@ -48,26 +73,61 @@ impl Session<'_> {
             ..Default::default()
         };
         let slot = Upload {
-            base: &s.path,
-            runtime: &s.db[3],
+            root: self.root,
+            base: &base,
+            generation: &generation,
             t: &t,
             m: &m,
             key: &key,
-            prefixes: Some(&self.prefixes),
+            frame: FRAME,
         };
-        let Some(encoded) = v["contentBase64"].as_str() else {
-            let received:i64=s.db[3].query_row("SELECT received FROM sparse_uploads WHERE request=? AND subject=? AND dataset=? AND stage=?",params![format!("{request}/{}",m.object_id),t.author,t.dataset,format!("files/.platform/attachment-staging/{}",digest(format!("{key}{}",m.object_id)))],|r|r.get(0)).optional()?.unwrap_or(0);
-            return Ok(json!({"received":received,"complete":false}));
+        let mut command = json!({"operation":if rev==0{"create"}else{"update"},"typeKey":ASSETS,"entityId":m.attachment_id,"expectedRevision":rev,"replace":rev>0,"values":{"name":name,"mime":mime,"manifest":m,"predecessor":prior}});
+        let bytes = if let Some(encoded) = v["contentBase64"].as_str() {
+            let frame = decode_frame(encoded).map_err(|_| ARG)?;
+            require(frame.len() as i64 <= m.bytes - offset, ARG)?;
+            frame
+        } else {
+            self.validate_mutation(&mut command, false, true)?;
+            let fingerprint =
+                database::fingerprint(&self.installation, &self.module, &canonical(&command)?)?;
+            if let Some(proof) = receipt(
+                &stores.db[1],
+                &generation.device_id,
+                request,
+                &self.module,
+                &fingerprint,
+            )? {
+                let ack = response(&stores.db[1], &self.module, &command, &proof)?;
+                upload::finish(&stores.db[3], request, &m)?;
+                return Ok(json!({"received":length(size),"complete":true,"receipt":ack}));
+            }
+            let received = slot.progress(&stores.db[3])?;
+            if received.is_none()
+                || received != Some(size)
+                    && !present(&base.join("files/.platform/attachments").join(&m.sha256))?
+            {
+                return Ok(
+                    json!({"received":length(received.unwrap_or_default()),"complete":false}),
+                );
+            }
+            Vec::new()
         };
-        let bytes = decode_frame(encoded).map_err(|_| ARG)?;
-        require(offset + bytes.len() as i64 <= m.bytes, ARG)?;
+        drop(stores);
         let received = slot.append(offset, bytes.as_slice(), || self.authority.current())?;
-        if received < m.bytes {
-            return Ok(json!({"received":received,"complete":false}));
+        if received < size {
+            return Ok(json!({"received":length(received),"complete":false}));
         }
-        let cmd = json!({"operation":if rev==0{"create"}else{"update"},"typeKey":ASSETS,"entityId":m.attachment_id,"expectedRevision":rev,"replace":rev>0,"values":{"name":name,"mime":mime,"manifest":m,"predecessor":prior}});
-        let ack = self.commit_records(s, request, cmd, true)?;
-        Ok(json!({"received":received,"complete":true,"receipt":ack}))
+        self.checkpoint("uploaded")?;
+        let mut stores = self.root.record_writer();
+        stores.check()?;
+        require(stores.g == generation, CHANGED)?;
+        self.check(true)?;
+        let result = self.commit_records(&stores, request, command, true);
+        stores.changed();
+        let ack = result?;
+        upload::finish(&stores.db[3], request, &m)?;
+        self.check(true).map_err(|_| UNKNOWN)?;
+        Ok(json!({"received":length(received),"complete":true,"receipt":ack}))
     }
     pub(super) fn persist_asset(
         module: &str,

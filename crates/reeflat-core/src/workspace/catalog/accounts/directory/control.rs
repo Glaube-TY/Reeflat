@@ -72,6 +72,14 @@ fn matches_transition(action: &str, intent: &Value, term: u64, live: &Value) -> 
     }
 }
 
+impl sync::HubFence {
+    pub(super) fn from_mode(live: &Value) -> Result<Self> {
+        Ok(Self {
+            mode_term: live["term"].as_u64().ok_or(BAD)?,
+            member_gen: live["memberGen"].as_u64().ok_or(BAD)?,
+        })
+    }
+}
 impl Host {
     pub(in crate::workspace::catalog) fn cloud_mode(&self, ctx: &Context) -> Result<Value> {
         let access = self.sync_access().map_err(failure)?;
@@ -104,6 +112,7 @@ impl Host {
                 },
             BAD,
         )?;
+        access.observe(sync::HubFence::from_mode(&live)?)?;
         live["installationId"] = json!(self.vault()?.installation);
         live["accountId"] = json!(access.account_id);
         Ok(live)
@@ -114,6 +123,7 @@ impl Host {
         ctx: &Context,
         action: &str,
         intent: &Value,
+        members: u64,
     ) -> Result<Value> {
         let path = match action {
             "handover" => "sync/mode/handover",
@@ -126,6 +136,19 @@ impl Host {
         if action == "commit" && intent["targetMode"] == "hub" {
             require(intent["hubId"] == self.vault()?.installation, DENIED)?;
         }
+        let before = self.cloud_mode(ctx)?;
+        require(
+            before["memberGen"] == members
+                && before["accountId"] == access.account_id
+                && if action == "handover" {
+                    before["pending"].is_null()
+                        && before["mode"] == intent["expectedMode"]
+                        && before["term"] == term
+                } else {
+                    matches_transition("handover", intent, term, &before)
+                },
+            STALE_MODE,
+        )?;
         let response =
             self.directory_request(ctx, path, Some(intent.clone()), Some(&access.account_id));
         if let Err(error) = response
@@ -138,7 +161,7 @@ impl Host {
             access.current() && live["accountId"] == access.account_id,
             DENIED,
         )?;
-        if !matches_transition(action, intent, term, &live) {
+        if live["memberGen"] != members || !matches_transition(action, intent, term, &live) {
             return Err(response.err().unwrap_or(STALE_MODE));
         }
         Ok(live)
@@ -199,7 +222,7 @@ impl Host {
             STALE_MODE,
         )?;
         let signer = self.enroll_hub_writer(ctx, account, &live)?;
-        self.verify_restored_writer(ctx, account, live["term"].as_u64().ok_or(BAD)?, &signer)?;
+        self.verify_restored_writer(ctx, account, sync::HubFence::from_mode(&live)?, &signer)?;
         if live["hub"]["head"] == cut {
             return Ok(live);
         }

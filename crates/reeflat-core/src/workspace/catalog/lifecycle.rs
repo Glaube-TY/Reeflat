@@ -101,10 +101,37 @@ impl Host {
             params![scope, key, canonical(value)?, now()],
         )?;
         tx.commit().map_err(|_| UNKNOWN)?;
-        if matches!(key, "sync-v1-binding" | "s3-relay") {
+        if matches!(key, "sync-v1-binding" | "bucket-crossing") && old.as_ref() != Some(value) {
+            self.hub_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        if matches!(key, "sync-v1-binding" | "s3-relay" | "bucket-binding") {
             s.refresh_publication()?;
         }
         s.changed();
+        drop(s);
+        if matches!(
+            key,
+            "sync-v1-binding" | "bucket-binding" | "bucket-crossing"
+        ) && old.as_ref().is_none_or(|prior| {
+            [
+                "role",
+                "stage",
+                "epoch",
+                "kind",
+                "accountId",
+                "paused",
+                "revoked",
+                "reason",
+                "spaceChanged",
+                "incarnation",
+                "generation",
+                "memberGeneration",
+            ]
+            .iter()
+            .any(|field| prior[*field] != value[*field])
+        }) {
+            self.root.sync_settings_changed();
+        }
         Ok(())
     }
     fn archive(&self, m: &Value) -> Result<PathBuf> {

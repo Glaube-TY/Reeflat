@@ -146,7 +146,7 @@ impl AccountTransport for Service {
             assert!(is_id(string(&claim, "generation")));
             reply["selection"]["generation"] = claim["generation"].clone();
             for (_, _, item) in self.replies.lock().unwrap().iter_mut() {
-                for field in ["active", "selection"] {
+                for field in ["active", "selection", "hub"] {
                     if item[field]["generation"] == "requested-generation" {
                         item[field]["generation"] = claim["generation"].clone();
                     }
@@ -396,6 +396,7 @@ fn admission_fixture() -> Result<(Arc<Host>, Arc<Service>, String, tempfile::Tem
     host.save("sync-v1-binding", None, &binding)?;
     let generation = id()?;
     *host.channel.lock().unwrap() = Some(Arc::new(sync::Channel {
+        fence: sync::HubFence::default(),
         key: Arc::new(sync::SyncKey::derive("admission-fixture", None)?),
         generation: generation.clone(),
         term: 1,
@@ -407,6 +408,95 @@ fn admission_fixture() -> Result<(Arc<Host>, Arc<Service>, String, tempfile::Tem
         host.space
     );
     Ok((host, service, query, parent))
+}
+#[test]
+fn binding_revocation_requires_a_complete_current_device_listing() -> Result<()> {
+    let (host, service, _, _parent) = admission_fixture()?;
+    let account = host.sync_access().unwrap();
+    let proof = json!({"deviceId":host.device,"dataSpaceId":host.space,"term":"4","memberGen":"7"});
+    let own = &host.accounts.client.as_ref().unwrap().vault.installation;
+    let overview = json!({"installations":[{"installationId":own,"current":true,"label":"•••0001","platform":"docker","lastActiveAt":date(now())}],"sessions":[],"workspaceDevices":[]});
+    let devices = format!("account/devices?dataSpaceId={}", host.space);
+    let binding = json!({"deviceId":host.device,"platform":"docker","current":true,"label":"•••0001","lastActiveAt":date(now())});
+    let check = || host.bucket_request(&account, "sync/writer-proof", Some(proof.clone()));
+    for count in [1, 100, 0] {
+        let mut listed = overview.clone();
+        let mut item = binding.clone();
+        if count == 100 {
+            item["deviceId"] = json!(id()?)
+        }
+        listed["workspaceDevices"] = json!(vec![item; count]);
+        service.reply(
+            "sync/writer-proof",
+            401,
+            json!({"error":"authentication_required"}),
+        );
+        service.ok(&devices, listed);
+        if count == 0 {
+            service.ok("sync/mode",json!({"mode":"bucket","bucket":{"generation":id()?,"digest":digest("head")},"term":4,"memberGen":7,"pending":null,"candidates":[]}));
+            assert_eq!(check(), Err(Error("device_revoked")));
+        } else {
+            assert_eq!(check(), Err(Error("authentication_required")));
+        }
+    }
+    service.reply(
+        "sync/writer-proof",
+        403,
+        json!({"error":"entitlement_required"}),
+    );
+    assert_eq!(check(), Err(Error("entitlement_required")));
+    service.reply("sync/writer-proof", 409, json!({"error":"conflict"}));
+    assert_eq!(check(), Err(Error("hub_selection_changed")));
+    Ok(())
+}
+#[test]
+fn observed_members_invalidate_old_grants_even_after_restoration() -> Result<()> {
+    let (host, service, _, _parent) = admission_fixture()?;
+    let account = host.sync_access().unwrap();
+    let binding = host.setting("sync-v1-binding")?.unwrap();
+    let own = &host.accounts.client.as_ref().unwrap().vault.installation;
+    let prior = host.channel.lock().unwrap().clone().unwrap();
+    let leader = json!({"hubId":own,"epoch":binding["epoch"],"generation":prior.generation,"leaseUntil":reeflat_contract::now_ms()+30000});
+    let ctx = Context::default();
+    let fence = sync::HubFence {
+        member_gen: 7,
+        mode_term: 9,
+    };
+    let channel = sync::Channel {
+        key: prior.key.clone(),
+        term: prior.term,
+        generation: prior.generation.clone(),
+        deadline: prior.deadline,
+        fence,
+    };
+    live_hub(&service, &leader, 9);
+    host.confirm_hub_channel(&ctx, &channel, &binding)?;
+    assert!(account.permits(fence));
+    let revision = host.hub_revision.load(Ordering::Acquire);
+    host.save("sync-v1-binding", Some(&binding), &binding)?;
+    assert_eq!(host.hub_revision.load(Ordering::Acquire), revision);
+    let mut revoked = binding.clone();
+    revoked["revoked"] = json!(true);
+    host.save("sync-v1-binding", Some(&binding), &revoked)?;
+    host.save("sync-v1-binding", Some(&revoked), &binding)?;
+    assert_ne!(host.hub_revision.load(Ordering::Acquire), revision);
+    let mut active = leader.clone();
+    active["head"] = json!(digest("published"));
+    service.ok("sync/mode", json!({"mode":"hub","term":9,"memberGen":9,"hub":active,"bucket":null,"pending":null,"candidates":[]}));
+    assert_eq!(
+        host.confirm_hub_channel(&ctx, &channel, &binding),
+        Err(Error("hub_lease_expired"))
+    );
+    assert!(!account.permits(fence));
+    live_hub(&service, &leader, 9);
+    assert_eq!(host.cloud_mode(&ctx), Err(Error("hub_lease_expired")));
+    assert!(!account.permits(fence));
+    assert!(account.permits(sync::HubFence {
+        member_gen: 9,
+        mode_term: 9
+    }));
+    assert!(service.replies.lock().unwrap().is_empty());
+    Ok(())
 }
 
 #[test]
@@ -450,22 +540,50 @@ fn cloud_fence_recovers_only_its_own_commit() -> Result<()> {
     let mut invalid = intent.clone();
     invalid["password"] = json!("private");
     assert_eq!(
-        host.cloud_transition(&ctx, "commit", &invalid),
+        host.cloud_transition(&ctx, "commit", &invalid, 4),
         Err(INVALID)
     );
+    let mut pending = intent.clone();
+    pending["initiatedBy"] = json!(host.accounts.client.as_ref().unwrap().vault.installation);
+    pending["expectedTerm"] = json!(7);
+    pending["memberGen"] = json!(4);
+    pending["offline"] = json!(false);
+    pending["notBefore"] = json!(20);
+    pending["expiresAt"] = json!(120020);
+    let before = json!({"mode":"hub","term":8,"memberGen":4,"pending":pending,"candidates":[]});
+    service.ok("sync/mode", before.clone());
+    assert_eq!(
+        host.cloud_transition(&ctx, "commit", &intent, 3),
+        Err(Error("hub_selection_changed"))
+    );
+    service.ok("sync/mode", before.clone());
     service.reply("sync/mode/commit", 0, Value::Null);
     service.ok("sync/mode", live.clone());
-    assert_eq!(host.cloud_transition(&ctx, "commit", &intent)?["term"], 9);
+    assert_eq!(
+        host.cloud_transition(&ctx, "commit", &intent, 4)?["term"],
+        9
+    );
     live["bucket"]["generation"] = json!(id()?);
+    let (host, service, _, _other) = admission_fixture()?;
+    let mut before = before;
+    before["pending"]["initiatedBy"] =
+        json!(host.accounts.client.as_ref().unwrap().vault.installation);
+    service.ok("sync/mode", before);
     service.ok(
         "sync/mode/commit",
         json!({"mode":"bucket","term":9,"memberGen":4,"pending":null}),
     );
     service.ok("sync/mode", live);
-    assert!(host.cloud_transition(&ctx, "commit", &intent).is_err());
+    assert!(host.cloud_transition(&ctx, "commit", &intent, 4).is_err());
+    let mut next = intent.clone();
+    next["expectedTerm"] = json!("9");
+    next["expectedMode"] = json!("bucket");
+    next["targetMode"] = json!("hub");
+    next["hubId"] = json!(host.accounts.client.as_ref().unwrap().vault.installation);
+    service.ok("sync/mode", json!({"mode":"bucket","term":9,"memberGen":4,"hub":null,"bucket":{"generation":generation,"digest":cut},"pending":null,"candidates":[]}));
     service.reply("sync/mode/handover", 401, json!({"error":"device_revoked"}));
     assert_eq!(
-        host.cloud_transition(&ctx, "handover", &intent),
+        host.cloud_transition(&ctx, "handover", &next, 4),
         Err(Error("device_revoked"))
     );
     assert!(service.replies.lock().unwrap().is_empty());
@@ -597,6 +715,7 @@ fn admission_discards_stale_negative_or_positive_answers() -> Result<()> {
         let mut slot = host.channel.lock().unwrap();
         let old = slot.take().unwrap();
         *slot = Some(Arc::new(sync::Channel {
+            fence: old.fence,
             key: old.key.clone(),
             generation: old.generation.clone(),
             term: old.term + 1,
@@ -669,6 +788,7 @@ fn reversible_replication() -> Result<()> {
         host.reconcile_replication()?;
         assert!(host.replication_mounted());
         *host.channel.lock().unwrap() = Some(Arc::new(sync::Channel {
+            fence: sync::HubFence::default(),
             key: key.clone(),
             generation: id()?,
             term: 1,
@@ -721,6 +841,11 @@ fn restore_replies(service: &Service, host: &Host, registered: bool) {
         json!({"message":format!("Reeflat signing key v1\n{fields}"),"expiresAt":expires}),
     );
     service.ok("signing-keys/bind", json!({"bound":true}));
+}
+fn live_hub(service: &Service, active: &Value, term: u64) {
+    let mut leader = active.clone();
+    leader["head"] = json!(digest("published"));
+    service.ok("sync/mode", json!({"mode":"hub","term":term,"memberGen":7,"hub":leader,"bucket":null,"pending":null,"candidates":[]}));
 }
 fn restored_writer(service: &Service, host: &Host, term: u64, member: u64) {
     let issued = reeflat_contract::now_ms();
@@ -1742,6 +1867,7 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
         service.ok("hub/selection", json!({"selection":active}));
         service.ok("hub/selection/stage", json!({}));
         service.ok("hub/selection/activate", json!({"active":active}));
+        live_hub(&service, &active, 4);
         service.ok("hub/selection", json!({"active":active,"selection":active}));
         restored_writer(&service, &host, 4, if attempt == 1 { 6 } else { 7 });
         if attempt == 1 {
@@ -1749,6 +1875,7 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
             unchanged();
             continue;
         }
+        live_hub(&service, &active, 4);
         let result = resume()?;
         assert_eq!(result["revoked"], false);
         assert_eq!(result["active"], true);
@@ -1780,6 +1907,7 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
         let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":generation,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
         service.ok("hub/selection", json!({"active":active,"selection":active}));
         service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
+        live_hub(&service, &active, 9);
         bind(&service);
         service.ok("entitlements", proof_reply(&host, KEY));
         service.ok("hub/selection", json!({"active":active,"selection":active}));
@@ -1790,13 +1918,18 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
             .lock()
             .unwrap()
             .maintenance_review(&binding, false)?;
-        let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{},"lease":"verified","maintenance":maintenance});
-        restored_writer(&service, &host, 5, 7);
+        let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{},"lease":"verified","maintenance":maintenance});
+        restored_writer(&service, &host, 9, 7);
+        live_hub(&service, &active, 9);
         let owner = access.account_id.clone();
         let key = sync::SyncKey::import(&key.export())?;
         let peer = std::thread::spawn(move || -> Result<()> {
             use std::io::{BufRead, BufReader, Read, Write};
             let channel = sync::Channel {
+                fence: sync::HubFence {
+                    mode_term: 9,
+                    member_gen: 7,
+                },
                 generation,
                 key: Arc::new(key),
                 term: 5,

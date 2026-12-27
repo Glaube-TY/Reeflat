@@ -210,6 +210,7 @@ impl SyncHub {
     }
 }
 pub(super) struct Export {
+    binding: Value,
     cut: ColdCut,
     blob: Blob,
     stage: Staging,
@@ -238,6 +239,7 @@ impl SyncHub {
             cache.retain(|_, v| v.created.elapsed() < Duration::from_secs(600));
             if let Some(item) = cache.get_mut(peer)
                 && item.cut.generation == text(grant, "generation")
+                && item.binding == grant["hubBinding"]
             {
                 item.created = Instant::now();
                 if query.is_empty() {
@@ -286,6 +288,7 @@ impl SyncHub {
             bytes: Sequence(i64::try_from(size).map_err(|_| LIMIT)?),
         };
         let item = Export {
+            binding: grant["hubBinding"].clone(),
             cut,
             blob,
             stage,
@@ -315,7 +318,7 @@ impl Root {
         src: impl Read,
         capacity: u64,
     ) -> Result<Vec<Value>> {
-        self.install_stream(cut, anchor, src, capacity, None)
+        self.install_stream(cut, anchor, src, capacity, None, None)
     }
     pub(in crate::workspace::sync) fn install_stream(
         &self,
@@ -324,6 +327,7 @@ impl Root {
         src: impl Read,
         capacity: u64,
         fetch: Option<&FetchObject<'_>>,
+        approval: Option<WriteApproval<'_>>,
     ) -> Result<Vec<Value>> {
         let s = self.inner.lock().unwrap();
         s.check()?;
@@ -552,11 +556,19 @@ impl Root {
             database::verify(c, i, &g)?
         }
         folder.sync()?;
+        let approved = approval.map(|gate| (gate.remote)()).transpose()?;
         let mut s = self.inner.lock().unwrap();
         s.check()?;
         require(!s.offline && s.g == original, CONFLICT)?;
         s.check_sync_write(anchor.epoch)?;
         require(initial == fence(&s.db)?, CONFLICT)?;
+        if let Some(gate) = approval {
+            (gate.current)()?;
+            require(
+                approved.is_some_and(|at| at.elapsed() < Duration::from_millis(100)),
+                PENDING,
+            )?;
+        }
         replace(&path.join("reeflat.json"), &g.sealed(s.secrets.as_ref())?)?;
         stage.keep = true;
         s.db = db;
