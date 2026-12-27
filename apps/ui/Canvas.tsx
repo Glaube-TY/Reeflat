@@ -1,4 +1,4 @@
-import {Canvas,Text,batch,computed,effect,untracked,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
+import {Canvas,Text,batch,computed,effect,keymap,untracked,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "nsh/base";
@@ -294,16 +294,18 @@ export function Board(props:BoardProps){
   };
   const width=()=>size().width*box().width,height=()=>size().height*box().height;
   const snapping=computed(()=>({area:size(),siblings:panels().filter(row=>row!==panel).map(row=>row.box())}));
-  let drag:{id:number;initial:PanelLayout;x:number;y:number;direction?:ResizeDirection}|undefined,origin:ViewRef,order:ViewRef;
+  let drag:{id:number;initial:PanelLayout;x:number;y:number;direction?:ResizeDirection;releaseEscape:()=>void}|undefined,origin:ViewRef,order:ViewRef;
   let pointer:GestureResponderEvent|undefined,frame:number|undefined;
   const session=dragSession<PanelLayout>(next=>changeBox(panel,next));
   function start(event:GestureResponderEvent,direction?:ResizeDirection){
    if(dragging||pending())return;
-   event.stopPropagation();if(!selected())chosen.set(panel.panelId);if(!direction)origin?.focus();
+   event.stopPropagation();if(!selected())chosen.set(panel.panelId);
+   pointerMask.set(true);origin?.focus();
    if(box().locked)return;
    clearTimeout(hideTimer);feedbackDirection.set(direction?.toLowerCase()??"");
    dragging=panel;
-   drag={id:event.identifier,initial:panel.box(),x:event.pageX,y:event.pageY,direction};
+   const releaseEscape=keymap.bind("escape",()=>end(),{when:"always",overFocused:true,repeat:false});
+   drag={id:event.identifier,initial:panel.box(),x:event.pageX,y:event.pageY,direction,releaseEscape};
   }
   function project(event:GestureResponderEvent){
    if(!drag||event.identifier!==drag.id)return;
@@ -326,6 +328,7 @@ export function Board(props:BoardProps){
   }
   function end(event?:GestureResponderEvent){
    if(!drag||event&&event.identifier!==drag.id)return;
+   drag.releaseEscape();
    cancelAnimationFrame(frame);frame=undefined;pointer=undefined;
    if(event)project(event);
    const commit=event&&!sameGeometry(drag.initial,box());
@@ -337,6 +340,7 @@ export function Board(props:BoardProps){
   effect(()=>{if(!props.edit||!showing()||!selected())end();});
   cleanup(()=>{
    if(!drag)return;
+   drag.releaseEscape();
    cancelAnimationFrame(frame);dragging=undefined;drag=undefined;guides.set(null);
   });
   const adjust=(horizontal:boolean,pixels:number)=>run(()=>changeBox(panel,resizeLayout(box(),horizontal?"right":"bottom",horizontal?(pixels-width())/size().width:0,horizontal?0:(pixels-height())/size().height,[],false).layout));
@@ -368,10 +372,10 @@ export function Board(props:BoardProps){
    </View>
    {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={end} onTouchCancel={()=>end()}>
     <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}
-     onBlur={()=>pointerMask.set(false)} onFocus={()=>chosen.set(panel.panelId)} onPress={()=>chosen.set(panel.panelId)} onTouchStart={event=>{pointerMask.set(true);start(event);}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Escape","Enter"]}
+     onBlur={()=>pointerMask.set(false)} onFocus={()=>chosen.set(panel.panelId)} onPress={()=>chosen.set(panel.panelId)} onTouchStart={event=>start(event)} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Escape","Enter"]}
      onKeyDown={event=>{
-      pointerMask.set(false);
       if(event.key==="Escape"){end();chosen.set("");return;}
+      pointerMask.set(false);
       if(event.key==="Enter"&&!box().locked){chosen.set(panel.panelId);feedbackDirection.set("bottomright");requestAnimationFrame(()=>event.modifiers.shift?editHeight?.():editWidth?.());return;}
       if(box().locked||!selected()||!event.key.startsWith("Arrow"))return;
       const step=event.modifiers.shift?10:1;

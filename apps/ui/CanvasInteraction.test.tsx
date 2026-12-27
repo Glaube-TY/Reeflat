@@ -43,6 +43,14 @@ test("画布取消不写，释放保留末帧，单批确认，冲突后回读�
   await app.touch([{id:1,actions:[start,move(12),{type:"cancel"}]}]);
   await app.touch([{id:2,actions:[start,{type:"up"}]}]);
   expect([mask().width,batches()]).toEqual([before,0]);
+  await app.keyboard.press("tab");
+  await app.touch([{id:5,actions:[start,move(24)]}]);
+  await app.waitUntil(()=>mask().width>before+20);
+  await app.keyboard.press("escape");
+  await app.waitUntil(()=>mask().width===before);
+  expect(batches()).toBe(0);
+  await app.touch([{id:5,actions:[move(40),{type:"up"}]}]);
+  expect([mask().width,batches()]).toEqual([before,0]);
   await app.touch([{id:3,actions:[start,move(10),move(32)]}]);
   await app.waitUntil(()=>Math.abs(mask().width-before-32)<2);
   expect(batches()).toBe(0);
