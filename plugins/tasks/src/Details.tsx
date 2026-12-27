@@ -1,6 +1,6 @@
 import {Text,View,Scroll,signal,effect,untracked,cleanup,type ViewRef} from "nsh";
 import {SettingSwitch} from "../../../apps/ui/SettingsControls";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {mergeFields} from "../../../sdk/plugin/sync.js";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {translate} from "../i18n/messages.mts";
@@ -171,7 +171,7 @@ export function TaskDetails(p:{titleRange:()=>TaskTitleRange|undefined;rememberT
    {historical()&&<Caption label={t("thisRecurringOccurrenceHasEndedItsHistoryIs")}/>}
    <View class="flex-row items-center" style={{gap:8}}>
     <TaskCheck ctx={c} label={t(p.row.statusKey==="completed"?"markIncomplete":"completeTask")} checked={p.row.statusKey==="completed"} priority={fields().priority} disabled={locked()} press={p.complete}/>
-    <Input accessibilityLabel={t("taskTitle")} value={fields().title} readonly={locked()} multiline ref={()=>titleFocused=false}
+    <Input variant="borderless" accessibilityLabel={t("taskTitle")} value={fields().title} readonly={locked()} multiline ref={()=>titleFocused=false}
      selectedRange={(()=>{const saved=p.titleRange();return saved?.taskId===p.row.taskId&&saved.title===fields().title?saved.range:undefined;})()}
      onFocus={()=>titleFocused=true} onBlur={()=>{titleFocused=false;void flush();}} onSelectionChange={range=>{if(titleFocused&&!composing&&!locked())p.rememberTitleRange({taskId:p.row.taskId,title:fields().title,range});}}
      onChange={event=>change("title",event.value)} onCompositionChange={e=>{composing=e.composing;if(!composing)change("title",fields().title);}}

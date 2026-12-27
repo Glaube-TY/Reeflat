@@ -1,5 +1,5 @@
 import {View,Text,Scroll,signal,effect,cleanup,untracked} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {Editor} from "../../../apps/ui/markdown/Editor";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {Button,Icon,ring} from "../../../apps/ui/ShellControls";

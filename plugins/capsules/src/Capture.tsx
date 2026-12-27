@@ -1,5 +1,5 @@
 import {View,Text,signal,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {Button,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
@@ -82,7 +82,7 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
     if(!list.length&&event.uris.length){error.set(t("addAttachments"));return;}
     add(list,list.length!==event.files.length);
    }}>
-   <Input ref={node=>input=node} accessibilityLabel={t("ideaOrExcerpt")} value={body()} placeholder={t("writeAnIdeaOrPasteAnExcerpt")} multiline readonly={disabled()}
+   <Input variant="joined" ref={node=>input=node} accessibilityLabel={t("ideaOrExcerpt")} value={body()} placeholder={t("writeAnIdeaOrPasteAnExcerpt")} multiline readonly={disabled()}
     onFocus={()=>focused.set(true)} onBlur={()=>setTimeout(()=>focused.set(false),160)} onCompositionChange={event=>composing.set(event.composing)}
     onChange={event=>{body.set(event.value);error.set("");}}
     pasteMaxSize={1048576} onPaste={event=>{

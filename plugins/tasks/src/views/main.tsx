@@ -1,6 +1,6 @@
 import {View,Text,Scroll,signal,computed,effect,cleanup,lifecycle,untracked,type ViewRef} from "nsh";
 import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
-import {Input} from "nsh/base";
+import {Input} from "../../../../apps/ui/FormControls";
 import {translate,type MessageKey} from "../../i18n/messages.mts";
 import {assetRuntime} from "../../../../apps/ui/view-resources";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -257,10 +257,10 @@ export function TasksView(p:ViewProps){
     {compact()&&<Action ctx={ctx} label={t("backToTasks")} only icon="reeflat-chevron-left" press={()=>navigation.set(false)}/>}
     <View style={{flex:1,borderRadius:6,backgroundColor:theme()["accent-soft"]}}><Action ctx={ctx} label={t("addTask")} icon="reeflat-add" accent grow disabled={ctx.locked} press={focusQuick}/></View>
    </View>
-   <View class="flex-row items-center" style={{gap:6,borderWidth:1,borderRadius:6,paddingHorizontal:10,height:touch?44:36,marginBottom:12,borderColor:searchFocused()?theme().accent:"transparent",backgroundColor:theme()["surface-soft"]}}>
-    <Icon name="reeflat-search" size={16} color={muted()}/><Input ref={node=>searchRef=node} accessibilityLabel={t("searchTaskTitles")} value={search()} placeholder={t("searchTasks")} onFocus={()=>searchFocused.set(true)} onBlur={()=>searchFocused.set(false)}
+   <View class="flex-row items-center" style={{gap:6,borderWidth:1,borderRadius:6,paddingHorizontal:10,height:touch?46:36,marginBottom:12,borderColor:searchFocused()?theme().accent:"transparent",backgroundColor:theme()["surface-soft"]}}>
+    <Icon name="reeflat-search" size={16} color={muted()}/><Input variant="joined" ref={node=>searchRef=node} accessibilityLabel={t("searchTaskTitles")} value={search()} placeholder={t("searchTasks")} onFocus={()=>searchFocused.set(true)} onBlur={()=>searchFocused.set(false)}
      onChange={e=>input(e.value)} onCompositionChange={e=>{searching=e.composing;input(search());}} onSubmit={()=>{if(!searching)navigation.set(false);}}
-     style={{flex:1,color:theme().text,placeholderColor:muted(),backgroundColor:"transparent",padding:0,borderWidth:0}}/>
+     style={{flex:1,height:touch?44:34}}/>
     {!!search()&&<Action ctx={ctx} only icon="reeflat-close" label={zh?"清除搜索":"Clear search"} press={()=>{input("");searchRef.focus();}}/>}
    </View>
    <Scroll style={{flex:1}}><View style={{gap:4}}>

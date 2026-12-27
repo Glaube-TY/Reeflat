@@ -1,6 +1,6 @@
 import {View,Scroll,Text,signal,effect,cleanup,untracked,type ViewRef} from "nsh";
 import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
-import {Input} from "nsh/base";
+import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
 import {Segments} from "../../../../apps/ui/SettingsControls";
@@ -210,8 +210,8 @@ export function CapsulesView(p:ViewProps){
     <View class="flex-row items-center" style={{marginLeft:"auto",gap:4}}>
      <View class="flex-row items-center" style={{...field(bar),width:Math.min(154,Math.max(112,width()*.22)),gap:4,paddingHorizontal:6}}>
       <Icon name="reeflat-search" size={14} color={small().color}/>
-      <Input ref={node=>filter=node} accessibilityLabel={t("filterMaterial")} value={query()} disabled={!!review()} placeholder={t("filterMaterial")} maxLength={160}
-       onChange={e=>query.set(e.value)} style={{flex:1,height:bar,placeholderColor:small().color,color:theme().text,fontSize:14}}/>
+      <Input variant="joined" ref={node=>filter=node} accessibilityLabel={t("filterMaterial")} value={query()} disabled={!!review()} placeholder={t("filterMaterial")} maxLength={160}
+       onChange={e=>query.set(e.value)} style={{flex:1,height:bar}}/>
       {!!query()&&<Button variant="icon" width={touch?48:26} height={bar} label={t("clearFilter")} icon="reeflat-close" press={()=>{query.set("");filter.focus();}}/>}
      </View>
      {selectable()&&<Button variant="ghost" height={bar} selected={selecting()} label={t(selecting()?"exitSelection":"selectMultiple")} disabled={!!review()||!selecting()&&(ctx.readOnly||reading())}

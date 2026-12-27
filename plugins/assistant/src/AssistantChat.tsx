@@ -1,5 +1,6 @@
 import {Canvas,Overlay,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ScrollRef,type ViewRef} from "nsh";
-import {Input,Tooltip} from "nsh/base";
+import {Tooltip} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {readFile,stat} from "fs/promises";
 import {translate} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
@@ -428,7 +429,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    if(!composing&&value!==text&&value===nameText()){editor?.setSelection(value.length,text.length);editor?.insertText("");}
    nameText.set(value);if(failure()!=="conflict")failure.set(undefined);
   }
-  return <Input ref={node=>{editor=node;requestAnimationFrame(()=>{if(p.active()&&edit()===current&&!saving()){editor?.focus();editor?.setSelection(0,nameText().length);}});}}
+  return <Input invalid={!!failure()} ref={node=>{editor=node;requestAnimationFrame(()=>{if(p.active()&&edit()===current&&!saving()){editor?.focus();editor?.setSelection(0,nameText().length);}});}}
    accessibilityLabel={label} accessibilityHint={failure()?t("cannotSaveHistoryName"):undefined} maxLength={limit} readonly={saving()||failure()==="unknown"} value={nameText()}
    onChange={event=>replace(event.value)}
    onFocus={()=>{blurred=false;releaseEscape?.();releaseEscape=keymap.bind({escape:()=>{if(!composing)cancelName();}},{when:"always",forFocus:true});}}
@@ -436,7 +437,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing&&blurred&&edit()===current)void saveName();}}
    onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing&&!composing)cancelName();}}
    onSubmit={()=>void saveName(true)}
-   style={{flex:1,minWidth:0,minHeight:p.height,paddingHorizontal:8,fontSize:14,color:theme().text,backgroundColor:theme()["input-bg"],borderColor:failure()?theme().danger:theme()["input-focus-border"],borderWidth:1,borderRadius:6}}/>;
+   style={{flex:1,minWidth:0,height:p.height,paddingHorizontal:8}}/>;
  }
  async function create(target?:SessionSummary){
   if(mutateBlocked())return;
@@ -1038,7 +1039,7 @@ export function AssistantChat(p:ChatProps){
     {!!state.draft().references.length&&<View class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
      {state.draft().references.map(item=><ComposerChip name={item.title} action={t("removeReference")} disabled={state.locked()} height={height()} remove={()=>removeComposerChip({references:state.draft().references.filter(row=>row.entityId!==item.entityId||row.pluginKey!==item.pluginKey)})}/>)}
     </View>}
-    <Input multiline submitBehavior="submit" pasteBehavior="report" pasteMaxSize={131072} ref={node=>input=node} testID="assistant-input" accessibilityLabel={zh()?"消息":"Message"}
+    <Input variant="joined" multiline submitBehavior="submit" pasteBehavior="report" pasteMaxSize={131072} ref={node=>input=node} testID="assistant-input" accessibilityLabel={zh()?"消息":"Message"}
      readonly={state.locked()} value={state.draft().text} placeholder={zh()?"尽管问，@ 引用条目，/ 使用指令":"Ask anything, @ for entries, / for commands"} maxLength={2500} onChange={event=>change(event.value)}
      onFocus={()=>focused.set(true)} onBlur={()=>{focused.set(false);lastRange=range??lastRange;range=undefined;pastingText=false;}}
      onSelectionChange={event=>{range={start:event.start,end:event.end};lastRange=range;}}

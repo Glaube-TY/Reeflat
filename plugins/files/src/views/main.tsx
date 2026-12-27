@@ -1,7 +1,7 @@
 import {View,Text,signal,computed,cleanup,effect,untracked,host,type ViewRef} from "nsh";
 import {translate as message} from "../../../../apps/ui/language";
 import {layerOpen} from "../../../../apps/ui/LayerHost";
-import {Input} from "nsh/base";
+import {Input} from "../../../../apps/ui/FormControls";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {Icon,ring} from "../../../../apps/ui/ShellControls";
@@ -195,8 +195,8 @@ export function FilesView(p:ViewProps){
     <View class="flex-row flex-1 items-center" style={{gap:6,height:control(),paddingHorizontal:10,borderWidth:1,borderRadius:6,borderColor:"transparent",backgroundColor:theme()["surface-soft"]}}
      focusWithinStyle={{borderColor:theme()["input-focus-border"],backgroundColor:theme()["input-bg"]}}>
      <Icon name="reeflat-search" size={15} color={theme()["text-muted"]}/>
-     <Input ref={node=>filter=node} accessibilityLabel={t("filterFiles")} placeholder={t(tree()?"filterLoadedFolders":"filterCurrentFolder")} value={query()} onChange={event=>{query.set(event.value);cursor?.reset();}}
-      style={{flex:1,height:control()-2,fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"]}}/>
+     <Input variant="joined" ref={node=>filter=node} accessibilityLabel={t("filterFiles")} placeholder={t(tree()?"filterLoadedFolders":"filterCurrentFolder")} value={query()} onChange={event=>{query.set(event.value);cursor?.reset();}}
+      style={{flex:1,height:control()-2}}/>
      {!!query()&&<View role="button" accessibilityLabel={message(p.locale,"search.clear")} focusable focusVisibleStyle={ring()} class="items-center justify-center"
       style={{width:touch()?48:20,height:control(),marginRight:touch()?-10:0}} onPress={()=>{query.set("");cursor?.reset();filter.focus();}}>
       <Icon name="reeflat-close" size={14} color={theme().accent}/>

@@ -1,5 +1,5 @@
 import {View,Scroll,Text,signal,windowSize,keyboardFrame,type Signal,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {anchored} from "../../../apps/ui/DateControls";
 import {layers,layerOpen,presentLayer} from "../../../apps/ui/LayerHost";
@@ -71,7 +71,7 @@ export function Edit(p:Common&{value:string;change:(value:string)=>void;limit?:n
    <Button alignStart height={p.ctx.touch?44:36} variant="ghost" label={name} press={()=>{p.change(name);close();}}/>)}</>,group);
  }
  return <View ref={node=>group=node} class="flex-row items-center" style={{height:height(),borderRadius:6,borderWidth:1,borderColor:theme()[active()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft&&!active()?"surface-soft":"input-bg"]}}>
-  <Input ref={node=>{anchor=node;if(node&&p.focus)requestAnimationFrame(()=>node.focus());}} value={p.value} accessibilityLabel={p.label} disabled={p.disabled}
+  <Input variant="joined" ref={node=>{anchor=node;if(node&&p.focus)requestAnimationFrame(()=>node.focus());}} value={p.value} accessibilityLabel={p.label} disabled={p.disabled}
    keyboardType={p.decimal?"decimal-pad":"default"} placeholder={p.placeholder} maxLength={p.limit??64} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
    onChange={event=>p.change(event.value)} onSubmit={()=>p.submit?.()} onCompositionChange={event=>layers.composition(event.composing)}
    style={{flex:1,height:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,placeholderColor:theme()["text-muted"],fontVariant:"tabular-nums"}}/>

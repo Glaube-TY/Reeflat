@@ -4,7 +4,7 @@ import {OperationError} from "../../../packages/contracts/src/index";
 import {planTextMerge,resolveTextMerge,sameValue} from "../../../sdk/plugin/sync.js";
 import type {FileConflictSelection} from "../../../sdk/plugin/index.js";
 import {Button} from "../../../apps/ui/ShellControls";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {translate as message} from "../../../apps/ui/language";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {mergeNote} from "./merge.ts";

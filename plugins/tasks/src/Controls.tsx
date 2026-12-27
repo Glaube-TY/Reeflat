@@ -1,5 +1,5 @@
 import {View,Text,Scroll,signal,windowSize,safeAreaInsets,keyboardFrame,type ViewRef} from "nsh";
-import {Input,Select} from "nsh/base";
+import {Input,Select} from "../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {translate,type MessageKey} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
@@ -52,17 +52,17 @@ export async function popup(ctx:TaskContext,origin:ViewRef,label:string,content:
 export function Field(p:{ctx:TaskContext;label:string;value:string;disabled?:boolean;change:(value:string)=>void;submit?:()=>unknown;blur?:()=>unknown;placeholder?:string;bind?:(node:ViewRef)=>void}){
  let composing=false;
  return <Input ref={node=>p.bind?.(node)} accessibilityLabel={p.label} value={p.value} readonly={p.disabled} placeholder={p.placeholder} onCompositionChange={event=>composing=event.composing} onChange={event=>p.change(event.value)}
-  onSubmit={()=>{if(!composing&&p.submit)run(p.submit);}} onBlur={()=>{if(!composing&&p.blur)run(p.blur);}} focusStyle={{borderColor:theme().accent}}
-  style={{height:size(p.ctx),color:theme().text,placeholderColor:muted(),borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,paddingHorizontal:10,backgroundColor:theme()["input-bg"]}}/>;
+  onSubmit={()=>{if(!composing&&p.submit)run(p.submit);}} onBlur={()=>{if(!composing&&p.blur)run(p.blur);}}
+  style={{height:size(p.ctx)}}/>;
 }
 export function Choice(p:{ctx:TaskContext;label:string;value:string;disabled?:boolean;items:[string,string][];change:(value:string)=>unknown;initial?:boolean}){
  const open=signal(false),focused=signal(false);
  function toggle(value:boolean){open.set(value);layers.childPopup(value);}
  return <View onKeyDown={event=>{if(!p.disabled&&!open()&&!event.repeat&&!event.isComposing&&["Enter"," ","ArrowDown"].includes(event.key))toggle(true);}}>
-  <Select focusable focusVisibleStyle={ring()} open={open()} onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)} onOpenChange={event=>toggle(event.open)} ref={node=>{if(p.initial&&node)requestAnimationFrame(()=>node.focus());}} accessibilityLabel={p.label} disabled={p.disabled} items={p.items.map(([value,title])=>({value,title}))} value={p.value} onChange={event=>{if(event.value!==null)run(()=>p.change(event.value!));}}
+  <Select open={open()} onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)} onOpenChange={event=>toggle(event.open)} ref={node=>{if(p.initial&&node)requestAnimationFrame(()=>node.focus());}} accessibilityLabel={p.label} disabled={p.disabled} items={p.items.map(([value,title])=>({value,title}))} value={p.value} onChange={event=>{if(event.value!==null)run(()=>p.change(event.value!));}}
   trigger={<View class="flex-row items-center" style={{height:p.ctx.touch?44:size(p.ctx)-2,paddingHorizontal:10}}><Text style={{...line(),flex:1,color:p.disabled?muted():theme().text}}>{p.items.find(([key])=>key===p.value)?.[1]??p.label}</Text><Icon name="reeflat-chevron-down" size={14}/></View>}
   style={{height:p.ctx.touch?46:size(p.ctx),borderWidth:1,borderColor:focused()&&p.initial?theme().accent:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"]}}
-  popupStyle={{padding:6,backgroundColor:theme().surface,borderRadius:8}} itemStyle={{color:theme().text,padding:8,minHeight:size(p.ctx)}}/>
+  itemStyle={{minHeight:size(p.ctx)}}/>
  </View>;
 }
 export function Caption(p:{label:string;icon?:string}){

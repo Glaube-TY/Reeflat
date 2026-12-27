@@ -1,5 +1,5 @@
 import {platform,View,Text,signal,cleanup,effect,untracked,type InputRef,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "../../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {translate} from "../../i18n/messages.mts";
 import {isReeflatId} from "../../../../packages/contracts/src/index";
@@ -198,12 +198,12 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  let edge:{x:number;y:number;id:number}|undefined;
  const titleRow=()=><View class="flex-1 flex-row items-center" style={{gap:12}}>
    <DocumentIconPicker label={t("changeDocumentIcon")} locale={p.locale} touch={touch()} value={icon()} disabled={controlsDisabled()} onSelect={async value=>draft.change({icon:value})&&await draft.save()}/>
-   <Input ref={node=>{titleInput=node;titleFocused=false;}} value={title()} disabled={controlsDisabled()} accessibilityLabel={t("noteTitle")}
+   <Input variant="borderless" ref={node=>{titleInput=node;titleFocused=false;}} value={title()} disabled={controlsDisabled()} accessibilityLabel={t("noteTitle")}
     selectedRange={titleSelection?.fileId===id()&&titleSelection?.value===title()?titleSelection.range:undefined}
     onFocus={()=>titleFocused=true} onBlur={()=>titleFocused=false}
     onSelectionChange={({start,end})=>{if(titleFocused&&visible()&&id()&&!draft.composing()&&!draft.deleted())titleSelection={fileId:id(),value:title(),range:{start,end}};}}
     onChange={event=>draft.change({title:event.value})} onCompositionChange={event=>event.composing?draft.composing.set(true):draft.resume()} onSubmit={()=>void draft.save()}
-    style={{flex:1,minWidth:0,padding:0,paddingRight:4,borderWidth:0,height:40,fontSize:width()<=680?26:documentWidth()<500?22:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
+    style={{flex:1,minWidth:0,padding:0,paddingRight:4,borderWidth:0,height:touch()?44:40,fontSize:width()<=680?26:documentWidth()<500?22:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
   </View>;
  return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
   <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
@@ -232,7 +232,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
       <Button variant="ghost" label={value} width={touch()&&value.length<2?44:undefined} height={touch()?44:24} fontSize={12} press={()=>{tree.showTag(value);navigation.set(true);}}/>
       <Button variant="icon" icon="reeflat-close" disabled={controlsDisabled()} size={12} label={t("removeTag",[value])} height={touch()?44:24} width={touch()?44:20} press={()=>draft.change({tags:tags().filter((_,i)=>i!==index)})}/>
      </View>)}
-     {tagging()?<Input accessibilityLabel={t("documentTag")} ref={node=>tagField=node} value={tag()} placeholder={t("tagName")} onChange={event=>tag.set(event.value)} onCompositionChange={event=>tagIME=event.composing}
+     {tagging()?<Input variant="compact" accessibilityLabel={t("documentTag")} ref={node=>tagField=node} value={tag()} placeholder={t("tagName")} onChange={event=>tag.set(event.value)} onCompositionChange={event=>tagIME=event.composing}
       onSubmit={()=>finishTag()} onBlur={()=>finishTag()} style={{width:128,height:touch()?44:28,color:theme().text,backgroundColor:theme()["input-bg"]}}/>:
       <View style={{opacity:touch()||tagHover()?1:0}}><Button variant="ghost" icon="reeflat-tag" color={theme()["text-muted"]} label={t("addDocumentTag")} height={touch()?44:24} size={14} fontSize={12} disabled={controlsDisabled()} press={addTag}/></View>}
      {!!tagError()&&<Text role="alert" style={{color:theme().danger}}>{tagError()}</Text>}

@@ -1,5 +1,5 @@
 import {View,Text,signal,untracked,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {Button,ring,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {DateInput,TimeInput,anchored} from "../../../apps/ui/DateControls";
@@ -300,7 +300,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
   return <View style={{paddingHorizontal:inline&&!p.narrow?16:8,paddingVertical:4,gap:4,borderRadius:8,borderWidth:inline?0:1,borderColor:theme()["border-soft"],backgroundColor:inline?"transparent":theme()["surface-soft"]}}
    captureKeys={composing()?[]:["mod+Enter"]} onKeyDown={e=>{if(e.key==="Enter"&&(e.modifiers.control||e.modifiers.platform)&&!e.isComposing&&!e.repeat&&substantive(item()))void submitJot();}}>
    <View class="flex-row items-center">
-    <Input accessibilityLabel={t("journal.quickJotBody")} placeholder={t("journal.jotDownThisMoment")} value={item().body} readonly={blocked()} multiline
+    <Input variant="joined" accessibilityLabel={t("journal.quickJotBody")} placeholder={t("journal.jotDownThisMoment")} value={item().body} readonly={blocked()} multiline
      onFocus={()=>{if(!p.readOnly)expanded.set(true);}} onBlur={()=>setTimeout(()=>{if(!pending()&&!composing())expanded.set(false);},180)}
      onCompositionChange={e=>composition(e.composing)} onChange={e=>change({body:e.value})}
      style={{flex:1,fontSize:14,color:theme().text,paddingVertical:expanded()?12:6,paddingHorizontal:0,height:expanded()?74:bar,placeholderColor:theme()["text-muted"]}}/>

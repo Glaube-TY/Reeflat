@@ -1,6 +1,6 @@
 import {View,Text,Scroll,signal,cleanup,effect,untracked,type ViewRef} from "nsh";
 import type {JSX} from "nsh/jsx-runtime";
-import {Input} from "nsh/base";
+import {Input} from "../../../apps/ui/FormControls";
 import {Button,Icon,ring} from "../../../apps/ui/ShellControls";
 import {VirtualList} from "../../../apps/ui/SharedControls";
 import {DocumentIcon} from "../../../apps/ui/DocumentIcon";
@@ -185,10 +185,10 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
    <Button variant="icon" icon="reeflat-fold-vertical" label={t(tab()==="outline"?"foldAll":tab()==="tags"?"collapseTags":"collapseNoteTree")} height={size()} width={size()} press={()=>tab()==="outline"?p.fold(true):expanded.set(new Set([...expanded()].filter(key=>key.startsWith("#")!==(tab()==="tags"))))}/>
    {p.single&&settingsButton()}
   </View>
-  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,height:p.touch?44:36,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
-   <Icon name="reeflat-search" size={15}/><Input onFocus={()=>focusedSearch.set(true)} onBlur={()=>focusedSearch.set(false)} value={drafts()[tab()]} accessibilityLabel={placeholder()} placeholder={placeholder()} onCompositionChange={event=>{composing=event.composing;search(drafts()[tab()]);}} onChange={event=>search(event.value)}
-    style={{flex:1,color:theme().text,placeholderColor:theme()["text-secondary"],fontSize:14,borderWidth:0,padding:0,backgroundColor:"transparent"}}/>
-   {!!drafts()[tab()]&&<Button label={t("clearSearch")} variant="icon" icon="reeflat-close" size={13} press={()=>search("")}/>}
+  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,height:p.touch?46:36,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
+   <Icon name="reeflat-search" size={15}/><Input variant="joined" onFocus={()=>focusedSearch.set(true)} onBlur={()=>focusedSearch.set(false)} value={drafts()[tab()]} accessibilityLabel={placeholder()} placeholder={placeholder()} onCompositionChange={event=>{composing=event.composing;search(drafts()[tab()]);}} onChange={event=>search(event.value)}
+    style={{flex:1,height:p.touch?44:34}}/>
+   {!!drafts()[tab()]&&<Button width={p.touch?44:32} height={p.touch?44:32} label={t("clearSearch")} variant="icon" icon="reeflat-close" size={13} press={()=>search("")}/>}
   </View>
   {p.single&&<View class="flex-row items-center" style={{paddingHorizontal:4,borderRadius:22,backgroundColor:theme()["surface-soft"]}}>
    {tabs.map((page,i)=><View class="flex-1 justify-center" role="button" focusable accessibilityLabel={t(["noteTree","outline","tags"][i])} onPress={()=>switchTo(page)} style={{height:44}}>

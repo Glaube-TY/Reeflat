@@ -1,6 +1,6 @@
 import {Text,Scroll,View,signal,effect,cleanup,untracked,computed,type ScrollRef,type ViewRef} from "nsh";
 import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
-import {Input} from "nsh/base";
+import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
@@ -256,7 +256,7 @@ export function JournalView(p:ViewProps){
     <Button variant="text" height={bar} label={t("journal.retry")} press={()=>init(true)}/></View>}
    {tool()==="search"&&<View class="flex-row items-center" style={{gap:6,paddingTop:20}}>
     <View class="flex-row items-center" style={{flex:1,height:bar,borderWidth:1,borderRadius:6,borderColor:searchFocused()?theme().accent:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
-     <Input ref={node=>{searchInput=node;requestAnimationFrame(()=>node?.focus());}} onFocus={()=>searchFocused.set(true)} onBlur={()=>searchFocused.set(false)} accessibilityLabel={t("journal.findInEntries")} value={search()} maxLength={160} placeholder={t("journal.searchEntries")}
+     <Input variant="joined" ref={node=>{searchInput=node;requestAnimationFrame(()=>node?.focus());}} onFocus={()=>searchFocused.set(true)} onBlur={()=>searchFocused.set(false)} accessibilityLabel={t("journal.findInEntries")} value={search()} maxLength={160} placeholder={t("journal.searchEntries")}
      onChange={e=>{search.set(e.value);if(!e.value)query.set("");}} onCompositionChange={e=>{composing=e.composing;}} submitBehavior="submit" onSubmit={find}
      style={{height:bar-2,flex:1,fontSize:14,paddingHorizontal:10,placeholderColor:theme()["text-muted"],color:theme().text}}/>
      {!!search()&&<Button variant="icon" size={14} width={touch?44:30} height={bar-2} label={p.locale==="zh"?"清除搜索":"Clear search"} icon="reeflat-close" press={()=>{search.set("");query.set("");searchInput.focus();}}/>}
