@@ -1,4 +1,4 @@
-import {Image,Text,safeAreaInsets,keyboardFrame,View,Scroll,signal,cleanup,effect,windowSize,type ViewRef} from "nsh";
+import {Image,Text,safeAreaInsets,keyboardFrame,View,Scroll,signal,cleanup,windowSize,type ViewRef,type ScrollRef} from "nsh";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
@@ -32,37 +32,87 @@ export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boo
   </View>
  </View>)}</View>;
 }
-export async function presentNotificationCenter(options:{locale:Language;trigger?:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
- const key="notification-center";
- if(layers.top()?.key===key){await layers.dismiss("programmatic");return;}
- const measured=await options.trigger?.measure();if(!measured&&!options.compact)return;
- presentLayer({key,kind:"popover",placement:options.compact?"bottom":"anchor-side",
-  anchor:measured?{...measured.pagePosition,...measured.bounds.size}:undefined,
-  returnFocus:()=>options.trigger?.focus(),content:()=><View style={{width:Math.min(400,windowSize().width-16),maxHeight:windowSize().height*.7,padding:8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:10,backgroundColor:tokens()["popover-bg"]}}><NotificationCenter {...options}/></View>});
+type LocateNotice=(jobId:string,permitted?:()=>boolean)=>Promise<void>;
+const centers=new WeakMap<object,LocateNotice>();
+async function locateNotice(entry:object,jobId:string,permitted?:()=>boolean){
+ if(!centers.has(entry))await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+ const locate=centers.get(entry);
+ const visible=()=>layers.top()===entry&&(!permitted||permitted());
+ if(!locate||!visible())throw Error("cancelled");
+ await locate(jobId,visible);
 }
-export function NotificationCenter(props:{locale:Language;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke}){
+export async function presentNotificationCenter(options:{locale:Language;trigger?:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke;permitted?:()=>boolean}){
+ const key="notification-center";
+ const previous=layers.top();
+ if(previous?.key===key){
+  if(options.highlight)return locateNotice(previous,options.highlight,options.permitted);
+  await layers.dismiss("programmatic");return;
+ }
+ const measured=await options.trigger?.measure();
+ if(layers.top()!==previous||!measured&&!options.compact||options.permitted&&!options.permitted())throw Error("cancelled");
+ const entry:Parameters<typeof presentLayer>[0]={key,kind:"popover",placement:options.compact?"bottom":"anchor-side",
+  anchor:measured?{...measured.pagePosition,...measured.bounds.size}:undefined,
+  returnFocus:()=>options.trigger?.focus(),content:()=><View style={{width:Math.min(400,windowSize().width-16),maxHeight:windowSize().height*.7,padding:8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:10,backgroundColor:tokens()["popover-bg"]}}><NotificationCenter {...options} bind={locate=>centers.set(entry,locate)}/></View>};
+ presentLayer(entry);
+ if(options.highlight)await locateNotice(entry,options.highlight,options.permitted);
+}
+export function NotificationCenter(props:{locale:Language;navigate:(route:NoticeRoute)=>Promise<void>;invoke?:NoticeInvoke;bind?:(locate:LocateNotice)=>void}){
  const recent=sessionProjection<ReturnType<typeof notificationCenter>>("notifications","center");
  const center=props.invoke?notificationCenter(props.invoke):recent.peek()??notificationCenter();
  if(!props.invoke)recent.save(center);
  const history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);
- let active=true,revision=0;
+ const highlighted=signal("");
+ let active=true,revision=0,scroll:ScrollRef,heading:ViewRef,target:ViewRef|undefined;
  cleanup(()=>{active=false;revision++;});
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
  const button=(label:string,run:()=>void,disabled=false)=><View class="justify-center" style={{height:24,paddingHorizontal:4,borderRadius:4}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} role="button" focusable disabled={disabled} accessibilityLabel={label} onPress={run}><Text style={{fontSize:12.13,color:tokens()["text-muted"]}}>{label}</Text></View>;
  async function refresh(past:boolean){
-  const order=++revision;fault.set(false);
+  const order=++revision;fault.set(false);highlighted.set("");history.set(past);
   try{await Promise.all((past?["history"]:["pending","upcoming"] as Feed[]).map(feed=>center.list(feed as Feed)));}catch{if(active&&revision===order)fault.set(true);}
   if(active&&revision===order)epoch.set(epoch()+1);
  }
- effect(()=>{void refresh(history());});
+ async function locate(jobId:string,permitted?:()=>boolean){
+  const order=++revision;
+  const check=()=>{if(!active||order!==revision||permitted&&!permitted())throw Error("cancelled");};
+  fault.set(false);highlighted.set("");
+  try{
+   for(const feed of ["pending","history","upcoming"] as const){
+    let page=await center.list(feed);
+    check();
+    while(page){
+     if(page.items.some(item=>item.jobId===jobId)){
+      target=undefined;history.set(feed==="history");highlighted.set(jobId);epoch.set(epoch()+1);
+      await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+      check();
+      const row=target as ViewRef|undefined;
+      if(!row)throw Error("view_unavailable");
+      const [start,position]=await Promise.all([heading.measure(),row.measure()]);
+      check();
+      if(!start||!position)throw Error("view_unavailable");
+      scroll.scrollTo({y:Math.max(0,position.pagePosition.y-start.pagePosition.y-8),animated:false});
+      row.focus();return;
+     }
+     if(!page.nextCursor)break;
+     const count=page.items.length;
+     page=await center.list(feed,true);
+     check();
+     if(!page||page.items.length<=count)break;
+    }
+   }
+   throw Error("not_found");
+  }catch(error){if(active&&order===revision&&(!permitted||permitted()))fault.set(true);throw error;}
+ }
+ props.bind?.(locate);
+ void refresh(false);
  async function act(run:()=>Promise<unknown>){
   if(busy())return;busy.set(true);fault.set(false);
   try{await run();}catch{if(active)fault.set(true);}finally{if(active){busy.set(false);epoch.set(epoch()+1);}}
  }
- const reveal=()=>{history.set(false);void refresh(false);};
+ const reveal=(jobId?:string)=>{if(jobId)void locate(jobId).catch(()=>{});else void refresh(false);};
  function row(item:Notice,feed:Feed){
   const label=delivery[item.deliveryState],source= item.provider==="tasks"?t("notificationSourceTasks"):item.provider==="calendar"?t("calendar"):t("notificationSourceExtension",[item.provider]);
-  return <View style={{borderWidth:1,borderColor:tokens().border,borderRadius:6,padding:8,gap:4}}><View role="button" focusable accessibilityLabel={item.payload.title[props.locale]} onPress={()=>void act(()=>center.open({jobId:item.jobId},props.navigate,reveal))}>
+  const selected=item.jobId===highlighted();
+  return <View style={{borderWidth:1,borderColor:selected?tokens().accent:tokens().border,backgroundColor:selected?tokens()["accent-soft"]:undefined,borderRadius:6,padding:8,gap:4}}><View ref={node=>{if(selected)target=node;}} testID={selected?"notification-highlight":undefined} role="button" focusable accessibilityLabel={item.payload.title[props.locale]} onPress={()=>void act(()=>center.open({jobId:item.jobId},props.navigate,reveal))}>
    <Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{source}</Text><Text style={{fontSize:14,fontWeight:600,color:tokens().text}}>{item.payload.title[props.locale]}</Text>{feed!=="upcoming"&&!!item.payload.body[props.locale]&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{item.payload.body[props.locale]}</Text>}
    <Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{clockLabel(props.locale,item.fireAt)}</Text>{!!item.conflictCount&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{t("notificationSameTime",[item.conflictCount])}</Text>}{!!label&&<Text style={{fontSize:12.13,lineHeight:18,color:tokens()["text-muted"]}}>{t(label)}</Text>}
   </View>{feed==="pending"&&item.status!=="dispatching"&&button(t("markRead"),()=>void act(()=>center.markRead(item)),busy())}</View>;
@@ -76,7 +126,7 @@ export function NotificationCenter(props:{locale:Language;navigate:(route:Notice
    {page?.nextCursor&&button(t("moreNotifications"),()=>void act(()=>center.list(feed,true)),busy())}
   </View>;
  }
- return <Scroll><View class="flex-row items-center justify-between"><Text style={{fontSize:15.87,fontWeight:600,color:tokens().text}}>{t("notifications")}</Text>{button(t(history()?"notificationCurrent":"notificationHistory"),()=>history.set(!history()))}</View>
+ return <Scroll ref={node=>scroll=node}><View ref={node=>heading=node} class="flex-row items-center justify-between"><Text style={{fontSize:15.87,fontWeight:600,color:tokens().text}}>{t("notifications")}</Text>{button(t(history()?"notificationCurrent":"notificationHistory"),()=>void refresh(!history()))}</View>
   {fault()&&<View><Text role="alert">{t("notificationStateIsUnconfirmedRefreshToCheck")}</Text>{button(t("retry"),()=>void refresh(history()))}</View>}
   {history()?feedView("history"):<>{feedView("pending")}{feedView("upcoming")}</>}
  </Scroll>;

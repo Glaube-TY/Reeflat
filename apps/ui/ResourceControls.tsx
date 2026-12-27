@@ -1,9 +1,11 @@
-import {View,Text,Scroll,Image,signal,computed,effect,cleanup,pixelRatio,type ViewRef,type ScrollRef} from "nsh";
+import {View,Text,Scroll,Image,signal,computed,effect,cleanup,untracked,pixelRatio,type ViewRef,type ScrollRef} from "nsh";
 import {Tooltip} from "nsh/base";
 import {Icon,contextMenu,ring,type Item} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
-import {resourceIconPixels,resourceImage,resourceTile,type ResourceDisplay} from "./shared-controls";
+import {resourceIconPixels,resourceTile,type ResourceDisplay} from "./shared-controls";
+import {resourceIdentity,resourcePictures} from "./resource-icons";
+import {authorization} from "./workbench";
 import type {ResourceItem} from "../../sdk/plugin/resource-client";
 import type {Point} from "./layers";
 
@@ -78,69 +80,63 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
  const bounds=signal({width:0,height:0}),offset=signal(0);
  const geometry=computed(()=>resourceGeometry(bounds().width,bounds().height,p.display,p.tree,p.tree&&p.touch,p.fitWidth?p.items.length:undefined));
  let scroll:ScrollRef;
- const nodes=new Map<string,ViewRef>(),images=new Map<string,Promise<string|null>>();
- let tail=Promise.resolve();
- function readIcon(id:string,size:number){
-  const pixels=resourceIconPixels(size,pixelRatio()),scope=p.scope,key=JSON.stringify([scope,id,pixels]);
-  let promise=images.get(key);
-  if(!promise){
-   promise=tail.then(async()=>{
-    if(!nodes.has(id)||p.scope!==scope||p.busy){images.delete(key);return null;}
-    try{return resourceImage(await p.icon(id,pixels));}catch{images.delete(key);return null;}
-   });
-   images.set(key,promise);
-   tail=promise.then(()=>{});
-  }
-  return promise;
- }
- effect(()=>{void p.scope;images.clear();});
+ const nodes=new Map<string,ViewRef>(),pictures=resourcePictures();
+ const scope=computed(()=>JSON.stringify([authorization(),p.scope]));
+ const pixels=computed(()=>resourceIconPixels(geometry().size,pixelRatio()));
+ effect(()=>pictures.retain(new Set(p.items.map(row=>resourceIdentity(scope(),row)))));
  function move(index:number){
   const row=p.items[index];if(!row)return;
   const g=geometry(),start=(g.column&&!g.horizontal?index%g.count:Math.floor(index/g.count))*g.step,end=start+g.step+g.gap;
   const position=Math.max(0,start<offset()?start:end>offset()+g.extent?end-g.extent:offset());
   scroll.scrollTo(g.horizontal?{x:position,animated:false}:{y:position,animated:false});
   offset.set(position);p.select(row.id);
-  requestAnimationFrame(()=>nodes.get(row.id)?.focus());
+  const current=scope();
+  requestAnimationFrame(()=>{if(current===scope())nodes.get(row.id)?.focus();});
  }
  p.bind({focus:id=>nodes.get(id)?.focus(),reset:()=>{offset.set(0);scroll?.scrollTo({x:0,y:0,animated:false});}});
  const first=computed(()=>Math.max(0,Math.floor(offset()/geometry().step)-2));
  const visible=computed(()=>{
-  const g=geometry(),start=first(),end=start+Math.ceil(g.extent/g.step)+5,items=p.items;
-  if(!g.column||g.horizontal)return items.slice(start*g.count,end*g.count).map((row,i)=>({row,index:start*g.count+i}));
+  const g=geometry(),start=first(),end=start+Math.ceil(g.extent/g.step)+5,items=p.items,current=scope();
+  const entry=(row:ResourceRow,index:number)=>({row,index,key:JSON.stringify([current,row.id])});
+  if(!g.column||g.horizontal)return items.slice(start*g.count,end*g.count).map((row,i)=>entry(row,start*g.count+i));
   const rows=[];
   for(let base=0;base<items.length;base+=g.count){
-   for(let i=start;i<Math.min(end,g.count)&&base+i<items.length;i++)rows.push({row:items[base+i],index:base+i});
+   for(let i=start;i<Math.min(end,g.count)&&base+i<items.length;i++)rows.push(entry(items[base+i],base+i));
   }
   return rows;
  });
  const length=computed(()=>(geometry().column&&!geometry().horizontal?Math.min(p.items.length,geometry().count):Math.ceil(p.items.length/geometry().count))*geometry().step+geometry().gap);
- function Entry({row,index}:{row:ResourceRow;index:number}){
-  const image=signal<string|null>(null),selected=()=>p.selected===row.id;
+ function Entry(entry:{row:ResourceRow;index:number}){
+  const id=entry.row.id,selected=()=>p.selected===id;
+  const identity=computed(()=>resourceIdentity(scope(),entry.row));
+  const image=signal(untracked(()=>pictures.peek(identity(),pixels())));
+  const hasImage=computed(()=>!!image()),display=pictures.bind(image.set);
   let node:ViewRef;
-  cleanup(()=>{if(nodes.get(row.id)===node)nodes.delete(row.id);});
+  cleanup(()=>{if(nodes.get(id)===node)nodes.delete(id);});
   effect(()=>{
-   const scope=p.scope,size=geometry().size;
-   if(p.busy)return;
-   image.set(null);
-   void readIcon(row.id,size).then(source=>{if(scope===p.scope&&size===geometry().size)image.set(source);});
+   const name=identity(),size=pixels();
+   return display(name,size,p.busy?undefined:async()=>{
+    if(!nodes.has(id)||p.busy||name!==identity()||size!==pixels())return null;
+    return p.icon(id,size);
+   });
   });
   let held=false;
-  const activate=()=>{if(!p.busy)p.activate(row);};
-  const menu=(point?:Point)=>{if(!p.busy){p.select(row.id);p.menu(row,node,point);}};
-  const indent=()=>Math.min((row.depth??0)*16,Math.max(0,bounds().width-96));
+  const activate=()=>{if(!p.busy)p.activate(entry.row);};
+  const menu=(point?:Point)=>{if(!p.busy){p.select(id);p.menu(entry.row,node,point);}};
+  const indent=()=>Math.min((entry.row.depth??0)*16,Math.max(0,bounds().width-96));
   const position=()=>{
-   const g=geometry(),line=Math.floor(index/g.count),slot=index%g.count;
+   const g=geometry(),line=Math.floor(entry.index/g.count),slot=entry.index%g.count;
    return {top:g.gap+(g.column?slot:line)*(g.cellHeight+g.gap),left:g.gap+(g.column?line:slot)*(g.cellWidth+g.gap),width:g.cellWidth,height:g.cellHeight};
   };
   return <View class="absolute flex-row" style={{...position(),paddingLeft:p.tree?indent():0,backgroundColor:selected()?theme()["surface-selected"]:"transparent",borderRadius:p.tree?0:6}}>
-   {p.tree&&<View class="items-center justify-center" role="button" accessibilityLabel={p.expandLabel(!!row.expanded)} disabled={row.expanded===undefined} focusVisibleStyle={ring()} onPress={()=>{if(!p.busy)p.activate(row,true);}} style={{width:p.touch?44:18,height:p.touch?44:24,alignSelf:"center"}}>
-    <Icon name={row.expanded?"reeflat-chevron-down":"reeflat-chevron-right"} size={14} color={row.expanded===undefined?"transparent":theme()["text-muted"]}/>
+   {p.tree&&<View class="items-center justify-center" role="button" accessibilityLabel={p.expandLabel(!!entry.row.expanded)} disabled={entry.row.expanded===undefined} focusVisibleStyle={ring()} onPress={()=>{if(!p.busy)p.activate(entry.row,true);}} style={{width:p.touch?44:18,height:p.touch?44:24,alignSelf:"center"}}>
+    <Icon name={entry.row.expanded?"reeflat-chevron-down":"reeflat-chevron-right"} size={14} color={entry.row.expanded===undefined?"transparent":theme()["text-muted"]}/>
    </View>}
-   <View ref={ref=>{node=ref;nodes.set(row.id,ref);}} role="button" accessibilityLabel={row.title} focusable onFocus={()=>p.select(row.id)} focusVisibleStyle={{...ring(),outlineOffset:p.tree?-2:2}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}
+   <View ref={ref=>{node=ref;nodes.set(id,ref);}} role="button" accessibilityLabel={entry.row.title} focusable onFocus={()=>p.select(id)} focusVisibleStyle={{...ring(),outlineOffset:p.tree?-2:2}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}
     style={{flex:1,flexDirection:p.tree?"row":"column",alignItems:"center",padding:p.tree?0:4,paddingHorizontal:4,gap:p.tree?4:6,borderWidth:p.tree?0:1,borderColor:selected()?theme().accent:"transparent",borderRadius:p.tree?0:6}}
     onTouchStartCapture={()=>held=false}
     onLongPress={event=>{if(p.touch){held=true;menu(event.pagePosition);}}}
-    onPress={event=>{if(held||p.busy)return;node.focus();p.select(row.id);if(opensOnPress(row,event.clickCount,p.touch&&!p.tree,!!p.browser))activate();}}
+    onPress={event=>{if(held||p.busy)return;node.focus();p.select(id);if(opensOnPress(entry.row,event.clickCount,p.touch&&!p.tree,!!p.browser))activate();}}
     onContextMenu={event=>{if(!held)menu(event.pagePosition);}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Enter","shift+f10"]}
     onKeyDown={event=>{
      const key=event.key;
@@ -148,21 +144,21 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
      if(key==="Enter"){activate();return;}
      if(!key.startsWith("Arrow")&&key!=="Home"&&key!=="End")return;
      if(p.tree&&(key==="ArrowRight"||key==="ArrowLeft")){
-      if(row.expanded===(key==="ArrowLeft"))activate();
-      else if(key==="ArrowLeft")move(p.items.findIndex(item=>item.id===row.id.split("/").slice(0,-1).join("/")));
-      else if(row.expanded&&(p.items[index+1]?.depth??0)>(row.depth??0))move(index+1);
+      if(entry.row.expanded===(key==="ArrowLeft"))activate();
+      else if(key==="ArrowLeft")move(p.items.findIndex(item=>item.id===id.split("/").slice(0,-1).join("/")));
+      else if(entry.row.expanded&&(p.items[entry.index+1]?.depth??0)>(entry.row.depth??0))move(entry.index+1);
       return;
      }
-     move(adjacent(key,index,p.items.length,geometry().count,geometry().column));
+     move(adjacent(key,entry.index,p.items.length,geometry().count,geometry().column));
     }}>
-    {image()?<Image src={image()!} style={{width:geometry().size,height:geometry().size}}/>:<Icon name={row.kind==="directory"?"reeflat-files":row.kind==="file"?"reeflat-notes":row.kind==="link"?"reeflat-link":"reeflat-launcher"} size={geometry().size} color={theme()["text-muted"]}/>}
-    <Text style={{numberOfLines:p.tree?1:2,fontSize:12.133,lineHeight:18.2,color:p.tree&&selected()?theme().accent:theme().text,textAlign:p.tree?"left":"center",flexShrink:1}}>{row.title}</Text>
+    {hasImage()?<Image src={image()!} style={{width:geometry().size,height:geometry().size}}/>:<Icon name={entry.row.kind==="directory"?"reeflat-files":entry.row.kind==="file"?"reeflat-notes":entry.row.kind==="link"?"reeflat-link":"reeflat-launcher"} size={geometry().size} color={theme()["text-muted"]}/>}
+    <Text style={{numberOfLines:p.tree?1:2,fontSize:12.133,lineHeight:18.2,color:p.tree&&selected()?theme().accent:theme().text,textAlign:p.tree?"left":"center",flexShrink:1}}>{entry.row.title}</Text>
    </View>
   </View>;
  }
  return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>offset.set(geometry().horizontal?event.offset.x:event.offset.y)}>
   <View style={{width:geometry().horizontal?length():bounds().width,height:geometry().horizontal?bounds().height:length()}}>
-   {visible().map(entry=><Entry row={entry.row} index={entry.index}/>)}
+   <Each of={visible()} key={entry=>entry.key}>{entry=><Entry row={entry().row} index={entry().index}/>}</Each>
   </View>
  </Scroll>;
 }

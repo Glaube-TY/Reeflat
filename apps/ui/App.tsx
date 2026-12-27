@@ -16,7 +16,7 @@ import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup"
 import {Button,shellTitlebar} from "./ShellControls";
 import {authorization,workbenchReceiver,type Receiver,acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
 
-type Reminder = {jobId:string, status:string, fireAt:number, payload:{title:{zh:string,en:string}}};
+type Reminder = {jobId:string, status:string, deliveryState:string, scheduleState:string, fireAt:number, payload:{title:{zh:string,en:string}}};
 
 function StartupScreen() {
   const state = signal("");
@@ -153,7 +153,9 @@ function StartupScreen() {
         if (!active || seen.has(item.jobId) || item.status==="dispatching") continue;
         seen.add(item.jobId);
         if (initial || item.fireAt<started-1500 || !["unavailable","permission-denied","failed"].includes(item.status)) continue;
-        if (feedback.visible().length>=3 || !await host.call<boolean>("claimToast",item.jobId) || !active) continue;
+        const desktop=seed().desktop;
+        if(desktop&&(item.status!=="failed"||item.deliveryState!=="failed"||item.scheduleState!=="planned"||lifecycle()!=="active"))continue;
+        if (feedback.visible().length>=3 || !await host.call<boolean>("claimToast",item.jobId).catch(()=>false) || !active || desktop&&lifecycle()!=="active") continue;
         const toast=feedback.show(item.payload.title[language()],{key:"reminder-"+item.jobId,tone:"warning",duration:9000,
           action:{label:language()==="zh"?"查看":"View",run:()=>void showReminder(item.jobId).catch(()=>feedback.show(translate(language(),"workbench.theComponentIsUnavailable"),{tone:"error"}))}});
         notices.set(item.jobId,toast);

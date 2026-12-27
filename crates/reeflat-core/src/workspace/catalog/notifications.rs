@@ -9,6 +9,7 @@ pub(super) struct Reminders {
     revision: u64,
     account: String,
     clicks: BTreeMap<String, (Instant, String, String, String)>,
+    fallbacks: BTreeMap<String, (Instant, String, i64)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -277,6 +278,7 @@ impl Host {
                 None
             } else {
                 reminders.clicks.clear();
+                reminders.fallbacks.clear();
                 reminders.revision = 0;
                 Some(std::mem::replace(&mut reminders.account, account.clone()))
             }
@@ -462,7 +464,27 @@ impl Host {
                     "accepted" | "failed" | "permission-denied" | "unavailable" => result.as_str(),
                     _ => "unknown",
                 };
-                self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET delivery_state=?,updated_at=? WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![outcome,ms(),id,generation])?;
+                let updated=self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET delivery_state=?,updated_at=? WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![outcome,ms(),id,generation])?;
+                if updated == 1
+                    && self.options.backend == "windows"
+                    && outcome == "failed"
+                    && policy["showPreview"] == true
+                {
+                    let mut reminders = self.reminders.lock().unwrap();
+                    reminders
+                        .fallbacks
+                        .retain(|_, (since, _, _)| since.elapsed() < Duration::from_secs(15));
+                    if reminders.account == account && reminders.fallbacks.len() < 12 {
+                        reminders.fallbacks.insert(
+                            id.to_owned(),
+                            (
+                                Instant::now(),
+                                string(job, "state").into(),
+                                number(&policy, "version"),
+                            ),
+                        );
+                    }
+                }
                 self.wake.notify_all();
             }
         }
@@ -475,26 +497,165 @@ impl Host {
         let mut rows = stmt.query([&b.installation, b.key()])?;
         let mut items = vec![];
         while let Some(row) = rows.next()? {
-            let get = |i: usize| row.get::<_, String>(i);
-            let key = get(0)?;
-            let hash = get(10)?;
-            let generation = row.get::<_, i64>(8)?;
-            let payload = get(9)?;
-            require(hash == digest(&payload), BAD)?;
-            let state = job_state(&key, &hash, generation);
-            let delivery = get(12)?;
-            let schedule = get(7)?;
-            let read = row.get::<_, Option<i64>>(14)?;
-            let status = if read.is_some() {
-                "dismissed"
-            } else if delivery == "none" {
-                &schedule
-            } else {
-                &delivery
-            };
-            items.push(json!({"jobId":key,"installationId":b.installation,"provider":b.key(),"sourceKey":get(3)?,"notificationId":get(4)?,"occurrenceKey":get(5)?,"fireAt":row.get::<_,i64>(6)?,"payload":serde_json::from_str::<Value>(&payload)?,"state":state,"status":status,"updatedAt":row.get::<_,i64>(16)?,"scheduleState":schedule,"scheduleGeneration":generation,"deliveryState":delivery,"deliveredAt":row.get::<_,Option<i64>>(13)?,"readAt":read,"clearedAt":row.get::<_,Option<i64>>(15)?,"target":row.get::<_,Option<String>>(11)?.map(|v|serde_json::from_str::<Value>(&v)).transpose()?}));
+            items.push(Self::decode_job(row)?);
         }
         Ok(items)
+    }
+    fn decode_job(row: &rusqlite::Row<'_>) -> Result<Value> {
+        let get = |i: usize| row.get::<_, String>(i);
+        let key = get(0)?;
+        let hash = get(10)?;
+        let generation = row.get::<_, i64>(8)?;
+        let payload = get(9)?;
+        require(hash == digest(&payload), BAD)?;
+        let state = job_state(&key, &hash, generation);
+        let delivery = get(12)?;
+        let schedule = get(7)?;
+        let read = row.get::<_, Option<i64>>(14)?;
+        let status = if read.is_some() {
+            "dismissed"
+        } else if delivery == "none" {
+            &schedule
+        } else {
+            &delivery
+        };
+        Ok(
+            json!({"jobId":key,"installationId":get(1)?,"provider":get(2)?,"sourceKey":get(3)?,"notificationId":get(4)?,"occurrenceKey":get(5)?,"fireAt":row.get::<_,i64>(6)?,"payload":serde_json::from_str::<Value>(&payload)?,"state":state,"status":status,"updatedAt":row.get::<_,i64>(16)?,"scheduleState":schedule,"scheduleGeneration":generation,"deliveryState":delivery,"deliveredAt":row.get::<_,Option<i64>>(13)?,"readAt":read,"clearedAt":row.get::<_,Option<i64>>(15)?,"target":row.get::<_,Option<String>>(11)?.map(|v|serde_json::from_str::<Value>(&v)).transpose()?}),
+        )
+    }
+    fn notification_job<'a>(
+        &self,
+        sources: &'a [Arc<Binding>],
+        key: &str,
+    ) -> Result<(Value, &'a Arc<Binding>)> {
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let mut query =
+            stores.db[3].prepare_cached("SELECT * FROM notification_jobs WHERE job_id=?")?;
+        let mut rows = query.query([key])?;
+        let row = rows.next()?.ok_or(MISSING)?;
+        let installation: String = row.get(1)?;
+        let provider: String = row.get(2)?;
+        let binding = sources
+            .iter()
+            .find(|binding| binding.installation == installation && binding.key() == provider)
+            .ok_or(MISSING)?;
+        let job = Self::decode_job(row)?;
+        drop(rows);
+        drop(query);
+        drop(stores);
+        require(binding.current(), MISSING)?;
+        Ok((job, binding))
+    }
+    pub fn claim_desktop_toast(&self, key: &str) -> Result<bool> {
+        require(self.options.backend == "windows", DENIED)?;
+        let account = self.accounts.notification_account();
+        let (since, state, version) = {
+            let mut reminders = self.reminders.lock().unwrap();
+            require(!account.is_empty() && reminders.account == account, DENIED)?;
+            reminders.fallbacks.remove(key).ok_or(MISSING)?
+        };
+        let (job, _) = self.notification_job(&self.bindings_for_notifications(), key)?;
+        let policy = self.policy()?;
+        Ok(since.elapsed() < Duration::from_secs(15)
+            && policy["enabled"] == true
+            && policy["showPreview"] == true
+            && number(&policy, "version") == version
+            && job["status"] == "failed"
+            && job["scheduleState"] == "planned"
+            && job["state"] == state
+            && self.accounts.notification_account() == account)
+    }
+    fn notification_action(
+        &self,
+        ctx: &Context,
+        op: &str,
+        v: &Value,
+        account: &str,
+        sources: &[Arc<Binding>],
+    ) -> Result<Value> {
+        let time = ms();
+        let mut key = string(v, "jobId").to_owned();
+        let mut expected = string(v, "state").to_owned();
+        let mut policy_version = None;
+        if op.ends_with(".open") {
+            require(
+                shape(v, "", "token jobId")
+                    && key.is_empty() != string(v, "token").is_empty()
+                    && string(v, "token").len() <= 64,
+                INVALID,
+            )?;
+            require(
+                !account.is_empty()
+                    && ctx.session().is_none()
+                    && self.options.frontend != "service",
+                DENIED,
+            )?;
+            if key.is_empty() && self.options.backend == "windows" {
+                require(ctx.transport.is_empty() && !ctx.external_agent, DENIED)?;
+                let generation = self.root.generation().generation;
+                let click = ApplicationSettings::open(&self.options.settings)?.take_desktop_click(
+                    string(v, "token"),
+                    (&self.space, &generation, account),
+                    time,
+                )?;
+                key = click.job;
+                expected = click.state;
+                policy_version = Some(click.version);
+            } else if key.is_empty() {
+                let (created, id, state, owner) = self
+                    .reminders
+                    .lock()
+                    .unwrap()
+                    .clicks
+                    .remove(string(v, "token"))
+                    .ok_or(MISSING)?;
+                require(
+                    owner == account && created.elapsed() < Duration::from_secs(600),
+                    MISSING,
+                )?;
+                key = id;
+                expected = state;
+            }
+        }
+        let (job, binding) = self.notification_job(sources, &key)?;
+        require(self.accounts.notification_account() == account, DENIED)?;
+        require(expected.is_empty() || job["state"] == expected, CONFLICT)?;
+        if op.ends_with(".open") {
+            let check_policy = || -> Result<()> {
+                if let Some(version) = policy_version {
+                    let policy = self.policy()?;
+                    require(
+                        policy["enabled"] == true && number(&policy, "version") == version,
+                        MISSING,
+                    )?;
+                }
+                Ok(())
+            };
+            require(job["scheduleState"] == "planned", MISSING)?;
+            if !job["target"].is_null() {
+                let target = &job["target"];
+                let source = array(&binding.package.manifest, "entitySources")
+                    .iter()
+                    .find(|s| s["key"] == target["sourceKey"])
+                    .ok_or(MISSING)?;
+                self.check_entity(binding, source, string(target, "entityId"))?;
+                require(
+                    binding.current() && self.accounts.notification_account() == account,
+                    MISSING,
+                )?;
+                check_policy()?;
+                let open = &source["open"];
+                return Ok(
+                    json!({"jobId":key,"moduleKey":binding.key(),"viewKey":open["viewKey"],"detail":{"operationKey":open["operationKey"],"entityId":target["entityId"]}}),
+                );
+            }
+            check_policy()?;
+            return Ok(json!({"center":true,"jobId":key}));
+        }
+        require(valid_digest(&expected)&&self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET read_at=?,updated_at=? WHERE job_id=? AND schedule_generation=? AND delivery_state NOT IN ('none','dispatching')",params![time,time,key,number(&job,"scheduleGeneration")])?==1,CONFLICT)?;
+        self.changed();
+        Ok(json!(true))
     }
     pub(super) fn notifications(&self, ctx: &Context, op: &str, v: &Value) -> Result<Value> {
         let native = self.options.platform.is_some();
@@ -543,6 +704,12 @@ impl Host {
             let b = &caller(ctx)?.binding;
             sources.retain(|s| Arc::ptr_eq(s, b));
         }
+        if matches!(
+            op,
+            "platform.notifications.dismiss" | "platform.notifications.open"
+        ) {
+            return self.notification_action(ctx, op, v, &account, &sources);
+        }
         for b in &sources {
             jobs.extend(self.jobs_for(b)?)
         }
@@ -590,82 +757,6 @@ impl Host {
                 Ok(
                     json!({"bucketStart":start,"bucketEnd":start+width,"coverageUntil":until,"count":jobs.len(),"items":jobs}),
                 )
-            }
-            "platform.notifications.dismiss" | "platform.notifications.open" => {
-                let mut key = string(v, "jobId").to_owned();
-                let mut expected = string(v, "state").to_owned();
-                if op.ends_with(".open") {
-                    require(
-                        shape(v, "", "token jobId")
-                            && key.is_empty() != string(v, "token").is_empty()
-                            && string(v, "token").len() <= 64,
-                        INVALID,
-                    )?;
-                    require(
-                        !account.is_empty()
-                            && ctx.session().is_none()
-                            && self.options.frontend != "service",
-                        DENIED,
-                    )?;
-                    if key.is_empty() && self.options.backend == "windows" {
-                        require(ctx.transport.is_empty() && !ctx.external_agent, DENIED)?;
-                        let generation = self.root.generation().generation;
-                        let click = ApplicationSettings::open(&self.options.settings)?
-                            .take_desktop_click(
-                                string(v, "token"),
-                                (&self.space, &generation, &account),
-                                time,
-                            )?;
-                        key = click.job;
-                        expected = click.state;
-                    } else if key.is_empty() {
-                        let (created, id, state, owner) = self
-                            .reminders
-                            .lock()
-                            .unwrap()
-                            .clicks
-                            .remove(string(v, "token"))
-                            .ok_or(MISSING)?;
-                        require(
-                            owner == account && created.elapsed() < Duration::from_secs(600),
-                            MISSING,
-                        )?;
-                        key = id;
-                        expected = state;
-                    }
-                }
-                let job = jobs.iter().find(|j| j["jobId"] == key).ok_or(MISSING)?;
-                require(expected.is_empty() || job["state"] == expected, CONFLICT)?;
-                if op.ends_with(".open") {
-                    require(job["scheduleState"] == "planned", MISSING)?;
-                    if !job["target"].is_null() {
-                        let target = &job["target"];
-                        let binding = sources
-                            .iter()
-                            .find(|b| {
-                                job["installationId"] == b.installation
-                                    && job["provider"] == b.key()
-                            })
-                            .ok_or(MISSING)?;
-                        let source = array(&binding.package.manifest, "entitySources")
-                            .iter()
-                            .find(|s| s["key"] == target["sourceKey"])
-                            .ok_or(MISSING)?;
-                        self.check_entity(binding, source, string(target, "entityId"))?;
-                        require(
-                            binding.current() && self.accounts.notification_account() == account,
-                            MISSING,
-                        )?;
-                        let open = &source["open"];
-                        return Ok(
-                            json!({"jobId":key,"moduleKey":binding.key(),"viewKey":open["viewKey"],"detail":{"operationKey":open["operationKey"],"entityId":target["entityId"]}}),
-                        );
-                    }
-                    return Ok(json!({"center":true,"jobId":key}));
-                }
-                require(valid_digest(&expected)&&self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET read_at=?,updated_at=? WHERE job_id=? AND schedule_generation=? AND delivery_state NOT IN ('none','dispatching')",params![time,time,key,number(job,"scheduleGeneration")])?==1,CONFLICT)?;
-                self.changed();
-                Ok(json!(true))
             }
             "platform.notifications.list" => {
                 let feed = v["feed"].as_str().unwrap_or("pending");
@@ -870,6 +961,8 @@ mod tests {
         drop(settings);
         let settings = ApplicationSettings::open(folder.path())?;
         let scope = ("space", "generation", "account");
+        assert_eq!(settings.desktop_notification_workspace("invalid")?, None);
+        assert!(settings.take_desktop_click("invalid", scope, time).is_err());
         assert_eq!(
             settings
                 .desktop_notification_workspace(&tokens[1])?
@@ -967,7 +1060,15 @@ mod tests {
             assert_eq!(job["target"]["entityId"], target);
             let open =
                 |v| host.notifications(&Context::default(), "platform.notifications.open", &v);
+            let unrelated = digest("unrelated");
+            host.root.inner.lock().unwrap().db[3].execute(
+                "INSERT INTO notification_jobs SELECT ?,installation_id,module_key,source_key,notification_id,occurrence_key,fire_at,schedule_state,schedule_generation,payload_json,'broken',target_json,delivery_state,delivered_at,read_at,cleared_at,updated_at FROM notification_jobs WHERE job_id=?",
+                params![unrelated,string(job,"jobId")],
+            )?;
+            assert_eq!(open(json!({"jobId":unrelated})), Err(BAD));
             let route = open(json!({"jobId":job["jobId"]}))?;
+            host.root.inner.lock().unwrap().db[3]
+                .execute("DELETE FROM notification_jobs WHERE job_id=?", [unrelated])?;
             assert_eq!(
                 route,
                 json!({"jobId":job["jobId"],"moduleKey":"tasks","viewKey":"main","detail":{"operationKey":"open-task","entityId":target}})
@@ -975,6 +1076,11 @@ mod tests {
             let ticket = |elapsed, account: &str| test_click(host, job, elapsed, account);
             assert_eq!(open(ticket(601, &owner)?), Err(MISSING));
             assert_eq!(open(ticket(0, &id()?)?), Err(MISSING));
+            let mut stale = job.clone();
+            stale["state"] = json!(digest("stale"));
+            let invalid = test_click(host, &stale, 0, &owner)?;
+            assert_eq!(open(invalid.clone()), Err(CONFLICT));
+            assert_eq!(open(invalid), Err(MISSING));
             let current = ticket(0, &owner)?;
             assert_eq!(open(current.clone())?, route);
             assert_eq!(open(current), Err(MISSING));

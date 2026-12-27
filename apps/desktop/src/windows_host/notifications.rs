@@ -2,11 +2,13 @@ use super::*;
 use reeflat_core::workspace::ApplicationSettings;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     mem::ManuallyDrop,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
+    sync::atomic::AtomicBool,
     sync::{Mutex, mpsc::SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Data::Xml::Dom::XmlDocument,
@@ -382,7 +384,87 @@ pub(super) fn workspace(profile: &Path, token: &str) -> Option<PathBuf> {
 }
 
 const ACTIVATION_MESSAGE: usize = 0x52464e54;
-static CLICK: Mutex<Option<String>> = Mutex::new(None);
+const CAPACITY: usize = 12;
+const DEADLINE: Duration = Duration::from_secs(15);
+static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
+    sequence: 0,
+    pending: VecDeque::new(),
+});
+
+enum Phase {
+    Queued,
+    Checking,
+    Authorized(Value),
+    Delivered,
+}
+struct Ticket {
+    id: u64,
+    token: String,
+    deadline: Instant,
+    phase: Phase,
+}
+struct Inbox {
+    sequence: u64,
+    pending: VecDeque<Ticket>,
+}
+impl Inbox {
+    fn accept(&mut self, token: &str, now: Instant) -> bool {
+        if !valid_token(token) {
+            return false;
+        }
+        if self.pending.iter().any(|ticket| ticket.token == token) {
+            return true;
+        }
+        if self.pending.len() == CAPACITY {
+            eprintln!("notification queue full");
+            return false;
+        }
+        self.sequence += 1;
+        self.pending.push_back(Ticket {
+            id: self.sequence,
+            token: token.into(),
+            deadline: now + DEADLINE,
+            phase: Phase::Queued,
+        });
+        true
+    }
+
+    fn complete(&mut self, id: u64, outcome: &'static str) -> bool {
+        if self.pending.front().is_none_or(|ticket| ticket.id != id) {
+            return false;
+        }
+        self.pending.pop_front();
+        eprintln!("notification {outcome}");
+        if !self.pending.is_empty() {
+            notify(OPEN_REMINDER);
+        }
+        true
+    }
+    fn acknowledge(&mut self, reply: &Value, now: Instant) -> bool {
+        let Some(ticket) = self.pending.front() else {
+            return false;
+        };
+        if !matches!(ticket.phase, Phase::Delivered)
+            || ticket.deadline <= now
+            || reply["deliveryId"]
+                .as_str()
+                .and_then(|id| id.parse::<u64>().ok())
+                != Some(ticket.id)
+        {
+            return false;
+        }
+        let outcome = match reply["status"].as_str() {
+            Some("opened") => "opened",
+            Some("rejected") => "rejected",
+            _ => return false,
+        };
+        self.complete(ticket.id, outcome)
+    }
+}
+pub(super) fn accept(token: &str) -> bool {
+    INBOX.lock().unwrap().accept(token, Instant::now())
+}
+
 pub(super) fn queue(message: LPARAM) -> bool {
     let Some(packet) = (unsafe { (message.0 as *const COPYDATASTRUCT).as_ref() }) else {
         return false;
@@ -391,20 +473,8 @@ pub(super) fn queue(message: LPARAM) -> bool {
         return false;
     }
     let bytes = unsafe { std::slice::from_raw_parts(packet.lpData.cast::<u8>(), 32) };
-    let Ok(token) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    if !valid_token(token) {
-        return false;
-    }
-    let mut click = CLICK.lock().unwrap();
-    if click.is_some() {
-        return false;
-    }
-    *click = Some(token.into());
-    true
+    std::str::from_utf8(bytes).is_ok_and(accept)
 }
-
 pub(super) fn forward(window: HWND, token: &str) -> bool {
     let packet = COPYDATASTRUCT {
         dwData: ACTIVATION_MESSAGE,
@@ -427,33 +497,153 @@ pub(super) fn forward(window: HWND, token: &str) -> bool {
     }
 }
 
-pub(super) fn matches_workspace(profile: &Path, directory: &Path) -> bool {
-    let token = CLICK.lock().unwrap().clone();
-    token
-        .and_then(|token| workspace(profile, &token))
-        .is_some_and(|target| {
-            target.canonicalize().is_ok_and(|target| {
-                directory
-                    .canonicalize()
-                    .is_ok_and(|directory| target == directory)
-            })
-        })
-}
-
-pub(super) fn next_click() -> Option<String> {
-    CLICK.lock().unwrap().take()
-}
-
-pub(super) fn route(host: &Host, token: &str) -> Option<String> {
+pub(super) fn resolve(host: &Host, id: u64, token: String) {
     let result = reeflat_sync::public::call(
         &host.api(),
         &Context::default(),
         "platform.notifications.open",
         &json!({"token":token}),
     );
-    (result["ok"] == true).then(|| result["result"].to_string())
+    let mut inbox = INBOX.lock().unwrap();
+    let Some(ticket) = inbox
+        .pending
+        .front_mut()
+        .filter(|ticket| ticket.id == id && matches!(ticket.phase, Phase::Checking))
+    else {
+        return;
+    };
+    if result["ok"] != true {
+        inbox.complete(id, "invalid");
+    } else {
+        ticket.phase = Phase::Authorized(result["result"].clone());
+        notify(OPEN_REMINDER);
+    }
 }
 
+pub(super) fn register_activation(
+    channel: &nsh_engine::HostChannel,
+    ready: Arc<AtomicBool>,
+    requests: SyncSender<Work>,
+) {
+    channel.handle("notification.ready", move |call| {
+        if call.data() != true {
+            call.reject("invalid_argument");
+            return;
+        }
+        ready.store(true, Ordering::Release);
+        call.resolve(true.into());
+        notify(OPEN_REMINDER);
+    });
+    channel.handle("notification.ack", move |call| {
+        let acknowledged = call
+            .data()
+            .as_str()
+            .filter(|raw| raw.len() < 128)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .is_some_and(|reply| INBOX.lock().unwrap().acknowledge(&reply, Instant::now()));
+        call.resolve(acknowledged.into());
+    });
+    channel.handle("claimToast", move |call| enqueue(&requests, call));
+}
+
+impl Window {
+    pub(super) fn deliver_reminder(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let mut inbox = INBOX.lock().unwrap();
+        let Some(ticket) = inbox.pending.front_mut() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let id = ticket.id;
+        if now >= ticket.deadline {
+            let outcome = if matches!(ticket.phase, Phase::Delivered) {
+                "unknown"
+            } else {
+                "expired"
+            };
+            inbox.complete(id, outcome);
+            return Ok(());
+        }
+        match &ticket.phase {
+            Phase::Queued => {
+                if self
+                    .requests
+                    .try_send(Work::Open(id, ticket.token.clone()))
+                    .is_ok()
+                {
+                    ticket.phase = Phase::Checking;
+                }
+                return Ok(());
+            }
+            Phase::Checking | Phase::Delivered => return Ok(()),
+            Phase::Authorized(_) => {}
+        }
+        let gate = self.retirement.lock().unwrap();
+        let hiding = gate.hiding();
+        if !hiding && gate.busy() {
+            inbox.complete(id, "busy");
+            return Ok(());
+        }
+        drop(gate);
+        if self.view.is_none() || hiding {
+            drop(inbox);
+            if hiding {
+                self.complete_retirement(true);
+                notify(OPEN_REMINDER);
+            } else {
+                self.restore("restore")?;
+            }
+            return Ok(());
+        }
+        if !self.reminders_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Phase::Authorized(route) = std::mem::replace(&mut ticket.phase, Phase::Delivered)
+        else {
+            unreachable!()
+        };
+        ticket.deadline = now + DEADLINE;
+        drop(inbox);
+        self.restore("restore")?;
+        let frame = json!({"deliveryId":id.to_string(),"route":route,"expiresAt":reeflat_contract::now_ms()+DEADLINE.as_millis() as u64});
+        if self
+            .view
+            .as_ref()
+            .unwrap()
+            .0
+            .host()
+            .send("notification.activate", frame.to_string().into())
+            .is_err()
+        {
+            INBOX.lock().unwrap().complete(id, "unknown");
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn activation_queue_is_bounded_and_acks_the_current_delivery_once() {
+    let now = Instant::now();
+    let mut inbox = Inbox {
+        sequence: 0,
+        pending: VecDeque::new(),
+    };
+    assert!(!inbox.accept("invalid", now));
+    for key in 0..CAPACITY {
+        assert!(inbox.accept(&format!("{key:032}"), now));
+    }
+    assert!(inbox.accept(&"0".repeat(32), now));
+    assert!(!inbox.accept(&"b".repeat(32), now));
+    let reply = json!({"deliveryId":"1","status":"opened"});
+    assert!(!inbox.acknowledge(&reply, now));
+    inbox.pending.front_mut().unwrap().phase = Phase::Delivered;
+    assert!(!inbox.acknowledge(&reply, now + DEADLINE));
+    assert!(!inbox.acknowledge(&json!({"deliveryId":1,"status":"opened"}), now));
+    assert!(!inbox.acknowledge(&json!({"deliveryId":"2","status":"opened"}), now));
+    assert!(inbox.acknowledge(&reply, now));
+    assert!(!inbox.acknowledge(&reply, now));
+    assert_eq!(inbox.pending.front().unwrap().id, 2);
+    assert_eq!(inbox.pending.len(), CAPACITY - 1);
+}
 #[test]
 fn activation_accepts_only_single_opaque_ticket() {
     assert!(valid_token("ABCD_0123456789-abcd_0123456789f"));

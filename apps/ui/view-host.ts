@@ -212,13 +212,17 @@ export function sameSurface(a:Surface,b:Surface){
 export function navigationReceipt(s:Surface){
  return s.mount==="desktop"?{panelId:s.panelId}:{targetSurfaceId:s.surfaceId,targetGeneration:s.generation};
 }
-export async function deliverTo(target:Destination,workspaceId?:string){
+export async function deliverTo(target:Destination,workspaceId?:string,valid?:()=>boolean){
  const session=await whenReady(()=>[...live.values()].find(candidate=>{
   const s=candidate.surface();
-  return candidate.bound()&&s.trustedBuiltin&&s.moduleKey===target.moduleKey&&s.viewKey===target.viewKey&&
+  return candidate.bound()&&(!valid||candidate.ready())&&s.trustedBuiltin&&s.moduleKey===target.moduleKey&&s.viewKey===target.viewKey&&
    (workspaceId?s.mount==="desktop"&&s.workspaceId===workspaceId:s.mount==="mobilePrimary");
  }));
  const surface=session.surface();
+ if(valid){
+  if(!valid()||session.protected()||!session.canSwitch()&&!await session.leave())throw Error("cancelled");
+  if(!valid()||session.protected()||!sameSurface(surface,session.surface()))throw Error("cancelled");
+ }
  await session.deliver(target);
  return surface;
 }

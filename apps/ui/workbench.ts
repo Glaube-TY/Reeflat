@@ -271,12 +271,13 @@ export function verifyBaseline(original:Workbench,latest:Workbench,operation:"ch
   if(action==="removePanel"&&!members(latest).some(p=>p.panelId===panelId))throw Error("conflict");
  }
 }
-export function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery){
+export function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery,permitted?:(latest:Workbench)=>boolean){
  return serialize(current.context,async()=>{
   await recovery?.before(current,operation,payload);
   const plugins="action" in payload&&payload.action==="createPanel"?await readPlugins():[];
   const latest=await readWorkbench();
   verifyBaseline(current,latest,operation,payload,plugins);
+  if(permitted&&!permitted(latest))throw Error("cancelled");
   const command=payload as {action?:string;workspaceId?:string};
   const observed=command.action==="rename"?{observedName:current.workspaces.find(w=>w.id===command.workspaceId)?.name}:command.action==="clearPanels"?{members:current.panels.filter(p=>p.workspaceId===command.workspaceId).map(p=>p.panelId)}:{};
   const fields=operation==="change"?{...payload,...observed,state:latest.state}:payload;

@@ -15,10 +15,17 @@ import {AssistantChat} from "../../plugins/assistant/src/AssistantChat";
 import type {Confirmation,Reference} from "../../plugins/assistant/src/types";
 import {badgeColors,type NoticeRoute} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
-import {syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
+import {authorization,syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
+type Activation={deliveryId:string;expiresAt:number;route:NoticeRoute};
+function validNotice(route:NoticeRoute){
+ const text=(value:unknown)=>typeof value==="string"&&value.length>0;
+ if(!text(route?.jobId))return false;
+ return route.center===true?!route.moduleKey&&!route.viewKey&&!route.detail:
+  route.center===undefined&&text(route.moduleKey)&&text(route.viewKey)&&text(route.detail?.operationKey)&&text(route.detail?.entityId);
+}
 export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const snapshots=props.snapshots??workbenchReceiver(props.initial),current=snapshots.current,editing=signal(host.params.action==="edit"),fullscreen=signal(false);
@@ -31,7 +38,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const queue=navigationQueue();
  type Place={id:string;used:number;presented?:boolean;actions?:BoardActions;node?:ViewRef;ready:Promise<void>;mounted:()=>void};
  const seats=Array.from({length:8},()=>signal<Place|undefined>(undefined));
- let clock=0,alive=true,selecting=0;
+ let clock=0,alive=true,selecting=0,selectionIntent=0;
  const places=()=>seats.flatMap(seat=>seat()?[seat()!]:[]);
  const find=(id:string|null)=>places().find(place=>place.id===id);
  const front=()=>find(displayed())?.actions;
@@ -82,7 +89,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   place.presented=true;place.used=++clock;
   displayed.set(place.id);entering.set("");requested.set("");
  }
- function select(workspaceId:string,prepared=false,pure=false){
+ function select(workspaceId:string,prepared=false,pure=false,allowed?:()=>boolean){
+  if(!allowed)selectionIntent++;
   const context=current().context;
   const immediate=()=>{
    const source=front();
@@ -93,7 +101,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return queue.schedule(pure,async (latest,obsolete)=>{
    selecting++;
    try{
-    const valid=()=>alive&&latest()&&current().context===context&&validTarget(current(),workspaceId);
+    const valid=()=>alive&&latest()&&current().context===context&&validTarget(current(),workspaceId)&&
+     (!allowed||allowed()&&(displayed()===workspaceId||!front()?.protected()));
     if(!valid())throw Error("conflict");
     const source=front();
     if(displayed()!==workspaceId&&!prepared&&source&&!source.canSwitch()&&!await source.leave())throw Error("cancelled");
@@ -103,7 +112,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
     const hot=place.presented&&place.actions?.ready();
     if(!hot)entering.set(workspaceId);
     if(hot&&displayed()!==workspaceId)present(place);
-    await confirmSelection(snapshots,workspaceId,context,latest);
+    await confirmSelection(snapshots,workspaceId,context,valid);
     if(!valid())return;
     if(displayed()!==workspaceId){
      if(!hot)await Promise.race([place.ready,obsolete]);
@@ -132,11 +141,15 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
     }
     if(latest())requested.set("");
    }
-  },immediate);
+  },allowed?undefined:immediate);
  }
- async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,baseline=current(),requestId?:string){
+ async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,baseline=current(),requestId?:string,allowed?:()=>boolean){
   if(!append&&!await leave())throw Error("cancelled");
-  await transact(baseline,"change",fields,requestId??await allocate(),props.recovery);
+  const permitted=allowed?(latest:Workbench)=>{
+   const {workspaceId,moduleKey,viewKey}=fields as Member;
+   return allowed()&&latest.activeWorkspaceId===workspaceId&&!latest.panels.some(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
+  }:undefined;
+  await transact(baseline,"change",fields,requestId??await allocate(),props.recovery,permitted);
   try{
    await after?.();
    const ticket=snapshots.begin(),next=await readWorkbench();
@@ -207,19 +220,62 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  if(host.params.action==="settings")requestAnimationFrame(()=>settings());
  let bell:ViewRef|undefined;
- const notices=(highlight?:string)=>presentNotificationCenter({locale:props.locale,trigger:hidden()?undefined:bell,compact:hidden(),navigate:openNotice,highlight});
- async function openNotice(route:NoticeRoute){
-  if(route.center){await notices(route.jobId);return;}
+ const notices=(highlight?:string,permitted?:()=>boolean)=>presentNotificationCenter({locale:props.locale,trigger:hidden()?undefined:bell,compact:hidden(),navigate:openNotice,highlight,permitted});
+ function existingPanel(moduleKey:string,viewKey:string){
+  const panels=current().panels.filter(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
+  return panels.find(panel=>panel.workspaceId===displayed())??panels[0];
+ }
+ async function openNotice(route:NoticeRoute,permitted:()=>boolean=()=>true){
+  const context=current().context,intent=selectionIntent,access=authorization(),layer=layers.top();
+  const authorized=()=>alive&&intent===selectionIntent&&context===current().context&&authorization()===access&&permitted();
+  const valid=()=>authorized()&&!draft()&&!editing()&&!gesture&&layers.top()===layer&&(!layer||layer.key==="notification-center");
+  if(!valid()||selecting||entering()||requested())throw Error("cancelled");
+  if(route.center){await notices(route.jobId,authorized);return;}
   const {moduleKey,viewKey,detail}=route;
+  if(!moduleKey||!viewKey)throw Error("view_unavailable");
+  const existing=existingPanel(moduleKey,viewKey);
+  const destination=existing?.workspaceId??displayed();
+  if(!destination||!validTarget(current(),destination))throw Error("view_unavailable");
+  if(destination!==displayed())await select(destination,false,true,valid);
   const board=front();
-  if(!board||!moduleKey||!viewKey)throw Error("view_unavailable");
-  await board.reach({moduleKey,viewKey,detail});
-  if(layers.top()?.key==="notification-center")await layers.dismiss("programmatic");
+  const visible=()=>valid()&&board===front()&&displayed()===destination&&current().activeWorkspaceId===destination;
+  if(!visible()||!board?.ready())throw Error("cancelled");
+  await board.reachNotice({moduleKey,viewKey,detail,focus:true},visible,!!existing);
+  if(!authorized()||board!==front()||current().activeWorkspaceId!==destination)throw Error("cancelled");
+  if(layer?.key==="notification-center"&&layers.top()===layer)await layers.dismiss("programmatic");
  }
  props.registerNotice(openNotice);
- if(typeof host.params.action==="string"&&host.params.action.startsWith("{")){
-  const route=JSON.parse(host.params.action) as NoticeRoute;
-  requestAnimationFrame(()=>run(()=>openNotice(route)));
+ if(props.seed.desktop){
+  const seen=new Set<string>();
+  let chain=Promise.resolve(),queued=0;
+  const acknowledge=(deliveryId:string,status:"opened"|"rejected")=>host.call("notification.ack",JSON.stringify({deliveryId,status})).catch(()=>{});
+  cleanup(host.on("notification.activate",packet=>{
+   if(!alive||typeof packet!=="string"||packet.length>16384)return;
+   let activation:Activation;
+   try{activation=JSON.parse(packet);}catch{return;}
+   const {deliveryId,expiresAt,route}=activation??{};
+   if(typeof deliveryId!=="string"||!/^\d{1,20}$/.test(deliveryId)||seen.has(deliveryId))return;
+   seen.add(deliveryId);
+   if(seen.size>128)seen.delete(seen.values().next().value!);
+   const intent=selectionIntent,access=authorization(),context=current().context;
+   const permitted=()=>alive&&intent===selectionIntent&&authorization()===access&&current().context===context&&Date.now()<expiresAt;
+   if(queued>=16||!Number.isSafeInteger(expiresAt)||!permitted()||!validNotice(route)){
+    void acknowledge(deliveryId,"rejected");return;
+   }
+   queued++;
+   chain=chain.then(async()=>{
+    let status:"opened"|"rejected"="rejected";
+    try{
+     await openNotice(route,permitted);
+     if(permitted())status="opened";
+    }catch(error){if(permitted())run(()=>{throw error;});}
+    finally{queued--;if(alive)void acknowledge(deliveryId,status);}
+   });
+  }));
+  requestAnimationFrame(async()=>{
+   await find(displayed())?.ready;
+   if(alive)void host.call("notification.ready",true).catch(()=>{});
+  });
  }
  const deliveries=signal<{serial:number;item:Reference}[]>([]),badge=signal(0);
  const ready=()=>assistantDrawerAvailable(props.seed.safeMode,props.plugins);
@@ -244,8 +300,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return true;
  }
  async function toExisting(moduleKey:string,detail?:{operationKey:string;entityId:string},focus=false,create=false){
-  const panels=current().panels.filter(panel=>panel.moduleKey===moduleKey&&panel.viewKey==="main");
-  const existing=panels.find(panel=>panel.workspaceId===displayed())??panels[0];
+  const existing=existingPanel(moduleKey,"main");
   if(!existing&&!create)throw Error("main_view_required");
   if(existing&&existing.workspaceId!==displayed()){
    await select(existing.workspaceId);
@@ -370,7 +425,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    const owner:AssistantNavigation={...navigation,identity:()=>current().context+"/"+workspaceId,handoff:()=>visible()?navigation.handoff():undefined};
    const preparing=()=>entering()===workspaceId;
    return <View ref={node=>place.node=node} class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",opacity:preparing()&&!visible()?0:1,pointerEvents:visible()?"auto":"none"}}>
-    <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={place.mounted} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={change}/>
+    <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={place.mounted} current={current()} plugins={props.plugins} locale={props.locale} offset={hidden()?0:sidebarWidth()} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
    </View>;
   });
  }));

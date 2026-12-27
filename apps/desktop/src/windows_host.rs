@@ -493,16 +493,21 @@ fn edition(exe: &std::path::Path, dev: bool) -> &'static str {
         "portable"
     }
 }
+enum Work {
+    Command(HostCall),
+    Open(u64, String),
+}
 struct Window {
+    reminders_ready: Arc<std::sync::atomic::AtomicBool>,
     retirement: Arc<std::sync::Mutex<Retirement>>,
     edition: &'static str,
     logs: PathBuf,
     parent: HWND,
     placement: WindowPlacement,
     view: Option<Surface>,
-    requests: SyncSender<HostCall>,
-    navigation: SyncSender<HostCall>,
-    thumbnails: SyncSender<HostCall>,
+    requests: SyncSender<Work>,
+    navigation: SyncSender<Work>,
+    thumbnails: SyncSender<Work>,
     updater: Arc<crate::updates::Updates>,
     update_requests: SyncSender<(&'static str, HostCall)>,
     controls: settings::Settings,
@@ -539,6 +544,12 @@ impl Window {
             let channel = view.host();
             self.retirement = Arc::default();
             Retirement::register(&self.retirement, &channel);
+            self.reminders_ready = Arc::default();
+            notifications::register_activation(
+                &channel,
+                self.reminders_ready.clone(),
+                self.requests.clone(),
+            );
             for &action in settings::ACTIONS {
                 let controls = self.controls.clone();
                 let parent = self.parent.0 as usize;
@@ -637,7 +648,17 @@ impl Window {
             if activate {
                 self.placement.show(self.parent);
                 fit_surface(self.parent);
-                let _ = SetForegroundWindow(self.parent);
+                if !SetForegroundWindow(self.parent).as_bool()
+                    && GetForegroundWindow() != self.parent
+                {
+                    let _ = FlashWindowEx(&FLASHWINFO {
+                        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                        hwnd: self.parent,
+                        dwFlags: FLASHW_TRAY,
+                        uCount: 3,
+                        dwTimeout: 0,
+                    });
+                }
                 let _ = ShowWindow(surface, SW_SHOW);
                 if GetForegroundWindow() == self.parent && GetFocus() == self.parent {
                     let _ = SetFocus(Some(surface));
@@ -737,8 +758,11 @@ fn command_queue(packet: &str) -> CommandQueue {
     CommandQueue::Serial
 }
 
-fn enqueue(queue: &SyncSender<HostCall>, call: HostCall) {
-    if let Err(TrySendError::Full(call) | TrySendError::Disconnected(call)) = queue.try_send(call) {
+fn enqueue(queue: &SyncSender<Work>, call: HostCall) {
+    if let Err(
+        TrySendError::Full(Work::Command(call)) | TrySendError::Disconnected(Work::Command(call)),
+    ) = queue.try_send(Work::Command(call))
+    {
         call.reject("Busy");
     }
 }
@@ -1093,22 +1117,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(root) => Arc::new(root),
         Err(reason) => {
             if reason.0 == "root_in_use" {
-                unsafe {
-                    let mut after = None;
-                    while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
-                        if !GetPropW(parent, &identity).is_invalid() {
-                            if let Some(token) = &click {
-                                if !notifications::forward(parent, token) {
-                                    return Err("notification activation busy".into());
+                let started = std::time::Instant::now();
+                loop {
+                    unsafe {
+                        let mut after = None;
+                        while let Ok(parent) = FindWindowExW(None, after, APP_CLASS, None) {
+                            if !GetPropW(parent, &identity).is_invalid() {
+                                if let Some(token) = &click {
+                                    if !notifications::forward(parent, token) {
+                                        return Err("notification activation busy".into());
+                                    }
+                                } else {
+                                    PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
                                 }
-                            } else {
-                                PostMessageW(Some(parent), SHOW, WPARAM(0), LPARAM(0))?;
+                                println!("activation forwarded");
+                                return Ok(());
                             }
-                            println!("activation forwarded");
-                            return Ok(());
+                            after = Some(parent);
                         }
-                        after = Some(parent);
                     }
+                    if click.is_none() || started.elapsed() >= std::time::Duration::from_secs(6) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(75));
                 }
             }
             println!("admission {}", reason.workspace_code());
@@ -1187,18 +1218,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map_or("Reeflat", |identity| identity.name);
     let mut tray = Tray::attach(parent, tray_name).ok();
-    let (sender, requests) = sync_channel::<HostCall>(8);
-    let (navigation, focus) = sync_channel::<HostCall>(0);
-    let (thumbnails, icons) = sync_channel::<HostCall>(4);
+    let (sender, requests) = sync_channel::<Work>(8);
+    let (navigation, focus) = sync_channel::<Work>(0);
+    let (thumbnails, icons) = sync_channel::<Work>(4);
     let scan = Arc::new(std::sync::Mutex::new(None));
-    let start_worker = |requests: std::sync::mpsc::Receiver<HostCall>, read_only| {
+    let start_worker = |requests: std::sync::mpsc::Receiver<Work>, read_only| {
         let service = host.clone();
         let session = scan.clone();
         std::thread::spawn(move || {
             let mut ctx = Context::default();
             ctx.read_only = read_only;
 
-            for request in requests {
+            for work in requests {
+                let request = match work {
+                    Work::Open(id, token) => {
+                        notifications::resolve(&service, id, token);
+                        continue;
+                    }
+                    Work::Command(call) => call,
+                };
+                if request.name() == "claimToast" {
+                    let allowed = request
+                        .data()
+                        .as_str()
+                        .is_some_and(|key| service.claim_desktop_toast(key).unwrap_or(false));
+                    request.resolve(allowed.into());
+                    continue;
+                }
                 if let Some(packet) = request.data().as_str() {
                     let receipt = service.api().handle_frame(&ctx, packet.as_bytes());
                     let mut reply = serde_json::json!(receipt);
@@ -1243,6 +1289,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     appearance["spaceName"] =
         serde_json::json!(directory.file_name().unwrap_or_default().to_string_lossy());
     let mut window = Window {
+        reminders_ready: Arc::default(),
         retirement: Arc::default(),
         ready: appearance,
         controls: settings::Settings {
@@ -1266,14 +1313,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         thumbnails,
         directory: profile.join("view").join(&generation.space_id),
     };
-    let initial = click
-        .as_deref()
-        .and_then(|token| notifications::route(&host, token));
+    let requested = click.as_deref().is_some_and(notifications::accept);
     let activate = activate_on_startup(
-        initial.is_some(),
+        requested,
         std::env::args_os().any(|arg| arg == "--background"),
     );
-    window.show_workbench(initial.as_deref().unwrap_or("restore"), activate)?;
+    window.show_workbench("restore", activate)?;
+    if requested {
+        notify(OPEN_REMINDER);
+    }
     boot.finish(
         &updates,
         reeflat_contract::APP_VERSION,
@@ -1311,13 +1359,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if action == WM_TIMER {
+                        window.deliver_reminder()?;
                         action = RETIRE_REPLY;
                     }
                 }
-                if action == SHOW
-                    || action == RESTORED && window.retirement.lock().unwrap().hiding()
-                {
-                    window.complete_retirement(true);
+                if matches!(action, SHOW | RESTORED) {
+                    let gate = window.retirement.lock().unwrap();
+                    if gate.busy() && !gate.hiding() {
+                        continue;
+                    }
+                    let hiding = gate.hiding();
+                    drop(gate);
+                    if hiding {
+                        window.complete_retirement(true);
+                        continue;
+                    }
                     if action == RESTORED {
                         continue;
                     }
@@ -1343,24 +1399,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     continue;
                 }
-                if action == OPEN_REMINDER
-                    && !notifications::matches_workspace(&profile, &directory)
-                {
-                    notifications::next_click();
+                if action == OPEN_REMINDER {
+                    window.deliver_reminder()?;
                     continue;
                 }
                 if matches!(
                     action,
-                    RETIRE_REPLY
-                        | EXIT
-                        | HIDE
-                        | EDIT
-                        | SETTINGS
-                        | OPEN_REMINDER
-                        | CHOOSE
-                        | SAFE
-                        | NORMAL
-                        | INSTALL
+                    RETIRE_REPLY | EXIT | HIDE | EDIT | SETTINGS | CHOOSE | SAFE | NORMAL | INSTALL
                 ) {
                     if action != RETIRE_REPLY {
                         crate::system::cancel_interaction();
@@ -1419,18 +1464,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         window.placement.refit(parent);
                         window.placement.observe(parent);
                         window.placement.save(&profile);
-                        continue;
-                    }
-                    OPEN_REMINDER => {
-                        if let Some(route) = notifications::next_click()
-                            .and_then(|token| notifications::route(&host, &token))
-                        {
-                            window.view = None;
-                            host.suspend_views();
-                            window.restore(&route)?;
-                            continue;
-                        }
-                        window.resume(String::new());
                         continue;
                     }
                     SHOW | EDIT | SETTINGS => {
