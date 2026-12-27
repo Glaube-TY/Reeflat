@@ -36,8 +36,19 @@ android {
     }
 }
 
-tasks.register("stageWorkbench", Sync) {
+tasks.register("verifyNshArchive") {
     inputs.file(nshArchive)
+    doLast {
+        def digest = java.security.MessageDigest.getInstance("SHA-256")
+        file(nshArchive).eachByte(65536) { bytes, count -> digest.update(bytes, 0, count) }
+        if (digest.digest().encodeHex().toString() != "627bfdf9ad89263e30b08ebba48746d41b2d9ca1fb6eb99761e217f63fa0cbe6") {
+            throw new GradleException("Expected NSH 0.11.1 release AAR")
+        }
+    }
+}
+
+tasks.register("stageWorkbench", Sync) {
+    dependsOn "verifyNshArchive"
     inputs.file(rustLibrary)
     inputs.file(new File(nativeBundle, "bundle.nshc"))
     inputs.file(new File(nativeBundle, "capabilities.json"))
@@ -46,13 +57,6 @@ tasks.register("stageWorkbench", Sync) {
     from(nativeBundle) {
         include "bundle.nshc", "capabilities.json", "app.json", "assets/**"
         into "assets/nsh"
-    }
-    doFirst {
-        def digest = java.security.MessageDigest.getInstance("SHA-256")
-        file(nshArchive).eachByte(65536) { bytes, count -> digest.update(bytes, 0, count) }
-        if (digest.digest().encodeHex().toString() != "68873adde0b0eadcfe08c9dfd259b27d8cde49da63b905afa200de4355a6abc1") {
-            throw new GradleException("Expected NSH 0.11.0 release AAR")
-        }
     }
 }
 
