@@ -1,5 +1,6 @@
 import { fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
-import { Input, Switch, RichEditor, createRichEditor, baseKeymap, setTextSelection, type RichEditorRef, type TextViewImage } from "nsh/base";
+import {RichEditor,createRichEditor,baseKeymap,setTextSelection,type RichEditorRef,type TextViewImage} from "nsh/base";
+import {Input,Switch} from "../FormControls";
 import type { JSX } from "nsh/jsx-runtime";
 import {appearanceTokens as tokens,semanticIcons} from "../native-appearance";
 import { icons } from "../icons";
@@ -385,10 +386,10 @@ function EditorDocument(props:SharedEditorProps) {
       <Text style={{fontWeight:600,fontSize:14,color:tokens().text}}>{text("markdown.imageSize")}</Text>
       {(["width","height"] as const).map(dimension=>{
        const title=text(dimension==="width"?"markdown.imageWidthPixels":"markdown.imageHeightPixels");
-       return <View style={{gap:4}}><Text style={{fontSize:14,color:tokens().text}}>{title}</Text><Input style={{height:36,paddingHorizontal:12,borderRadius:6,borderWidth:1,borderColor:tokens().border,color:tokens().text}} readonly={!allowed()} accessibilityLabel={title} placeholder={text("markdown.auto")}
+       return <View style={{paddingHorizontal:12}}><Text style={{fontSize:14,color:tokens().text}}>{title}</Text><Input style={{height:36,paddingHorizontal:12,borderRadius:6,borderWidth:1,borderColor:tokens().border,color:tokens().text}} readonly={!allowed()} accessibilityLabel={title} placeholder={text("markdown.auto")}
          value={String(entry()?.[dimension]??"")} onChange={event=>size(dimension,event.value)}/></View>;
       })}
-      <View class="flex-row items-center" style={{gap:8}}><Switch disabled={!ratio} checked={proportional()} onChange={event=>proportional.set(event.checked)}/><Text style={{fontSize:14,color:tokens().text}}>{text("markdown.keepProportions")}</Text></View>
+      <View class="flex-row items-center" style={{gap:8}}><Switch accessibilityLabel={text("markdown.keepProportions")} disabled={!ratio} checked={proportional()} onChange={event=>proportional.set(event.checked)}/><Text style={{fontSize:14,color:tokens().text}}>{text("markdown.keepProportions")}</Text></View>
       <View role="button" focusable disabled={!allowed()} onPress={()=>changeImage(original,{width:undefined,height:undefined},true)}><Text style={{fontSize:14,color:tokens().accent}}>{text("markdown.resetSize")}</Text></View>
      </View>});
   }

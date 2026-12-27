@@ -1,5 +1,5 @@
 import {Image,View,Text,Scroll,windowSize,signal,type ViewRef} from "nsh";
-import {Select} from "nsh/base";
+import {Select} from "./FormControls";
 import {documentImage} from "./document-images";
 import {appearanceTokens as theme,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
@@ -55,7 +55,7 @@ export function DocumentIconPicker(p:{label:string;locale:Language;value:string|
    <View style={{width:width(),padding:12,gap:8,backgroundColor:theme().surface,borderRadius:10}}>
     <View class="flex-row" style={{gap:12}}>{[true,false].map(mode=><Button label={t(mode?"emoji":"icons")} variant="ghost" height={p.touch?44:36} disabled={busy()} medium={emoji()===mode} color={emoji()===mode?theme().accent:theme()["text-muted"]} press={()=>{emoji.set(mode);limit.set(96);}}/>)}</View>
     <Field bind={node=>search=node} label={t("searchEmojiOrIcons")} value={query()} disabled={busy()} set={value=>{query.set(value);limit.set(96);}}/>
-    {emoji()&&<Select trigger={<View class="flex-row items-center" style={{height:34,paddingHorizontal:10}}><Text style={{flex:1,color:theme().text}}>{t("emojiCategory."+groups[group()===""?0:Number(group())+1])}</Text><Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:14,height:14,tintColor:theme().text}}/></View>} popupStyle={{backgroundColor:theme().surface,padding:6,borderRadius:8}} itemStyle={{color:theme().text,padding:6}} style={{height:36,width:width()-24,backgroundColor:theme()["input-bg"],borderRadius:6,borderColor:theme()["input-border"],borderWidth:1}} accessibilityLabel={t("emojiCategory")} items={groups.map((name,index)=>({title:t("emojiCategory."+name),value:index?String(index-1):""}))} value={group()} disabled={busy()} onChange={event=>{group.set(event.value??"");limit.set(96);}}/>}
+    {emoji()&&<Select trigger={<View class="flex-row items-center" style={{height:34,paddingHorizontal:10}}><Text style={{flex:1,color:theme().text}}>{t("emojiCategory."+groups[group()===""?0:Number(group())+1])}</Text><Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:14,height:14,tintColor:theme().text}}/></View>} itemStyle={{padding:6}} style={{width:width()-24}} accessibilityLabel={t("emojiCategory")} items={groups.map((name,index)=>({title:t("emojiCategory."+name),value:index?String(index-1):""}))} value={group()} disabled={busy()} onChange={event=>{group.set(event.value??"");limit.set(96);}}/>}
     <Scroll style={{height:Math.min(288,Math.max(72,windowSize().height-shellTitlebar()-250))}}>
      <View class="flex-row flex-wrap" style={{gap:4}}>
       {options().slice(0,limit()).map(item=><View role="button" focusable disabled={busy()} accessibilityLabel={p.locale==="zh"?item.zh:item.name} focusVisibleStyle={ring()} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} class="items-center justify-center" onPress={()=>void choose(item.value)}

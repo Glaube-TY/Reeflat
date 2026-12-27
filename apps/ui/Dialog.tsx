@@ -2,7 +2,7 @@ import {Text,View,Scroll,safeAreaInsets,keyboardFrame,signal,cleanup,effect,comp
 import {appearanceTokens as theme} from "./native-appearance";
 import {Button,Icon,ring} from "./ShellControls";
 import {SettingSwitch} from "./SettingsControls";
-import {Input,Select} from "nsh/base";
+import {Input,Select} from "./FormControls";
 import {DialogSession,DialogError,type DialogCall,type Inputs,type Prompt} from "./dialog-session";
 import {protectedDraft} from "./dialog-draft";
 import {focusRing,layers,presentLayer} from "./LayerHost";
@@ -113,11 +113,11 @@ export function Dialog(props:{sheet?:boolean;touch?:boolean;call:DialogCall;loca
    class={field.kind==="toggle"?"flex-row items-center justify-between":""} style={{gap:6,minHeight:field.kind==="toggle"?36:undefined}}><Text style={{flexShrink:1,color:theme().text}}>{field.label[props.locale]}</Text>
   {field.kind==="markdown"?editor(field.label[props.locale],()=>String(input().values[field.key]??""),value=>setField(field.key,value),field.editorProfile,field.editorOptions):
    field.kind==="toggle"?<SettingSwitch touch={props.touch} bind={node=>props.focus?.register(field.key,node)} focus={()=>props.focus?.focus(field.key)} title={field.label[props.locale]} disabled={locked()} checked={input().values[field.key]===true} change={checked=>setField(field.key,checked)}/>:
-   field.kind==="choice"?<Select focusable focusVisibleStyle={ring()} open={choice()===field.key}
-    onOpenChange={event=>{choice.set(event.open?field.key:"");layers.childPopup(event.open);}} ref={node=>props.focus?.register(field.key,node)} onFocusIn={()=>props.focus?.focus(field.key)} accessibilityLabel={field.label[props.locale]} style={{height:40,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"]}}
+   field.kind==="choice"?<Select open={choice()===field.key}
+    onOpenChange={event=>{choice.set(event.open?field.key:"");layers.childPopup(event.open);}} ref={node=>props.focus?.register(field.key,node)} onFocusIn={()=>props.focus?.focus(field.key)} accessibilityLabel={field.label[props.locale]} style={{height:props.touch?44:40}}
     trigger={<View class="flex-row items-center" style={{paddingHorizontal:12,height:38}}><Text style={{flex:1,color:theme().text}}>{field.choices?.find(choice=>choice.key===input().values[field.key])?.label[props.locale]??field.label[props.locale]}</Text><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>}
-    popupStyle={{padding:6,backgroundColor:theme().surface,borderRadius:8}} itemStyle={{color:theme().text,padding:8}} disabled={locked()} value={String(input().values[field.key]??"")} items={field.choices?.map(choice=>({value:choice.key,title:choice.label[props.locale]}))} onChange={event=>{if(event.value!==null)setField(field.key,event.value);}}/>:
-   <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} style={{height:props.sheet?46:40,paddingHorizontal:10,borderWidth:1,borderColor:theme()["input-border"],borderRadius:6,backgroundColor:theme()["input-bg"],color:theme().text}} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?dates()[field.key]??localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{if(field.kind==="dateTime")dates.set({...dates(),[field.key]:event.value});const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value!==null)setField(field.key,value);}}/>}
+    disabled={locked()} value={String(input().values[field.key]??"")} items={field.choices?.map(choice=>({value:choice.key,title:choice.label[props.locale]}))} onChange={event=>{if(event.value!==null)setField(field.key,event.value);}}/>:
+   <Input ref={node=>props.focus?.register(field.key,node)} onFocus={()=>props.focus?.focus(field.key)} style={{height:props.sheet?46:props.touch?44:40}} readonly={locked()} accessibilityLabel={field.label[props.locale]} maxLength={field.kind==="number"?32:512} value={field.kind==="dateTime"?dates()[field.key]??localDate(String(input().values[field.key]??"")):String(input().values[field.key]??"")} onCompositionChange={event=>composingNow(event.composing)} onChange={event=>{if(field.kind==="dateTime")dates.set({...dates(),[field.key]:event.value});const value=field.kind==="dateTime"?utcDate(event.value):event.value;if(value!==null)setField(field.key,value);}}/>}
   {field.kind==="dateTime"&&field.reminder&&<ReminderPreview locale={props.locale} reminder={field.reminder}
    registered={field.reminder.registered&&field.initial===input().values[field.key]}
    fireAt={input().values[field.reminder.enabledBy]!==true||busy()||completed()?"":dates()[field.key]===undefined?String(input().values[field.key]??""):utcDate(dates()[field.key])??""}/>}

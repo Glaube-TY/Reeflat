@@ -1,5 +1,5 @@
 import {Scroll,Text,View,cleanup,host,mount,signal,type InputRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {LayerHost,layers,presentLayer,modalActive} from "./LayerHost";
 import {appearanceTokens,attachAppearance,hostAppearanceStore,type AppearanceSeed} from "./native-appearance";
 

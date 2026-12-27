@@ -1,4 +1,4 @@
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {feedback} from "./Notifications";
 import {layers,presentLayer,focusRing,layerOpen} from "./LayerHost";
@@ -214,7 +214,7 @@ function reviewChanges(p:ReviewOptions,origin?:ViewRef){
    presentLayer({key:"workspace-name",kind:"modal",placement:sheet()?"bottom":"center",keyboard:true,titlebar:shellTitlebar(),beforeClose:reason=>!composing&&(!working()||reason==="programmatic"),initialFocus:()=>field?.focus(),
     content:()=> <View style={{width:Math.min(420,windowSize().width-32),backgroundColor:theme()["dialog-bg"],borderRadius:12,padding:16,gap:12}}>
      <Label bold text={zh?"编辑工作区名称":"Edit workspace name"}/>
-     <Input ref={node=>field=node} value={value()} accessibilityLabel={zh?"工作区名称":"Workspace name"} maxLength={1024} onChange={event=>value.set(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} style={{height:44,color:theme().text,backgroundColor:theme()["input-bg"],paddingHorizontal:10}}/>
+     <Input ref={node=>field=node} value={value()} accessibilityLabel={zh?"工作区名称":"Workspace name"} maxLength={1024} onChange={event=>value.set(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} style={{height:44}}/>
      <Label small text={zh?"提交会清除原拒绝记录，并作为新更改发送。":"Submitting clears the rejected request and sends a new change."}/>
      {error()&&<Label danger text={zh?"请核对保存状态。":"Check the save status."}/>}
      <Button height={44} variant="primary" label={zh?"提交新更改":"Submit new change"} disabled={working()||error()} press={submit}/>

@@ -1,6 +1,6 @@
 import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard,Picker} from "nsh";
 import {feedback} from "./Notifications";
-import {Input,Switch} from "nsh/base";
+import {Input,Switch,controlSurface} from "./FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {shellTitlebar,Button,Icon,ring,run,contextMenu} from "./ShellControls";
 import {appearanceTokens as theme,type attachAppearance} from "./native-appearance";
@@ -77,7 +77,7 @@ export function Toggle(p:{title:string;inset?:boolean;badge?:string;warning?:str
  return <Row inset={p.inset} badge={p.badge} warning={p.warning} title={p.title} first={p.first} detail={p.detail}><SettingSwitch title={p.title} checked={p.checked} disabled={p.disabled} change={p.change}/></Row>;
 }
 export function SettingSwitch(p:{title:string;touch?:boolean;bind?:(node?:{focus:()=>void})=>void;focus?:()=>void;checked:boolean;disabled?:boolean;change:(next:boolean)=>unknown}){
- return <View style={{opacity:p.disabled?0.45:1}}><Switch ref={node=>p.bind?.(node)} onFocusIn={()=>p.focus?.()} style={p.touch?{width:44,height:44,alignItems:"center",justifyContent:"center"}:undefined} accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} trackStyle={{width:36,height:20,padding:3,borderRadius:10,backgroundColor:p.checked?theme()["button-primary-bg"]:theme()["switch-track-bg"]}} thumbStyle={{width:14,height:14,borderRadius:7,transform:[{translateX:p.checked?16:0}],backgroundColor:theme()["switch-thumb-bg"]}} onChange={event=>run(()=>p.change(event.checked))}/></View>;
+ return <Switch ref={node=>p.bind?.(node)} onFocusIn={()=>p.focus?.()} touch={p.touch} accessibilityLabel={p.title} checked={p.checked} disabled={p.disabled} onChange={event=>run(()=>p.change(event.checked))}/>;
 }
 export function Segments(p:{plain?:boolean;touch?:boolean;syncMobile?:boolean;options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
  return <View class="flex-row items-center" role="group" style={{backgroundColor:p.plain||p.syncMobile?"transparent":theme()["surface-soft"],borderRadius:10,padding:p.plain||p.syncMobile?0:4,gap:2,alignSelf:"center"}}>
@@ -97,13 +97,13 @@ export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];
    </View>});
   }else contextMenu("button",{x:x+size.width-180,y:y+size.height+4},p.options.map((label,index)=>({label,press:()=>p.change(index)})),[],p.locale,trigger);
  }
- const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,height:36,paddingHorizontal:12,gap:12,borderColor:theme()["input-border"],borderWidth:1,backgroundColor:theme()["surface-soft"],borderRadius:6}} onPress={()=>run(open)}>
+ const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,...controlSurface(true),height:compact()?44:36,paddingHorizontal:12,gap:12}} hoverStyle={{borderColor:theme()["input-hover-border"]}} activeStyle={{borderColor:theme()["input-focus-border"]}} onPress={()=>run(open)}>
  <Label text={p.options[p.selected]??"…"} /><Icon name="reeflat-chevron-down" size={14}/></View>;
  return p.stacked?<View style={{gap:8,width:154}}><Label small text={p.title}/>{control}</View>:<Row title={p.title} first={p.first}>{control}</Row>;
 }
 export function Field(p:{label:string;autoCorrect?:boolean;height?:number;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
  return <View style={{gap:4,flexGrow:p.stretch?1:0,flexShrink:1,minWidth:90}}>
- <Input testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} autoCorrect={p.autoCorrect} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{placeholderColor:theme()["text-secondary"],height:p.multiline?92:p.height===44?46:36,paddingLeft:p.search?36:10,paddingRight:10,fontSize:14,color:theme().text,backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderColor:p.error?theme().danger:theme()[p.search?"border-soft":"input-border"],borderWidth:1,borderRadius:6}}/>
+ <Input invalid={!!p.error} variant={p.search?"search":undefined} testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} autoCorrect={p.autoCorrect} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{height:p.multiline?92:p.height===44?46:36}}/>
  {p.search&&<View style={{position:"absolute",left:11,top:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }

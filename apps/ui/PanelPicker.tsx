@@ -1,6 +1,6 @@
-import {View,Text,Scroll,signal,windowSize,type ViewRef} from "nsh";
+import {View,Text,Scroll,signal,platform,windowSize,type ViewRef} from "nsh";
 import type {Point} from "./layers";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Button,Icon,ring,run} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
@@ -56,9 +56,9 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
   <View class="flex-row" style={{gap:4}}>
    {[false,true].map(external=><Button variant="ghost" width={(width()-38)/2} fontSize={13.07} height={32} label={external?(zh?"第三方":"Third-party"):(zh?"内置":"Built-in")} color={external!==third()?theme()["tab-text"]:undefined} selected={external===third()} press={()=>third.set(external)}/>)}
   </View>
-  <View class="flex-row items-center" style={{height:38,borderRadius:6,paddingHorizontal:10,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
+  <View class="flex-row items-center" style={{height:platform.os==="android"||platform.os==="ios"?46:38,borderRadius:6,paddingHorizontal:10,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
    <Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>
-   <Input ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"]}}/>
+   <Input variant="joined" ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text,}}/>
   </View></>}
   <Scroll style={{maxHeight:Math.max(44,windowSize().height-top-220)}}><View class="flex-row" style={{padding:4,gap:8,flexWrap:"wrap"}}>{cards()}</View></Scroll>
  </View>});

@@ -1,5 +1,5 @@
 import {View,Text,Scroll,signal,windowSize,cleanup,keymap,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input,controlSurface} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {presentLayer,layers} from "./LayerHost";
 import {Button,Icon,contextMenu,ring,run,shellTitlebar} from "./ShellControls";
@@ -33,7 +33,7 @@ export function AgentInput(p:{scope:AgentControlScope;label:string;inline?:boole
   {!p.inline&&heading(p.label)}
   <View class="flex-row items-center" style={{gap:8,paddingHorizontal:10,height:controlHeight(p.scope)+(agentTouch(p.scope)?2:0),backgroundColor:theme()[p.search?"surface-soft":"input-bg"],borderRadius:6,borderWidth:1,borderColor:focused()?theme().accent:theme()[p.search?"border-soft":"input-border"]}}>
    {p.search&&<Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>}
-   <Input ref={node=>p.bind?.(node)} accessibilityLabel={p.label} testID={p.label} placeholder={p.placeholder??""} value={p.value} autoCapitalize="none" autoCorrect={false} masked={p.secret} readonly={p.readonly} selectTextOnFocus={p.readonly} maxLength={p.limit} disabled={p.disabled} onSubmit={()=>{const action=p.submit??p.commit;if(action&&!composing)run(action);}} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} onFocus={()=>{focused.set(true);p.focus?.();stopKeys();if(p.stepRange)releaseKeys=keymap.bind({up:()=>step(1),down:()=>step(-1)},{when:"always",forFocus:true,repeat:true});}} onBlur={()=>{stopKeys();focused.set(false);if(p.commit)run(p.commit);}} onChange={event=>p.set?.(event.value)} style={{flex:1,minWidth:0,height:agentTouch(p.scope)?44:34,fontSize:14,color:theme().text,placeholderColor:theme()["text-secondary"],backgroundColor:"transparent",borderWidth:0,padding:0}}/>
+   <Input variant="joined" ref={node=>p.bind?.(node)} accessibilityLabel={p.label} testID={p.label} placeholder={p.placeholder??""} value={p.value} autoCapitalize="none" autoCorrect={false} masked={p.secret} readonly={p.readonly} selectTextOnFocus={p.readonly} maxLength={p.limit} disabled={p.disabled} onSubmit={()=>{const action=p.submit??p.commit;if(action&&!composing)run(action);}} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} onFocus={()=>{focused.set(true);p.focus?.();stopKeys();if(p.stepRange)releaseKeys=keymap.bind({up:()=>step(1),down:()=>step(-1)},{when:"always",forFocus:true,repeat:true});}} onBlur={()=>{stopKeys();focused.set(false);if(p.commit)run(p.commit);}} onChange={event=>p.set?.(event.value)} style={{flex:1,minWidth:0,height:agentTouch(p.scope)?44:34}}/>
    {!!p.value&&p.clear&&<Button variant="icon" label={p.clear.label} icon="reeflat-close" size={14} height={controlHeight(p.scope)} width={controlHeight(p.scope)} press={p.clear.press}/>}
   </View>
  </View>;
@@ -45,6 +45,6 @@ export function AgentSelect(p:{scope:SettingsScope;title:string;options:string[]
   if(rect)contextMenu("button",{x:rect.pagePosition.x,y:rect.pagePosition.y+rect.bounds.size.height+4},p.options.map((label,index)=>({label,checked:index===p.selected,press:()=>p.change(index)})),[],p.scope.locale(),trigger,undefined,agentTouch(p.scope));
  }
  return <View style={{gap:4}}>{heading(p.title)}
- <View ref={node=>trigger=node} role="combobox" testID={p.title} accessibilityLabel={p.title} focusable focusVisibleStyle={ring()} disabled={p.disabled} onPress={()=>run(open)} class="flex-row items-center justify-between" style={{height:controlHeight(p.scope),paddingHorizontal:10,borderRadius:6,borderWidth:1,borderColor:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
+ <View ref={node=>trigger=node} role="combobox" testID={p.title} accessibilityLabel={p.title} focusable focusVisibleStyle={ring()} disabled={p.disabled} hoverStyle={{borderColor:theme()["input-hover-border"]}} activeStyle={{borderColor:theme()["input-focus-border"]}} onPress={()=>run(open)} class="flex-row items-center justify-between" style={{height:controlHeight(p.scope),paddingHorizontal:10,...controlSurface()}}>
  <Text style={{fontSize:14,color:theme().text}}>{p.options[p.selected]}</Text><Icon name="reeflat-chevron-down" size={14}/></View></View>;
 }

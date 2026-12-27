@@ -1,5 +1,6 @@
 import {View,Text,Scroll,host,lifecycle,signal,computed,windowSize,keymap,cleanup,effect,untracked,type ViewRef} from "nsh";
-import {Input,Tooltip} from "nsh/base";
+import {Tooltip} from "nsh/base";
+import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate} from "./language";
 import {Board,type BoardActions} from "./Canvas";
@@ -335,9 +336,9 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  function editor(){
   return <View style={{height:32,borderRadius:6,borderWidth:1,borderColor:theme()["input-focus-border"],backgroundColor:theme()["input-bg"],paddingHorizontal:8}} onKeyDown={event=>{if(event.key==="Escape"&&!submitting&&!composing&&!event.isComposing)draft.set(null);}}>
-   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={t("workspaceName")} value={name()} maxLength={1024} onChange={event=>{if(!submitting)name.set(event.value);}}
+   <Input variant="compact" ref={node=>requestAnimationFrame(()=>node?.focus())} accessibilityLabel={t("workspaceName")} value={name()} maxLength={1024} onChange={event=>{if(!submitting)name.set(event.value);}}
     onCompositionChange={event=>{composing=event.composing;if(!composing&&!workspaceNameFocused){const workspace=draft();requestAnimationFrame(()=>{if(draft()===workspace)finishBlurredName();});}}}
-    onSubmit={()=>run(submit)} onFocus={()=>workspaceNameFocused=true} onBlur={()=>{workspaceNameFocused=false;finishBlurredName();}} style={{height:30,fontSize:14,color:theme().text}}/>
+    onSubmit={()=>run(submit)} onFocus={()=>workspaceNameFocused=true} onBlur={()=>{workspaceNameFocused=false;finishBlurredName();}} style={{paddingHorizontal:8}}/>
   </View>;
  }
  function workspace(row:Workspace,index:number){

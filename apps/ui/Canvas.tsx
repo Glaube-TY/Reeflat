@@ -1,7 +1,7 @@
 import {Canvas,Text,batch,computed,effect,keymap,untracked,type Signal,View,cleanup,signal,windowSize,type GestureResponderEvent,type ViewRef} from "nsh";
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {PluginView,hasView} from "./PluginView";
 import {feedback} from "./Notifications";
 import {openingQueue} from "./mobile-home";
@@ -60,7 +60,7 @@ function Dimension(props:{direction:string;box:PanelLayout;area:{width:number;he
   return {left:Math.max(28-box.x*area.width,Math.min(x,(1-box.x)*area.width-28))-(editing()?25:17),top:Math.max(14-box.y*area.height,Math.min(y,(1-box.y)*area.height-14))-9};
  }
  return <View class="absolute items-center justify-center" onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing)editing.set(false);}} style={{opacity:editing()||props.visible?1:0,pointerEvents:editing()||props.visible?"auto":"none",...position(),minWidth:34,height:18,borderRadius:99,paddingHorizontal:5,backgroundColor:editing()?theme().surface:theme()["layout-accent"],borderColor:theme()["layout-accent"],borderWidth:1}}>
-  {editing()?<Input ref={node=>requestAnimationFrame(()=>node?.focus())} value={value()} accessibilityLabel={props.label} onChange={event=>value.set(event.value)} onSubmit={submit} onBlur={submit}
+  {editing()?<Input variant="borderless" ref={node=>requestAnimationFrame(()=>node?.focus())} value={value()} accessibilityLabel={props.label} onChange={event=>value.set(event.value)} onSubmit={submit} onBlur={submit}
    style={{width:38,height:16,fontSize:11,color:theme().text}}/>:
    <View focusable={props.visible} role="button" accessibilityLabel={props.label} onPress={begin}><Text style={{fontSize:12,fontWeight:600,color:theme()["accent-contrast"]}}>{Math.round(props.size)}</Text></View>}
  </View>;

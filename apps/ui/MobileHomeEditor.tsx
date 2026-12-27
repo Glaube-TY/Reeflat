@@ -2,7 +2,7 @@ import {View,Text,Scroll,signal,cleanup,PanResponder,windowSize,type ScrollRef,t
 import {translate,type Language} from "./language";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,Button,confirmAction,ring,run} from "./ShellControls";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {Label} from "./SettingsControls";
 import {Divider,Header,Tool,inset,type Sheet} from "./MobileSettings";
 import {discardChanges} from "./SettingsWindow";
@@ -159,7 +159,7 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
    const invalid=Array.from(card.options?.[field.key]??"").length>max;
    return <View><View class="flex-row items-center" style={{gap:4}}>
    <View style={{flex:1}}><Label text={label} small/></View>
-   <Input accessibilityLabel={label} disabled={locked()} value={card.options?.[field.key]??""} style={{flex:3,paddingHorizontal:10,height:44,fontSize:14,color:theme().text,borderRadius:6,borderWidth:1,borderColor:invalid?theme().danger:theme()["input-border"],backgroundColor:theme()["input-bg"]}} onChange={({value})=>{
+   <Input invalid={invalid} accessibilityLabel={label} disabled={locked()} value={card.options?.[field.key]??""} style={{flex:3,height:44}} onChange={({value})=>{
     const options={...card.options,[field.key]:value};
     if(!value)delete options[field.key];
     update({...card,options:Object.keys(options).length?options:undefined});

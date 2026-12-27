@@ -5,10 +5,11 @@ import {feedback} from "./Notifications";
 import {layers,presentLayer,focusRing} from "./LayerHost";
 import {menuGroups,type Locale} from "./workbench";
 import type {Point,Anchor} from "./layers";
+import {ring} from "./FormControls";
 export const shellTitlebar=signal(0);
 export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
-export const ring=()=>({outlineWidth:1,outlineOffset:-1,outlineColor:theme().accent});
+export {ring};
 export function run(action:Action|Promise<unknown>){
  (typeof action==="function"?Promise.resolve().then(action):action).catch(reason=>{
   const code=reason instanceof Error?reason.message:"operation_failed";

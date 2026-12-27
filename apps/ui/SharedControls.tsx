@@ -1,6 +1,6 @@
 import {View,Text,Image,Scroll,signal,effect,cleanup,type ScrollRef,type ViewRef,type GestureResponderEvent} from "nsh";
 import {ViewOwner} from "./view-host";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {Button,ring} from "./ShellControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {icons} from "./icons";
@@ -44,8 +44,8 @@ export function ColorPicker(props:{label:string;value:string;locale:Language;dis
      </View>)}
     </View>
     <View class="flex-row items-center" style={{gap:10}}><Text style={{color:theme().text}}>{t("customColor")}</Text>
-     <Input accessibilityLabel={t("customColor")} readonly={props.disabled} value={draft()} maxLength={7} onChange={event=>{draft.set(event.value);if(event.value)choose(event.value);}} focusStyle={{borderColor:theme().accent}}
-      style={{flex:1,height:size(),color:theme().text,borderWidth:1,borderColor:theme()["input-border"],paddingHorizontal:8,borderRadius:6}}/>
+     <Input accessibilityLabel={t("customColor")} readonly={props.disabled} value={draft()} maxLength={7} onChange={event=>{draft.set(event.value);if(event.value)choose(event.value);}}
+      style={{flex:1,height:size(),paddingHorizontal:8}}/>
     </View>
     <Button variant="text" height={size()} label={t("noColor")} disabled={props.disabled||!selected()} press={()=>{draft.set("");choose("");}}/>
    </View>});

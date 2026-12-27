@@ -1,5 +1,5 @@
 import {View,Text,Scroll,signal,untracked,effect,windowSize,keyboardFrame,type ViewRef} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {Button,Icon,ring,shellTitlebar} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
@@ -20,12 +20,12 @@ export async function anchored(origin:ViewRef,key:string,width:number|"anchor",r
 }
 function MonthJump(p:Pick<Grid,"month"|"locale"|"touch"|"change"|"allowed">,close:()=>void){
  const year=signal(String(Math.floor(p.month/10000))),valid=()=>/^\d{1,4}$/.test(year())&&+year()>0;
- const zh=p.locale==="zh",height=p.touch?44:36,focused=signal(false);
+ const zh=p.locale==="zh",height=p.touch?44:36;
  return <>
   <View class="flex-row items-center" style={{gap:8,paddingHorizontal:4}}>
    <Text style={{fontSize:14,color:theme()["text-secondary"]}}>{zh?"年份":"Year"}</Text>
-   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} accessibilityLabel={zh?"年份":"Year"} value={year()} onChange={e=>year.set(e.value)} onCompositionChange={e=>layers.composition(e.composing)}
-   style={{width:96,color:theme().text,fontSize:14,height,borderWidth:1,borderColor:!valid()?theme().danger:focused()?theme().accent:theme().border,borderRadius:6,paddingHorizontal:10}}/>
+   <Input ref={node=>requestAnimationFrame(()=>node?.focus())} invalid={!valid()} accessibilityLabel={zh?"年份":"Year"} value={year()} onChange={e=>year.set(e.value)} onCompositionChange={e=>layers.composition(e.composing)}
+   style={{width:96,height}}/>
   </View>
   {[0,1,2,3].map(row=><View class="flex-row" style={{gap:4}}>
    {[1,2,3].map(col=>{const month=row*3+col,day=()=>+year()*10000+month*100+1,enabled=()=>valid()&&p.allowed?.(day())!==false;return <View style={{flex:1}}>
@@ -128,7 +128,7 @@ function TemporalInput(p:InputProps,date:boolean,monthly=false){
   },date?origin:group);
  }
  return <View ref={node=>group=node} class="flex-row items-center" style={{minWidth:monthly?108:narrow()?p.touch?114:110:date?132:92,height:height(),borderRadius:6,borderWidth:1,borderColor:!accepts(raw())?theme().danger:focused()&&!p.disabled?theme()["input-focus-border"]:p.soft?theme()["border-soft"]:theme().border,backgroundColor:p.disabled?theme()["input-disabled-bg"]:p.soft&&!focused()?theme()["surface-soft"]:theme()["input-bg"]}}>
-  <Input accessibilityLabel={p.label} value={raw()} disabled={p.disabled} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>edit(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing)edit(raw());}} style={{flex:1,height:height(),fontSize:narrow()?12.13:14,paddingLeft:narrow()?4:7,color:p.disabled?theme()["text-muted"]:theme().text}}/>
+  <Input variant="joined" accessibilityLabel={p.label} value={raw()} disabled={p.disabled} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>edit(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing)edit(raw());}} style={{flex:1,height:height(),fontSize:narrow()?12.13:14,paddingLeft:narrow()?4:7,color:p.disabled?theme()["text-muted"]:theme().text}}/>
   <View style={{opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}><Button bind={node=>origin=node} variant="icon" icon={date?"reeflat-calendar":"reeflat-chevron-down"} label={p.label} disabled={p.disabled} press={open} width={narrow()&&!p.touch?28:height()} height={height()} disabledColor={theme()["text-muted"]}/></View>
  </View>;
 }
