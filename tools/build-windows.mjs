@@ -18,6 +18,7 @@ const nsis=required("REEFLAT_NSIS");
 const version=/^version = "([0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)"$/m.exec(readFileSync(join(project,"Cargo.toml"),"utf8"))?.[1];
 if(!version)throw Error("Invalid workspace version");
 execFileSync(process.execPath,["tools/theme.mjs","--check"],{cwd:project,stdio:"inherit",windowsHide:true});
+execFileSync(process.execPath,["tools/check-forms.mjs"],{cwd:project,stdio:"inherit",windowsHide:true});
 mkdirSync(output);
 const run=(program,args,env=process.env)=>execFileSync(program,args,{cwd:project,env,stdio:"inherit",windowsHide:true});
 run(required("REEFLAT_NSH"),["build","apps/ui","-o","apps/ui/dist/native"]);
