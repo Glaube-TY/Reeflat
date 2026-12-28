@@ -212,7 +212,6 @@ export function Extensions(props:Page){
   const code=row.syncError||row.issue;
   if(code==="revoked_marketplace_release")return zh()?"集市已撤销此版本，数据仍保留":"Release revoked. Stored records are preserved.";
   if(code==="unsupported_extension_selection")return zh()?"扩展选择格式过新，请更新 Reeflat":"Update Reeflat to read this extension selection";
-  if(code==="extension_selection_downgrade")return zh()?"已阻止旧格式覆盖":"Older selection blocked";
   if(code==="extension_origin_conflict"||code==="unverified_marketplace_release")return zh()?"未能验证扩展来源":"Extension source unverified";
   if(row.pendingTrust&&row.enabled)return safe()?t("extension.isolated"):t("extension.pendingTrust");
   return code?(zh()?"本机未运行":"Not running on this device")+" · "+code:"";

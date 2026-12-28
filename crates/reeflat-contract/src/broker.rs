@@ -246,6 +246,8 @@ pub struct Descriptor {
     pub watchable: bool,
     #[serde(skip)]
     pub available: Option<Available>,
+    #[serde(skip)]
+    pub workbench_collection: Option<Available>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environments: Option<EnvironmentSupport>,
     pub operation_id: String,
@@ -628,7 +630,13 @@ impl Broker {
         if !local {
             return ctx.transport.is_empty()
                 || !descriptor.api_contract_key.is_empty()
-                    && descriptor.transports.contains(&ctx.transport);
+                    && (descriptor.transports.contains(&ctx.transport)
+                        || self.session.is_none()
+                            && !ctx.view
+                            && descriptor
+                                .workbench_collection
+                                .as_ref()
+                                .is_some_and(|allow| allow(ctx)));
         }
         match id.split_once('.').map(|pair| pair.0) {
             Some("jobs") => self.session.as_ref().is_some_and(|s| s.jobs_allowed()),

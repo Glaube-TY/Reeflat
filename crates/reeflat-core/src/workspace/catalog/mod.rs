@@ -181,6 +181,7 @@ pub struct Host {
     extension_control: Mutex<()>,
     market: lifecycle::Market,
     registry: Mutex<BTreeMap<String, Value>>,
+    selections_pending: AtomicBool,
     builtins: BTreeMap<String, Arc<Package>>,
     trusted: AtomicBool,
     closed: AtomicBool,
@@ -393,6 +394,7 @@ impl Host {
             registry: Mutex::default(),
             builtins: bundled,
             trusted: AtomicBool::new(false),
+            selections_pending: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
             lan: Default::default(),
@@ -428,12 +430,12 @@ impl Host {
         });
         host.recover_notifications()?;
         host.register()?;
-        host.load()?;
         host.root
             .listeners
             .lock()
             .unwrap()
             .push(Arc::downgrade(&host));
+        host.load()?;
         host.root.inner.lock().unwrap().refresh_publication()?;
         host.start_worker()?;
         host.connect()?;

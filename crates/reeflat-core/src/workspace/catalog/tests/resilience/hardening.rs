@@ -199,6 +199,33 @@ fn live_limit_and_paged_tombstones() -> Result<()> {
     )
 }
 #[test]
+fn committed_selection_retires_and_rebinds_a_live_host() -> Result<()> {
+    with_extensions(|host, _| {
+        submit(host, &sample("alpha"), SCRIPT, true)?;
+        let mut selection = selected(host, "alpha")?.unwrap();
+        let files = host.platform_files()?;
+        let path = "extensions/alpha/selection.json";
+        let (file, mut revision, _) = files.extension_file(path, None)?.unwrap();
+        let event = json!({"domain":"platform","type":"managed-file","entityId":file});
+        for installed in [false, true] {
+            selection["installed"] = json!(installed);
+            selection["enabled"] = json!(installed);
+            revision = files
+                .extension_file(path, Some((&encode(&selection)?, revision)))?
+                .unwrap()
+                .1;
+            host.root.committed(std::slice::from_ref(&event));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while host.binding("alpha").is_ok() != installed && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(host.binding("alpha").is_ok(), installed);
+            assert_eq!(host.previous("alpha").unwrap()["installed"], installed);
+        }
+        Ok(())
+    })
+}
+#[test]
 fn provenance_and_future_fields_are_closed() -> Result<()> {
     with_extensions(|host, _| {
         submit(host, &sample("alpha"), SCRIPT, true)?;

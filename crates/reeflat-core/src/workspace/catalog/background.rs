@@ -118,6 +118,9 @@ impl Host {
         Ok(())
     }
     fn tick(self: &Arc<Self>) -> bool {
+        if self.selections_pending.swap(false, Ordering::AcqRel) {
+            let _ = self.shared_applied();
+        }
         if self.dialog_tick() {
             return true;
         }
@@ -598,7 +601,14 @@ impl Root {
                 .filter_map(std::sync::Weak::upgrade)
                 .collect::<Vec<_>>()
         };
+        let selections = changes
+            .iter()
+            .any(|change| change["domain"] == "platform" && change["type"] == "managed-file");
         for host in hosts {
+            if selections {
+                host.selections_pending.store(true, Ordering::Release);
+                host.wake.notify_all();
+            }
             host.notify_content(changes, "sync")
         }
     }

@@ -797,6 +797,9 @@ impl Host {
         let mut defs = vec![];
         for o in b.package.operations.values() {
             let mut d = o.descriptor.clone();
+            if !builtin && o.collection.is_some() && self.options.backend == "docker" {
+                d.workbench_collection = Some(Arc::new(|ctx| allowed(ctx, true, false)));
+            }
             let key = d.operation_key.clone();
             let weak = Arc::downgrade(&b);
             let env = d.environments.clone();

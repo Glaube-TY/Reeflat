@@ -145,6 +145,7 @@ fn vector(group: &str, input: &Value) -> Value {
             let descriptor = Descriptor {
                 watchable: true,
                 available: Some(Arc::new(|_| true)),
+                workbench_collection: None,
                 environments: EnvironmentSupport::decode(
                     &json!({"backends":["android"],"frontends":["mobile"],"capabilities":["a.b"]}),
                 ),

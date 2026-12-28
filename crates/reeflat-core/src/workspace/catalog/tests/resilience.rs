@@ -167,6 +167,89 @@ fn saved_edges_survive_provider_removal() -> Result<()> {
 }
 
 #[test]
+fn browser_collection_requires_bound_workbench() -> Result<()> {
+    let _fixture = services::service_fixture();
+    let (parent, _proof, root) = crate::workspace::tests::create()?;
+    let settings = parent.path().join("settings");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "docker".into(),
+            frontend: "web".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let api = host.api();
+    let mut tab = Context::default();
+    tab.browser_session = true;
+    tab.transport = "http".into();
+    tab.view_client = Some(id()?);
+    tab.extension_admin = Some(Arc::new(|_| Ok(())));
+    let invoke = |ctx: &Context, op: &str, input: Value| {
+        unpack(api.invoke(ctx, op, Some(&raw(&input).unwrap())))
+    };
+    let trust = |value: &str| -> Result<()> {
+        let state = invoke(&tab, "platform.extensions.trust.status", json!({}))?;
+        invoke(
+            &tab,
+            "platform.extensions.trust.set",
+            json!({"context":host.context,"state":state["state"],"value":value}),
+        )?;
+        Ok(())
+    };
+    trust("trusted")?;
+    let script = "reeflat.registerOperation('query',()=>true);";
+    let mut package = manifest("ledger", script, &[("query", "read")]);
+    package["providedApis"][0]["transports"] = json!([]);
+    package["collections"] = json!([{
+        "key":"items","apiContractKey":"items","operations":["list","create"],
+        "fields":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}
+    }]);
+    let bytes = STANDARD.encode(archive(&package, script));
+    let info = invoke(
+        &tab,
+        "platform.plugins.inspect",
+        json!({"packageBase64":bytes}),
+    )?;
+    invoke(
+        &tab,
+        "platform.plugins.install",
+        json!({"packageBase64":bytes,"context":host.context,"key":"ledger","expectedRevision":info["expectedRevision"],"enable":true}),
+    )?;
+    let mut client = tab.clone();
+    client.extension_admin = None;
+    let list = |ctx: &Context| invoke(ctx, "ledger/items-list", json!({"limit":16}));
+    assert!(invoke(&client, "ledger/query", json!({})).is_err());
+    let mut unbound = client.clone();
+    unbound.view_client = None;
+    assert!(list(&unbound).is_err());
+    let mut external = client.clone();
+    external.browser_session = false;
+    assert!(list(&external).is_err());
+    external.transport = "mcp".into();
+    assert!(list(&external).is_err());
+    let mut agent = client.clone();
+    agent.external_agent = true;
+    assert!(list(&agent).is_err());
+    let mut reader = client.clone();
+    reader.read_only = true;
+    let create = json!({"entityId":id()?,"requestId":id()?,"values":{"title":"Shore"}});
+    assert!(invoke(&reader, "ledger/items-create", create.clone()).is_err());
+    assert_eq!(list(&reader)?["items"], json!([]));
+    invoke(&client, "ledger/items-create", create)?;
+    assert_eq!(list(&client)?["items"][0]["title"], "Shore");
+    trust("paused")?;
+    assert!(list(&client).is_err());
+    Ok(())
+}
+
+#[test]
 fn collection_receipts_stay_in_their_collection() -> Result<()> {
     with_extensions(|host, api| {
         let mut provider = manifest("ledger", "{}", &[]);

@@ -126,7 +126,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
      const action=operationId.slice("sample-plugin/items-".length);
      device.push({action,...input});
      if(action==="list")return ok({items:input.cursor||input.deleted!==!!sample.deletedAt?[]:[sample],nextCursor:input.cursor?null:"more"});
-     if(action==="search")return ok({items:sample.title.includes(input.query)?[sample]:[]});
+     if(action==="search")return ok({items:sample.title.includes(input.query)?[{entityId:sample.entityId,revision:sample.revision,field:"title",excerpt:sample.title}]:[]});
      if(action==="get")return ok(sample);
      if(action==="aggregate")return ok({totals:{count:1,total:sample.amount}});
      if(action==="outcome")return ok({outcome:"confirmed",requestId:input.requestId});
@@ -720,7 +720,7 @@ test("宿主集合分页排序搜索与增删改恢复，不重发未知操作",
   await app.type("id:title","潮汐");await app.type("id:amount","42");await press("保存记录");await press("核对结果");
   await press("编辑");await press("保存记录");await press("重读并放弃修改");await press("保存记录");
   await press("删除");await press("确认删除");await press("已删除");await press("恢复");await press("确认恢复");await press("返回列表");
-  await app.type("id:搜索记录","潮");await press("查找");await app.waitFor("text:title · 潮汐   amount · 42");
+  await app.type("id:搜索记录","潮");await press("查找");await app.waitFor("text:title · 潮汐");
   expect(writes).toEqual(["create","update","update","delete","restore"]);
   for(const fragment of ['"cursor":"more"','"orderBy":"amount"','"query":"潮"','"expectedRevision":3','"action":"outcome","requestId":"request"'])expect(JSON.stringify(device).includes(fragment)).toBe(true);
  }finally{app.dispose();}

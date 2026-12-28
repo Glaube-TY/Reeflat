@@ -139,7 +139,9 @@ export async function openCollections(scope:SettingsScope,title:string,target:Ta
    {invalid().includes(key)&&<Label small danger text={text("请核对字段值","Check this value")}/>}
   </View>;
  }
- const summary=(row:Item)=>Object.keys(schema().properties).filter(key=>Object.hasOwn(row,key)).map(key=>key+" · "+String(row[key]).slice(0,128)).join("   ")||row.entityId;
+ const summary=(row:Item)=>keyword()&&typeof row.field==="string"&&typeof row.excerpt==="string"
+  ?row.field+" · "+row.excerpt
+  :Object.keys(schema().properties).filter(key=>Object.hasOwn(row,key)).map(key=>key+" · "+String(row[key]).slice(0,128)).join("   ")||row.entityId;
  function remove(row:Item){
   const restore=deleted();
   confirmAction(scope.locale(),summary(row),restore?text("确认恢复","Confirm restore"):text("确认删除","Confirm delete"),()=>run(()=>write(restore?"restore":"delete",row)));
