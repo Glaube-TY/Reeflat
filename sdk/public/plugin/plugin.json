@@ -1,0 +1,191 @@
+{
+  "key": "sample-plugin",
+  "name": {
+    "zh": "示例插件",
+    "en": "Sample Plugin"
+  },
+  "description": {
+    "zh": "用一组示例记录演示集合、查询和操作。",
+    "en": "Explore collections, queries and operations with sample records."
+  },
+  "format": 1,
+  "version": "1.0.0",
+  "minAppVersion": "0.0.1",
+  "author": "Reeflat",
+  "url": "https://github.com/Glaube-TY/Reeflat",
+  "appIcon": "icon.png",
+  "readme": {
+    "default": "README.md"
+  },
+  "maxInstances": null,
+  "views": [],
+  "defaultViewKey": null,
+  "storage": null,
+  "operations": [
+    {
+      "key": "summary",
+      "domainOperationKey": "read",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "describe",
+      "domainOperationKey": "read",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "calendar",
+      "domainOperationKey": "read",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "observe",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "import-start",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "import-next",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "import-resume",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    },
+    {
+      "key": "import-clear",
+      "domainOperationKey": "write",
+      "inputSchema": {},
+      "outputSchema": {}
+    }
+  ],
+  "providedApis": [
+    {
+      "apiContractKey": "sample",
+      "operations": ["summary", "observe", "import-start", "import-next", "import-resume", "import-clear"]
+    }
+  ],
+  "apiDependencies": [],
+  "dependencies": [],
+  "configuration": [
+    {
+      "key": "label",
+      "kind": "text",
+      "initial": "示例",
+      "label": {
+        "zh": "标签",
+        "en": "Label"
+      }
+    }
+  ],
+  "intervals": [],
+  "runtime": "ecmascript",
+  "entry": "main.js",
+  "files": [
+    "main.js",
+    "README.md",
+    "icon.png"
+  ],
+  "requiredFeatures": [
+    "record-indexes@1",
+    "record-search@1",
+    "record-aggregate@1",
+    "dataset-query@1",
+    "entity-summary@1",
+    "domain-invalidation@1",
+    "bulk-import@1"
+  ],
+  "collections": [
+    {
+      "key": "items",
+      "apiContractKey": "items",
+      "operations": [
+        "list",
+        "get",
+        "search",
+        "aggregate",
+        "create",
+        "update",
+        "delete",
+        "restore"
+      ],
+      "fields": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        "required": [
+          "title",
+          "amount"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "recordIndexes": [
+    {
+      "collection": "items",
+      "field": "amount",
+      "direction": "asc"
+    }
+  ],
+  "recordSearch": [
+    {
+      "collection": "items",
+      "fields": [
+        "title"
+      ]
+    }
+  ],
+  "datasets": [
+    {
+      "key": "examples",
+      "version": 1,
+      "collection": "items",
+      "fields": [
+        "title",
+        "amount"
+      ],
+      "aggregate": true
+    }
+  ],
+  "entitySources": [
+    {
+      "key": "items",
+      "name": {
+        "en": "Items",
+        "zh": "记录"
+      },
+      "binding": {
+        "kind": "records",
+        "typeKey": "items"
+      },
+      "intents": [
+        "relate"
+      ],
+      "describeOperation": "describe"
+    }
+  ],
+  "calendarSource": "calendar"
+}

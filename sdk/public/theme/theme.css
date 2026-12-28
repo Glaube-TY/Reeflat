@@ -1,0 +1,9 @@
+:root {
+  --rf-accent: #176b62;
+  --rf-primary-bg: #176b62;
+}
+
+:root[data-rf-mode=dark] {
+  --rf-accent: #8addce;
+  --rf-primary-bg: #30766e;
+}

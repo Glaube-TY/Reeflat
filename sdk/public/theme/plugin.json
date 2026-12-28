@@ -1,0 +1,48 @@
+{
+  "key": "sample-theme",
+  "name": {
+    "zh": "示例主题",
+    "en": "Sample Theme"
+  },
+  "description": {
+    "zh": "演示浅色与深色令牌和线性图标。",
+    "en": "Override light and dark tokens and a line icon."
+  },
+  "format": 1,
+  "version": "1.0.0",
+  "minAppVersion": "0.0.1",
+  "author": "Reeflat",
+  "url": "https://github.com/Glaube-TY/Reeflat",
+  "appIcon": "icon.png",
+  "readme": {
+    "default": "README.md"
+  },
+  "maxInstances": null,
+  "views": [],
+  "defaultViewKey": null,
+  "storage": null,
+  "operations": [],
+  "providedApis": [],
+  "apiDependencies": [],
+  "dependencies": [],
+  "configuration": [],
+  "intervals": [],
+  "runtime": "static",
+  "entry": null,
+  "appearance": {
+    "entry": "theme.css",
+    "resources": [
+      "theme.css",
+      "add.svg"
+    ],
+    "icons": {
+      "reeflat-add": "add.svg"
+    }
+  },
+  "files": [
+    "README.md",
+    "icon.png",
+    "theme.css",
+    "add.svg"
+  ]
+}
