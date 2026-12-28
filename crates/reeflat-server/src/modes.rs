@@ -14,22 +14,26 @@ fn dual_mode_health_and_drain() -> Result<()> {
     )?;
     std::fs::create_dir(path.join("web"))?;
     std::fs::write(path.join("web/index.html"), "workbench")?;
+    std::fs::write(
+        path.join("inventory.json"),
+        serde_json::to_vec(
+            &serde_json::json!({"index.html":reeflat_contract::sha256("workbench".as_bytes())?}),
+        )?,
+    )?;
     for mode in ["--workbench", "--hub"] {
         let service = Probe::bind("127.0.0.1:0")?;
-        let health = Probe::bind("127.0.0.1:0")?;
         let mut child = std::process::Command::new(env::current_exe()?);
         child
             .args(["--exact", "modes::isolated_service", "--nocapture"])
             .env("TEST_SERVICE", mode)
             .env_remove("REEFLAT_SPACE")
-            .env("TEST_HEALTH", health.local_addr()?.to_string())
             .env("REEFLAT_BIND", service.local_addr()?.to_string())
             .env("REEFLAT_ORIGIN", "http://127.0.0.1")
             .env("REEFLAT_API", "1")
             .env("REEFLAT_HUB", "1")
             .env("REEFLAT_ACCOUNT", "test")
             .env("REEFLAT_EPOCH", "018bcfe5-6800-7000-8000-000000000001")
-            .env("REEFLAT_SETTINGS", path.join("settings"))
+            .env("REEFLAT_SETTINGS", path.join(mode))
             .env("REEFLAT_WEB", path.join("web"))
             .env("REEFLAT_HUB_STORE", path.join("hub"))
             .env("REEFLAT_SECRET_FILE", path.join("volume"))
@@ -39,7 +43,8 @@ fn dual_mode_health_and_drain() -> Result<()> {
         if mode == "--workbench" {
             child.env("REEFLAT_SPACE", path.join("workspace"));
         }
-        drop((health, service));
+        child.env_remove("REEFLAT_SPACE_ID");
+        drop(service);
         assert!(child.status()?.success());
         assert!(
             path.join(if mode == "--workbench" {
@@ -60,11 +65,34 @@ fn isolated_service() -> Result<()> {
     };
     let workbench = mode == "--workbench";
     let runtime = tokio::runtime::Runtime::new()?;
-    let job = runtime.spawn(async move {
-        serve(vec![mode, "--create".into()])
-            .await
-            .map_err(|error| error.to_string())
-    });
+    let receipt = PathBuf::from(env::var("REEFLAT_SETTINGS")?).join("volume.receipt");
+    assert!(runtime.block_on(serve(vec![mode.clone()])).is_err());
+    assert!(!receipt.exists());
+    let init = || runtime.block_on(serve(vec![mode.clone(), "--init".into()]));
+    if workbench {
+        let password = env::var("REEFLAT_PASSWORD_FILE")?;
+        for invalid in ["short".to_owned(), format!("{}  \n", "t".repeat(44))] {
+            std::fs::write(&password, invalid)?;
+            assert!(init().is_err());
+            assert!(!receipt.exists());
+        }
+        std::fs::write(password, "p".repeat(44))?;
+        let index = PathBuf::from(env::var("REEFLAT_WEB")?).join("index.html");
+        std::fs::write(&index, "tampered")?;
+        assert!(init().is_err());
+        std::fs::write(index, "workbench")?;
+    }
+    let key = env::var("REEFLAT_SECRET_FILE")?;
+    std::fs::write(&key, "a".repeat(64))?;
+    assert!(init().is_err());
+    std::fs::write(key, [7; 32])?;
+    assert!(!receipt.exists());
+    init()?;
+    let seal = std::fs::read(&receipt)?;
+    init()?;
+    assert_eq!(std::fs::read(&receipt)?, seal);
+    let job =
+        runtime.spawn(async move { serve(vec![mode]).await.map_err(|error| error.to_string()) });
     for _ in 0..2400 {
         if job.is_finished() {
             return Err(format!("early stop {:?}", runtime.block_on(job)?).into());
@@ -86,6 +114,22 @@ fn isolated_service() -> Result<()> {
         stream.read_to_string(&mut response)?;
         Ok(response)
     };
+    let folder = if workbench {
+        "REEFLAT_SPACE"
+    } else {
+        "REEFLAT_HUB_STORE"
+    };
+    let manifest = PathBuf::from(env::var(folder)?).join("reeflat.json");
+    let original = std::fs::read(&manifest)?;
+    std::fs::write(&manifest, "{}")?;
+    assert!(healthcheck().is_err());
+    std::fs::write(manifest, original)?;
+    healthcheck()?;
+    std::fs::write(&receipt, "broken")?;
+    assert!(request("/health")?.starts_with("HTTP/1.1 503"));
+    assert!(healthcheck().is_err());
+    std::fs::write(&receipt, seal)?;
+    healthcheck()?;
     let entry = request("/")?;
     assert_eq!(entry.contains("workbench"), workbench);
     if workbench {
@@ -107,6 +151,10 @@ fn isolated_service() -> Result<()> {
             "HTTP/1.1 401"
         })
     );
+    if workbench {
+        std::fs::remove_file(PathBuf::from(env::var("REEFLAT_WEB")?).join("index.html"))?;
+        assert!(healthcheck().is_err());
+    }
     STOP.store(true, Ordering::Release);
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), job).await })???;
     assert!(healthcheck().is_err());

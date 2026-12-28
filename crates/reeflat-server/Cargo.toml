@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
 reeflat-sync.workspace = true
 url="2"
 reeflat-contract.workspace = true
@@ -19,6 +20,5 @@ tower-http = { version = "0.6", features = ["fs"] }
 libc="0.2"
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

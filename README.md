@@ -5,6 +5,7 @@ Reeflat 是本地优先的个人工作平台。
 
 ## 使用
 
+- [Docker 部署与冷备恢复](docs/docker.md)
 - [工作台](docs/workbench.md)：在 Windows、Android 或网页打开空间。
 - [空间与离线数据](docs/storage.md)：检查点、恢复和导出。
 - [局域网同步和附件](docs/sync.md)：连接你已配置的同步中枢。

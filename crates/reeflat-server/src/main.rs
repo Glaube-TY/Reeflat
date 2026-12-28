@@ -1,3 +1,4 @@
+mod volume;
 use reeflat_contract::broker::Context;
 use reeflat_core::{
     account::KeyHistory,
@@ -17,6 +18,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
+use volume::{Action, Volume};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
@@ -34,37 +36,98 @@ fn read_secret(name: &str) -> Result<String> {
     }
     Ok(value)
 }
-fn mode(args: &[String]) -> Result<(bool, bool)> {
-    match args {
-        [name] if name == "--workbench" || name == "--hub" => Ok((name == "--workbench", false)),
-        [name, create] if create == "--create" && (name == "--workbench" || name == "--hub") => {
-            Ok((name == "--workbench", true))
-        }
-        _ => Err("explicit --workbench or --hub required".into()),
+fn mode(args: &[String]) -> Result<(bool, Action)> {
+    let [name, rest @ ..] = args else {
+        return Err("mode".into());
+    };
+    let action = match rest {
+        [] => Action::Serve,
+        [flag] if flag == "--init" => Action::Init,
+        [flag] if flag == "--bind-existing" => Action::Bind,
+        _ => return Err("action".into()),
+    };
+    match name.as_str() {
+        "--workbench" => Ok((true, action)),
+        "--hub" => Ok((false, action)),
+        _ => Err("mode".into()),
     }
 }
-fn health_address() -> Result<SocketAddr> {
-    #[cfg(test)]
-    if let Ok(address) = env::var("TEST_HEALTH") {
-        return Ok(address.parse()?);
-    }
-    Ok("127.0.0.1:8080".parse()?)
+fn address() -> Result<SocketAddr> {
+    Ok(env::var("REEFLAT_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+        .parse()?)
 }
 fn healthcheck() -> Result<()> {
-    let mut stream =
-        std::net::TcpStream::connect_timeout(&health_address()?, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut target = address()?;
+    if target.ip().is_unspecified() {
+        target.set_ip(if target.is_ipv4() { "127.0.0.1" } else { "::1" }.parse()?);
+    }
+    let timeout = Duration::from_secs(3);
+    let mut stream = std::net::TcpStream::connect_timeout(&target, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let mut response = String::new();
     stream.take(4096).read_to_string(&mut response)?;
-    if !response.contains("200 OK") || !response.contains("\"healthy\"") {
+    if !response.starts_with("HTTP/1.1 200 OK\r\n")
+        || !response.ends_with("\r\n\r\n{\"status\":\"healthy\"}")
+    {
         return Err("unhealthy".into());
     }
     Ok(())
 }
+struct Asset {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+impl Asset {
+    fn read(path: PathBuf) -> Result<Self> {
+        let info = path.symlink_metadata()?;
+        if !info.is_file() {
+            return Err("web".into());
+        }
+        Ok(Self {
+            path,
+            size: info.len(),
+            modified: info.modified()?,
+        })
+    }
+    fn unchanged(&self) -> bool {
+        Self::read(self.path.clone())
+            .is_ok_and(|file| file.size == self.size && file.modified == self.modified)
+    }
+}
+fn verify_web(folder: &std::path::Path) -> Result<Vec<Asset>> {
+    let inventory = folder.with_file_name("inventory.json");
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(&inventory)?)?;
+    if !files.contains_key("index.html") {
+        return Err("index".into());
+    }
+    let mut assets = vec![Asset::read(inventory)?];
+    for (name, digest) in files {
+        let path = folder.join(name);
+        if !path.canonicalize()?.starts_with(folder) {
+            return Err("web".into());
+        }
+        let asset = Asset::read(path)?;
+        if asset.size == 0 || reeflat_contract::sha256(std::fs::File::open(&asset.path)?)? != digest
+        {
+            return Err("asset".into());
+        }
+        assets.push(asset);
+    }
+    Ok(assets)
+}
 fn directory(name: &str, default: &str) -> Result<PathBuf> {
     let folder = PathBuf::from(env::var(name).unwrap_or_else(|_| default.to_owned()));
-    if !folder.is_absolute() || folder.parent().is_none() {
+    if !folder.is_absolute()
+        || folder.parent().is_none()
+        || folder
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
         return Err("invalid_directory".into());
     }
     Ok(folder)
@@ -76,23 +139,27 @@ async fn shutdown(context: Context, root: Arc<Root>, opened: String) {
     context.cancel();
 }
 #[tokio::main]
-async fn main() -> Result<()> {
-    serve(env::args().skip(1).collect()).await
+async fn main() {
+    if serve(env::args().skip(1).collect()).await.is_err() {
+        eprintln!(
+            "服务未就绪。请检查启动参数、来源地址、静态资源、卷挂载、权限与密钥。仅全新空卷可用 --workbench --init 或 --hub --init。已有数据请停机核对配对收据，成对恢复数据卷、配置卷及原密钥。"
+        );
+        std::process::exit(1)
+    }
 }
 async fn serve(args: Vec<String>) -> Result<()> {
     if args == ["--healthcheck"] {
         return healthcheck();
     }
-    let (workbench, mut create) = mode(&args)?;
+    let (workbench, action) = mode(&args)?;
     loop {
-        serve_generation(workbench, create).await?;
-        if STOP.load(Ordering::Acquire) || !workbench {
+        serve_generation(workbench, action).await?;
+        if action != Action::Serve || STOP.load(Ordering::Acquire) || !workbench {
             return Ok(());
         }
-        create = false;
     }
 }
-async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
+async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
     if !workbench && env::var_os("REEFLAT_SPACE").is_some() {
         return Err("hub refuses workspace".into());
     }
@@ -101,9 +168,7 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
     } else {
         directory("REEFLAT_HUB_STORE", "/data/hub")?
     };
-    let bind: SocketAddr = env::var("REEFLAT_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8787".into())
-        .parse()?;
+    let bind = address()?;
     let origin = env::var("REEFLAT_ORIGIN")?;
     let parsed = url::Url::parse(&origin)?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -113,15 +178,20 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
         return Err("http or https origin required".into());
     }
     let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
-    let key = VolumeKey::read(&directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?)
-        .map_err(|e| e.0)?;
+    let secret = directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?;
+    let key = VolumeKey::read(&secret).map_err(|e| e.0)?;
     let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
 
     let (bearer, password) = if api_enabled {
-        (
-            read_secret("REEFLAT_TOKEN_FILE")?,
-            read_secret("REEFLAT_PASSWORD_FILE")?,
-        )
+        let token = read_secret("REEFLAT_TOKEN_FILE")?;
+        let password = read_secret("REEFLAT_PASSWORD_FILE")?;
+        let mut bytes = std::fs::read(secret)?;
+        let reused = token == password || token.as_bytes() == bytes || password.as_bytes() == bytes;
+        bytes.fill(0);
+        if reused {
+            return Err("independent secrets required".into());
+        }
+        (token, password)
     } else {
         Default::default()
     };
@@ -138,34 +208,33 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
     } else {
         None
     };
-    let socket = TcpListener::bind(bind).await?;
-    let health_bind = health_address()?;
-    let health = TcpListener::bind(health_bind).await?;
-    let expected = env::var("REEFLAT_SPACE_ID").ok();
-    let device;
-    let intent = match (create, expected.as_deref()) {
-        (true, Some(space)) => {
-            if !workbench
-                || !hub_enabled
-                || !reeflat_contract::identity::is_id(space)
-                || root_dir.try_exists()? && root_dir.read_dir()?.next().is_some()
-            {
-                return Err("empty_workbench_required".into());
-            }
-            device = reeflat_contract::ordered_id().map_err(|_| "device_id")?;
-            Intent::Join {
-                space,
-                device: &device,
+    let volume = Arc::new(Volume {
+        path: root_dir,
+        settings: directory("REEFLAT_SETTINGS", "/data/installation")?,
+        key: Arc::new(key),
+        expected: env::var("REEFLAT_SPACE_ID").ok(),
+        workbench,
+    });
+    let mut inventory = Vec::new();
+    let web = if api_enabled {
+        let assets = directory("REEFLAT_WEB", "/web")?.canonicalize()?;
+        for folder in [&volume.path, &volume.settings] {
+            if folder.starts_with(&assets) || assets.starts_with(folder) {
+                return Err("invalid_web_assets".into());
             }
         }
-        (true, None) => Intent::Create,
-        (false, None) if workbench && !root_dir.try_exists()? => Intent::Blank,
-        (false, _) => Intent::Resume { expected: "" },
+        inventory = verify_web(&assets).inspect_err(|_| eprintln!("请重新拉取完整工作台镜像。"))?;
+        Some(assets)
+    } else {
+        None
     };
-    let root = Arc::new(Root::open(&root_dir, intent, Arc::new(key)).map_err(|e| e.0)?);
-    if expected.is_some_and(|space| root.generation().space_id != space) {
-        return Err("space_mismatch".into());
-    }
+    let Some(root) = volume
+        .open(action)
+        .inspect_err(|_| eprintln!("无法核验卷配对。请检查数据卷、配置卷与原始 32 字节密钥。"))?
+    else {
+        return Ok(());
+    };
+    let socket = TcpListener::bind(bind).await?;
     let pin = if hub_enabled {
         root.hosted_server_key().map_err(|e| e.0)?
     } else {
@@ -186,10 +255,9 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
         .transpose()
         .map_err(|e| e.0)?;
     let host = if workbench {
-        let settings = directory("REEFLAT_SETTINGS", "/data/installation")?;
-        std::fs::create_dir_all(&settings)?;
-        let host = reeflat_sync::open_host(root.clone(), &settings, "docker", "browser-desktop")
-            .map_err(|e| e.0)?;
+        let host =
+            reeflat_sync::open_host(root.clone(), &volume.settings, "docker", "browser-desktop")
+                .map_err(|e| e.0)?;
         if hub_enabled {
             host.configure_hosted_hub(pin).map_err(|e| e.0)?;
             host.set_hub_address(origin.clone());
@@ -210,14 +278,7 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
         hub_enabled,
     }
     .routes(stop.clone());
-    if api_enabled {
-        let assets = directory("REEFLAT_WEB", "/web")?.canonicalize()?;
-        if !assets.join("index.html").is_file()
-            || root_dir.starts_with(&assets)
-            || assets.starts_with(&root_dir)
-        {
-            return Err("invalid_web_assets".into());
-        }
+    if let Some(assets) = web {
         routes = routes
             .route(
                 "/",
@@ -261,42 +322,69 @@ async fn serve_generation(workbench: bool, create: bool) -> Result<()> {
             libc::signal(signal, terminate as *const () as libc::sighandler_t);
         }
     }
-    let probe = tokio::spawn(async move {
-        let _ = axum::serve(
-            health,
-            axum::Router::new().route(
-                "/health",
-                axum::routing::get(|| async { r#"{"status":"healthy"}"# }),
-            ),
-        )
-        .await;
-    });
-    let opened = root.generation().device_id;
+    let generation = root.generation();
+    let opened = generation.device_id.clone();
+    let space = generation.space_id.clone();
+    let checks = Arc::new(tokio::sync::Semaphore::new(1));
+    let readiness = {
+        let active = root.clone();
+        let paired = volume.clone();
+        Arc::new(move || {
+            !STOP.load(Ordering::Acquire)
+                && active
+                    .ready_generation()
+                    .is_ok_and(|current| current == generation)
+                && paired.paired(&generation.space_id).is_ok()
+                && inventory.iter().all(Asset::unchanged)
+        })
+    };
+    let routes = routes.route(
+        "/health",
+        axum::routing::get(move || {
+            let check = readiness.clone();
+            let permit = checks.clone().try_acquire_owned();
+            async move {
+                let Ok(permit) = permit else {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                };
+                if tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    check()
+                })
+                .await
+                .unwrap_or(false)
+                {
+                    Ok(r#"{"status":"healthy"}"#)
+                } else {
+                    Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }
+        }),
+    );
     let result = axum::serve(socket, routes)
         .with_graceful_shutdown(shutdown(stop, root.clone(), opened))
         .await;
-    probe.abort();
-    let _ = probe.await;
     if let Some(host) = host {
         host.close()
     }
     result?;
-    Ok(())
+    volume.transition(&space, &root)
 }
 #[cfg(test)]
 mod modes;
 #[test]
 fn explicit_volume_modes() {
     for (name, workbench) in [("--hub", false), ("--workbench", true)] {
-        assert_eq!(mode(&[name.into()]).unwrap(), (workbench, false));
+        assert_eq!(mode(&[name.into()]).unwrap(), (workbench, Action::Serve));
         assert_eq!(
-            mode(&[name.into(), "--create".into()]).unwrap(),
-            (workbench, true)
+            mode(&[name.into(), "--init".into()]).unwrap(),
+            (workbench, Action::Init)
         );
     }
     for invalid in [
         vec![],
         vec!["--api".into()],
+        vec!["--hub".into(), "--create".into()],
         vec!["--hub".into(), "--workbench".into()],
     ] {
         assert!(mode(&invalid).is_err())

@@ -10,3 +10,7 @@
 !apps/ui/dist/web/
 !apps/ui/dist/web/Reeflat/
 !apps/ui/dist/web/Reeflat/**
+!apps/ui/dist/web/inventory.json
+!deploy/
+!deploy/volumes/
+!deploy/volumes/**

@@ -1,0 +1,61 @@
+name: reeflat
+x-server: &server
+  image: ${REEFLAT_IMAGE:-ghcr.io/glaube-ty/reeflat:0.0.1}
+  # image: crpi-ozctlaryf67o3f3g.cn-chengdu.personal.cr.aliyuncs.com/reeflat/reeflat:0.0.1
+  platform: linux/amd64
+  environment:
+    REEFLAT_ORIGIN: ${REEFLAT_ORIGIN:-http://localhost:8787}
+    REEFLAT_SETTINGS: /config/installation
+    REEFLAT_SECRET_FILE: /run/secrets/volume
+    REEFLAT_TOKEN_FILE: /run/secrets/token
+    REEFLAT_PASSWORD_FILE: /run/secrets/password
+  volumes:
+    - storage:/data
+    - configuration:/config
+    - type: bind
+      source: ./secrets/volume
+      target: /run/secrets/volume
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./secrets/token
+      target: /run/secrets/token
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./secrets/password
+      target: /run/secrets/password
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  init:
+    <<: *server
+    command: ["--workbench", "--init"]
+    restart: "no"
+    healthcheck:
+      disable: true
+  workbench:
+    <<: *server
+    command: ["--workbench"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    ports:
+      - "${REEFLAT_LISTEN:-127.0.0.1}:${REEFLAT_PORT:-8787}:8787"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/reeflat-server", "--healthcheck"]
+      interval: 30s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  storage:
+    name: ${REEFLAT_VOLUME_PREFIX:-reeflat}-data
+  configuration:
+    name: ${REEFLAT_VOLUME_PREFIX:-reeflat}-config

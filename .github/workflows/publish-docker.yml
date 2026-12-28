@@ -1,0 +1,124 @@
+name: Publish Docker
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and smoke test only
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: publish-docker
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '26.13.0'
+      - name: Build Web and static server
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools skopeo
+          rustup target add x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          for file in nsh-linux-x86_64.tar.gz nsh-web.tar.gz; do
+            curl -fsSL --proto '=https' --proto-redir '=https' "https://github.com/longbridge/nsh/releases/download/v0.11.1/$file" -o "$file"
+          done
+          echo '2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5  nsh-linux-x86_64.tar.gz' | sha256sum -c -
+          echo 'ff93fe790e0443219fe157598dee6bf35bc5cd7c7b6cfbd9a352f2ad72d613f3  nsh-web.tar.gz' | sha256sum -c -
+          tar xzf nsh-linux-x86_64.tar.gz
+          tar xzf nsh-web.tar.gz
+          export PATH="$RUNNER_TEMP/nsh/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          npm ci --ignore-scripts
+          npm ci --prefix tools/emoji --ignore-scripts
+          npm ci --prefix tools/services --ignore-scripts
+          node tools/check-docker.mjs
+          node tools/emoji/build.mjs
+          (cd apps/ui && nsh build -o dist/native && nsh package --target web -o dist/web)
+          node tools/emoji/build.mjs apps/ui/dist/native apps/ui/dist/web/Reeflat
+          node tools/docker-assets.mjs
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl -p reeflat-server
+          file target/x86_64-unknown-linux-musl/release/reeflat-server | grep -E 'static(-pie)? linked|statically linked'
+      - name: Build a single OCI archive and test the runtime image
+        id: image
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/workbench.tar"
+          docker buildx create --name release --driver docker-container --use
+          docker buildx build --platform linux/amd64 --target workbench --network none --provenance=mode=max --output "type=oci,dest=$archive" --metadata-file "$RUNNER_TEMP/build.json" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "sha256:$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d' ' -f1)" = "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "linux/amd64 $digest" >> "$GITHUB_STEP_SUMMARY"
+          skopeo copy "oci-archive:$archive" docker-daemon:reeflat:smoke
+          export REEFLAT_IMAGE=reeflat:smoke
+          cd deploy
+          umask 077
+          mkdir secrets
+          trap 'docker compose down -v; rm -f secrets/{volume,password,token}' EXIT
+          openssl rand 32 > secrets/volume
+          openssl rand -hex 32 > secrets/password
+          openssl rand -hex 32 > secrets/token
+          chmod 444 secrets/{volume,password,token}
+          docker compose up --pull never -d --wait --wait-timeout 120
+          docker compose exec -T workbench /reeflat-server --healthcheck
+          docker compose run --rm --no-deps init
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.dry_run == false && github.ref == 'refs/heads/main'
+        with:
+          name: workbench
+          path: ${{ runner.temp }}/workbench.tar
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: inputs.dry_run == false && github.repository == 'Glaube-TY/Reeflat' && github.ref == 'refs/heads/main'
+    environment: release-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: workbench
+      - name: Install registry client
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Publish the verified digest
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          test "sha256:$(skopeo inspect --raw oci-archive:workbench.tar | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+          publish() {
+            local target="docker://$1:0.0.1"
+            skopeo copy --all --preserve-digests oci-archive:workbench.tar "$target"
+            test "sha256:$(skopeo inspect --raw "$target" | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+          }
+          if [[ -n "$ACR_REGISTRY$ACR_USERNAME$ACR_PASSWORD" ]]; then
+            [[ "$ACR_REGISTRY" == crpi-ozctlaryf67o3f3g.cn-chengdu.personal.cr.aliyuncs.com && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]
+            printf '%s' "$ACR_PASSWORD" | skopeo login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY"
+          fi
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          publish ghcr.io/glaube-ty/reeflat
+          if [[ -n "$ACR_REGISTRY" ]]; then
+            publish "$ACR_REGISTRY/reeflat/reeflat"
+          fi

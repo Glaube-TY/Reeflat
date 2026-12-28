@@ -591,6 +591,15 @@ impl Root {
         }
         Self::start(stores)
     }
+    pub fn ready_generation(&self) -> Result<Generation> {
+        let stores = self.inner.lock().map_err(|_| BAD)?;
+        stores.check()?;
+        require(!stores.offline, LOST)?;
+        for connection in &stores.db {
+            connection.query_row("SELECT rootpage FROM sqlite_schema LIMIT 1", [], |_| Ok(()))?;
+        }
+        Ok(stores.g.clone())
+    }
     pub fn generation(&self) -> Generation {
         self.inner.lock().unwrap().g.clone()
     }

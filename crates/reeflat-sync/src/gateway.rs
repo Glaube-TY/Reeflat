@@ -183,9 +183,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let cfg = &server.config;
-    if path == "/health" && parts.method == "GET" {
-        return Json(json!({"status":"healthy"})).into_response();
-    }
+
     if server.stop.cancelled() {
         return reject(503);
     }
