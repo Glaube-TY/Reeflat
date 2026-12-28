@@ -1,4 +1,5 @@
 import {PluginAppIcon} from "./PluginAppIcon";
+import {Marketplace} from "./Marketplace";
 import {View,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -208,6 +209,7 @@ export function Extensions(props:Page){
  }
  function issue(row:Extension){
   const code=row.syncError||row.issue;
+  if(code==="revoked_marketplace_release")return zh()?"集市已撤销此版本，数据仍保留":"Release revoked. Stored records are preserved.";
   if(code==="unsupported_extension_selection")return zh()?"扩展选择格式过新，请更新 Reeflat":"Update Reeflat to read this extension selection";
   if(code==="extension_selection_downgrade")return zh()?"已阻止旧格式覆盖":"Older selection blocked";
   if(code==="extension_origin_conflict"||code==="unverified_marketplace_release")return zh()?"未能验证扩展来源":"Extension source unverified";
@@ -247,7 +249,8 @@ export function Extensions(props:Page){
  const useTheme=(key:string)=>selected(key)?<Pill accent text={t("settings.inUse")}/>:<Button height={24} fontSize={12} label={(zh()?"使用":"Use")} variant="text" disabled={list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
  const swatch=()=> <View class="flex-row" style={{gap:2,padding:8,width:44,height:44,alignItems:"center",backgroundColor:theme()["surface-soft"],borderRadius:10}}>{[theme().surface,theme().text,theme().accent].map(color=><View style={{width:9,height:9,borderRadius:5,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:color}}/>)}</View>;
  const card=()=>({width:rows().length+Number(!!kind()&&fits())>1&&windowSize().width>790?"48%" as const:"100%" as const,borderRadius:12,backgroundColor:theme().surface,borderWidth:1,borderColor:theme()["border-soft"]});
- const cardHeader=()=>({paddingHorizontal:20,paddingVertical:16,minHeight:106,gap:16});
+ const cardHeader=()=>({paddingHorizontal:20,paddingVertical:16,minHeight:106,flexGrow:1,gap:16});
+ const market=(kind:string)=><Marketplace scope={scope} kind={kind} safe={safe()} trusted={trusted} reload={async()=>{await list.refresh();await scope.reload();}}/>;
  const footer=()=>({paddingHorizontal:20,height:48,alignItems:"center" as const,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]});
  const searchLabel=()=>kind()?(zh()?"搜索主题":"Search themes"):t("settings.searchPlugins");
  const fits=()=>!query().trim()||t("settings.reeflatDefaultSlate").includes(query().trim());
@@ -273,9 +276,7 @@ export function Extensions(props:Page){
     confirmAction(scope.locale(),zh()?"仅暂停本机的全部第三方扩展。保留数据和空间启用状态。":"Pause all third-party extensions on this device? Data and workspace choices stay intact.",zh()?"确认暂停":"Confirm pause",async()=>{await changeTrust(snapshot,"paused");});
    }}/>:<Button disabled={safe()||trust.disabled()} label={trust.value().value==="paused"?(zh()?"恢复运行":"Resume"):t("extension.trust")} press={()=>trusted(()=>{})}/>}
   </View>
-  {page()?<>
-   <Label small text={t("extension.marketEmpty",t(kind()?"settings.themes":"settings.plugins"))}/>
-  </>:<>
+  {page()?(kind()?market("theme"):market("plugin")):<>
    {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
    <View style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",gap:12,marginBottom:8}}>
     <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>

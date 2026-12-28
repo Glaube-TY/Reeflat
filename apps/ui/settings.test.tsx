@@ -10,6 +10,7 @@ import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 import {settingsTab,tabs} from "./SettingsWindow";
 import {installationOptions} from "./ExtensionSettings";
+import {marketDocument,safeMarketLink} from "./MarketReadme";
 
 test("分区导航只认六个键，组合输入不抢键",()=>{
  for(const key of ["Tab","Shift"," ","a","Escape","Right","ArrowDownExtra","Process"])expect(settingsTab(2,key,false)).toBe(undefined);
@@ -94,6 +95,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  const lan={enabled:false,originBytes:"0",peerBytes:"0",localBytes:"4500",servedBytes:"17179869184",fallbacks:2,handshakeMs:15,queueMs:8};
  const progress={protocol:2,received:3,materialized:2,pendingMaterialization:0,conflicts:initial?0:1,validationFailed:0,pendingSend:0,pendingReceive:0};
  let stage=initial,fail=true,issued=false,resumed=false,switched=false,trust="unset";
+ let marketRevision:number|null=null;
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
@@ -113,6 +115,17 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
    const {operationId,input}=JSON.parse(String(packet));
+   if(operationId==="platform.marketplace.catalog"){
+    if(initial==="closed")return JSON.stringify({ok:false,code:"marketplace_unconfigured"});
+    const theme=input.kind==="theme",title=theme?"海风主题":"海风记录";
+    const listing={key:theme?"sample-theme":"sample-plugin",repository:"sample/market",health:initial==="revoked"?"revoked":"healthy",version:marketRevision===null?"1.0.0":"1.0.1",sha256:"a".repeat(64),expectedRevision:marketRevision,installed:marketRevision!==null,current:marketRevision===1,metadata:{name:{zh:title,en:"Sample"},description:{zh:"说明",en:"Info"},author:"Sample",minAppVersion:"0.0.1",readme:{default:"README.md"},appIcon:"icon.png",requiredFeatures:[]}};
+    return JSON.stringify({ok:true,result:{context:"ctx",sequence:1,publishedAt:"2026-01-02T00:00:00.000Z",offline:initial==="cached",items:title.includes(input.query)?[listing]:[]}});
+   }
+   if(operationId==="platform.marketplace.asset")return JSON.stringify({ok:true,result:input.name==="README.md"?{text:"# 海风\n\n![说明](https://tracker.invalid/x)"}:{}});
+   if(operationId==="platform.marketplace.install"){
+    writes.push(input);marketRevision=marketRevision===null?0:1;
+    return JSON.stringify({ok:true,result:{}});
+   }
    const results:Record<string,unknown>={
     "platform.workspaces.read":{context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences,panels:[]},
     "platform.workspaces.pending":recoverPreferences?[{requestId:"01000000-0000-7000-8000-000000000004",operation:"preferences",createdAt:1,outcome:"unknown"}]:[],
@@ -667,6 +680,39 @@ test("本地升级保留启用态，只有首装提出启用请求",()=>{
  for(const activationAvailable of [true,false]){
   expect(installationOptions({installed:true,activationAvailable,expectedRevision:0})).toEqual({expectedRevision:0});
   expect(installationOptions({installed:false,activationAvailable})).toEqual({enable:activationAvailable});
+ }
+});
+test("集市说明只保留无凭据的 HTTPS 外链，禁用 HTML、图片与笔记解析",()=>{
+ for(const url of ["http://test.invalid","javascript:alert(1)","data:text/plain,test","file:///example","reeflat:note","./a","//example.org","https://name:pass@example.org","https://@example.org","https://a:0","https://a/%zz","https://a\\b"])expect(safeMarketLink(url)).toBe(false);
+ expect(safeMarketLink("https://example.org/doc?a=1")).toBe(true);
+ const rendered=JSON.stringify(marketDocument('<script>alert(1)</script>\n\n<img onerror="bad()">\n\n[[InternalNote]] ![追踪](https://tracker.invalid/p.png) [坏](https://a:b@example.org) [好](https://example.org)'));
+ for(const denied of ['"type":"html"','"type":"image"',"reeflat-wiki","tracker.invalid",'"url":"https://a:b'])expect(rendered.includes(denied)).toBe(false);
+ expect(rendered.includes("追踪")).toBe(true);
+ expect(rendered.includes('"url":"https://example.org')).toBe(true);
+});
+test("集市匿名详情、搜索、信任后安装与更新",async()=>{
+ const {app,writes}=await settingsApp(1280,"market");
+ try{
+  await app.press("id:settings-tab-extensions");await app.press("text:集市");
+  await app.waitFor("text:海风记录");await app.press("text:海风记录");
+  await app.waitFor("id:market-detail");await app.waitFor("text:sample-plugin");
+  await app.keyboard.press("escape");
+  await app.type("id:搜索集市","空");await app.waitFor("text:没有符合条件的扩展");
+  await app.press("text:主题");await app.waitFor("text:海风主题");await app.press("text:插件");await app.waitFor("id:安装");
+  expect(writes).toEqual([]);
+  await app.press("id:安装");await app.waitFor("id:确认信任");await app.press("id:确认信任");
+  await app.waitFor("id:更新至 1.0.1");await app.press("id:更新至 1.0.1");await app.waitFor("id:已安装");
+  expect(writes.length).toBe(3);
+  expect(writes[2]).toEqual({context:"ctx",key:"sample-plugin",sha256:"a".repeat(64),expectedRevision:0});
+ }finally{app.dispose();}
+});
+test("离线、已撤销与尚未开放时均不提供安装",async()=>{
+ for(const [mode,label] of [["cached","只读"],["closed","重试"],["revoked","已撤销"]]){
+  const {app,writes}=await settingsApp(1280,mode);
+  try{
+   await app.press("id:settings-tab-extensions");await app.press("text:集市");
+   await app.waitFor("id:"+label);expect(app.shows("id:安装")).toBe(false);expect(writes).toEqual([]);
+  }finally{app.dispose();}
  }
 });
 test("浏览集市无需信任，明示存量影响并允许本机暂停和恢复",async()=>{
