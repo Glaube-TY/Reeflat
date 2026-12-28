@@ -1,5 +1,11 @@
 use super::*;
 mod safety;
+mod selection;
+enum Source {
+    Bundled,
+    Legacy,
+    Local,
+}
 pub(super) use safety::Safety;
 struct PlatformFiles;
 fn reserved(key: &str) -> bool {
@@ -185,16 +191,7 @@ impl Host {
         let old = s.extension_file(&selection, None)?;
         let revision = old.as_ref().map_or(0, |s| s.1);
         if let Some((_, _, body)) = &old {
-            let current: Value = wire::decode_value(body).map_err(|_| BAD)?;
-            require(
-                previous.is_some_and(|v| {
-                    current["key"] == key
-                        && current["digest"] == v["digest"]
-                        && current["installed"] == v["installed"]
-                        && current["enabled"] == v["enabled"]
-                }),
-                CONFLICT,
-            )?;
+            selection::current(body, key, previous.ok_or(CONFLICT)?)?;
         } else {
             require(previous.is_none(), CONFLICT)?
         }
@@ -209,7 +206,7 @@ impl Host {
             chunks.push(json!({"fileId":file,"hash":digest(part),"size":part.len()}));
         }
         let body = encode(
-            &json!({"format":1,"key":key,"digest":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks}),
+            &json!({"format":2,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks}),
         )?;
         s.extension_file(&selection, Some((&body, revision)))?;
         Ok(())
@@ -253,11 +250,19 @@ impl Host {
     fn candidate(
         &self,
         p: &Package,
-        source: &str,
+        origin: Source,
         old: Option<&Value>,
         installed: bool,
         enabled: bool,
     ) -> Result<Value> {
+        let source = if matches!(origin, Source::Bundled) {
+            "bundled"
+        } else {
+            "user"
+        };
+        if source == "user" {
+            selection::local(old)?;
+        }
         require(
             self.setting(&format!("plugin-installation:{}", p.key()))?
                 .as_ref()
@@ -286,7 +291,10 @@ impl Host {
         } else {
             (id()?, 0)
         };
-        let value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":p.manifest,"digest":p.digest,"source":source,"installed":installed,"enabled":enabled});
+        let mut value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":p.manifest,"digest":p.digest,"source":source,"installed":installed,"enabled":enabled});
+        if matches!(origin, Source::Local) {
+            value["origin"] = json!("local");
+        }
         require(canonical(&value)?.len() <= 131072, PACKAGE)?;
         Ok(value)
     }
@@ -312,7 +320,7 @@ impl Host {
         Ok(value)
     }
     pub(super) fn stage(&self, p: &Package, old: Option<&Value>, enabled: bool) -> Result<Value> {
-        let record = self.candidate(p, "user", old, true, enabled)?;
+        let record = self.candidate(p, Source::Local, old, true, enabled)?;
         self.cache(p)?;
         self.save("extension-intent",self.setting("extension-intent")?.as_ref(),&json!({"key":p.key(),"digest":p.digest,"revision":record["revision"],"enabled":enabled}))?;
         Ok(record)
@@ -342,8 +350,10 @@ impl Host {
             shape(
                 record,
                 "format installationId revision descriptor digest source installed enabled",
-                "",
+                "origin",
             ) && record["format"] == 1
+                && (record.get("origin").is_none()
+                    || record["source"] == "user" && record["origin"] == "local")
                 && is_id(string(record, "installationId"))
                 && record["descriptor"]["key"] == key
                 && valid_digest(string(record, "digest"))
@@ -407,7 +417,7 @@ impl Host {
             if previous.as_ref().is_none_or(|r| r["digest"] != p.digest) {
                 let record = self.candidate(
                     p,
-                    "bundled",
+                    Source::Bundled,
                     previous.as_ref(),
                     true,
                     previous.as_ref().is_none_or(|r| r["enabled"] == true),
@@ -453,28 +463,21 @@ impl Host {
     fn receive_selection(&self, path: &str) -> Result<()> {
         let s = self.platform_files()?;
         let (_, revision, bytes) = s.extension_file(path, None)?.ok_or(BAD)?;
-        let v = wire::decode_value(&bytes).map_err(|_| BAD)?;
-        let key = string(&v, "key");
-        let hash = string(&v, "digest");
-        let previous = self.previous(key);
+        let key = path.split('/').nth(1).ok_or(BAD)?;
         require(
-            shape(&v, "format key digest installed enabled chunks", "")
-                && v["format"] == 1
-                && v["installed"].is_boolean()
-                && v["enabled"].is_boolean()
-                && (v["installed"] == true || v["enabled"] == false)
-                && plugin_key(key)
+            plugin_key(key)
                 && !reserved(key)
                 && !self.builtins.contains_key(key)
-                && path == format!("extensions/{key}/selection.json")
-                && (1..=4).contains(&array(&v, "chunks").len())
-                && valid_digest(hash),
+                && path == format!("extensions/{key}/selection.json"),
             BAD,
         )?;
+        let previous = self.previous(key);
+        let v = selection::read(&bytes, key, previous.as_ref())?;
+        let hash = selection::hash(&v);
         if v["installed"] == false
-            && previous
-                .as_ref()
-                .is_some_and(|r| r["installed"] == false && r["digest"] == hash)
+            && previous.as_ref().is_some_and(|r| {
+                r["installed"] == false && r["digest"] == hash && r["origin"] == v["origin"]
+            })
         {
             self.hub.lock().unwrap().issues.remove(key);
             return Ok(());
@@ -516,7 +519,8 @@ impl Host {
         let same = previous.is_some_and(|r| {
             r["installed"] == v["installed"]
                 && r["enabled"] == v["enabled"]
-                && r["digest"] == v["digest"]
+                && r["digest"] == selection::hash(v)
+                && r["origin"] == v["origin"]
         });
         if same {
             require(previous.unwrap()["descriptor"] == package.manifest, PACKAGE)?;
@@ -524,7 +528,11 @@ impl Host {
         }
         let record = self.candidate(
             package,
-            "user",
+            if v["format"] == 1 {
+                Source::Legacy
+            } else {
+                Source::Local
+            },
             previous,
             v["installed"] == true,
             v["enabled"] == true,
@@ -1032,7 +1040,7 @@ impl Host {
                 &encode(&json!({"path":path,"logicalOnly":true}))?,
             )?;
             require(ack["versionId"] == v["version"] && user, CONFLICT)?;
-            let mut selection: Value = serde_json::from_slice(&bytes)?;
+            let mut selection = selection::current(&bytes, key, &previous)?;
             selection["enabled"] = json!(false);
             selection["installed"] = json!(installed);
             let mut next = previous.clone();
@@ -1054,7 +1062,7 @@ impl Host {
             }
             let record = self.candidate(
                 &p,
-                string(&previous, "source"),
+                if user { Source::Local } else { Source::Bundled },
                 Some(&previous),
                 installed,
                 enabled,

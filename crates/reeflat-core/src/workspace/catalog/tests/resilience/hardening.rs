@@ -198,3 +198,105 @@ fn live_limit_and_paged_tombstones() -> Result<()> {
         },
     )
 }
+#[test]
+fn provenance_and_future_fields_are_closed() -> Result<()> {
+    with_extensions(|host, _| {
+        submit(host, &sample("alpha"), SCRIPT, true)?;
+        let mut chosen = selected(host, "alpha")?.unwrap();
+        assert_eq!(chosen["format"], 2);
+        assert_eq!(chosen["origin"], "local");
+        chosen["future"] = json!("unsupported");
+        let files = host.platform_files()?;
+        let path = "extensions/alpha/selection.json";
+        let (_, rev, _) = files.extension_file(path, None)?.unwrap();
+        files.extension_file(path, Some((&encode(&chosen)?, rev)))?;
+        host.shared_applied()?;
+        assert!(host.binding("alpha").is_err());
+        assert!(submit(host, &sample("alpha"), SCRIPT, true).is_err());
+        assert_eq!(selected(host, "alpha")?, Some(chosen));
+        Ok(())
+    })
+}
+
+fn replace_selection(h: &Arc<Host>, choice: &Value) -> Result<()> {
+    let files = h.platform_files()?;
+    let path = "extensions/alpha/selection.json";
+    let revision = files.extension_file(path, None)?.map_or(0, |f| f.1);
+    files.extension_file(path, Some((&encode(choice)?, revision)))?;
+    h.shared_applied()
+}
+fn legacy(h: &Host, m: &Value) -> Result<Value> {
+    let bytes = archive(m, SCRIPT);
+    let hash = digest(&bytes);
+    let files = h.platform_files()?;
+    let (file, _, _) = files
+        .extension_file(&format!("extensions/alpha/{hash}/0.bin"), Some((&bytes, 0)))?
+        .unwrap();
+    Ok(
+        json!({"format":1,"key":"alpha","digest":hash,"installed":true,"enabled":true,"chunks":[{"fileId":file,"size":bytes.len(),"hash":hash}]}),
+    )
+}
+#[test]
+fn receive_legacy_checks_contract_and_upgrade_floor() -> Result<()> {
+    with_extensions(|h, api| {
+        let mut m = sample("alpha");
+        let original = legacy(h, &m)?;
+        replace_selection(h, &original)?;
+        assert!(h.binding("alpha").is_ok());
+        let first = h.previous("alpha").unwrap();
+        let mut broken = m.clone();
+        broken["providedApis"] = json!([]);
+        let incompatible = legacy(h, &broken)?;
+        replace_selection(h, &incompatible)?;
+        assert!(h.binding("alpha").is_err());
+        assert_eq!(h.previous("alpha").unwrap(), first);
+        assert_eq!(selected(h, "alpha")?.unwrap(), incompatible);
+        replace_selection(h, &original)?;
+        m["version"] = json!("1.0.1");
+        let upgraded = submit(h, &m, SCRIPT, true)?;
+        let current = selected(h, "alpha")?.unwrap();
+        assert_eq!(current["format"], 2);
+        for field in ["format", "origin", "chunks", "downgrade"] {
+            let mut bad = current.clone();
+            match field {
+                "format" => bad["format"] = json!(3),
+                "origin" => bad["origin"] = json!("marketplace"),
+                "chunks" => bad["chunks"][0]["other"] = json!(false),
+                _ => bad = original.clone(),
+            }
+            replace_selection(h, &bad)?;
+            assert!(h.binding("alpha").is_err());
+            assert!(
+                call(api, "platform.plugins.sync-status", json!({}))["issues"]["alpha"].is_string()
+            );
+            let lookup = h.platform_files()?.execute(
+                "files.lookup",
+                &encode(&json!({"path":"extensions/alpha/selection.json","logicalOnly":true}))?,
+            )?;
+            for (op, args) in [
+                (
+                    "platform.plugins.enable",
+                    json!({"key":"alpha","revision":upgraded["revision"],"enabled":false}),
+                ),
+                (
+                    "platform.plugins.uninstall",
+                    json!({"key":"alpha","revision":upgraded["revision"]}),
+                ),
+                (
+                    "platform.extensions.rescue",
+                    json!({"key":"alpha","context":h.context,"version":lookup["versionId"]}),
+                ),
+            ] {
+                assert!(
+                    h.manage(&Context::default(), op, &args).is_err(),
+                    "{field} {op}"
+                );
+            }
+            assert_eq!(selected(h, "alpha")?.unwrap(), bad);
+            assert_eq!(h.previous("alpha").unwrap(), upgraded);
+            replace_selection(h, &current)?;
+            assert!(h.binding("alpha").is_ok());
+        }
+        Ok(())
+    })
+}
