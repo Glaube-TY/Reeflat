@@ -30,6 +30,7 @@ mod service;
 mod snapshots;
 pub mod sync;
 pub use preferences::*;
+pub use recovery::prepare_previous_index;
 mod gate;
 pub use application::*;
 pub use backup::*;
@@ -544,9 +545,9 @@ impl Root {
                 write_new(&marker, bytes)?
             }
         }
+        let pending = recovery::snapshot_pending(path, &g, secrets.as_ref());
         database::upgrade_history(&g.directory(path), &g)?;
         recovery::state_admission(path, &g, secrets.as_ref())?;
-        let pending = recovery::snapshot_pending(path, &g, secrets.as_ref());
         let clean = path.join(recovery::CLEAN);
         if present(&clean)? {
             open_file(&clean)?;

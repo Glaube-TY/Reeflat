@@ -94,3 +94,104 @@ fn page_snapshot_releases_the_writer_and_checks_revocation() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn previous_index_round_trip_with_old_proof_and_schema_one_backup() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let path = parent.path().join("active");
+    let g = root.generation();
+    let entity = id()?;
+    call(
+        &session(&root)?,
+        "data.create",
+        json!({"typeKey":"items","requestId":id()?,"entityId":entity,"values":{"title":"retained"}}),
+    )?;
+    let members = root.inner.lock().unwrap().sources()?;
+    assert!(prepare_previous_index(&path, &g, secrets.as_ref()).is_err());
+    drop(root);
+    let archive = parent.path().join("prior.reeflat-backup");
+    prepare_previous_index(&path, &g, secrets.as_ref())?;
+    println!("downgraded");
+    fs::remove_file(path.join("reeflat.json"))?;
+    let intent = Intent::Select {
+        expected: &g.space_id,
+        confirm: &|kind| kind == "restore_manifest",
+    };
+    recovery::recover_manifest(&path, &intent, secrets.as_ref())?;
+    println!("proof recovered");
+    let db = database::connections(&g.directory(&path), false)?;
+    assert_eq!(
+        canonical(&database::shape(&db[2])?)?.as_bytes(),
+        include_bytes!("../../../../tests/workspace/index.json").as_slice()
+    );
+    let old: Value =
+        serde_json::from_slice(include_bytes!("../../../../tests/workspace/index-all.json"))?;
+    assert_eq!(
+        json!(database::rows(
+            &db[2],
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )?),
+        old[0]
+    );
+    backup::Archive {
+        path: &path,
+        g: &g,
+        db: &db,
+        members,
+    }
+    .write(&archive, false, || {}, |_, m| Ok(m))?;
+    println!("previous backup saved");
+    drop(db);
+    let target = parent.path().join("restored");
+
+    restore_backup(&archive, &target, secrets.as_ref())?;
+    println!("previous backup restored");
+    for base in [&target, &path, &path] {
+        println!("opening {:?}", base.file_name());
+        let root = Root::open(
+            base,
+            Intent::Resume {
+                expected: &g.space_id,
+            },
+            secrets.clone(),
+        )?;
+        database::verify(
+            &database::read_role(base, &root.generation(), 2)?,
+            2,
+            &root.generation(),
+        )?;
+        let result = call(&session(&root)?, "data.list", json!({"typeKey":"items"}))?;
+        assert_eq!(result["items"][0]["title"], "retained");
+    }
+    Ok(())
+}
+#[test]
+fn unknown_and_misbound_previous_indexes_are_not_replaced() -> Result<()> {
+    for change in [
+        "CREATE TABLE unknown_shape(k TEXT)",
+        "UPDATE index_metadata SET source_state_database_id='unrelated'",
+        "UPDATE store_generation SET generation=generation+1",
+    ] {
+        let (parent, secrets, root) = create()?;
+        let path = parent.path().join("active");
+        let g = root.generation();
+        drop(root);
+        prepare_previous_index(&path, &g, secrets.as_ref())?;
+        let dir = g.directory(&path);
+        database::connect(&dir, 2, false)?.execute_batch(change)?;
+        let index = dir.join("index.sqlite");
+        let before = digest(fs::read(&index)?);
+        assert!(
+            Root::open(
+                &path,
+                Intent::Resume {
+                    expected: &g.space_id
+                },
+                secrets.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(digest(fs::read(index)?), before);
+    }
+    Ok(())
+}

@@ -18,7 +18,7 @@ const SQL: [&str; 4] = [
 const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
     "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c",
-    "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512",
+    "3e1c1fde3aa6e6b0c989cc606b622bf4a9c228ae6eb325af7dcd69b2a9f77e6b",
     "d5613596dc8122dd922d0bdbfa71d7c0d0e43d7d7375131add9972209f3e4df1",
 ];
 pub(super) const STATE: &str = "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c";
@@ -27,6 +27,12 @@ pub(super) const PREVIOUS_STATE: &str =
 const BOUNDED_STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
 const BOUNDED_RUNTIME: &str = "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d";
 const HISTORY_START: &str = "CREATE TABLE local_commits (";
+const PREVIOUS_INDEX: &str = "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512";
+pub(super) fn previous_index_sql() -> &'static str {
+    &SQL[2][..SQL[2]
+        .find("CREATE TABLE record_index_heads(")
+        .expect("record index schema")]
+}
 pub(super) fn rows(db: &Connection, query: &str) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     visit_rows(db, query, |row| {
@@ -346,7 +352,10 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
     };
     let bounded_runtime = previous && i == 3 && fingerprint == BOUNDED_RUNTIME;
     require(
-        version == 1 && (bounded_runtime || fingerprint == if i == 1 { state } else { HASHES[i] }),
+        version == 1
+            && (bounded_runtime
+                || previous && i == 2 && fingerprint == PREVIOUS_INDEX
+                || fingerprint == if i == 1 { state } else { HASHES[i] }),
         BAD,
     )?;
     let index_state = if previous && i == 2 {
@@ -428,7 +437,86 @@ pub(super) fn create_bounded_table(db: &Connection, role: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn publish_index(
+    dir: &Path,
+    g: &Generation,
+    source: Connection,
+    previous: bool,
+) -> Result<()> {
+    let pin = Pin::new(dir)?;
+    let target = dir.join("index.sqlite");
+    let identity = file_id(&target)?;
+    if previous {
+        verify(&source, 2, g)?
+    } else {
+        verify_known(&source, 2, g)?
+    }
+    require(
+        digest(canonical(&shape(&source)?)?) == if previous { HASHES[2] } else { PREVIOUS_INDEX },
+        BAD,
+    )?;
+    require(
+        source.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })? == 0,
+        CONFLICT,
+    )?;
+    let version: i64 = source.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    let stage = Staging::new(dir.parent().ok_or(UNSAFE)?)?;
+    let candidate = stage.path.join("index.sqlite");
+    source.backup("main", &candidate, None)?;
+    {
+        let mut copy = connect(&stage.path, 2, false)?;
+        let tx = copy.transaction()?;
+        if previous {
+            tx.execute_batch("DROP TABLE record_search_fts; DROP TABLE record_index_rows; DROP TABLE record_index_heads;")?;
+        } else {
+            tx.execute_batch(&SQL[2][previous_index_sql().len()..])?;
+        }
+
+        verify_known(&tx, 2, g)?;
+        require(
+            digest(canonical(&shape(&tx)?)?) == if previous { PREVIOUS_INDEX } else { HASHES[2] },
+            BAD,
+        )?;
+        tx.commit()?;
+        if previous {
+            copy.execute_batch("VACUUM")?;
+        }
+        require(
+            copy.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })? == 0,
+            CONFLICT,
+        )?;
+    }
+    require(
+        source.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))? == version,
+        CHANGED,
+    )?;
+    drop(source);
+    for base in [dir, &stage.path] {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            require(
+                !present(&base.join(format!("index.sqlite{suffix}")))?,
+                CONFLICT,
+            )?;
+        }
+    }
+    open_file(&candidate)?;
+    File::options().write(true).open(&candidate)?.sync_all()?;
+    pin.verify()?;
+    require(file_id(&target)? == identity, CHANGED)?;
+    fs::rename(&candidate, &target)?;
+    pin.sync()
+}
 pub(super) fn upgrade_history(dir: &Path, g: &Generation) -> Result<()> {
+    let index = connect(dir, 2, false)?;
+    if digest(canonical(&shape(&index)?)?) == PREVIOUS_INDEX {
+        publish_index(dir, g, index, false)?;
+    } else {
+        drop(index)
+    }
     upgrade_connections(
         connect(dir, 1, false)?,
         connect(dir, 2, false)?,

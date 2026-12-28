@@ -616,7 +616,12 @@ struct Clean {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snapshot_pending: bool,
 }
-fn scope_with_state(path: &Path, state_schema: &str, runtime_schema: &str) -> String {
+fn scope_with_state(
+    path: &Path,
+    state_schema: &str,
+    index_schema: &str,
+    runtime_schema: &str,
+) -> String {
     format!(
         "reeflat-workspace-clean-admission:1:{}:{}",
         digest(path.to_string_lossy().as_bytes()),
@@ -625,7 +630,7 @@ fn scope_with_state(path: &Path, state_schema: &str, runtime_schema: &str) -> St
                 env!("CARGO_PKG_VERSION"),
                 include_str!("core.sql"),
                 state_schema,
-                include_str!("index.sql"),
+                index_schema,
                 runtime_schema
             ]
             .concat()
@@ -633,24 +638,41 @@ fn scope_with_state(path: &Path, state_schema: &str, runtime_schema: &str) -> St
     )
 }
 
-fn scope(path: &Path) -> String {
-    scope_with_state(path, include_str!("state.sql"), include_str!("runtime.sql"))
+fn scope(path: &Path, previous: bool) -> String {
+    scope_with_state(
+        path,
+        include_str!("state.sql"),
+        if previous {
+            database::previous_index_sql()
+        } else {
+            include_str!("index.sql")
+        },
+        include_str!("runtime.sql"),
+    )
 }
 
 #[cfg(test)]
 mod capacity;
 
 fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Result<Clean> {
-    let raw = secrets.unprotect(&scope(path), sealed).or_else(|_| {
-        let runtime = database::bounded_schema(include_str!("runtime.sql"));
-        let legacy = |state: &str| {
-            secrets.unprotect(
-                &scope_with_state(path, &database::bounded_schema(state), &runtime),
-                sealed,
-            )
-        };
-        legacy(include_str!("state.sql")).or_else(|_| legacy(database::previous_state_sql()))
-    })?;
+    let raw = secrets
+        .unprotect(&scope(path, false), sealed)
+        .or_else(|_| secrets.unprotect(&scope(path, true), sealed))
+        .or_else(|_| {
+            let runtime = database::bounded_schema(include_str!("runtime.sql"));
+            let legacy = |state: &str| {
+                secrets.unprotect(
+                    &scope_with_state(
+                        path,
+                        &database::bounded_schema(state),
+                        database::previous_index_sql(),
+                        &runtime,
+                    ),
+                    sealed,
+                )
+            };
+            legacy(include_str!("state.sql")).or_else(|_| legacy(database::previous_state_sql()))
+        })?;
     wire::decode(&raw).map_err(|_| GROUP)
 }
 fn clean(path: &Path, g: &Generation, raw: &[u8]) -> Result<Clean> {
@@ -685,16 +707,56 @@ impl Stores {
             let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
             require(busy == 0, CONFLICT)?
         }
-        let mut proof = clean(
+        save_proof(
             &self.path,
             &self.g,
-            &read(&self.path.join("reeflat.json"), 4096)?,
-        )?;
-        proof.snapshot_pending = self.rotation.saved != self.rotation.writes;
-        let seal = self.secrets.protect(&scope(&self.path), &encode(&proof)?)?;
-        require(!seal.is_empty() && seal.len() <= 4096, GROUP)?;
-        replace(&self.path.join(CLEAN), &[HEADER, &seal].concat())
+            self.secrets.as_ref(),
+            self.rotation.saved != self.rotation.writes,
+            false,
+        )
     }
+}
+fn save_proof(
+    path: &Path,
+    g: &Generation,
+    secrets: &dyn SecretProtector,
+    pending: bool,
+    previous: bool,
+) -> Result<()> {
+    let mut proof = clean(path, g, &read(&path.join("reeflat.json"), 4096)?)?;
+    proof.snapshot_pending = pending;
+    let seal = secrets.protect(&scope(path, previous), &encode(&proof)?)?;
+    require(!seal.is_empty() && seal.len() <= 4096, GROUP)?;
+    replace(&path.join(CLEAN), &[HEADER, &seal].concat())
+}
+pub fn prepare_previous_index(
+    path: &Path,
+    expected: &Generation,
+    secrets: &dyn SecretProtector,
+) -> Result<()> {
+    destination(path)?;
+    let pin = Pin::new(path)?;
+    let _lease = lock(&path.join(".kernel.lock"), false)?;
+    let g = Generation::decode(&read(&path.join("reeflat.json"), 4096)?, secrets)?;
+    require(g == *expected, GROUP)?;
+    let _device = device_lock(&digest(format!("{}\n{}", g.space_id, g.device_id)))?;
+    layout(path, &g)?;
+    inspect(path, &g, false)?;
+    let pending = snapshot_pending(path, &g, secrets);
+    let dir = g.directory(path);
+    for role in [0, 1, 3] {
+        let db = database::connect(&dir, role, false)?;
+        database::verify(&db, role, &g)?;
+        require(
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })? == 0,
+            CONFLICT,
+        )?;
+    }
+    pin.verify()?;
+    database::publish_index(&dir, &g, database::connect(&dir, 2, false)?, true)?;
+    save_proof(path, &g, secrets, pending, true)
 }
 pub(super) fn snapshot_pending(path: &Path, g: &Generation, secrets: &dyn SecretProtector) -> bool {
     let check = || -> Result<bool> {

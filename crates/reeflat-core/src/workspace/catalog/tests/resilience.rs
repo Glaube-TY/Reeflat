@@ -172,6 +172,18 @@ fn collection_receipts_stay_in_their_collection() -> Result<()> {
             "key":key,"apiContractKey":key,"operations":["get","create"],
             "fields":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}
         })));
+        provider["recordIndexes"] =
+            json!([{"collection":"public","field":"title","direction":"asc"}]);
+        for (key, value) in [
+            ("field", "title+1"),
+            ("collection", "missing"),
+            ("direction", "asc;"),
+            ("sql", "title"),
+        ] {
+            let mut invalid = provider.clone();
+            invalid["recordIndexes"][0][key] = json!(value);
+            assert!(Package::inspect(&archive(&invalid, "{}")).is_err());
+        }
         assert!(Package::inspect(&archive(&provider, "[]")).is_err());
         install(host, &provider, "{}", true);
         let script = r#"reeflat.registerOperation('lookup',requestId=>reeflat.invokeApi('ledger','public','ledger/public-outcome',{requestId}));
@@ -227,6 +239,11 @@ reeflat.registerOperation('observe',async requestId=>{
         );
         assert!(denied.error.is_some());
         let active = host.binding("ledger")?;
+        let declaration:String=host.root.inner.lock().unwrap().db[1].query_row("SELECT declaration FROM record_collections WHERE plugin_key='ledger' AND type_key='public'",[],|r|r.get(0))?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&declaration)?,
+            json!({"key":"public","open":true})
+        );
         let mut session = host.root.record_session(
             "ledger",
             &active.installation,

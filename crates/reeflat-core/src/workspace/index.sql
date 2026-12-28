@@ -14,3 +14,17 @@ CREATE TABLE store_generation (
  store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,
  committed INTEGER NOT NULL CHECK(committed IN (0,1))
 ) STRICT;
+CREATE TABLE record_index_heads(
+ collection TEXT PRIMARY KEY, state_id TEXT NOT NULL, declaration_hash TEXT NOT NULL,
+ source_revision INTEGER NOT NULL, version INTEGER NOT NULL, analyzer INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('building','ready')), live_count INTEGER NOT NULL, deleted_count INTEGER NOT NULL
+) STRICT;
+CREATE TABLE record_index_rows(
+ collection TEXT NOT NULL, field_id TEXT NOT NULL, entity_id TEXT NOT NULL,
+ revision INTEGER NOT NULL, deleted INTEGER NOT NULL, number_key INTEGER, text_key TEXT,
+ PRIMARY KEY(collection,field_id,entity_id), CHECK(number_key IS NULL OR text_key IS NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_number_order ON record_index_rows(collection,field_id,deleted,number_key,entity_id) WHERE number_key IS NOT NULL;
+CREATE INDEX record_text_order ON record_index_rows(collection,field_id,deleted,text_key,entity_id) WHERE text_key IS NOT NULL;
+CREATE INDEX record_missing_order ON record_index_rows(collection,field_id,deleted,entity_id) WHERE number_key IS NULL AND text_key IS NULL;
+CREATE VIRTUAL TABLE record_search_fts USING fts5(collection UNINDEXED,field_id UNINDEXED,entity_id UNINDEXED,revision UNINDEXED,tokens,tokenize='unicode61');

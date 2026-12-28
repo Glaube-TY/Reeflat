@@ -550,6 +550,8 @@ pub(super) fn restore(
         )?
     }
     let metadata = unpack(file, &stage.path, snapshot, secrets)?;
+    let restored = Generation::decode(&read(&stage.path.join("reeflat.json"), 4096)?, secrets)?;
+    database::upgrade_history(&restored.directory(&stage.path), &restored)?;
     if let Some(key) = server_key {
         require(key.len() == 32, BAD)?;
         write_new(&stage.path.join(SERVER), key)?

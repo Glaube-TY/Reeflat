@@ -338,7 +338,7 @@ pub(super) fn admit(
         shape(
             m,
             "format key version name runtime entry maxInstances operations providedApis apiDependencies defaultViewKey views configuration intervals storage dependencies files",
-            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields",
+            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes",
         ),
         DECL,
     )?;
@@ -421,6 +421,42 @@ pub(super) fn admit(
     }
     if !m["storage"].is_null() {
         Root::compile_records(key, &encode(&m["storage"])?)?;
+    }
+    if let Some(indexes) = m.get("recordIndexes") {
+        let groups = indexes.as_array().ok_or(DECL)?;
+        require(
+            (1..=8).contains(&groups.len()) && encode(indexes)?.len() <= 4096,
+            DECL,
+        )?;
+        let mut seen = BTreeSet::new();
+        for index in groups {
+            let collection = string(index, "collection");
+            let field = string(index, "field");
+            let definition = array(&m["storage"], "types")
+                .iter()
+                .find(|d| d["key"] == collection)
+                .and_then(|d| d["fields"].get(field))
+                .or_else(|| {
+                    array(m, "collections")
+                        .iter()
+                        .find(|d| d["key"] == collection)
+                        .and_then(|d| d["fields"]["properties"].get(field))
+                })
+                .ok_or(DECL)?;
+            require(
+                shape(index, "collection field direction", "")
+                    && matches!(string(index, "direction"), "asc" | "desc")
+                    && seen.insert((collection, field))
+                    && !field.is_empty()
+                    && field.len() <= 128
+                    && !field.contains('\0')
+                    && matches!(
+                        string(definition, "type"),
+                        "text" | "string" | "integer" | "timestamp" | "boolean" | "reference"
+                    ),
+                DECL,
+            )?;
+        }
     }
     let ops = operations(m)?;
     for dep in array(m, "dependencies") {

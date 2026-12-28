@@ -100,7 +100,10 @@ fn database_schema_and_pragmas() -> Result<()> {
     for (i, (shape, all)) in [
         (fixture!("core.json"), fixture!("core-all.json")),
         (fixture!("state.json"), fixture!("state-all.json")),
-        (fixture!("index.json"), fixture!("index-all.json")),
+        (
+            fixture!("index-records.json"),
+            fixture!("index-records-all.json"),
+        ),
         (fixture!("runtime.json"), fixture!("runtime-all.json")),
     ]
     .into_iter()
@@ -135,7 +138,7 @@ fn database_schema_and_pragmas() -> Result<()> {
         tables += count;
         objects += master.len();
     }
-    assert_eq!((tables, objects), (90, 262));
+    assert_eq!((tables, objects), (98, 274));
     Ok(())
 }
 #[test]
