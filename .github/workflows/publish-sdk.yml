@@ -1,0 +1,74 @@
+name: Publish public SDK
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify both packages without publishing
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: publish-sdk
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Glaube-TY/Reeflat' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '26.13.0'
+      - name: Build and verify both tarballs
+        run: |
+          set -euo pipefail
+          node sdk/public/build.mjs "$RUNNER_TEMP/sdk"
+          cd "$RUNNER_TEMP/sdk"
+          npm --version > npm-version.txt
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          const [major,minor,patch] = readFileSync('npm-version.txt','utf8').trim().split('.').map(Number);
+          assert(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))));
+          const ledger = JSON.parse(readFileSync('ledger.json'));
+          assert.equal(new Set(ledger.symbols.map(symbol => symbol.name)).size,142);
+          for (const kind of ['plugin','theme']) {
+            const path = kind + '/package.json';
+            const manifest = JSON.parse(readFileSync(path));
+            assert.equal(manifest.name,'@reeflat/' + kind);
+            assert.equal(manifest.version,'0.0.1');
+            for (const field of ['dependencies','optionalDependencies','peerDependencies','scripts']) {
+              assert.equal(manifest[field],undefined);
+            }
+            manifest.repository = {type:'git',url:'git+https://github.com/Glaube-TY/Reeflat.git'};
+            writeFileSync(path,JSON.stringify(manifest,null,2) + '\n');
+          }
+          NODE
+          npm pack ./plugin ./theme --ignore-scripts --json > packs.json
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          const packs = JSON.parse(readFileSync('packs.json'));
+          assert.equal(packs.length,2);
+          for (const kind of ['plugin','theme']) {
+            const pack = packs.find(item => item.name === '@reeflat/' + kind);
+            assert.equal(pack.filename,'reeflat-' + kind + '-0.0.1.tgz');
+            const sample = ['README.md','icon.png','plugin.json',...(kind === 'plugin' ? ['main.js'] : ['add.svg','theme.css'])];
+            const files = ['README.md','cli.mjs','index.d.ts','index.js','package.json',...sample.map(name => 'sample/' + name)];
+            assert.deepEqual(pack.files.map(file => file.path).sort(),files.sort());
+            console.log(pack.filename,pack.integrity,files);
+          }
+          NODE
+      - name: Publish verified tarballs via OIDC
+        if: github.event.inputs.dry_run == 'false'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk"
+          for kind in plugin theme; do
+            npm publish "reeflat-$kind-0.0.1.tgz" --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org/
+          done
