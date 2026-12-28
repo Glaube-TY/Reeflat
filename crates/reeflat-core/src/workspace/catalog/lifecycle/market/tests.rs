@@ -238,6 +238,11 @@ fn marketplace_signed_roundtrip() -> Result<()> {
         assert_eq!(selected["origin"], "marketplace");
         assert_eq!(selected["proof"].as_object().unwrap().len(), 8);
         let record = host.previous(key).unwrap();
+        let target = json!({"context":host.context,"key":key,"installationId":record["installationId"],"installationRevision":record["revision"]});
+        let usage = call(api, "platform.extensions.usage", target.clone());
+        assert_eq!(usage["collections"][0]["key"], "items");
+        assert_eq!(usage["indexes"][0]["field"], "amount");
+        assert_eq!(usage["search"][0]["fields"][0], "title");
         let (parent, _identity, peer_root) = crate::workspace::tests::create()?;
         let settings = parent.path().join("settings");
         fs::create_dir(&settings)?;
@@ -388,6 +393,15 @@ fn marketplace_signed_roundtrip() -> Result<()> {
             )
         };
         toggle(false);
+        assert!(
+            api.invoke(
+                &ctx,
+                "platform.extensions.usage",
+                Some(&super::raw(&target)?)
+            )
+            .error
+            .is_some()
+        );
         server.select("two");
         let second = catalog("plugin")?;
         assert!(install(row).is_err());

@@ -992,6 +992,10 @@ impl Host {
                 view["available"] = json!(active)
             }
             let mut item = json!({"key":k,"kind":kind,"context":self.context,"installationId":r["installationId"],"revision":r["revision"],"format":1,"name":m["name"],"version":m["version"],"minAppVersion":m["minAppVersion"],"storedDataSchemaVersion":number(m,"dataSchemaVersion"),"installed":r["installed"],"enabled":r["enabled"],"bundled":bundled,"trustedBuiltin":bundled && available,"registered":active,"available":available,"views":views,"appearance":m["appearance"],"maxInstances":m["maxInstances"],"configurable":(!bundled || active) && !array(m,"configuration").is_empty()});
+            if !bundled {
+                item["hasCollections"] = json!(!array(m, "collections").is_empty());
+                item["calendarSource"] = json!(!m["calendarSource"].is_null());
+            }
             if active && m.get("searchSources").is_some() {
                 let binding = self.binding(&k)?;
                 let mut sources = vec![];
@@ -1340,6 +1344,13 @@ impl Host {
         } else {
             caller(ctx)?.binding.clone()
         };
+        if op == "platform.extensions.usage" {
+            require(!b.builtin, DENIED)?;
+            let manifest = &b.package.manifest;
+            return Ok(
+                json!({"collections":array(manifest,"collections"),"indexes":array(manifest,"recordIndexes"),"search":array(manifest,"recordSearch")}),
+            );
+        }
         let fields = array(&b.package.manifest, "configuration");
         require(!fields.is_empty(), DENIED)?;
         let key = format!("plugin-configuration:{}", b.installation);

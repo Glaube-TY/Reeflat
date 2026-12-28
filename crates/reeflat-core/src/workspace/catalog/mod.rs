@@ -532,6 +532,7 @@ impl Host {
                 || matches!(
                     name.as_str(),
                     "platform.extensions.trust.status"
+                        | "platform.extensions.usage"
                         | "platform.plugins.inspect"
                         | "platform.plugins.sync-status"
                 );
@@ -824,6 +825,7 @@ impl Host {
             "api.invoke" | "api.discover" => return self.delegate(ctx, op, &v),
             op if op.starts_with("datasets.") => self.dataset(ctx, op, &v)?,
             "config.read"
+            | "platform.extensions.usage"
             | "config.write"
             | "platform.plugins.configuration.read"
             | "platform.plugins.configuration.write" => self.configuration(ctx, op, &v)?,

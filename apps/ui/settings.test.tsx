@@ -10,6 +10,7 @@ import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 import {settingsTab,tabs} from "./SettingsWindow";
 import {installationOptions} from "./ExtensionSettings";
+import {formValues} from "./ExtensionUse";
 import {marketDocument,safeMarketLink} from "./MarketReadme";
 
 test("分区导航只认六个键，组合输入不抢键",()=>{
@@ -81,6 +82,8 @@ test("共享主题写回与本机偏好隔离",async()=>{
 
 async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh"){
  const writes:unknown[]=[],device:unknown[]=[];
+ const sample={entityId:"sample",title:"海岸",amount:12,revision:1,deletedAt:0};
+ let conflict=true;
  const seatTime="2026-12-12T09:32:16Z";
  const seatDevices=[
   {id:"fixture-first-A0001234",displayName:"Reeflat",platform:"android",lastSeenAt:seatTime},
@@ -115,6 +118,25 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
    const {operationId,input}=JSON.parse(String(packet));
+   if(initial==="usage"){
+    const ok=(result:unknown)=>JSON.stringify({ok:true,result});
+    if(operationId==="platform.plugins.list")return ok({items:input.kind==="plugin"?[{key:"sample-plugin",name:{zh:"示例插件",en:"Sample"},version:"1.0.0",kind:"plugin",context:"ctx",installationId:"example",revision:1,registered:true,installed:true,enabled:true,bundled:false,views:[],hasCollections:true,calendarSource:true}]:[]});
+    if(operationId==="platform.extensions.usage")return ok({collections:[{key:"items",operations:["list","search","aggregate","get","create","update","delete","restore"],fields:{properties:{title:{type:"string"},amount:{type:"integer",minimum:0}},required:["title","amount"]}}],indexes:[{collection:"items",field:"amount",direction:"asc"}],search:[{collection:"items",fields:["title"]}]});
+    if(operationId.startsWith("sample-plugin/items-")){
+     const action=operationId.slice("sample-plugin/items-".length);
+     device.push({action,...input});
+     if(action==="list")return ok({items:input.cursor||input.deleted!==!!sample.deletedAt?[]:[sample],nextCursor:input.cursor?null:"more"});
+     if(action==="search")return ok({items:sample.title.includes(input.query)?[sample]:[]});
+     if(action==="get")return ok(sample);
+     if(action==="aggregate")return ok({totals:{count:1,total:sample.amount}});
+     if(action==="outcome")return ok({outcome:"confirmed",requestId:input.requestId});
+     writes.push(action);
+     if(action==="update"&&conflict){conflict=false;sample.revision++;return JSON.stringify({ok:false,code:"conflict"});}
+     Object.assign(sample,input.values,{revision:sample.revision+1,deletedAt:action==="delete"?1:0});
+     if(action==="create")return JSON.stringify({ok:false,code:"unknown"});
+     return ok({revision:sample.revision});
+    }
+   }
    if(operationId==="platform.marketplace.catalog"){
     if(initial==="closed")return JSON.stringify({ok:false,code:"marketplace_unconfigured"});
     const theme=input.kind==="theme",title=theme?"海风主题":"海风记录";
@@ -681,6 +703,27 @@ test("本地升级保留启用态，只有首装提出启用请求",()=>{
   expect(installationOptions({installed:true,activationAvailable,expectedRevision:0})).toEqual({expectedRevision:0});
   expect(installationOptions({installed:false,activationAvailable})).toEqual({enable:activationAvailable});
  }
+});
+test("宿主集合拒绝越界数值、非法枚举与缺失字段",()=>{
+ const schema={properties:{qty:{type:"integer",minimum:0},kind:{type:"string",enum:["a","b"]},active:{type:"boolean"},price:{type:"number"}},required:["qty","kind","active"]};
+ expect(formValues(schema,{qty:"0",kind:"a",active:false,price:"0.5"}).values).toEqual({qty:0,kind:"a",active:false,price:.5});
+ expect(formValues(schema,{qty:"-1",kind:"c",price:"Infinity"}).errors).toEqual(["qty","kind","active","price"]);
+});
+test("宿主集合分页排序搜索与增删改恢复，不重发未知操作",async()=>{
+ const {app,device,writes}=await settingsApp(1280,"usage");
+ const press=async(label:string)=>{await app.waitFor("id:"+label);await app.press("id:"+label);};
+ try{
+  await press("settings-tab-extensions");await press("使用");
+  await press("加载更多");await press("统计");await app.waitFor("text:记录数 1 · amount 合计 12");
+  await app.press("text:默认顺序");await app.waitFor("text:amount ↑");await app.press("text:amount ↑");
+  await press("新建记录");await press("保存记录");await app.waitFor("text:请核对字段值");
+  await app.type("id:title","潮汐");await app.type("id:amount","42");await press("保存记录");await press("核对结果");
+  await press("编辑");await press("保存记录");await press("重读并放弃修改");await press("保存记录");
+  await press("删除");await press("确认删除");await press("已删除");await press("恢复");await press("确认恢复");await press("返回列表");
+  await app.type("id:搜索记录","潮");await press("查找");await app.waitFor("text:title · 潮汐   amount · 42");
+  expect(writes).toEqual(["create","update","update","delete","restore"]);
+  for(const fragment of ['"cursor":"more"','"orderBy":"amount"','"query":"潮"','"expectedRevision":3','"action":"outcome","requestId":"request"'])expect(JSON.stringify(device).includes(fragment)).toBe(true);
+ }finally{app.dispose();}
 });
 test("集市说明只保留无凭据的 HTTPS 外链，禁用 HTML、图片与笔记解析",()=>{
  for(const url of ["http://test.invalid","javascript:alert(1)","data:text/plain,test","file:///example","reeflat:note","./a","//example.org","https://name:pass@example.org","https://@example.org","https://a:0","https://a/%zz","https://a\\b"])expect(safeMarketLink(url)).toBe(false);

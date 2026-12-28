@@ -1,5 +1,6 @@
 import {PluginAppIcon} from "./PluginAppIcon";
 import {Marketplace} from "./Marketplace";
+import {openCollections} from "./ExtensionUse";
 import {View,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -65,7 +66,7 @@ export function PluginAPI(props:Page&{summary?:boolean}){
  </Group>;
 }
 
-interface Extension {environments?:{backends?:string[];frontends?:string[]};views?:{title?:Names;kind:string;key:string}[];key:string;name:Names;description?:Names;appIcon?:string;version:string;minAppVersion:string;kind:string;context:string;installationId:string;revision:number;rescueVersion?:string;registered?:boolean;pendingTrust?:boolean;enabled:boolean;installed:boolean;available?:boolean;issue?:string;syncError?:string;bundled:boolean;configurable?:boolean}
+interface Extension {hasCollections?:boolean;calendarSource?:boolean;environments?:{backends?:string[];frontends?:string[]};views?:{title?:Names;kind:string;key:string}[];key:string;name:Names;description?:Names;appIcon?:string;version:string;minAppVersion:string;kind:string;context:string;installationId:string;revision:number;rescueVersion?:string;registered?:boolean;pendingTrust?:boolean;enabled:boolean;installed:boolean;available?:boolean;issue?:string;syncError?:string;bundled:boolean;configurable?:boolean}
 const target=(row:Extension)=>({key:row.key,context:row.context,installationId:row.installationId,installationRevision:row.revision});
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
@@ -216,6 +217,7 @@ export function Extensions(props:Page){
   if(row.pendingTrust&&row.enabled)return safe()?t("extension.isolated"):t("extension.pendingTrust");
   return code?(zh()?"本机未运行":"Not running on this device")+" · "+code:"";
  }
+ const open=(row:Extension)=>!row.bundled&&row.hasCollections&&row.registered&&!safe()&&<Button variant="text" label={zh()?"使用":"Open"} press={()=>openCollections(scope,name(row),target(row))}/>;
  function details(row:Extension){
   const platforms:Record<string,string>={windows:"Windows",linux:"Linux",darwin:"macOS",android:"Android",ios:"iOS",harmony:"HarmonyOS",docker:"Docker"};
   const clients:Record<string,string>={desktop:"desktop",mobile:"mobile","browser-desktop":"desktopBrowser","browser-mobile":"mobileBrowser",service:"backgroundService"};
@@ -241,8 +243,14 @@ export function Extensions(props:Page){
     </View>
    </View>
    {scope.seed.desktop&&row.key==="files"&&<ExternalFileAccess scope={scope} row={row}/>}
-   {row.configurable&&<Button disabled={!row.registered} label={zh()?"配置":"Configure"} press={()=>configure(scope,row)}/>}
-  </>,undefined,()=>row.kind==="theme"?swatch():<PluginAppIcon row={row}/>);
+   {row.calendarSource&&<Label text={zh()?"启用后，可在日历中查看此扩展的日程。":"Enable this extension to see its events in Calendar."}/>}
+   {!row.bundled&&row.kind==="plugin"&&!row.hasCollections&&!row.calendarSource&&!row.configurable&&<Label text={zh()?"此扩展通过 API 或后台集成供其他扩展使用":"Other extensions use this extension through its API or background integrations."}/>}
+   <View class="flex-row flex-wrap" style={{gap:8}}>
+    {open(row)}
+    {row.kind==="theme"&&row.registered&&useTheme(row.key)}
+    {row.configurable&&<Button disabled={!row.registered||safe()&&!row.bundled} label={zh()?"配置":"Configure"} press={()=>configure(scope,row)}/>}
+   </View>
+  </>,undefined,()=>row.kind==="theme"&&!row.appIcon?swatch():<PluginAppIcon row={row}/>);
  }
  const builtIn=()=>list.value().rows.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
  const selected=(key:string)=>scope.appearance.theme()===key||key===builtIn()&&scope.appearance.theme()===defaultTheme;
@@ -289,7 +297,7 @@ export function Extensions(props:Page){
     </View>}
     {rows().map(row=><View style={card()}>
      <View role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} class="flex-row" style={cardHeader()}>
-      {kind()?swatch():<PluginAppIcon row={row}/>}
+      {kind()&&!row.appIcon?swatch():<PluginAppIcon row={row}/>}
       <View class="flex-1" style={{gap:8}}>
        <Label bold text={name(row)}/><Label small text={issue(row)||compatible(row.minAppVersion)}/>
        {!!row.description&&<Label small text={row.description![scope.locale()]}/>}
@@ -298,6 +306,7 @@ export function Extensions(props:Page){
      <View class="flex-row items-center" style={footer()}>
       <View class="flex-1"><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
       {!!kind()&&row.registered&&useTheme(row.key)}
+      {open(row)}
       {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.registered||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}
       <SettingSwitch title={name(row)} disabled={list.disabled()||!row.enabled&&(!!row.issue||(row.bundled?row.available===false:safe()))} checked={row.enabled} change={()=>toggle(row)}/>
       {!row.bundled&&<Button variant="text" label={zh()?"卸载":"Uninstall"} press={()=>toggle(row,true)}/>}

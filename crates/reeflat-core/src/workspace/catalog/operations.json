@@ -213,6 +213,7 @@
   {"operationId":"platform.plugins.report-failure","domainOperationKey":"write"},
   {"operationId":"platform.plugins.sync-status","domainOperationKey":"read","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"pendingRequests":{"type":"array","items":{"type":"string","format":"uuid"}},"issues":{"type":"object","additionalProperties":{"type":"string"}}},"required":["pendingRequests","issues"],"additionalProperties":false},"description":"Read retained original package writes and package materialization issues; this method never retries a write."},
   {"operationId":"platform.extensions.trust.status","domainOperationKey":"read"},
+  {"operationId":"platform.extensions.usage","domainOperationKey":"read"},
   {"operationId":"platform.extensions.trust.set","domainOperationKey":"write"},
   {"operationId":"platform.plugins.list","domainOperationKey":"read","inputSchema":{"type":"object","properties":{"kind":{"enum":["plugin","theme"]},"limit":{"type":"integer","minimum":1,"maximum":16},"cursor":{"type":"string"}},"additionalProperties":false},"description":"List installed extensions with catalog context and revisions. Use nextCursor for later pages.","agent":{"safety":"read"}},
   {"operationId":"identity.allocate","domainOperationKey":"read","inputSchema":{"type":"object","additionalProperties":false},"description":"Allocate a UUIDv7 for use in operation parameters.","agent":{"safety":"read"}},
