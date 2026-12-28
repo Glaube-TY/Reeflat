@@ -17,6 +17,17 @@ fn unique(v: &Value, k: &str, n: usize) -> Result<()> {
         DECL,
     )
 }
+fn semantic_intents(value: &Value) -> Result<usize> {
+    let Some(tags) = value.get("semanticIntents") else {
+        return Ok(0);
+    };
+    let tags = strings(tags, 8)?;
+    require(
+        !tags.is_empty() && tags.iter().all(|tag| plugin_key(tag) && tag.contains('.')),
+        DECL,
+    )?;
+    Ok(tags.len())
+}
 fn names(v: &Value) -> bool {
     shape(v, "en zh", "")
         && ["en", "zh"]
@@ -365,7 +376,7 @@ pub(super) fn admit(
         shape(
             m,
             "format key version name runtime entry maxInstances operations providedApis apiDependencies defaultViewKey views configuration intervals storage dependencies files",
-            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch datasets",
+            "entitySources entitySourceIntents semanticIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch datasets",
         ),
         DECL,
     )?;
@@ -796,6 +807,7 @@ fn views(m: &Value, ops: &BTreeMap<String, Operation>) -> Result<()> {
             )?
         }
     }
+    semantic_intents(m)?;
     if m.get("entitySources").is_some() {
         unique(m, "entitySources", 8)?
     }
@@ -804,11 +816,19 @@ fn views(m: &Value, ops: &BTreeMap<String, Operation>) -> Result<()> {
     }
     for s in array(m, "entitySources") {
         let b = &s["binding"];
-        let intents = strings(&s["intents"], 8)?;
+        let intents = s
+            .get("intents")
+            .map(|values| strings(values, 8))
+            .transpose()?
+            .unwrap_or_default();
+        let count = intents.len() + semantic_intents(s)?;
         require(
-            shape(s, "key name intents binding", "describeOperation open")
-                && names(&s["name"])
-                && !intents.is_empty()
+            shape(
+                s,
+                "key name binding",
+                "intents semanticIntents describeOperation open",
+            ) && names(&s["name"])
+                && (1..=8).contains(&count)
                 && intents.iter().all(|i| plugin_key(i)),
             DECL,
         )?;

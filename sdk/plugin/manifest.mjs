@@ -11,7 +11,7 @@ const sections = {
   'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields', 'recordIndexes', 'recordSearch', 'datasets'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
-  'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources', 'searchSources'],
+  'integrations.json': ['entitySources', 'entitySourceIntents', 'semanticIntents', 'calendarSource', 'notificationSources', 'searchSources'],
 };
 const defaults = {
   views: [], defaultViewKey: null, maxInstances: null,
@@ -210,6 +210,13 @@ function checkRecordDeclarations(manifest) {
 
 function checkReferences(manifest) {
   checkRecordDeclarations(manifest);
+  for (const declaration of [manifest, ...(manifest.entitySources ?? [])]) {
+    const tags = declaration.semanticIntents;
+    if (tags === undefined) continue;
+    if (!Array.isArray(tags) || !tags.length || tags.length + (declaration === manifest ? 0 : declaration.intents?.length ?? 0) > 8 ||
+        new Set(tags).size !== tags.length || !tags.every(tag => validKey(tag) && tag.includes('.')))
+      throw new Error('manifest/integrations.json: invalid semanticIntents');
+  }
   const operations = declarationKeys(manifest.operations, 'manifest/api.json: operations');
   const collections = manifest.collections ?? [];
   declarationKeys(collections, 'manifest/data.json: collections');

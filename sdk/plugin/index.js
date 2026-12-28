@@ -155,7 +155,7 @@ export function resolveEntitySource(provider, sourceKey, entityId) { return glob
 
 export function openEntitySource(provider, sourceKey, entityId) { return globalThis.reeflat.openEntitySource(provider, sourceKey, entityId); }
 
-export function describeEntitySource(provider, sourceKey, entityId) { return globalThis.reeflat.describeEntitySource(provider, sourceKey, entityId); }
+export function describeEntitySource(provider, sourceKey, entityId, options = {}) { return globalThis.reeflat.describeEntitySource(provider, sourceKey, entityId, options); }
 
 export function publishEvent(apiContractKey, operationKey, value) { return globalThis.reeflat.publishEvent(apiContractKey, operationKey, value); }
 export async function subscribeEvent(provider, apiContractKey, operationId, handler) {

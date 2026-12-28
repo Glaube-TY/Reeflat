@@ -589,3 +589,39 @@ fn installed_dataset_contract_and_revocation() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn semantic_sources_preserve_exact_legacy_intents() -> Result<()> {
+    with_extensions(|host, api| {
+        let code = "reeflat.registerEntitySource('books');reeflat.registerOperation('brief',()=>({title:'Reading',revision:1,subtitle:'New',statusBadge:'Ready',iconKey:'note'}));";
+        let mut spec = manifest("shelf", code, &[("brief", "read")]);
+        spec["entitySources"] = json!([{"key":"books","name":{"en":"Books","zh":"书籍"},"semanticIntents":["document.quote"],"binding":{"kind":"records","typeKey":"book"},"describeOperation":"brief"}]);
+        let mut bad = spec.clone();
+        bad["entitySources"][0]["semanticIntents"] = json!(["task-source"]);
+        assert!(Package::inspect(&archive(&bad, code)).is_err());
+        install(host, &spec, code, true);
+        let source = host.binding("shelf")?;
+        let entity = id()?;
+        host.root.record_session("shelf",&source.installation,true,true,source.as_ref())?.execute("data.create",&encode(&json!({"requestId":id()?,"typeKey":"book","entityId":entity,"values":{"title":"Reading"}}))?)?;
+        let script = "reeflat.registerOperation('read',async v=>{const {items}=await reeflat.listEntitySources(v.intent);return items.length?reeflat.describeEntitySource(items[0].provider,items[0].key,v.id,{rich:v.rich}):null});";
+        let mut client = manifest("reader", script, &[("read", "read")]);
+        client["semanticIntents"] = json!(["document.quote"]);
+        client["entitySourceIntents"] = json!(["task-source"]);
+        install(host, &client, script, true);
+        let read = |intent: &str, rich: bool| {
+            call(
+                api,
+                "reader/read",
+                json!({"intent":intent,"rich":rich,"id":entity}),
+            )
+        };
+        assert_eq!(read("task-source", true), Value::Null);
+        let plain = read("document.quote", false);
+        assert_eq!(plain["title"], "Reading");
+        assert!(plain.get("subtitle").is_none());
+        assert_eq!(read("document.quote", true)["statusBadge"], "Ready");
+        toggle(host, "shelf", false);
+        assert_eq!(read("document.quote", true), Value::Null);
+        Ok(())
+    })
+}

@@ -77,7 +77,7 @@
     getDataset(dataset, entityId) { return call('datasets.get',{dataset,options:{entityId}}); },
     aggregateDataset(dataset, options) { return call('datasets.aggregate',{dataset,options}); },
     resolveEntitySource(provider, sourceKey, entityId) { return call('entities.resolve',{provider,sourceKey,entityId}); },
-    describeEntitySource(provider, sourceKey, entityId) { return call('entities.describe',{provider,sourceKey,entityId}); },
+    describeEntitySource(provider, sourceKey, entityId, options = {}) { return call('entities.describe',{provider,sourceKey,entityId,rich:options.rich}); },
     openEntitySource(provider, sourceKey, entityId) { return call('entities.open',{provider,sourceKey,entityId}); },
     registerSettings() {
       if (!loading || !declaration.configuration || settings) throw Error('settings_registration');

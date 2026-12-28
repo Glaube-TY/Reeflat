@@ -46,3 +46,8 @@ export function discoverDatasets(options?:{after?:string}):Promise<DatasetPage<D
 export function listDataset(dataset:Dataset,options?:DatasetOptions & {orderBy?:string;descending?:boolean}):Promise<DatasetPage<DatasetRow>>;
 export function getDataset(dataset:Dataset,entityId:string):Promise<DatasetRow>;
 export function aggregateDataset(dataset:Dataset,options:AggregateOptions):Promise<AggregateResult>;
+
+export type EntitySource = Readonly<{provider:string;key:string;name:Readonly<{en:string;zh:string}>;intents?:readonly string[];semanticIntents?:readonly string[]}>;
+export type EntitySummary = Readonly<{provider:string;sourceKey:string;status:string;canOpen:boolean;revision?:number;title?:string;subtitle?:string;statusBadge?:string;timestamp?:string;iconKey?:string}>;
+export function listEntitySources(intent:string,options?:{cursor?:string;limit?:number}):Promise<DatasetPage<EntitySource>>;
+export function describeEntitySource(provider:string,sourceKey:string,entityId:string,options?:{rich?:boolean}):Promise<EntitySummary>;

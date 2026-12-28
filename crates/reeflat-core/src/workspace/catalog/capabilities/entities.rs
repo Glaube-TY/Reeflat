@@ -1,9 +1,68 @@
 use super::*;
-fn admits(consumer: &Binding, source: &Value, intent: &str) -> bool {
-    array(source, "intents").iter().any(|i| {
-        (intent.is_empty() || i == intent)
-            && array(&consumer.package.manifest, "entitySourceIntents").contains(i)
+pub(in crate::workspace::catalog) fn admits(
+    consumer: &Binding,
+    source: &Value,
+    intent: &str,
+) -> bool {
+    [
+        ("intents", "entitySourceIntents"),
+        ("semanticIntents", "semanticIntents"),
+    ]
+    .iter()
+    .any(|(offers, needs)| {
+        array(source, offers).iter().any(|i| {
+            (intent.is_empty() || i == intent)
+                && array(&consumer.package.manifest, needs).contains(i)
+        })
     })
+}
+fn summary(value: &Value, revision: &Value, rich: bool) -> Result<Value> {
+    require(
+        shape(
+            value,
+            "title revision",
+            "subtitle statusBadge timestamp iconKey",
+        ) && value["revision"] == *revision,
+        UNAVAILABLE,
+    )?;
+    let mut result = json!({});
+    for (name, max) in [
+        ("title", 512),
+        ("subtitle", 256),
+        ("statusBadge", 32),
+        ("timestamp", 40),
+        ("iconKey", 64),
+    ] {
+        if value.get(name).is_none() {
+            continue;
+        }
+        let text = string(value, name);
+        require(
+            !text.trim().is_empty()
+                && text.encode_utf16().count() <= max
+                && !text.chars().any(char::is_control)
+                && match name {
+                    "timestamp" => wire::parse_utc_time(text).is_ok(),
+                    "iconKey" => matches!(
+                        text,
+                        "file"
+                            | "note"
+                            | "calendar"
+                            | "task"
+                            | "folder"
+                            | "link"
+                            | "star"
+                            | "bookmark"
+                    ),
+                    _ => true,
+                },
+            UNAVAILABLE,
+        )?;
+        if rich || name == "title" {
+            result[name] = json!(text)
+        }
+    }
+    Ok(result)
 }
 impl Host {
     pub(in crate::workspace::catalog) fn check_entity(
@@ -148,7 +207,10 @@ impl Host {
             let intent = string(v, "intent");
             require(shape(v, "intent", "limit cursor"), INVALID)?;
             require(
-                array(&b.package.manifest, "entitySourceIntents").contains(&v["intent"]),
+                !intent.is_empty()
+                    && ["entitySourceIntents", "semanticIntents"]
+                        .iter()
+                        .any(|field| array(&b.package.manifest, field).contains(&v["intent"])),
                 DENIED,
             )?;
             let limit = v
@@ -202,7 +264,15 @@ impl Host {
         }
         let entity = string(v, "entityId");
         require(
-            shape(v, "provider sourceKey entityId", "")
+            shape(
+                v,
+                "provider sourceKey entityId",
+                if op == "entities.describe" {
+                    "rich"
+                } else {
+                    ""
+                },
+            ) && v.get("rich").is_none_or(Value::is_boolean)
                 && is_id(entity)
                 && plugin_key(string(v, "provider"))
                 && plugin_key(string(v, "sourceKey")),
@@ -235,17 +305,49 @@ impl Host {
         {
             let title =
                 unpack(self.operation(&read, &p, name, Some(&raw(&json!({"id":entity}))?))?)?;
-            let text = string(&title, "title");
-            require(
-                shape(&title, "title revision", "")
-                    && title["revision"] == row["revision"]
-                    && !text.contains('\0')
-                    && (1..=512).contains(&text.encode_utf16().count()),
-                UNAVAILABLE,
-            )?;
-            result["title"] = json!(text)
+            let fields = summary(&title, &row["revision"], v["rich"] == true)?;
+            result
+                .as_object_mut()
+                .ok_or(UNAVAILABLE)?
+                .extend(fields.as_object().ok_or(UNAVAILABLE)?.clone());
         }
         require(p.current(), DENIED)?;
+        require(encode(&result)?.len() <= 15360, LARGE)?;
         Ok(result)
+    }
+}
+
+#[test]
+fn summary_fields_are_strict_and_opt_in() {
+    let legacy = json!({"title":"book","revision":1});
+    let mut rich = legacy.clone();
+    rich["subtitle"] = json!("published");
+    rich["iconKey"] = json!("note");
+    rich["timestamp"] = json!("2024-02-29T12:00:00.000Z");
+    rich["statusBadge"] = json!("ready");
+    assert_eq!(
+        summary(&legacy, &json!(1), true).unwrap(),
+        json!({"title":"book"})
+    );
+    assert_eq!(
+        summary(&rich, &json!(1), false).unwrap(),
+        json!({"title":"book"})
+    );
+    assert_eq!(
+        summary(&rich, &json!(1), true).unwrap()["subtitle"],
+        "published"
+    );
+    for (name, value) in [
+        ("title", json!("line\nfeed")),
+        ("subtitle", json!("x".repeat(257))),
+        ("statusBadge", json!(3)),
+        ("timestamp", json!("yesterday")),
+        ("iconKey", json!("../../path")),
+        ("extra", json!(true)),
+        ("revision", json!(2)),
+    ] {
+        let mut invalid = rich.clone();
+        invalid[name] = value;
+        assert_eq!(summary(&invalid, &json!(1), true), Err(UNAVAILABLE));
     }
 }
