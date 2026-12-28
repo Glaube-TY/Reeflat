@@ -64,7 +64,7 @@ export function PluginAPI(props:Page&{summary?:boolean}){
  </Group>;
 }
 
-interface Extension {environments?:{backends?:string[];frontends?:string[]};views?:{title?:Names;kind:string;key:string}[];key:string;name:Names;description?:Names;appIcon?:string;version:string;minAppVersion:string;kind:string;context:string;installationId:string;revision:number;rescueVersion?:string;enabled:boolean;installed:boolean;available?:boolean;issue?:string;syncError?:string;bundled:boolean;configurable?:boolean}
+interface Extension {environments?:{backends?:string[];frontends?:string[]};views?:{title?:Names;kind:string;key:string}[];key:string;name:Names;description?:Names;appIcon?:string;version:string;minAppVersion:string;kind:string;context:string;installationId:string;revision:number;rescueVersion?:string;registered?:boolean;pendingTrust?:boolean;enabled:boolean;installed:boolean;available?:boolean;issue?:string;syncError?:string;bundled:boolean;configurable?:boolean}
 const target=(row:Extension)=>({key:row.key,context:row.context,installationId:row.installationId,installationRevision:row.revision});
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
@@ -122,6 +122,9 @@ function ExternalFileAccess(props:Page&{row:Extension}){
  </>;
 }
 
+export function installationOptions(inspected:{installed:boolean;activationAvailable:boolean;expectedRevision?:number}){
+ return {...(inspected.expectedRevision==null?{}:{expectedRevision:inspected.expectedRevision}),...(inspected.installed?{}:{enable:inspected.activationAvailable})};
+}
 async function catalog(scope:SettingsScope){
  const safety=await invoke<{safeMode:boolean}>("platform.safety.read");
  const rows:Extension[]=[];
@@ -143,21 +146,35 @@ export function Extensions(props:Page){
  const t=message(scope),zh=()=>scope.locale()==="zh",page=signal(0),kind=signal(0),query=signal("");
  const list=guarded(scope,"extensions",()=>catalog(scope),{rows:[],safe:!!scope.seed.safeMode,pending:false});
  const safe=()=>list.value().safe;
- const trust=guarded(scope,"trust",()=>invoke<{context:string;state:string;value:string}>("platform.extensions.trust.status"),{context:"",state:"",value:"unset"});
+ type Trust={context:string;state:string;value:string;affected:{key:string;name:Names;version:string}[]};
+ const trust=guarded<Trust>(scope,"trust",()=>invoke("platform.extensions.trust.status"),{context:"",state:"",value:"unset",affected:[]});
  const name=(row:Extension)=>row.name[scope.locale()]||row.key;
  const rows=()=>list.value().rows.filter(row=>!(row.bundled&&row.key==="kestrel-web")&&row.kind===(kind()?"theme":"plugin")&&(name(row)+row.key).toLowerCase().includes(query().trim().toLowerCase()));
- function trusted(action:()=>unknown){
-  if(trust.value().value==="trusted")return action();
+ async function changeTrust(snapshot:Trust,value:string){
+  const {context,state}=snapshot;
+  await trust.write(()=>invoke("platform.extensions.trust.set",{context,state,value}));
+  if(trust.disabled()||trust.value().value!==value)return false;
+  await list.refresh();
+  return true;
+ }
+ async function trusted(action:()=>unknown){
   if(safe()||trust.disabled())return;
+  await trust.refresh();
+  if(safe()||trust.disabled())return;
+  const snapshot=trust.value();
+  if(snapshot.value==="trusted")return action();
   const decide=async(value:string)=>{
-   await trust.write(()=>invoke("platform.extensions.trust.set",{...trust.value(),value}));
-   if(!trust.disabled()){await closeDialog();if(value==="trusted"){await list.refresh();await action();}}
+   if(!await changeTrust(snapshot,value))return;
+   await closeDialog();
+   if(value==="trusted")await action();
   };
   dialog(scope,"trust-extension",t("extension.trustTitle"),480,()=> <>
    <Label text={t("extension.trustMessage")}/>
+   {snapshot.affected.length>0&&<Label bold text={zh()?"本机将尝试运行以下扩展":"This device will try to run these extensions"}/>}
+   {snapshot.affected.map(row=><Label text={(row.name[scope.locale()]||row.key)+" · "+row.key+" · "+row.version}/>)}
    <View class="flex-row justify-end" style={{gap:8}}>
-    <Button label={t("extension.decline")} press={()=>decide("declined")}/>
-    <Button variant="primary" label={t("extension.trust")} press={()=>decide("trusted")}/>
+    <Button disabled={trust.disabled()} label={t("extension.decline")} press={()=>snapshot.value==="unset"?decide("declined"):closeDialog()}/>
+    <Button disabled={trust.disabled()} variant="primary" label={zh()?"确认信任":"Confirm trust"} press={()=>decide("trusted")}/>
    </View>{trust.feedback()}
   </>);
  }
@@ -166,8 +183,8 @@ export function Extensions(props:Page){
   if(!packageBase64)return;
   const request={packageBase64,kind:kind()?"theme":"plugin"};
   const inspected=await invoke<Extension&{expectedRevision?:number;activationAvailable:boolean}>("platform.plugins.inspect",request);
-  const {key,context,expectedRevision}=inspected;
-  const apply=()=>list.write(()=>invoke("platform.plugins.install",{...request,key,context,expectedRevision,enable:inspected.activationAvailable}));
+  const {key,context}=inspected;
+  const apply=()=>list.write(()=>invoke("platform.plugins.install",{...request,key,context,...installationOptions(inspected)}));
   dialog(scope,"install-extension",name(inspected),480,()=> <>
    <Label text={inspected.version+" · Reeflat ≥ "+inspected.minAppVersion}/>
    <Label small text={inspected.issue||t("extension.trustMessage")}/>
@@ -189,13 +206,21 @@ export function Extensions(props:Page){
   if(row.enabled||uninstall)confirmAction(scope.locale(),name(row)+" · "+t("workbench.viewsAndBackgroundWorkWillStopFilesSettings"),uninstall?t("settings.uninstallAndKeepSettings"):(zh()?"停用":"Disable"),update);
   else if(row.bundled)return update();else return trusted(update);
  }
+ function issue(row:Extension){
+  const code=row.syncError||row.issue;
+  if(code==="unsupported_extension_selection")return zh()?"扩展选择格式过新，请更新 Reeflat":"Update Reeflat to read this extension selection";
+  if(code==="extension_selection_downgrade")return zh()?"已阻止旧格式覆盖":"Older selection blocked";
+  if(code==="extension_origin_conflict"||code==="unverified_marketplace_release")return zh()?"未能验证扩展来源":"Extension source unverified";
+  if(row.pendingTrust&&row.enabled)return safe()?t("extension.isolated"):t("extension.pendingTrust");
+  return code?(zh()?"本机未运行":"Not running on this device")+" · "+code:"";
+ }
  function details(row:Extension){
   const platforms:Record<string,string>={windows:"Windows",linux:"Linux",darwin:"macOS",android:"Android",ios:"iOS",harmony:"HarmonyOS",docker:"Docker"};
   const clients:Record<string,string>={desktop:"desktop",mobile:"mobile","browser-desktop":"desktopBrowser","browser-mobile":"mobileBrowser",service:"backgroundService"};
   const facts=[
    [t("extension.minimum"),"Reeflat "+row.minAppVersion],[t("workbench.package"),row.key],
    [t("workbench.source"),row.bundled?t("workbench.includedWithReeflat"):row.version],
-   [t("workbench.status"),row.issue||row.syncError||(row.bundled?t("workbench.builtIn2"):row.enabled?t("settings.inUse"):t("settings.off2"))],
+   [t("workbench.status"),issue(row)||(row.registered?t("settings.inUse"):t("settings.off2"))],
    [t("workbench.platforms"),row.environments?.backends?.map(key=>platforms[key]??key).join(" · ")],
    [t("workbench.clients"),row.environments?.frontends?.map(key=>clients[key]?t("workbench."+clients[key]):key).join(" · ")]
   ];
@@ -214,7 +239,7 @@ export function Extensions(props:Page){
     </View>
    </View>
    {scope.seed.desktop&&row.key==="files"&&<ExternalFileAccess scope={scope} row={row}/>}
-   {row.configurable&&<Button disabled={!row.enabled} label={zh()?"配置":"Configure"} press={()=>configure(scope,row)}/>}
+   {row.configurable&&<Button disabled={!row.registered} label={zh()?"配置":"Configure"} press={()=>configure(scope,row)}/>}
   </>,undefined,()=>row.kind==="theme"?swatch():<PluginAppIcon row={row}/>);
  }
  const builtIn=()=>list.value().rows.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
@@ -232,7 +257,6 @@ export function Extensions(props:Page){
    <View class="flex-row" role="tablist">
     {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{height:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
      page.set(index);
-     if(index&&!safe()&&trust.value().value==="unset")trusted(()=>{});
     }}><Label bold={page()===index} color={page()===index?theme().text:theme()["text-secondary"]} text={label}/></View>)}
    </View>
    {(scope.seed.desktop||scope.seed.android)&&<Button variant="ghost" color={theme()["text-secondary"]} fontSize={12} label={t(safe()?"extension.exit":"extension.enter")} disabled={list.disabled()} press={()=>{
@@ -242,10 +266,14 @@ export function Extensions(props:Page){
    <Segments icons={["reeflat-puzzle","reeflat-theme"]} options={[t("settings.plugins"),t("settings.themes")]} selected={kind()} change={index=>{kind.set(index);query.set("");}}/>
   </View>
   {list.feedback()}{trust.feedback()}
+  <View class="flex-row flex-wrap items-center justify-between" style={{gap:8}}>
+   <Label bold text={zh()?"本机第三方扩展":"Third-party extensions on this device"}/>
+   {trust.value().value==="trusted"?<Button disabled={trust.disabled()} label={zh()?"暂停运行":"Pause"} press={()=>{
+    const snapshot=trust.value();
+    confirmAction(scope.locale(),zh()?"仅暂停本机的全部第三方扩展。保留数据和空间启用状态。":"Pause all third-party extensions on this device? Data and workspace choices stay intact.",zh()?"确认暂停":"Confirm pause",async()=>{await changeTrust(snapshot,"paused");});
+   }}/>:<Button disabled={safe()||trust.disabled()} label={trust.value().value==="paused"?(zh()?"恢复运行":"Resume"):t("extension.trust")} press={()=>trusted(()=>{})}/>}
+  </View>
   {page()?<>
-   <View class="flex-row items-center justify-between"><Label bold text={t("settings.marketplace")}/>
-    {!safe()&&trust.value().value!=="trusted"&&<Button label={t("extension.trust")} press={()=>trusted(()=>{})}/>}
-   </View>
    <Label small text={t("extension.marketEmpty",t(kind()?"settings.themes":"settings.plugins"))}/>
   </>:<>
    {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
@@ -262,15 +290,15 @@ export function Extensions(props:Page){
      <View role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} class="flex-row" style={cardHeader()}>
       {kind()?swatch():<PluginAppIcon row={row}/>}
       <View class="flex-1" style={{gap:8}}>
-       <Label bold text={name(row)}/><Label small text={row.issue||row.syncError||compatible(row.minAppVersion)}/>
+       <Label bold text={name(row)}/><Label small text={issue(row)||compatible(row.minAppVersion)}/>
        {!!row.description&&<Label small text={row.description![scope.locale()]}/>}
       </View>
      </View>
      <View class="flex-row items-center" style={footer()}>
       <View class="flex-1"><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
-      {!!kind()&&row.enabled&&useTheme(row.key)}
-      {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.enabled||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}
-      <SettingSwitch title={name(row)} disabled={list.disabled()||!row.enabled&&(row.available===false||!!row.issue||safe()&&!row.bundled)} checked={row.enabled} change={()=>toggle(row)}/>
+      {!!kind()&&row.registered&&useTheme(row.key)}
+      {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.registered||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}
+      <SettingSwitch title={name(row)} disabled={list.disabled()||!row.enabled&&(!!row.issue||(row.bundled?row.available===false:safe()))} checked={row.enabled} change={()=>toggle(row)}/>
       {!row.bundled&&<Button variant="text" label={zh()?"卸载":"Uninstall"} press={()=>toggle(row,true)}/>}
      </View>
     </View>)}

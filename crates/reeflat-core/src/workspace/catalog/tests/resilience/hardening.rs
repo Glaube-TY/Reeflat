@@ -300,3 +300,68 @@ fn receive_legacy_checks_contract_and_upgrade_floor() -> Result<()> {
         Ok(())
     })
 }
+#[test]
+fn paused_trust_is_local() -> Result<()> {
+    with_extensions(|host, api| {
+        submit(host, &sample("alpha"), SCRIPT, true)?;
+        let before = selected(host, "alpha")?;
+        for value in ["paused", "trusted"] {
+            let status = call(api, "platform.extensions.trust.status", json!({}));
+            host.manage(
+                &Context::default(),
+                "platform.extensions.trust.set",
+                &json!({"context":host.context,"state":status["state"],"value":value}),
+            )?;
+            assert_eq!(host.binding("alpha").is_ok(), value == "trusted");
+            assert_eq!(selected(host, "alpha")?, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn trust_impact_and_management_scope() -> Result<()> {
+    with_extensions(|h, api| {
+        submit(h, &sample("alpha"), SCRIPT, true)?;
+        submit(h, &sample("sleeping"), SCRIPT, false)?;
+        let prior = call(api, "platform.extensions.trust.status", json!({}));
+        assert_eq!(array(&prior, "affected").len(), 1);
+        assert_eq!(prior["affected"][0]["key"], "alpha");
+        let binding = h.binding("alpha")?;
+        let scoped = h.scoped(actor(&binding));
+        for op in [
+            "platform.plugins.install",
+            "platform.plugins.enable",
+            "platform.plugins.uninstall",
+            "platform.extensions.rescue",
+            "platform.extensions.trust.set",
+        ] {
+            let available = |broker: &Broker, ctx: &Context| {
+                broker.discover(ctx).iter().any(|d| d.operation_id == op)
+            };
+            assert!(available(api, &Context::default()));
+            assert!(!available(&scoped, &Context::default()));
+            let mut ctx = Context::default();
+            ctx.agent_provider = Some("agent".into());
+            assert!(!available(api, &ctx));
+            ctx.agent_provider = None;
+            ctx.external_agent = true;
+            assert!(!available(api, &ctx));
+            ctx.external_agent = false;
+            for remote in ["http", "mcp"] {
+                ctx.transport = remote.into();
+                assert!(!available(api, &ctx));
+            }
+        }
+        toggle(h, "sleeping", true);
+        assert_eq!(
+            h.manage(
+                &Context::default(),
+                "platform.extensions.trust.set",
+                &json!({"context":h.context,"state":prior["state"],"value":"paused"})
+            ),
+            Err(CONFLICT)
+        );
+        Ok(())
+    })
+}

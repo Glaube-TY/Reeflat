@@ -32,11 +32,43 @@ impl records::Authority for PlatformFiles {
         true
     }
 }
+pub(super) fn management_write(op: &str) -> bool {
+    matches!(
+        op,
+        "platform.plugins.install"
+            | "platform.plugins.enable"
+            | "platform.plugins.uninstall"
+            | "platform.extensions.rescue"
+            | "platform.extensions.trust.set"
+    )
+}
+pub(super) fn allowed(ctx: &Context, docker: bool, write: bool) -> bool {
+    ctx.session().is_none()
+        && !ctx.external_agent
+        && ctx.agent_provider.is_none()
+        && ctx.agent_request.is_empty()
+        && if docker {
+            ctx.browser_session
+                && ctx.transport == "http"
+                && ctx.view_client.as_ref().is_some_and(|id| !id.is_empty())
+                && (!write
+                    || ctx
+                        .extension_admin
+                        .as_ref()
+                        .is_some_and(|check| check(ctx).is_ok()))
+        } else {
+            !ctx.browser_session && ctx.transport.is_empty() && ctx.view_client.is_none()
+        }
+}
 impl Host {
     pub(super) fn permitted(&self) -> bool {
         self.trusted.load(Ordering::Acquire) && !self.safety.lock().unwrap().safe()
     }
     fn trust(&self, update: Option<&Value>) -> Result<Value> {
+        let affected=self.registry.lock().unwrap().iter().filter(|(_,r)|r["source"]=="user" && r["installed"]==true && r["enabled"]==true)
+            .map(|(key,r)|json!({"key":key,"name":r["descriptor"]["name"],"version":r["descriptor"]["version"],"digest":r["digest"]})).collect::<Vec<_>>();
+        let impact = digest(encode(&affected)?);
+        let fingerprint = |bytes: &[u8]| digest(format!("{}:{}", digest(bytes), impact));
         let settings = ApplicationSettings::open(&self.options.settings)?;
         let key = format!(
             "third-party-trust/{}/{}",
@@ -48,27 +80,29 @@ impl Host {
             } else {
                 serde_json::from_slice(bytes)?
             };
-            let mut state = digest(bytes);
+            let mut state = fingerprint(bytes);
             let mut next = None;
             if let Some(request) = update {
                 require(
                     shape(request, "context state value", "")
-                        && matches!(string(request, "value"), "trusted" | "declined"),
+                        && matches!(string(request, "value"), "trusted" | "declined" | "paused"),
                     INVALID,
                 )?;
                 require(
                     request["context"] == self.context
                         && request["state"] == state
+                        && (request["value"] != "trusted" || !self.safety.lock().unwrap().safe())
+                        && (request["value"] != "paused" || value == "trusted")
                         && (request["value"] != "declined" || bytes.is_empty()),
                     CONFLICT,
                 )?;
                 value = string(request, "value").into();
                 let raw = encode(&value)?;
-                state = digest(&raw);
+                state = fingerprint(&raw);
                 next = Some(raw);
             }
             Ok((
-                json!({"context":self.context,"state":state,"value":value}),
+                json!({"context":self.context,"state":state,"value":value,"affected":affected}),
                 next,
             ))
         })
@@ -1085,6 +1119,12 @@ impl Host {
         ))
         .then(|| self.extension_control.lock().unwrap());
         let _guard = self.mutation.lock().unwrap();
+        if management_write(op) {
+            require(
+                !ctx.read_only && allowed(ctx, self.options.backend == "docker", true),
+                DENIED,
+            )?;
+        }
         match op {
             "platform.plugins.list" => self.list(v),
             "platform.plugins.compatibility" => {
@@ -1113,10 +1153,12 @@ impl Host {
                 self.trust(None)
             }
             "platform.extensions.trust.set" => {
+                if v["value"] == "trusted" {
+                    self.reconcile()?;
+                }
                 let status = self.trust(Some(v))?;
                 self.trusted
                     .store(status["value"] == "trusted", Ordering::Release);
-                self.reconcile()?;
                 self.refresh();
                 Ok(status)
             }

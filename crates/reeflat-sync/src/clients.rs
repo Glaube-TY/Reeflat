@@ -14,6 +14,7 @@ pub(crate) struct Lease {
     mobile: bool,
     pub id: String,
     touched: Instant,
+    pub extension_ticket: Option<(String, Instant)>,
 }
 const LIFETIME: Duration = Duration::from_secs(300);
 impl Server {
@@ -37,6 +38,7 @@ impl Server {
                 mobile,
                 id,
                 touched: Instant::now(),
+                extension_ticket: None,
             },
         );
         let weak = Arc::downgrade(self);

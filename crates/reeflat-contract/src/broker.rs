@@ -323,6 +323,7 @@ pub struct Context {
     pub agent_provider: Option<String>,
     pub view_client: Option<String>,
     pub browser_session: bool,
+    pub extension_admin: Option<Current>,
     pub browser_desktop: bool,
     pub transport: String,
     pub read_only: bool,

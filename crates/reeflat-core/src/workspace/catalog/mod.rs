@@ -524,6 +524,14 @@ impl Host {
                     | "platform.local-api.remote-address.write"
             );
             let docker = self.options.backend == "docker";
+            let extension_write = lifecycle::management_write(&name);
+            let extension_management = extension_write
+                || matches!(
+                    name.as_str(),
+                    "platform.extensions.trust.status"
+                        | "platform.plugins.inspect"
+                        | "platform.plugins.sync-status"
+                );
             let mobile_sync_status = name == "platform.sync.status.read";
             let browser_observation = matches!(
                 name.as_str(),
@@ -563,6 +571,9 @@ impl Host {
                 && !name.ends_with(".configure");
             let d = Descriptor {
                 available: Some(Arc::new(move |ctx| {
+                    if extension_management {
+                        return lifecycle::allowed(ctx, docker, extension_write);
+                    }
                     if settings_access {
                         return ctx.session().is_none()
                             && !ctx.external_agent

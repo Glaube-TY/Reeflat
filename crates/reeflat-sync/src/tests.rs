@@ -334,6 +334,72 @@ async fn same_principal_distinct_entries_and_revocation() {
     let first = first.headers()["x-reeflat-view-client"].to_str().unwrap();
     let second = second.headers()["x-reeflat-view-client"].to_str().unwrap();
     assert_ne!(first, second);
+    let extension = async |route: &str, caller: &str, tab: &str, ticket: &str, payload: Value| {
+        let response = run(Request::post(route)
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("authorization", format!("Bearer {caller}"))
+            .header("x-reeflat-view-client", tab)
+            .header("x-reeflat-context", host.context())
+            .header("x-reeflat-extension-ticket", ticket)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap())
+        .await
+        .unwrap();
+        let code = response.status().as_u16();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap_or_default();
+        (code, body)
+    };
+    let verify = "/api/auth/extensions";
+    let broker = "/api/broker";
+    let password = json!({"password":"fixture"});
+    let read = json!({"format":1,"id":"trust","operationId":"platform.extensions.trust.status","input":{}});
+    let (_, status) = extension(broker, token, first, "", read.clone()).await;
+    assert_eq!(status["ok"], true, "{status}");
+    let change = json!({"format":1,"id":"trust","operationId":"platform.extensions.trust.set","input":{"context":host.context(),"value":"trusted","state":status["result"]["state"]}});
+    assert_ne!(
+        extension(broker, token, first, "", change.clone()).await.1["ok"],
+        true
+    );
+    assert_eq!(
+        extension(verify, "owner", first, "", password.clone())
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        extension(verify, token, "", "", password.clone()).await.0,
+        403
+    );
+    assert_eq!(
+        extension(verify, token, first, "", json!({"password":"wrong"}))
+            .await
+            .0,
+        401
+    );
+    let (code, grant) = extension(verify, token, first, "", password).await;
+    assert_eq!(code, 200);
+    let ticket = grant["token"].as_str().unwrap();
+    for (caller, tab) in [(token, second), ("owner", first), (token, "")] {
+        assert_ne!(
+            extension(broker, caller, tab, ticket, change.clone())
+                .await
+                .1["ok"],
+            true
+        );
+    }
+    assert_eq!(
+        extension(broker, token, first, ticket, change).await.1["ok"],
+        true
+    );
+    let snapshot = extension(broker, token, second, "", read).await.1;
+    assert_eq!(snapshot["result"]["value"], "trusted");
+    println!(
+        "extension management password=verified missing=denied wrong=denied foreign_tab=denied external=denied"
+    );
     let desktop_call = |key: &str, operation: &str| {
         let input = if matches!(
             operation,
@@ -850,7 +916,8 @@ async fn same_principal_distinct_entries_and_revocation() {
             .0,
         401
     );
-    for _ in 0..7 {
+    let login_and_extension_checks = 1 + 2;
+    for _ in login_and_extension_checks..8 {
         assert_eq!(
             send(&routes, "/api/auth/login", "", json!({"password":"bad"}))
                 .await

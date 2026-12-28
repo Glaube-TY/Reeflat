@@ -98,7 +98,7 @@ async function downloadAttachment(packet){
     downloading=false;
   }
 }
-let client,opening,context,safe,safeMode,theme;
+let client,opening,context,safe,safeMode,theme,extensionGrant;
 async function acquire(recover=true){
   const cached=sessionStorage.getItem(sessionKey);
   const token=cached||await (pending??=login().finally(()=>{pending=undefined;}));
@@ -122,7 +122,7 @@ async function ensureClient(){
 }
 let pending;
 
-function login() {
+function login(management) {
   const zh = (localStorage.getItem("reeflat.language") || navigator.language).startsWith("zh");
   const panel = document.createElement("dialog");
   panel.style.cssText = "padding:0;border:none;max-width:100%;max-height:100%;width:100%;height:100%;margin:0";
@@ -400,7 +400,8 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
       <input id="browser-access-password" type="password" autocomplete="current-password" required>
     </div>
     <p role="alert" data-rf-ui="error" hidden></p>
-    <button type="submit" data-rf-variant="primary">${zh?"打开工作台":"Open workspace"}</button>
+    <button type="submit" data-rf-variant="primary">${management?(zh?"验证并管理扩展":"Verify to manage extensions"):(zh?"打开工作台":"Open workspace")}</button>
+    ${management?'<button type="button">'+(zh?"取消":"Cancel")+'</button>':""}
   </form>
 </main>`;
   document.body.append(panel);
@@ -410,18 +411,23 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
   const input = root.querySelector("input");
   const error = root.querySelector("p");
   const button = root.querySelector("button");
-  return new Promise(resolve => {
+  return new Promise((resolve,reject) => {
+    if(management){
+      const cancel=()=>{input.value="";panel.close();panel.remove();reject(Error("cancelled"));};
+      panel.oncancel=cancel;
+      root.querySelector('button[type="button"]').onclick=cancel;
+    }
     form.onsubmit = async event => {
       event.preventDefault();
       if (button.disabled) return;
       button.disabled = input.disabled = true;
       form.setAttribute("aria-busy","true");
       try {
-        const response = await fetch("/api/auth/login",{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:input.value})});
+        const response = await fetch(management?"/api/auth/extensions":"/api/auth/login",{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers:management||{"Content-Type":"application/json"},body:JSON.stringify({password:input.value})});
         if (!response.ok) throw response.status;
         const {token} = await response.json();
         if (typeof token !== "string" || token.length < 32 || token.length > 256) throw 503;
-        sessionStorage.setItem(sessionKey,token);
+        if(!management)sessionStorage.setItem(sessionKey,token);
         input.value = "";
         panel.close();
         panel.remove();
@@ -440,6 +446,7 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
 }
 
 function retire() {
+  extensionGrant=undefined;
   const token = sessionStorage.getItem(sessionKey);
   if (client && token) void fetch("/api/views/client",{method:"DELETE",credentials:"omit",redirect:"error",keepalive:true,
     headers:{Authorization:"Bearer "+token,"X-Reeflat-View-Client":client,"X-Reeflat-View-Mode":viewMode}}).catch(()=>{});
@@ -629,6 +636,16 @@ if(name==="application.link"){
     await ensureClient();
     const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":"application/json","X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
     const {operationId,id,input}=JSON.parse(packet);
+    if(["platform.extensions.trust.set","platform.extensions.rescue","platform.plugins.install","platform.plugins.enable","platform.plugins.uninstall"].includes(operationId)){
+      const foreground=()=>active&&!document.hidden&&document.hasFocus()&&client===headers["X-Reeflat-View-Client"]&&headers.Authorization==="Bearer "+sessionStorage.getItem(sessionKey);
+      if(!foreground())throw Error("forbidden");
+      if(extensionGrant?.client!==client||performance.now()>=extensionGrant.until){
+        const ticket=await login(headers);
+        if(!foreground())throw Error("forbidden");
+        extensionGrant={client,ticket,until:performance.now()+110000};
+      }
+      headers["X-Reeflat-Extension-Ticket"]=extensionGrant.ticket;
+    }
     const issue=operationId==="platform.views.invoke"&&input?.operationId==="launcher/launch"&&ready()&&gesture!==used?{client,surfaceId:input.surfaceId,gesture}:undefined;
     if(issue)used=gesture;
     if(operationId==="platform.views.close"||issue)pendingLink=undefined;

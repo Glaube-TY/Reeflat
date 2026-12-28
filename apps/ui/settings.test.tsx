@@ -9,6 +9,7 @@ import {hostAppearanceStore} from "./native-appearance";
 import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 import {settingsTab,tabs} from "./SettingsWindow";
+import {installationOptions} from "./ExtensionSettings";
 
 test("分区导航只认六个键，组合输入不抢键",()=>{
  for(const key of ["Tab","Shift"," ","a","Escape","Right","ArrowDownExtra","Process"])expect(settingsTab(2,key,false)).toBe(undefined);
@@ -92,7 +93,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  const local=fresh?"none":bucket?"bucket":"hub",mode=initial==="sync-first"||legacy?"none":moved?bucket?"hub":"bucket":bucket?"bucket":"hub";
  const lan={enabled:false,originBytes:"0",peerBytes:"0",localBytes:"4500",servedBytes:"17179869184",fallbacks:2,handshakeMs:15,queueMs:8};
  const progress={protocol:2,received:3,materialized:2,pendingMaterialization:0,conflicts:initial?0:1,validationFailed:0,pendingSend:0,pendingReceive:0};
- let stage=initial,fail=true,issued=false,resumed=false,switched=false;
+ let stage=initial,fail=true,issued=false,resumed=false,switched=false,trust="unset";
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
@@ -140,6 +141,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.local-api.read":{enabled:initial==="agent",port:1024,state:"current"},
     "platform.local-api.remote-address.read":"",
     "platform.plugins.sync-status":{pendingRequests:[],issues:{}},
+    "platform.extensions.trust.status":{context:"ctx",state:trust,value:trust,affected:initial==="extensions"?[{key:"reader",name:{zh:"阅读",en:"Reader"},version:"1.0.0"}]:[]},
     "platform.safety.read":{safeMode:false},
     "platform.plugins.api-access.read":{enabled:true,disabledOperations:[],platformOperations:[],plugins:[]},
     "platform.plugins.api-access.operations":[{key:"example.read",safety:"read",description:"Read"}],
@@ -211,6 +213,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
    if(operationId==="platform.local-api.read")device.push("read");
    if(initial==="seats-active"&&operationId==="platform.account.profile.read")device.push("profile");
    if(operationId==="platform.local-api.configure")writes.push(input);
+   if(operationId==="platform.extensions.trust.set"){writes.push(input);trust=input.value;}
    return JSON.stringify({ok:true,result:operationId in results?results[operationId]:{items:[],unreadCount:0}});
   }
  }}});
@@ -658,6 +661,31 @@ test("退役后按回执另存，取消不导入",async()=>{
   await app.waitUntil(()=>device.length>0);
   expect(device[0]).toEqual({kind:"difference",id:"archive"});
   expect(writes).toEqual([{context:"ctx",action:"export"}]);
+ }finally{app.dispose();}
+});
+test("本地升级保留启用态，只有首装提出启用请求",()=>{
+ for(const activationAvailable of [true,false]){
+  expect(installationOptions({installed:true,activationAvailable,expectedRevision:0})).toEqual({expectedRevision:0});
+  expect(installationOptions({installed:false,activationAvailable})).toEqual({enable:activationAvailable});
+ }
+});
+test("浏览集市无需信任，明示存量影响并允许本机暂停和恢复",async()=>{
+ const {app,writes}=await settingsApp(1280,"extensions");
+ try{
+  await app.press("id:settings-tab-extensions");await app.waitFor("text:集市");await app.press("text:集市");
+  await app.waitFor("id:信任");
+  expect(app.shows("id:trust-extension")).toBe(false);
+  expect(writes).toEqual([]);
+  for(const action of ["信任","恢复运行"]){
+   await app.press("id:"+action);
+   await app.waitFor("text:阅读 · reader · 1.0.0");
+   await app.press("id:确认信任");await app.waitFor("id:暂停运行");
+   if(action==="信任"){
+    await app.press("id:暂停运行");await app.waitFor("id:确认暂停");await app.press("id:确认暂停");
+    await app.waitFor("id:恢复运行");
+   }
+  }
+  expect(writes).toEqual([{context:"ctx",state:"unset",value:"trusted"},{context:"ctx",state:"trusted",value:"paused"},{context:"ctx",state:"paused",value:"trusted"}]);
  }finally{app.dispose();}
 });
 test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>{

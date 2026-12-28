@@ -72,6 +72,20 @@ impl Gateway {
             }))
     }
 }
+fn current_ticket(ticket: &Option<(String, Instant)>, token: &str) -> bool {
+    ticket.as_ref().is_some_and(|(expected, start)| {
+        start.elapsed() < Duration::from_secs(120) && same(expected, token)
+    })
+}
+#[test]
+fn extension_ticket_expiry_does_not_slide() {
+    let issued = Instant::now();
+    assert!(current_ticket(&Some(("ticket".into(), issued)), "ticket"));
+    assert!(!current_ticket(
+        &Some(("ticket".into(), issued - Duration::from_secs(120))),
+        "ticket"
+    ));
+}
 fn same(expected: &str, value: &str) -> bool {
     let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_bytes());
     !expected.is_empty()
@@ -94,7 +108,7 @@ fn reject(code: u16) -> Response {
     StatusCode::from_u16(code).unwrap().into_response()
 }
 impl Server {
-    fn login(&self, body: &Value) -> Response {
+    fn login(&self, body: &Value, client: Option<(&str, &str)>) -> Response {
         let mut rate = self.attempts.lock().unwrap();
         if rate.0.elapsed() >= Duration::from_secs(60) {
             *rate = (Instant::now(), 0)
@@ -119,12 +133,20 @@ impl Server {
             return reject(503);
         }
         let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, start| start.elapsed() < Duration::from_secs(12 * 3600));
-        if sessions.len() >= 128 {
-            return busy("60");
+        if let Some((owner, key)) = client {
+            let mut leases = self.clients.lock().unwrap();
+            let Some(lease) = leases.get_mut(key).filter(|v| v.owner == owner) else {
+                return reject(403);
+            };
+            lease.extension_ticket = Some((token.clone(), Instant::now()));
+        } else {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.retain(|_, start| start.elapsed() < Duration::from_secs(12 * 3600));
+            if sessions.len() >= 128 {
+                return busy("60");
+            }
+            sessions.insert(token.clone(), Instant::now());
         }
-        sessions.insert(token.clone(), Instant::now());
         (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"token":token})),
@@ -175,6 +197,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         "content-type",
         "mcp-session-id",
         "mcp-protocol-version",
+        "x-reeflat-context",
+        "x-reeflat-extension-ticket",
         crate::clients::HEADER,
     ] {
         if headers.get_all(name).iter().count() > 1 {
@@ -462,6 +486,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         return reject(415);
     }
     let login = path == "/api/auth/login";
+    let recheck = path == "/api/auth/extensions";
     let docs = (path == "/api/docs" || path.starts_with("/api/docs/")) && parts.method == "GET";
 
     let browser = server.authenticated(bearer);
@@ -551,7 +576,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     let Some(slot) = server.acquire(path).await else {
         return busy("1");
     };
-    let limit = if login {
+    let limit = if login || recheck {
         2048
     } else if path == "/api/sync/reachability" {
         4096
@@ -649,10 +674,23 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     };
     if login {
         return if parts.method == "POST" && !cfg.password.is_empty() {
-            server.login(&input)
+            server.login(&input, None)
         } else {
             reject(404)
         };
+    }
+    if recheck {
+        if !browser
+            || parts.method != "POST"
+            || cfg.password.is_empty()
+            || parts.uri.query().is_some()
+            || field("origin") != cfg.origin
+            || field("x-reeflat-context") != cfg.host.as_ref().unwrap().context()
+            || server.bind_client(bearer, client_key).is_none()
+        {
+            return reject(403);
+        }
+        return server.login(&input, Some((bearer, client_key)));
     }
     if browser && path == "/api/auth/logout" && parts.method == "POST" {
         server.sessions.lock().unwrap().remove(bearer);
@@ -691,6 +729,34 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         ));
         ctx.view_client = Some(id);
         ctx.browser_desktop = !mobile;
+        let ticket = field("x-reeflat-extension-ticket");
+        if ticket.len() == 64
+            && field("origin") == cfg.origin
+            && field("x-reeflat-context") == cfg.host.as_ref().unwrap().context()
+        {
+            let owner = bearer.to_owned();
+            let key = client_key.to_owned();
+            let token = ticket.to_owned();
+            let service = server.clone();
+            ctx.extension_admin = Some(Arc::new(move |ctx| {
+                if service.authenticated(&owner)
+                    && service
+                        .clients
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .is_some_and(|lease| {
+                            lease.owner == owner
+                                && Some(&lease.id) == ctx.view_client.as_ref()
+                                && current_ticket(&lease.extension_ticket, &token)
+                        })
+                {
+                    Ok(())
+                } else {
+                    Err(reeflat_contract::broker::Failure::Storage("forbidden"))
+                }
+            }));
+        }
         if matches!(
             input["operationId"].as_str(),
             Some("platform.settings.shared.read" | "platform.settings.shared.change")
