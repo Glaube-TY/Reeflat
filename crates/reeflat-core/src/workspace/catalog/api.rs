@@ -52,20 +52,15 @@ impl Host {
                 .filter(|s| Arc::ptr_eq(&s.binding, b))
                 .and_then(|s| s.dialog_delivery.clone()),
         };
-        if let Some((collection, action)) = &op.collection {
-            if action != "outcome" {
-                value["typeKey"] = json!(collection)
-            }
+        let result = if let Some((collection, action)) = &op.collection {
+            value["typeKey"] = json!(collection);
             let session =
                 self.root
-                    .record_session(b.key(), &b.installation, true, true, b.as_ref())?;
-            let result = session.execute(&format!("data.{action}"), &encode(&value)?)?;
-            if write {
-                self.invalidate(b.key())
-            }
-            return Ok(CallEffect::result(&result));
-        }
-        let result = self.guest(&scoped, actor, "operation", key, &value)?;
+                    .record_session(b.key(), &b.installation, true, write, b.as_ref())?;
+            session.execute(&format!("data.{action}"), &encode(&value)?)?
+        } else {
+            self.guest(&scoped, actor, "operation", key, &value)?
+        };
         if !op.output.accepts(&result) {
             b.close();
             self.retire();

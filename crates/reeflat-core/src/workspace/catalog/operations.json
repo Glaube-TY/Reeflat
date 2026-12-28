@@ -103,7 +103,7 @@
   {"operationId":"data.patch","domainOperationKey":"write"},
   {"operationId":"data.delete","domainOperationKey":"write"},
   {"operationId":"data.restore","domainOperationKey":"write"},
-  {"operationId":"data.outcome","domainOperationKey":"write"},
+  {"operationId":"data.outcome","domainOperationKey":"read"},
   {"operationId":"data.forget","domainOperationKey":"write"},
   {"operationId":"files.conflicts.list","domainOperationKey":"read"},
   {"operationId":"files.conflicts.versions","domainOperationKey":"read"},

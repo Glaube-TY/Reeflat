@@ -86,7 +86,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "data.patch" => (true, "requestId typeKey entityId values readHeads"),
         "data.delete" => (true, "requestId typeKey entityId expectedRevision"),
         "data.restore" => (true, "requestId typeKey entityId expectedRevision"),
-        "data.outcome" => (true, "requestId"),
+        "data.outcome" => (false, "requestId ?typeKey"),
         "data.forget" => (true, "requestId"),
         "files.conflicts.list" => (false, "?limit ?cursor"),
         "files.conflicts.versions" => (false, "fileId fingerprint ?limit ?cursor"),

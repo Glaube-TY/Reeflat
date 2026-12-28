@@ -465,7 +465,9 @@ impl Session<'_> {
                 "SELECT request_id FROM plugin_data_write_intents WHERE installation_id=? AND module_key=? ORDER BY created_at,request_id",
                 params![self.installation, self.module]
             )?)),
-            "data.outcome" | "data.forget" => self.report(s, request, op == "data.forget"),
+            "data.outcome" | "data.forget" => {
+                self.report(s, request, op == "data.forget", v["typeKey"].as_str())
+            }
             "data.commit" => self.commit_records(
                 s,
                 request,
@@ -575,10 +577,19 @@ impl Session<'_> {
         self.checkpoint("projected")?;
         response(db, &self.module, &input, &proof)
     }
-    fn report(&self, s: &Stores, request: &str, forget: bool) -> Result<Value> {
+    fn report(
+        &self,
+        s: &Stores,
+        request: &str,
+        forget: bool,
+        collection: Option<&str>,
+    ) -> Result<Value> {
         let runtime = &s.db[3];
         let Some((raw,time))=runtime.query_row("SELECT body,created_at FROM plugin_data_write_intents WHERE request_id=? AND installation_id=? AND module_key=?",params![request,self.installation,self.module],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,i64>(1)?))).optional()? else{return if forget{Err(MISS)}else{Ok(Value::Null)}};
         let mut cmd: Value = serde_json::from_slice(&raw)?;
+        if collection.is_some_and(|key| cmd["typeKey"] != key) {
+            return Ok(Value::Null);
+        }
         let key = database::fingerprint(&self.installation, &self.module, &canonical(&cmd)?)?;
         let proof = receipt(&s.db[1], &s.g.device_id, request, &self.module, &key)?;
         if forget {

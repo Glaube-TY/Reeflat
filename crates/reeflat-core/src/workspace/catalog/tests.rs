@@ -530,6 +530,7 @@ fn independent_services_and_revocation() -> Result<()> {
         "platform.views.open",
         json!({"key":"provider","viewKey":"main","mount":"desktop","panelId":panel,"workspaceId":workspace}),
     );
+    assert_eq!(view["trustedBuiltin"], false);
     let mut mounted = actor(&provider);
     mounted.view = Some(view.clone());
     let pending = h.clone();

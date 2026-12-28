@@ -161,6 +161,106 @@ fn saved_edges_survive_provider_removal() -> Result<()> {
     })
 }
 
+#[test]
+fn collection_receipts_stay_in_their_collection() -> Result<()> {
+    with_extensions(|host, api| {
+        let mut provider = manifest("ledger", "{}", &[]);
+        provider["runtime"] = json!("none");
+        provider["entry"] = Value::Null;
+        provider["providedApis"] = json!([]);
+        provider["collections"]=json!(["public","private"].map(|key|json!({
+            "key":key,"apiContractKey":key,"operations":["get","create"],
+            "fields":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}
+        })));
+        assert!(Package::inspect(&archive(&provider, "[]")).is_err());
+        install(host, &provider, "{}", true);
+        let script = r#"reeflat.registerOperation('lookup',requestId=>reeflat.invokeApi('ledger','public','ledger/public-outcome',{requestId}));
+reeflat.registerOperation('observe',async requestId=>{
+ await reeflat.watchApi('ledger','public','ledger/public-outcome',{requestId},()=>{});
+ return true;
+});"#;
+        let mut reader = manifest(
+            "reader",
+            script,
+            &[("lookup", "read"), ("observe", "write")],
+        );
+        reader["apiDependencies"] = json!([{"provider":"ledger","apiContractKey":"public","operationKey":"read","required":false}]);
+        install(host, &reader, script, true);
+        let list = call(api, "platform.plugins.list", json!({"kind":"plugin"}));
+        for key in ["ledger", "reader"] {
+            let item = array(&list, "items")
+                .iter()
+                .find(|item| item["key"] == key)
+                .unwrap();
+            assert_eq!(item["trustedBuiltin"], false);
+            assert_eq!(item["registered"], true);
+        }
+        let write = |op: &str| -> Result<(String, bool)> {
+            let request = id()?;
+            let command = json!({"requestId":request,"entityId":id()?,"values":{"title":op}});
+            let effect = api.invoke(&Context::default(), op, Some(&raw(&command)?));
+            let may_write = effect.may_write;
+            assert_eq!(unpack(effect)?["revision"], 1);
+            Ok((request, may_write))
+        };
+        let (hidden, may_write) = write("ledger/private-create")?;
+        let (own, _) = write("ledger/public-create")?;
+        let lookup = |request: &str| -> Result<Value> {
+            let mut ctx = Context::default();
+            ctx.read_only = true;
+            let effect = api.invoke(&ctx, "reader/lookup", Some(&raw(&json!(request))?));
+            assert!(!effect.may_write);
+            unpack(effect)
+        };
+        assert_eq!(lookup(&own)?["outcome"], "confirmed");
+        assert_eq!(lookup(&hidden)?, Value::Null);
+        assert!(may_write);
+        assert_eq!(call(api, "reader/observe", json!(own)), true);
+        let mut readonly = Context::default();
+        readonly.read_only = true;
+        let denied = api.invoke(
+            &readonly,
+            "ledger/public-create",
+            Some(&raw(
+                &json!({"requestId":id()?,"entityId":id()?,"values":{"title":"Denied"}}),
+            )?),
+        );
+        assert!(denied.error.is_some());
+        let active = host.binding("ledger")?;
+        let mut session = host.root.record_session(
+            "ledger",
+            &active.installation,
+            true,
+            true,
+            active.as_ref(),
+        )?;
+        let lost = id()?;
+        let entry = id()?;
+        session.interrupt = Some("committed");
+        let interrupted = session.execute("data.create",&encode(&json!({"requestId":lost,"typeKey":"public","entityId":entry,"values":{"title":"Recovered"}}))?);
+        session.interrupt = None;
+        assert_eq!(interrupted, Err(Error("unknown")));
+        let recovered = lookup(&lost)?;
+        assert_eq!(recovered["outcome"], "confirmed");
+        assert_eq!(recovered["entityId"], entry);
+        assert_eq!(recovered["result"]["revision"], 1);
+        let batch = id()?;
+        let writes=["public","private"].map(|key|json!({"operation":"create","entityId":id().unwrap(),"typeKey":key,"values":{"title":key},"expectedRevision":0}));
+        session.execute(
+            "data.commit",
+            &encode(&json!({"requestId":batch,"mutations":writes}))?,
+        )?;
+        assert_eq!(lookup(&batch)?, Value::Null);
+        let before = host.binding("reader")?;
+        toggle(host, "ledger", false);
+        assert!(lookup(&own).is_err());
+        toggle(host, "ledger", true);
+        assert!(Arc::ptr_eq(&before, &host.binding("reader")?));
+        assert_eq!(lookup(&own)?["outcome"], "confirmed");
+        Ok(())
+    })
+}
+
 fn toggle(host: &Host, key: &str, enabled: bool) {
     call(
         &host.api(),
