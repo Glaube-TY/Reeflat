@@ -152,6 +152,8 @@
     forgetRecordWrite(requestId) { return call('data.forget',{requestId}); },
     getRecord(typeKey, entityId, options = {}) { return call('data.get',{...options,typeKey,entityId}); },
     listRecords(typeKey, options = {}) { return call('data.list',{...options,typeKey}); },
+    aggregateRecords(typeKey, options) { return call('data.aggregate',{...options,typeKey}); },
+    searchRecords(typeKey, options) { return call('data.search',{...options,typeKey}); },
     systemStatus() { return call('system.status',{}); },
     getEnvironment() { return call('system.environment',{}); },
     storageCall(operation,input) { if(typeof operation!=='string'||!operation.startsWith('files.scoped.')&&operation!=='files.grants.list')throw Error('invalid_argument');return call(operation,input,true); },

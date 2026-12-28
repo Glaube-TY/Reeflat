@@ -96,6 +96,8 @@
   {"operationId":"data.attachment.write","domainOperationKey":"write"},
   {"operationId":"data.get","domainOperationKey":"read"},
   {"operationId":"data.list","domainOperationKey":"read"},
+  {"operationId":"data.aggregate","domainOperationKey":"read"},
+  {"operationId":"data.search","domainOperationKey":"read"},
   {"operationId":"data.commit","domainOperationKey":"write"},
   {"operationId":"data.pending","domainOperationKey":"write"},
   {"operationId":"data.create","domainOperationKey":"write"},

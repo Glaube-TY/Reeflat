@@ -63,6 +63,8 @@ export function createCollectionStore(call, allocate) {
       }
     }
     const collection = Object.freeze({
+      aggregate(options) { return call('data.aggregate', {...options, typeKey}); },
+      search(options) { return call('data.search', {...options, typeKey}); },
       async list(options = {}) {
         const page = await call('data.list', {...options, typeKey});
         for (const record of page.items) remember(record);

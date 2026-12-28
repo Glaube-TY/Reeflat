@@ -383,3 +383,86 @@ reeflat.registerOperation('notices',()=>notices);"#;
     }
     Ok(())
 }
+
+#[test]
+fn local_read_tools_with_both_installed_runtimes() -> Result<()> {
+    with_extensions(|host, api| {
+        let mut library = manifest("library", "{}", &[]);
+        library["runtime"] = json!("none");
+        library["entry"] = Value::Null;
+        library["providedApis"] = json!([]);
+        library["collections"] = json!([{"key":"items","apiContractKey":"items","operations":["create","aggregate","search"],
+            "fields":{"type":"object","properties":{"title":{"type":"string"},"amount":{"type":"integer"}},"required":["title","amount"],"additionalProperties":false}}]);
+        assert!(Package::inspect(&archive(&library, "{}")).is_err());
+        library["recordSearch"] = json!([{"collection":"items","fields":["title"]}]);
+        for fields in [
+            json!(["amount"]),
+            json!(["title", "title"]),
+            json!([]),
+            json!(["missing"]),
+        ] {
+            let mut invalid = library.clone();
+            invalid["recordSearch"][0]["fields"] = fields;
+            assert!(Package::inspect(&archive(&invalid, "{}")).is_err())
+        }
+        install(host, &library, "{}", true);
+        let script = "reeflat.registerOperation('add',v=>reeflat.createRecord('items',v));reeflat.registerOperation('sum',v=>reeflat.aggregateRecords('items',v));reeflat.registerOperation('find',v=>reeflat.searchRecords('items',v));";
+        let mut register = manifest(
+            "register",
+            script,
+            &[("add", "write"), ("sum", "read"), ("find", "read")],
+        );
+        register["storage"] = json!({"format":1,"types":[{"key":"items","idKey":"itemId","fields":{"title":{"type":"text","nullable":false,"minLength":1,"maxLength":256},"amount":{"type":"integer","nullable":false,"minimum":0,"maximum":1000000}}}]});
+        register["recordSearch"] = library["recordSearch"].clone();
+        install(host, &register, script, true);
+        let mut ctx = Context::default();
+        ctx.read_only = true;
+        let read = |op: &str, input: Value| -> Result<Value> {
+            let effect = api.invoke(&ctx, op, Some(&raw(&input)?));
+            assert!(!effect.may_write);
+            let value = unpack(effect)?;
+            assert!(encode(&value)?.len() <= 15360);
+            Ok(value)
+        };
+        for (add, sum, find, amount) in [
+            (
+                "library/items-create",
+                "library/items-aggregate",
+                "library/items-search",
+                23,
+            ),
+            ("register/add", "register/sum", "register/find", 47),
+        ] {
+            let record = id()?;
+            call(
+                api,
+                add,
+                json!({"requestId":id()?,"entityId":record,"values":{"title":"支出 Ｃafe","amount":amount}}),
+            );
+            let report = read(
+                sum,
+                json!({"metrics":[{"op":"sum","as":"total","field":"amount"}]}),
+            )?;
+            assert_eq!(report["totals"]["total"], amount);
+            let hits = read(find, json!({"query":"支出 ca"}))?;
+            assert_eq!(hits["items"].as_array().unwrap().len(), 1);
+            assert_eq!(hits["items"][0]["entityId"], record);
+            assert_eq!(
+                read(find, json!({"query":""})).unwrap_err().0,
+                "invalid_argument"
+            );
+            assert_eq!(
+                read(
+                    sum,
+                    json!({"metrics":[{"op":"sum","as":"bad","field":"title"}]})
+                )
+                .unwrap_err()
+                .0,
+                "invalid_argument"
+            );
+        }
+        toggle(host, "library", false);
+        assert!(read("library/items-search", json!({"query":"支"})).is_err());
+        Ok(())
+    })
+}

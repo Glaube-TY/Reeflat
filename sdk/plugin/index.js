@@ -76,12 +76,16 @@ export function recordWriteOutcome(requestId) { return globalThis.reeflat.record
 export function forgetRecordWrite(requestId) { return globalThis.reeflat.forgetRecordWrite(requestId); }
 export function getRecord(typeKey, entityId, options = {}) { return globalThis.reeflat.getRecord(typeKey, entityId, options); }
 export function listRecords(typeKey, options = {}) { return globalThis.reeflat.listRecords(typeKey, options); }
+export function aggregateRecords(typeKey, options) { return globalThis.reeflat.aggregateRecords(typeKey, options); }
+export function searchRecords(typeKey, options) { return globalThis.reeflat.searchRecords(typeKey, options); }
 
 export const openCollection = createCollectionStore((operation, input) => {
   if (operation === 'data.pending') return pendingRecordWrites();
   const {typeKey, entityId, ...options} = input;
   switch (operation) {
     case 'data.list': return listRecords(typeKey, options);
+    case 'data.aggregate': return aggregateRecords(typeKey, options);
+    case 'data.search': return searchRecords(typeKey, options);
     case 'data.get': return getRecord(typeKey, entityId, options);
     case 'data.create': return createRecord(typeKey, {entityId, ...options});
     case 'data.patch': return patchRecord(typeKey, entityId, options);

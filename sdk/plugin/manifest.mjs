@@ -8,7 +8,7 @@ const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]
 const sections = {
   'views.json': ['views', 'defaultViewKey', 'maxInstances'],
   'api.json': ['operations', 'providedApis', 'apiDependencies'],
-  'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields'],
+  'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields', 'recordIndexes', 'recordSearch'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
   'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources', 'searchSources'],
@@ -161,17 +161,47 @@ function checkPlacement(manifest) {
   }
 }
 
+function checkRecordDeclarations(manifest) {
+  for (const key of ['recordSearch', 'recordIndexes']) {
+    const entries = manifest[key];
+    if (entries === undefined) continue;
+    const invalid = () => new Error('manifest/data.json: invalid ' + key);
+    if (!Array.isArray(entries) || !entries.length || entries.length > 8 || Buffer.byteLength(JSON.stringify(entries)) > 4096) throw invalid();
+    const seen = new Set();
+    for (const entry of entries) {
+      const collection = entry?.collection;
+      const typed = manifest.storage?.types?.find(type => type.key === collection)?.fields;
+      const open = manifest.collections?.find(type => type.key === collection)?.fields?.properties;
+      const search = key === 'recordSearch';
+      const names = search ? entry?.fields : [entry?.field];
+      const identity = JSON.stringify([collection, search ? null : entry?.field]);
+      if (typeof collection !== 'string' || seen.has(identity) || Object.keys(entry).length !== (search ? 2 : 3) ||
+          (!search && !['asc', 'desc'].includes(entry.direction)) || !Array.isArray(names) ||
+          !names.length || names.length > 8 || new Set(names).size !== names.length) throw invalid();
+      seen.add(identity);
+      for (const name of names) {
+        if (typeof name !== 'string' || !name || name.includes('\0') || Buffer.byteLength(name) > 128) throw invalid();
+        const type = typed?.[name]?.type ?? open?.[name]?.type;
+        if (search ? type !== (typed?.[name] ? 'text' : 'string') :
+            !['text', 'string', 'integer', 'timestamp', 'boolean', 'reference'].includes(type)) throw invalid();
+      }
+    }
+  }
+}
+
 function checkReferences(manifest) {
+  checkRecordDeclarations(manifest);
   const operations = declarationKeys(manifest.operations, 'manifest/api.json: operations');
   const collections = manifest.collections ?? [];
   declarationKeys(collections, 'manifest/data.json: collections');
   for (const collection of collections) {
     const actions = collection.operations;
     if (!Array.isArray(actions) || actions.length === 0 || new Set(actions).size !== actions.length ||
-        actions.some(action => !['list','get','create','update','delete','restore'].includes(action))) {
+        actions.some(action => !['list','get','aggregate','search','create','update','delete','restore'].includes(action)) ||
+        (actions.includes('search') && !manifest.recordSearch?.some(entry => entry.collection === collection.key))) {
       throw new Error('manifest/data.json: invalid collection operations');
     }
-    const generated = actions.some(action => action !== 'list' && action !== 'get') ? [...actions, 'outcome'] : actions;
+    const generated = actions.some(action => ['create','update','delete','restore'].includes(action)) ? [...actions, 'outcome'] : actions;
     for (const action of generated) {
       const key = (collection.operationPrefix ?? collection.key) + '-' + action;
       if (operations.has(key)) throw new Error(`manifest/data.json: operation "${key}" is already declared`);

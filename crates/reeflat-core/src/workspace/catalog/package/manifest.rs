@@ -63,6 +63,14 @@ fn collection_input(action: &str, fields: &Value) -> Value {
     let text = json!({"type":"string"});
     let boolean = json!({"type":"boolean"});
     match action {
+        "aggregate" => object(
+            json!({"metrics":{"type":"array","items":{}},"groupBy":{"type":"array","items":text},"filters":{"type":"array","items":{}},"date":{},"limit":{"type":"integer","minimum":1,"maximum":128},"cursor":text,"deleted":boolean,"maxRows":{"type":"integer"},"maxGroups":{"type":"integer"}}),
+            &["metrics"],
+        ),
+        "search" => object(
+            json!({"query":text,"field":text,"limit":{"type":"integer","minimum":1,"maximum":128},"cursor":text}),
+            &["query"],
+        ),
         "list" => {
             let filter = json!({"type":"array","items":object(json!({"field":text,"op":{"type":"string","enum":["eq","ne","contains","gt","gte","lt","lte"]},"value":{}}),&["field","op","value"])});
             object(
@@ -135,18 +143,22 @@ fn expand(m: &Value) -> Result<Vec<Value>> {
             DECL,
         )?;
         OperationSchema::decode(fields).map_err(|_| DECL)?;
-        let mut actions = strings(&c["operations"], 6)?;
+        let mut actions = strings(&c["operations"], 8)?;
         require(
             !actions.is_empty()
                 && actions.iter().all(|a| {
                     matches!(
                         a.as_str(),
-                        "list" | "get" | "create" | "update" | "delete" | "restore"
-                    )
+                        "list" | "get" | "aggregate" | "create" | "update" | "delete" | "restore"
+                    ) || (a == "search"
+                        && array(m, "recordSearch")
+                            .iter()
+                            .any(|d| d["collection"] == key))
                 }),
             DECL,
         )?;
-        if actions.iter().any(|a| a != "list" && a != "get") {
+        let writes = |action: &str| matches!(action, "create" | "update" | "delete" | "restore");
+        if actions.iter().any(|a| writes(a)) {
             actions.push("outcome".into())
         }
         if let Some(s) = c.get("safety") {
@@ -162,7 +174,7 @@ fn expand(m: &Value) -> Result<Vec<Value>> {
             )?
         }
         for action in actions {
-            let write = !matches!(action.as_str(), "list" | "get" | "outcome");
+            let write = writes(&action);
             let description = format!("{action} {key}. {}", string(c, "description"));
             let mut op = json!({"key":format!("{prefix}-{action}"),"domainOperationKey":if write{"write"}else{"read"},"inputSchema":collection_input(&action,fields),"outputSchema":{},"description":description.trim_end(),"collection":key,"action":action,"apiContractKey":c["apiContractKey"],"transports":transports(c)?});
             if let Some(e) = c.get("environments") {
