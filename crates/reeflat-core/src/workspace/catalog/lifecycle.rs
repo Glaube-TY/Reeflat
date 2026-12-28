@@ -6,7 +6,6 @@ mod selection;
 pub(super) enum Source {
     Market(Value),
     Bundled,
-    Legacy,
     Local,
 }
 pub(super) use safety::Safety;
@@ -302,7 +301,7 @@ impl Host {
             require(content == part, CHANGED)?;
             chunks.push(json!({"fileId":file,"hash":digest(part),"size":part.len()}));
         }
-        let mut selection = json!({"format":2,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks});
+        let mut selection = json!({"format":1,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks});
         if let Some(proof) = proof {
             selection["origin"] = json!("marketplace");
             selection["proof"] = proof.clone();
@@ -478,14 +477,13 @@ impl Host {
                         && record["proof"]["version"] == record["descriptor"]["version"]
                 } else {
                     record.get("proof").is_none()
-                        && (record.get("origin").is_none()
+                        && (record["source"] == "bundled" && record.get("origin").is_none()
                             || record["source"] == "user" && record["origin"] == "local")
                 })
                 && is_id(string(record, "installationId"))
                 && record["descriptor"]["key"] == key
                 && valid_digest(string(record, "digest"))
                 && plugin_key(key)
-                && matches!(string(record, "source"), "bundled" | "user")
                 && (record["installed"] == true || record["enabled"] == false)
                 && record["revision"].as_i64().is_some_and(|r| r >= 0)
                 && record["installed"].is_boolean()
@@ -603,7 +601,7 @@ impl Host {
         let v = selection::read(&bytes, key, previous.as_ref(), |proof| {
             self.admit_release(key, proof)
         })?;
-        let hash = selection::hash(&v);
+        let hash = string(&v, "sha256");
         if v["installed"] == false
             && previous.as_ref().is_some_and(|r| {
                 r["installed"] == false && r["digest"] == hash && r["origin"] == v["origin"]
@@ -649,7 +647,7 @@ impl Host {
         let same = previous.is_some_and(|r| {
             r["installed"] == v["installed"]
                 && r["enabled"] == v["enabled"]
-                && r["digest"] == selection::hash(v)
+                && r["digest"] == v["sha256"]
                 && r["proof"] == v["proof"]
                 && r["origin"] == v["origin"]
         });
@@ -661,8 +659,6 @@ impl Host {
             package,
             if v["origin"] == "marketplace" {
                 Source::Market(v["proof"].clone())
-            } else if v["format"] == 1 {
-                Source::Legacy
             } else {
                 Source::Local
             },

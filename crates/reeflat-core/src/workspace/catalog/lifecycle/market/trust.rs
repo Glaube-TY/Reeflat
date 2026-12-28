@@ -64,7 +64,7 @@ fn authentic(doc: &Value, key: &str, domain: &str) -> Result<()> {
         .decode(encoded.as_str().ok_or(PROOF)?)
         .map_err(|_| PROOF)?;
     require(STANDARD.encode(&raw) == encoded, PROOF)?;
-    let mut msg = format!("reeflat-market-{domain}-v1\n").into_bytes();
+    let mut msg = format!("reeflat-market-{domain}\n").into_bytes();
     write_json(&payload, &mut msg)?;
     public(key)?
         .verify_strict(&msg, &Signature::from_slice(&raw).map_err(|_| PROOF)?)
@@ -150,11 +150,10 @@ pub(super) fn header(root: &str, keys: &Value, head: &Value, at: i64) -> Result<
         ) && head["format"] == 1
             && number(head, "sequence") > 0
             && head["keysGeneration"] == keys["generation"]
-            && head["keysPath"] == "v1/keys.json"
+            && head["keysPath"] == "keys.json"
             && head["keysSha256"] == digest(bytes(keys)?)
             && valid_digest(string(head, "snapshotSha256"))
-            && head["snapshotPath"]
-                == format!("v1/snapshots/{}.json", string(head, "snapshotSha256")),
+            && head["snapshotPath"] == format!("snapshots/{}.json", string(head, "snapshotSha256")),
         PROOF,
     )?;
     let start = date(head, "publishedAt")?;
@@ -348,7 +347,7 @@ impl Index {
                         shape(file, "path size sha256", "width height")
                             && valid_digest(hash)
                             && matches!(ext, "png" | "webp" | "jpg" | "jpeg" | "md")
-                            && file["path"] == format!("v1/assets/{hash}.{ext}")
+                            && file["path"] == format!("assets/{hash}.{ext}")
                             && (1..=786432).contains(&number(file, "size")),
                         PROOF,
                     )?;

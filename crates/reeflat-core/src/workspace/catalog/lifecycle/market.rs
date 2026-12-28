@@ -43,7 +43,7 @@ pub(in crate::workspace::catalog) struct Market {
     endpoint: Mutex<Option<Origin>>,
 }
 fn limit(path: &str) -> Result<usize> {
-    if matches!(path, "v1/head.json" | "v1/keys.json") {
+    if matches!(path, "head.json" | "keys.json") {
         return Ok(256 << 10);
     }
     let (name, ext) = path.rsplit_once('.').ok_or(INVALID)?;
@@ -56,9 +56,9 @@ fn limit(path: &str) -> Result<usize> {
         INVALID,
     )?;
     match (dir, ext) {
-        ("v1/snapshots", "json") => Ok(16 << 20),
-        ("v1/assets", "md" | "png" | "webp" | "jpg" | "jpeg") => Ok(768 << 10),
-        ("v1/objects", "zip") => Ok(4 << 20),
+        ("snapshots", "json") => Ok(16 << 20),
+        ("assets", "md" | "png" | "webp" | "jpg" | "jpeg") => Ok(768 << 10),
+        ("objects", "zip") => Ok(4 << 20),
         _ => Err(INVALID),
     }
 }
@@ -135,8 +135,8 @@ impl Origin {
         Ok(raw)
     }
     fn download(&self, h: &Host) -> Result<Value> {
-        let head = trust::decode(&self.get(h, "v1/head.json")?)?;
-        let keys = trust::decode(&self.get(h, "v1/keys.json")?)?;
+        let head = trust::decode(&self.get(h, "head.json")?)?;
+        let keys = trust::decode(&self.get(h, "keys.json")?)?;
         trust::header(&self.root, &keys, &head, elapsed().as_millis() as i64)?;
         let raw = self.get(h, string(&head, "snapshotPath"))?;
         require(head["snapshotSha256"] == digest(&raw), PROOF)?;
@@ -379,7 +379,7 @@ impl Host {
                     row["health"] == "healthy" && row["release"]["sha256"] == v["sha256"],
                     CONFLICT,
                 )?;
-                let raw = source.get(self, &format!("v1/objects/{}.zip", string(v, "sha256")))?;
+                let raw = source.get(self, &format!("objects/{}.zip", string(v, "sha256")))?;
                 require(digest(&raw) == v["sha256"], PROOF)?;
                 let package = Package::inspect(&raw)?;
                 require(

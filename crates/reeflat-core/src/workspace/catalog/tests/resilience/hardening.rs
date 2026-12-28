@@ -203,7 +203,7 @@ fn provenance_and_future_fields_are_closed() -> Result<()> {
     with_extensions(|host, _| {
         submit(host, &sample("alpha"), SCRIPT, true)?;
         let mut chosen = selected(host, "alpha")?.unwrap();
-        assert_eq!(chosen["format"], 2);
+        assert_eq!(chosen["format"], 1);
         assert_eq!(chosen["origin"], "local");
         chosen["future"] = json!("unsupported");
         let files = host.platform_files()?;
@@ -225,7 +225,7 @@ fn replace_selection(h: &Arc<Host>, choice: &Value) -> Result<()> {
     files.extension_file(path, Some((&encode(choice)?, revision)))?;
     h.shared_applied()
 }
-fn legacy(h: &Host, m: &Value) -> Result<Value> {
+fn local_selection(h: &Host, m: &Value) -> Result<Value> {
     let bytes = archive(m, SCRIPT);
     let hash = digest(&bytes);
     let files = h.platform_files()?;
@@ -233,20 +233,20 @@ fn legacy(h: &Host, m: &Value) -> Result<Value> {
         .extension_file(&format!("extensions/alpha/{hash}/0.bin"), Some((&bytes, 0)))?
         .unwrap();
     Ok(
-        json!({"format":1,"key":"alpha","digest":hash,"installed":true,"enabled":true,"chunks":[{"fileId":file,"size":bytes.len(),"hash":hash}]}),
+        json!({"format":1,"key":"alpha","origin":"local","sha256":hash,"installed":true,"enabled":true,"chunks":[{"fileId":file,"size":bytes.len(),"hash":hash}]}),
     )
 }
 #[test]
-fn receive_legacy_checks_contract_and_upgrade_floor() -> Result<()> {
+fn receive_local_checks_contract_and_rejects_invalid_provenance() -> Result<()> {
     with_extensions(|h, api| {
         let mut m = sample("alpha");
-        let original = legacy(h, &m)?;
+        let original = local_selection(h, &m)?;
         replace_selection(h, &original)?;
         assert!(h.binding("alpha").is_ok());
         let first = h.previous("alpha").unwrap();
         let mut broken = m.clone();
         broken["providedApis"] = json!([]);
-        let incompatible = legacy(h, &broken)?;
+        let incompatible = local_selection(h, &broken)?;
         replace_selection(h, &incompatible)?;
         assert!(h.binding("alpha").is_err());
         assert_eq!(h.previous("alpha").unwrap(), first);
@@ -255,14 +255,17 @@ fn receive_legacy_checks_contract_and_upgrade_floor() -> Result<()> {
         m["version"] = json!("1.0.1");
         let upgraded = submit(h, &m, SCRIPT, true)?;
         let current = selected(h, "alpha")?.unwrap();
-        assert_eq!(current["format"], 2);
-        for field in ["format", "origin", "chunks", "downgrade"] {
+        assert_eq!(current["format"], 1);
+        for field in ["format", "origin", "chunks", "proof", "missing"] {
             let mut bad = current.clone();
             match field {
-                "format" => bad["format"] = json!(3),
+                "format" => bad["format"] = json!(2),
                 "origin" => bad["origin"] = json!("marketplace"),
                 "chunks" => bad["chunks"][0]["other"] = json!(false),
-                _ => bad = original.clone(),
+                "proof" => bad["proof"] = Value::Null,
+                _ => {
+                    bad.as_object_mut().unwrap().remove("origin");
+                }
             }
             replace_selection(h, &bad)?;
             assert!(h.binding("alpha").is_err());

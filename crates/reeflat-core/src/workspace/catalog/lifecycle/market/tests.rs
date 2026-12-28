@@ -21,21 +21,27 @@ fn marketplace_wire_and_paths() -> Result<()> {
         assert!(trust::decode(bad.as_bytes()).is_err());
     }
     for path in [
-        "v1/../head.json",
-        "v1/head.json?x",
+        "",
+        "/head.json",
+        "nested/head.json",
+        "keys.json/",
+        "%2e%2e/head.json",
+        "../head.json",
+        "head.json?x",
         "http://localhost",
-        "v1/assets/foo.md",
-        "v1/keys.json#",
-        "v1/objects/../head.json",
+        "assets/foo.md",
+        "keys.json#",
+        "objects/../head.json",
     ] {
         assert!(limit(path).is_err());
     }
     let hash = digest("x");
     for (path, size) in [
-        ("v1/keys.json".to_owned(), 256 << 10),
-        (format!("v1/snapshots/{hash}.json"), 16 << 20),
-        (format!("v1/assets/{hash}.png"), 768 << 10),
-        (format!("v1/objects/{hash}.zip"), 4 << 20),
+        ("head.json".to_owned(), 256 << 10),
+        ("keys.json".to_owned(), 256 << 10),
+        (format!("snapshots/{hash}.json"), 16 << 20),
+        (format!("assets/{hash}.png"), 768 << 10),
+        (format!("objects/{hash}.zip"), 4 << 20),
     ] {
         assert_eq!(limit(&path)?, size);
     }
@@ -258,7 +264,7 @@ fn marketplace_signed_roundtrip() -> Result<()> {
         let files = host.platform_files()?;
         let (_, rev, raw) = files.extension_file(&path, None)?.unwrap();
         let selected: Value = serde_json::from_slice(&raw)?;
-        assert_eq!(selected["format"], 2);
+        assert_eq!(selected["format"], 1);
         assert_eq!(selected["origin"], "marketplace");
         assert_eq!(selected["proof"].as_object().unwrap().len(), 8);
         let record = host.previous(key).unwrap();
