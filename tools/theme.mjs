@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {existsSync,readFileSync,writeFileSync} from "node:fs";
 
-const args=process.argv.slice(2);
+const args=process.argv[1]===import.meta.filename?process.argv.slice(2):[];
 assert(args.length===0 || args.length===1 && ["--write","--check"].includes(args[0]),"Use --check or --write");
 const path=name=>new URL("../"+name,import.meta.url);
 const read=name=>readFileSync(path(name),"utf8");
@@ -85,6 +85,10 @@ function compile(active){
   return Object.fromEntries(resolved);
 }
 const light=compile(rules.slice(0,2)),dark=compile(rules.slice(0,3));
+export {light,dark};
+export const iconNames=JSON.parse(read("themes/kestrel-web/icons/catalog.json")).icons.map(icon=>icon.name);
+assert.equal(new Set(iconNames).size,iconNames.length);
+assert.deepEqual(iconNames,[...read("apps/ui/icons.ts").matchAll(/^  "([^"]+)": icon\d+/gm)].map(match=>match[1]));
 const palette=theme=>[theme.canvas,theme.surface,theme.accent,theme["primary-bg"]];
 assert.deepEqual(palette(light),["#f2f3f5","#ffffff","#245396","#295ea8"]);
 assert.deepEqual(palette(dark),["#111317","#181b20","#7fb0f2","#4c84d6"]);
