@@ -1,6 +1,15 @@
 use super::*;
 use base64::engine::general_purpose::URL_SAFE;
 use std::cmp::Ordering;
+#[cfg(test)]
+mod measurements;
+mod secondary;
+#[cfg(not(test))]
+fn read_lock(root: &Root) -> std::sync::MutexGuard<'_, Stores> {
+    root.inner.lock().unwrap()
+}
+#[cfg(test)]
+use measurements::read_lock;
 fn compare(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => a
@@ -37,6 +46,7 @@ fn matches(row: &Value, filter: &Value) -> bool {
     }
 }
 struct Snapshot {
+    base: PathBuf,
     state: Connection,
     generation: Generation,
     revision: i64,
@@ -53,20 +63,24 @@ impl Session<'_> {
         validate_key(key)?;
         let group = collection(&self.module, key);
         let (base, generation) = {
-            let stores = self.root.inner.lock().unwrap();
+            let stores = read_lock(self.root);
             (stores.path.clone(), stores.g.clone())
         };
         let state = database::read_state(&base, &generation)?;
+        #[cfg(test)]
+        measurements::observe(&state);
         state.execute_batch("BEGIN")?;
         let revision = {
-            let stores = self.root.inner.lock().unwrap();
+            let stores = read_lock(self.root);
             stores.check()?;
             require(stores.g == generation, CHANGED)?;
             database::verify_generation(&state, 1, &generation)?;
             if list {
                 let writer = &stores.db[1];
                 writer
-                    .prepare_cached("INSERT OR IGNORE INTO record_heads VALUES(?,0)")?
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO record_heads(collection,revision) VALUES(?,0)",
+                    )?
                     .execute([&group])?;
                 writer
                     .prepare_cached("SELECT revision FROM record_heads WHERE collection=?")?
@@ -76,13 +90,14 @@ impl Session<'_> {
             }
         };
         let snapshot = Snapshot {
+            base,
             state,
             generation,
             revision,
         };
         let result = self.query_records(&snapshot, v, list, exact);
         snapshot.state.execute_batch("ROLLBACK")?;
-        let stores = self.root.inner.lock().unwrap();
+        let stores = read_lock(self.root);
         stores.check()?;
         require(stores.g == snapshot.generation, CHANGED)?;
         drop(stores);
@@ -220,28 +235,62 @@ impl Session<'_> {
         };
         let mut total = 0usize;
         let mut items = Vec::with_capacity(limit + 2);
-        let mut statement=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM sparse_records WHERE collection=? AND deleted=?")?;
-        let mut rows = statement.query(params![group, v["deleted"] == true])?;
-        while let Some(source) = rows.next()? {
-            let (item, _) = row(
-                source.get_ref(5)?.as_str().map_err(|_| BAD)?,
-                stored_row(source)?,
-            )?;
-            let accept = |filter: &Value| matches(&item, filter);
-            if common.iter().all(accept)
-                && (groups.is_empty() || groups.iter().any(|g| g.iter().all(accept)))
-            {
-                total += 1;
-                if anchor
-                    .as_ref()
-                    .is_some_and(|a| !compare_rows(&item, a).is_gt())
+        if groups.is_empty()
+            && valid_field(order)
+            && names.contains_key(&field(&self.module, key, order))
+            && !self.authority.record_indexes().is_empty()
+            && let Ok((ids, count)) =
+                self.indexed_page(snapshot, v, plan.as_ref(), anchor.as_ref(), exact)
+        {
+            total = usize::try_from(count).map_err(|_| BAD)?;
+            let mut fetch=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM json_each(?) j CROSS JOIN sparse_records r ON r.entity_id=j.value WHERE collection=? AND deleted=?")?;
+            let mut found = fetch.query(params![
+                serde_json::to_string(&ids)?,
+                group,
+                v["deleted"] == true
+            ])?;
+            for id in &ids {
+                let source = found.next()?.ok_or(CHANGED)?;
+                require(source.get_ref(5)?.as_str().map_err(|_| BAD)? == id, CHANGED)?;
+                let item = row(id, stored_row(source)?)?.0;
+                require(
+                    common.iter().all(|f| matches(&item, f))
+                        && items
+                            .last()
+                            .or(anchor.as_ref())
+                            .is_none_or(|before| compare_rows(before, &item).is_lt()),
+                    CHANGED,
+                )?;
+                items.push(item)
+            }
+            #[cfg(test)]
+            measurements::visited(ids.len(), true);
+        } else {
+            let mut statement=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM sparse_records WHERE collection=? AND deleted=?")?;
+            let mut rows = statement.query(params![group, v["deleted"] == true])?;
+            while let Some(source) = rows.next()? {
+                #[cfg(test)]
+                measurements::visited(1, false);
+                let (item, _) = row(
+                    source.get_ref(5)?.as_str().map_err(|_| BAD)?,
+                    stored_row(source)?,
+                )?;
+                let accept = |filter: &Value| matches(&item, filter);
+                if common.iter().all(accept)
+                    && (groups.is_empty() || groups.iter().any(|g| g.iter().all(accept)))
                 {
-                    continue;
-                }
-                let at = items.partition_point(|prior| compare_rows(prior, &item).is_lt());
-                if at <= limit {
-                    items.insert(at, item);
-                    items.truncate(limit + 1);
+                    total += 1;
+                    if anchor
+                        .as_ref()
+                        .is_some_and(|a| !compare_rows(&item, a).is_gt())
+                    {
+                        continue;
+                    }
+                    let at = items.partition_point(|prior| compare_rows(prior, &item).is_lt());
+                    if at <= limit {
+                        items.insert(at, item);
+                        items.truncate(limit + 1);
+                    }
                 }
             }
         }

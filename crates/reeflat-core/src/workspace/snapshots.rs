@@ -347,6 +347,7 @@ impl Root {
             }
         })?;
         Ok(Self {
+            record_index: Mutex::default(),
             cursor_key,
             inner,
             gate,

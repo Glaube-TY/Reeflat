@@ -17,6 +17,9 @@ pub trait Authority: Send + Sync {
     fn record_indexes(&self) -> &[Value] {
         &[]
     }
+    fn record_index_kind(&self, _key: &str, _field: &str) -> &str {
+        "text"
+    }
     fn reference(&self, _intent: &str, _fields: &Value, _creating: bool) -> bool {
         false
     }

@@ -126,10 +126,16 @@ pub(super) fn connections(dir: &Path, create: bool) -> Result<[Connection; 4]> {
         connect(dir, 3, create)?,
     ];
     if !create {
-        stores[1].execute_batch("CREATE TEMP TABLE record_heads(collection TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID;
-            CREATE TEMP TRIGGER record_added AFTER INSERT ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=NEW.collection; END;
-            CREATE TEMP TRIGGER record_modified AFTER UPDATE ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=NEW.collection; END;
-            CREATE TEMP TRIGGER record_removed AFTER DELETE ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=OLD.collection; END;")?;
+        let writer = &stores[1];
+        writer.execute_batch("CREATE TEMP TABLE record_heads(collection TEXT PRIMARY KEY,revision INTEGER NOT NULL,receipt TEXT, published INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+          CREATE TEMP TABLE record_changes(collection TEXT NOT NULL,entity_id TEXT NOT NULL,PRIMARY KEY(collection,entity_id)) WITHOUT ROWID;")?;
+        for (event, version) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+            writer.execute_batch(&format!("CREATE TEMP TRIGGER record_{event} AFTER {event} ON main.sparse_records BEGIN
+                UPDATE record_heads SET revision=revision+1, receipt=CASE WHEN revision-published>=512 THEN NULL ELSE receipt END WHERE collection={version}.collection;
+                INSERT INTO record_changes SELECT collection,{version}.entity_id FROM record_heads
+                    WHERE collection={version}.collection AND receipt IS NOT NULL ON CONFLICT DO NOTHING;
+            END;"))?;
+        }
     }
     Ok(stores)
 }

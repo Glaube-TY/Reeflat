@@ -285,6 +285,14 @@ impl records::Authority for Binding {
     fn record_indexes(&self) -> &[Value] {
         array(&self.package.manifest, "recordIndexes")
     }
+    fn record_index_kind(&self, key: &str, field: &str) -> &str {
+        array(&self.package.manifest, "collections")
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .map_or("", |entry| {
+                string(&entry["fields"]["properties"][field], "type")
+            })
+    }
     fn current(&self) -> bool {
         self.live()
     }
