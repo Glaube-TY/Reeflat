@@ -29,3 +29,20 @@ export type FileWriteProgress = {
 };
 export interface NotificationConflicts {readonly bucketStart:number;readonly bucketEnd:number;readonly coverageUntil:number;readonly count:number;
  readonly items:readonly {jobId:string;provider:string;sourceKey:string;notificationId:string;fireAt:number;title:{en:string;zh:string}}[]}
+
+export type Dataset = Readonly<{provider:string;key:string;version:1}>;
+export type DatasetEntry = Readonly<{dataset:Dataset;schema:{idKey:string;fields:Readonly<Record<string,string>>;aggregate:boolean}}>;
+export type DatasetPage<T> = {items:readonly T[];nextCursor:string|null};
+export type DatasetRow = Readonly<Record<string,unknown>>;
+export type DatasetOptions = {filters?:readonly {field:string;op:string;value:unknown}[];limit?:number;cursor?:string};
+export type AggregateOptions = DatasetOptions & {
+  metrics:readonly {op:'count'|'sum'|'avg'|'min'|'max';as:string;field?:string;unitField?:string}[];
+  groupBy?:readonly string[];
+  date?:{field:string;start:string;end:string;interval:'day'|'week'|'month';offsetMinutes?:number};
+  maxRows?:number;maxGroups?:number;
+};
+export type AggregateResult = {totals:DatasetRow|null;groups:readonly {key:DatasetRow;metrics:DatasetRow}[];matched:number;groupCount:number;calendar:unknown;nextCursor:string|null};
+export function discoverDatasets(options?:{after?:string}):Promise<DatasetPage<DatasetEntry>>;
+export function listDataset(dataset:Dataset,options?:DatasetOptions & {orderBy?:string;descending?:boolean}):Promise<DatasetPage<DatasetRow>>;
+export function getDataset(dataset:Dataset,entityId:string):Promise<DatasetRow>;
+export function aggregateDataset(dataset:Dataset,options:AggregateOptions):Promise<AggregateResult>;

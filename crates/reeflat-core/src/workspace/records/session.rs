@@ -14,6 +14,9 @@ const UNAVAILABLE: Error = Error("capability_unavailable");
 const ASSETS: &str = "reeflat-attachments";
 pub trait Authority: Send + Sync {
     fn current(&self) -> bool;
+    fn reader(&self) -> (&str, &str) {
+        ("", "")
+    }
     fn record_indexes(&self) -> &[Value] {
         &[]
     }

@@ -489,6 +489,7 @@ impl Host {
             service?
         };
         let b = Arc::new(Binding {
+            activation: id()?,
             owner: Arc::downgrade(self),
             package: p,
             installation: string(record, "installationId").into(),

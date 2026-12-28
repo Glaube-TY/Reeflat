@@ -317,7 +317,27 @@ pub(in crate::workspace::catalog) fn config_valid(kind: &str, v: &Value) -> bool
         _ => false,
     }
 }
+fn features(m: &Value) -> Result<()> {
+    let known = [
+        SPARSE_FORMAT,
+        "record-indexes@1",
+        "record-aggregate@1",
+        "record-search@1",
+        "dataset-query@1",
+        "entity-summary@1",
+        "domain-invalidation@1",
+    ];
+    if let Some(list) = m.get("requiredFeatures") {
+        let names = strings(list, known.len()).map_err(|_| UNSUP)?;
+        require(
+            !names.is_empty() && names.iter().all(|k| known.contains(&k.as_str())),
+            UNSUP,
+        )?;
+    }
+    Ok(())
+}
 pub(in crate::workspace::catalog) fn compatible(m: &Value) -> Result<()> {
+    features(m)?;
     let v = m
         .get("minAppVersion")
         .ok_or(Error("min_app_version_missing"))?
@@ -339,18 +359,13 @@ pub(super) fn admit(
     m: &Value,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<String, Operation>> {
-    require(
-        m["format"] == 1
-            && m.get("sdk").is_none()
-            && m.get("requiredFeatures")
-                .is_none_or(|v| v == &json!([SPARSE_FORMAT])),
-        UNSUP,
-    )?;
+    features(m)?;
+    require(m["format"] == 1 && m.get("sdk").is_none(), UNSUP)?;
     require(
         shape(
             m,
             "format key version name runtime entry maxInstances operations providedApis apiDependencies defaultViewKey views configuration intervals storage dependencies files",
-            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch",
+            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch datasets",
         ),
         DECL,
     )?;
@@ -433,6 +448,27 @@ pub(super) fn admit(
     }
     if !m["storage"].is_null() {
         Root::compile_records(key, &encode(&m["storage"])?)?;
+    }
+    if let Some(datasets) = m.get("datasets") {
+        unique(m, "datasets", 8)?;
+        require(
+            !array(m, "datasets").is_empty() && encode(datasets)?.len() <= 8192,
+            DECL,
+        )?;
+        for dataset in array(m, "datasets") {
+            let names = strings(&dataset["fields"], 32)?;
+            require(
+                shape(dataset, "key version collection fields", "aggregate")
+                    && dataset["version"] == 1
+                    && dataset.get("aggregate").is_none_or(Value::is_boolean)
+                    && !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|n| !n.is_empty() && n.len() <= 128 && !n.contains('\0')),
+                DECL,
+            )?;
+            super::super::datasets::schema(m, dataset)?;
+        }
     }
     if let Some(search) = m.get("recordSearch") {
         let collections = search.as_array().ok_or(DECL)?;

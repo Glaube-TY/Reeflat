@@ -8,7 +8,7 @@ const versionPattern = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]
 const sections = {
   'views.json': ['views', 'defaultViewKey', 'maxInstances'],
   'api.json': ['operations', 'providedApis', 'apiDependencies'],
-  'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields', 'recordIndexes', 'recordSearch'],
+  'data.json': ['storage', 'collections', 'syncDependencies', 'retiredFields', 'recordIndexes', 'recordSearch', 'datasets'],
   'settings.json': ['configuration'],
   'services.json': ['intervals'],
   'integrations.json': ['entitySources', 'entitySourceIntents', 'calendarSource', 'notificationSources', 'searchSources'],
@@ -162,6 +162,25 @@ function checkPlacement(manifest) {
 }
 
 function checkRecordDeclarations(manifest) {
+  if (manifest.datasets !== undefined) {
+    const list = manifest.datasets;
+    if (!Array.isArray(list) || !list.length || list.length > 8 || Buffer.byteLength(JSON.stringify(list)) > 8192)
+      throw new Error('manifest/data.json: invalid datasets');
+    declarationKeys(list, 'manifest/data.json: datasets');
+    for (const dataset of list) {
+      const typed = manifest.storage?.types?.find(type => type.key === dataset.collection);
+      const open = manifest.collections?.find(type => type.key === dataset.collection);
+      const columns = typed?.fields ?? open?.fields?.properties;
+      if (!validKey(dataset.key) || dataset.version !== 1 || !!typed === !!open || !columns ||
+          Object.keys(dataset).some(key => !['key','collection','version','aggregate','fields'].includes(key)) ||
+          (dataset.aggregate !== undefined && typeof dataset.aggregate !== 'boolean') ||
+          !Array.isArray(dataset.fields) || !dataset.fields.length || dataset.fields.length > 32 ||
+          new Set(dataset.fields).size !== dataset.fields.length || dataset.fields.some(name =>
+            typeof name !== 'string' || !name || Buffer.byteLength(name)>128 || name.includes('\0') ||
+            !['text','string','integer','boolean','reference','timestamp'].includes(columns[name]?.type)))
+        throw new Error('manifest/data.json: invalid dataset');
+    }
+  }
   for (const key of ['recordSearch', 'recordIndexes']) {
     const entries = manifest[key];
     if (entries === undefined) continue;
@@ -283,8 +302,10 @@ export async function readPluginManifest(root) {
   for (const [key, value] of Object.entries(defaults)) {
     if (!Object.hasOwn(manifest, key)) manifest[key] = value;
   }
+  const knownFeatures = new Set(["sparse-records@1","record-indexes@1","record-aggregate@1","record-search@1","dataset-query@1","entity-summary@1","domain-invalidation@1"]);
   if (Object.hasOwn(manifest, 'requiredFeatures') && (!Array.isArray(manifest.requiredFeatures) ||
-      manifest.requiredFeatures.length !== 1 || manifest.requiredFeatures[0] !== 'sparse-records@1')) {
+      !manifest.requiredFeatures.length || new Set(manifest.requiredFeatures).size !== manifest.requiredFeatures.length ||
+      manifest.requiredFeatures.some(feature => !knownFeatures.has(feature)))) {
     throw new Error('plugin.json: unsupported requiredFeatures');
   }
   if (Object.hasOwn(manifest, 'retiredFields')) {

@@ -27,6 +27,7 @@ pub use accounts::{
 mod api;
 mod background;
 mod bridge;
+mod datasets;
 mod dialog_state;
 pub use dialog_state::RecoveredDialog;
 mod dialogs;
@@ -201,6 +202,7 @@ pub struct Host {
     listener_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 struct Binding {
+    activation: String,
     owner: Weak<Host>,
     package: Arc<Package>,
     installation: String,
@@ -231,6 +233,13 @@ impl Binding {
     }
     fn close(&self) {
         self.active.store(false, Ordering::Release);
+        if let Some(host) = self.owner.upgrade() {
+            host.root
+                .aggregate_pages
+                .lock()
+                .unwrap()
+                .retain(|page| page.owner != self.key() && page.reader != self.key());
+        }
         if let Some(reg) = self.registration.lock().unwrap().take() {
             reg.close()
         }
@@ -785,6 +794,7 @@ impl Host {
             "ui.dialog.open" => self.open_dialog(ctx, &v)?,
             op if op.starts_with("ui.view.") => self.panel(ctx, op, &v)?,
             "api.invoke" | "api.discover" => return self.delegate(ctx, op, &v),
+            op if op.starts_with("datasets.") => self.dataset(ctx, op, &v)?,
             "config.read"
             | "config.write"
             | "platform.plugins.configuration.read"

@@ -466,3 +466,126 @@ fn local_read_tools_with_both_installed_runtimes() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn installed_dataset_contract_and_revocation() -> Result<()> {
+    with_extensions(|host, api| {
+        let script = r#"reeflat.registerOperation('query',async q=>{
+ const sources=await reeflat.discoverDatasets();
+ if(!q.op)return sources.items;
+ const {dataset,schema}=sources.items[q.n];
+ const field=Object.keys(schema.fields).find(k=>schema.fields[k]==='integer');
+ if(q.op==='list')return reeflat.listDataset(dataset,{limit:1,...q.options});
+ if(q.op==='get')return reeflat.getDataset(dataset,q.id);
+ return reeflat.aggregateDataset(dataset,{groupBy:[field],metrics:[{op:'sum',field,as:'total'}],limit:1,...q.options});
+ });"#;
+        let mut client = manifest("charts", script, &[("query", "read")]);
+        client["requiredFeatures"] = json!(["sparse-records@1", "dataset-query@1"]);
+        let mut invalid = client.clone();
+        invalid["requiredFeatures"] = json!(["dataset-query@2"]);
+        let bad = archive(&invalid, script);
+        assert_eq!(Package::inspect(&bad).err(), Some(UNSUP));
+        assert_eq!(compatible(&invalid), Err(UNSUP));
+        for op in ["platform.plugins.inspect", "platform.plugins.install"] {
+            let input = if op.ends_with("inspect") {
+                json!({"packageBase64":STANDARD.encode(&bad)})
+            } else {
+                json!({"packageBase64":STANDARD.encode(&bad),"context":host.context,"key":"charts","expectedRevision":null,"enable":true})
+            };
+            let effect = api.invoke(&Context::default(), op, Some(&raw(&input)?));
+            assert_eq!(effect.error.unwrap().code(), UNSUP.0);
+        }
+        assert!(host.previous("charts").is_none());
+        install(host, &client, script, true);
+        let consumer = host.binding("charts")?;
+        assert!(!consumer.builtin);
+        let mut ctx = Context::default();
+        ctx.read_only = true;
+        let run = |input: Value| -> Result<Value> {
+            let reply = api.invoke(&ctx, "charts/query", Some(&raw(&input)?));
+            assert!(!reply.may_write);
+            let result = unpack(reply)?;
+            assert!(encode(&result)?.len() <= 15360);
+            Ok(result)
+        };
+        let direct = host.scoped(actor(&consumer));
+        assert_eq!(
+            call(&direct, "datasets.discover", json!({"version":1}))["items"],
+            json!([])
+        );
+        assert_eq!(run(json!({})).expect("QuickJS directory"), json!([]));
+        for (provider, amount, base) in [("alpha", "cost", 10), ("beta", "price", 90)] {
+            let mut spec = manifest(provider, "{}", &[]);
+            spec["runtime"] = json!("none");
+            spec["entry"] = Value::Null;
+            spec["providedApis"] = json!([]);
+            spec["collections"] = json!([{"key":"rows","apiContractKey":"rows","operations":["create"],"fields":{"type":"object","properties":{(amount):{"type":"integer"},"private":{"type":"string"}},"additionalProperties":false,"required":[amount,"private"]}}]);
+            spec["datasets"] = json!([{"key":"sales","version":1,"collection":"rows","fields":[amount],"aggregate":true}]);
+            let mut broken = spec.clone();
+            broken["datasets"][0]["fields"] = json!(["unknown"]);
+            assert!(Package::inspect(&archive(&broken, "{}")).is_err());
+            install(host, &spec, "{}", true);
+            assert!(!host.binding(provider)?.builtin);
+            for i in 1..=3 {
+                call(
+                    api,
+                    &format!("{provider}/rows-create"),
+                    json!({"requestId":id()?,"entityId":id()?,"values":{(amount):base+i,"private":"hidden"}}),
+                );
+            }
+        }
+        let sources = run(json!({}))?;
+        assert!(
+            unpack(direct.invoke(
+                &ctx,
+                "datasets.discover",
+                Some(&raw(&json!({"version":1,"after":"forged"}))?)
+            ))
+            .is_err()
+        );
+        assert_eq!(sources.as_array().unwrap().len(), 2);
+        let list = run(json!({"op":"list","n":0}))?;
+        let first = &list["items"][0];
+        assert!(first.get("private").is_none());
+        assert_eq!(
+            &run(json!({"op":"get","n":0,"id":first["entityId"]}))?,
+            first
+        );
+        for options in [
+            json!({"typeKey":"other"}),
+            json!({"operation":"delete"}),
+            json!({"filters":[{"field":"private","op":"eq","value":"hidden"}]}),
+        ] {
+            assert!(run(json!({"op":"list","n":0,"options":options})).is_err());
+        }
+        let sum = |n: i64| run(json!({"op":"sum","n":n}));
+        let groups = sum(0)?;
+        assert_eq!(groups["totals"]["total"], 36);
+        assert_eq!(sum(1)?["totals"]["total"], 276);
+        let more = |op: &str, page: &Value| {
+            run(json!({"op":op,"n":0,"options":{"cursor":page["nextCursor"]}}))
+        };
+        assert!(more("list", &list).is_ok());
+        assert!(more("sum", &groups).is_ok());
+        toggle(host, "alpha", false);
+        assert!(
+            host.root
+                .aggregate_pages
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p.owner != "alpha")
+        );
+        assert_eq!(run(json!({}))?, json!([sources[1]]));
+        assert_eq!(sum(0)?["totals"]["total"], 276);
+        toggle(host, "alpha", true);
+        assert!(more("list", &list).is_err());
+        assert!(more("sum", &groups).is_err());
+        assert_eq!(sum(0)?["totals"]["total"], 36);
+        uninstall(host, "alpha");
+        assert_eq!(sum(0)?["totals"]["total"], 276);
+        assert!(Arc::ptr_eq(&consumer, &host.binding("charts")?));
+        println!("DATASET consumers=1 providers=2 sums=36,276 revoked=2 consumer_live=true");
+        Ok(())
+    })
+}

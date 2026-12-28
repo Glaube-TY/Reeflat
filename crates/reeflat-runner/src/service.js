@@ -72,6 +72,10 @@
       entitySources[key] = true;
     },
     listEntitySources(intent, options = {}) { return call('entities.list',{...options,intent}); },
+    discoverDatasets(options = {}) { return call('datasets.discover',{version:1,...options}); },
+    listDataset(dataset, options = {}) { return call('datasets.list',{dataset,options}); },
+    getDataset(dataset, entityId) { return call('datasets.get',{dataset,options:{entityId}}); },
+    aggregateDataset(dataset, options) { return call('datasets.aggregate',{dataset,options}); },
     resolveEntitySource(provider, sourceKey, entityId) { return call('entities.resolve',{provider,sourceKey,entityId}); },
     describeEntitySource(provider, sourceKey, entityId) { return call('entities.describe',{provider,sourceKey,entityId}); },
     openEntitySource(provider, sourceKey, entityId) { return call('entities.open',{provider,sourceKey,entityId}); },

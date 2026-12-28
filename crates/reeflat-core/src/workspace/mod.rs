@@ -351,8 +351,14 @@ struct WriteTurns {
     serving: Mutex<usize>,
     advanced: std::sync::Condvar,
 }
+struct AggregatePage {
+    owner: String,
+    reader: String,
+    scope: String,
+    table: Arc<Value>,
+}
 pub struct Root {
-    aggregate_pages: Mutex<std::collections::VecDeque<(String, Arc<Value>)>>,
+    aggregate_pages: Mutex<std::collections::VecDeque<AggregatePage>>,
     record_index: Mutex<()>,
     cursor_key: ring::hmac::Key,
     writes: WriteTurns,

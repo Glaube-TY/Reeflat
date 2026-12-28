@@ -218,6 +218,7 @@ fn calendar_source_directory_pages() -> Result<()> {
             host.bindings.lock().unwrap().insert(
                 key,
                 Arc::new(Binding {
+                    activation: id()?,
                     owner: Arc::downgrade(host),
                     package,
                     installation,

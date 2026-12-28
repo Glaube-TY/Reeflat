@@ -147,6 +147,10 @@ export function openLink(uri) { return globalThis.reeflat.openLink(uri); }
 
 export function registerEntitySource(key) { globalThis.reeflat.registerEntitySource(key); }
 export function listEntitySources(intent, options = {}) { return globalThis.reeflat.listEntitySources(intent, options); }
+export function discoverDatasets(options = {}) { return globalThis.reeflat.discoverDatasets(options); }
+export function listDataset(dataset, options = {}) { return globalThis.reeflat.listDataset(dataset, options); }
+export function getDataset(dataset, entityId) { return globalThis.reeflat.getDataset(dataset, entityId); }
+export function aggregateDataset(dataset, options) { return globalThis.reeflat.aggregateDataset(dataset, options); }
 export function resolveEntitySource(provider, sourceKey, entityId) { return globalThis.reeflat.resolveEntitySource(provider, sourceKey, entityId); }
 
 export function openEntitySource(provider, sourceKey, entityId) { return globalThis.reeflat.openEntitySource(provider, sourceKey, entityId); }

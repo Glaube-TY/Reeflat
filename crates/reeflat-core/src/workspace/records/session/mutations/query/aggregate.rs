@@ -146,6 +146,7 @@ pub(super) fn scope(
         &snapshot.generation,
         &reader.module,
         &reader.installation,
+        reader.authority.reader(),
         snapshot.revision,
         request,
         shape,
@@ -323,8 +324,8 @@ impl Session<'_> {
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|t| t.0 == digest)
-                .map(|t| t.1.clone())
+                .find(|t| t.scope == digest)
+                .map(|t| t.table.clone())
                 .ok_or(CONFLICT)?;
             return emit(self.root, &digest, &table, start, limit);
         }
@@ -445,9 +446,15 @@ impl Session<'_> {
         let page = emit(self.root, &digest, &table, 0, limit)?;
         if !page["nextCursor"].is_null() {
             let mut cache = self.root.aggregate_pages.lock().unwrap();
-            cache.retain(|entry| entry.0 != digest);
+            self.check(false)?;
+            cache.retain(|entry| entry.scope != digest);
             cache.truncate(3);
-            cache.push_front((digest, table));
+            cache.push_front(crate::workspace::AggregatePage {
+                scope: digest,
+                table,
+                owner: self.module.clone(),
+                reader: self.authority.reader().0.into(),
+            });
         }
         Ok(page)
     }

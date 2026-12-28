@@ -222,6 +222,7 @@ impl Session<'_> {
             &g.state_id,
             &g.generation,
             &self.installation,
+            self.authority.reader(),
             &self.module,
             &group,
             &names,
