@@ -98,9 +98,9 @@ fn interrupted_publication_reopens_authoritative_package() -> Result<()> {
                 let old = submit(h, &m, SCRIPT, true)?;
                 m["version"] = json!("1.2.0");
                 let p = Package::inspect(&archive(&m, SCRIPT))?;
-                h.stage(&p, Some(&old), true)?;
+                h.stage(&p, Some(&old), true, lifecycle::Source::Local)?;
                 if published {
-                    h.publish(&p, true, true, Some(&old))?;
+                    h.publish(&p, true, true, Some(&old), None)?;
                     let path = h
                         .root
                         .inner

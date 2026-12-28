@@ -3,7 +3,9 @@ mod author;
 mod bulk;
 mod hardening;
 
-fn with_extensions(test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>) -> Result<()> {
+pub(in crate::workspace::catalog) fn with_extensions(
+    test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>,
+) -> Result<()> {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     static SYNC_SQL: AtomicU64 = AtomicU64::new(0);
     let _fixture = services::service_fixture();

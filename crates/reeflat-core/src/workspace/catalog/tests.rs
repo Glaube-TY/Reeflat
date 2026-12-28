@@ -1,5 +1,5 @@
 use super::*;
-mod resilience;
+pub(super) mod resilience;
 pub(in crate::workspace) mod services;
 use std::io::{Cursor, Write};
 const PROVIDER: &str = r#"let value=1;

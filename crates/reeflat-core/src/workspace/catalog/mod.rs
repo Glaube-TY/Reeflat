@@ -179,6 +179,7 @@ pub struct Host {
     bindings: Mutex<BTreeMap<String, Arc<Binding>>>,
     mutation: Mutex<()>,
     extension_control: Mutex<()>,
+    market: lifecycle::Market,
     registry: Mutex<BTreeMap<String, Value>>,
     builtins: BTreeMap<String, Arc<Package>>,
     trusted: AtomicBool,
@@ -388,6 +389,7 @@ impl Host {
             bindings: Mutex::default(),
             mutation: Mutex::default(),
             extension_control: Mutex::default(),
+            market: lifecycle::Market::default(),
             registry: Mutex::default(),
             builtins: bundled,
             trusted: AtomicBool::new(false),
@@ -526,6 +528,7 @@ impl Host {
             let docker = self.options.backend == "docker";
             let extension_write = lifecycle::management_write(&name);
             let extension_management = extension_write
+                || name.starts_with("platform.marketplace.")
                 || matches!(
                     name.as_str(),
                     "platform.extensions.trust.status"
@@ -815,6 +818,7 @@ impl Host {
                 require(matches!(bytes, b"null" | b"{}"), INVALID)?;
                 json!(id()?)
             }
+            op if op.starts_with("platform.marketplace.") => self.marketplace(ctx, op, &v)?,
             "ui.dialog.open" => self.open_dialog(ctx, &v)?,
             op if op.starts_with("ui.view.") => self.panel(ctx, op, &v)?,
             "api.invoke" | "api.discover" => return self.delegate(ctx, op, &v),

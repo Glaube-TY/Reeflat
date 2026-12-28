@@ -91,7 +91,22 @@ pub(super) fn local(previous: Option<&Value>) -> Result<()> {
     )
 }
 
-pub(super) fn read(bytes: &[u8], key: &str, previous: Option<&Value>) -> Result<Value> {
+pub(super) fn identity(previous: Option<&Value>, proof: &Value) -> Result<()> {
+    require(
+        previous.is_none_or(|r| {
+            r["origin"] == "marketplace"
+                && r["proof"]["ownerId"] == proof["ownerId"]
+                && r["proof"]["repoId"] == proof["repoId"]
+        }),
+        ORIGIN,
+    )
+}
+pub(super) fn read(
+    bytes: &[u8],
+    key: &str,
+    previous: Option<&Value>,
+    verify: impl FnOnce(&Value) -> Result<()>,
+) -> Result<Value> {
     let v = wire::decode_value(bytes).map_err(|_| BAD)?;
     validate(&v, key)?;
     require(
@@ -99,22 +114,18 @@ pub(super) fn read(bytes: &[u8], key: &str, previous: Option<&Value>) -> Result<
         Error("extension_selection_downgrade"),
     )?;
     if v["origin"] == "marketplace" {
-        require(
-            previous.is_none_or(|r| {
-                r["origin"] == "marketplace"
-                    && r["proof"]["ownerId"] == v["proof"]["ownerId"]
-                    && r["proof"]["repoId"] == v["proof"]["repoId"]
-            }),
-            ORIGIN,
-        )?;
-        return Err(PROOF);
+        identity(previous, &v["proof"])?;
+        verify(&v["proof"])?;
+    } else {
+        local(previous)?;
     }
-    local(previous)?;
     Ok(v)
 }
 
 pub(super) fn current(bytes: &[u8], key: &str, previous: &Value) -> Result<Value> {
-    let v = read(bytes, key, Some(previous))?;
+    let v = read(bytes, key, Some(previous), |proof| {
+        require(previous["proof"] == *proof, PROOF)
+    })?;
     require(
         hash(&v) == previous["digest"]
             && v["installed"] == previous["installed"]
@@ -134,16 +145,18 @@ fn release_proof_round_trip_without_issuing_trust() -> Result<()> {
     let decoded = wire::decode_value(&bytes).map_err(|_| BAD)?;
     validate(&decoded, "alpha")?;
     assert_eq!(selection, decoded);
-    assert_eq!(read(&bytes, "alpha", None), Err(PROOF));
+    assert_eq!(read(&bytes, "alpha", None, |_| Err(PROOF)), Err(PROOF));
     assert_eq!(
-        read(&bytes, "alpha", Some(&json!({"digest":hash}))),
+        read(&bytes, "alpha", Some(&json!({"digest":hash})), |_| Err(
+            PROOF
+        )),
         Err(ORIGIN)
     );
     assert_eq!(local(Some(&decoded)), Err(ORIGIN));
     let mut changed = decoded.clone();
     changed["proof"]["repoId"] = json!("43");
     assert_eq!(
-        read(&encode(&changed)?, "alpha", Some(&decoded)),
+        read(&encode(&changed)?, "alpha", Some(&decoded), |_| Err(PROOF)),
         Err(ORIGIN)
     );
     changed["proof"]["sha256"] = json!(digest("other"));

@@ -636,7 +636,7 @@ if(name==="application.link"){
     await ensureClient();
     const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":"application/json","X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
     const {operationId,id,input}=JSON.parse(packet);
-    if(["platform.extensions.trust.set","platform.extensions.rescue","platform.plugins.install","platform.plugins.enable","platform.plugins.uninstall"].includes(operationId)){
+    if(["platform.extensions.trust.set","platform.extensions.rescue","platform.plugins.install","platform.marketplace.install","platform.plugins.enable","platform.plugins.uninstall"].includes(operationId)){
       const foreground=()=>active&&!document.hidden&&document.hasFocus()&&client===headers["X-Reeflat-View-Client"]&&headers.Authorization==="Bearer "+sessionStorage.getItem(sessionKey);
       if(!foreground())throw Error("forbidden");
       if(extensionGrant?.client!==client||performance.now()>=extensionGrant.until){

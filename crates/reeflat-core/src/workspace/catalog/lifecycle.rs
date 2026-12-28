@@ -1,7 +1,10 @@
 use super::*;
+mod market;
+pub(super) use market::Market;
 mod safety;
 mod selection;
-enum Source {
+pub(super) enum Source {
+    Market(Value),
     Bundled,
     Legacy,
     Local,
@@ -48,6 +51,9 @@ impl Package {
         let mut value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":self.manifest,"digest":self.digest,"source":source,"installed":installed,"enabled":enabled});
         if matches!(origin, Source::Local) {
             value["origin"] = json!("local");
+        } else if let Source::Market(proof) = origin {
+            value["origin"] = json!("marketplace");
+            value["proof"] = proof;
         }
         require(canonical(&value)?.len() <= 131072, PACKAGE)?;
         Ok(value)
@@ -91,6 +97,7 @@ pub(super) fn management_write(op: &str) -> bool {
     matches!(
         op,
         "platform.plugins.install"
+            | "platform.marketplace.install"
             | "platform.plugins.enable"
             | "platform.plugins.uninstall"
             | "platform.extensions.rescue"
@@ -273,11 +280,12 @@ impl Host {
         installed: bool,
         enabled: bool,
         previous: Option<&Value>,
+        proof: Option<&Value>,
     ) -> Result<()> {
         let s = self.platform_files()?;
         let key = p.key();
-        let selection = format!("extensions/{key}/selection.json");
-        let old = s.extension_file(&selection, None)?;
+        let path = format!("extensions/{key}/selection.json");
+        let old = s.extension_file(&path, None)?;
         let revision = old.as_ref().map_or(0, |s| s.1);
         if let Some((_, _, body)) = &old {
             selection::current(body, key, previous.ok_or(CONFLICT)?)?;
@@ -294,10 +302,13 @@ impl Host {
             require(content == part, CHANGED)?;
             chunks.push(json!({"fileId":file,"hash":digest(part),"size":part.len()}));
         }
-        let body = encode(
-            &json!({"format":2,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks}),
-        )?;
-        s.extension_file(&selection, Some((&body, revision)))?;
+        let mut selection = json!({"format":2,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks});
+        if let Some(proof) = proof {
+            selection["origin"] = json!("marketplace");
+            selection["proof"] = proof.clone();
+        }
+        let body = encode(&selection)?;
+        s.extension_file(&path, Some((&body, revision)))?;
         Ok(())
     }
     fn upgrade(r: &Value, p: &Package) -> Result<()> {
@@ -345,7 +356,29 @@ impl Host {
         enabled: bool,
     ) -> Result<Value> {
         let source = origin.name();
-        if source == "user" {
+        if let Source::Market(proof) = &origin {
+            selection::identity(old, proof)?;
+            require(
+                proof["key"] == p.key()
+                    && proof["version"] == p.manifest["version"]
+                    && proof["sha256"] == p.digest,
+                PACKAGE,
+            )?;
+            if installed
+                && old.is_none_or(|r| r["proof"] != *proof || enabled && r["enabled"] != true)
+            {
+                self.admit_release(p.key(), proof)?;
+            }
+            if let Some(previous) = old
+                && previous["digest"] != p.digest
+            {
+                require(
+                    backup::release(string(&p.manifest, "version"))?
+                        > backup::release(string(&previous["descriptor"], "version"))?,
+                    CONFLICT,
+                )?;
+            }
+        } else if source == "user" {
             selection::local(old)?;
         }
         require(
@@ -399,8 +432,14 @@ impl Host {
         }
         Ok(value)
     }
-    pub(super) fn stage(&self, p: &Package, old: Option<&Value>, enabled: bool) -> Result<Value> {
-        let record = self.candidate(p, Source::Local, old, true, enabled)?;
+    pub(super) fn stage(
+        &self,
+        p: &Package,
+        old: Option<&Value>,
+        enabled: bool,
+        origin: Source,
+    ) -> Result<Value> {
+        let record = self.candidate(p, origin, old, true, enabled)?;
         self.cache(p)?;
         self.save("extension-intent",self.setting("extension-intent")?.as_ref(),&json!({"key":p.key(),"digest":p.digest,"revision":record["revision"],"enabled":enabled}))?;
         Ok(record)
@@ -430,10 +469,18 @@ impl Host {
             shape(
                 record,
                 "format installationId revision descriptor digest source installed enabled",
-                "origin",
+                "origin proof",
             ) && record["format"] == 1
-                && (record.get("origin").is_none()
-                    || record["source"] == "user" && record["origin"] == "local")
+                && (if record["origin"] == "marketplace" {
+                    record["source"] == "user"
+                        && record["proof"]["key"] == key
+                        && record["proof"]["sha256"] == record["digest"]
+                        && record["proof"]["version"] == record["descriptor"]["version"]
+                } else {
+                    record.get("proof").is_none()
+                        && (record.get("origin").is_none()
+                            || record["source"] == "user" && record["origin"] == "local")
+                })
                 && is_id(string(record, "installationId"))
                 && record["descriptor"]["key"] == key
                 && valid_digest(string(record, "digest"))
@@ -448,6 +495,7 @@ impl Host {
         Ok(())
     }
     pub(super) fn load(self: &Arc<Self>) -> Result<()> {
+        let _ = self.load_market();
         let mut after = String::new();
         loop {
             let rows = {
@@ -552,7 +600,9 @@ impl Host {
             BAD,
         )?;
         let previous = self.previous(key);
-        let v = selection::read(&bytes, key, previous.as_ref())?;
+        let v = selection::read(&bytes, key, previous.as_ref(), |proof| {
+            self.admit_release(key, proof)
+        })?;
         let hash = selection::hash(&v);
         if v["installed"] == false
             && previous.as_ref().is_some_and(|r| {
@@ -600,6 +650,7 @@ impl Host {
             r["installed"] == v["installed"]
                 && r["enabled"] == v["enabled"]
                 && r["digest"] == selection::hash(v)
+                && r["proof"] == v["proof"]
                 && r["origin"] == v["origin"]
         });
         if same {
@@ -608,7 +659,9 @@ impl Host {
         }
         let record = self.candidate(
             package,
-            if v["format"] == 1 {
+            if v["origin"] == "marketplace" {
+                Source::Market(v["proof"].clone())
+            } else if v["format"] == 1 {
                 Source::Legacy
             } else {
                 Source::Local
@@ -687,6 +740,9 @@ impl Host {
                 && (builtin || self.permitted()),
             DENIED,
         )?;
+        if record["origin"] == "marketplace" {
+            self.admit_release(string(&record["descriptor"], "key"), &record["proof"])?;
+        }
         let p = self.package(record)?;
         compatible(&p.manifest)?;
         require(
@@ -1014,7 +1070,15 @@ impl Host {
             .decode(string(v, "packageBase64"))
             .map_err(|_| INVALID)?;
         require(STANDARD.encode(&bytes) == v["packageBase64"], INVALID)?;
-        let p = Package::inspect(&bytes)?;
+        self.apply_package(Package::inspect(&bytes)?, v, inspect, Source::Local)
+    }
+    fn apply_package(
+        self: &Arc<Self>,
+        p: Package,
+        v: &Value,
+        inspect: bool,
+        origin: Source,
+    ) -> Result<Value> {
         let m = &p.manifest;
         let key = p.key();
         let kind = if m["runtime"] == "static" {
@@ -1059,8 +1123,8 @@ impl Host {
             drop(safety);
             self.providers(&p)?;
         }
-        let record = self.stage(&p, old.as_ref(), enable)?;
-        self.publish(&p, true, enable, old.as_ref())?;
+        let record = self.stage(&p, old.as_ref(), enable, origin)?;
+        self.publish(&p, true, enable, old.as_ref(), record.get("proof"))?;
         let record = self.store(old.as_ref(), record).map_err(|_| UNKNOWN)?;
         self.finish_intent().map_err(|_| UNKNOWN)?;
         self.hub.lock().unwrap().issues.remove(key);
@@ -1142,13 +1206,19 @@ impl Host {
             }
             let record = self.candidate(
                 &p,
-                if user { Source::Local } else { Source::Bundled },
+                if previous["origin"] == "marketplace" {
+                    Source::Market(previous["proof"].clone())
+                } else if user {
+                    Source::Local
+                } else {
+                    Source::Bundled
+                },
                 Some(&previous),
                 installed,
                 enabled,
             )?;
             if user {
-                self.publish(&p, installed, enabled, Some(&previous))?
+                self.publish(&p, installed, enabled, Some(&previous), record.get("proof"))?
             }
             self.store(Some(&previous), record)?
         };
