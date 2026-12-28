@@ -328,6 +328,9 @@ fn tick(gate: &UpdateGate, inner: &Mutex<Stores>, writer: &Mutex<()>) -> Result<
 }
 impl Root {
     pub(super) fn start(stores: Stores) -> Result<Self> {
+        let cursor_key =
+            ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+                .map_err(|_| BAD)?;
         let inner = Arc::new(Mutex::new(stores));
         let gate = UpdateGate::default();
         let (stop, receiver) = std::sync::mpsc::channel();
@@ -344,6 +347,7 @@ impl Root {
             }
         })?;
         Ok(Self {
+            cursor_key,
             inner,
             gate,
             stop,

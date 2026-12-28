@@ -113,12 +113,19 @@ pub(super) fn connect(dir: &Path, i: usize, create: bool) -> Result<Connection> 
     Ok(db)
 }
 pub(super) fn connections(dir: &Path, create: bool) -> Result<[Connection; 4]> {
-    Ok([
+    let stores = [
         connect(dir, 0, create)?,
         connect(dir, 1, create)?,
         connect(dir, 2, create)?,
         connect(dir, 3, create)?,
-    ])
+    ];
+    if !create {
+        stores[1].execute_batch("CREATE TEMP TABLE record_heads(collection TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TEMP TRIGGER record_added AFTER INSERT ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=NEW.collection; END;
+            CREATE TEMP TRIGGER record_modified AFTER UPDATE ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=NEW.collection; END;
+            CREATE TEMP TRIGGER record_removed AFTER DELETE ON main.sparse_records BEGIN UPDATE record_heads SET revision=revision+1 WHERE collection=OLD.collection; END;")?;
+    }
+    Ok(stores)
 }
 fn bind(db: &Connection, g: &Generation, role: &str) -> Result<()> {
     db.execute(

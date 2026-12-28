@@ -208,13 +208,16 @@ fn load_row(db: &Connection, group: &str, entity: &str) -> Result<Option<Stored>
     let Some(row) = iter.next()? else {
         return Ok(None);
     };
-    Ok(Some(Stored {
+    stored_row(row).map(Some)
+}
+fn stored_row(row: &rusqlite::Row<'_>) -> Result<Stored> {
+    Ok(Stored {
         revision: row.get(0)?,
         created: row.get(1)?,
         updated: row.get(2)?,
         deleted: row.get(3)?,
         cells: serde_json::from_str(&row.get::<_, String>(4)?)?,
-    }))
+    })
 }
 fn ack(db: &Connection, module: &str, command: &Value, revision: i64) -> Result<Value> {
     let schema = typed::schema(db, module, string(command, "typeKey"))?;
@@ -459,7 +462,6 @@ impl Session<'_> {
         let request = string(v, "requestId");
         let runtime = &s.db[3];
         match op {
-            "data.get" | "data.list" => self.query_records(s, v, op == "data.list"),
             "data.pending" => Ok(json!(ids(
                 runtime,
                 "SELECT request_id FROM plugin_data_write_intents WHERE installation_id=? AND module_key=? ORDER BY created_at,request_id",

@@ -1,5 +1,6 @@
 use super::super::records::{Authority, FRAME, OBJECT_BLOCK, Session};
 use super::replay::uid;
+mod pages;
 use super::*;
 #[test]
 fn record_writers_enter_in_arrival_order() -> Result<()> {

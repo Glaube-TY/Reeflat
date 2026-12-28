@@ -36,11 +36,70 @@ fn matches(row: &Value, filter: &Value) -> bool {
         _ => false,
     }
 }
+struct Snapshot {
+    state: Connection,
+    generation: Generation,
+    revision: i64,
+}
 impl Session<'_> {
-    pub(super) fn query_records(&self, s: &Stores, v: &Value, list: bool) -> Result<Value> {
+    pub(in crate::workspace::records::session) fn read_page(
+        &self,
+        v: &Value,
+        list: bool,
+        exact: bool,
+    ) -> Result<Value> {
+        self.check(false)?;
         let key = string(v, "typeKey");
         validate_key(key)?;
-        let db = &s.db[1];
+        let group = collection(&self.module, key);
+        let (base, generation) = {
+            let stores = self.root.inner.lock().unwrap();
+            (stores.path.clone(), stores.g.clone())
+        };
+        let state = database::read_state(&base, &generation)?;
+        state.execute_batch("BEGIN")?;
+        let revision = {
+            let stores = self.root.inner.lock().unwrap();
+            stores.check()?;
+            require(stores.g == generation, CHANGED)?;
+            database::verify_generation(&state, 1, &generation)?;
+            if list {
+                let writer = &stores.db[1];
+                writer
+                    .prepare_cached("INSERT OR IGNORE INTO record_heads VALUES(?,0)")?
+                    .execute([&group])?;
+                writer
+                    .prepare_cached("SELECT revision FROM record_heads WHERE collection=?")?
+                    .query_row([&group], |row| row.get(0))?
+            } else {
+                0
+            }
+        };
+        let snapshot = Snapshot {
+            state,
+            generation,
+            revision,
+        };
+        let result = self.query_records(&snapshot, v, list, exact);
+        snapshot.state.execute_batch("ROLLBACK")?;
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        require(stores.g == snapshot.generation, CHANGED)?;
+        drop(stores);
+        self.check(false)?;
+        result
+    }
+    fn query_records(
+        &self,
+        snapshot: &Snapshot,
+        v: &Value,
+        list: bool,
+        exact: bool,
+    ) -> Result<Value> {
+        let db = &snapshot.state;
+        let key = string(v, "typeKey");
+        validate_key(key)?;
+
         let group = collection(&self.module, key);
         let plan = typed::schema(db, &self.module, key)?;
         let id_key = plan.as_ref().map_or("entityId", |d| string(d, "idKey"));
@@ -53,8 +112,7 @@ impl Session<'_> {
                 names.insert(d.id.clone(), d.description.title);
             }
         }
-        let row = |entity: &str| -> Result<(Value, Map<String>)> {
-            let r = load_row(db, &group, entity)?.ok_or(MISS)?;
+        let row = |entity: &str, r: Stored| -> Result<(Value, Map<String>)> {
             require(
                 !r.deleted || v["includeDeleted"] == true || v["deleted"] == true,
                 MISS,
@@ -76,7 +134,8 @@ impl Session<'_> {
             Ok((fields, heads))
         };
         if !list {
-            let (record, heads) = row(string(v, "entityId"))?;
+            let entity = string(v, "entityId");
+            let (record, heads) = row(entity, load_row(db, &group, entity)?.ok_or(MISS)?)?;
             return Ok(if v["withHeads"] == true {
                 json!({"record":record,"readHeads":heads})
             } else {
@@ -84,7 +143,7 @@ impl Session<'_> {
             });
         }
         let limit = v["limit"].as_u64().unwrap_or(25) as usize;
-        require(limit <= 128, ARG)?;
+        require((1..=128).contains(&limit), ARG)?;
         let order = v["orderBy"].as_str().unwrap_or("createdAt");
         let allowed = |k: &str| -> Result<()> {
             require(!k.is_empty() && k.len() <= 128 && !k.contains('\0'), ARG)?;
@@ -120,38 +179,37 @@ impl Session<'_> {
                 ARG,
             )?
         }
+
         let generation: i64 =
             db.query_row("SELECT revision FROM sparse_clock", [], |r| r.get(0))?;
         let mut query = v.clone();
         query.as_object_mut().ok_or(ARG)?.remove("cursor");
-        let proof = hash(&query)?;
-        let mut offset = 0;
-        if let Some(cursor) = v["cursor"].as_str() {
-            let token: Value = serde_json::from_slice(&URL_SAFE.decode(cursor).map_err(|_| ARG)?)
-                .map_err(|_| ARG)?;
-            require(
-                token["session"] == self.installation
-                    && token["generation"] == generation
-                    && token["query"] == proof,
-                CONFLICT,
-            )?;
-            offset = token["offset"].as_u64().ok_or(ARG)? as usize;
-        }
-        let mut records = vec![];
-        for entity in ids(
-            db,
-            "SELECT entity_id FROM sparse_records WHERE collection=? AND deleted=?",
-            params![group, v["deleted"] == true],
-        )? {
-            let (item, _) = row(&entity)?;
-            let accept = |filter: &Value| matches(&item, filter);
-            if common.iter().all(accept)
-                && (groups.is_empty() || groups.iter().any(|g| g.iter().all(accept)))
-            {
-                records.push(item)
-            }
-        }
-        records.sort_by(|a, b| {
+        let g = &snapshot.generation;
+        let scope = hash(&(
+            &g.space_id,
+            &g.state_id,
+            &g.generation,
+            &self.installation,
+            &self.module,
+            &group,
+            &names,
+            exact,
+            snapshot.revision,
+            query,
+        ))?;
+        let message = |entity: &str| format!("{scope}/{entity}");
+        let signer = &self.root.cursor_key;
+        let anchor = if let Some(token) = v["cursor"].as_str() {
+            let (entity, tag) = token.split_once('.').ok_or(ARG)?;
+            require(is_id(entity) && tag.len() == 44, ARG)?;
+            let signature = URL_SAFE.decode(tag).map_err(|_| ARG)?;
+            ring::hmac::verify(signer, message(entity).as_bytes(), &signature)
+                .map_err(|_| CONFLICT)?;
+            Some(row(entity, load_row(db, &group, entity)?.ok_or(CONFLICT)?)?.0)
+        } else {
+            None
+        };
+        let compare_rows = |a: &Value, b: &Value| {
             let ordering = compare(&a[order], &b[order])
                 .then_with(|| string(a, id_key).cmp(string(b, id_key)));
             if v["descending"] == true && a[order].is_null() == b[order].is_null() {
@@ -159,27 +217,56 @@ impl Session<'_> {
             } else {
                 ordering
             }
-        });
-        let total = records.len();
-        require(offset <= total, ARG)?;
-        let mut items = records
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect::<Vec<_>>();
+        };
+        let mut total = 0usize;
+        let mut items = Vec::with_capacity(limit + 2);
+        let mut statement=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM sparse_records WHERE collection=? AND deleted=?")?;
+        let mut rows = statement.query(params![group, v["deleted"] == true])?;
+        while let Some(source) = rows.next()? {
+            let (item, _) = row(
+                source.get_ref(5)?.as_str().map_err(|_| BAD)?,
+                stored_row(source)?,
+            )?;
+            let accept = |filter: &Value| matches(&item, filter);
+            if common.iter().all(accept)
+                && (groups.is_empty() || groups.iter().any(|g| g.iter().all(accept)))
+            {
+                total += 1;
+                if anchor
+                    .as_ref()
+                    .is_some_and(|a| !compare_rows(&item, a).is_gt())
+                {
+                    continue;
+                }
+                let at = items.partition_point(|prior| compare_rows(prior, &item).is_lt());
+                if at <= limit {
+                    items.insert(at, item);
+                    items.truncate(limit + 1);
+                }
+            }
+        }
+        let mut more = items.len() > limit;
+        items.truncate(limit);
         loop {
-            let next = offset + items.len();
-            let cursor = if next < total {
-                Some(URL_SAFE.encode(encode(&json!({"session":self.installation,"query":proof,"generation":generation,"offset":next}))?))
+            let cursor = if more {
+                let entity = string(items.last().ok_or(LIMIT)?, id_key);
+                let tag = ring::hmac::sign(signer, message(entity).as_bytes());
+                let next = format!("{entity}.{}", URL_SAFE.encode(tag));
+                require(v["cursor"] != next, CONFLICT)?;
+                Some(next)
             } else {
                 None
             };
-            let page = json!({"items":items,"totalCount":total,"nextCursor":cursor,"queryVector":{"platform":{"epoch":s.g.state_id,"revision":generation}}});
+            let mut page = json!({"items":items,"nextCursor":cursor,"queryVector":{"platform":{"epoch":g.state_id,"revision":generation}}});
+            if exact {
+                page["totalCount"] = json!(total);
+            }
             if encode(&page)?.len() <= 15360 {
                 return Ok(page);
             }
             require(items.len() > 1, LIMIT)?;
             items.pop();
+            more = true;
         }
     }
 }

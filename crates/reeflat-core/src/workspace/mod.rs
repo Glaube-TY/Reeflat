@@ -351,6 +351,7 @@ struct WriteTurns {
     advanced: std::sync::Condvar,
 }
 pub struct Root {
+    cursor_key: ring::hmac::Key,
     writes: WriteTurns,
     listeners: Mutex<Vec<std::sync::Weak<catalog::Host>>>,
     history_consumer: Mutex<()>,

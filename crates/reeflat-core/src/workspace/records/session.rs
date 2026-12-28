@@ -299,9 +299,16 @@ impl Session<'_> {
         require(self.interrupt != Some(_phase), UNKNOWN)?;
         self.check(true)
     }
+    pub fn record_page(&self, input: &[u8]) -> Result<Value> {
+        let (_, query) = arguments("data.list", input)?;
+        self.read_page(&query, true, false)
+    }
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
         let (write, request) = arguments(operation, input)?;
         self.check(write)?;
+        if matches!(operation, "data.get" | "data.list") {
+            return self.read_page(&request, operation == "data.list", true);
+        }
         if operation.starts_with("data.attachment.") {
             return self.asset(&request, write);
         }
