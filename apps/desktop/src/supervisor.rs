@@ -826,7 +826,8 @@ pub fn dispatch(
         return Ok(false);
     }
     let name = wide(&format!(
-        "Local\\{}.startup",
+        "Local\\{}.{}.startup",
+        profile.file_name().ok_or("profile")?.to_string_lossy(),
         reeflat_contract::sha256(directory.canonicalize()?.as_os_str().as_encoded_bytes())?
     ));
     let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
@@ -888,7 +889,10 @@ pub fn dispatch(
             command.spawn()?;
             return Ok(true);
         } else {
-            command.env("REEFLAT_SPACE", directory);
+            command
+                .env_remove("REEFLAT_SPACE")
+                .arg("--workspace")
+                .arg(directory);
         }
         if silent {
             command.arg("--silent");

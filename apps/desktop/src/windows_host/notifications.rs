@@ -57,15 +57,14 @@ pub(super) struct Identity {
     class: GUID,
 }
 impl Identity {
-    pub fn for_executable(path: &Path) -> Option<Self> {
-        let name = path.file_stem()?;
-        if name.eq_ignore_ascii_case("ReeflatDev") {
+    pub fn for_edition(edition: &str) -> Option<Self> {
+        if edition == "development" {
             Some(Self {
                 app: "app.reeflat.desktop.dev",
                 name: "Reeflat Dev",
                 class: GUID::from_u128(0x8b563d99_6f3f_45dc_a9b3_a2f005ce8c2c),
             })
-        } else if name.eq_ignore_ascii_case("Reeflat") {
+        } else if edition == "installed" {
             Some(Self {
                 app: "app.reeflat.desktop",
                 name: "Reeflat",

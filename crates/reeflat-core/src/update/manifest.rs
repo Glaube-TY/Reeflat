@@ -1,7 +1,6 @@
 use semver::Version;
 use serde_json::Value;
 use std::collections::HashSet;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const RELEASES: &str = "https://github.com/Glaube-TY/Reeflat/releases";
 pub const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
@@ -73,124 +72,151 @@ fn hex(value: &Value, length: usize) -> bool {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
+pub const MIRROR: &str = "https://dl.reeflat.cn";
+pub const FALLBACK: &str =
+    "https://github.com/Glaube-TY/Reeflat/releases/latest/download/latest.json";
 
-fn artifact(asset: &Value, url: &str) -> bool {
-    asset["url"] == url
-        && asset["size"]
-            .as_u64()
-            .is_some_and(|size| (1..=MAX_INSTALLER_BYTES as u64).contains(&size))
-        && hex(&asset["sha256"], 64)
-}
-
-pub fn matches(product: &Value, channel: &str) -> bool {
-    product["format"].as_str() == Some("reeflat-release")
-        && product["schema"].as_u64() == Some(1)
-        && product["channel"].as_str() == Some(channel)
-}
-
-pub fn feature_gate(raw: &Value) -> Option<()> {
-    let product = raw.get("reeflat")?.as_object()?;
-    let windows = raw.get("platforms")?.get("windows-x86_64")?.as_object()?;
-    if raw.get("requiredFeatures").is_some() {
+pub fn feeds(channel: &str) -> Option<Vec<String>> {
+    if !matches!(channel, "preview" | "stable") {
         return None;
     }
-    let mut keyed = false;
-    if let Some(v) = product.get("requiredFeatures") {
-        let list = v.as_array()?;
-        if list.len() > 32 {
-            return None;
-        }
-        for f in list {
-            if keyed || f.as_str()? != "windows-key-id@1" {
+    let mut feeds = vec![format!("{MIRROR}/updates/{channel}/latest.json")];
+    if channel == "stable" {
+        feeds.push(FALLBACK.into())
+    }
+    Some(feeds)
+}
+
+pub fn redirect(url: &str) -> bool {
+    url.starts_with("https://release-assets.githubusercontent.com/")
+        && url::Url::parse(url).is_ok_and(|u| {
+            u.host_str() == Some("release-assets.githubusercontent.com")
+                && u.fragment().is_none()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.port().is_none()
+        })
+}
+
+fn exact(v: &Value, fields: &str) -> Option<()> {
+    let m = v.as_object()?;
+    (m.len() == fields.split_whitespace().count()
+        && fields.split_whitespace().all(|k| m.contains_key(k)))
+    .then_some(())
+}
+
+fn positive(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .filter(|n| (1..=reeflat_contract::wire::SAFE as u64).contains(n))
+}
+
+fn verify(doc: &Value, key: &str, domain: &str) -> Option<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let public = VerifyingKey::try_from(STANDARD.decode(key).ok()?.as_slice()).ok()?;
+    let mut body = doc.clone();
+    let encoded = body.as_object_mut()?.remove("signature")?;
+    let signature = Signature::from_slice(&STANDARD.decode(encoded.as_str()?).ok()?).ok()?;
+    let mut message = format!("reeflat-release-{domain}\n").into_bytes();
+    serde_json::to_writer(&mut message, &body).ok()?;
+    public.verify_strict(&message, &signature).ok()
+}
+
+pub(super) fn authenticate(bytes: &[u8], root: &str, channel: &str, now: u64) -> Option<Value> {
+    if bytes.len() > 65536 {
+        return None;
+    }
+    unique_keys(bytes)?;
+    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    if serde_json::to_vec(&doc).ok()? != bytes {
+        return None;
+    }
+    exact(
+        &doc,
+        "series version sequence channel commit sourceDirty publishedAt expiresAt notes keyId delegation requiredFeatures assets signature",
+    )?;
+    if doc["series"] != "reeflat"
+        || doc["channel"] != channel
+        || !doc["requiredFeatures"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let delegation = &doc["delegation"];
+    exact(
+        delegation,
+        "generation keyId publicKey revoked validFrom validUntil signature",
+    )?;
+    verify(delegation, root, "root")?;
+    positive(&delegation["generation"])?;
+    let id = delegation["keyId"].as_str()?;
+    let public = delegation["publicKey"].as_str()?;
+    if !(1..=96).contains(&id.len())
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || public == root
+        || doc["keyId"] != id
+        || delegation["revoked"] != false
+    {
+        return None;
+    }
+    verify(&doc, public, "manifest")?;
+    let start = positive(&doc["publishedAt"])?;
+    let end = positive(&doc["expiresAt"])?;
+    if start < positive(&delegation["validFrom"])?
+        || start > now
+        || now >= end
+        || end > positive(&delegation["validUntil"])?
+    {
+        return None;
+    }
+    positive(&doc["sequence"])?;
+    let version = doc["version"].as_str()?;
+    if release_channel(&Version::parse(version).ok()?)? != channel
+        || !hex(&doc["commit"], 40)
+        || doc["sourceDirty"] != false
+        || doc["notes"].as_str()?.len() > 16384
+    {
+        return None;
+    }
+    let assets = &doc["assets"];
+    let items = assets.as_object()?;
+    if items.is_empty() {
+        return None;
+    }
+    for (kind, item) in items {
+        let suffix = match kind.as_str() {
+            "windowsSetup" => "x64-setup.exe",
+            "windowsPortable" => "x64-portable.zip",
+            "android" => "arm64-v8a.apk",
+            "docker" => {
+                exact(item, "sha256")?;
+                if !hex(&item["sha256"], 64) {
+                    return None;
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        if kind == "android" {
+            exact(
+                item,
+                "filename sha256 size packageId versionCode abi minSdk",
+            )?;
+            if item["packageId"] != "app.reeflat.mobile"
+                || item["abi"] != "arm64-v8a"
+                || item["minSdk"] != 26
+                || positive(&item["versionCode"])? > 2100000000
+            {
                 return None;
             }
-            keyed = true;
+        } else {
+            exact(item, "filename sha256 size")?
+        }
+        if item["filename"] != format!("Reeflat_{version}_{suffix}")
+            || !hex(&item["sha256"], 64)
+            || positive(&item["size"])? > MAX_INSTALLER_BYTES as u64
+        {
+            return None;
         }
     }
-    if windows.keys().any(|k| {
-        matches!(
-            k.to_ascii_lowercase().as_str(),
-            "publickey"
-                | "algorithm"
-                | "purpose"
-                | "generation"
-                | "signatures"
-                | "signature"
-                | "keyid"
-        ) && k != "signature"
-            && k != "keyId"
-    }) {
-        return None;
-    }
-    if windows.contains_key("keyId") != keyed {
-        return None;
-    }
-    if keyed && !super::trust::valid_id(windows["keyId"].as_str()?) {
-        return None;
-    }
-    Some(())
-}
-
-pub fn parse(raw: &[u8], channel: &str) -> Option<Value> {
-    if raw.len() > 65536 {
-        return None;
-    }
-    unique_keys(raw)?;
-    let metadata: Value = serde_json::from_slice(raw).ok()?;
-    feature_gate(&metadata)?;
-    let version = metadata["version"].as_str()?;
-    let product = &metadata["reeflat"];
-    let windows = &metadata["platforms"]["windows-x86_64"];
-    let android = &product["android"];
-    let prefix = format!("{RELEASES}/download/v{version}/Reeflat_{version}_");
-    let setup = format!("{prefix}x64-setup.exe");
-    let code = android["versionCode"].as_u64()?;
-    if let Some(notes) = metadata.get("notes")
-        && notes.as_str()?.len() > 16000
-    {
-        return None;
-    }
-    if let Some(date) = metadata.get("pub_date") {
-        OffsetDateTime::parse(date.as_str()?, &Rfc3339).ok()?;
-    }
-    if release_channel(&Version::parse(version).ok()?) != Some(channel)
-        || !matches(product, channel)
-        || !hex(&product["commit"], 40)
-        || product
-            .get("sourceDirty")
-            .is_some_and(|flag| !flag.is_boolean())
-        || product
-            .get("androidVersionCode")
-            .is_some_and(|value| value.as_u64() != Some(code))
-        || windows["url"] != setup
-        || windows["signature"].as_str()?.trim().is_empty()
-        || !artifact(&product["windowsSetup"], &setup)
-        || !artifact(
-            &product["windowsPortable"],
-            &format!("{prefix}x64-portable.zip"),
-        )
-        || !artifact(android, &format!("{prefix}arm64-v8a.apk"))
-        || android["packageId"] != "app.reeflat.mobile"
-        || android["abi"] != "arm64-v8a"
-        || !(1..=2_100_000_000).contains(&code)
-        || !(24..=2_147_483_647).contains(&android["minSdk"].as_u64()?)
-    {
-        return None;
-    }
-    Some(metadata)
-}
-
-pub fn installer_metadata(metadata: &Value) -> Option<(usize, &str)> {
-    let version = metadata["version"].as_str()?;
-    let channel = release_channel(&Version::parse(version).ok()?)?;
-    let product = &metadata["reeflat"];
-    let windows = &product["windowsSetup"];
-    let url = format!("{RELEASES}/download/v{version}/Reeflat_{version}_x64-setup.exe");
-    if !matches(product, channel) || !artifact(windows, &url) {
-        return None;
-    }
-    Some((
-        windows["size"].as_u64()? as usize,
-        windows["sha256"].as_str()?,
-    ))
+    Some(doc)
 }

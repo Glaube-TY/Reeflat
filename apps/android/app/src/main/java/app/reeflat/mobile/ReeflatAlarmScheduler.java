@@ -28,7 +28,7 @@ final class ReeflatAlarmScheduler {
     private static final String PLAN = "scheduled-alarms.json";
     private static final String POLICY = "alarm-policy.json";
     private static final String DELIVERIES = "delivered-alarms.json";
-    private static final String ACTION = "app.reeflat.ALARM_DUE";
+    private static final String ACTION = BuildConfig.APPLICATION_ID + ".ALARM_DUE";
     private static final long HOUR = 3_600_000L;
     private static final long MAX_DELAY = 6 * HOUR;
     private static final long RECEIPT_AGE = 48 * HOUR;

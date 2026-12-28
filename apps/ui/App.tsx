@@ -134,6 +134,7 @@ function StartupScreen() {
       if(!active)return;
       const result=await beat("interactive");
       if(result.starting||result.activating)setTimeout(()=>void pulse().catch(()=>{}),2500);
+      else if(seed().android)await host.call("application.update",JSON.stringify({action:"reportBoot"}));
     }
     await pulse();
   }

@@ -11,7 +11,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class AndroidSecrets {
-    private static final String ALIAS = "app.reeflat.mobile.secrets.v1";
+    private static final String ALIAS = BuildConfig.APPLICATION_ID + ".secrets.v1";
     private final SecretKey key;
     final boolean initialize;
 

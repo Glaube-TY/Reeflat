@@ -169,6 +169,10 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_open(
             Some(Arc::new(bridge)),
         )
         .ok()?;
+        let _ = reeflat_core::update::record_installation(
+            directory.parent()?,
+            reeflat_core::update::ANDROID_VERSION_CODE,
+        );
         host.start_replication().ok()?;
         *active = Some(Mobile {
             root,
@@ -280,12 +284,10 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                 .ok()?;
                 Some(result.to_string())
             }
+            "configured" => Some(reeflat_core::update::RELEASE_ROOT_KEY.is_some().to_string()),
             "validate-stable" | "validate-preview" => {
-                reeflat_core::update::manifest::parse(
-                    payload.as_bytes(),
-                    operation.strip_prefix("validate-")?,
-                )?;
-                Some(String::new())
+                let candidate=reeflat_core::update::Update::release(payload.as_bytes(),operation.strip_prefix("validate-")?, Path::new(&mobile.path).parent()?,true).ok()?;
+                Some(candidate.offer().to_string())
             }
             "prepare" => {
                 if root.gate.drain(&Context::default()).is_err() {
@@ -302,8 +304,8 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                 Some(String::new())
             }
             "confirm" => {
-                root.release_pre_update(true, false).ok()?;
-                Some("verified".into())
+                let (outcome,protection)=mobile.host.confirm_update()?;
+                Some(serde_json::json!({"outcome":outcome,"protection":protection}).to_string())
             }
             _ => None,
         }

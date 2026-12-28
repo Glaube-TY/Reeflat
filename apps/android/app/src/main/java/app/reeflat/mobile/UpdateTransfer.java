@@ -34,7 +34,7 @@ final class UpdateTransfer {
         private static final long serialVersionUID = 1L;
     }
 
-    private static final class SourceUnavailable extends IOException {
+    static final class SourceUnavailable extends IOException {
         private static final long serialVersionUID = 1L;
     }
 
@@ -120,7 +120,7 @@ final class UpdateTransfer {
 
     private byte[] receive(File partial, ReleaseUpdate.Offer offer, String source, Route route,
                            Observer observer, long started) throws Exception {
-        String address = ReleaseUpdate.assetURL(source, offer.version());
+        String address = ReleaseUpdate.assetURL(source, offer.version(), offer.sha256());
         String proxy;
         try {
             proxy = route.resolve(address, source.equals(offer.source()) && offer.preferProxy());
@@ -157,7 +157,7 @@ final class UpdateTransfer {
             }
             output.getFD().sync();
         }
-        if (count != offer.size()) throw new IOException();
+        if (count != offer.size()) throw new EOFException();
         return digest.digest();
     }
 

@@ -86,7 +86,8 @@ public class HostTest {
  @Test public void updateArtifactBoundsAndOrigin(){
   String version="1.2.3-rc.1";
   String hash="a".repeat(64);
-  String url=ReleaseUpdate.assetURL("github",version);
+  String url=ReleaseUpdate.assetURL("github",version,hash);
+  assertEquals("https://dl.reeflat.cn/releases/"+version+"/"+hash+"/Reeflat_"+version+"_arm64-v8a.apk",ReleaseUpdate.assetURL("r2",version,hash));
   assertEquals("preview",ReleaseUpdate.channel(version));
   assertTrue(ReleaseUpdate.compareVersions("1.2.3",version)>0);
   assertTrue(ReleaseUpdate.validAsset(version,url,268435456L,hash));
@@ -94,9 +95,9 @@ public class HostTest {
   assertFalse(ReleaseUpdate.validAsset(version,url+"?x",1,hash));
   assertFalse(ReleaseUpdate.validRedirect(java.net.URI.create("https://example.org/apk")));
  }
- @Test public void debugCannotInstall() {
-  assertTrue(BuildConfig.DEBUG);
-  assertFalse(UpdatePolicy.installable());
+ @Test public void onlyReleaseCanInstall() {
+  assertEquals(BuildConfig.DEBUG ? "app.reeflat.mobile.dev" : "app.reeflat.mobile",BuildConfig.APPLICATION_ID);
+  assertEquals(!BuildConfig.DEBUG,UpdatePolicy.installable());
  }
  @Test public void independentChannelBackoff() {
   UpdatePolicy policy=new UpdatePolicy();

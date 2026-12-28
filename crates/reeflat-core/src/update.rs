@@ -1,9 +1,8 @@
 use crate::{StagingPath, storage};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use minisign_verify::{PublicKey, Signature};
 use reeflat_contract::{APP_VERSION, Fault, sha256};
 use semver::Version;
 use serde_json::{Value, json};
+pub use trust::RELEASE_ROOT_KEY;
 pub mod diagnostics;
 pub mod handoff;
 pub mod manifest;
@@ -15,19 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Manifest {
-    version: String,
-    size: u64,
-    sha256: String,
-}
-
 pub struct Update {
-    manifest: Manifest,
-    filename: String,
-    signer: PublicKey,
-    signature: Signature,
+    doc: Value,
+    asset: &'static str,
+    phase: &'static str,
 }
-
 pub struct VerifiedSetup {
     version: String,
     path: PathBuf,
@@ -64,86 +55,126 @@ impl VerifiedSetup {
     }
 }
 
+pub const ANDROID_VERSION_CODE: u64 = 1;
+
+pub fn record_installation(directory: &Path, code: u64) -> Result<(), Fault> {
+    trust::advance(directory, APP_VERSION, code, None)
+}
+
+pub fn verify_archive(bytes: &[u8], channel: &str, key: &str) -> Result<Value, Fault> {
+    manifest::authenticate(bytes, key, channel, reeflat_contract::now_ms()).ok_or(Fault::Integrity)
+}
+
 impl Update {
-    pub fn release(bytes: &[u8], channel: &str) -> Result<Self, Fault> {
-        let metadata = manifest::parse(bytes, channel).ok_or(Fault::Invalid)?;
-        let decode = |v: &str| {
-            String::from_utf8(STANDARD.decode(v).map_err(|_| Fault::Integrity)?)
-                .map_err(|_| Fault::Integrity)
-        };
-        let key = decode(trust::compiled_key(&metadata).ok_or(Fault::Integrity)?)?;
-        let signature = decode(
-            metadata["platforms"]["windows-x86_64"]["signature"]
-                .as_str()
-                .ok_or(Fault::Invalid)?,
-        )?;
-        let signer = PublicKey::decode(&key).map_err(|_| Fault::Integrity)?;
-        let signature = Signature::decode(&signature).map_err(|_| Fault::Integrity)?;
-        Self::verified(&metadata, signer, signature)
+    pub fn release(
+        bytes: &[u8],
+        channel: &str,
+        profile: &Path,
+        android: bool,
+    ) -> Result<Self, Fault> {
+        let key = RELEASE_ROOT_KEY.ok_or(Fault::Invalid)?;
+        Self::checked(bytes, channel, profile, android, key)
     }
-    fn verified(metadata: &Value, signer: PublicKey, signature: Signature) -> Result<Self, Fault> {
-        let (size, hash) = manifest::installer_metadata(metadata).ok_or(Fault::Invalid)?;
-        let version = metadata["version"].as_str().ok_or(Fault::Invalid)?;
-        if Version::parse(version).map_err(|_| Fault::Invalid)?
-            <= Version::parse(APP_VERSION).map_err(|_| Fault::Invalid)?
-        {
+    #[cfg(feature = "release-rehearsal")]
+    pub fn rehearsal(
+        bytes: &[u8],
+        channel: &str,
+        profile: &Path,
+        android: bool,
+        key: &str,
+    ) -> Result<Self, Fault> {
+        Self::checked(bytes, channel, profile, android, key)
+    }
+    fn checked(
+        bytes: &[u8],
+        channel: &str,
+        profile: &Path,
+        android: bool,
+        key: &str,
+    ) -> Result<Self, Fault> {
+        let doc = verify_archive(bytes, channel, key)?;
+        let asset = if android { "android" } else { "windowsSetup" };
+        if doc["assets"][asset].is_null() {
             return Err(Fault::Invalid);
         }
-        signer
-            .verify_stream(&signature)
-            .map_err(|_| Fault::Integrity)?;
-        Ok(Self {
-            manifest: Manifest {
-                version: version.into(),
-                size: size as u64,
-                sha256: hash.into(),
+        let candidate = Version::parse(doc["version"].as_str().ok_or(Fault::Invalid)?)
+            .map_err(|_| Fault::Invalid)?;
+        let installed = Version::parse(APP_VERSION).map_err(|_| Fault::Invalid)?;
+        let phase = match candidate.cmp(&installed) {
+            std::cmp::Ordering::Less if channel == "stable" && !installed.pre.is_empty() => "ahead",
+            std::cmp::Ordering::Less => return Err(Fault::Integrity),
+            std::cmp::Ordering::Equal => "current",
+            std::cmp::Ordering::Greater => "available",
+        };
+        if android
+            && phase != "ahead"
+            && doc["assets"][asset]["versionCode"]
+                .as_u64()
+                .ok_or(Fault::Invalid)?
+                .cmp(&ANDROID_VERSION_CODE)
+                != candidate.cmp(&installed)
+        {
+            return Err(Fault::Integrity);
+        }
+        let result = Self { doc, asset, phase };
+        result.refresh(profile)?;
+        Ok(result)
+    }
+    pub fn refresh(&self, profile: &Path) -> Result<(), Fault> {
+        if self.doc["expiresAt"]
+            .as_u64()
+            .is_none_or(|end| end <= reeflat_contract::now_ms())
+        {
+            return Err(Fault::Integrity);
+        }
+        trust::advance(
+            profile,
+            APP_VERSION,
+            if self.asset == "android" {
+                ANDROID_VERSION_CODE
+            } else {
+                0
             },
-            filename: format!("Reeflat_{version}_x64-setup.exe"),
-            signer,
-            signature,
-        })
+            Some(&self.doc),
+        )
     }
-    pub fn parse(
-        bytes: &[u8],
-        manifest_signature: &str,
-        channel: &str,
-        public_key: &str,
-    ) -> Result<Self, Fault> {
-        let metadata = manifest::parse(bytes, channel).ok_or(Fault::Invalid)?;
-        let signer = PublicKey::from_base64(public_key).map_err(|_| Fault::Integrity)?;
-        let detached = Signature::decode(manifest_signature).map_err(|_| Fault::Integrity)?;
-        signer
-            .verify(bytes, &detached, false)
-            .map_err(|_| Fault::Integrity)?;
-        let encoded = metadata["platforms"]["windows-x86_64"]["signature"]
-            .as_str()
-            .ok_or(Fault::Invalid)?;
-        let bytes = STANDARD.decode(encoded).map_err(|_| Fault::Integrity)?;
-        let signature = Signature::decode(std::str::from_utf8(&bytes).map_err(|_| Fault::Invalid)?)
-            .map_err(|_| Fault::Integrity)?;
-        Self::verified(&metadata, signer, signature)
+    pub fn offer(&self) -> Value {
+        let mut offer = self.doc["assets"][self.asset].clone();
+        for field in ["notes", "channel", "version", "publishedAt"] {
+            offer[field] = self.doc[field].clone()
+        }
+        offer["phase"] = json!(self.phase);
+        offer
     }
-
     pub fn version(&self) -> &str {
-        &self.manifest.version
+        self.doc["version"].as_str().unwrap()
     }
     pub fn filename(&self) -> &str {
-        &self.filename
+        self.doc["assets"][self.asset]["filename"].as_str().unwrap()
     }
-
+    pub fn mirror(&self) -> String {
+        format!(
+            "{}/releases/{}/{}/{}",
+            manifest::MIRROR,
+            self.version(),
+            self.doc["assets"][self.asset]["sha256"].as_str().unwrap(),
+            self.filename()
+        )
+    }
     pub fn stage(
         &self,
         directory: &Path,
         mut source: impl Read,
         cancelled: impl Fn() -> bool,
     ) -> Result<VerifiedSetup, Fault> {
+        if self.phase != "available" || self.asset != "windowsSetup" {
+            return Err(Fault::Invalid);
+        }
+        let size = self.doc["assets"][self.asset]["size"].as_u64().unwrap();
+        let digest = self.doc["assets"][self.asset]["sha256"].as_str().unwrap();
         let directory = directory.canonicalize().map_err(storage)?;
-        let path = directory.join(&self.filename);
+        let path = directory.join(self.filename());
         let (staging, mut writer) = StagingPath::create(&directory)?;
-        let mut verifier = self
-            .signer
-            .verify_stream(&self.signature)
-            .map_err(|_| Fault::Integrity)?;
         let mut block = [0; 65536];
         let mut total = 0;
         loop {
@@ -155,29 +186,35 @@ impl Update {
                 break;
             }
             total += count as u64;
-            if total > self.manifest.size {
+            if total > size {
                 return Err(Fault::Integrity);
             }
-            verifier.update(&block[..count]);
             writer.write_all(&block[..count]).map_err(storage)?;
         }
-        if total != self.manifest.size {
+        if total != size {
             return Err(Fault::Integrity);
         }
-        verifier.finalize().map_err(|_| Fault::Integrity)?;
         writer.sync_all().map_err(storage)?;
         drop(writer);
-        if sha256(File::open(&staging.0).map_err(storage)?)? != self.manifest.sha256 {
+        if sha256(File::open(&staging.0).map_err(storage)?)? != digest {
             return Err(Fault::Integrity);
         }
         if cancelled() {
             return Err(Fault::Busy);
         }
-        fs::hard_link(&staging.0, &path).map_err(storage)?;
+        if let Err(error) = fs::hard_link(&staging.0, &path)
+            && (error.kind() != std::io::ErrorKind::AlreadyExists
+                || !path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+                || sha256(File::open(&path).map_err(storage)?)? != digest)
+        {
+            return Err(Fault::Integrity);
+        }
         Ok(VerifiedSetup {
-            version: self.manifest.version.clone(),
+            version: self.version().to_owned(),
             path,
-            digest: self.manifest.sha256.clone(),
+            digest: digest.to_owned(),
             size: total,
         })
     }

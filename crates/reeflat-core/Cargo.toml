@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+release-rehearsal = []
+
 [dependencies]
 reeflat-runner = { path = "../reeflat-runner" }
 ed25519-dalek = { version = "3", default-features = false }
@@ -23,7 +26,6 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["std"
 roxmltree = "0.21"
 base64 = "0.22"
 time = { version = "0.3", features = ["parsing"] }
-minisign-verify = "0.3"
 semver = "1"
 reeflat-contract.workspace = true
 rusqlite = { version = "0.37", features = ["bundled", "backup", "functions"] }

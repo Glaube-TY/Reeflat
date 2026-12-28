@@ -1,3 +1,4 @@
+import build from "./nsh.json";
 import {View,Text,signal,effect,cleanup,type ViewRef} from "nsh";
 import {postUpdateText} from "./feedback-copy";
 import {controlHeight} from "./AgentControls";
@@ -117,7 +118,7 @@ type Preferences={state:string;frequency:string;channel:string;skippedVersion:st
 type UpdateNotice={outcome:string;targetVersion:string;fromVersion?:string};
 let dismissedUpdateNotice="";
 const noticeIdentity=(notice:UpdateNotice)=>JSON.stringify([notice.fromVersion??"",notice.targetVersion,notice.outcome]);
-type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;offer?:{version:string;notes:string};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:UpdateNotice};
+type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;snapshotProtection?:string;code?:string;diagnostic?:{stage?:string};offer?:{version:string;notes:string;installable:boolean};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:UpdateNotice};
 type Info={version:string;arch:string;system:string;licenses:[string,string][]};
 async function request<T>(channel:string,input:object={}){
  const reply=await native<Reply<T>>(channel,input);
@@ -171,14 +172,18 @@ dialog(scope,"licenses",t("settings.licenses"),680,()=> <>{rows?.length?rows.map
 async function diagnostics(){
 if(scope.seed.browser){
 const summary=await native<{system?:string;runtime?:string}>("application.diagnostics");
-return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersion"),summary.system],[t("settings.browserRuntime"),summary.runtime],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].filter(row=>row[1]).map(row=>row.join(" — ")).join("\n");
+return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.softwareVersion"),build.version],[t("settings.systemVersion"),summary.system],[t("settings.browserRuntime"),summary.runtime],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].filter(row=>row[1]).map(row=>row.join(" — ")).join("\n")+"\n"+(zh()?"更新前备份持久卷，再按镜像摘要重建。":"Back up the volume before replacing the image by digest.");
 }
   const summary=await request<{version:string;edition:string;system:string}>("application.diagnostics");
   const edition=summary.edition==="development"?"Development":summary.edition==="portable"?"Portable":"Installed";
   const report=[[t("settings.diagnosticPlatform"),scope.seed.android?"Android":"Windows"],[t("settings.softwareVersion"),summary.version],[t("settings.hostEdition"),t("settings.edition"+edition)],[t("settings.systemVersion"),summary.system],[t("workbench.language"),scope.appearance.preference()+" / "+scope.locale()]].map(row=>row.join(" — ")).join("\n");
   const journal=await request<{text:string}>("update.logs").then(value=>value.text).catch(()=>t("settings.diagnosticsUnavailable"));
-  return journal?report+"\n\n"+t("settings.updateLog")+"\n"+journal:report;
+  const advice=zh()?"更新失败时保留数据，重新检查更新。":"Keep your files and check for updates again.";
+  const status=update(),code=status?.code??"",stage=status?.diagnostic?.stage??"";
+  const failure=["update_unavailable","update_download_failed","update_drain_timeout","update_shutdown_failed","update_snapshot_failed","upgrade_required"].includes(code)?(["response","trust"].includes(stage)?stage+" / ":"")+code:"";
+  return [report,protection(),failure,advice,journal?t("settings.updateLog")+"\n"+journal:""].filter(Boolean).join("\n");
  }
+ const protection=()=>update()?.snapshotProtection==="pending"?(zh()?"已验证启动。新快照完成后释放更新前快照。":"Startup verified. Keeping the prior snapshot until a new one is ready."):update()?.snapshotProtection==="protected"?(zh()?"已保留更新前快照。":"Pre-update snapshot retained."):"";
  const heading=(title:string)=><View style={{gap:12,paddingTop:20,borderTopWidth:1,borderColor:theme()["border-soft"]}}><Label bold text={title}/></View>;
  return <View style={{maxWidth:532,width:"100%",alignSelf:"center",gap:12}}>
   <View class="flex-row items-center" style={{gap:12}}><Icon name="reeflat-logo" size={36} builtin/><View style={{gap:4}}>
@@ -195,10 +200,12 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.systemVersi
    <View class="flex-row items-center" style={{gap:8}}>
     <Button variant="primary" height={44} label={t("settings.checkUpdates")} disabled={busy()} press={()=>action("check")}/>
     {!!offer()&&<><Label text={offer()!.version}/><Button disabled={busy()} variant="text" label={t(prefs()?.skippedVersion===offer()?.version?"settings.updateUnskip":"settings.updateSkip")} press={()=>configure({skippedVersion:prefs()?.skippedVersion===offer()?.version?"":offer()!.version})}/></>}
-    {(update()?.edition==="installed"||scope.seed.android)&&!!offer()&&<Button label={downloading()?t("settings.cancelDownload"):ready()?(zh()?"安装":"Install"):(zh()?"下载":"Download")} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
+    {offer()?.installable&&<Button label={downloading()?t("settings.cancelDownload"):ready()?(zh()?"安装":"Install"):(zh()?"下载":"Download")} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
    </View>
    {["unavailable","failed"].includes(update()?.phase??"")&&<Label danger text={zh()?"无法检查更新":"Update unavailable"}/>}
    {update()?.phase==="current"&&<Label text={zh()?"已是最新版本":"Up to date"}/>}
+   {update()?.phase==="ahead"&&<Label text={zh()?"当前版本较新，等待稳定版追平。":"Your version is newer. Waiting for the stable channel to catch up."}/>}
+   {!!protection()&&<Label small text={protection()}/>}
    {!!offer()?.notes&&<Label small text={offer()!.notes}/>}
    {!!update()?.progress&&<><Progress value={update()!.progress!.receivedBytes/Math.max(1,update()!.progress!.totalBytes)}/><Label small text={update()!.progress!.receivedBytes+" / "+update()!.progress!.totalBytes+" B"}/></>}
   </>}

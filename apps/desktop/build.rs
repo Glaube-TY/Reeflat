@@ -15,7 +15,23 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let version = env!("CARGO_PKG_VERSION");
     let numbers = version.split('-').next().unwrap().replace('.', ",");
-    let name = if env::var("PROFILE").unwrap() == "release" {
+    println!("cargo:rustc-check-cfg=cfg(reeflat_release)");
+    let release = env::var("PROFILE").unwrap() == "release";
+    for name in [
+        "REEFLAT_PREVIEW_ISSUER",
+        "REEFLAT_PREVIEW_ROOT",
+        "REEFLAT_MARKET_PREVIEW_PORT",
+        "REEFLAT_MARKET_PREVIEW_ROOT",
+        "REEFLAT_SPACE",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+        assert!(
+            !release || env::var_os(name).is_none(),
+            "development override in release"
+        );
+    }
+    let name = if release {
+        println!("cargo:rustc-cfg=reeflat_release");
         "Reeflat"
     } else {
         "ReeflatDev"

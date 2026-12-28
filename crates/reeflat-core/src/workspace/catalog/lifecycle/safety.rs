@@ -200,6 +200,33 @@ impl Safety {
     }
 }
 impl Host {
+    pub fn confirm_update(&self) -> Option<(&'static str, &'static str)> {
+        let safety = self.safety.lock().ok()?;
+        if safety.record["timedOut"] == true
+            || safety.record["startup"] != false
+            || safety.record["activation"].is_object()
+            || safety.last?.checked_duration_since(safety.stable?)? < Duration::from_secs(8)
+        {
+            return None;
+        }
+        if safety.safe() {
+            return Some((
+                if safety.record["automatic"] == true {
+                    "safe_mode_automatic"
+                } else {
+                    "safe_mode_manual"
+                },
+                "protected",
+            ));
+        }
+        drop(safety);
+        let protection = match self.root.release_pre_update(true, false) {
+            Ok(()) => "released",
+            Err(crate::workspace::CONFLICT) => "pending",
+            Err(_) => "protected",
+        };
+        Some(("verified", protection))
+    }
     pub fn launch_interruption(&self, background: bool, network: bool) -> Result<()> {
         let mut s = self.safety.lock().unwrap();
         s.record["background"] = json!(background);
@@ -249,5 +276,56 @@ fn launch_boundaries() -> Result<()> {
     assert!(safety.record["timedOut"].is_null());
     safety.timeout(start + Duration::from_secs(45))?;
     assert_eq!(safety.record["timedOut"], true);
+    Ok(())
+}
+
+#[test]
+fn startup_confirmation_requires_stable_heartbeat_and_new_snapshot() -> Result<()> {
+    let (parent, _proof, root) = crate::workspace::tests::create()?;
+    let root = Arc::new(root);
+    let settings = parent.path().join("settings");
+    fs::create_dir(&settings)?;
+    let host = Host::new(
+        root.clone(),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let pin = root.ensure_pre_update(reeflat_contract::APP_VERSION)?;
+    assert_eq!(host.confirm_update(), None);
+    {
+        let mut safety = host.safety.lock().unwrap();
+        let start = Instant::now();
+        for delay in [0, 4, 8] {
+            safety.pulse(start + Duration::from_secs(delay))?
+        }
+        safety.record["automatic"] = json!(true);
+    }
+    assert_eq!(
+        host.confirm_update(),
+        Some(("safe_mode_automatic", "protected"))
+    );
+    host.safety.lock().unwrap().record["automatic"] = json!(false);
+    host.safety.lock().unwrap().record["manual"] = json!(true);
+    assert_eq!(
+        host.confirm_update(),
+        Some(("safe_mode_manual", "protected"))
+    );
+    host.safety.lock().unwrap().record["manual"] = json!(false);
+    assert_eq!(host.confirm_update(), Some(("verified", "pending")));
+    assert_eq!(root.snapshots()?.2, pin.id);
+    std::thread::sleep(Duration::from_secs(1));
+    root.inner.lock().unwrap().changed();
+    root.rotate_snapshots()?;
+    assert!(root.snapshots()?.2.is_empty());
+    assert_eq!(host.confirm_update(), Some(("verified", "released")));
+    host.close();
     Ok(())
 }

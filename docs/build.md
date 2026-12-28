@@ -70,13 +70,26 @@ Android 打包 `bundle.nshc` 和权限清单。
 ## Windows
 
 先用[空间命令](storage.md)创建空间。
-将 `REEFLAT_SPACE` 设为空间绝对路径。
+调试时可将 `REEFLAT_SPACE` 设为空间绝对路径。
 先将 `apps/ui/dist/native/assets` 复制到可执行文件旁。
 保留 `assets` 目录名和内部结构。
 执行 `cargo run --locked -p reeflat-desktop`。
 同一空间只能有一个写入进程。
 托盘图标可恢复窗口。关闭主窗会退出。
 宿主不启用 NSH 更新器。
+
+### 安装包和便携包
+
+将 `REEFLAT_NSH` 和 `REEFLAT_NSIS` 分别设为 NSH 与 MakeNSIS 的绝对路径。
+`REEFLAT_WINDOWS_OUTPUT` 指向尚不存在的输出目录。使用 NSIS 3.13。
+运行 `node tools/build-windows.mjs --development` 或 `node tools/build-windows.mjs --release`。
+构建前清除开发空间和预览服务覆盖变量。
+发布前检查应用、安装器、ZIP、`SHA256SUMS.txt` 和 `build-info.json`。
+
+默认不签 Authenticode。首次运行可能触发 SmartScreen。
+可通过 `REEFLAT_AUTHENTICODE` 指定外部签名程序的绝对路径。
+程序以待签文件路径为唯一参数，分别签应用和最终安装器。
+任何一步失败必须返回非零。打包后独立核验签名及时间戳。
 
 ## Web 与无界面服务
 
@@ -87,7 +100,7 @@ Android 打包 `bundle.nshc` 和权限清单。
 
 ## Android
 
-安装 SDK 36、Build Tools 35.0.0 和指定 NDK。
+安装 SDK 36、Build Tools 36.0.0 和指定 NDK。
 设置 `ANDROID_HOME`、`JAVA_HOME` 和 `NSH_AAR`。
 在 Windows 上用 PowerShell 执行。
 
@@ -101,5 +114,19 @@ cargo build --locked --target aarch64-linux-android -p reeflat-android
 gradle --no-daemon -p apps/android :app:assembleDebug
 ```
 
-Gradle 从默认 Cargo 输出目录复制动态库。
-此流程仅构建调试包。
+调试包使用 `app.reeflat.mobile.dev`，正式包使用 `app.reeflat.mobile`。
+Java 命名空间和 JNI 符号不变。两种包只从各自的 Cargo 目录取库。
+构建前生成当前源码的 NSH 原生资源。签名变量用安全环境或用户级 Gradle 属性提供。
+`REEFLAT_ANDROID_STORE_FILE` 为仓库外密钥库绝对路径。
+其余为 `REEFLAT_ANDROID_STORE_PASSWORD`、`REEFLAT_ANDROID_KEY_ALIAS`
+与 `REEFLAT_ANDROID_KEY_PASSWORD`。不要将密码放入命令行或仓库。
+
+```powershell
+cargo build --release --locked --target aarch64-linux-android -p reeflat-android
+gradle --no-daemon -p apps/android :app:assembleRelease
+```
+
+用 aapt2 和 apksigner 核对包名、版本、ABI、不可调试和 v2/v3 签名。
+对拍 APK 中的 JNI 库与 release 原始字节。缺库或缺签名应停止构建。
+永久安装证书必须离线备份。旧同名异签或高版本码安装不能直接覆盖。
+不能为了换包卸载仍有数据的应用。

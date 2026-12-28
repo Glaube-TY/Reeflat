@@ -30,19 +30,54 @@
 也可在退出后用 `--safe-mode` 启动。
 安全模式暂停第三方扩展。可从托盘正常重启。
 
-## Windows 更新契约
+## 应用更新契约
 
-`Update::release` 校验发布清单和受信密钥。
-`stable` 只接受正式版。预览频道使用 `rc.N`。
-单个安装包上限 256 MiB。
-更新诊断只保留允许的字段，保留期为 14 天。
+Windows 安装版按用户安装。开发、安装和便携使用独立配置根。
+只有安装版可从应用启动 Windows 更新。便携用户先独立核验摘要，
+再解压到新目录。不要把个人空间放在程序目录内。
+卸载器保留设置和空间，安装包不会接管陌生非空目录。
+Android 由系统安装器确认授权，拒绝降级、异签、异包和调试候选。
+从预览切回稳定频道时，若稳定版本落后，请等待追平。
 
-宿主通过 `installer::download` 流式写入专用暂存目录。
-取消或失败会清理未完成的文件。
-验签并核对长度与摘要后，才发布安装包文件。
-`installer::install` 要求用户显式确认。
-交接前锁定文件并复核目录、路径、大小和摘要。
-更新交接使用版本绑定的启动记录。
+更新器只取 `https://dl.reeflat.cn/updates/{channel}/latest.json`。
+稳定频道的备用清单为
+`https://github.com/Glaube-TY/Reeflat/releases/latest/download/latest.json`。
+R2 资产路径为 `releases/{version}/{sha256}/{filename}`。
+GitHub 从同一仓库对应版本标签获取同一文件。
+连接和特定可用性错误允许有界换源。校验失败直接停止。
+
+信封使用规范 JSON 与 Ed25519。离线根授权签名者。
+签名消息为 `reeflat-release-root` 或 `reeflat-release-manifest`、
+换行和去掉自身 signature 的规范 UTF-8 对象。时间为 Unix 毫秒。
+Rust 先审查 64 KiB 上限、重复键、必需能力、信任链和有效期。
+同版也校验。按频道持久记录最高序号和摘要，跨频道维护代次与安装下限。
+安装包上限 256 MiB，摘要和长度受整份签名保护。
+根未配置时不接受更新。单独下载的校验和不能代替独立可信的发行公钥。
+
+自动检查不触发安装。用户确认后先排空写入并固定快照。
+工作台持续交互心跳后才确认启动。安全模式保留保护。
+正常启动也要等后续快照成功才能解除保护。
+关于页可复制离线诊断。更新日志仅保留白名单字段，单段 64 KiB，期限 14 天。
+失败时先保留数据，检查网络与剩余空间，再核对签名和版本。
+
+## 离线发行工具
+
+使用 `node tools/release/index.mjs` 加下列命令。
+密钥目录须在仓库外，仅供所有者访问。根私钥不进入构建环境。
+
+- `generate 路径` 创建新 Ed25519 私钥和同名 .pub 公钥。分别生成根与子钥。
+- `delegate 根私钥 子公钥 标识 代次 失效毫秒 输出路径` 签发委托。更换委托必须递增代次。
+- `sign 产物目录 参数文件 委托 子私钥 根公钥` 从干净提交签发 latest.json。
+  参数 JSON 填写 version、versionCode、commit、sourceDirty 为 false、
+  sequence、notes、expiresAt。可选 docker 对象提供 sha256。
+  目录放置标准命名的安装器、便携 ZIP 和 arm64-v8a APK。
+- `verify 产物目录 根公钥` 复算签名和文件摘要。
+  再用 `cargo run --locked -p reeflat-core --bin verify-release -- 产物目录 根公钥 频道` 独立复验。
+- `--plan 库存文件 候选清单 根公钥` 只输出计划。库存包含 bucket、
+  heads、history 和路径到强 ETag 的 objects。每频道历史从新到旧排列。
+  非空 head 记录 sha256 和 etag，空频道用 null。
+  不可变资产只允许新建，最后条件替换频道指针。
+  每频道至少保留两版。清理另行授权并再次核对当前引用和强 ETag。
 
 NSH 0.11.1 的 js-core 功能依赖同版更新配置接口。
 工作区以 `compat/disabled-updater` 提供同名本地接口。

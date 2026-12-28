@@ -26,7 +26,16 @@ use windows::{
     core::w,
 };
 
-const APP_CLASS: windows::core::PCWSTR = w!("ReeflatWorkbench");
+const APP_CLASS: windows::core::PCWSTR = if cfg!(reeflat_release) {
+    w!("ReeflatReleaseWorkbench")
+} else {
+    w!("ReeflatWorkbench")
+};
+const WORKBENCH_ID: &str = if cfg!(reeflat_release) {
+    "app.reeflat.desktop"
+} else {
+    "app.reeflat.desktop.dev"
+};
 const TRAY_EVENT: u32 = WM_APP + 1;
 const DRAG_TITLE: u32 = WM_APP + 36;
 const UPDATE_BACKGROUND: u32 = WM_APP + 37;
@@ -541,7 +550,7 @@ impl Window {
             let view = AppView::new(
                 Some(self.parent),
                 AppOptions {
-                    app_id: "app.reeflat.workbench".into(),
+                    app_id: WORKBENCH_ID.into(),
                     title: "Reeflat".into(),
                     asset_base: Some(AssetBase::Directory(assets)),
                     data_dir: Some(self.directory.clone()),
@@ -925,7 +934,7 @@ fn pick_space(
     let view = Surface(AppView::new(
         Some(parent),
         AppOptions {
-            app_id: "app.reeflat.workbench".into(),
+            app_id: WORKBENCH_ID.into(),
             title: "Reeflat".into(),
             asset_base: Some(AssetBase::Directory(exe.parent().ok_or("directory")?.join(
                 option_env!("REEFLAT_DESKTOP_ASSET_DIRECTORY").unwrap_or("assets"),
@@ -1023,17 +1032,87 @@ fn pick_space(
     }
     Ok(())
 }
+fn verify_assets(root: &std::path::Path, digest: &str) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    fn collect(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        bytes: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        let invalid = std::io::ErrorKind::InvalidData;
+        if dir.symlink_metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(invalid.into());
+        }
+        let mut entries = dir.read_dir()?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let meta = path.symlink_metadata()?;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(invalid.into());
+            }
+            if meta.is_dir() {
+                collect(root, &path, bytes)?;
+                continue;
+            }
+            let key = path
+                .strip_prefix(root)
+                .map_err(|_| invalid)?
+                .to_str()
+                .ok_or(invalid)?
+                .replace('\\', "/");
+            if key == ".reeflat-complete" {
+                continue;
+            }
+            if !meta.is_file() || meta.len() > 64 << 20 || bytes.len() > 128 << 20 {
+                return Err(invalid.into());
+            }
+            serde_json::to_writer(&mut *bytes, &(key, meta.len()))?;
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(std::fs::File::open(path)?, meta.len() + 1),
+                bytes,
+            )?;
+        }
+        Ok(())
+    }
+    let mut bytes = Vec::new();
+    collect(root, root, &mut bytes)?;
+    if reeflat_contract::sha256(bytes.as_slice()).ok().as_deref() != Some(digest)
+        || std::fs::read_to_string(root.join(".reeflat-complete"))? != digest
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
-    let dev = exe
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case("ReeflatDev"));
-    let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("profile")?).join(if dev {
-        "ReeflatDev"
-    } else {
-        "Reeflat"
-    });
-    let notification_identity = notifications::Identity::for_executable(&exe);
+    let dev = !cfg!(reeflat_release);
+    if !dev
+        && std::env::vars_os().any(|(name, _)| {
+            let key = name.to_string_lossy().to_ascii_uppercase();
+            key == "REEFLAT_SPACE"
+                || key.starts_with("REEFLAT_PREVIEW_")
+                || key.starts_with("REEFLAT_MARKET_PREVIEW_")
+        })
+    {
+        return Err("development override in release".into());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-assets")) {
+        let root = std::env::args_os().nth(2).ok_or("assets")?;
+        verify_assets(
+            std::path::Path::new(&root),
+            &std::env::args().nth(3).ok_or("digest")?,
+        )?;
+        return Ok(());
+    }
+    let edition = edition(&exe, dev);
+    let profile =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("profile")?).join(match edition {
+            "development" => "ReeflatDev",
+            "installed" => "Reeflat",
+            _ => "ReeflatPortable",
+        });
+    let notification_identity = notifications::Identity::for_edition(edition);
     let mut arguments = std::env::args_os().skip(1);
     let mut explicit = None;
     let mut choose = false;
@@ -1133,7 +1212,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let identity = HSTRING::from(format!(
         "Reeflat.{}.{}",
-        dev,
+        edition,
         directory.canonicalize()?.display()
     ));
     let root = match opened {
@@ -1174,7 +1253,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .remember(&directory, &generation.space_id)
         .map_err(|e| e.0)?;
     crate::supervisor::report("kernel");
-    let edition = edition(&exe, dev);
+    let _ = reeflat_core::update::record_installation(&profile, 0);
     let updater = Arc::new(crate::updates::Updates::new(
         profile.clone(),
         edition,
@@ -1293,11 +1372,50 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let http = reeflat_sync::listen_local(host.clone());
     let (update_requests, pending) = sync_channel::<(&'static str, HostCall)>(1);
     let controller = updater.clone();
+    updater.enrich(&boot);
+    let startup = Arc::downgrade(&host);
+    let journal = updates.clone();
     let transfer = std::thread::spawn(move || {
-        for (action, call) in pending {
-            answer_update(&controller, action, call);
-            if action == "update.install" {
-                notify(INSTALL_RESULT);
+        use std::time::{Duration, Instant};
+        let mut confirmed = false;
+        let mut next_check = Instant::now();
+        loop {
+            let delay = if confirmed {
+                next_check.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_secs(1)
+            };
+            match pending.recv_timeout(delay) {
+                Ok((action, call)) => {
+                    answer_update(&controller, action, call);
+                    if action == "update.install" {
+                        notify(INSTALL_RESULT)
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if !confirmed
+                && let Some((outcome, protection)) = startup
+                    .upgrade()
+                    .and_then(|service| service.confirm_update())
+            {
+                boot.finish(
+                    &journal,
+                    reeflat_contract::APP_VERSION,
+                    outcome,
+                    reeflat_contract::now_ms(),
+                    edition,
+                );
+                controller.enrich(&boot);
+                controller.protection(protection);
+                confirmed = true;
+            }
+            if confirmed && Instant::now() >= next_check {
+                next_check = Instant::now() + Duration::from_secs(60);
+                if edition == "installed" {
+                    let _ = controller.dispatch("update.auto", &serde_json::json!({}));
+                }
             }
         }
     });
@@ -1344,14 +1462,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if requested {
         notify(OPEN_REMINDER);
     }
-    boot.finish(
-        &updates,
-        reeflat_contract::APP_VERSION,
-        if safe { "safe_mode_manual" } else { "verified" },
-        reeflat_contract::now_ms(),
-        edition,
-    );
-    updater.enrich(&boot);
     crate::supervisor::report("ready");
     if unsafe { SetTimer(Some(parent), 1, 1000, None) } == 0 {
         return Err("retirement timer unavailable".into());
@@ -1573,7 +1683,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else if let Some(mode) = restart {
         std::process::Command::new(exe)
             .arg(mode)
-            .env("REEFLAT_SPACE", directory)
+            .env_remove("REEFLAT_SPACE")
+            .arg("--workspace")
+            .arg(directory)
             .spawn()?;
     }
     Ok(())

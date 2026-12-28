@@ -3,9 +3,11 @@ plugins {
 }
 
 def nshArchive = providers.environmentVariable("NSH_AAR").get()
-def rustLibrary = file("../../../target/aarch64-linux-android/debug/libreeflat_android.so")
+def signingInputs = ["STORE_FILE", "STORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD"].collectEntries { field ->
+    def name = "REEFLAT_ANDROID_" + field
+    [(field): providers.environmentVariable(name).orElse(providers.gradleProperty(name)).orNull]
+}
 def nativeBundle = file("../../ui/dist/native")
-def generated = layout.buildDirectory.dir("generated/workbench")
 
 android {
     namespace = "app.reeflat.mobile"
@@ -27,11 +29,31 @@ android {
         versionName = "0.0.1"
         ndk { abiFilters "arm64-v8a" }
     }
-    sourceSets {
-        main {
-            assets.srcDir generated.map { it.dir("assets") }
-            jniLibs.srcDir generated.map { it.dir("jniLibs") }
+    signingConfigs {
+        release {
+            if (signingInputs.values().every { it }) {
+                storeFile = file(signingInputs.STORE_FILE)
+                storePassword = signingInputs.STORE_PASSWORD
+                keyAlias = signingInputs.KEY_ALIAS
+                keyPassword = signingInputs.KEY_PASSWORD
+            }
+            enableV2Signing = true
+            enableV3Signing = true
         }
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+        }
+        release {
+            debuggable = false
+            signingConfig = signingConfigs.release
+        }
+    }
+    packaging {
+        jniLibs.keepDebugSymbols += ["**/libreeflat_android.so"]
+    }
+    sourceSets {
         test.java.setSrcDirs(["src/unit/java"])
     }
 }
@@ -47,20 +69,38 @@ tasks.register("verifyNshArchive") {
     }
 }
 
-tasks.register("stageWorkbench", Sync) {
-    dependsOn "verifyNshArchive"
-    inputs.file(rustLibrary)
-    inputs.file(new File(nativeBundle, "bundle.nshc"))
-    inputs.file(new File(nativeBundle, "capabilities.json"))
-    into generated
-    from(rustLibrary) { into "jniLibs/arm64-v8a" }
-    from(nativeBundle) {
-        include "bundle.nshc", "capabilities.json", "app.json", "assets/**"
-        into "assets/nsh"
+["debug", "release"].each { variant ->
+    def title = variant.capitalize()
+    def generated = layout.buildDirectory.dir("generated/workbench/" + variant)
+    def rustLibrary = file("../../../target/aarch64-linux-android/${variant}/libreeflat_android.so")
+    android.sourceSets[variant].assets.srcDir(generated.map { it.dir("assets") })
+    android.sourceSets[variant].jniLibs.srcDir(generated.map { it.dir("jniLibs") })
+    def stage = tasks.register("stage${title}Workbench", Sync) {
+        dependsOn "verifyNshArchive"
+        inputs.file(rustLibrary)
+        inputs.file(new File(nativeBundle, "bundle.nshc"))
+        inputs.file(new File(nativeBundle, "capabilities.json"))
+        into generated
+        from(rustLibrary) { into "jniLibs/arm64-v8a" }
+        from(nativeBundle) {
+            include "bundle.nshc", "capabilities.json", "app.json", "assets/**"
+            into "assets/nsh"
+        }
+    }
+    tasks.configureEach { task ->
+        if (task.name == "pre${title}Build") task.dependsOn(stage)
+    }
+    gradle.taskGraph.whenReady { graph ->
+        if (!graph.hasTask(stage.get())) return
+        if (!rustLibrary.isFile() || java.nio.file.Files.isSymbolicLink(rustLibrary.toPath())) {
+            throw new GradleException("Missing ${variant} native library")
+        }
+        if (variant == "release" && (!signingInputs.values().every { it } ||
+            !new File(signingInputs.STORE_FILE).absolute || !file(signingInputs.STORE_FILE).isFile())) {
+            throw new GradleException("Release signing credentials required")
+        }
     }
 }
-
-tasks.named("preBuild").configure { dependsOn "stageWorkbench" }
 
 dependencies {
     implementation files(nshArchive)

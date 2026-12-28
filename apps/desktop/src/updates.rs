@@ -3,7 +3,7 @@ use reeflat_core::{
     update::{Update, VerifiedSetup, diagnostics, manifest},
     workspace::{Root, installation_updates},
 };
-use reeflat_desktop::{installer, issuer};
+use reeflat_desktop::installer;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -53,34 +53,16 @@ fn check(
     channel: &str,
     automatic: bool,
     route: &mut &'static str,
-) -> Outcome<(Value, Option<Update>)> {
-    if !matches!(channel, "stable" | "preview") {
-        return Err("invalid_argument");
-    }
-    let url = format!("https://dl.reeflat.cn/updates/v1/{channel}/latest.json");
-    let mut response =
-        issuer::update_request(&url, automatic, route).map_err(|_| "update_unavailable")?;
-    if response.status() != 200 {
+    source: &mut &'static str,
+    profile: &std::path::Path,
+) -> Outcome<Update> {
+    if reeflat_core::update::RELEASE_ROOT_KEY.is_none() {
         return Err("update_unavailable");
     }
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(65536)
-        .read_to_vec()
+    let feeds = manifest::feeds(channel).ok_or("invalid_argument")?;
+    let bytes = installer::fetch_manifest(&feeds, automatic, route, source)
         .map_err(|_| "update_unavailable")?;
-    let raw = manifest::parse(&bytes, channel).ok_or("update_unavailable")?;
-    if raw["version"] == APP_VERSION {
-        return Ok((Value::Null, None));
-    }
-    let update = Update::release(&bytes, channel).map_err(|_| "update_unavailable")?;
-    let size = manifest::installer_metadata(&raw)
-        .ok_or("update_unavailable")?
-        .0;
-    Ok((
-        json!({"version":update.version(),"size":size,"notes":raw["notes"].as_str().unwrap_or_default(),"pubDate":raw["pub_date"],"source":"r2","channel":channel}),
-        Some(update),
-    ))
+    Update::release(&bytes, channel, profile, false).map_err(|_| "update_unavailable")
 }
 
 #[derive(Default)]
@@ -118,6 +100,9 @@ impl Updates {
         let mut notice = json!({});
         boot.enrich(&mut notice);
         *self.boot.lock().unwrap() = notice;
+    }
+    pub fn protection(&self, status: &str) {
+        self.boot.lock().unwrap()["snapshotProtection"] = json!(status);
     }
     fn automatic_proxy(&self) -> bool {
         reeflat_core::workspace::ApplicationSettings::open(&self.profile)
@@ -173,6 +158,7 @@ impl Updates {
         state["preferences"] = prefs.clone();
         let started = Instant::now();
         let mut route = "direct";
+        let mut source = "none";
         let logs = self.profile.join("logs");
         let event = match action {
             "update.snapshot" | "update.configure" => return Ok(self.publish(state)),
@@ -189,7 +175,13 @@ impl Updates {
                 state["phase"] = json!("checking");
                 state["progress"] = Value::Null;
                 self.publish(state.clone());
-                let result = check(channel, self.automatic_proxy(), &mut route);
+                let result = check(
+                    channel,
+                    self.automatic_proxy(),
+                    &mut route,
+                    &mut source,
+                    &self.profile,
+                );
                 let failed = result.is_err();
                 let index = usize::from(channel == "preview");
                 if !failed || automatic {
@@ -206,20 +198,18 @@ impl Updates {
                     }
                 }
                 let stage = if failed { "response" } else { "ok" };
-                state["diagnostic"] = json!({"purpose":"update","channel":channel,"source":"r2","route":route,"stage":stage,"elapsedMs":started.elapsed().as_millis()});
+                state["diagnostic"] = json!({"purpose":"update","channel":channel,"source":source,"route":route,"stage":stage,"elapsedMs":started.elapsed().as_millis()});
                 match result {
-                    Ok((mut offer, update)) => {
-                        if update.is_some() {
+                    Ok(update) => {
+                        let mut offer = update.offer();
+                        state["phase"] = offer["phase"].clone();
+                        if offer["phase"] == "available" {
                             offer["installable"] = json!(self.edition == "installed");
+                            offer["source"] = json!(source);
+                            state["offer"] = offer;
+                            job.update = Some(update);
                         }
-                        state["phase"] = json!(if update.is_some() {
-                            "available"
-                        } else {
-                            "current"
-                        });
-                        state["offer"] = offer;
                         state["code"] = Value::Null;
-                        job.update = update;
                     }
                     Err(code) => {
                         state["phase"] = json!("unavailable");
@@ -240,6 +230,11 @@ impl Updates {
                     return Err("update_unavailable");
                 }
                 state["code"] = Value::Null;
+                job.update
+                    .as_ref()
+                    .ok_or("update_unavailable")?
+                    .refresh(&self.profile)
+                    .map_err(|_| "update_unavailable")?;
                 if action == "update.download" {
                     if !matches!(
                         state["phase"].as_str(),
@@ -260,6 +255,7 @@ impl Updates {
                         &logs,
                         self.automatic_proxy(),
                         &mut route,
+                        &mut source,
                         |bytes| {
                             let mut snapshot = self.state.lock().unwrap();
                             snapshot["progress"]["receivedBytes"] = json!(bytes);
@@ -319,7 +315,7 @@ impl Updates {
             .as_str()
             .unwrap_or_default()
             .replace('-', "");
-        let record = json!({"ts":stamp,"attemptId":attempt.get(..12),"platform":"windows","edition":self.edition,"event":event,"channel":channel,"source":if event=="check"{"r2"}else{"github"},"route":route,"stage":state["phase"],"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":bucket,"currentVersion":APP_VERSION});
+        let record = json!({"ts":stamp,"attemptId":attempt.get(..12),"platform":"windows","edition":self.edition,"event":event,"channel":channel,"source":source,"route":route,"stage":state["phase"],"code":state["code"].as_str().unwrap_or("ok"),"elapsedBucket":bucket,"currentVersion":APP_VERSION});
         let _ = diagnostics::journal(&logs, stamp, Some(&record));
         Ok(self.publish(state))
     }
@@ -329,6 +325,11 @@ impl Updates {
             if self.root.upgrade().is_some() || super::windows_host::other_workbench() {
                 return Err("update_shutdown_failed");
             }
+            job.update
+                .as_ref()
+                .ok_or("update_unavailable")?
+                .refresh(&self.profile)
+                .map_err(|_| "update_unavailable")?;
             installer::install(
                 job.setup.as_ref().ok_or("update_unavailable")?,
                 &self.profile.join("logs"),
@@ -346,6 +347,17 @@ fn scheduler_and_authorization() {
     let first = updates.dispatch("update.snapshot", &json!({})).unwrap();
     assert_eq!(first["phase"], "idle");
     assert!(due(&first["preferences"], now_ms(), false));
+    let mut prefs = first["preferences"].clone();
+    prefs["frequency"] = json!("manual");
+    let manual=updates.dispatch("update.configure",&json!({"state":prefs["state"],"channel":"stable","frequency":"manual","skippedVersion":""})).unwrap();
+    let skipped = updates.dispatch("update.auto", &json!({})).unwrap();
+    assert_eq!(manual["taskId"], skipped["taskId"]);
+    assert_eq!(skipped["phase"], "idle");
+    assert!(!updates.pending.lock().unwrap().started);
+    prefs["frequency"] = json!("daily");
+    prefs["lastCheckedAt"]["stable"] = json!(100);
+    assert!(!due(&prefs, 86400099, true));
+    assert!(due(&prefs, 86400100, true));
     for action in ["update.install", "update.download"] {
         assert_eq!(
             updates.dispatch(action, &json!({})),

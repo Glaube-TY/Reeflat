@@ -13,8 +13,8 @@ import android.app.Notification;
 import org.json.JSONObject;
 
 final class ReeflatNotifications {
-    static final String OPEN = "app.reeflat.OPEN_NOTIFICATION";
-    static final String TOKEN = "app.reeflat.notification-token";
+    static final String OPEN = BuildConfig.APPLICATION_ID + ".OPEN_NOTIFICATION";
+    static final String TOKEN = BuildConfig.APPLICATION_ID + ".notification-token";
     private static final String CHANNEL = "reeflat_reminders";
     private final Context context;
     private final Runnable changeListener;

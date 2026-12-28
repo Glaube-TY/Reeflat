@@ -464,6 +464,17 @@ public final class MainActivity extends Activity {
                     resolve.accept(updates.snapshot());
                     return;
                 }
+                if ("reportBoot".equals(action)) {
+                    updates.worker.execute(()->{
+                        try {
+                            JSONObject result=updates.run(action,"","",this);
+                            runOnUiThread(()->resolve.accept(result));
+                        } catch(Exception failure) {
+                            runOnUiThread(()->reply.reject("update_unavailable"));
+                        }
+                    });
+                    return;
+                }
                 if (!updates.busy.compareAndSet(false,true)) {reply.reject("busy");return;}
                 updates.worker.execute(()->{
                     try {
@@ -647,6 +658,9 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground=true;
+        if (updates != null && updates.journal.bootPending()) updates.worker.execute(()->{
+            try { updates.run("reportBoot","","",this); } catch(Exception ignored) {}
+        });
         updates.worker.execute(()->{ if(updateForeground()) updates.returned(this); });
         ReeflatAlarmScheduler.resume(notifications);
         lease.ready.thenRunAsync(() -> ReeflatAlarmScheduler.finishHandoff(notifications, !isDestroyed()), worker);

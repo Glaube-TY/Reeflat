@@ -33,6 +33,11 @@ final class ReeflatUpdates {
     private final android.app.Application context;
     private ReleaseUpdate.Offer offer;
     private File verified;
+    private String envelope;
+    private String protection;
+    private void recheck() throws IOException {
+        if (envelope == null || MainActivity.updateControl("validate-" + offer.channel(), envelope) == null) throw new IOException();
+    }
     private long sequence;
     private volatile JSONObject state;
 
@@ -81,6 +86,7 @@ final class ReeflatUpdates {
         JSONObject next = new JSONObject();
         next.put("sequence", ++sequence);
         next.put("bootPending", journal.bootPending());
+        next.put("snapshotProtection", protection);
         if (journal.notice() != null) next.put("postUpdate", journal.notice());
         next.put("phase", phase);
         if ("downloading".equals(phase)) {
@@ -152,7 +158,8 @@ final class ReeflatUpdates {
 
     private String check(String channel) throws Exception {
         if (!"stable".equals(channel) && !"preview".equals(channel)) throw new IOException();
-        String mirror = "https://dl.reeflat.cn/updates/v1/" + channel + "/latest.json";
+        if (!"true".equals(MainActivity.updateControl("configured",""))) return "unavailable";
+        String mirror = "https://dl.reeflat.cn/updates/" + channel + "/latest.json";
         String[] feeds = "stable".equals(channel) ? new String[]{mirror, ReleaseUpdate.RELEASES + "/latest/download/latest.json"} : new String[]{mirror};
         long started = android.os.SystemClock.elapsedRealtime();
         for (String feed : feeds) {
@@ -162,13 +169,18 @@ final class ReeflatUpdates {
                     .put("source",feed.equals(mirror) ? "r2" : "github").put("route",route.isEmpty() ? "direct" : "proxy");
                 try {
                     String raw = manifest(feed, route);
-                    if (MainActivity.updateControl("validate-" + channel,raw) == null) throw new IOException();
-                    offer = ReleaseUpdate.parse(raw, attempt, channel, context.getPackageName(), BuildConfig.VERSION_NAME,
-                        BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT, Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a"));
+                    String result = MainActivity.updateControl("validate-" + channel, raw);
+                    if (result == null || !Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")) throw new IOException();
+                    JSONObject android = new JSONObject(result);
+                    envelope = raw;
+                    offer = ReleaseUpdate.verified(android, attempt);
                     attempt.put("stage","ok");
-                    return offer == null ? "current" : "available";
+                    return android.getString("phase");
+                } catch (UpdateTransfer.SourceUnavailable | java.net.ConnectException | java.net.UnknownHostException | java.net.SocketTimeoutException | java.io.EOFException failure) {
+                    attempt.put("stage","response");
                 } catch (Exception failure) {
-                    attempt.put("stage",failure instanceof javax.net.ssl.SSLException ? "trust" : "response");
+                    attempt.put("stage","trust");
+                    throw failure;
                 } finally {
                     diagnostic = attempt.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started);
                 }
@@ -189,9 +201,10 @@ final class ReeflatUpdates {
                 int code = response.getResponseCode();
                 if (code>=300 && code<400 && feed.startsWith(ReleaseUpdate.RELEASES + "/")) {
                     address = address.resolve(response.getHeaderField("Location"));
-                    if (!ReleaseUpdate.validRedirect(address)) throw new IOException();
+                    if (!ReleaseUpdate.validRedirect(address) && !(hops==0 && address.toString().matches(java.util.regex.Pattern.quote(ReleaseUpdate.RELEASES)+"/download/v[0-9.]+/latest[.]json"))) throw new IOException();
                     continue;
                 }
+                if (code == 404 || code == 410 || code >= 500 && code < 600) throw new UpdateTransfer.SourceUnavailable();
                 if (code!=200 || response.getContentLengthLong()>65536) throw new IOException();
                 try (var stream=response.getInputStream();var content=new java.io.ByteArrayOutputStream()) {
                     byte[] chunk=new byte[4096];
@@ -213,10 +226,11 @@ final class ReeflatUpdates {
         JSONObject prefs = snapshot().getJSONObject("preferences");
         String channel = prefs.getString("channel");
         if ("reportBoot".equals(action)) {
-            if (!journal.bootPending()) return state;
             String outcome = plugin.confirmUpdate();
             if (outcome.isEmpty()) return state;
-            journal.finishBoot(BuildConfig.VERSION_NAME, BuildConfig.DEBUG ? "debug" : "release", outcome, System.currentTimeMillis());
+            JSONObject confirmation = new JSONObject(outcome);
+            protection = confirmation.getString("protection");
+            journal.finishBoot(BuildConfig.VERSION_NAME, BuildConfig.DEBUG ? "debug" : "release", confirmation.getString("outcome"), System.currentTimeMillis());
             return publish(state.getString("phase"), prefs, state.optString("code", ""));
         }
         boolean automatic = "auto".equals(action);
@@ -295,6 +309,7 @@ final class ReeflatUpdates {
 
     private void download(UpdateTransfer current, JSONObject prefs) throws Exception {
         if (!UpdatePolicy.installable()) throw new IOException();
+        recheck();
         UpdateTransfer.Observer observer = new UpdateTransfer.Observer() {
             public void progress(String source, long count) {
                 receivedBytes = count;
@@ -318,6 +333,7 @@ final class ReeflatUpdates {
     Intent installation(Activity activity, String channel, String version) throws Exception {
         if (!UpdatePolicy.installable() || !matchesOffer(channel, version) || verified == null) throw new IOException();
         try {
+            recheck();
             UpdateTransfer.verifyDigest(verified, offer);
             validatePackage(activity, verified);
         } catch (Exception failure) {
@@ -339,7 +355,7 @@ final class ReeflatUpdates {
         int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
         PackageInfo current = packages.getPackageInfo(context.getPackageName(), flags);
         PackageInfo archive = packages.getPackageArchiveInfo(apk.getPath(), flags);
-        if (archive == null || archive.applicationInfo == null || archive.applicationInfo.minSdkVersion < 26 || !current.packageName.equals(archive.packageName)
+        if (archive == null || archive.applicationInfo == null || archive.applicationInfo.minSdkVersion != 26 || !current.packageName.equals(archive.packageName)
             || !offer.version().equals(archive.versionName)
             || versionCode(archive) <= versionCode(current) || versionCode(archive) != offer.versionCode()
             || (archive.applicationInfo.flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
