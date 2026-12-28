@@ -168,6 +168,30 @@ fn marketplace_unconfigured_is_closed() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires the public marketplace"]
+fn marketplace_signed_public_catalog() -> Result<()> {
+    with_extensions(|host, api| {
+        let origin = configured().ok_or(UNSET)?;
+        assert_eq!(origin.url, DOMAIN);
+        assert!(!origin.preview);
+        *host.market.endpoint.lock().unwrap() = Some(origin);
+        let page = call(
+            api,
+            "platform.marketplace.catalog",
+            json!({"kind":"plugin","refresh":true}),
+        );
+        assert_eq!(page["offline"], false);
+        let index = host.catalog_index()?;
+        assert_eq!(page["sequence"], index.floor["sequence"]);
+        *host.market.index.lock().unwrap() = None;
+        host.load_market()?;
+        assert_eq!(host.catalog_index()?.floor, index.floor);
+        println!("Verified and reloaded {}", index.floor);
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires a signed two-release mirror"]
 fn marketplace_signed_roundtrip() -> Result<()> {
     let server = Mirror::open(PathBuf::from(

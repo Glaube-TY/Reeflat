@@ -9,7 +9,7 @@ const REVOKED: Error = Error("revoked_marketplace_release");
 const UNSET: Error = Error("marketplace_unconfigured");
 const OFFLINE: Error = Error("marketplace_offline");
 const DOMAIN: &str = "https://market.reeflat.cn";
-const ROOT_KEY: Option<&str> = None;
+const ROOT_KEY: Option<&str> = Some("X1R8skBEux3BnvUGEMpEqZKDG1DkxXJ6MrTKbSRs204=");
 const MAX_CACHE: usize = 17 << 20;
 
 #[derive(Clone)]
@@ -147,10 +147,10 @@ impl Origin {
 impl Host {
     fn market_source(&self) -> Result<Origin> {
         #[cfg(test)]
-        if let Some(source) = self.market.endpoint.lock().unwrap().clone() {
-            return Ok(source);
-        }
-        configured().ok_or(UNSET)
+        let source = self.market.endpoint.lock().unwrap().clone();
+        #[cfg(not(test))]
+        let source = configured();
+        source.ok_or(UNSET)
     }
     pub(super) fn load_market(&self) -> Result<()> {
         let source = self.market_source()?;
