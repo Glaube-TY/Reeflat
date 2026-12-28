@@ -1,5 +1,6 @@
 use super::*;
 mod asset;
+mod bulk;
 mod query;
 mod typed;
 impl Stores {
@@ -462,6 +463,7 @@ impl Session<'_> {
         let request = string(v, "requestId");
         let runtime = &s.db[3];
         match op {
+            name if name.starts_with("data.import.") => self.import_records(s, name, v),
             "data.pending" => Ok(json!(ids(
                 runtime,
                 "SELECT request_id FROM plugin_data_write_intents WHERE installation_id=? AND module_key=? ORDER BY created_at,request_id",

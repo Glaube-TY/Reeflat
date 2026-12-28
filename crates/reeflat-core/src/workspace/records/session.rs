@@ -93,6 +93,11 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             false,
             "typeKey ?filters ?anyFilters ?deleted ?limit ?cursor ?descending ?orderBy",
         ),
+        "data.import.hash" => (false, "chunk nextHash"),
+        "data.import.status" => (false, "jobId"),
+        "data.import.start" => (true, "jobId typeKey sourceHash"),
+        "data.import.advance" => (true, "jobId offset chunk nextHash"),
+        "data.import.resume" | "data.import.cancel" | "data.import.clear" => (true, "jobId"),
         "data.commit" => (true, "requestId mutations"),
         "data.pending" => (true, "null"),
         "data.create" => (true, "requestId typeKey entityId values"),
@@ -232,7 +237,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                     })
                 }),
                 "attachment" if operation == "files.upload.begin" => item.is_object(),
-                "reuseTicket" | "entityId" | "fileId" | "requestId" | "versionId"
+                "jobId" | "reuseTicket" | "entityId" | "fileId" | "requestId" | "versionId"
                 | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
                 }
