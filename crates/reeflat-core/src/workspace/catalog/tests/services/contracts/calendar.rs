@@ -133,6 +133,18 @@ fn three_calendar_sources() -> Result<()> {
     with_services(|host, api, notes, tasks| {
         let view = mobile_view(api, "calendar");
         let sources = || source_keys(host);
+        let describe = || {
+            call(
+                api,
+                "platform.views.describe",
+                json!({"surfaceId":view["surfaceId"]}),
+            )
+        };
+        let initial = describe();
+        assert_eq!(
+            initial["sourceDomains"],
+            json!(["accounting", "notes", "tasks"])
+        );
         let fetch = |provider: &str, window: Value| {
             view_call(
                 api,
@@ -177,6 +189,7 @@ fn three_calendar_sources() -> Result<()> {
         let old = host.binding("accounting")?;
         let old_api = host.scoped(actor(&old));
         let disabled = disable(host, api, "accounting")?;
+        assert_eq!(describe()["sourceDomains"], json!(["notes", "tasks"]));
         assert_eq!(sources()?, ["notes", "tasks"]);
         assert!(!old.current());
         assert!(fetch("accounting", range()).is_err());
@@ -187,6 +200,8 @@ fn three_calendar_sources() -> Result<()> {
         );
         assert_eq!(sources()?, ["accounting", "notes", "tasks"]);
         assert!(!old.current());
+        assert_eq!(describe()["sourceDomains"], initial["sourceDomains"]);
+        assert_ne!(describe()["sourceRevision"], initial["sourceRevision"]);
         assert!(
             old_api
                 .invoke(
@@ -326,6 +341,93 @@ fn calendar_notifications() -> Result<()> {
             json!({"eventId":target,"requestId":id()?,"expectedRevision":1,"expectedVersionId":created[target]["versionId"]}),
         )?;
         assert!(open().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn multiplexed_domain_clients_and_flood() -> Result<()> {
+    with_services(|host, api, _, _| {
+        let mut sessions = Vec::new();
+        for _ in 0..10 {
+            let mut ctx = Context::default();
+            ctx.view_client = Some(id()?);
+            ctx.transport = "http".into();
+            ctx.browser_session = true;
+            let sub = host.events(
+                &ctx,
+                "platform.events.subscribe",
+                &json!({"operationId":"platform.events.entities","input":{}}),
+            )?;
+            let mut ids = Vec::new();
+            for key in ["calendar", "tasks", "notes"] {
+                let mut local = ctx.clone();
+                local.transport.clear();
+                let mount = json!({"mount":"mobilePrimary","pluginKey":key,"viewKey":"main"});
+                let surface =
+                    unpack(api.invoke(&local, "platform.views.open", Some(&raw(&mount)?)))?;
+                if key == "calendar" {
+                    assert_eq!(
+                        surface["sourceDomains"],
+                        json!(["accounting", "notes", "tasks"])
+                    )
+                }
+                ids.push(surface["surfaceId"].clone());
+            }
+            sessions.push((ctx, sub["subscriptionId"].clone(), ids))
+        }
+        let surface_ids = sessions
+            .iter()
+            .flat_map(|s| s.2.iter().cloned())
+            .collect::<Vec<_>>();
+        let next = |ctx: &Context, stream: &Value, after: i64| {
+            host.events(ctx,"platform.events.next",&json!({"subscriptionId":stream,"afterSequence":after,"surfaceIds":surface_ids,"waitMs":0}))
+        };
+        assert_eq!(next(&sessions[1].0, &sessions[0].1, 0), Err(DENIED));
+        let mut other = sessions[0].0.clone();
+        other.transport.clear();
+        assert_eq!(next(&other, &sessions[0].1, 0), Err(DENIED));
+        assert_eq!(
+            host.events(
+                &sessions[1].0,
+                "platform.events.close",
+                &json!({"subscriptionId":sessions[0].1})
+            ),
+            Err(DENIED)
+        );
+        let burst=(0..800).map(|n|json!({"domain":"accounting","type":"entry","entityId":n.to_string(),"serverSeq":n})).collect::<Vec<_>>();
+        host.root.committed(&burst);
+        for (ctx, stream, ids) in &sessions {
+            let frame = next(ctx, stream, 0)?;
+            assert_eq!(
+                array(&frame, "controls")
+                    .iter()
+                    .map(|c| c["surfaceId"].clone())
+                    .collect::<Vec<_>>(),
+                *ids
+            );
+            assert_eq!(array(&frame, "value").len(), 1);
+            assert_eq!(frame["value"][0]["kind"], "query.changed");
+            assert_eq!(frame["value"][0]["serverSeq"], 799);
+            assert_eq!(next(ctx, stream, 1)?["kind"], "idle");
+        }
+        host.root.committed(
+            &(0..300)
+                .map(|n| json!({"domain":format!("src{n}")}))
+                .collect::<Vec<_>>(),
+        );
+        for (ctx, stream, _) in &sessions {
+            assert_eq!(next(ctx, stream, 1)?["value"][0]["kind"], "resync");
+        }
+        host.root.committed(&[json!({"domain":"tasks"})]);
+        for (ctx, stream, _) in &sessions {
+            assert_eq!(next(ctx, stream, 2)?["value"][0]["domain"], "tasks");
+            host.close_view_client(ctx.view_client.as_deref().unwrap());
+            assert_eq!(next(ctx, stream, 3), Err(MISSING));
+        }
+        println!(
+            "MULTIPLEX sessions=10 surfaces=30 flood=800 domainFrames=1 resync=300 isolated=true"
+        );
         Ok(())
     })
 }

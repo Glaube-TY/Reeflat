@@ -110,7 +110,8 @@ impl Host {
                 return failed("forbidden");
             }
             if method.contains('/')
-                || actor.callback && matches!(method, "api.watch" | "api.event.watch")
+                || actor.callback
+                    && matches!(method, "api.watch" | "api.event.watch" | "api.domain.watch")
             {
                 return failed("forbidden");
             }

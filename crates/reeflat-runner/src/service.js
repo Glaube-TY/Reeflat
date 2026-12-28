@@ -42,14 +42,16 @@
     }
     throw Error('listener_limit');
   }
-  async function watchApi(provider, apiContractKey, operationId, input, handler, eventOnly = false) {
+  async function watchApi(provider, apiContractKey, operationId, input, handler, eventOnly = false, domain = false) {
     if (typeof handler !== 'function') throw Error('watch_handler');
     let slot = 0; while (slot < 16 && watchSlots[slot]) slot++;
     if (slot === 16) reject('capability_unavailable');
     const record = {id:null,handler,sequence:0,closed:false}; watchSlots[slot] = record;
     try {
       record.id = await call('identity.allocate',null);
-      const result = await call(eventOnly ? 'api.event.watch' : 'api.watch',{slot,subscriptionId:record.id,provider,apiContractKey,operationId,input});
+      const address = {slot,subscriptionId:record.id,provider};
+      const result = domain ? await call('api.domain.watch',address) :
+        await call(eventOnly ? 'api.event.watch' : 'api.watch',{...address,apiContractKey,operationId,input});
       return freeze({value:result.value,stop:async () => {
         if (watchSlots[slot] !== record || record.closed) return;
         record.closed = true; watchSlots[slot] = null;
@@ -139,6 +141,7 @@
     discoverApi(provider, apiContractKey) { return call('api.discover',{ provider,apiContractKey }); },
     invokeApi(provider, apiContractKey, operationId, input) { return call('api.invoke',{ provider,apiContractKey,operationId,input }); },
     watchApi,
+    watchDomain(provider, handler) { return watchApi(provider,null,null,null,handler,false,true); },
     publishEvent(apiContractKey, operationKey, value) { return call('api.event.publish',{apiContractKey,operationKey,value}); },
     readFileChunk(fileId, options = {}) { return call('files.read.chunk',{...options,fileId}); },
     readTextFile(fileId, options = {}) { return call('files.read',{...options,fileId,encoding:'utf8'}); },

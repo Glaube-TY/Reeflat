@@ -414,6 +414,8 @@ fn local_read_tools_with_both_installed_runtimes() -> Result<()> {
         );
         register["storage"] = json!({"format":1,"types":[{"key":"items","idKey":"itemId","fields":{"title":{"type":"text","nullable":false,"minLength":1,"maxLength":256},"amount":{"type":"integer","nullable":false,"minimum":0,"maximum":1000000}}}]});
         register["recordSearch"] = library["recordSearch"].clone();
+        register["datasets"] =
+            json!([{"version":1,"key":"costs","collection":"items","fields":["amount"]}]);
         install(host, &register, script, true);
         let mut ctx = Context::default();
         ctx.read_only = true;
@@ -461,6 +463,19 @@ fn local_read_tools_with_both_installed_runtimes() -> Result<()> {
                 "invalid_argument"
             );
         }
+        let direct = host.scoped(actor(&host.binding("library")?));
+        let entry = &call(&direct, "datasets.discover", json!({"version":1}))["items"][0];
+        assert_eq!(entry["schema"]["idKey"], "itemId");
+        let request = json!({"dataset":entry["dataset"],"options":{}});
+        let rows = call(&direct, "datasets.list", request.clone());
+        assert_eq!(rows["items"][0]["amount"], 47);
+        assert!(rows["items"][0].get("title").is_none());
+        assert!(
+            direct
+                .invoke(&ctx, "datasets.aggregate", Some(&raw(&request)?))
+                .error
+                .is_some()
+        );
         toggle(host, "library", false);
         assert!(read("library/items-search", json!({"query":"支"})).is_err());
         Ok(())
@@ -470,10 +485,13 @@ fn local_read_tools_with_both_installed_runtimes() -> Result<()> {
 #[test]
 fn installed_dataset_contract_and_revocation() -> Result<()> {
     with_extensions(|host, api| {
-        let script = r#"reeflat.registerOperation('query',async q=>{
+        let script = r#"let notices=[];
+reeflat.registerOperation('query',async q=>{
  const sources=await reeflat.discoverDatasets();
  if(!q.op)return sources.items;
+ if(q.op==='notices')return notices;
  const {dataset,schema}=sources.items[q.n];
+ if(q.op==='watch'){await reeflat.watchDomain(dataset.provider,e=>notices.push(e));return true;}
  const field=Object.keys(schema.fields).find(k=>schema.fields[k]==='integer');
  if(q.op==='list')return reeflat.listDataset(dataset,{limit:1,...q.options});
  if(q.op==='get')return reeflat.getDataset(dataset,q.id);
@@ -567,7 +585,31 @@ fn installed_dataset_contract_and_revocation() -> Result<()> {
         };
         assert!(more("list", &list).is_ok());
         assert!(more("sum", &groups).is_ok());
+        assert_eq!(run(json!({"op":"watch","n":0}))?, true);
+        host.root.committed(
+            &(0..600)
+                .map(|_| json!({"domain":"alpha"}))
+                .collect::<Vec<_>>(),
+        );
+        let notices = |count: usize| -> Result<Value> {
+            for _ in 0..100 {
+                let messages = run(json!({"op":"notices"}))?;
+                if messages.as_array().unwrap().len() >= count {
+                    return Ok(messages);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(BUSY)
+        };
+        let messages = notices(1)?;
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert_eq!(messages[0]["value"]["domain"], "alpha");
+        assert_eq!(
+            messages[0]["value"]["revision"],
+            host.content_revision("alpha")
+        );
         toggle(host, "alpha", false);
+        assert_eq!(notices(2)?[1]["code"], "capability_unavailable");
         assert!(
             host.root
                 .aggregate_pages
@@ -582,10 +624,20 @@ fn installed_dataset_contract_and_revocation() -> Result<()> {
         assert!(more("list", &list).is_err());
         assert!(more("sum", &groups).is_err());
         assert_eq!(sum(0)?["totals"]["total"], 36);
+        let page = run(json!({"op":"list","n":0}))?;
+        let mut newer = host.binding("alpha")?.package.manifest.clone();
+        newer["version"] = json!("1.0.1");
+        install(host, &newer, "{}", false);
+        assert_eq!(run(json!({}))?, json!([sources[1]]));
+        toggle(host, "alpha", true);
+        assert!(more("list", &page).is_err());
+        assert_eq!(sum(0)?["totals"]["total"], 36);
         uninstall(host, "alpha");
         assert_eq!(sum(0)?["totals"]["total"], 276);
         assert!(Arc::ptr_eq(&consumer, &host.binding("charts")?));
-        println!("DATASET consumers=1 providers=2 sums=36,276 revoked=2 consumer_live=true");
+        println!(
+            "DATASET consumers=1 providers=2 sums=36,276 disable=true upgrade=true uninstall=true consumer_live=true notices=1"
+        );
         Ok(())
     })
 }

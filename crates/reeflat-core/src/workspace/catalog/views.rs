@@ -54,13 +54,51 @@ impl Views {
     }
 }
 impl Surface {
-    pub(super) fn control(&self) -> Value {
+    fn sources(&self, h: &Host) -> (Vec<String>, String) {
+        let b = &self.binding;
+        let m = &b.package.manifest;
+        let accepts = |key: &str| {
+            array(&self.declaration, "operations")
+                .iter()
+                .any(|k| k == key)
+                && b.package
+                    .operations
+                    .get(key)
+                    .is_some_and(|op| op.descriptor.domain_operation_key == "read")
+        };
+        let calendar = accepts("sources") && accepts("source-items");
+        let datasets = array(m, "requiredFeatures")
+            .iter()
+            .any(|f| f == "dataset-query@1");
+        if !calendar
+            && !datasets
+            && ["apiDependencies", "entitySourceIntents", "semanticIntents"]
+                .iter()
+                .all(|key| array(m, key).is_empty())
+        {
+            return (Vec::new(), String::new());
+        }
+        let bindings = h.bindings.lock().unwrap().clone();
+        let mut domains = Vec::new();
+        let mut identities = String::new();
+        for (key, provider) in bindings {
+            if h.source_allowed(b, &provider, calendar, datasets) {
+                identities.push_str(&provider.activation);
+                domains.push(key)
+            }
+        }
+        (domains, digest(identities.as_bytes()))
+    }
+    pub(super) fn control(&self, h: &Host) -> Value {
         let navigating = self.navigation.lock().unwrap().is_some();
         let dialog = !self.dialogs.lock().unwrap().is_empty();
-        json!({"surfaceId": self.description["surfaceId"], "navigating": navigating, "dialog": dialog})
+        json!({"surfaceId": self.description["surfaceId"], "navigating": navigating, "dialog": dialog,"sourceRevision":self.sources(h).1})
     }
     fn describe(&self, h: &Host) -> Value {
         let mut d = self.description.clone();
+        let (domains, revision) = self.sources(h);
+        d["sourceDomains"] = json!(domains);
+        d["sourceRevision"] = json!(revision);
         d["accessGeneration"] = json!(h.accounts.generation());
         d["contentRevision"] = json!(h.content_revision(self.binding.key()));
         if let Some(ticket) = &*self.navigation.lock().unwrap() {

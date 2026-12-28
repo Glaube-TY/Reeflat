@@ -65,6 +65,37 @@ fn summary(value: &Value, revision: &Value, rich: bool) -> Result<Value> {
     Ok(result)
 }
 impl Host {
+    pub(in crate::workspace::catalog) fn calendar_source(&self, provider: &Binding) -> bool {
+        provider
+            .package
+            .operations
+            .get(string(&provider.package.manifest, "calendarSource"))
+            .is_some_and(|o| {
+                o.descriptor.domain_operation_key == "read"
+                    && self.environment(o.descriptor.environments.as_ref())
+            })
+    }
+    pub(in crate::workspace::catalog) fn source_allowed(
+        &self,
+        consumer: &Binding,
+        provider: &Binding,
+        calendar: bool,
+        datasets: bool,
+    ) -> bool {
+        let m = &provider.package.manifest;
+        consumer.key() != provider.key()
+            && provider.live()
+            && (calendar && self.calendar_source(provider)
+                || datasets && !array(m, "datasets").is_empty()
+                || array(m, "entitySources")
+                    .iter()
+                    .any(|s| admits(consumer, s, ""))
+                || provider.package.operations.values().any(|op| {
+                    op.descriptor.domain_operation_key == "read"
+                        && consumer.grant(&op.descriptor)
+                        && self.environment(op.descriptor.environments.as_ref())
+                }))
+    }
     pub(in crate::workspace::catalog) fn check_entity(
         &self,
         p: &Binding,
@@ -165,17 +196,9 @@ impl Host {
         let mut read = ctx.clone();
         read.read_only = true;
         if op.starts_with("api.calendar.") {
-            let mut providers = bindings.values().filter(|p| {
-                p.key() != b.key()
-                    && p.current()
-                    && p.package
-                        .operations
-                        .get(string(&p.package.manifest, "calendarSource"))
-                        .is_some_and(|o| {
-                            o.descriptor.domain_operation_key == "read"
-                                && self.environment(o.descriptor.environments.as_ref())
-                        })
-            });
+            let mut providers = bindings
+                .values()
+                .filter(|p| p.key() != b.key() && p.current() && self.calendar_source(p));
             if op.ends_with("items") {
                 require(
                     shape(v, "provider input", "") && canonical(v)?.len() <= 8192,

@@ -51,3 +51,6 @@ export type EntitySource = Readonly<{provider:string;key:string;name:Readonly<{e
 export type EntitySummary = Readonly<{provider:string;sourceKey:string;status:string;canOpen:boolean;revision?:number;title?:string;subtitle?:string;statusBadge?:string;timestamp?:string;iconKey?:string}>;
 export function listEntitySources(intent:string,options?:{cursor?:string;limit?:number}):Promise<DatasetPage<EntitySource>>;
 export function describeEntitySource(provider:string,sourceKey:string,entityId:string,options?:{rich?:boolean}):Promise<EntitySummary>;
+
+export type DomainNotice = {kind:'event';sequence:number;value:{domain:string;revision:number}} | {kind:'closed';sequence:number;code:string};
+export function watchDomain(provider:string,handler:(event:DomainNotice)=>void|Promise<void>):Promise<{stop():Promise<void>}>;

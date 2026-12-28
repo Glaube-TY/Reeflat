@@ -553,6 +553,7 @@ impl Host {
             self.theme_revision.fetch_add(1, Ordering::Release);
         }
         self.schedule(&b);
+        self.controls_changed();
         Ok(())
     }
     pub(super) fn detach_all(&self) {
@@ -594,6 +595,7 @@ impl Host {
                 self.bindings.lock().unwrap().remove(&key);
                 self.views.lock().unwrap().retire(&key);
                 self.hub.lock().unwrap().retire(&key);
+                self.controls_changed();
                 if b.package.manifest["runtime"] == "static" {
                     self.theme_revision.fetch_add(1, Ordering::Release);
                 }

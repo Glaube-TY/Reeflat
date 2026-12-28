@@ -304,29 +304,40 @@ impl Host {
             return Ok(json!(true));
         }
         require(!actor.callback, DENIED)?;
-        require(
-            shape(
-                v,
-                "slot subscriptionId provider apiContractKey operationId input",
-                "",
-            ),
-            INVALID,
-        )?;
         let target = self.binding(string(v, "provider"))?;
-        let operation = target
-            .package
-            .operations
-            .values()
-            .find(|o| o.descriptor.operation_id == v["operationId"])
-            .ok_or(DENIED)?;
-        require(
-            operation.descriptor.watchable
-                && operation.descriptor.api_contract_key == v["apiContractKey"]
-                && source.grant(&operation.descriptor),
-            DENIED,
-        )?;
+        let domain = op == "api.domain.watch";
+        if domain {
+            require(shape(v, "slot subscriptionId provider", ""), INVALID)?;
+            require(
+                self.source_allowed(source, &target, true, true)
+                    && actor.stack.len() < 8
+                    && !actor.stack.iter().any(|k| k == target.key()),
+                DENIED,
+            )?;
+        } else {
+            require(
+                shape(
+                    v,
+                    "slot subscriptionId provider apiContractKey operationId input",
+                    "",
+                ),
+                INVALID,
+            )?;
+            let operation = target
+                .package
+                .operations
+                .values()
+                .find(|o| o.descriptor.operation_id == v["operationId"])
+                .ok_or(DENIED)?;
+            require(
+                operation.descriptor.watchable
+                    && operation.descriptor.api_contract_key == v["apiContractKey"]
+                    && source.grant(&operation.descriptor),
+                DENIED,
+            )?;
+        }
         let revision = self.revision.load(Ordering::Acquire);
-        let events = op == "api.event.watch";
+        let events = domain || op == "api.event.watch";
         let initial = if events {
             Value::Null
         } else {
@@ -390,7 +401,19 @@ impl Host {
             let id = id()?;
             let mut h = self.hub.lock().unwrap();
             h.expire(Instant::now());
-            require(h.subscriptions.len() < 8, BUSY)?;
+            require(
+                h.subscriptions.len() < 128
+                    && h.subscriptions
+                        .values()
+                        .filter(|s| {
+                            s.transport == ctx.transport
+                                && s.client == ctx.view_client
+                                && s.binding.is_some() == binding.is_some()
+                        })
+                        .count()
+                        < 8,
+                BUSY,
+            )?;
             require(binding.as_ref().is_none_or(|b| b.live()), DENIED)?;
             h.subscriptions.insert(
                 id.clone(),
@@ -445,15 +468,15 @@ impl Host {
             .filter(|w| *w <= 10000)
             .ok_or(INVALID)?;
         let after = v["afterSequence"].as_i64().ok_or(INVALID)?;
-        let waiting = self
-            .hub
-            .lock()
-            .unwrap()
-            .subscriptions
-            .get(id)
-            .ok_or(MISSING)?
-            .waiting
-            .clone();
+        let waiting = {
+            let hub = self.hub.lock().unwrap();
+            let sub = hub.subscriptions.get(id).ok_or(MISSING)?;
+            require(
+                sub.transport == ctx.transport && sub.client == ctx.view_client,
+                DENIED,
+            )?;
+            sub.waiting.clone()
+        };
         let _reading = waiting.try_lock().map_err(|_| CONFLICT)?;
         let deadline = Instant::now() + Duration::from_millis(wait);
         loop {
@@ -547,7 +570,7 @@ impl Host {
                     let views = mounted.controls(ctx, ids);
                     drop(mounted);
                     response["controls"] =
-                        Value::Array(views.iter().map(|v| v.control()).collect());
+                        Value::Array(views.iter().map(|v| v.control(self)).collect());
                     response["accessGeneration"] = json!(access);
                 }
                 return Ok(response);
@@ -636,6 +659,22 @@ impl Host {
             )?
         }
         let mut h = self.hub.lock().unwrap();
+        for watch in h
+            .slots
+            .values_mut()
+            .filter(|w| !w.closed && w.events && w.request.get("operationId").is_none())
+        {
+            if let Some(event) = changes
+                .iter()
+                .rev()
+                .find(|e| e["domain"] == watch.target.key())
+            {
+                watch.queue.clear();
+                watch
+                    .queue
+                    .push_back(json!({"domain":watch.target.key(),"revision":event["revision"]}))
+            }
+        }
         for sub in h.subscriptions.values_mut().filter(|s| s.binding.is_none()) {
             let mut positions = BTreeMap::new();
             let mut domains = BTreeMap::new();
@@ -680,6 +719,11 @@ impl Host {
                         event
                     })
                     .collect()
+            }
+            if merged.len() > 256 || merged.iter().any(|e| e["kind"] == "resync") {
+                merged = VecDeque::from([
+                    json!({"kind":"resync","domain":"platform","type":"","entityId":"","origin":"local","revision":0,"serverSeq":0}),
+                ])
             }
             sub.entities = merged
         }

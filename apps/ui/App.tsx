@@ -74,6 +74,7 @@ function StartupScreen() {
         if(result.kind==="idle"){if(inspect&&controls&&result.controls)continue;break;}
         if(result.kind==="snapshot"){reconcile=true;resubscribed=checkedAt!==0;continue;}
         for(const event of result.value??[]){
+          if(event.kind==="resync"){resubscribed=true;platform=true;continue;}
           if(event.domain!=="platform")changes.add(event);
           else if(!event.type||["workspace","workspace-panel","user-preferences"].includes(event.type))platform=true;
         }

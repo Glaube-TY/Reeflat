@@ -499,3 +499,48 @@ test("胶囊打开笔记先交付导航，来源列表在操作返回后补刷",
  expect(events).toEqual(["claim","notes","complete","reload"]);
  session.close();
 });
+
+test("三十面板随宿主源域切换，隐藏合并且旧投影失效",async()=>{
+ const old=globalThis.requestAnimationFrame;
+ let paint!:(time:number)=>void;
+ globalThis.requestAnimationFrame=callback=>{paint=callback;return 1;};
+ const seen:string[]=[];
+ const surfaces=Array.from({length:30},(_,index)=>({...mounted,surfaceId:"panel"+index,moduleKey:"board"+index,accessGeneration:1,viewScope:"scope"+index,sourceRevision:"a",sourceDomains:["accounting","notes","tasks"]}));
+ const panels=surfaces.map((surface,index)=>{
+  const session=registerViewSession(surface,"zh",0,async()=>surface,()=>{},async<T,>()=>surfaces[index] as T);
+  session.watchSources((domains,all)=>seen.push(all?"refresh":[...domains].join()));
+  return session;
+ });
+ const row=(domain:string,revision=1)=>({domain,type:"item",entityId:"x",revision,serverSeq:0,origin:"local"});
+ try{
+  await new Promise(resolve=>setTimeout(resolve,1));
+  const hidden=panels[0];
+  hidden.visible(false);
+  const page=hidden.projection<string[]>("grid","month");
+  page.save(["old"]);
+  expect(page.peek()).toEqual(["old"]);
+  await pollViews([row("journal")]);
+  expect(seen.length).toBe(0);
+  await pollViews(Array.from({length:800},(_,i)=>row("accounting",i)));
+  expect(seen.length).toBe(29);
+  expect(seen.every(value=>value==="accounting")).toBe(true);
+  page.save(["late"]);
+  expect(hidden.projection("grid","month").peek()).toBe(undefined);
+  hidden.visible(true);paint(1);paint(2);
+  expect(seen.length).toBe(30);
+  seen.length=0;
+  surfaces[0]={...surfaces[0],sourceDomains:["new-provider"],sourceRevision:"b"};
+  checkControls(["panel0"],[{surfaceId:"panel0",dialog:false,navigating:false,sourceRevision:"b"}],1);
+  await new Promise(resolve=>setTimeout(resolve,1));
+  expect(seen).toEqual(["refresh"]);
+  seen.length=0;
+  await pollViews([row("accounting")]);
+  expect(seen.length).toBe(29);
+  await pollViews([row("new-provider")]);
+  expect(seen[29]).toBe("new-provider");
+ }finally{
+  for(const panel of panels)panel.close();
+  globalThis.requestAnimationFrame=old;
+  invalidatePages();
+ }
+});

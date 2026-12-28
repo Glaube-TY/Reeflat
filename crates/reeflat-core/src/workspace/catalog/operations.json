@@ -254,6 +254,7 @@
   {"operationId":"platform.views.menu.close","domainOperationKey":"read"},
   {"operationId":"api.watch","domainOperationKey":"read"},
   {"operationId":"api.event.watch","domainOperationKey":"read"},
+  {"operationId":"api.domain.watch","domainOperationKey":"read"},
   {"operationId":"api.unwatch","domainOperationKey":"read"},
   {"operationId":"api.watch.current","domainOperationKey":"read"},
   {"operationId":"api.event.publish","domainOperationKey":"write"},
