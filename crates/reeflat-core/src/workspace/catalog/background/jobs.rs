@@ -209,7 +209,7 @@ impl Host {
                 &Value::Null,
             );
             let mut h = self.hub.lock().unwrap();
-            if result == Ok(json!(true)) && b.live() {
+            if matches!(result, Ok((Value::Bool(true), _))) && b.live() {
                 let when = Instant::now() + period(&b, &interval);
                 h.intervals.insert((key, interval), when);
             }

@@ -52,5 +52,14 @@ export type EntitySummary = Readonly<{provider:string;sourceKey:string;status:st
 export function listEntitySources(intent:string,options?:{cursor?:string;limit?:number}):Promise<DatasetPage<EntitySource>>;
 export function describeEntitySource(provider:string,sourceKey:string,entityId:string,options?:{rich?:boolean}):Promise<EntitySummary>;
 
+export type RecordImportStatus = Readonly<{jobId:string;typeKey:string;sourceHash:string;expectedHash:string;offset:number;batches:number;state:'ready'|'paused'|'completed'|'failed'|'cancelled';error:string|null}>;
+export function importChunkHash(chunk:string,nextHash:string):Promise<string>;
+export function startRecordImport(jobId:string,typeKey:string,sourceHash:string):Promise<RecordImportStatus>;
+export function recordImportStatus(jobId:string):Promise<RecordImportStatus>;
+export function advanceRecordImport(jobId:string,offset:number,chunk:string,nextHash:string):Promise<RecordImportStatus>;
+export function resumeRecordImport(jobId:string):Promise<RecordImportStatus>;
+export function cancelRecordImport(jobId:string):Promise<RecordImportStatus>;
+export function clearRecordImport(jobId:string):Promise<null>;
+
 export type DomainNotice = {kind:'event';sequence:number;value:{domain:string;revision:number}} | {kind:'closed';sequence:number;code:string};
 export function watchDomain(provider:string,handler:(event:DomainNotice)=>void|Promise<void>):Promise<{stop():Promise<void>}>;

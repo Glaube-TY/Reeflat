@@ -337,6 +337,7 @@ fn features(m: &Value) -> Result<()> {
         "dataset-query@1",
         "entity-summary@1",
         "domain-invalidation@1",
+        "bulk-import@1",
     ];
     if let Some(list) = m.get("requiredFeatures") {
         let names = strings(list, known.len()).map_err(|_| UNSUP)?;

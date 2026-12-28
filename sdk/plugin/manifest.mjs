@@ -309,7 +309,7 @@ export async function readPluginManifest(root) {
   for (const [key, value] of Object.entries(defaults)) {
     if (!Object.hasOwn(manifest, key)) manifest[key] = value;
   }
-  const knownFeatures = new Set(["sparse-records@1","record-indexes@1","record-aggregate@1","record-search@1","dataset-query@1","entity-summary@1","domain-invalidation@1"]);
+  const knownFeatures = new Set(["sparse-records@1","record-indexes@1","record-aggregate@1","record-search@1","dataset-query@1","entity-summary@1","domain-invalidation@1","bulk-import@1"]);
   if (Object.hasOwn(manifest, 'requiredFeatures') && (!Array.isArray(manifest.requiredFeatures) ||
       !manifest.requiredFeatures.length || new Set(manifest.requiredFeatures).size !== manifest.requiredFeatures.length ||
       manifest.requiredFeatures.some(feature => !knownFeatures.has(feature)))) {

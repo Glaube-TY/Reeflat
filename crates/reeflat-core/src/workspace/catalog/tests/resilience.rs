@@ -1,4 +1,5 @@
 use super::*;
+mod bulk;
 
 fn with_extensions(test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>) -> Result<()> {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};

@@ -659,6 +659,7 @@ impl Host {
                             response.may_write |= write;
                             if response.may_write
                                 && response.error.is_none()
+                                && !name.starts_with("data.import.")
                                 && !matches!(
                                     name.as_str(),
                                     "files.pending" | "files.upload.state" | "files.upload.read"
@@ -738,7 +739,19 @@ impl Host {
                 !ctx.read_only,
                 b.as_ref(),
             )?;
-            return session.execute(op, bytes).map(|v| CallEffect::result(&v));
+            let value = session.execute(op, bytes)?;
+            if matches!(
+                op,
+                "data.import.advance" | "data.import.resume" | "data.import.cancel"
+            ) && (value["state"] != "ready"
+                || value["batches"] == 1
+                || value["batches"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n.is_multiple_of(128)))
+            {
+                self.invalidate(b.key())
+            }
+            return Ok(CallEffect::result(&value));
         }
         if op.starts_with("platform.sync.")
             || op.starts_with("platform.settings.shared.")

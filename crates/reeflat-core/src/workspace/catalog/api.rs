@@ -52,12 +52,15 @@ impl Host {
                 .filter(|s| Arc::ptr_eq(&s.binding, b))
                 .and_then(|s| s.dialog_delivery.clone()),
         };
-        let result = if let Some((collection, action)) = &op.collection {
+        let (result, importing) = if let Some((collection, action)) = &op.collection {
             value["typeKey"] = json!(collection);
             let session =
                 self.root
                     .record_session(b.key(), &b.installation, true, write, b.as_ref())?;
-            session.execute(&format!("data.{action}"), &encode(&value)?)?
+            (
+                session.execute(&format!("data.{action}"), &encode(&value)?)?,
+                false,
+            )
         } else {
             self.guest(&scoped, actor, "operation", key, &value)?
         };
@@ -72,7 +75,7 @@ impl Host {
         }
         let mut response = CallEffect::result(&result);
         response.may_write = write;
-        if write && !b.inspects_device_state(key) {
+        if write && !importing && !b.inspects_device_state(key) {
             self.invalidate(b.key())
         }
         Ok(response)
@@ -84,7 +87,7 @@ impl Host {
         mode: &str,
         key: &str,
         value: &Value,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let b = &actor.binding;
         require(b.current(), DENIED)?;
         let service = b.service.as_ref().ok_or(UNAVAILABLE)?;
@@ -101,6 +104,7 @@ impl Host {
         } else {
             None
         };
+        let importing = AtomicBool::new(false);
         let callback = |method: &str, input: &str| {
             let failed = |code: &str| reeflat_runner::Reply {
                 envelope: json!({"code":code}),
@@ -129,6 +133,9 @@ impl Host {
             };
             let reply = bound.invoke(ctx, method, Some(&request));
             let may_write = reply.may_write;
+            if may_write && method.starts_with("data.import.") {
+                importing.store(true, Ordering::Relaxed);
+            }
             let envelope = if let Some(e) = reply.error {
                 json!({"code":if e.code()=="unknown"{"plugin_outcome_unknown"}else{e.code()}})
             } else {
@@ -153,30 +160,33 @@ impl Host {
         if service.closed() {
             self.retire()
         }
-        result.map_err(|e| match e {
-            reeflat_runner::Rejection::Unknown => Error("plugin_outcome_unknown"),
-            reeflat_runner::Rejection::Code(c) => match c.as_str() {
-                "conflict" => CONFLICT,
-                "invalid_argument" => INVALID,
-                "forbidden" => DENIED,
-                "not_found" => MISSING,
-                "body_too_large" => LARGE,
-                "plugin_outcome_unknown" => Error("plugin_outcome_unknown"),
-                "external_change" => CHANGED,
-                "unknown" => UNKNOWN,
-                "grant_limit" => Error("grant_limit"),
-                "plugin_index_not_ready" => Error("plugin_index_not_ready"),
-                "protected_input_quota_exceeded" => Error("protected_input_quota_exceeded"),
-                "plugin_storage_quota_exceeded" => Error("plugin_storage_quota_exceeded"),
-                "system_action_pending" => Error("system_action_pending"),
-                _ => UNAVAILABLE,
-            },
-            reeflat_runner::Rejection::Fault(reeflat_runner::Failure::Busy) => BUSY,
-            reeflat_runner::Rejection::Fault(
-                reeflat_runner::Failure::Deadline | reeflat_runner::Failure::Result,
-            ) => Error("execution_limit"),
-            _ => Error("execution_failed"),
-        })
+        result
+            .map(|value| (value, importing.load(Ordering::Relaxed)))
+            .map_err(|e| match e {
+                reeflat_runner::Rejection::Unknown => Error("plugin_outcome_unknown"),
+                reeflat_runner::Rejection::Code(c) => match c.as_str() {
+                    "conflict" => CONFLICT,
+                    "invalid_argument" => INVALID,
+                    "forbidden" => DENIED,
+                    "not_found" => MISSING,
+                    "body_too_large" => LARGE,
+                    "plugin_outcome_unknown" => Error("plugin_outcome_unknown"),
+                    "external_change" => CHANGED,
+                    "insufficient_storage" => Error("insufficient_storage"),
+                    "unknown" => UNKNOWN,
+                    "grant_limit" => Error("grant_limit"),
+                    "plugin_index_not_ready" => Error("plugin_index_not_ready"),
+                    "protected_input_quota_exceeded" => Error("protected_input_quota_exceeded"),
+                    "plugin_storage_quota_exceeded" => Error("plugin_storage_quota_exceeded"),
+                    "system_action_pending" => Error("system_action_pending"),
+                    _ => UNAVAILABLE,
+                },
+                reeflat_runner::Rejection::Fault(reeflat_runner::Failure::Busy) => BUSY,
+                reeflat_runner::Rejection::Fault(
+                    reeflat_runner::Failure::Deadline | reeflat_runner::Failure::Result,
+                ) => Error("execution_limit"),
+                _ => Error("execution_failed"),
+            })
     }
     pub(super) fn delegate(&self, ctx: &Context, op: &str, v: &Value) -> Result<CallEffect> {
         let actor = caller(ctx)?.clone();

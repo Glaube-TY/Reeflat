@@ -71,6 +71,13 @@ export function readRecordBasis(typeKey, entityId) { return getRecord(typeKey, e
 export function updateRecord(typeKey, entityId, options) { return globalThis.reeflat.updateRecord(typeKey, entityId, options); }
 export function deleteRecord(typeKey, entityId, options) { return globalThis.reeflat.deleteRecord(typeKey, entityId, options); }
 export function restoreRecord(typeKey, entityId, options) { return globalThis.reeflat.restoreRecord(typeKey, entityId, options); }
+export function importChunkHash(chunk,nextHash) { return globalThis.reeflat.importChunkHash(chunk,nextHash); }
+export function startRecordImport(jobId,typeKey,sourceHash) { return globalThis.reeflat.startRecordImport(jobId,typeKey,sourceHash); }
+export function recordImportStatus(jobId) { return globalThis.reeflat.recordImportStatus(jobId); }
+export function advanceRecordImport(jobId,offset,chunk,nextHash) { return globalThis.reeflat.advanceRecordImport(jobId,offset,chunk,nextHash); }
+export function resumeRecordImport(jobId) { return globalThis.reeflat.resumeRecordImport(jobId); }
+export function cancelRecordImport(jobId) { return globalThis.reeflat.cancelRecordImport(jobId); }
+export function clearRecordImport(jobId) { return globalThis.reeflat.clearRecordImport(jobId); }
 export function pendingRecordWrites() { return globalThis.reeflat.pendingRecordWrites(); }
 export function recordWriteOutcome(requestId) { return globalThis.reeflat.recordWriteOutcome(requestId); }
 export function forgetRecordWrite(requestId) { return globalThis.reeflat.forgetRecordWrite(requestId); }

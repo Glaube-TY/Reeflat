@@ -3,7 +3,7 @@
   const own = Object.hasOwn, create = Object.create;
   const resolve = Promise.resolve.bind(Promise);
   const failures = new WeakMap(), remember = WeakMap.prototype.set.bind(failures), failure = WeakMap.prototype.get.bind(failures);
-  const failureCodes = new Set(['invalid_argument','not_found','conflict','forbidden','capability_unavailable','body_too_large','plugin_storage_quota_exceeded','plugin_index_not_ready','plugin_ui_unavailable','plugin_outcome_unknown','unknown','external_change','protected_input_quota_exceeded','grant_limit','system_action_pending']);
+  const failureCodes = new Set(['invalid_argument','not_found','conflict','forbidden','capability_unavailable','body_too_large','plugin_storage_quota_exceeded','plugin_index_not_ready','plugin_ui_unavailable','plugin_outcome_unknown','unknown','external_change','protected_input_quota_exceeded','insufficient_storage','grant_limit','system_action_pending']);
   const allowsFailure = Set.prototype.has.bind(failureCodes);
   const handlers = create(null), intervals = create(null), registeredViews = create(null);
   const entitySources = create(null);
@@ -148,6 +148,13 @@
     readBase64File(fileId, options = {}) { return call('files.read',{...options,fileId,encoding:'base64'}); },
     writeAttachmentChunk(request) { return call('data.attachment.write', request); },
     readAttachmentChunk(request) { return call('data.attachment.read', request); },
+    importChunkHash(chunk,nextHash) { return call('data.import.hash',{chunk,nextHash}); },
+    startRecordImport(jobId,typeKey,sourceHash) { return call('data.import.start',{jobId,typeKey,sourceHash}); },
+    recordImportStatus(jobId) { return call('data.import.status',{jobId}); },
+    advanceRecordImport(jobId,offset,chunk,nextHash) { return call('data.import.advance',{jobId,offset,chunk,nextHash}); },
+    resumeRecordImport(jobId) { return call('data.import.resume',{jobId}); },
+    cancelRecordImport(jobId) { return call('data.import.cancel',{jobId}); },
+    clearRecordImport(jobId) { return call('data.import.clear',{jobId}); },
     commitRecords(request) { return call('data.commit',request); },
     createRecord(typeKey, options) { return call('data.create',{...options,typeKey}); },
     patchRecord(typeKey, entityId, options) { return call('data.patch',{...options,typeKey,entityId}); },
