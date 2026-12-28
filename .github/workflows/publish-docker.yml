@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/workbench.tar"
           docker buildx create --name release --driver docker-container --use
-          docker buildx build --platform linux/amd64 --target workbench --network none --provenance=mode=max --output "type=oci,dest=$archive" --metadata-file "$RUNNER_TEMP/build.json" .
+          docker buildx build --platform linux/amd64 --target workbench --network none --provenance=mode=max --output "type=oci,oci-artifact=false,dest=$archive" --metadata-file "$RUNNER_TEMP/build.json" .
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           test "sha256:$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d' ' -f1)" = "$digest"

@@ -29,6 +29,7 @@ assert.equal(build.steps.find(step => step.uses?.startsWith('actions/upload-arti
 const compile = build.steps.map(step => step.run).join('\n')
 assert.equal(compile.match(/docker buildx build/g)?.length, 1)
 for (const flag of ['--platform linux/amd64', '--target workbench', '--provenance=mode=max', '--healthcheck', 'compose run --rm --no-deps init']) assert.ok(compile.includes(flag))
+assert.ok(compile.includes('--output "type=oci,oci-artifact=false,dest=$archive"'))
 const release = publish.steps.at(-1)
 assert.deepEqual(Object.keys(release.env).sort(), ['ACR_PASSWORD', 'ACR_REGISTRY', 'ACR_USERNAME', 'EXPECTED', 'GH_TOKEN', 'MODE'])
 assert.equal(release.env.MODE, '${{ inputs.mode }}')
