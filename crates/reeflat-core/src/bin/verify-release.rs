@@ -1,4 +1,4 @@
-use reeflat_core::update::verify_archive;
+use reeflat_core::update::{RELEASE_ROOT_KEY, verify_archive};
 use std::{
     fs::{File, read_to_string},
     io::Read,
@@ -7,8 +7,10 @@ use std::{
 
 fn verify() -> Option<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [directory, public, channel] = args.as_slice() else {
-        return None;
+    let (directory, root, channel) = match args.as_slice() {
+        [directory, channel] => (directory, RELEASE_ROOT_KEY?.to_owned(), channel),
+        [directory, public, channel] => (directory, read_to_string(public).ok()?, channel),
+        _ => return None,
     };
     let folder = Path::new(directory);
     let mut raw = Vec::new();
@@ -17,7 +19,7 @@ fn verify() -> Option<()> {
         .take(65537)
         .read_to_end(&mut raw)
         .ok()?;
-    let doc = verify_archive(&raw, channel.to_str()?, read_to_string(public).ok()?.trim()).ok()?;
+    let doc = verify_archive(&raw, channel.to_str()?, root.trim()).ok()?;
     for (kind, item) in doc["assets"].as_object()? {
         if kind == "docker" {
             continue;

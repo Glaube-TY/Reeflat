@@ -121,8 +121,9 @@ impl Updates {
     fn publish(&self, mut next: Value) -> Value {
         let mut current = self.state.lock().unwrap();
         next["sequence"] = json!(current["sequence"].as_u64().unwrap_or_default() + 1);
-        *current = next.clone();
-        next
+        *current = next;
+        drop(current);
+        self.snapshot()
     }
     fn preferences(&self, action: &str, value: &Value) -> Outcome<Value> {
         installation_updates(&self.profile, action, value.to_string().as_bytes()).map_err(|e| e.0)
@@ -344,7 +345,12 @@ impl Updates {
 fn scheduler_and_authorization() {
     let settings = tempfile::tempdir().unwrap();
     let updates = Updates::new(settings.path().to_owned(), "development", Weak::new());
+    *updates.boot.lock().unwrap() = json!({"postUpdate":{"outcome":"verified"}});
+    updates.protection("pending");
     let first = updates.dispatch("update.snapshot", &json!({})).unwrap();
+    assert_eq!(first["postUpdate"]["outcome"], "verified");
+    assert_eq!(first["snapshotProtection"], "pending");
+    assert_eq!(first, updates.snapshot());
     assert_eq!(first["phase"], "idle");
     assert!(due(&first["preferences"], now_ms(), false));
     let mut prefs = first["preferences"].clone();

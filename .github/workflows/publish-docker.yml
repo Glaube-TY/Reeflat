@@ -2,10 +2,12 @@ name: Publish Docker
 on:
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: Build and smoke test only
-        type: boolean
-        default: true
+      mode:
+        description: Build only, publish drill tags, or publish the release
+        type: choice
+        required: true
+        options: [dry_run, drill, release]
+        default: dry_run
 permissions:
   contents: read
 concurrency:
@@ -76,7 +78,7 @@ jobs:
           docker compose exec -T workbench /reeflat-server --healthcheck
           docker compose run --rm --no-deps init
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.dry_run == false && github.ref == 'refs/heads/main'
+        if: (inputs.mode == 'drill' || inputs.mode == 'release') && github.repository == 'Glaube-TY/Reeflat' && github.ref == 'refs/heads/main'
         with:
           name: workbench
           path: ${{ runner.temp }}/workbench.tar
@@ -84,7 +86,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    if: inputs.dry_run == false && github.repository == 'Glaube-TY/Reeflat' && github.ref == 'refs/heads/main'
+    if: (inputs.mode == 'drill' || inputs.mode == 'release') && github.repository == 'Glaube-TY/Reeflat' && github.ref == 'refs/heads/main'
     environment: release-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -98,6 +100,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - name: Publish the verified digest
         env:
+          MODE: ${{ inputs.mode }}
           EXPECTED: ${{ needs.build.outputs.digest }}
           GH_TOKEN: ${{ github.token }}
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
@@ -105,15 +108,23 @@ jobs:
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
           set -euo pipefail
+          case "$MODE" in
+            drill) tag=drill ;;
+            release) tag=0.0.1 ;;
+            *) exit 1 ;;
+          esac
           export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
           trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
           test "sha256:$(skopeo inspect --raw oci-archive:workbench.tar | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
           publish() {
-            local target="docker://$1:0.0.1"
+            local target="docker://$1:$tag"
             skopeo copy --all --preserve-digests oci-archive:workbench.tar "$target"
-            test "sha256:$(skopeo inspect --raw "$target" | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+            local digest
+            digest="sha256:$(skopeo inspect --raw "$target" | sha256sum | cut -d' ' -f1)"
+            test "$digest" = "$EXPECTED"
+            echo "${1#*/}:$tag $digest" >> "$GITHUB_STEP_SUMMARY"
           }
-          if [[ -n "$ACR_REGISTRY$ACR_USERNAME$ACR_PASSWORD" ]]; then
+          if [[ "$MODE" == drill || -n "$ACR_REGISTRY$ACR_USERNAME$ACR_PASSWORD" ]]; then
             [[ "$ACR_REGISTRY" == crpi-ozctlaryf67o3f3g.cn-chengdu.personal.cr.aliyuncs.com && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]
             printf '%s' "$ACR_PASSWORD" | skopeo login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY"
           fi

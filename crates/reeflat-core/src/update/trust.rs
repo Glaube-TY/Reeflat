@@ -3,7 +3,7 @@ use crate::workspace::{ApplicationSettings, Error};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const RELEASE_ROOT_KEY: Option<&str> = None;
+pub const RELEASE_ROOT_KEY: Option<&str> = Some("8E7/OxE388gD9u9KWE3Fid1Gd+yuRaEom3F/ZRIvbN4=");
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Floor {

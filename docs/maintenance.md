@@ -52,7 +52,7 @@ GitHub 从同一仓库对应版本标签获取同一文件。
 Rust 先审查 64 KiB 上限、重复键、必需能力、信任链和有效期。
 同版也校验。按频道持久记录最高序号和摘要，跨频道维护代次与安装下限。
 安装包上限 256 MiB，摘要和长度受整份签名保护。
-根未配置时不接受更新。单独下载的校验和不能代替独立可信的发行公钥。
+客户端内置发行根公钥。单独下载的校验和不能代替独立可信的发行公钥。
 
 自动检查不触发安装。用户确认后先排空写入并固定快照。
 工作台持续交互心跳后才确认启动。安全模式保留保护。
@@ -72,7 +72,8 @@ Rust 先审查 64 KiB 上限、重复键、必需能力、信任链和有效期�
   sequence、notes、expiresAt。可选 docker 对象提供 sha256。
   目录放置标准命名的安装器、便携 ZIP 和 arm64-v8a APK。
 - `verify 产物目录 根公钥` 复算签名和文件摘要。
-  再用 `cargo run --locked -p reeflat-core --bin verify-release -- 产物目录 根公钥 频道` 独立复验。
+  再用 `cargo run --locked -p reeflat-core --bin verify-release -- 产物目录 频道` 按内置根独立复验。
+  隔离演练可在频道前指定演练根公钥文件。
 - `--plan 库存文件 候选清单 根公钥` 只输出计划。库存包含 bucket、
   heads、history 和路径到强 ETag 的 objects。每频道历史从新到旧排列。
   非空 head 记录 sha256 和 etag，空频道用 null。
