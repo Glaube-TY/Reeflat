@@ -328,17 +328,18 @@ pub(in crate::workspace::catalog) fn config_valid(kind: &str, v: &Value) -> bool
         _ => false,
     }
 }
+pub(in crate::workspace::catalog) const FEATURES: [&str; 8] = [
+    SPARSE_FORMAT,
+    "record-indexes@1",
+    "record-aggregate@1",
+    "record-search@1",
+    "dataset-query@1",
+    "entity-summary@1",
+    "domain-invalidation@1",
+    "bulk-import@1",
+];
 fn features(m: &Value) -> Result<()> {
-    let known = [
-        SPARSE_FORMAT,
-        "record-indexes@1",
-        "record-aggregate@1",
-        "record-search@1",
-        "dataset-query@1",
-        "entity-summary@1",
-        "domain-invalidation@1",
-        "bulk-import@1",
-    ];
+    let known = FEATURES;
     if let Some(list) = m.get("requiredFeatures") {
         let names = strings(list, known.len()).map_err(|_| UNSUP)?;
         require(

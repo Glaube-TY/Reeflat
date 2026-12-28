@@ -8,6 +8,61 @@ enum Source {
 }
 pub(super) use safety::Safety;
 struct PlatformFiles;
+
+impl Package {
+    pub fn supported_features() -> &'static [&'static str] {
+        &FEATURES
+    }
+
+    pub fn resource(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
+
+    pub fn check_installation(&self, previous: Option<&Package>) -> Result<()> {
+        require(!reserved(self.key()), Error("reserved_key"))?;
+        compatible(&self.manifest)?;
+        if let Some(old) = previous {
+            require(old.key() == self.key(), CONFLICT)?;
+            Host::upgrade(&json!({"descriptor":old.manifest,"source":"user"}), self)?;
+        }
+        self.installation(
+            "00000000-0000-7000-8000-000000000000",
+            i64::from(previous.is_some()),
+            Source::Local,
+            true,
+            true,
+        )?;
+        self.service(false)?;
+        Ok(())
+    }
+
+    fn installation(
+        &self,
+        installation: &str,
+        revision: i64,
+        origin: Source,
+        installed: bool,
+        enabled: bool,
+    ) -> Result<Value> {
+        let source = origin.name();
+        let mut value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":self.manifest,"digest":self.digest,"source":source,"installed":installed,"enabled":enabled});
+        if matches!(origin, Source::Local) {
+            value["origin"] = json!("local");
+        }
+        require(canonical(&value)?.len() <= 131072, PACKAGE)?;
+        Ok(value)
+    }
+}
+
+impl Source {
+    fn name(&self) -> &'static str {
+        if matches!(self, Self::Bundled) {
+            "bundled"
+        } else {
+            "user"
+        }
+    }
+}
 fn reserved(key: &str) -> bool {
     matches!(
         key,
@@ -289,11 +344,7 @@ impl Host {
         installed: bool,
         enabled: bool,
     ) -> Result<Value> {
-        let source = if matches!(origin, Source::Bundled) {
-            "bundled"
-        } else {
-            "user"
-        };
+        let source = origin.name();
         if source == "user" {
             selection::local(old)?;
         }
@@ -325,12 +376,7 @@ impl Host {
         } else {
             (id()?, 0)
         };
-        let mut value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":p.manifest,"digest":p.digest,"source":source,"installed":installed,"enabled":enabled});
-        if matches!(origin, Source::Local) {
-            value["origin"] = json!("local");
-        }
-        require(canonical(&value)?.len() <= 131072, PACKAGE)?;
-        Ok(value)
+        p.installation(&installation, revision, origin, installed, enabled)
     }
     fn store(&self, old: Option<&Value>, value: Value) -> Result<Value> {
         let key = string(&value["descriptor"], "key");
