@@ -54,8 +54,13 @@ impl Hub {
         self.slots.retain(|_, w| !Arc::ptr_eq(&w.source, binding));
     }
     pub fn retire(&mut self, key: &str) {
-        self.slots
-            .retain(|_, w| w.source.key() != key && w.target.key() != key);
+        self.slots.retain(|_, w| {
+            if w.target.key() == key {
+                w.closed = true;
+                w.queue.clear();
+            }
+            w.source.key() != key
+        });
         self.subscriptions
             .retain(|_, s| s.binding.as_ref().is_none_or(|b| b.key() != key));
         self.jobs.remove(key);
@@ -157,16 +162,18 @@ impl Host {
             } else {
                 self.project(&source, &target, &request)
             };
-            let message = {
+            let (message, closed) = {
                 let mut h = self.hub.lock().unwrap();
                 let Some(w) = h.slots.get_mut(&slot).filter(|w| w.id == id) else {
                     return true;
                 };
-                if !source.live() || !target.live() || projection.is_err() {
+                if !source.live() {
                     h.slots.remove(&slot);
                     return true;
                 }
-                let value = projection.unwrap();
+                let unavailable = !target.live() || projection.is_err();
+                let closed = w.closed || unavailable;
+                let value = projection.unwrap_or(Value::Null);
                 if !closed
                     && !event
                     && (w.last == value || self.revision.load(Ordering::Acquire) != revision)
@@ -176,12 +183,18 @@ impl Host {
                 w.last = value.clone();
                 w.sequence += 1;
                 let seq = w.sequence;
-                if closed {
+                let message = if closed {
                     h.slots.remove(&slot);
-                    json!({"subscriptionId":id,"sequence":seq,"kind":"closed","code":"plugin_event_overflow"})
+                    let code = if unavailable {
+                        "capability_unavailable"
+                    } else {
+                        "plugin_event_overflow"
+                    };
+                    json!({"subscriptionId":id,"sequence":seq,"kind":"closed","code":code})
                 } else {
                     json!({"subscriptionId":id,"sequence":seq,"kind":if event{"event"}else{"changed"},"value":value})
-                }
+                };
+                (message, closed)
             };
             if self
                 .guest(

@@ -1,4 +1,5 @@
 use super::*;
+mod resilience;
 pub(super) mod services;
 use std::io::{Cursor, Write};
 const PROVIDER: &str = r#"let value=1;
@@ -392,7 +393,7 @@ fn independent_services_and_revocation() -> Result<()> {
     let optional = Package::inspect(&archive(&optional, CONSUMER))?;
     assert!(h.providers(&optional)?.is_empty());
     let first = install(&h, &a, PROVIDER, true);
-    assert_eq!(h.providers(&optional)?.len(), 1);
+    assert!(h.providers(&optional)?.is_empty());
     assert_eq!(h.providers(&required)?.len(), 1);
     assert_eq!(first["revision"], 0);
     let provider = h.binding("provider")?;

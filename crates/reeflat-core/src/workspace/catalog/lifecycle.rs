@@ -415,6 +415,9 @@ impl Host {
         let mut result = vec![];
         for (group, key) in [("dependencies", "key"), ("apiDependencies", "provider")] {
             for dep in array(&p.manifest, group) {
+                if dep["required"] != true {
+                    continue;
+                }
                 let candidate = self.binding(string(dep, key)).ok().filter(|provider| {
                     provider.key() != p.key()
                         && (key == "key"
@@ -423,15 +426,12 @@ impl Host {
                                     && op.descriptor.domain_operation_key == dep["operationKey"]
                             }))
                 });
-                if let Some(provider) = candidate {
-                    if !result
-                        .iter()
-                        .any(|entry: &Weak<Binding>| entry.as_ptr() == Arc::as_ptr(&provider))
-                    {
-                        result.push(Arc::downgrade(&provider));
-                    }
-                } else {
-                    require(dep["required"] != true, UNAVAILABLE)?;
+                let provider = candidate.ok_or(UNAVAILABLE)?;
+                if !result
+                    .iter()
+                    .any(|entry: &Weak<Binding>| entry.as_ptr() == Arc::as_ptr(&provider))
+                {
+                    result.push(Arc::downgrade(&provider));
                 }
             }
         }

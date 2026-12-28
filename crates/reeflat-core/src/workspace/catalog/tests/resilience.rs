@@ -1,0 +1,174 @@
+use super::*;
+
+fn with_extensions(test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>) -> Result<()> {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    static SYNC_SQL: AtomicU64 = AtomicU64::new(0);
+    let _fixture = services::service_fixture();
+    let (parent, _proof, root) = crate::workspace::tests::create()?;
+    let settings = parent.path().join("settings");
+    std::fs::create_dir(&settings)?;
+    let host = Host::new(
+        Arc::new(root),
+        Options {
+            settings,
+            installation: id()?,
+            backend: "windows".into(),
+            frontend: "desktop".into(),
+            capabilities: vec![],
+            platform: None,
+            force_safe: false,
+        },
+        vec![],
+    )?;
+    let api = host.api();
+    let status = call(&api, "platform.extensions.trust.status", json!({}));
+    call(
+        &api,
+        "platform.extensions.trust.set",
+        json!({"context":host.context,"state":status["state"],"value":"trusted"}),
+    );
+    assert!(!host.replication_mounted());
+    for db in &mut host.root.inner.lock().unwrap().db {
+        db.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && [
+                        "sync_outbox",
+                        "sync_entity_clock",
+                        "hub_sync_checkpoint",
+                        "sync-v1-binding",
+                        "bucket-binding",
+                        "bucket-lan",
+                        "sync_inbox",
+                    ]
+                    .iter()
+                    .any(|name| sql.contains(name))
+                {
+                    SYNC_SQL.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+    }
+    let result = test(&host, &api);
+    assert!(!host.replication_mounted());
+    assert_eq!(SYNC_SQL.load(Ordering::Relaxed), 0);
+    {
+        let stores = host.root.inner.lock().unwrap();
+        assert!(
+            !stores
+                .g
+                .directory(&stores.path)
+                .join("sync.sqlite")
+                .try_exists()?
+        );
+    }
+    host.close();
+    result
+}
+
+fn toggle(host: &Host, key: &str, enabled: bool) {
+    call(
+        &host.api(),
+        "platform.plugins.enable",
+        json!({"key":key,"revision":host.previous(key).unwrap()["revision"],"enabled":enabled}),
+    );
+}
+
+fn uninstall(host: &Host, key: &str) {
+    call(
+        &host.api(),
+        "platform.plugins.uninstall",
+        json!({"key":key,"revision":host.previous(key).unwrap()["revision"]}),
+    );
+}
+
+#[test]
+fn optional_providers_do_not_own_the_consumer() -> Result<()> {
+    let script = r#"let notices=[],draft=0;
+reeflat.registerOperation('draft',()=>++draft);
+reeflat.registerOperation('source',()=>reeflat.invokeApi('provider','sample','provider/read',null));
+reeflat.registerOperation('observe',async()=>{
+ for(const events of [false,true])await reeflat.watchApi('provider','sample','provider/read',null,e=>notices.push(e),events);
+ return true;
+});
+reeflat.registerOperation('notices',()=>notices);"#;
+    for provider_first in [true, false] {
+        with_extensions(|host, api| {
+            let mut provider =
+                manifest("provider", PROVIDER, &[("read", "read"), ("send", "write")]);
+            let mut consumer = manifest(
+                "consumer",
+                script,
+                &[
+                    ("draft", "write"),
+                    ("source", "read"),
+                    ("observe", "write"),
+                    ("notices", "read"),
+                ],
+            );
+            consumer["dependencies"] = json!([{"key":"provider","required":false}]);
+            consumer["apiDependencies"] = json!([{"provider":"provider","apiContractKey":"sample","operationKey":"read","required":false}]);
+            if provider_first {
+                install(host, &provider, PROVIDER, true);
+            }
+            install(host, &consumer, script, true);
+            let editor = host.binding("consumer")?;
+            assert_eq!(call(api, "consumer/draft", Value::Null), 1);
+            if !provider_first {
+                install(host, &provider, PROVIDER, true);
+            }
+            for step in 0..3 {
+                assert_eq!(call(api, "consumer/source", Value::Null), 1);
+                assert_eq!(call(api, "consumer/observe", Value::Null), true);
+                assert_eq!(host.resources_in_use().1, 2);
+                let prior = host.binding("provider")?;
+                match step {
+                    0 => toggle(host, "provider", false),
+                    1 => uninstall(host, "provider"),
+                    _ => {
+                        prior.close();
+                        host.retire();
+                    }
+                }
+                assert!(!prior.current());
+                assert!(
+                    editor.current(),
+                    "provider_first={provider_first} step={step}"
+                );
+                assert!(Arc::ptr_eq(&editor, &host.binding("consumer")?));
+                let unavailable = api.invoke(
+                    &Context::default(),
+                    "consumer/source",
+                    Some(&raw(&Value::Null)?),
+                );
+                assert_eq!(unavailable.error.unwrap().code(), "capability_unavailable");
+                match step {
+                    0 => toggle(host, "provider", true),
+                    1 => {
+                        provider["version"] = json!("1.0.1");
+                        install(host, &provider, PROVIDER, true);
+                    }
+                    _ => host.refresh(),
+                }
+                assert!(!Arc::ptr_eq(&prior, &host.binding("provider")?));
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let notices = call(api, "consumer/notices", Value::Null);
+                    let events = notices.as_array().unwrap();
+                    if events.len() == (step + 1) * 2 {
+                        assert!(events.iter().all(|event| event["kind"] == "closed"
+                            && event["code"] == "capability_unavailable"));
+                        break;
+                    }
+                    assert!(Instant::now() < until, "{notices}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(host.resources_in_use().1, 0);
+                assert_eq!(call(api, "consumer/draft", Value::Null), step + 2);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
