@@ -1,6 +1,9 @@
 use super::*;
 use base64::engine::general_purpose::URL_SAFE;
 use std::cmp::Ordering;
+mod aggregate;
+#[cfg(test)]
+mod analytics_tests;
 #[cfg(test)]
 mod measurements;
 mod secondary;
@@ -55,7 +58,7 @@ impl Session<'_> {
     pub(in crate::workspace::records::session) fn read_page(
         &self,
         v: &Value,
-        list: bool,
+        operation: &str,
         exact: bool,
     ) -> Result<Value> {
         self.check(false)?;
@@ -75,7 +78,7 @@ impl Session<'_> {
             stores.check()?;
             require(stores.g == generation, CHANGED)?;
             database::verify_generation(&state, 1, &generation)?;
-            if list {
+            if operation != "data.get" {
                 let writer = &stores.db[1];
                 writer
                     .prepare_cached(
@@ -95,7 +98,7 @@ impl Session<'_> {
             generation,
             revision,
         };
-        let result = self.query_records(&snapshot, v, list, exact);
+        let result = self.query_records(&snapshot, v, operation, exact);
         snapshot.state.execute_batch("ROLLBACK")?;
         let stores = read_lock(self.root);
         stores.check()?;
@@ -108,7 +111,7 @@ impl Session<'_> {
         &self,
         snapshot: &Snapshot,
         v: &Value,
-        list: bool,
+        operation: &str,
         exact: bool,
     ) -> Result<Value> {
         let db = &snapshot.state;
@@ -148,7 +151,7 @@ impl Session<'_> {
             }
             Ok((fields, heads))
         };
-        if !list {
+        if operation == "data.get" {
             let entity = string(v, "entityId");
             let (record, heads) = row(entity, load_row(db, &group, entity)?.ok_or(MISS)?)?;
             return Ok(if v["withHeads"] == true {
@@ -195,6 +198,15 @@ impl Session<'_> {
             )?
         }
 
+        if operation == "data.aggregate" {
+            return self.aggregate(
+                snapshot,
+                v,
+                plan.as_ref(),
+                &names,
+                |id, r| Ok(row(id, r)?.0),
+            );
+        }
         let generation: i64 =
             db.query_row("SELECT revision FROM sparse_clock", [], |r| r.get(0))?;
         let mut query = v.clone();

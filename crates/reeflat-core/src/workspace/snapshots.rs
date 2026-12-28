@@ -347,6 +347,7 @@ impl Root {
             }
         })?;
         Ok(Self {
+            aggregate_pages: Mutex::default(),
             record_index: Mutex::default(),
             cursor_key,
             inner,

@@ -352,6 +352,7 @@ struct WriteTurns {
     advanced: std::sync::Condvar,
 }
 pub struct Root {
+    aggregate_pages: Mutex<std::collections::VecDeque<(String, Arc<Value>)>>,
     record_index: Mutex<()>,
     cursor_key: ring::hmac::Key,
     writes: WriteTurns,

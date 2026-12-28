@@ -18,7 +18,7 @@ pub trait Authority: Send + Sync {
         &[]
     }
     fn record_index_kind(&self, _key: &str, _field: &str) -> &str {
-        "text"
+        ""
     }
     fn reference(&self, _intent: &str, _fields: &Value, _creating: bool) -> bool {
         false
@@ -78,6 +78,10 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             "requestId expectedRevision manifest offset name mime ?predecessor ?contentBase64",
         ),
         "data.get" => (false, "typeKey entityId ?includeDeleted ?withHeads"),
+        "data.aggregate" => (
+            false,
+            "typeKey metrics ?groupBy ?filters ?deleted ?date ?limit ?cursor ?maxGroups ?maxRows",
+        ),
         "data.list" => (
             false,
             "typeKey ?filters ?anyFilters ?deleted ?limit ?cursor ?descending ?orderBy",
@@ -206,7 +210,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             ARG,
         )?;
         if item.is_null()
-            && (k == "cursor" && operation == "data.list"
+            && (k == "cursor" && matches!(operation, "data.list" | "data.aggregate")
                 || k == "mime" && operation.starts_with("files.")
                 || scoped && k == "expectedHash")
         {
@@ -230,7 +234,11 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                 "revision" | "expectedRevision" | "offset" | "totalBytes" | "ascendingWindow" => {
                     item.as_i64().is_some_and(|n| n >= 0)
                 }
-                "limit" | "maxTextBytes" => item.as_i64().is_some_and(|n| n > 0),
+                "limit" | "maxTextBytes" | "maxRows" | "maxGroups" => {
+                    item.as_i64().is_some_and(|n| n > 0)
+                }
+                "metrics" | "groupBy" => item.is_array(),
+                "date" => item.is_object(),
                 "values" | "manifest" | "readHeads" | "filter" | "blob" => item.is_object(),
                 "filters" | "anyFilters" | "mutations" | "edits" | "items" | "fileIds" => {
                     item.is_array()
@@ -307,13 +315,13 @@ impl Session<'_> {
     }
     pub fn record_page(&self, input: &[u8]) -> Result<Value> {
         let (_, query) = arguments("data.list", input)?;
-        self.read_page(&query, true, false)
+        self.read_page(&query, "data.list", false)
     }
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
         let (write, request) = arguments(operation, input)?;
         self.check(write)?;
-        if matches!(operation, "data.get" | "data.list") {
-            return self.read_page(&request, operation == "data.list", true);
+        if matches!(operation, "data.get" | "data.list" | "data.aggregate") {
+            return self.read_page(&request, operation, true);
         }
         if operation.starts_with("data.attachment.") {
             return self.asset(&request, write);

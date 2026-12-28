@@ -26,16 +26,16 @@ pub(super) fn read_lock(root: &Root) -> TimedRead<'_> {
     }
 }
 #[derive(Default, Serialize, Debug)]
-struct Costs {
+pub(super) struct Costs {
     sql: usize,
     sync_sql: usize,
-    candidates: usize,
-    indexed: bool,
+    pub(super) candidates: usize,
+    pub(super) indexed: bool,
     fullscan: i32,
     sorts: i32,
     steps: i32,
 }
-thread_local! {static PAGE: std::cell::RefCell<Costs>=std::cell::RefCell::default();}
+thread_local! {pub(super) static PAGE: std::cell::RefCell<Costs>=std::cell::RefCell::default();}
 pub(super) fn visited(count: usize, indexed: bool) {
     PAGE.with_borrow_mut(|p| {
         p.indexed = indexed;
@@ -72,7 +72,7 @@ pub(super) fn observe(db: &Connection) {
         }),
     )
 }
-struct Reader(Vec<Value>);
+pub(super) struct Reader(Vec<Value>);
 impl Authority for Reader {
     fn current(&self) -> bool {
         true
@@ -81,12 +81,12 @@ impl Authority for Reader {
         &self.0
     }
 }
-fn ranked() -> Reader {
+pub(super) fn ranked() -> Reader {
     Reader(vec![
         json!({"collection":"items","field":"rank","direction":"asc"}),
     ])
 }
-fn declare_items(root: &Root) -> Result<()> {
+pub(super) fn declare_items(root: &Root) -> Result<()> {
     root.declare_records("notes",&encode(&json!({"format":1,"types":[{"key":"items","idKey":"itemId","fields":{"rank":{"type":"integer","nullable":true,"minimum":-1000000,"maximum":1000000}}}]}))?)
 }
 fn insert(reader: &Session<'_>, rank: Value) -> Result<String> {
@@ -131,7 +131,7 @@ fn fixed_index_writes_and_reopens() -> Result<()> {
     Ok(())
 }
 
-fn seed(root: &Root, count: i64) -> Result<()> {
+pub(super) fn seed(root: &Root, count: i64) -> Result<()> {
     let mut stores = root.inner.lock().unwrap();
     let tx = stores.db[1].transaction()?;
     let group = collection("notes", "items");

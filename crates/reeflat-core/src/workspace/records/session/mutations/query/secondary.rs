@@ -391,16 +391,14 @@ impl Index<'_> {
     }
 }
 impl Session<'_> {
-    pub(super) fn indexed_page(
+    fn secondary<'a>(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &'a Snapshot,
         v: &Value,
         plan: Option<&Value>,
-        anchor: Option<&Value>,
-        exact: bool,
-    ) -> Result<(Vec<String>, i64)> {
+    ) -> Result<Index<'a>> {
         let key = string(v, "typeKey");
-        let order = v["orderBy"].as_str().unwrap_or("createdAt");
+
         let hints = self
             .authority
             .record_indexes()
@@ -431,14 +429,24 @@ impl Session<'_> {
                 .map(|c| (&c.id, &c.kind))
                 .collect::<Vec<_>>(),
         ))?;
-        let index = Index {
+        Ok(Index {
             snapshot,
             group: collection(&self.module, key),
             declaration,
             fields,
             typed: plan.is_some(),
-        };
-        index.page(
+        })
+    }
+    pub(super) fn indexed_page(
+        &self,
+        snapshot: &Snapshot,
+        v: &Value,
+        plan: Option<&Value>,
+        anchor: Option<&Value>,
+        exact: bool,
+    ) -> Result<(Vec<String>, i64)> {
+        let order = v["orderBy"].as_str().unwrap_or("createdAt");
+        self.secondary(snapshot, v, plan)?.page(
             self.root,
             v,
             order,
@@ -446,5 +454,51 @@ impl Session<'_> {
             plan.map_or("entityId", |p| string(p, "idKey")),
             exact,
         )
+    }
+}
+
+impl Session<'_> {
+    pub(super) fn filtered_source(
+        &self,
+        snapshot: &Snapshot,
+        v: &Value,
+        plan: Option<&Value>,
+    ) -> Result<(Connection, String, Vec<Sql>)> {
+        let index = self.secondary(snapshot, v, plan)?;
+        for filter in v["filters"].as_array().into_iter().flatten() {
+            let Some(column) = index.fields.get(string(filter, "field")) else {
+                continue;
+            };
+            let op = match string(filter, "op") {
+                "eq" => "=",
+                "lt" => "<",
+                "lte" => "<=",
+                "gt" => ">",
+                "gte" => ">=",
+                _ => continue,
+            };
+            let Some(key) = column.key(&filter["value"]) else {
+                continue;
+            };
+            let (name, hint) = if column.number() {
+                ("number_key", "record_number_order")
+            } else {
+                ("text_key", "record_text_order")
+            };
+            let (db, _) = index.ready(self.root)?;
+            return Ok((
+                db,
+                format!(
+                    "SELECT entity_id FROM record_index_rows INDEXED BY {hint} WHERE collection=? AND field_id=? AND deleted=? AND {name} IS NOT NULL AND {name}{op}?"
+                ),
+                vec![
+                    Sql::Text(index.group),
+                    Sql::Text(column.id.clone()),
+                    Sql::Integer((v["deleted"] == true).into()),
+                    key,
+                ],
+            ));
+        }
+        Err(ARG)
     }
 }
