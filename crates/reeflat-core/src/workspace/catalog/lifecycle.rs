@@ -134,7 +134,8 @@ impl Host {
         }
         Ok(())
     }
-    fn archive(&self, m: &Value) -> Result<PathBuf> {
+    fn archive(&self, m: &Value, hash: &str) -> Result<PathBuf> {
+        require(valid_digest(hash), BAD)?;
         let key = string(m, "key");
         require(plugin_key(key) && leaf(key), BAD)?;
         let s = self.root.inner.lock().unwrap();
@@ -146,7 +147,7 @@ impl Host {
                 "plugins"
             })
             .join(key)
-            .join("package.zip"))
+            .join(format!("{hash}.zip")))
     }
     pub(super) fn package(&self, record: &Value) -> Result<Arc<Package>> {
         let m = &record["descriptor"];
@@ -156,7 +157,10 @@ impl Host {
                 .cloned()
                 .ok_or(UNAVAILABLE)?
         } else {
-            Arc::new(Package::inspect(&read(&self.archive(m)?, 4 << 20)?)?)
+            Arc::new(Package::inspect(&read(
+                &self.archive(m, string(record, "digest"))?,
+                4 << 20,
+            )?)?)
         };
         require(
             package.digest == record["digest"] && package.manifest == *m,
@@ -168,7 +172,7 @@ impl Host {
         self.root
             .record_session("platform", &self.device, true, true, &PlatformFiles)
     }
-    fn publish(
+    pub(super) fn publish(
         &self,
         p: &Package,
         installed: bool,
@@ -210,7 +214,43 @@ impl Host {
         s.extension_file(&selection, Some((&body, revision)))?;
         Ok(())
     }
-    fn store(
+    fn upgrade(r: &Value, p: &Package) -> Result<()> {
+        let m = &r["descriptor"];
+        let next = &p.manifest;
+        require(
+            r["source"] == "user"
+                && m["runtime"] == next["runtime"]
+                && number(m, "dataSchemaVersion").max(1)
+                    == number(next, "dataSchemaVersion").max(1)
+                && m["storage"] == next["storage"]
+                && m["retiredFields"] == next["retiredFields"]
+                && array(m, "datasets")
+                    .iter()
+                    .all(|v| array(next, "datasets").contains(v)),
+            CONFLICT,
+        )?;
+        for (name, op) in &operations(&r["descriptor"])? {
+            if op.descriptor.api_contract_key.is_empty() {
+                continue;
+            }
+            let next = p.operations.get(name).ok_or(CONFLICT)?;
+            require(
+                next.descriptor.api_contract_key == op.descriptor.api_contract_key
+                    && next.descriptor.domain_operation_key == op.descriptor.domain_operation_key
+                    && next.input.includes(&op.input)
+                    && op.output.includes(&next.output)
+                    && next.collection == op.collection
+                    && op
+                        .descriptor
+                        .transports
+                        .iter()
+                        .all(|t| next.descriptor.transports.contains(t)),
+                CONFLICT,
+            )?;
+        }
+        Ok(())
+    }
+    fn candidate(
         &self,
         p: &Package,
         source: &str,
@@ -218,7 +258,25 @@ impl Host {
         installed: bool,
         enabled: bool,
     ) -> Result<Value> {
-        let key = p.key();
+        require(
+            self.setting(&format!("plugin-installation:{}", p.key()))?
+                .as_ref()
+                == old,
+            CONFLICT,
+        )?;
+        if source == "user" {
+            if installed && old.is_none_or(|v| v["installed"] != true) {
+                require(
+                    self.registry.lock().unwrap().len() < 128,
+                    Error("installation_limit"),
+                )?;
+            }
+            if let Some(previous) = old
+                && previous["digest"] != p.digest
+            {
+                Self::upgrade(previous, p)?;
+            }
+        }
         let (installation, revision) = if let Some(v) = old {
             require(v["source"] == source, CONFLICT)?;
             (
@@ -226,29 +284,49 @@ impl Host {
                 number(v, "revision").checked_add(1).ok_or(CONFLICT)?,
             )
         } else {
-            require(
-                self.registry.lock().unwrap().len() < 128,
-                Error("installation_limit"),
-            )?;
             (id()?, 0)
         };
         let value = json!({"format":1,"installationId":installation,"revision":revision,"descriptor":p.manifest,"digest":p.digest,"source":source,"installed":installed,"enabled":enabled});
         require(canonical(&value)?.len() <= 131072, PACKAGE)?;
+        Ok(value)
+    }
+    fn store(&self, old: Option<&Value>, value: Value) -> Result<Value> {
+        let key = string(&value["descriptor"], "key");
+        let installed = value["installed"] == true;
         self.save(&format!("plugin-installation:{key}"), old, &value)?;
-        self.registry
-            .lock()
-            .unwrap()
-            .insert(key.into(), value.clone());
-        if p.manifest["runtime"] == "static" {
+        if installed {
+            self.registry
+                .lock()
+                .unwrap()
+                .insert(key.into(), value.clone());
+        } else {
+            self.registry.lock().unwrap().remove(key);
+        }
+        if value["descriptor"]["runtime"] == "static" {
             self.theme_revision.fetch_add(1, Ordering::Release);
         }
         if !installed || old.is_some_and(|v| v["installed"] != true) {
-            self.root.detach_file_bindings(key, &installation)?
+            self.root
+                .detach_file_bindings(key, string(&value, "installationId"))?
         }
         Ok(value)
     }
+    pub(super) fn stage(&self, p: &Package, old: Option<&Value>, enabled: bool) -> Result<Value> {
+        let record = self.candidate(p, "user", old, true, enabled)?;
+        self.cache(p)?;
+        self.save("extension-intent",self.setting("extension-intent")?.as_ref(),&json!({"key":p.key(),"digest":p.digest,"revision":record["revision"],"enabled":enabled}))?;
+        Ok(record)
+    }
+    fn finish_intent(&self) -> Result<()> {
+        if let Some(intent) = self.setting("extension-intent")?
+            && intent.get("key").is_some()
+        {
+            self.save("extension-intent", Some(&intent), &json!({}))?;
+        }
+        Ok(())
+    }
     fn cache(&self, p: &Package) -> Result<()> {
-        let path = self.archive(&p.manifest)?;
+        let path = self.archive(&p.manifest, &p.digest)?;
         backup::ensure_dir(path.parent().ok_or(BAD)?)?;
         if present(&path)? {
             if read(&path, 4 << 20)? != p.source {
@@ -259,46 +337,82 @@ impl Host {
         }
         require(read(&path, 4 << 20)? == p.source, CHANGED)
     }
+    fn validate_record(key: &str, record: &Value) -> Result<()> {
+        require(
+            shape(
+                record,
+                "format installationId revision descriptor digest source installed enabled",
+                "",
+            ) && record["format"] == 1
+                && is_id(string(record, "installationId"))
+                && record["descriptor"]["key"] == key
+                && valid_digest(string(record, "digest"))
+                && plugin_key(key)
+                && matches!(string(record, "source"), "bundled" | "user")
+                && (record["installed"] == true || record["enabled"] == false)
+                && record["revision"].as_i64().is_some_and(|r| r >= 0)
+                && record["installed"].is_boolean()
+                && record["enabled"].is_boolean(),
+            BAD,
+        )?;
+        Ok(())
+    }
     pub(super) fn load(self: &Arc<Self>) -> Result<()> {
-        let rows = {
-            let s = self.root.inner.lock().unwrap();
-            let mut q=s.db[0].prepare("SELECT setting_key,value_json FROM app_settings WHERE scope=? AND setting_key GLOB 'plugin-installation:*' LIMIT 129")?;
-            q.query_map([format!("device:{}", self.device)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        require(rows.len() <= 128, BAD)?;
-        for (name, raw) in rows {
-            let record = wire::decode_value(raw.as_bytes()).map_err(|_| BAD)?;
-            let key = string(&record["descriptor"], "key");
-            require(
-                shape(
-                    &record,
-                    "format installationId revision descriptor digest source installed enabled",
-                    "",
-                ) && record["format"] == 1
-                    && is_id(string(&record, "installationId"))
-                    && name == format!("plugin-installation:{key}")
-                    && plugin_key(key)
-                    && matches!(string(&record, "source"), "bundled" | "user")
-                    && record["revision"].as_i64().is_some_and(|r| r >= 0)
-                    && record["installed"].is_boolean()
-                    && record["enabled"].is_boolean(),
-                BAD,
-            )?;
-            self.registry.lock().unwrap().insert(key.to_owned(), record);
+        let mut after = String::new();
+        loop {
+            let rows = {
+                let s = self.root.inner.lock().unwrap();
+                let mut q=s.db[0].prepare("SELECT setting_key,value_json FROM app_settings WHERE scope=? AND setting_key GLOB 'plugin-installation:*' AND setting_key>? ORDER BY setting_key LIMIT 32")?;
+                q.query_map([format!("device:{}", self.device), after.clone()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (name, raw) in rows {
+                after = name;
+                let key = after.trim_start_matches("plugin-installation:");
+                let record = wire::decode_value(raw.as_bytes())
+                    .map_err(|_| BAD)
+                    .and_then(|v| {
+                        Self::validate_record(key, &v)?;
+                        require(
+                            (v["source"] == "bundled") == self.builtins.contains_key(key),
+                            BAD,
+                        )?;
+                        Ok(v)
+                    });
+                match record {
+                    Ok(v) if v["installed"] == true => {
+                        self.registry.lock().unwrap().insert(key.into(), v);
+                    }
+                    Err(_) => {
+                        self.hub
+                            .lock()
+                            .unwrap()
+                            .issues
+                            .insert(key.into(), "invalid_installation".into());
+                    }
+                    _ => {}
+                }
+            }
         }
         for (key, p) in &self.builtins {
+            if self.hub.lock().unwrap().issues.contains_key(key) {
+                continue;
+            }
             let previous = self.previous(key);
             if previous.as_ref().is_none_or(|r| r["digest"] != p.digest) {
-                self.store(
+                let record = self.candidate(
                     p,
                     "bundled",
                     previous.as_ref(),
                     true,
                     previous.as_ref().is_none_or(|r| r["enabled"] == true),
                 )?;
+                self.store(previous.as_ref(), record)?;
             }
         }
         self.trusted
@@ -308,24 +422,33 @@ impl Host {
         Ok(())
     }
     fn reconcile(&self) -> Result<()> {
-        let paths = {
-            let s = self.root.inner.lock().unwrap();
-            let mut q=s.db[1].prepare("SELECT logical_path FROM managed_files WHERE module_key='platform' AND logical_path LIKE 'extensions/%/selection.json' AND deleted_at IS NULL LIMIT 129")?;
-            q.query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        require(paths.len() <= 128, BAD)?;
-        for path in paths {
-            if let Err(error) = self.receive_selection(&path) {
-                let key = path.split('/').nth(1).unwrap_or("");
-                self.hub
-                    .lock()
-                    .unwrap()
-                    .issues
-                    .insert(key.into(), error.0.into());
+        let mut after = String::new();
+        loop {
+            let paths = {
+                let s = self.root.inner.lock().unwrap();
+                let mut q=s.db[1].prepare("SELECT logical_path FROM managed_files WHERE module_key='platform' AND logical_path LIKE 'extensions/%/selection.json' AND deleted_at IS NULL AND logical_path>? ORDER BY logical_path LIMIT 32")?;
+                q.query_map([&after], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if paths.is_empty() {
+                break;
+            }
+            for path in paths {
+                after.clone_from(&path);
+                if let Err(error) = self.receive_selection(&path) {
+                    let key = path.split('/').nth(1).unwrap_or("");
+                    if !plugin_key(key) || reserved(key) || self.builtins.contains_key(key) {
+                        continue;
+                    }
+                    self.hub
+                        .lock()
+                        .unwrap()
+                        .issues
+                        .insert(key.into(), error.0.into());
+                }
             }
         }
-        Ok(())
+        self.finish_intent()
     }
     fn receive_selection(&self, path: &str) -> Result<()> {
         let s = self.platform_files()?;
@@ -348,6 +471,14 @@ impl Host {
                 && valid_digest(hash),
             BAD,
         )?;
+        if v["installed"] == false
+            && previous
+                .as_ref()
+                .is_some_and(|r| r["installed"] == false && r["digest"] == hash)
+        {
+            self.hub.lock().unwrap().issues.remove(key);
+            return Ok(());
+        }
         let mut source = vec![];
         for (i, c) in array(&v, "chunks").iter().enumerate() {
             let (file, _, bytes) = s
@@ -372,25 +503,48 @@ impl Host {
         )?;
         let package = Package::inspect(&source)?;
         require(package.key() == key, BAD)?;
-        if previous.as_ref().is_some_and(|r| {
-            r["installed"] == v["installed"] && r["enabled"] == v["enabled"] && r["digest"] == hash
-        }) {
-            self.package(previous.as_ref().unwrap())?;
-        } else {
-            self.cache(&package)?;
-            self.store(
-                &package,
-                "user",
-                previous.as_ref(),
-                v["installed"] == true,
-                v["enabled"] == true,
-            )?;
-        }
+        self.cache_after_admission(&package, &v, previous.as_ref())?;
         self.hub.lock().unwrap().issues.remove(key);
         Ok(())
     }
+    fn cache_after_admission(
+        &self,
+        package: &Package,
+        v: &Value,
+        previous: Option<&Value>,
+    ) -> Result<()> {
+        let same = previous.is_some_and(|r| {
+            r["installed"] == v["installed"]
+                && r["enabled"] == v["enabled"]
+                && r["digest"] == v["digest"]
+        });
+        if same {
+            require(previous.unwrap()["descriptor"] == package.manifest, PACKAGE)?;
+            return self.cache(package);
+        }
+        let record = self.candidate(
+            package,
+            "user",
+            previous,
+            v["installed"] == true,
+            v["enabled"] == true,
+        )?;
+        self.cache(package)?;
+        self.store(previous, record)?;
+        Ok(())
+    }
     pub(super) fn previous(&self, key: &str) -> Option<Value> {
-        self.registry.lock().unwrap().get(key).cloned()
+        let entry = self.registry.lock().unwrap().get(key).cloned();
+        entry.or_else(|| {
+            self.setting(&format!("plugin-installation:{key}"))
+                .ok()
+                .flatten()
+                .filter(|v| {
+                    v["installed"] == false
+                        && v["source"] == "user"
+                        && Self::validate_record(key, v).is_ok()
+                })
+        })
     }
     pub(super) fn bound(&self, b: &Binding) -> bool {
         let Ok(Some(record)) = self.setting(&format!("plugin-installation:{}", b.key())) else {
@@ -407,7 +561,7 @@ impl Host {
         }
         b.builtin
             || self
-                .archive(&b.package.manifest)
+                .archive(&b.package.manifest, &b.package.digest)
                 .and_then(|p| read(&p, 4 << 20))
                 .is_ok_and(|bytes| digest(&bytes) == b.package.digest)
     }
@@ -576,7 +730,17 @@ impl Host {
         });
         loop {
             let count = pending.len();
-            pending.retain(|_, r| self.attach(r).is_err());
+            pending.retain(|key, r| {
+                let result = self.attach(r);
+                let mut hub = self.hub.lock().unwrap();
+                if let Err(e) = result {
+                    hub.activation_errors.insert(key.clone(), e.0.into());
+                    true
+                } else {
+                    hub.activation_errors.remove(key);
+                    false
+                }
+            });
             if count == pending.len() {
                 break;
             }
@@ -706,8 +870,16 @@ impl Host {
             if r["source"] == "user" && !self.permitted() {
                 item["pendingTrust"] = json!(true)
             }
-            if let Some(issue) = self.hub.lock().unwrap().issues.get(&k) {
-                item["syncError"] = json!(issue)
+            let hub = self.hub.lock().unwrap();
+            if let Some(issue) = hub.issues.get(&k) {
+                item["syncError"] = json!(issue);
+                item["issue"] = json!(issue);
+            } else if !active && r["enabled"] == true {
+                item["issue"] = json!(
+                    hub.activation_errors
+                        .get(&k)
+                        .map_or("not_registered", String::as_str)
+                );
             }
             items.push(item)
         }
@@ -784,48 +956,25 @@ impl Host {
         require(self.permitted(), DENIED)?;
         require(prev["revision"] == v["expectedRevision"], CONFLICT)?;
         compatible(m)?;
-        let enable = v["enable"] == true;
+        let enable = if prev["installed"] == true {
+            prev["enabled"] == true
+        } else {
+            v["enable"] == true
+        };
         if enable {
             let safety = self.safety.lock().unwrap();
             let suspect = safety.suspect();
             require(
-                prev["installed"] != true
-                    && !(suspect["key"] == key && suspect["digest"] == p.digest),
+                !(suspect["key"] == key && suspect["digest"] == p.digest),
                 CONFLICT,
             )?;
             drop(safety);
             self.providers(&p)?;
         }
-        if let Some(r) = &old {
-            require(r["source"] == "user", CONFLICT)?;
-            {
-                for (name, op) in &operations(&r["descriptor"])? {
-                    if op.descriptor.api_contract_key.is_empty() {
-                        continue;
-                    }
-                    let next = p.operations.get(name).ok_or(CONFLICT)?;
-                    require(
-                        next.descriptor.api_contract_key == op.descriptor.api_contract_key
-                            && next.descriptor.domain_operation_key
-                                == op.descriptor.domain_operation_key
-                            && next.input.includes(&op.input)
-                            && op.output.includes(&next.output)
-                            && next.collection == op.collection
-                            && op
-                                .descriptor
-                                .transports
-                                .iter()
-                                .all(|t| next.descriptor.transports.contains(t)),
-                        CONFLICT,
-                    )?;
-                }
-            }
-        }
+        let record = self.stage(&p, old.as_ref(), enable)?;
         self.publish(&p, true, enable, old.as_ref())?;
-        self.cache(&p).map_err(|_| UNKNOWN)?;
-        let record = self
-            .store(&p, "user", old.as_ref(), true, enable)
-            .map_err(|_| UNKNOWN)?;
+        let record = self.store(old.as_ref(), record).map_err(|_| UNKNOWN)?;
+        self.finish_intent().map_err(|_| UNKNOWN)?;
         self.hub.lock().unwrap().issues.remove(key);
         self.refresh();
         Ok(record)
@@ -886,44 +1035,34 @@ impl Host {
             let mut selection: Value = serde_json::from_slice(&bytes)?;
             selection["enabled"] = json!(false);
             selection["installed"] = json!(installed);
-            s.extension_file(&path, Some((&encode(&selection)?, rev)))?;
             let mut next = previous.clone();
-            next["revision"] = json!(number(&previous, "revision") + 1);
+            next["revision"] = json!(
+                number(&previous, "revision")
+                    .checked_add(1)
+                    .ok_or(CONFLICT)?
+            );
             next["installed"] = json!(installed);
             next["enabled"] = json!(false);
-            self.save(
-                &format!("plugin-installation:{key}"),
-                Some(&previous),
-                &next,
-            )?;
-            self.registry
-                .lock()
-                .unwrap()
-                .insert(key.into(), next.clone());
-            if next["descriptor"]["runtime"] == "static" {
-                self.theme_revision.fetch_add(1, Ordering::Release);
-            }
-            if !installed {
-                self.root
-                    .detach_file_bindings(key, string(&next, "installationId"))?
-            }
-            next
+            require(canonical(&next)?.len() <= 131072, PACKAGE)?;
+            s.extension_file(&path, Some((&encode(&selection)?, rev)))?;
+            self.store(Some(&previous), next)?
         } else {
             let p = self.package(&previous)?;
             if enabled {
                 compatible(&p.manifest)?;
                 self.providers(&p)?;
             }
-            if user {
-                self.publish(&p, installed, enabled, Some(&previous))?
-            }
-            self.store(
+            let record = self.candidate(
                 &p,
                 string(&previous, "source"),
                 Some(&previous),
                 installed,
                 enabled,
-            )?
+            )?;
+            if user {
+                self.publish(&p, installed, enabled, Some(&previous))?
+            }
+            self.store(Some(&previous), record)?
         };
         self.refresh();
         Ok(if rescue { json!({"ok":true}) } else { record })

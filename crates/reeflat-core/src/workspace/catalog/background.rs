@@ -34,6 +34,7 @@ pub(super) struct Hub {
     subscriptions: BTreeMap<String, Subscription>,
     intervals: BTreeMap<(String, String), Instant>,
     pub issues: BTreeMap<String, String>,
+    pub activation_errors: BTreeMap<String, String>,
     jobs: BTreeMap<String, i64>,
 }
 impl Hub {

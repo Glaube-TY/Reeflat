@@ -1,5 +1,6 @@
 use super::*;
 mod bulk;
+mod hardening;
 
 fn with_extensions(test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>) -> Result<()> {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -629,8 +630,7 @@ reeflat.registerOperation('query',async q=>{
         let mut newer = host.binding("alpha")?.package.manifest.clone();
         newer["version"] = json!("1.0.1");
         install(host, &newer, "{}", false);
-        assert_eq!(run(json!({}))?, json!([sources[1]]));
-        toggle(host, "alpha", true);
+        assert!(host.binding("alpha").is_ok());
         assert!(more("list", &page).is_err());
         assert_eq!(sum(0)?["totals"]["total"], 36);
         uninstall(host, "alpha");

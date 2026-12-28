@@ -837,6 +837,11 @@ fn independent_services_and_revocation() -> Result<()> {
             .is_some()
     );
     a["version"] = json!("1.0.1");
+    call(
+        &api,
+        "platform.plugins.enable",
+        json!({"key":"provider","revision":first["revision"],"enabled":false}),
+    );
     let second = install(&h, &a, PROVIDER, false);
     assert_eq!(first["installationId"], second["installationId"]);
     assert!(!provider.current() && !consumer.current());
