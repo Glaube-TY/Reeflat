@@ -368,6 +368,7 @@ impl Session<'_> {
     ) -> Result<()> {
         let key = string(plan, "key");
         let entity = string(cmd, "entityId");
+        let linking = authority.is_some() && row.revision == 0 && plan.get("reference").is_some();
         db.prepare_cached("DELETE FROM plugin_unique_keys WHERE entity_id=?")?
             .execute([entity])?;
         db.prepare_cached("DELETE FROM plugin_record_references WHERE entity_id=?")?
@@ -390,7 +391,7 @@ impl Session<'_> {
                 && !value.is_null()
             {
                 let id = value.as_str().ok_or(ARG)?;
-                require(db.prepare_cached("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,module,target,row.revision==0&&plan.get("reference").is_some()])?,CONFLICT)?;
+                require(db.prepare_cached("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND (?=0 OR deleted_at IS NULL)")?.exists(params![id,module,target,linking])?,CONFLICT)?;
                 db.prepare_cached("INSERT INTO plugin_record_references VALUES(?,?,?,?,?,?)")?
                     .execute(params![module, key, entity, name, target, id])?;
             }
@@ -408,19 +409,49 @@ impl Session<'_> {
             };
         }
         if let Some(spec) = plan.get("reference") {
+            let provider = string(&values, "sourceProvider");
+            let domain = string(&values, "sourceDomainKey");
+            let source_type = string(&values, "sourceEntityTypeKey");
+            let source_id = string(&values, "sourceId");
+            let file = domain == "platform" && source_type == "managed-file";
             require(
                 values["targetDomainKey"] == module
                     && values["targetKind"] == spec["targetKind"]
                     && values["targetEntityTypeKey"] == spec["targetType"]
                     && values["relationTypeKey"] == spec["relationType"]
-                    && is_id(string(&values, "sourceId"))
-                    && authority.ok_or(DENY)?.reference(
-                        string(spec, "sourceIntent"),
-                        &values,
-                        row.revision == 0,
-                    ),
+                    && is_id(string(&values, "targetId"))
+                    && values["sourceKind"] == "entity"
+                    && is_id(source_id)
+                    && valid_module(provider)
+                    && reeflat_contract::schema::plugin_key(string(&values, "sourceKey"))
+                    && (file
+                        || (domain == provider
+                            && reeflat_contract::schema::plugin_key(source_type))),
                 DENY,
-            )?
+            )?;
+            if linking || authority.is_none() {
+                require(!db.prepare_cached("SELECT 1 FROM entity_ownerships WHERE entity_id=? AND (owner_domain_key<>? OR entity_type_key<>?)")?.exists(params![source_id,domain,source_type])?,DENY)?;
+                if file {
+                    let source = db.prepare_cached("SELECT module_key,file_extension,deleted_at IS NULL FROM managed_files WHERE file_id=?")?
+                        .query_row([source_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
+                    if let Some((owner, extension, active)) = source {
+                        require(owner == provider && (!linking || active), DENY)?;
+                        values["fileExtension"] = json!(extension);
+                    } else {
+                        require(!linking, DENY)?;
+                    }
+                } else if linking {
+                    require(db.prepare_cached("SELECT 1 FROM plugin_records WHERE entity_id=? AND plugin_key=? AND type_key=? AND deleted_at IS NULL")?.exists(params![source_id,provider,source_type])?,DENY)?;
+                }
+            }
+            if linking {
+                require(
+                    authority
+                        .ok_or(DENY)?
+                        .reference(string(spec, "sourceIntent"), &values, true),
+                    DENY,
+                )?;
+            }
         }
         let mut index = 0;
         for group in ["uniqueKeys", "activeUniqueKeys"] {

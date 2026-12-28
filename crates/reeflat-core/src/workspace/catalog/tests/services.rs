@@ -1,7 +1,7 @@
 use super::*;
 mod contracts;
 
-pub(in crate::workspace::catalog) fn service_fixture() -> std::sync::MutexGuard<'static, ()> {
+pub(in crate::workspace) fn service_fixture() -> std::sync::MutexGuard<'static, ()> {
     use crate::workspace::tests::SERVICE_FIXTURES;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     SERVICE_FIXTURES[NEXT.fetch_add(1, Ordering::Relaxed) as usize % SERVICE_FIXTURES.len()]
@@ -216,7 +216,7 @@ fn with_platform(
     host.close();
     result
 }
-pub(in crate::workspace::catalog) fn view_call(
+pub(in crate::workspace) fn view_call(
     api: &Broker,
     view: &Value,
     operation: &str,

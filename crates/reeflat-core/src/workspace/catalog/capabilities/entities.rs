@@ -84,6 +84,8 @@ impl Host {
                                 && if binding["kind"] == "files" {
                                     fields["sourceDomainKey"] == "platform"
                                         && fields["sourceEntityTypeKey"] == "managed-file"
+                                        && array(binding, "extensions")
+                                            .contains(&fields["fileExtension"])
                                 } else {
                                     fields["sourceDomainKey"] == target.key()
                                         && fields["sourceEntityTypeKey"] == binding["typeKey"]

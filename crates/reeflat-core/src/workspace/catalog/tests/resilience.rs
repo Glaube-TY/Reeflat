@@ -67,6 +67,100 @@ fn with_extensions(test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>) -> Resu
     result
 }
 
+#[test]
+fn saved_edges_survive_provider_removal() -> Result<()> {
+    with_extensions(|host, _| {
+        let mut source = manifest("provider", PROVIDER, &[("read", "read"), ("send", "write")]);
+        let mut sources = Vec::new();
+        for key in ["provider", "alternate"] {
+            source["key"] = json!(key);
+            install(host, &source, PROVIDER, true);
+            let binding = host.binding(key)?;
+            let note = id()?;
+            host.root.record_session(key, &binding.installation, true, true, binding.as_ref())?.execute(
+                "data.create",
+                &encode(&json!({"requestId":id()?,"typeKey":"note","entityId":note,"values":{"title":key}}))?,
+            )?;
+            sources.push(note);
+        }
+        let script = "reeflat.registerOperation('read',()=>true)";
+        let mut consumer = manifest("organizer", script, &[("read", "read")]);
+        consumer["entitySourceIntents"] = json!(["relate"]);
+        consumer["storage"] = json!({"format":1,"types":[
+            {"key":"task","idKey":"taskId","fields":{"title":{"type":"text","nullable":false,"minLength":1,"maxLength":32}}},
+            {"key":"source-reference","reference":{"sourceIntent":"relate","targetType":"task","targetKind":"task","relationType":"task-reference"}}
+        ]});
+        install(host, &consumer, script, true);
+        let binding = host.binding("organizer")?;
+        let session = host.root.record_session(
+            "organizer",
+            &binding.installation,
+            true,
+            true,
+            binding.as_ref(),
+        )?;
+        let task = id()?;
+        session.execute("data.create",&encode(&json!({"requestId":id()?,"entityId":task,"typeKey":"task","values":{"title":"Review"}}))?)?;
+        let edge = |provider: &str, source: &str| json!({"sourceProvider":provider,"sourceDomainKey":provider,"sourceKey":"notes","sourceKind":"entity","sourceId":source,"sourceEntityTypeKey":"note","targetDomainKey":"organizer","targetId":task,"targetKind":"task","targetEntityTypeKey":"task","relationTypeKey":"task-reference"});
+        let create = |values: Value| -> Result<String> {
+            let relation = id()?;
+            session.execute("data.create",&encode(&json!({"requestId":id()?,"typeKey":"source-reference","entityId":relation,"values":values}))?)?;
+            Ok(relation)
+        };
+        let first = edge("provider", &sources[0]);
+        for (field, value) in [
+            ("sourceId", sources[1].as_str()),
+            ("sourceProvider", "alternate"),
+            ("sourceDomainKey", "platform"),
+            ("sourceKind", "bogus"),
+            ("sourceKey", "unknown"),
+            ("sourceEntityTypeKey", "other"),
+            ("targetId", sources[0].as_str()),
+            ("targetDomainKey", "provider"),
+            ("targetEntityTypeKey", "note"),
+            ("relationTypeKey", "other"),
+        ] {
+            let mut invalid = first.clone();
+            invalid[field] = json!(value);
+            assert!(create(invalid).is_err(), "{field}");
+        }
+        let removed = create(first)?;
+        create(edge("alternate", &sources[1]))?;
+        for stage in ["online", "disabled", "removed"] {
+            match stage {
+                "disabled" => toggle(host, "provider", false),
+                "removed" => uninstall(host, "provider"),
+                _ => (),
+            }
+            for (filters, total) in [
+                (json!([]), 2),
+                (
+                    json!([{"field":"sourceProvider","op":"eq","value":"alternate"}]),
+                    1,
+                ),
+            ] {
+                let result = session.execute(
+                    "data.list",
+                    &encode(&json!({"typeKey":"source-reference","limit":1,"filters":filters}))?,
+                )?;
+                assert_eq!(result["totalCount"], total);
+                if total == 1 {
+                    assert_eq!(result["items"][0]["sourceId"], sources[1]);
+                }
+            }
+            let saved = session.execute(
+                "data.get",
+                &encode(&json!({"typeKey":"source-reference","entityId":removed}))?,
+            )?;
+            assert_eq!(saved["sourceId"], sources[0]);
+        }
+        for (action, revision) in [("delete", 1), ("restore", 2), ("delete", 3)] {
+            session.execute(&format!("data.{action}"),&encode(&json!({"requestId":id()?,"typeKey":"source-reference","entityId":removed,"expectedRevision":revision}))?)?;
+        }
+        Ok(())
+    })
+}
+
 fn toggle(host: &Host, key: &str, enabled: bool) {
     call(
         &host.api(),

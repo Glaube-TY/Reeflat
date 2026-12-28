@@ -38,7 +38,7 @@ mod workbench;
 pub use bridge::{exchange, suspend};
 mod capabilities;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use background::*;
 pub use capabilities::{Platform, normalize_launcher_icon};
 use views::*;

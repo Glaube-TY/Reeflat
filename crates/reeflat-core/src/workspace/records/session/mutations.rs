@@ -699,6 +699,10 @@ pub(in crate::workspace) fn apply_replica(
         };
         let prior = row.cells.get(&uuid);
         if prior.is_none_or(|c| c.value != fact) {
+            require(
+                row.revision == 0 || plan.is_none_or(|p| p.get("reference").is_none()),
+                CONFLICT,
+            )?;
             let before = prior.map_or("", |c| c.head.as_str());
             let head = if plan.is_some() {
                 derived(&format!("{entity}/{uuid}/{before}/{}", body(&fact)?))

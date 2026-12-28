@@ -73,13 +73,6 @@ impl Session<'_> {
                     fields[name] = serde_json::from_str(&c.value.scalar)?
                 }
             }
-            if let Some(reference) = plan.as_ref().and_then(|p| p.get("reference")) {
-                require(
-                    self.authority
-                        .reference(string(reference, "sourceIntent"), &fields, false),
-                    DENY,
-                )?
-            }
             Ok((fields, heads))
         };
         if !list {

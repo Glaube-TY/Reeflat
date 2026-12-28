@@ -1,6 +1,6 @@
 use super::*;
 mod resilience;
-pub(super) mod services;
+pub(in crate::workspace) mod services;
 use std::io::{Cursor, Write};
 const PROVIDER: &str = r#"let value=1;
 reeflat.registerOperation('read',()=>value);
@@ -44,7 +44,7 @@ fn archive(m: &Value, code: &str) -> Vec<u8> {
     zip.write_all(code.as_bytes()).unwrap();
     zip.finish().unwrap().into_inner()
 }
-fn call(api: &Broker, op: &str, v: Value) -> Value {
+pub(in crate::workspace) fn call(api: &Broker, op: &str, v: Value) -> Value {
     let result = api.invoke(&Context::default(), op, Some(&raw(&v).unwrap()));
     if let Some(e) = &result.error {
         panic!("{op}: {e:?}")

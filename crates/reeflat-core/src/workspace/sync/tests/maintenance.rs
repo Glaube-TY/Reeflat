@@ -506,6 +506,206 @@ fn expired_write_approval_rolls_back_before_retry() -> Result<()> {
 }
 
 #[test]
+fn reference_resilience_in_live_cold_and_restored_spaces() -> Result<()> {
+    use catalog::tests::{
+        call,
+        services::{service_fixture, view_call},
+    };
+    let _fixture = service_fixture();
+    let pair = Pair::new()?;
+    pair.handshake()?;
+    let welcome = pair.handshake()?;
+    let epoch = &pair.epoch;
+    let source = pair.root.generation();
+    let open_host = |root: Arc<Root>, name: &str| -> Result<Arc<catalog::Host>> {
+        let settings = pair._dir.path().join(name);
+        fs::create_dir(&settings)?;
+        let packages = catalog::builtin_packages()?
+            .into_iter()
+            .filter(|p| matches!(p.key(), "notes" | "tasks"))
+            .collect();
+        catalog::Host::new(
+            root,
+            catalog::Options {
+                settings,
+                installation: id()?,
+                backend: "android".into(),
+                frontend: "mobile".into(),
+                capabilities: vec![],
+                platform: None,
+                force_safe: false,
+            },
+            packages,
+        )
+    };
+    let host = open_host(pair.root.clone(), "writer")?;
+    let api = host.api();
+    let view = |plugin: &str| {
+        call(
+            &api,
+            "platform.views.open",
+            json!({"mount":"mobilePrimary","pluginKey":plugin,"viewKey":"main","dialogs":true}),
+        )
+    };
+    let notes = view("notes");
+    let tasks = view("tasks");
+    let file = id()?;
+    view_call(
+        &api,
+        &notes,
+        "notes/create",
+        json!({"requestId":id()?,"noteId":file,"title":"Source","body":"Article","tags":[]}),
+    )?;
+    let target = id()?;
+    let relation = id()?;
+    let create_task = |task: &str, link: Option<Value>| -> Result<()> {
+        let mut input = json!({"taskId":task,"requestId":id()?,"values":{"title":"Review","statusKey":"open","sortKey":1,"priorityKey":null,"startAt":null,"dueAt":null}});
+        if let Some(link) = link {
+            input["source"] = link;
+        }
+        view_call(&api, &tasks, "tasks/create", input)?;
+        Ok(())
+    };
+    create_task(
+        &target,
+        Some(json!({"provider":"notes","sourceKey":"note","entityId":file,"relationId":relation})),
+    )?;
+    let later = id()?;
+    create_task(&later, None)?;
+    host.close();
+    let read = |root: &Root| -> Result<Value> {
+        let session = root.record_session("tasks", &id()?, true, false, &Writer)?;
+        let row = session.execute(
+            "data.get",
+            &encode(&json!({"typeKey":"source-reference","entityId":relation}))?,
+        )?;
+        assert_eq!(row["sourceId"], file);
+        assert_eq!(row["targetId"], target);
+        session.execute(
+            "data.get",
+            &encode(&json!({"typeKey":"task","entityId":later}))?,
+        )?;
+        Ok(row)
+    };
+    let (_, lease) = pair.hub.local_publication(now() * 1000)?;
+    for _ in 0..16 {
+        if pair.hub.consume_local(&lease, &|| Ok(()), now() * 1000)? == 0 {
+            break;
+        }
+    }
+    let key = pair.root.signing_identity()?.verifying_key().to_bytes();
+    let authors = BTreeMap::from([(source.device_id.clone(), key.to_vec())]);
+    let page = pair
+        .hub
+        .pull(text(&welcome, "lease"), Sequence(0), 32, now() * 1000)?;
+    for entry in page["entries"].as_array().ok_or(BAD)? {
+        for committed in entry["units"].as_array().ok_or(BAD)? {
+            let unit: Unit = serde_json::from_value(committed["original"].clone())?;
+            for blob in unit.changes.iter().flat_map(|change| &change.blobs) {
+                pair.client
+                    .store_sync_object(blob, pair.root.sync_object(blob)?)?;
+            }
+        }
+    }
+    let peer = open_host(pair.client.clone(), "reader")?;
+    pair.client.apply_page(epoch, &page, &authors)?;
+    let expected = read(&pair.root)?;
+    assert_eq!(read(&pair.client)?, expected);
+    let mut candidate = pair.root.entity("tasks", "source-reference", &relation)?;
+    let fresh = id()?;
+    candidate["fields"]["relationId"]["value"] = json!(fresh);
+    candidate["fields"]["targetId"]["value"] = json!(later);
+    let replay = |row: &Value| -> Result<()> {
+        let stores = pair.client.inner.lock().unwrap();
+        let tx = stores.db[1].unchecked_transaction()?;
+        let result =
+            records::apply_replica(&tx, &mut None, "tasks", "source-reference", &fresh, row);
+        tx.rollback()?;
+        result
+    };
+    replay(&candidate)?;
+    let mut redirect = candidate.clone();
+    redirect["fields"]["relationId"]["value"] = json!(relation);
+    redirect["fields"]["revision"]["value"] = json!(2);
+    {
+        let stores = pair.client.inner.lock().unwrap();
+        let tx = stores.db[1].unchecked_transaction()?;
+        assert!(
+            records::apply_replica(
+                &tx,
+                &mut None,
+                "tasks",
+                "source-reference",
+                &relation,
+                &redirect
+            )
+            .is_err()
+        );
+        tx.rollback()?;
+    }
+    for (field, value) in [
+        ("targetId", file.as_str()),
+        ("targetDomainKey", "notes"),
+        ("targetEntityTypeKey", "other"),
+        ("sourceProvider", "tasks"),
+        ("sourceDomainKey", "other"),
+        ("sourceKind", "other"),
+        ("sourceKey", "bad/key"),
+        ("sourceId", later.as_str()),
+        ("relationTypeKey", "other"),
+    ] {
+        let mut forged = candidate.clone();
+        forged["fields"][field]["value"] = json!(value);
+        assert!(replay(&forged).is_err(), "{field}");
+    }
+    peer.close();
+    let high = pair.root.watermark(epoch)?.0;
+    assert!(high > 0);
+    assert_eq!(pair.client.watermark(epoch)?.2, high);
+    let proof = Arc::new(crate::workspace::tests::Proof::default());
+    let receiver = Root::open(
+        &pair._dir.path().join("cold"),
+        Intent::Join {
+            space: &source.space_id,
+            device: &id()?,
+        },
+        proof.clone(),
+    )?;
+    let ms = now() * 1000;
+    let third = super::windows::open_peer(&receiver, &pair.hub, epoch, &pair.account, ms)?;
+    let mut pack = Vec::new();
+    let cut = pair.hub.cold_pack(text(&third, "lease"), ms, &mut pack)?;
+    receiver.install_cold(
+        &cut,
+        Anchor {
+            epoch,
+            hub: &source.device_id,
+            generation: text(&third["maintenance"], "memberGeneration"),
+            key: &key,
+        },
+        &pack[..],
+        1 << 25,
+    )?;
+    assert_eq!(read(&receiver)?, expected);
+    assert_eq!(receiver.watermark(epoch)?.2, high);
+    let archive = pair._dir.path().join("space.zip");
+    let restored = pair._dir.path().join("restored");
+    receiver.create_backup(&archive)?;
+    receiver.prepare_restore(&archive, &restored)?;
+    drop(receiver);
+    let restored = Root::open(
+        &restored,
+        Intent::Resume {
+            expected: &source.space_id,
+        },
+        proof,
+    )?;
+    assert_eq!(read(&restored)?, expected);
+    assert_eq!(restored.watermark(epoch)?.2, high);
+    Ok(())
+}
+
+#[test]
 fn local_publication_keeps_the_latest_edit_while_older_echoes_drain() -> Result<()> {
     let pair = Pair::new()?;
     pair.handshake()?;
