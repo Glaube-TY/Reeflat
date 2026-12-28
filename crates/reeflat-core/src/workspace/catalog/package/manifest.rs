@@ -338,7 +338,7 @@ pub(super) fn admit(
         shape(
             m,
             "format key version name runtime entry maxInstances operations providedApis apiDependencies defaultViewKey views configuration intervals storage dependencies files",
-            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes",
+            "entitySources entitySourceIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch",
         ),
         DECL,
     )?;
@@ -421,6 +421,42 @@ pub(super) fn admit(
     }
     if !m["storage"].is_null() {
         Root::compile_records(key, &encode(&m["storage"])?)?;
+    }
+    if let Some(search) = m.get("recordSearch") {
+        let collections = search.as_array().ok_or(DECL)?;
+        require(
+            (1..=8).contains(&collections.len()) && encode(search)?.len() <= 4096,
+            DECL,
+        )?;
+        let mut seen = BTreeSet::new();
+        for entry in collections {
+            let key = string(entry, "collection");
+            let names = strings(&entry["fields"], 8)?;
+            require(
+                shape(entry, "collection fields", "") && seen.insert(key) && !names.is_empty(),
+                DECL,
+            )?;
+            for name in names {
+                let typed = array(&m["storage"], "types")
+                    .iter()
+                    .find(|d| d["key"] == key)
+                    .and_then(|d| d["fields"].get(&name));
+                let open = array(m, "collections")
+                    .iter()
+                    .find(|d| d["key"] == key)
+                    .and_then(|d| d["fields"]["properties"].get(&name));
+                require(
+                    !name.is_empty()
+                        && name.len() <= 128
+                        && !name.contains('\0')
+                        && typed.map_or_else(
+                            || open.is_some_and(|d| d["type"] == "string"),
+                            |d| d["type"] == "text",
+                        ),
+                    DECL,
+                )?
+            }
+        }
     }
     if let Some(indexes) = m.get("recordIndexes") {
         let groups = indexes.as_array().ok_or(DECL)?;

@@ -282,6 +282,9 @@ fn caller(ctx: &Context) -> Result<&Caller> {
         .ok_or(DENIED)
 }
 impl records::Authority for Binding {
+    fn record_search(&self) -> &[Value] {
+        array(&self.package.manifest, "recordSearch")
+    }
     fn record_indexes(&self) -> &[Value] {
         array(&self.package.manifest, "recordIndexes")
     }

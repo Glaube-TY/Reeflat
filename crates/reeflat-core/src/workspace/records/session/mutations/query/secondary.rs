@@ -1,4 +1,5 @@
 use super::*;
+mod search;
 use rusqlite::{params_from_iter, types::Value as Sql};
 
 struct Column {
@@ -37,6 +38,8 @@ struct Watermark {
     deleted: i64,
 }
 struct Index<'a> {
+    authority: &'a dyn Authority,
+    analyzer: i64,
     snapshot: &'a Snapshot,
     group: String,
     declaration: String,
@@ -46,9 +49,10 @@ struct Index<'a> {
 
 impl Index<'_> {
     fn read_head(&self, db: &Connection) -> Result<Option<Watermark>> {
-        Ok(db.query_row("SELECT source_revision,live_count,deleted_count FROM record_index_heads WHERE collection=? AND state_id=? AND declaration_hash=? AND version=1 AND analyzer=0 AND status='ready'",params![self.group,self.snapshot.generation.state_id,self.declaration],|r|Ok(Watermark{source:r.get(0)?,live:r.get(1)?,deleted:r.get(2)?})).optional()?)
+        Ok(db.query_row("SELECT source_revision,live_count,deleted_count FROM record_index_heads WHERE collection=? AND state_id=? AND declaration_hash=? AND version=1 AND analyzer=? AND status='ready'",params![self.group,self.snapshot.generation.state_id,self.declaration,self.analyzer],|r|Ok(Watermark{source:r.get(0)?,live:r.get(1)?,deleted:r.get(2)?})).optional()?)
     }
     fn covers(&self, db: &Connection, head: &Watermark) -> Result<bool> {
+        if self.analyzer!=0 && db.prepare("SELECT 1 FROM record_index_rows r LEFT JOIN record_search_fts s ON s.rowid=r.number_key WHERE r.collection=? AND r.field_id GLOB '@*' AND r.deleted=0 AND (s.collection IS NOT r.collection OR s.field_id IS NOT substr(r.field_id,2) OR s.entity_id IS NOT r.entity_id OR s.revision IS NOT r.revision) LIMIT 1")?.exists([&self.group])?{return Ok(false)}
         let mut source=self.snapshot.state.prepare("SELECT entity_id,revision FROM sparse_records WHERE collection=? AND deleted=? ORDER BY entity_id")?;
         let mut index=db.prepare("SELECT entity_id,revision FROM record_index_rows WHERE collection=? AND field_id=? AND deleted=? ORDER BY entity_id")?;
         for field in self.fields.values() {
@@ -92,12 +96,14 @@ impl Index<'_> {
         for deleted in [false, true] {
             let mut last = String::new();
             loop {
+                require(self.authority.current(), DENY)?;
                 let mut rows = if let Some(ids) = changes {
                     incoming.query(params![self.group, ids])?
                 } else {
                     incoming.query(params![self.group, deleted, last])?
                 };
                 let mut batch = Vec::new();
+                let mut documents = Vec::new();
                 while let Some(row) = rows.next()? {
                     let record = stored_row(row)?;
                     last = row.get(5)?;
@@ -108,7 +114,8 @@ impl Index<'_> {
                         head.live += 1
                     }
                     for col in self.fields.values() {
-                        let value = match record.cells.get(&col.id) {
+                        let id = col.id.strip_prefix('@').unwrap_or(&col.id);
+                        let value = match record.cells.get(id) {
                             Some(c) if self.typed => typed::decode(c)?,
                             Some(c) if c.value.kind == Kind::Text => {
                                 serde_json::from_str(&c.value.scalar)?
@@ -117,7 +124,17 @@ impl Index<'_> {
                         };
                         let mut number = None;
                         let mut text = None;
-                        if !value.is_null() {
+                        if col.kind == "search" {
+                            if !record.deleted {
+                                documents.push((
+                                    batch.len(),
+                                    id,
+                                    last.clone(),
+                                    record.revision,
+                                    search::tokens(&self.group, value.as_str().unwrap_or_default()),
+                                ));
+                            }
+                        } else if !value.is_null() {
                             match col.key(&value).ok_or(ARG)? {
                                 Sql::Text(s) => text = Some(s),
                                 Sql::Integer(n) => number = Some(n),
@@ -135,7 +152,29 @@ impl Index<'_> {
                     }
                 }
                 if !batch.is_empty() {
+                    let chunk = if db.is_autocommit() {
+                        Some(db.unchecked_transaction()?)
+                    } else {
+                        None
+                    };
+                    if !documents.is_empty() {
+                        let highest: i64 = db.query_row(
+                            "SELECT coalesce(max(rowid),0) FROM record_search_fts",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        for (i, doc) in documents.iter().enumerate() {
+                            batch[doc.0].4 = Some(highest.checked_add(i as i64 + 1).ok_or(LIMIT)?)
+                        }
+                        db.execute("INSERT INTO record_search_fts(rowid,collection,field_id,entity_id,revision,tokens) SELECT ?1+key+1,?2,json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?3)",params![highest,self.group,serde_json::to_string(&documents)?])?;
+                    }
                     insert.execute(params![self.group, serde_json::to_string(&batch)?])?;
+                    if let Some(chunk) = chunk {
+                        chunk.commit()?;
+                        #[cfg(test)]
+                        search_tests::INDEX_WRITES.set((0, search_tests::INDEX_WRITES.get().1 + 1));
+                        std::thread::yield_now();
+                    }
                 }
                 if changes.is_some() {
                     return Ok(());
@@ -153,13 +192,18 @@ impl Index<'_> {
         prior: Option<Watermark>,
         changes: Option<&[String]>,
     ) -> Result<Watermark> {
-        let tx = db.transaction()?;
+        let mut tx = db.transaction()?;
+        #[cfg(test)]
+        let before = tx.total_changes();
         database::verify_generation(&tx, 2, &self.snapshot.generation)?;
         let mut head = Watermark::default();
         if let (Some(old), Some(ids)) = (prior, changes) {
             head = old;
             let keys = serde_json::to_string(ids)?;
             for (position, field) in self.fields.values().enumerate() {
+                if field.kind == "search" {
+                    tx.execute("DELETE FROM record_search_fts WHERE rowid IN (SELECT number_key FROM record_index_rows WHERE collection=? AND field_id=? AND entity_id IN (SELECT value FROM json_each(?))) AND collection=?",params![self.group,field.id,keys,self.group])?;
+                }
                 let mut remove=tx.prepare_cached("DELETE FROM record_index_rows WHERE collection=? AND field_id=? AND entity_id IN (SELECT value FROM json_each(?)) RETURNING revision,deleted")?;
                 let mut removed = remove.query(params![self.group, field.id, keys])?;
                 while let Some(row) = removed.next()? {
@@ -175,24 +219,47 @@ impl Index<'_> {
             }
             self.fill(&tx, Some(&keys), &mut head)?;
         } else {
+            tx.execute("DELETE FROM record_search_fts WHERE rowid IN (SELECT number_key FROM record_index_rows WHERE collection=?1 AND field_id GLOB '@*') AND collection=?1",[&self.group])?;
             tx.execute(
                 "DELETE FROM record_index_rows WHERE collection=?",
                 [&self.group],
             )?;
-            self.fill(&tx, None, &mut head)?;
+            if self.analyzer == 0 {
+                self.fill(&tx, None, &mut head)?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO record_index_heads VALUES(?,?,?,0,1,?,'building',0,0)",
+                    params![
+                        self.group,
+                        self.snapshot.generation.state_id,
+                        self.declaration,
+                        self.analyzer
+                    ],
+                )?;
+                tx.commit()?;
+                self.fill(db, None, &mut head)?;
+                tx = db.transaction()?;
+            }
         }
+        require(self.authority.current(), DENY)?;
         tx.execute(
-            "INSERT OR REPLACE INTO record_index_heads VALUES(?,?,?,?,1,0,'ready',?,?)",
+            "INSERT OR REPLACE INTO record_index_heads VALUES(?,?,?,?,1,?,'ready',?,?)",
             params![
                 self.group,
                 self.snapshot.generation.state_id,
                 self.declaration,
                 head.source,
+                self.analyzer,
                 head.live,
                 head.deleted
             ],
         )?;
         tx.commit()?;
+        #[cfg(test)]
+        search_tests::INDEX_WRITES.set((
+            db.total_changes() - before,
+            search_tests::INDEX_WRITES.get().1,
+        ));
         Ok(head)
     }
     fn ready(&self, root: &Root) -> Result<(Connection, Watermark)> {
@@ -244,6 +311,8 @@ impl Index<'_> {
             let mut writer = database::connect(&g.directory(&self.snapshot.base), 2, false)?;
             #[cfg(test)]
             measurements::observe(&writer);
+            #[cfg(test)]
+            search_tests::INDEX_WRITES.set((0, 0));
             let next = self.repair(&mut writer, prior, hot.then_some(changes.as_slice()))?;
             db = open()?;
             require(self.read_head(&db)?.as_ref() == Some(&next), CHANGED)?;
@@ -392,7 +461,7 @@ impl Index<'_> {
 }
 impl Session<'_> {
     fn secondary<'a>(
-        &self,
+        &'a self,
         snapshot: &'a Snapshot,
         v: &Value,
         plan: Option<&Value>,
@@ -405,7 +474,15 @@ impl Session<'_> {
             .iter()
             .filter(|hint| hint["collection"] == key)
             .collect::<Vec<_>>();
-        require(!hints.is_empty() && hints.len() <= 8, ARG)?;
+        let search = self
+            .authority
+            .record_search()
+            .iter()
+            .find(|entry| entry["collection"] == key);
+        require(
+            (!hints.is_empty() || search.is_some()) && hints.len() <= 8,
+            ARG,
+        )?;
         let mut fields = Map::new();
         for hint in &hints {
             let name = string(hint, "field");
@@ -421,8 +498,22 @@ impl Session<'_> {
                 },
             );
         }
+        if let Some(entry) = search {
+            for column in entry["fields"].as_array().ok_or(ARG)? {
+                let name = column.as_str().ok_or(ARG)?;
+                let id = format!("@{}", field(&self.module, key, name));
+                fields.insert(
+                    id.clone(),
+                    Column {
+                        id,
+                        kind: "search".into(),
+                    },
+                );
+            }
+        }
         let declaration = hash(&(
             plan,
+            search,
             hints,
             fields
                 .values()
@@ -430,6 +521,12 @@ impl Session<'_> {
                 .collect::<Vec<_>>(),
         ))?;
         Ok(Index {
+            authority: self.authority,
+            analyzer: if search.is_some() {
+                search::ANALYZER
+            } else {
+                0
+            },
             snapshot,
             group: collection(&self.module, key),
             declaration,

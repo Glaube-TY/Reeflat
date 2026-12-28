@@ -17,6 +17,9 @@ pub trait Authority: Send + Sync {
     fn record_indexes(&self) -> &[Value] {
         &[]
     }
+    fn record_search(&self) -> &[Value] {
+        &[]
+    }
     fn record_index_kind(&self, _key: &str, _field: &str) -> &str {
         ""
     }
@@ -78,6 +81,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             "requestId expectedRevision manifest offset name mime ?predecessor ?contentBase64",
         ),
         "data.get" => (false, "typeKey entityId ?includeDeleted ?withHeads"),
+        "data.search" => (false, "typeKey query ?field ?limit ?cursor"),
         "data.aggregate" => (
             false,
             "typeKey metrics ?groupBy ?filters ?deleted ?date ?limit ?cursor ?maxGroups ?maxRows",
@@ -210,7 +214,8 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             ARG,
         )?;
         if item.is_null()
-            && (k == "cursor" && matches!(operation, "data.list" | "data.aggregate")
+            && (k == "cursor"
+                && matches!(operation, "data.list" | "data.aggregate" | "data.search")
                 || k == "mime" && operation.starts_with("files.")
                 || scoped && k == "expectedHash")
         {
@@ -320,7 +325,10 @@ impl Session<'_> {
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
         let (write, request) = arguments(operation, input)?;
         self.check(write)?;
-        if matches!(operation, "data.get" | "data.list" | "data.aggregate") {
+        if matches!(
+            operation,
+            "data.get" | "data.list" | "data.aggregate" | "data.search"
+        ) {
             return self.read_page(&request, operation, true);
         }
         if operation.starts_with("data.attachment.") {

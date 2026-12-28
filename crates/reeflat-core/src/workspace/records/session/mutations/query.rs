@@ -6,6 +6,8 @@ mod aggregate;
 mod analytics_tests;
 #[cfg(test)]
 mod measurements;
+#[cfg(test)]
+mod search_tests;
 mod secondary;
 #[cfg(not(test))]
 fn read_lock(root: &Root) -> std::sync::MutexGuard<'_, Stores> {
@@ -120,6 +122,9 @@ impl Session<'_> {
 
         let group = collection(&self.module, key);
         let plan = typed::schema(db, &self.module, key)?;
+        if operation == "data.search" {
+            return self.search_records(snapshot, v, plan.as_ref());
+        }
         let id_key = plan.as_ref().map_or("entityId", |d| string(d, "idKey"));
         let mut names = Map::new();
         for d in catalog(db)?
