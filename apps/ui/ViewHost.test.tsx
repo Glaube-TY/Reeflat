@@ -66,11 +66,23 @@ test("只重投未入队的导航请求，不重放业务写入和未知结果",
  const select=()=>++attempts===1?Promise.reject(Error("Busy")):Promise.resolve("ready");
  expect(await admitNavigation("platform.workspaces.select",select)).toBe("ready");
  expect(attempts).toBe(2);
- for(const [operation,reason] of [["platform.views.invoke","Busy"],["platform.workspaces.select","unknown"],["platform.views.close","Busy"]]){
+ for(const [operation,reason] of [["platform.views.invoke","Busy"],["platform.workspaces.select","unknown"],["platform.views.open","unknown"],["platform.workspaces.layout.read","Busy"]]){
   attempts=0;
   await admitNavigation(operation,()=>{attempts++;return Promise.reject(reason);}).catch(error=>expect(error).toBe(reason));
-  expect(attempts).toBe(operation==="platform.views.close"?4:1);
+  expect(attempts).toBe(operation==="platform.workspaces.layout.read"?4:1);
  }
+});
+
+test("流式开关只在宿主明确拒绝入队时等待，沿用原请求且有上限",async()=>{
+ for(const operation of ["platform.views.open","platform.views.close"]){
+  let attempts=0;
+  const submit=()=>++attempts<5?Promise.reject(Error("Busy")):Promise.resolve("accepted");
+  expect(await admitNavigation(operation,submit)).toBe("accepted");
+  expect(attempts).toBe(5);
+ }
+ let exhausted=0;
+ await admitNavigation("platform.views.open",()=>{exhausted++;return Promise.reject("Busy");}).catch(reason=>expect(reason).toBe("Busy"));
+ expect(exhausted).toBe(9);
 });
 
 test("热目标同栈显示，异步确认只提交最新选择，副作用是屏障",async()=>{

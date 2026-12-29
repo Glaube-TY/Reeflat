@@ -749,14 +749,18 @@ fn views(m: &Value, ops: &BTreeMap<String, Operation>) -> Result<()> {
             shape(
                 v,
                 "key kind title preferredWidth preferredHeight maxInstances role hosts iconKey",
-                "menus operations environments bento targetViewKey entitySourceKey",
+                "menus operations environments bento targetViewKey entitySourceKey minWidth minHeight",
             ) && names(&v["title"])
                 && instance(&v["maxInstances"])
                 && plugin_key(string(v, "iconKey"))
                 && string(v, "iconKey").len() <= 64
                 && ["preferredHeight", "preferredWidth"]
                     .iter()
-                    .all(|k| v[k].as_f64().is_some_and(|n| (0.12..=1.).contains(&n))),
+                    .all(|k| v[k].as_f64().is_some_and(preferences::valid_panel_fraction))
+                && ["minWidth", "minHeight"].iter().all(|k| {
+                    v.get(k)
+                        .is_none_or(|n| matches!(n.as_u64(), Some(1..=16_384)))
+                }),
             DECL,
         )?;
         env(v)?;

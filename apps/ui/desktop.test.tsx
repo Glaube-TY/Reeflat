@@ -1,6 +1,6 @@
 import {expect,open,test} from "nsh/test";
 import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
-import {arrange,overlaps,canvasPoint,moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
+import {panelMinimum,normalizedMinimum,canvasMinimum,placePanel,solveCanvas,overlaps,canvasPoint,moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
 import {light,dark} from "./kestrel";
 import {badgeColors} from "./notification-feed";
 import {placeLayer} from "./layers";
@@ -26,7 +26,7 @@ test("八向越界缩放在第一次接触邻接边时截停，禁用磁吸仍�
   const key=direction.toLowerCase(),dx=key.includes("left")?-1:key.includes("right")?1:0,dy=key.includes("top")?-1:key.includes("bottom")?1:0;
   const blocker={...origin,x:.4+.25*dx,y:.4+.25*dy};
   for(const aspect of [true,false])for(const snap of [true,false]){
-   const {layout}=resizeLayout(origin,direction,dx,dy,[blocker],snap,aspect);
+   const {layout}=resizeLayout(origin,direction,dx,dy,[blocker],snap,aspect,normalizedMinimum({width:400,height:400}));
    expect(overlaps(layout,blocker)).toBe(false);
    if(dx)expect(Math.abs(layout.width-.25)<1e-8).toBe(true);
    if(dy)expect(Math.abs(layout.height-.25)<1e-8).toBe(true);
@@ -39,31 +39,86 @@ test("合法空位、锁定、首选位置冲突排开、真实坐标与拖移�
  const moved=moveLayout(source,.16,0,[target],false);
  expect(Math.abs(moved.layout.x-.1)<1e-8).toBe(true);
  expect(overlaps(moved.layout,target)).toBe(false);
- const full={...source,width:1,height:1};
- expect(arrange([{...full,locked:true},source],true)).toBe(undefined);
- const copies=arrange([source,duplicateLayout(source)],true)!;
- expect(overlaps(copies[0],copies[1])).toBe(false);
- const old=Array.from({length:8},(_,index)=>({...full,viewConfigJson:String(index),locked:index===1}));
- const repaired=arrange(old)!;
- expect(repaired).toEqual(arrange(old));
- expect(repaired.map(box=>box.viewConfigJson)).toEqual(old.map(box=>box.viewConfigJson));
- expect(repaired.some((box,i)=>repaired.slice(i+1).some(other=>overlaps(box,other)))).toBe(false);
+ const full={...source,width:1,height:1,locked:true};
+ const size={width:940,height:750};
+ expect(placePanel(source,[full],size)).toBe(undefined);
+ const copy=placePanel(duplicateLayout(source),[source],size)!;
+ expect(overlaps(source,copy)).toBe(false);
  const area={pagePosition:{x:262,y:36},bounds:{size:{width:940,height:750}}};
  expect(canvasPoint({x:732,y:411},area)).toEqual({x:.5,y:.5});
  expect(canvasPoint({x:260,y:411},area)).toBe(undefined);
 });
+test("新增只缩新件，40 点空隙可用，差一点即拒绝且保留锁定件",()=>{
+ const area={width:400,height:400};
+ const panel={...initialLayout(0,.3,.5),x:0,y:0};
+ const fixed={...panel,width:.9,height:1,locked:true};
+ const snapshot={...fixed};
+ const narrow=placePanel(panel,[fixed],area)!;
+ expect(Math.abs(narrow.width*area.width-40)<1e-8).toBe(true);
+ expect(overlaps(narrow,fixed)).toBe(false);
+ expect(placePanel(panel,[fixed],{width:399,height:400})).toBe(undefined);
+ expect(placePanel(panel,[fixed],area,{minWidth:41})).toBe(undefined);
+ expect(placePanel(panel,[],{width:39,height:400})).toBe(undefined);
+ expect(moveLayout(fixed,1,0).layout).toEqual(snapshot);
+ expect(resizeLayout(fixed,"right",-.4,0,[],false,false,normalizedMinimum(area)).layout).toEqual(snapshot);
+ expect(tilePanels([{panelId:"locked",geometry:fixed}],area)).toBe(null);
+ expect(fixed).toEqual(snapshot);
+});
+test("40×40 微组件按净画布独立换算两轴，声明只提高合法下限",()=>{
+ const area={width:4000,height:2000},limit=normalizedMinimum(area);
+ expect(limit).toEqual({width:.01,height:.02});
+ expect(normalizedMinimum({width:20,height:0})).toEqual({width:1,height:1});
+ expect(panelMinimum({minWidth:Infinity,minHeight:-1})).toEqual({width:40,height:40});
+ const view={minWidth:96,minHeight:12};
+ expect(panelMinimum(view)).toEqual({width:96,height:40});
+ const base=initialLayout(0,.5,.25);
+ const micro=resizeLayout(base,"bottomRight",-2,-2,[],true,false,limit).layout;
+ const moved=moveLayout(micro,.2,.3).layout;
+ expect(Math.abs(moved.width*area.width-40)<1e-8&&Math.abs(moved.height*area.height-40)<1e-8).toBe(true);
+ expect(canvasMinimum([{panelId:"micro",geometry:moved}])).toEqual(area);
+ const custom=resizeLayout(base,"bottomRight",-2,-2,[],false,true,normalizedMinimum(area,view)).layout;
+ expect(Math.abs(custom.height*area.height-40)<1e-8&&Math.abs(custom.width/custom.height-2)<1e-8).toBe(true);
+});
+test("单页完整几何决定钳制尺寸，窄屏受限投影从不回写",()=>{
+ const rows=Array.from({length:15},(_,index)=>({panelId:String(index),geometry:{...initialLayout(0,1,1),viewConfigJson:String(index)}}));
+ const area={width:1400,height:1000};
+ const full=solveCanvas(rows,area);
+ expect(full.constrained).toBe(false);
+ expect(full.minimum).toEqual({width:160,height:160});
+ expect(full.boxes.map(box=>box?.viewConfigJson)).toEqual(rows.map(row=>row.panelId));
+ const resolved=rows.map((row,index)=>({...row,geometry:full.boxes[index]!}));
+ const original=JSON.stringify(resolved);
+ for(const [width,height,visible] of [[160,160,15],[80,320,15],[80,160,8],[39,160,0]]){
+  const result=solveCanvas(resolved,{width,height});
+  expect(result.minimum).toEqual(full.minimum);
+  expect(result.constrained).toBe(width<160);
+  expect(result.boxes.filter(Boolean).length).toBe(visible);
+  for(const [index,box] of result.boxes.entries()){
+   if(!box)continue;
+   expect(box.width*width>=40-1e-8&&box.height*height>=40-1e-8).toBe(true);
+   expect(result.boxes.slice(index+1).some(other=>!!other&&overlaps(box,other))).toBe(false);
+  }
+ }
+ expect(solveCanvas(resolved,area)).toEqual(full);
+ expect(JSON.stringify(resolved)).toBe(original);
+ const locked=rows.map((row,index)=>({...row,geometry:{...row.geometry,locked:index===1}}));
+ const blocked=solveCanvas(locked,area);
+ expect(blocked.boxes.filter(Boolean)).toEqual([locked[1].geometry]);
+ expect(solveCanvas(rows.slice(0,1),area).minimum).toEqual({width:40,height:40});
+});
 test("八向缩放边界、磁吸阈值、等比缩放、平铺与菜单权限分流",()=>{
  const panel=initialLayout(0,.5,.25);
+ const limit=normalizedMinimum({width:1088,height:766});
  const copy=duplicateLayout({...panel,locked:true});
  expect(copy).toEqual(panel);
  expect(placedLayout(panel,{x:1,y:-1})).toEqual({...panel,x:.5,y:0});
  for(const direction of resizeDirections){
   for(const distance of [-2,2]){
-   const next=resizeLayout(panel,direction,distance,distance,[],false).layout;
-   expect(next.x>=0&&next.y>=0&&next.width>=.119999&&next.height>=.119999&&next.x+next.width<=1&&next.y+next.height<=1).toBe(true);
+   const next=resizeLayout(panel,direction,distance,distance,[],false,false,limit).layout;
+   expect(next.x>=0&&next.y>=0&&next.width>=limit.width&&next.height>=limit.height&&next.x+next.width<=1&&next.y+next.height<=1).toBe(true);
   }
  }
- const next=resizeLayout(panel,"bottomRight",.04,.01,[],false,true).layout;
+ const next=resizeLayout(panel,"bottomRight",.04,.01,[],false,true,limit).layout;
  expect(Math.abs(next.width/next.height-2)<.00001).toBe(true);
  expect(moveLayout(panel,-.053,0).layout.x).toBe(0);
  expect(moveLayout(panel,-.051,0).layout.x>0).toBe(true);

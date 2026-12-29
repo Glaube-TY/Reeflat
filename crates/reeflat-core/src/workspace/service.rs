@@ -37,6 +37,7 @@ pub(super) fn valid_change(v: &Value, request: &str) -> bool {
         || !v.as_object().is_some_and(|o| {
             o.iter().all(|(k, s)| match k.as_str() {
                 "requestId" | "state" | "workspaceId" | "action" => s.is_string(),
+                "fromWorkspaceId" => action == "movePanel" && s.is_string(),
                 "panelId" | "moduleKey" | "viewKey" | "name" => {
                     s.as_str().is_some_and(|x| !x.is_empty())
                 }
@@ -72,10 +73,16 @@ pub(super) fn valid_change(v: &Value, request: &str) -> bool {
                 plain && panel.is_empty() && !name.trim().is_empty() && name.len() <= 4096
             }
             "recover" | "remove" | "clearPanels" => plain && panel.is_empty() && name.is_empty(),
-            "createPanel" => {
-                is_id(panel) && plugin_key(module) && plugin_key(view) && name.is_empty()
+            "createPanel" | "movePanel" | "reparent" => {
+                is_id(panel)
+                    && plugin_key(module)
+                    && plugin_key(view)
+                    && name.is_empty()
+                    && (action != "movePanel"
+                        || is_id(string("fromWorkspaceId"))
+                            && string("fromWorkspaceId") != workspace)
             }
-            "reparent" | "discard" | "removePanel" => is_id(panel) && plain && name.is_empty(),
+            "discard" | "removePanel" => is_id(panel) && plain && name.is_empty(),
             _ => false,
         }
 }

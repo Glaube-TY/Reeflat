@@ -234,6 +234,261 @@ pub(in crate::workspace) fn view_call(
     }
     unpack(outcome)
 }
+
+#[test]
+fn stale_browser_layout_cannot_commit_a_panel_or_change_replay() -> Result<()> {
+    let native = Arc::new(AttachmentViewer(AtomicU64::new(0)));
+    with_platform(Some(native), |host, api, notes, _| {
+        let mut first = Context::default();
+        first.browser_desktop = true;
+        first.browser_session = true;
+        first.view_client = Some(id()?);
+        let mut second = first.clone();
+        second.view_client = Some(id()?);
+        let change = "platform.workspaces.change";
+        let workspace = string(&notes, "workspaceId");
+        let panel = string(&notes, "panelId");
+        let original = host.root.read_workbench()?;
+        let request = id()?;
+        let mut command = json!({
+            "action":"createPanel","workspaceId":workspace,"panelId":id()?,
+            "moduleKey":"notes","viewKey":"main","context":host.context(),
+            "requestId":request,"state":original["state"]
+        });
+        let submit = |input: &Value| host.workbench(&second, change, &encode(input)?);
+        assert_eq!(submit(&command), Err(INVALID));
+        command["layoutStates"] = json!({});
+        assert_eq!(submit(&command), Err(CONFLICT));
+        for member in array(&original, "panels") {
+            let key = string(member, "panelId");
+            let layout = host.root.panel_layout(&host.device, workspace, key, None)?;
+            command["layoutStates"][key] = json!(layout.layout_state);
+        }
+        let update = json!({
+            "workspaceId":workspace,"panelId":panel,"context":host.context(),
+            "layoutState":command["layoutStates"][panel],
+            "layout":{"x":0,"y":0,"width":0.5,"height":1,"locked":false,"zIndex":0,"viewConfigJson":"{}"}
+        });
+        let saved = host.workbench(
+            &first,
+            "platform.workspaces.layout.write",
+            &encode(&update)?,
+        )?;
+        assert_eq!(submit(&command), Err(CONFLICT));
+        assert_eq!(
+            unpack(api.invoke(&Context::default(), change, Some(&raw(&command)?))),
+            Err(CONFLICT)
+        );
+        assert_eq!(host.root.read_workbench()?, original);
+        {
+            let stores = host.root.inner.lock().unwrap();
+            for (index, table) in [
+                (1, "local_commits"),
+                (1, "local_command_receipts"),
+                (3, "platform_command_intents"),
+            ] {
+                let sql = format!("SELECT 1 FROM {table} WHERE request_id=?");
+                assert!(!stores.db[index].prepare(&sql)?.exists([&request])?);
+            }
+        }
+        command["layoutStates"][panel] = saved["layoutState"].clone();
+        let accepted = submit(&command)?;
+        command["layoutStates"] = json!({});
+        assert_eq!(submit(&command)?, accepted);
+        let stores = host.root.inner.lock().unwrap();
+        for (index, sql) in [
+            (
+                1,
+                "SELECT command_json FROM local_commits WHERE request_id=?",
+            ),
+            (
+                3,
+                "SELECT input_json FROM platform_command_intents WHERE request_id=?",
+            ),
+        ] {
+            let body: String = stores.db[index].query_row(sql, [&request], |row| row.get(0))?;
+            assert!(!body.contains("layoutStates"));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn desktop_panel_move_is_idempotent_and_requires_a_canvas() -> Result<()> {
+    let native = Arc::new(AttachmentViewer(AtomicU64::new(0)));
+    with_platform(Some(native), |host, api, notes, _| {
+        let change = "platform.workspaces.change";
+        let read = || call(api, "platform.workspaces.read", json!({}));
+        let before = read();
+        let target = id()?;
+        let created = call(
+            api,
+            change,
+            json!({"action":"create","context":host.context(),"requestId":id()?,"state":before["state"],"name":"Target","workspaceId":target}),
+        );
+        let moving = json!({
+            "action":"movePanel","requestId":id()?,"context":host.context(),
+            "fromWorkspaceId":notes["workspaceId"],"workspaceId":target,"panelId":notes["panelId"],
+            "moduleKey":"notes","viewKey":"main","state":created["state"]
+        });
+        let initial = read();
+        let mut automated = Context::default();
+        automated.agent_provider = Some("reeflat/platform".into());
+        let mut adding = moving.clone();
+        adding.as_object_mut().unwrap().remove("fromWorkspaceId");
+        adding["action"] = json!("createPanel");
+        adding["panelId"] = json!(id()?);
+        for request in [&moving, &adding] {
+            assert_eq!(
+                host.workbench(&automated, change, &encode(request)?),
+                Err(CANVAS_REQUIRED)
+            );
+        }
+        let mut stale = moving.clone();
+        stale["requestId"] = json!(id()?);
+        stale["state"] = before["state"].clone();
+        let rejected =
+            |input: &Value| unpack(api.invoke(&Context::default(), change, Some(&raw(input)?)));
+        assert_eq!(rejected(&stale), Err(CONFLICT));
+        assert_eq!(read(), initial);
+        let confirmed = call(api, change, moving.clone());
+        assert_eq!(confirmed, call(api, change, moving.clone()));
+        assert_eq!(rejected(&adding), Err(CONFLICT));
+        let after = read();
+        assert_eq!(
+            array(&initial, "panels").len(),
+            array(&after, "panels").len()
+        );
+        let member = array(&after, "panels")
+            .iter()
+            .find(|panel| panel["panelId"] == notes["panelId"])
+            .unwrap();
+        assert_eq!(member["workspaceId"], target);
+        assert_eq!(member["moduleKey"], "notes");
+        Ok(())
+    })
+}
+
+#[test]
+fn desktop_surfaces_cross_workspaces_with_fair_browser_limits() -> Result<()> {
+    let native = Arc::new(AttachmentViewer(AtomicU64::new(0)));
+    with_platform(Some(native), |host, api, notes, _| {
+        call(
+            api,
+            "platform.views.close",
+            json!({"surfaceId":notes["surfaceId"]}),
+        );
+        let change = "platform.workspaces.change";
+        let first = notes["workspaceId"].clone();
+        let second = json!(id()?);
+        let before = call(api, "platform.workspaces.read", json!({}));
+        let mut current = call(
+            api,
+            change,
+            json!({"action":"create","context":host.context(),"requestId":id()?,"state":before["state"],"name":"Second","workspaceId":second}),
+        );
+        let mut panels = Vec::new();
+        for index in 0..33 {
+            let workspace = if index < 2 { &first } else { &second };
+            let panel = id()?;
+            current = call(
+                api,
+                change,
+                json!({"action":"createPanel","context":host.context(),"requestId":id()?,"state":current["state"],"workspaceId":workspace,"panelId":panel,"moduleKey":"notes","viewKey":"main"}),
+            );
+            panels.push(json!({"mount":"desktop","key":"notes","viewKey":"main","workspaceId":workspace,"panelId":panel,"dialogs":true}));
+        }
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let mut client = Context::default();
+            client.view_client = Some(id()?);
+            client.browser_desktop = true;
+            client.browser_session = true;
+            clients.push(client);
+        }
+        let open =
+            |ctx: &Context, input: &Value| unpack(host.view(ctx, "platform.views.open", input)?);
+        panels[32]["dialogs"] = json!(false);
+        for client in &clients[..4] {
+            for panel in &panels[..32] {
+                open(client, panel)?;
+            }
+            assert_eq!(open(client, &panels[32]), Err(BUSY));
+        }
+        assert_eq!(host.views.lock().unwrap().len(), 128);
+        assert_eq!(open(&clients[4], &panels[0]), Err(BUSY));
+        host.close_view_client(clients[0].view_client.as_deref().unwrap());
+        assert_eq!(host.views.lock().unwrap().len(), 96);
+        open(&clients[4], &panels[0])?;
+        assert_eq!(open(&clients[4], &panels[0]), Err(CONFLICT));
+        for client in &clients[1..] {
+            host.close_view_client(client.view_client.as_deref().unwrap());
+        }
+        assert_eq!(host.views.lock().unwrap().len(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn workspace_restore_and_reparent_respect_capacity_and_instances() -> Result<()> {
+    let native = Arc::new(AttachmentViewer(AtomicU64::new(0)));
+    with_platform(Some(native), |host, _, notes, _| {
+        let original = host.root.read_workbench()?;
+        let source = &notes["workspaceId"];
+        let target = id()?;
+        let first = array(&original, "panels")
+            .iter()
+            .find(|p| p["moduleKey"] == "welcome")
+            .unwrap();
+        let change = |mut command: Value| {
+            command["context"] = json!(host.context());
+            command["state"] = host.root.read_workbench()?["state"].clone();
+            command["requestId"] = json!(id()?);
+            host.workbench(
+                &Context::default(),
+                "platform.workspaces.change",
+                &encode(&command)?,
+            )
+        };
+        change(json!({"action":"create","workspaceId":target,"name":"Target"}))?;
+        change(json!({"action":"remove","workspaceId":source}))?;
+        let second = id()?;
+        change(
+            json!({"action":"createPanel","workspaceId":target,"panelId":second,"moduleKey":"welcome","viewKey":"main"}),
+        )?;
+        let welcome = json!({"action":"reparent","workspaceId":target,"panelId":first["panelId"],"moduleKey":"welcome","viewKey":"main"});
+        assert_eq!(change(welcome.clone()), Err(CONFLICT));
+        {
+            let stores = host.root.inner.lock().unwrap();
+            let tx = stores.db[1].unchecked_transaction()?;
+            for _ in 0..2046 {
+                let panel = id()?;
+                database::reserve(&tx, &panel, "workspace-panel")?;
+                tx.execute(
+                    "INSERT INTO workspace_panels VALUES(?,?,'notes','main',1,1,NULL)",
+                    params![panel, target],
+                )?;
+            }
+            tx.commit()?;
+        }
+        change(
+            json!({"action":"reparent","workspaceId":target,"panelId":notes["panelId"],"moduleKey":"notes","viewKey":"main"}),
+        )?;
+        let full = host.root.read_workbench()?;
+        assert_eq!(array(&full, "panels").len(), 2048);
+        let recover = json!({"action":"recover","workspaceId":source});
+        assert_eq!(change(recover.clone()), Err(LARGE));
+        assert_eq!(change(welcome), Err(LARGE));
+        assert_eq!(host.root.read_workbench()?, full);
+        change(json!({"action":"removePanel","workspaceId":target,"panelId":second}))?;
+        change(recover)?;
+        let recovered = host.root.read_workbench()?;
+        assert_eq!(array(&recovered, "panels").len(), 2048);
+        assert!(array(&recovered, "displaced").is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn notes_fault_after_commit_preserves_receipt_and_discovery() -> Result<()> {
     with_services(|host, api, notes, _| {

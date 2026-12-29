@@ -145,6 +145,7 @@ impl Failure {
                         | "plugin_storage_quota_exceeded"
                         | "agent_model_unavailable"
                         | "plugin_busy"
+                        | "workspace_canvas_required"
                         | "plugin_index_not_ready"
                         | "plugin_ui_unavailable"
                         | "marketplace_unconfigured"

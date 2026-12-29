@@ -1,4 +1,5 @@
-import {cleanup,host,mount,signal} from "nsh";
+import {LayerHost} from "./LayerHost";
+import {cleanup,host,mount,signal,View} from "nsh";
 import {Board} from "./Canvas";
 import {ResourceList,type ResourceRow} from "./ResourceControls";
 import {resourceDisplay} from "./shared-controls";
@@ -23,8 +24,15 @@ function Witness(){
   panels:(host.params.many?Array.from({length:17},(_,index)=>String(index)):host.params.pair?["p","q"]:["p"]).map(panelId=>({workspaceId:"w",panelId,moduleKey:"calendar",viewKey:"main"})),
   preferences:{id:null,revision:1,globalThemeKey:"",workspaceSidebarVisible:false,panelHeadersVisible:true}
  };
- return <Board workspaceId="w" visible entering={false} mounted={()=>{}} locale="en" current={current}
-  plugins={[{key:"calendar",name:title,installed:true,bundled:true,enabled:true,registered:true,trustedBuiltin:true,views:[{key:"main",hosts:["desktopCanvas"],title}]}]}
-  top={0} settings={()=>{}} edit setEdit={()=>{}} attach={()=>{}} change={async()=>{}}/>;
+ const narrow=signal(false);
+ cleanup(host.on("narrow",value=>narrow.set(!!value)));
+ return <View class="flex-1">
+ <View class="absolute" style={{left:0,top:0,right:narrow()?undefined:0,bottom:narrow()?undefined:0,width:narrow()?160:undefined,height:narrow()?184:undefined}}>
+ <Board workspaceId="w" visible entering={false} mounted={()=>{}} locale="en" current={current}
+  plugins={[{key:"calendar",name:title,installed:true,bundled:true,enabled:true,registered:true,trustedBuiltin:true,views:[{key:"main",hosts:["desktopCanvas"],title:{zh:"月份",en:"Month"}}]}]}
+  top={0} settings={()=>{}} edit setEdit={()=>{}} attach={()=>{}} change={async fields=>{host.post("ready",fields);}}/>
+ </View>
+ <LayerHost/>
+ </View>;
 }
 mount(Witness);

@@ -112,7 +112,11 @@ function checkPlacement(manifest) {
     const invalid = () => { throw new Error(`views.json: invalid view "${view.key}"`); };
     if (!validKey(view.key) || !['web', 'component'].includes(view.kind) || !validKey(view.iconKey) || view.iconKey.length > 64 ||
         !validEnvironments(view.environments) || Object.keys(view.title ?? {}).length !== 2 ||
-        Object.keys(view).some(key => !['key', 'kind', 'role', 'hosts', 'iconKey', 'title', 'preferredWidth', 'preferredHeight', 'maxInstances',
+        ['preferredWidth', 'preferredHeight'].some(key => key in view &&
+          (!Number.isFinite(view[key]) || view[key] < 0.000001 || view[key] > 1)) ||
+        ['minWidth', 'minHeight'].some(key => key in view &&
+          (!Number.isInteger(view[key]) || view[key] < 1 || view[key] > 16384)) ||
+        Object.keys(view).some(key => !['key', 'kind', 'role', 'hosts', 'iconKey', 'title', 'preferredWidth', 'preferredHeight', 'minWidth', 'minHeight', 'maxInstances',
           'menus', 'operations', 'environments', 'bento', 'targetViewKey', 'entitySourceKey', 'entry', 'resources'].includes(key)) ||
         !['en', 'zh'].every(locale => typeof view.title?.[locale] === 'string' && view.title[locale].length > 0 && view.title[locale].length <= 128)) invalid();
     if (view.kind === 'web' ? !Array.isArray(view.resources) || !view.resources.includes(view.entry) : 'entry' in view || 'resources' in view) invalid();

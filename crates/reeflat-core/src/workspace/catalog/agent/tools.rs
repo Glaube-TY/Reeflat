@@ -281,7 +281,7 @@ impl Target {
                 if op == "platform.workspaces.change" {
                     action["allocate"] = match string(&input, "action") {
                         "create" => json!(["workspaceId"]),
-                        "createPanel" => json!(["panelId"]),
+                        "createPanel" | "movePanel" | "reparent" => return Err(CANVAS_REQUIRED),
                         "rename" | "reorder" | "remove" | "removePanel" | "clearPanels" => {
                             json!([])
                         }

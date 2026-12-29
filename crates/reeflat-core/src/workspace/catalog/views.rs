@@ -24,8 +24,39 @@ impl Drop for Surface {
 pub(super) struct Views {
     pub(super) generation: i64,
     mounted: BTreeMap<String, Arc<Surface>>,
+    protected: BTreeMap<String, (Option<String>, Weak<()>)>,
 }
 impl Views {
+    pub(super) fn reserve_dialog(
+        &mut self,
+        surface: &str,
+        client: Option<&str>,
+    ) -> Result<Arc<()>> {
+        self.protected
+            .retain(|_, (_, slot)| slot.strong_count() > 0);
+        if let Some((_, active)) = self.protected.get(surface)
+            && let Some(slot) = active.upgrade()
+        {
+            return Ok(slot);
+        }
+        require(
+            self.protected.len() < 16
+                && (client.is_none()
+                    || self
+                        .protected
+                        .values()
+                        .filter(|(owner, _)| owner.as_deref() == client)
+                        .count()
+                        < 8),
+            Error("plugin_ui_unavailable"),
+        )?;
+        let slot = Arc::new(());
+        self.protected.insert(
+            surface.into(),
+            (client.map(str::to_owned), Arc::downgrade(&slot)),
+        );
+        Ok(slot)
+    }
     pub fn surface(&self, key: &str) -> Option<Arc<Surface>> {
         self.mounted.get(key).cloned()
     }
@@ -254,6 +285,16 @@ impl Host {
         let surface = id()?;
         let mut views = self.views.lock().unwrap();
         require(b.live(), DENIED)?;
+        let limit = match mount {
+            "desktop" => 32,
+            "mobileBento" => 15,
+            _ => 16,
+        };
+        let mut selected = views
+            .mounted
+            .values()
+            .filter(|other| other.client == ctx.view_client);
+        require(views.len() < 128 && selected.clone().count() < limit, BUSY)?;
         for (owner, limit) in [
             (false, &b.package.manifest["maxInstances"]),
             (true, &declaration["maxInstances"]),
@@ -276,15 +317,10 @@ impl Host {
                 )?
             }
         }
-        if v["dialogs"] == true {
-            let selected = views.mounted.values().filter(|other| other.dialogs_enabled);
+        if mount == "desktop" || v["dialogs"] == true {
             require(
-                selected.clone().count() < if mount == "mobileBento" { 15 } else { 16 },
-                UNAVAILABLE,
-            )?;
-            require(
-                !selected.into_iter().any(|other| {
-                    other.client == ctx.view_client
+                !selected.any(|other| {
+                    (mount == "desktop" || other.dialogs_enabled)
                         && other.binding.key() == key
                         && other.description["mount"] == mount
                         && other.description["viewKey"] == v["viewKey"]

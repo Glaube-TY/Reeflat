@@ -447,12 +447,17 @@ use windows::{Win32::UI::HiDpi::*, core::HSTRING};
 struct Surface(Rc<AppView>);
 impl Drop for Surface {
     fn drop(&mut self) {
-        let _ = PRIMARY_SURFACE.compare_exchange(
-            self.0.hwnd().0 as usize,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if PRIMARY_SURFACE
+            .compare_exchange(
+                self.0.hwnd().0 as usize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            placement::clear_minimum();
+        }
         self.0.stop();
         unsafe {
             if IsWindow(Some(self.0.hwnd())).as_bool() {
@@ -563,7 +568,9 @@ impl Window {
                     ..Default::default()
                 },
             )?;
-            view.set_ui_scale(settings::scale(&self.settings));
+            let scale = settings::scale(&self.settings);
+            placement::set_zoom(scale);
+            view.set_ui_scale(scale);
             let channel = view.host();
             self.retirement = Arc::default();
             Retirement::register(&self.retirement, &channel);
@@ -602,7 +609,11 @@ impl Window {
             let navigation = self.navigation.clone();
             let thumbnails = self.thumbnails.clone();
             let parent = self.parent.0 as usize;
+            let surface = view.hwnd().0 as usize;
             channel.handle("window.control", move |call| window_control(parent, call));
+            channel.handle("window.minimum", move |call| {
+                placement::request_minimum(parent, surface, call)
+            });
             channel.handle("command", move |call| {
                 let target = match call.data().as_str().map(command_queue) {
                     Some(CommandQueue::Navigation) => &navigation,
@@ -662,8 +673,8 @@ impl Window {
                 .with_capabilities_json(Some(include_str!(
                     "../../ui/dist/native/capabilities.json"
                 )))?;
+            PRIMARY_SURFACE.store(surface, Ordering::Release);
             view.load(bundle.into());
-            PRIMARY_SURFACE.store(view.hwnd().0 as usize, Ordering::Release);
             self.view = Some(Surface(view));
             fit_surface(self.parent);
         }
@@ -1640,7 +1651,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     CHOOSE => break Some("--choose-workspace"),
                     ZOOM => {
                         if let Some(view) = &window.view {
-                            view.0.set_ui_scale(settings::scale(&profile));
+                            let scale = settings::scale(&profile);
+                            placement::set_zoom(scale);
+                            view.0.set_ui_scale(scale);
+                            notify(RESIZE);
                         }
                         continue;
                     }

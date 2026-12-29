@@ -10,6 +10,7 @@ enum Phase {
     Completed(String),
 }
 pub(super) struct DialogPresentation {
+    _slot: Arc<()>,
     id: String,
     preview: Vec<u8>,
     prompt: Value,
@@ -218,6 +219,11 @@ impl Host {
         for confirmed in [true, false] {
             require(result.input.accepts(&draft.callback(confirmed)?), INVALID)?;
         }
+        let slot = self
+            .views
+            .lock()
+            .unwrap()
+            .reserve_dialog(string(view, "surfaceId"), surface.client.as_deref())?;
         let mut shown = surface.dialogs.lock().unwrap();
         let active = shown
             .iter()
@@ -247,6 +253,7 @@ impl Host {
         }
         require(surface.allows_dialog(ctx), UNKNOWN)?;
         shown.push(DialogPresentation {
+            _slot: slot,
             id: request.clone(),
             preview,
             prompt: draft.prompt.as_value().clone(),

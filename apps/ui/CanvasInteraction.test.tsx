@@ -103,7 +103,7 @@ test("相同首选位置按成员顺序排开，互换预览可取消，提交�
  }finally{app.dispose();}
 });
 
-test("超出挂载预算的组件可逐页到达，翻页不写布局",async()=>{
+test("十七个组件单页同时可见，无翻页，无布局写入",async()=>{
  const seen=new Set<string>(),writes:string[]=[];
  const app=await open("./CanvasInteractionWitness.tsx",{width:1230,height:660,platform:"windows",host:{params:{many:true},handlers:{
   command:(packet:unknown)=>{
@@ -115,12 +115,57 @@ test("超出挂载预算的组件可逐页到达，翻页不写布局",async()=>
   }
  }}});
  try{
-  await app.waitUntil(()=>seen.size===8);
-  await app.press("id:Next page");
-  await app.waitUntil(()=>seen.size===16);
-  await app.press("id:Next page");
-  await app.waitUntil(()=>seen.has("16"));
+  await app.waitUntil(()=>seen.size===17);
+  await app.waitFor("id:panel-frame-16");
+  expect(app.shows("id:Next page")).toBe(false);
+  for(const id of seen){
+   const box=app.layout("id:panel-frame-"+id)!;
+   expect(box.width>=40&&box.height>=40&&box.x+box.width<=1231&&box.y+box.height<=661).toBe(true);
+  }
+  const positions=()=>[...seen].map(id=>app.layout("id:panel-frame-"+id));
+  const before=positions();
+  await app.host.send("narrow",true);
+  await app.waitFor("id:manage-hidden");
+  await app.press("id:manage-hidden");
+  await app.waitFor("id:canvas-management");
+  await app.press("id:Locate >> nth=0");
+  await app.waitUntil(()=>!app.shows("id:canvas-management"));
+  await app.host.send("narrow",false);
+  await app.waitUntil(()=>!app.shows("id:manage-hidden"));
+  expect(positions()).toEqual(before);
   expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+
+test("满板点击、拖入、复制全部先拒绝，无分配、成员、布局写入",async()=>{
+ const writes:string[]=[];
+ const app=await open("./CanvasInteractionWitness.tsx",{width:1000,height:640,platform:"windows",host:{handlers:{
+  ready:true,
+  command:(packet:unknown)=>{
+   const {id,operationId:op}=JSON.parse(String(packet));
+   if(op==="identity.allocate"||op.endsWith("layout.write")||op.endsWith("layout.batch"))writes.push(op);
+   return JSON.stringify({id,ok:op.endsWith("layout.read"),result:{layout:initialLayout(0,1,1),layoutState:"full"}});
+  }
+ }}});
+ const refused=async()=>{
+  await app.waitFor("id:canvas-management");
+  expect(app.shows("text:No room. Shrink a component or create a workspace.")).toBe(true);
+  await app.press("id:Edit workbench");
+  expect([app.host.posts(),writes]).toEqual([[],[]]);
+ };
+ try{
+  await app.waitFor("id:panel-frame-p");
+  for(const drag of [false,true]){
+   await app.press("id:Add components");
+   await app.press("label:Calendar");
+   await app.waitFor("label:Month");
+   if(drag)await app.touch([{id:1,actions:[{type:"down",target:"label:Month",position:{x:18,y:15}},{type:"move",position:{x:70,y:360}},{type:"up"}]}]);
+   else await app.press("label:Month");
+   await refused();
+  }
+  await app.rightClick("id:layout-mask");
+  await app.press("text:Duplicate panel");
+  await refused();
  }finally{app.dispose();}
 });
 

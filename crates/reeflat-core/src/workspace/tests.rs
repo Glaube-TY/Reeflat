@@ -906,8 +906,8 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
         layout_state: original.layout_state,
         x: 0.,
         y: 0.,
-        width: 0.4,
-        height: 0.6,
+        width: 40. / 3840.,
+        height: 40. / 2160.,
     };
     let states = root.set_geometries("desktop", &w, true, std::slice::from_ref(&update))?;
     assert_eq!(
@@ -916,6 +916,17 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
     );
     let mut layout = root.panel_layout("desktop", &w, &p, None)?.layout.unwrap();
     assert_eq!(layout.z_index, 0);
+    for width in [0., -1., 1.1, f64::NAN, f64::INFINITY] {
+        let invalid = PanelLayout {
+            width,
+            ..layout.clone()
+        };
+        assert_eq!(
+            root.panel_layout("desktop", &w, &p, Some((&states[&p], &invalid)))
+                .unwrap_err(),
+            INVALID
+        );
+    }
     layout.z_index = 1;
     assert!(
         root.panel_layout("desktop", &w, &p, Some((&states[&p], &layout)))
@@ -956,13 +967,13 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
         Intent::Resume { expected: "" },
         key,
     )?;
-    assert!(
-        opened
-            .panel_layout("desktop", &w, &p, None)?
-            .layout
-            .unwrap()
-            .locked
-    );
+    let restored = opened
+        .panel_layout("desktop", &w, &p, None)?
+        .layout
+        .unwrap();
+    assert!(restored.locked);
+    assert_eq!(restored.width * 3840., 40.);
+    assert_eq!(restored.height * 2160., 40.);
     Ok(())
 }
 #[test]

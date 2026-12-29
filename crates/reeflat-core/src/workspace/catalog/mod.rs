@@ -46,6 +46,7 @@ use views::*;
 const UNAVAILABLE: Error = Error("capability_unavailable");
 const MISSING: Error = Error("not_found");
 const BUSY: Error = Error("plugin_busy");
+const CANVAS_REQUIRED: Error = Error("workspace_canvas_required");
 const LARGE: Error = Error("body_too_large");
 fn string<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -117,6 +118,7 @@ fn unpack(effect: CallEffect) -> Result<Value> {
             "forbidden" => DENIED,
             "not_found" => MISSING,
             "plugin_busy" => BUSY,
+            "workspace_canvas_required" => CANVAS_REQUIRED,
             "agent_approval_unavailable" => Error("agent_approval_unavailable"),
             "body_too_large" => LARGE,
             "cancelled" => Error("cancelled"),

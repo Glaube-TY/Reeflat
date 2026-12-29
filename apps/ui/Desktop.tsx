@@ -3,7 +3,7 @@ import {Tooltip} from "nsh/base";
 import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate} from "./language";
-import {Board,pageSize,type BoardActions} from "./Canvas";
+import {Board,type BoardActions} from "./Canvas";
 import {Titlebar,titlebarHeight,type HostSeed} from "./Startup";
 import {openSettings} from "./SettingsWindow";
 import {RecoveryBadge,watchRecovery,type WorkspaceRecovery} from "./WorkspaceRecovery";
@@ -46,20 +46,16 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const places=()=>seats.flatMap(seat=>seat()?[seat()!]:[]);
  const find=(id:string|null)=>places().find(place=>place.id===id);
  const front=()=>find(displayed())?.actions;
- const count=(id:string)=>Math.min(pageSize,current().panels.filter(row=>row.workspaceId===id).length);
+ const background=()=>places().filter(place=>place.id!==displayed()&&place.id!==entering()).sort((a,b)=>a.used-b.used);
+ const releaseBackground=()=>background().some(place=>place.actions?.releaseOne());
  function prepare(id:string){
   const existing=find(id);
   if(existing)return existing;
-  const available=places().filter(place=>place.id!==displayed()&&place.actions?.canSwitch()).sort((a,b)=>a.used-b.used);
-  const victims=new Set<Place>();
-  let used=places().reduce((sum,place)=>sum+count(place.id),0);
-  const incoming=count(id),maximum=Math.max(15,incoming+count(displayed()??""));
-  while(places().length-victims.size>=seats.length||used+incoming>Math.min(16,maximum)){
-   const oldest=available.shift();
+  if(places().length===seats.length){
+   const oldest=background().find(place=>place.actions?.canSwitch()&&!place.actions.protected());
    if(!oldest)return;
-   victims.add(oldest);used-=count(oldest.id);
+   seats.find(seat=>seat()===oldest)!.set(undefined);
   }
-  for(const seat of seats)if(seat()&&victims.has(seat()!))seat.set(undefined);
   const place:Place={id,used:++clock};
   seats.find(seat=>!seat())!.set(place);
   return place;
@@ -149,8 +145,9 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  async function change(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,baseline=current(),requestId?:string,allowed?:()=>boolean){
   if(!append&&!await leave())throw Error("cancelled");
   const permitted=allowed?(latest:Workbench)=>{
-   const {workspaceId,moduleKey,viewKey}=fields as Member;
-   return allowed()&&latest.activeWorkspaceId===workspaceId&&!latest.panels.some(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
+   const {workspaceId,fromWorkspaceId,moduleKey,viewKey}=fields as Member&{fromWorkspaceId?:string};
+   return allowed()&&latest.activeWorkspaceId===(fromWorkspaceId??workspaceId)&&
+    (!append||!latest.panels.some(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey));
   }:undefined;
   await transact(baseline,"change",fields,requestId??await allocate(),props.recovery,permitted);
   try{
@@ -387,7 +384,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
      {(current().displaced??[]).map(panel=><View style={{gap:4,paddingVertical:6}}>
       <Text style={{color:theme().text,fontSize:13}}>{(zh()?"待归位 · ":"Unassigned · ")+panel.parentName+" / "+panel.moduleKey}</Text>
       <Button label={zh()?"恢复工作区":"Restore workspace"} press={()=>change({action:"recover",workspaceId:panel.workspaceId})}/>
-      {displayed()&&<Button label={zh()?"移到当前工作区":"Move here"} press={()=>change({action:"reparent",workspaceId:displayed(),panelId:panel.panelId})}/>}
+      {displayed()&&<Button label={zh()?"移到当前工作区":"Move here"} press={()=>front()?.reparent(panel)}/>}
       <Button label={zh()?"删除面板":"Delete panel"} press={()=>confirmAction(props.locale,panel.moduleKey,zh()?"删除面板":"Delete panel",()=>change({action:"discard",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/>
      </View>)}
     </View>
@@ -423,6 +420,16 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   const state=current();
   untracked(()=>{if(!selecting||displayed()&&!validTarget(state,displayed()!))reconcile();});
  });
+ let minimum="";
+ function windowMinimum(width:number,height:number){
+  if(!props.seed.desktop)return;
+  const packet=JSON.stringify({width:Math.ceil(width),height:Math.ceil(height)});
+  if(packet===minimum)return;
+  minimum=packet;
+  void host.call("window.minimum",packet).catch(()=>{if(minimum===packet)minimum="";});
+ }
+ effect(()=>{if(!displayed())windowMinimum(0,0);});
+ cleanup(()=>windowMinimum(0,0));
  const boards=seats.map(seat=>computed(()=>{
   const place=seat();
   if(!place)return;
@@ -431,7 +438,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    const owner:AssistantNavigation={...navigation,identity:()=>current().context+"/"+workspaceId,handoff:()=>visible()?navigation.handoff():undefined};
    const preparing=()=>entering()===workspaceId;
    return <View class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",pointerEvents:visible()?"auto":"none"}}>
-    <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={()=>place.settled=true} current={current()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
+    <Board workspaceId={workspaceId} releaseBackground={releaseBackground} minimum={windowMinimum} newWorkspace={()=>{editing.set(false);if(hidden()&&!drawerOpen())popup();begin();}}
+      visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={()=>place.settled=true} current={current()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
    </View>;
   });
  }));

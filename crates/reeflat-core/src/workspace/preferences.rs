@@ -127,12 +127,15 @@ pub struct PanelLayout {
     pub locked: bool,
     pub view_config_json: String,
 }
+pub(super) fn valid_panel_fraction(value: f64) -> bool {
+    (0.000_001..=1.).contains(&value)
+}
 impl PanelLayout {
     fn valid(&self) -> bool {
         self.x >= 0.
             && self.y >= 0.
-            && self.width >= 0.12
-            && self.height >= 0.12
+            && valid_panel_fraction(self.width)
+            && valid_panel_fraction(self.height)
             && self.x + self.width <= 1.
             && self.y + self.height <= 1.
             && (-wire::SAFE..=wire::SAFE).contains(&self.z_index)
@@ -158,7 +161,7 @@ pub struct GeometryUpdate {
     pub width: f64,
     pub height: f64,
 }
-fn layout(
+pub(super) fn layout(
     db: &Connection,
     g: &Generation,
     device: &str,

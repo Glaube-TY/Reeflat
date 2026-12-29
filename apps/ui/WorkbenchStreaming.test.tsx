@@ -7,12 +7,14 @@ function hold(){
  return {pending,release};
 }
 
-async function studio(tasks=false){
- const cells=["west","east","south","last"];
+async function studio(tasks=false,count=4){
+ const cells=count>4?Array.from({length:count},(_,index)=>"tile-"+index):["west","east","south","last"];
  const panels=[{workspaceId:"a",panelId:"home",moduleKey:tasks?"tasks":"calendar",viewKey:"main"},
+  ...count>4?[{workspaceId:"a",panelId:"other",moduleKey:"calendar",viewKey:"main"}]:[],
   ...[...cells].reverse().map(panelId=>({workspaceId:"b",panelId,moduleKey:"calendar",viewKey:"main"})),
   {workspaceId:"c",panelId:"third",moduleKey:"calendar",viewKey:"main"}];
  const opened:string[]=[],closed:string[]=[],selected:string[]=[],reads:string[]=[],writes:string[]=[];
+ const minimum:{width:number;height:number}[]=[];
  const receipts:string[]=[],delivered:string[]=[];
  const pause=new Map<string,Promise<void>>(),deny=new Set<string>();
  const surfaces=new Map<string,object>();
@@ -20,6 +22,7 @@ async function studio(tasks=false){
  const app=await open("./App.tsx",{width:1300,height:850,platform:"windows",clock:{},host:{handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:true,language:"zh",mode:"light"}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
+  "window.minimum":(packet:unknown)=>{minimum.push(JSON.parse(String(packet)));return "{}";},
   "window.retire":()=>true,
   "notification.ready":()=>true,
   "notification.ack":(packet:unknown)=>{receipts.push(JSON.parse(String(packet)).status);return true;},
@@ -43,13 +46,14 @@ async function studio(tasks=false){
     }
    }
    if(op==="identity.allocate")result="01000000-0000-7000-8000-"+String(++allocated).padStart(12,"0");
+   if(op==="platform.workspaces.change"||op.endsWith("layout.batch")||op.endsWith("layout.write"))writes.push(op);
    if(op==="platform.workspaces.pending")result=[];
    if(op==="platform.ui.sidebars.read")result={widths:{}};
    if(op==="platform.plugins.list")result={items:["calendar","tasks"].map(key=>({key,installed:true,enabled:true,registered:true,trustedBuiltin:true,
     views:[{key:"main",title:{zh:key,en:key},hosts:["desktopCanvas"]}]}))};
    if(op==="platform.workspaces.layout.read"){
     const index=cells.indexOf(input.panelId);
-    result={layoutState:"one",layout:index<0?{...initialLayout(0,1,1),x:0,y:0}:
+    result={layoutState:"one",layout:index<0||count>4?{...initialLayout(0,1,1),x:0,y:0}:
      {...initialLayout(0,.5,.48),x:index%2*.5,y:Math.floor(index/2)*.5+(index===0?.008:0)}};
    }
    if(op==="platform.views.open"){
@@ -89,7 +93,7 @@ async function studio(tasks=false){
  try{
   await app.waitUntil(()=>ready("home"));
   clock.pause();
-  return {app,clock,cells,opened,closed,selected,reads,writes,pause,deny,frame,skeleton,ready,receipts,delivered,active:()=>active};
+  return {app,clock,cells,minimum,opened,closed,selected,reads,writes,pause,deny,frame,skeleton,ready,receipts,delivered,active:()=>active};
  }catch(error){app.dispose();throw error;}
 }
 
@@ -175,6 +179,57 @@ test("点击占位优先加载目标，热返回保持原实例且不重复读�
   expect(reads).toEqual(before);
   expect(opened).toHaveLength(5);
   expect(closed).toEqual([]);
+ }finally{app.dispose();}
+});
+
+test("双面板和十五面板往返，十七实例共存，前台钳制独立，热返零骨架",async()=>{
+ const {app,clock,cells,minimum,opened,closed,ready,skeleton,writes}=await studio(false,15);
+ try{
+  await clock.runFor(200);
+  const initial=minimum.at(-1)!;
+  await app.press("label:阅读");
+  await clock.runFor(1200);
+  expect(cells.every(ready)).toBe(true);
+  expect(minimum.at(-1)!.width>initial.width).toBe(true);
+  expect([opened.length,closed.length]).toEqual([17,0]);
+  await app.press("label:书桌");
+  await clock.runFor(200);
+  expect(minimum.at(-1)).toEqual(initial);
+  expect(ready("home")&&ready("other")).toBe(true);
+  await app.press("label:阅读");
+  expect(cells.some(skeleton)).toBe(false);
+  await clock.runFor(200);
+  expect([opened.length,closed.length,writes.length]).toEqual([17,0,0]);
+ }finally{app.dispose();}
+});
+
+test("大面板组先回收干净后台，预算耗尽时仅本卡等待，可明确重试",async()=>{
+ const {app,clock,cells,opened,closed,writes,ready}=await studio(false,33);
+ try{
+  await clock.runFor(150);
+  await app.press("label:阅读");
+  await clock.runFor(1800);
+  const queued=cells.filter(key=>app.shows("id:panel-retry-"+key));
+  expect(queued.length).toBe(1);
+  expect(closed.sort()).toEqual(["home","other"]);
+  expect(opened.length-closed.length).toBe(32);
+  await app.press("id:panel-retry-"+queued[0]);
+  await clock.runFor(300);
+  expect(ready(queued[0])).toBe(true);
+  expect(opened.length-closed.length).toBe(32);
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+
+test("满画布的通知补建显示处理入口，不写成员和布局",async()=>{
+ const {app,clock,receipts,opened,writes}=await studio();
+ try{
+  const route={jobId:"task",moduleKey:"tasks",viewKey:"main",detail:{operationKey:"open-task",entityId:"task"}};
+  await app.host.send("notification.activate",JSON.stringify({deliveryId:"215",route,expiresAt:Date.now()+15000}));
+  await clock.runFor(300);
+  expect(app.shows("id:canvas-management")).toBe(true);
+  expect(app.shows("id:新建工作区")&&app.shows("id:编辑工作台")).toBe(true);
+  expect([receipts,opened,writes]).toEqual([["rejected"],["home"],[]]);
  }finally{app.dispose();}
 });
 

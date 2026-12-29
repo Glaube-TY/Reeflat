@@ -1,4 +1,5 @@
-import {Canvas,Text,batch,computed,effect,keymap,untracked,type Signal,View,cleanup,signal,type GestureResponderEvent,type ViewRef} from "nsh";
+import {Canvas,Text,windowSize,batch,computed,effect,keymap,untracked,type Signal,View,cleanup,signal,type GestureResponderEvent,type ViewRef} from "nsh";
+import {manageOverflow,noSpace,previewTiles} from "./CanvasDialogs";
 import {layerOpen} from "./LayerHost";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Input} from "./FormControls";
@@ -11,14 +12,14 @@ import {presentPicker} from "./PanelPicker";
 import {translate} from "./language";
 import {panelOpenFailure} from "./feedback-copy";
 import {resizePoints,resizeSpring} from "./resize-motion";
-import {arrange,readingOrder,geometry,overlaps,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
+import {solveCanvas,normalizedMinimum,panelMinimum,placePanel,readingOrder,geometry,overlaps,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
 import {authorization,panelKey,panelGeometry,peekLayouts,readLayouts,allocate,dragSession,panelInitialLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
 
-type Phase="loading"|"ready"|"failed"|"disabled";
-interface Panel extends Member {box:Signal<PanelLayout>;saved:PanelLayout;state:string;failure?:unknown;plugin?:Plugin;view?:Declaration;surface:Signal<Surface|undefined>;phase:Signal<Phase>}
+type Phase="loading"|"ready"|"failed"|"waiting"|"disabled";
+interface Panel extends Member {key:string;hidden:Signal<boolean>;box:Signal<PanelLayout>;saved:PanelLayout;state:string;failure?:unknown;plugin?:Plugin;view?:Declaration;surface:Signal<Surface|undefined>;phase:Signal<Phase>}
 type Layouts=Record<string,PanelLayout>;
-export type BoardActions={reach:Reach;reachNotice:(target:Destination,valid:()=>boolean,existing:boolean)=>Promise<Surface>;leave:()=>Promise<boolean>;frameReady:()=>boolean;panelReady:(panelId:string)=>boolean;canSwitch:()=>boolean;protected:()=>boolean};
-export type BoardProps={workspaceId:string;visible:boolean;entering:boolean;mounted:()=>void;locale:Locale;assistant?:import("./assistant").AssistantNavigation;current:Workbench;plugins:Plugin[];top:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,valid?:()=>boolean)=>Promise<void>};
+export type BoardActions={releaseOne:()=>boolean;reparent:(member:Member)=>Promise<void>;reach:Reach;reachNotice:(target:Destination,valid:()=>boolean,existing:boolean)=>Promise<Surface>;leave:()=>Promise<boolean>;frameReady:()=>boolean;panelReady:(panelId:string)=>boolean;canSwitch:()=>boolean;protected:()=>boolean};
+export type BoardProps={newWorkspace?:()=>void;minimum?:(width:number,height:number)=>void;releaseBackground?:()=>boolean;workspaceId:string;visible:boolean;entering:boolean;mounted:()=>void;locale:Locale;assistant?:import("./assistant").AssistantNavigation;current:Workbench;plugins:Plugin[];top:number;settings:()=>void;edit:boolean;setEdit:(next:boolean)=>void;attach:(actions:BoardActions)=>void;change:(fields:object,after?:()=>Promise<void>,append?:(member:Member)=>Promise<void>,valid?:()=>boolean)=>Promise<void>};
 function ResizeHandle(props:{offset:(side:"left"|"right"|"top"|"bottom")=>number;direction:ResizeDirection;start:(event:GestureResponderEvent,direction:ResizeDirection)=>void}){
  const progress=signal(0),d=props.direction.toLowerCase();
  let velocity=0,frame=0;
@@ -81,7 +82,7 @@ function release(surface:Surface){
  closing.set(id,done);
  return done;
 }
-export const pageSize=8;
+const surfaceBudget=32;
 export function Board(props:BoardProps){
  const zh=()=>props.locale==="zh";
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
@@ -89,36 +90,52 @@ export function Board(props:BoardProps){
  const showing=computed(()=>props.visible||props.entering);
  const headers=computed(()=>props.current.preferences.panelHeadersVisible);
  const membership=()=>props.current.panels.filter(member=>member.workspaceId===workspaceId);
- const page=signal(0),pages=()=>Math.ceil(membership().length/pageSize);
- const currentPage=()=>Math.min(page(),Math.max(0,pages()-1));
- async function turn(index:number){
-  if(pending()||dragging||index<0||index>=pages())return;
-  if(await leaveViews(surfaces.slice()))page.set(index);
- }
- const interactive=computed(()=>props.visible&&!props.edit);
- let members=membership().slice(0,pageSize);
- const pool=Array.from({length:pageSize},()=>signal<Panel|undefined>(undefined));
- const rendered=pool.map(slot=>computed(()=>{
-  const panel=slot();
-  return panel&&untracked(()=>panelView(panel));
- }));
- const slots=new Map<string,Signal<Panel|undefined>>();
- function reserve(id:string){
-  const used=new Set(slots.values()),slot=pool.find(row=>!used.has(row));
-  if(!slot)throw Error("view_unavailable");
-  slots.set(id,slot);
-  return slot;
- }
+ let members=membership();
+ const slots=new Map<string,Panel>();
  const key=(member:Member)=>panelKey(member,props.plugins);
  const geometryMirror=(member:Member)=>panelGeometry(member,context,props.plugins);
  const panels=signal<Panel[]>([]),chosen=signal(""),snap=signal(true),pending=signal(false);
- const guides=signal<LayoutUpdate|null>(null),size=signal({width:1,height:1}),epoch=signal(0);
+ const guides=signal<LayoutUpdate|null>(null),size=signal(windowSize()),epoch=signal(0);
+ const constrained=signal(false),overflow=signal<Panel[]>([]),located=signal("");
+ const interactive=computed(()=>props.visible&&(!props.edit||constrained()));
+ const area=()=>({...size(),height:Math.max(0,size().height-(overflow().length?44:0))});
+ let measured=false;
  const history=layoutJournal<Layouts>();
  const landing=signal<{box:PanelLayout;swap:boolean}|null>(null);
  let dragging:Panel|undefined,canvas:ViewRef,cancelDrag:(()=>void)|undefined;
  function reflow(){
-  const boxes=arrange(panels().map(panel=>panel.saved))!;
-  batch(()=>panels().forEach((panel,index)=>panel.box.set(boxes[index])));
+  const list=panels(),rows=list.map(row=>({panelId:row.panelId,geometry:row.saved,view:row.view}));
+  const viewport=size(),{boxes,minimum,constrained:limited}=solveCanvas(rows,viewport);
+  const missing=boxes.some(box=>!box);
+  if(!missing)located.set("");
+  if(missing){
+   const ordered=rows.map((row,index)=>({...row,index})).sort((a,b)=>Number(b.panelId===located())-Number(a.panelId===located()));
+   const available={width:viewport.width,height:Math.max(0,viewport.height-44)};
+   const visible=solveCanvas(ordered,available).boxes;
+   const first=ordered[0];
+   if(located()&&first?.panelId===located()&&!visible[0]){
+    const preferred=placePanel(first.geometry,[],available,first.view);
+    if(preferred){
+     visible[0]=preferred;
+     for(let i=1;i<visible.length;i++)if(visible[i]&&overlaps(visible[i]!,preferred))visible[i]=undefined;
+    }
+   }
+   ordered.forEach((row,i)=>boxes[row.index]=visible[i]);
+  }
+  batch(()=>{
+   constrained.set(limited);
+   overflow.set(list.filter((_,i)=>!boxes[i]));
+   list.forEach((panel,index)=>{
+    const box=boxes[index];
+    panel.hidden.set(!box);
+    if(box&&(!sameGeometry(panel.box(),box)||box.locked!==panel.box().locked))panel.box.set(box);
+   });
+  });
+  if(measured&&props.visible&&props.minimum){
+   const outer=windowSize();
+   props.minimum(minimum.width+Math.max(0,outer.width-viewport.width),minimum.height+Math.max(0,outer.height-viewport.height));
+  }
+  schedule();
  }
  function resetHistory(){
   cancelDrag?.();
@@ -137,6 +154,16 @@ export function Board(props:BoardProps){
  const opening=new Map<Panel,symbol>();
  const arrivals=new Map<Panel,Surface>();
  const valid=(ticket:number,access:number)=>active&&showing()&&ticket===viewEpoch&&props.current.context===context&&authorization()===access;
+ function releaseOne(requested=false){
+  if(showing()&&!requested||pending()||dragging)return false;
+  const victim=panels().find(row=>{
+   const surface=row.surface();
+   return surface&&canSwitchView(surface)&&!protectedView(surface);
+  });
+  if(!victim)return false;
+  retire(victim);victim.phase.set(requested?"waiting":"loading");
+  return true;
+ }
  function retire(panel:Panel){
   const surface=panel.surface();
   if(!surface)return;
@@ -157,7 +184,7 @@ export function Board(props:BoardProps){
  });
  function finish(panel:Panel,phase:Phase){
   panel.phase.set(phase);
-  if(panels().every(row=>row.phase()!=="loading"))props.mounted();
+  if(panels().every(row=>row.hidden()||row.phase()!=="loading"))props.mounted();
  }
  function observe(panel:Panel,surface:Surface){
   const signal=controller.signal;
@@ -168,7 +195,8 @@ export function Board(props:BoardProps){
   });
  }
  async function retry(panel:Panel){
-  if(!props.visible||panel.phase()!=="failed")return;
+  if(!props.visible||panel.phase()!=="failed"&&panel.phase()!=="waiting")return;
+  if(panel.phase()==="waiting"&&allocated>=surfaceBudget&&!closing.size&&!props.releaseBackground?.())releaseOne(true);
   const surface=panel.surface();
   if(surface){
    const ticket=viewEpoch;
@@ -183,11 +211,11 @@ export function Board(props:BoardProps){
   priority=panelId;schedule();
  }
  function schedule(){
-  if(!active||frame||!props.visible||!geometryReady)return;
+  if(!active||frame||!props.visible||!geometryReady||!measured)return;
   frame=requestAnimationFrame(()=>{
    frame=0;
    if(!active||!props.visible)return;
-   const order=readingOrder(panels().map(row=>({panelId:row.panelId,geometry:row.box(),row})),size().height);
+   const order=readingOrder(panels().filter(row=>!row.hidden()).map(row=>({panelId:row.panelId,geometry:row.box(),row})),size().height);
    const first=order.findIndex(item=>item.panelId===priority);
    if(first>0)order.unshift(...order.splice(first,1));
    const mount=order.find(item=>arrivals.has(item.row))?.row;
@@ -204,7 +232,7 @@ export function Board(props:BoardProps){
     opening.set(next,attempt);
     void open(next,attempt,viewEpoch,authorization(),controller.signal);
     schedule();
-   }else if(arrivals.size)schedule();
+   }else if(order.some(item=>arrivals.has(item.row)))schedule();
   });
  }
  async function open(panel:Panel,attempt:symbol,ticket:number,access:number,signal:AbortSignal){
@@ -218,9 +246,13 @@ export function Board(props:BoardProps){
    const previous=inFlight.get(id);
    if(previous)await previous.catch(()=>{});
    if(closing.has(id))await closing.get(id);
-   while(current()&&allocated>=16&&closing.size)await Promise.race(closing.values());
+   while(current()&&allocated>=surfaceBudget){
+    if(!closing.size&&!props.releaseBackground?.())break;
+    if(!closing.size)break;
+    await Promise.race(closing.values());
+   }
    if(!current())return;
-   if(allocated>=16)throw Error("view_unavailable");
+   if(allocated>=surfaceBudget){finish(panel,"waiting");return;}
    allocated++;
    const request=invoke<Surface>("platform.views.open",{key:panel.moduleKey,viewKey:panel.viewKey,workspaceId,panelId,mount:"desktop",dialogs:true}).then(mounted=>{
     if(!current()){void release(mounted);return;}
@@ -230,7 +262,10 @@ export function Board(props:BoardProps){
    inFlight.set(id,request);
    try{await request;}finally{if(inFlight.get(id)===request)inFlight.delete(id);}
   }catch(reason){
-   if(current()){panel.failure=reason;finish(panel,"failed");}
+   if(current()){
+    panel.failure=reason;
+    finish(panel,reason&&typeof reason==="object"&&"code" in reason&&reason.code==="plugin_busy"?"waiting":"failed");
+   }
   }finally{
    clear();signal.removeEventListener("abort",clear);
    if(current()){opening.delete(panel);schedule();}
@@ -240,9 +275,7 @@ export function Board(props:BoardProps){
   const ids=new Set(next.map(key));
   for(const [id,slot] of slots){
    if(ids.has(id))continue;
-   const removed=slot();
-   if(removed)retire(removed);
-   slot.set(undefined);slots.delete(id);
+   retire(slot);slots.delete(id);
   }
  }
  function begin(next:Member[]){
@@ -256,7 +289,7 @@ export function Board(props:BoardProps){
   batch(()=>{
    prune(next);
    const rows=next.map((member,index)=>{
-    const id=key(member),retained=slots.get(id)?.();
+    const id=key(member),retained=slots.get(id);
     if(retained){
      const surface=retained.surface();
      if(surface&&!confirmViewAccess(surface))retained.phase.set("loading");
@@ -264,16 +297,17 @@ export function Board(props:BoardProps){
     }
     const plugin=props.plugins.find(row=>row.key===member.moduleKey),view=plugin?.views.find(row=>row.key===member.viewKey);
     const shot=cached[index],layout=panelInitialLayout(index,shot?.layout??null,view);
-    const row:Panel={...member,plugin,view,state:shot?.layoutState??"",saved:layout,box:signal(layout),surface:signal<Surface>(),phase:signal<Phase>(view&&plugin?.enabled?"loading":"disabled")};
-    reserve(id).set(row);
+    const row:Panel={...member,key:id,hidden:signal(false),plugin,view,state:shot?.layoutState??"",saved:layout,box:signal(layout),surface:signal<Surface>(),phase:signal<Phase>(view&&plugin?.enabled?"loading":"disabled")};
+    slots.set(id,row);
     return row;
    });
    if(rows.length!==panels().length||rows.some((row,index)=>row!==panels()[index])){
-    panels.set(rows);reflow();
+    panels.set(rows);
    }
+   reflow();
   });
   framed=true;
-  if(panels().every(panel=>panel.phase()!=="loading"))props.mounted();
+  if(panels().every(panel=>panel.hidden()||panel.phase()!=="loading"))props.mounted();
   if(!next.length){geometryReady=true;return;}
   const start=()=>{
    if(!valid(ticket,access))return;
@@ -291,17 +325,15 @@ export function Board(props:BoardProps){
    reflow();start();
   }).catch(()=>{if(valid(ticket,access))start();});
  }
- const generation=computed(()=>{
-  const start=currentPage()*pageSize;
-  return JSON.stringify([props.current.context,authorization(),membership().slice(start,start+pageSize).map(key)]);
- });
+ const generation=computed(()=>JSON.stringify([props.current.context,authorization(),membership().map(key)]));
  effect(()=>{
   const shown=showing();
   generation();
   untracked(()=>{
-   const start=currentPage()*pageSize,next=membership().slice(start,start+pageSize);
+   const next=membership();
    if(!shown){
     stop();prune(next);
+    if(slots.size!==panels().length)panels.set(panels().filter(row=>slots.has(row.key)));
     for(const panel of panels()){
      const surface=panel.surface();
      if(surface&&panel.phase()==="loading"&&canSwitchView(surface)&&!protectedView(surface))retire(panel);
@@ -311,7 +343,7 @@ export function Board(props:BoardProps){
    begin(next);
   });
  });
- effect(()=>{if(props.visible)untracked(schedule);});
+ effect(()=>{if(props.visible)untracked(reflow);});
  const snapshot=():Layouts=>Object.fromEntries(panels().map(panel=>[panel.panelId,panel.box()]));
  function adopt(panel:Panel,actual:Snapshot){
   if(!active||!panels().includes(panel))return;
@@ -320,12 +352,17 @@ export function Board(props:BoardProps){
   geometryMirror(panel).save(actual);
   panel.saved=layout;
  }
- async function persist(next:Layouts,created?:{panelId:string;layoutState:string}){
+ function fits(box:PanelLayout,row:Panel){
+  const limit=panelMinimum(row.view);
+  return box.width*size().width+1e-6>=limit.width&&box.height*size().height+1e-6>=limit.height;
+ }
+ async function persist(next:Layouts){
+  if(constrained()||panels().some(row=>!fits(next[row.panelId],row)))throw Error("conflict");
   const boxes=Object.values(next);
   if(boxes.some((box,i)=>boxes.slice(i+1).some(other=>overlaps(box,other))))throw Error("conflict");
   const changed=panels().filter(panel=>!panel.box().locked&&next[panel.panelId]&&!sameGeometry(next[panel.panelId],panel.saved));
   const updates=changed.map(panel=>({panelId:panel.panelId,layoutState:panel.state,...geometry(next[panel.panelId])}));
-  if(created)updates.push({...created,...geometry(next[created.panelId])});
+
   if(!updates.length)return;
   const states=await invoke<Record<string,string>>("platform.workspaces.layout.batch",{workspaceId,context,updates,complete:false});
   if(updates.some(panel=>!states?.[panel.panelId]))throw Error("unknown");
@@ -335,7 +372,7 @@ export function Board(props:BoardProps){
   });
  }
  async function save(job:()=>Promise<void>){
-  if(pending()||dragging)return;
+  if(pending()||dragging||constrained())return;
   pending.set(true);
   try{await job();epoch.set(epoch()+1);}
   catch(reason){
@@ -357,36 +394,79 @@ export function Board(props:BoardProps){
   const updated=await invoke<Snapshot>("platform.workspaces.layout.write",{context,workspaceId,panelId:panel.panelId,layoutState:panel.state,layout:{...layout,zIndex:0}});
   adopt(panel,updated);resetHistory();reflow();
  }
- async function add(plugin:Plugin,view:Declaration,drop?:{x:number;y:number},copy?:PanelLayout,navigating=false,valid?:()=>boolean){
-  if(!permits(plugin,view,membership())||pending()||dragging||panels().length!==members.length)return;
+ const noRoom=()=>noSpace(props,()=>props.setEdit(true),props.newWorkspace);
+ async function savePlacement(target:string,member:Member,box:PanelLayout,replace:boolean){
+  const address={workspaceId:target,panelId:member.panelId};
+  const previous=await invoke<Snapshot>("platform.workspaces.layout.read",address);
+  const saved=previous.layout&&!replace?previous:await invoke<Snapshot>("platform.workspaces.layout.write",{...address,context,layoutState:previous.layoutState,layout:{...box,zIndex:0}});
+  panelGeometry({...member,workspaceId:target},context,props.plugins).save(saved);
+ }
+ async function guardedPlacement(target:string,layoutStates:Record<string,string>,fields:object,save:()=>Promise<void>,append:((member:Member)=>Promise<void>)|undefined,valid:()=>boolean){
+  try{await props.change({...fields,layoutStates},save,append,valid);}
+  catch(reason){
+   if(reason&&typeof reason==="object"&&"code" in reason&&reason.code==="conflict"&&valid()){
+    for(const row of props.current.panels)if(row.workspaceId===target)geometryMirror(row).forget();
+    if(target===workspaceId){
+     for(const row of panels())row.state="";
+     resetHistory();begin(membership());
+    }
+   }
+   throw reason;
+  }
+ }
+ async function add(plugin:Plugin,view:Declaration,drop?:{x:number;y:number},copy?:PanelLayout,navigating=false,valid?:()=>boolean,displaced?:Member){
+  if(!permits(plugin,view,membership())||pending()||dragging||panels().length!==members.length)throw Error("view_unavailable");
+  if(!measured||!geometryReady||panels().some(row=>!row.state))throw Error("plugin_busy");
   const base=copy?duplicateLayout(copy):initialLayout(members.length,view.preferredWidth,view.preferredHeight);
-  const destinationPage=Math.floor(membership().length/pageSize);
-  const addingPage=currentPage()!==destinationPage;
-  if(addingPage&&navigating&&!await leaveViews(surfaces.slice()))throw Error("cancelled");
-  const prior=addingPage?[]:panels();
-  const boxes=arrange([...prior.map(panel=>panel.box()),drop?placedLayout(base,drop):base],true);
-  if(!boxes)return void feedback.show(zh()?"画布空间不足，请先解锁组件":"Unlock panels to make room",{tone:"warning"});
-  const panelId=await allocate();
-  if(valid){
-   if(!valid())throw Error("view_unavailable");
-   if(membership().some(row=>row.moduleKey===plugin.key&&row.viewKey===view.key))return;
-   if(!permits(plugin,view,membership()))throw Error("view_unavailable");
-  }
-  await props.change({workspaceId,panelId,action:"createPanel",moduleKey:plugin.key,viewKey:view.key},async()=>{
-  const status=await invoke<Snapshot>("platform.workspaces.layout.read",{workspaceId,panelId});
-  if(!status.layout){
-   const layout=boxes[prior.length];
-   if(prior.some((panel,index)=>!sameGeometry(panel.box(),boxes[index]))){
-    const next:Layouts={[panelId]:layout};
-    prior.forEach((panel,index)=>next[panel.panelId]=boxes[index]);
-    await persist(next,{panelId,layoutState:status.layoutState});
-   }else await invoke("platform.workspaces.layout.write",{workspaceId,panelId,context,layoutState:status.layoutState,layout:{...layout,zIndex:0}});
-  }
-  if(addingPage)page.set(destinationPage);
-  },navigating&&!addingPage?async member=>{
-   if(!active)return;
-   begin([...members,member]);
-  }:undefined,valid);
+  const viewport=size(),previous=panels().map(row=>row.box()),ticket=viewEpoch;
+  const box=!constrained()&&placePanel(drop?placedLayout(base,drop):base,previous,viewport,view);
+  if(!box){noRoom();if(navigating)throw Error("cancelled");return;}
+  const allowed=()=>active&&props.visible&&viewEpoch===ticket&&size()===viewport&&!dragging&&!constrained()&&
+   panels().every((row,i)=>row.box()===previous[i])&&(!valid||valid());
+  const panelId=displaced?.panelId??await allocate();
+  if(!allowed())throw Error("cancelled");
+  const member={workspaceId,panelId,moduleKey:plugin.key,viewKey:view.key};
+  const command={action:displaced?"reparent":"createPanel",...member};
+  const layoutStates=Object.fromEntries(panels().map(row=>[row.panelId,row.state]));
+  await guardedPlacement(workspaceId,layoutStates,command,()=>savePlacement(workspaceId,member,box,!!displaced),navigating?async next=>{
+   if(active)begin([...members,next]);
+  }:undefined,allowed);
+ }
+ async function reparent(member:Member){
+  const plugin=props.plugins.find(row=>row.key===member.moduleKey);
+  const view=plugin?.views.find(row=>row.key===member.viewKey);
+  if(!plugin||!view)throw Error("view_unavailable");
+  await add(plugin,view,undefined,undefined,false,undefined,member);
+ }
+ async function moveTo(id:string,target:string){
+  const panel=panels().find(row=>row.panelId===id);
+  const viewport=size(),ticket=viewEpoch;
+  const valid=()=>active&&props.visible&&ticket===viewEpoch&&size()===viewport&&!!panel?.hidden();
+  if(!panel?.view||!panel.plugin||!valid())throw Error("cancelled");
+  const existing=props.current.panels.filter(row=>row.workspaceId===target);
+  if(!permits(panel.plugin,panel.view,existing))throw Error("view_unavailable");
+  const snapshots=await readLayouts(target,context,existing,props.plugins,valid,controller.signal);
+  if(!valid()||snapshots.some(row=>!row.layoutState))throw Error("cancelled");
+  const rows=existing.map((member,index)=>{
+   const view=props.plugins.find(plugin=>plugin.key===member.moduleKey)?.views.find(item=>item.key===member.viewKey);
+   return {panelId:member.panelId,geometry:panelInitialLayout(index,snapshots[index].layout,view),view};
+  });
+  const plan=solveCanvas(rows,viewport);
+  const destination=!plan.constrained&&placePanel(panel.saved,plan.boxes as PanelLayout[],viewport,panel.view);
+  if(!destination)return noRoom();
+  const layoutStates=Object.fromEntries(existing.map((row,i)=>[row.panelId,snapshots[i].layoutState]));
+  await guardedPlacement(target,layoutStates,{action:"movePanel",workspaceId:target,fromWorkspaceId:workspaceId,panelId:id,moduleKey:panel.moduleKey,viewKey:panel.viewKey},
+   ()=>savePlacement(target,panel,destination,true),undefined,valid);
+ }
+ function manage(){
+  manageOverflow(props,()=>overflow().map(row=>({panelId:row.panelId,name:row.view?.title[props.locale]??row.plugin?.name[props.locale]??row.moduleKey})),
+   props.current.workspaces.filter(row=>row.id!==workspaceId),id=>{
+    located.set(id);reflow();
+    if(overflow().some(row=>row.panelId===id))feedback.show(zh()?"请放大窗口以显示该组件":"Enlarge the window to show this component",{tone:"warning"});
+   },moveTo,async panelId=>{
+    if(!active||!props.visible||!overflow().some(row=>row.panelId===panelId))throw Error("cancelled");
+    await props.change({action:"removePanel",workspaceId,panelId});
+   });
  }
  async function locate(target:Destination,valid?:()=>boolean,existing=false){
   const current=valid?()=>active&&props.visible&&valid():undefined;
@@ -396,7 +476,7 @@ export function Board(props:BoardProps){
   const view=plugin?.views.find(row=>row.key===target.viewKey&&row.hosts.includes("desktopCanvas"));
   if(!plugin||!view)throw Error("view_unavailable");
   const index=membership().findIndex(row=>row.moduleKey===plugin.key&&row.viewKey===view.key);
-  if(index>=0&&Math.floor(index/pageSize)!==currentPage())await turn(Math.floor(index/pageSize));
+
   if(index<0){
    if(existing||!permits(plugin,view,membership()))throw Error("view_unavailable");
    await add(plugin,view,undefined,undefined,true,current);
@@ -404,11 +484,12 @@ export function Board(props:BoardProps){
   if(current&&!current())throw Error("view_unavailable");
   const member=membership().find(row=>row.moduleKey===plugin.key&&row.viewKey===view.key);
   if(!member||!props.visible)throw Error("view_unavailable");
+  if(overflow().some(row=>row.panelId===member.panelId)){manage();throw Error("cancelled");}
   promote(member.panelId);
   return deliverTo(target,workspaceId,current,member.panelId,controller.signal);
  }
  const reach:Reach=target=>locate(target);
- props.attach({reach,reachNotice:locate,frameReady:()=>framed,panelReady:id=>panels().some(panel=>panel.panelId===id&&panel.phase()==="ready"),
+ props.attach({releaseOne,reparent,reach,reachNotice:locate,frameReady:()=>framed,panelReady:id=>panels().some(panel=>panel.panelId===id&&panel.phase()==="ready"),
   canSwitch:()=>!pending()&&!dragging&&surfaces.every(canSwitchView),protected:()=>pending()||surfaces.some(protectedView),leave:()=>leaveViews(surfaces.slice())});
  function picker(){
   if(!props.edit){chosen.set("");props.setEdit(true);}
@@ -417,11 +498,15 @@ export function Board(props:BoardProps){
  function tile(){
   const list=panels();
   if(list.some(panel=>panel.box().locked))return feedback.show(zh()?"请先解锁组件":"Unlock panels first",{tone:"warning"});
-  const placements=tilePanels(list.map(panel=>({panelId:panel.panelId,geometry:panel.box()})),size());
+  const placements=tilePanels(list.map(panel=>({panelId:panel.panelId,geometry:panel.box(),view:panel.view})),size());
   if(!placements)return feedback.show(zh()?"画布空间不足":"Not enough space",{tone:"warning"});
   const boxes=snapshot();
   for(const row of placements)boxes[row.panelId]={...boxes[row.panelId],...row.geometry};
-  return apply(boxes);
+  const ticket=viewEpoch,revision=epoch(),viewport=size();
+  previewTiles(props,Object.values(boxes),async()=>{
+   if(!active||!props.visible||revision!==epoch()||ticket!==viewEpoch||size()!==viewport)throw Error("cancelled");
+   await apply(boxes);
+  });
  }
  const clear=()=>confirmAction(props.locale,t("removeAllPanelsFromPluginsAndTheirData",[props.current.workspaces.find(row=>row.id===workspaceId)?.name??"",membership().length]),t("clearWorkbench"),()=>props.change({workspaceId,action:"clearPanels"}));
  const menu=():Item[]=>[{label:props.edit?(zh()?"完成编辑":"Done"):t("editWorkbench"),press:()=>{chosen.set("");props.setEdit(!props.edit);}},{label:zh()?"工作台设置":"Workbench settings",press:props.settings}];
@@ -434,19 +519,19 @@ export function Board(props:BoardProps){
   let hideTimer:ReturnType<typeof setTimeout>;
   cleanup(()=>clearTimeout(hideTimer));
   const flush=()=>panels().length===1&&full(box());
-  const inset=()=>flush()?0:4;
+  const inset=()=>flush()||width()<80||height()<80?0:4;
   const offset=(side:"left"|"right"|"top"|"bottom")=>{
    const {x,y,width,height}=box();
    const space={left:x*size().width,right:(1-x-width)*size().width,top:y*size().height,bottom:(1-y-height)*size().height};
    return Math.max(-space[side],inset()-15);
   };
-  const width=()=>size().width*box().width,height=()=>size().height*box().height;
+  const width=()=>size().width*box().width,height=()=>area().height*box().height;
   const snapping=computed(()=>({area:size(),siblings:panels().filter(row=>row!==panel).map(row=>row.box())}));
   let drag:{id:number;initial:PanelLayout;x:number;y:number;grabX:number;grabY:number;direction?:ResizeDirection;releaseEscape:()=>void}|undefined,origin:ViewRef;
   let pointer:GestureResponderEvent|undefined,frame:number|undefined;
   const session=dragSession<Layouts>(apply);
   function start(event:GestureResponderEvent,direction?:ResizeDirection){
-   if(dragging||pending()||panels().length!==members.length)return;
+   if(dragging||pending()||constrained()||panels().length!==members.length)return;
    event.stopPropagation();if(!selected())chosen.set(panel.panelId);
    pointerMask.set(true);origin?.focus();
    if(box().locked)return;
@@ -459,14 +544,14 @@ export function Board(props:BoardProps){
    if(!drag||event.identifier!==drag.id)return;
    const {area,siblings}=snapping();
    const dx=(event.pageX-drag.x)/area.width,dy=(event.pageY-drag.y)/area.height;
-   const next:LayoutUpdate=!dx&&!dy?{layout:drag.initial}:drag.direction?resizeLayout(drag.initial,drag.direction,dx,dy,siblings,snap(),event.modifiers.shift):moveLayout(drag.initial,dx,dy,siblings,snap());
+   const next:LayoutUpdate=!dx&&!dy?{layout:drag.initial}:drag.direction?resizeLayout(drag.initial,drag.direction,dx,dy,siblings,snap(),event.modifiers.shift,normalizedMinimum(area,panel.view)):moveLayout(drag.initial,dx,dy,siblings,snap());
    if(!drag.direction&&(dx||dy)){
     const x=drag.initial.x+drag.grabX/area.width+dx,y=drag.initial.y+drag.grabY/area.height+dy;
     const target=panels().find(row=>{
      const cell=row.box();
      return row!==panel&&!cell.locked&&Math.abs(x-cell.x-cell.width/2)<cell.width*.36&&Math.abs(y-cell.y-cell.height/2)<cell.height*.36;
     });
-    if(target){
+    if(target&&fits(target.box(),panel)&&fits(drag.initial,target)){
      const destination={...drag.initial,...geometry(target.box())};
      session.preview({[panel.panelId]:destination,[target.panelId]:{...target.box(),...geometry(drag.initial)}});
      guides.set(null);
@@ -507,7 +592,7 @@ export function Board(props:BoardProps){
    drag.releaseEscape();
    cancelAnimationFrame(frame);cancelDrag=undefined;dragging=undefined;drag=undefined;guides.set(null);landing.set(null);
   });
-  const adjust=(horizontal:boolean,pixels:number)=>run(()=>changeBox(panel,resizeLayout(box(),horizontal?"right":"bottom",horizontal?(pixels-width())/size().width:0,horizontal?0:(pixels-height())/size().height,snapping().siblings,false).layout));
+  const adjust=(horizontal:boolean,pixels:number)=>run(()=>changeBox(panel,resizeLayout(box(),horizontal?"right":"bottom",horizontal?(pixels-width())/size().width:0,horizontal?0:(pixels-height())/size().height,snapping().siblings,false,false,normalizedMinimum(size(),panel.view)).layout));
   const remove=()=>confirmAction(props.locale,zh()?"移除此组件，保留插件和业务数据。":"Remove this component and keep its data?",zh()?"移除":"Remove",()=>props.change({action:"removePanel",panelId:panel.panelId,workspaceId}),origin);
   const actions=():Item[]=>{
    return [
@@ -519,12 +604,13 @@ export function Board(props:BoardProps){
   };
   const content=computed(()=>{
    const initial=panel.surface();
-   return initial&&untracked(()=><PluginView initial={initial} assistant={props.assistant} locale={props.locale} components={picker} titlebar={props.top} reach={reach} visible={props.visible} active={interactive()} panelHeadersVisible={headers()} workspaceMenu={menu}/>);
+   return initial&&untracked(()=><PluginView initial={initial} assistant={props.assistant} locale={props.locale} components={picker} titlebar={props.top} reach={reach} visible={props.visible&&!panel.hidden()} active={interactive()&&!panel.hidden()} panelHeadersVisible={headers()} workspaceMenu={menu}/>);
   });
-  return <View testID={"panel-frame-"+panel.panelId} class="absolute" onCompositionChange={event=>{const surface=panel.surface();if(surface)composition(surface,event.composing);}} focusable ref={node=>{if(!props.edit)origin=node;}} style={{left:box().x*size().width,top:box().y*size().height,width:width(),height:height(),padding:flush()?0:4}}
-   onContextMenu={event=>{if(drag){end();return;}if(props.edit)chosen.set(panel.panelId);contextMenu("panel",event.pagePosition,props.edit?actions():[],menu(),props.locale,origin);}}>
-   <View class="flex-1" style={{borderRadius:flush()?0:8,borderWidth:flush()?0:1,borderColor:theme()["panel-border"],backgroundColor:theme()["panel-bg"],boxShadow:flush()?undefined:theme()["panel-shadow"],overflow:"hidden"}}>
-    {headers()&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
+  return <View testID={"panel-frame-"+panel.panelId} class="absolute" onCompositionChange={event=>{const surface=panel.surface();if(surface)composition(surface,event.composing);}} focusable={!panel.hidden()} accessibilityElementsHidden={panel.hidden()} ref={node=>{if(!props.edit)origin=node;}}
+   style={{visibility:panel.hidden()?"hidden":"visible",pointerEvents:panel.hidden()?"none":"auto",left:box().x*size().width,top:box().y*area().height+(overflow().length?44:0),width:width(),height:height(),padding:inset()}}
+   onContextMenu={event=>{if(drag){end();return;}if(props.edit)chosen.set(panel.panelId);contextMenu("panel",event.pagePosition,props.edit&&!constrained()?actions():[],menu(),props.locale,origin);}}>
+   <View class="flex-1" style={{borderRadius:flush()?0:8,borderWidth:flush()?0:1,borderColor:located()===panel.panelId?theme().accent:theme()["panel-border"],backgroundColor:theme()["panel-bg"],boxShadow:flush()?undefined:theme()["panel-shadow"],overflow:"hidden"}}>
+    {headers()&&height()>=84&&width()>=96&&<View class="justify-center" style={{height:36,borderBottomWidth:1,borderColor:theme()["border-soft"],paddingHorizontal:16}}>
      <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme().text,fontWeight:600}}>{panel.view?.title[props.locale]??panel.plugin?.name[props.locale]??t("unavailablePanel")}</Text>
     </View>}
     <View class="flex-1">
@@ -538,8 +624,8 @@ export function Board(props:BoardProps){
       <View style={{height:9,width:"81%",borderRadius:5,backgroundColor:theme()["border-soft"]}}/>
       <View style={{height:9,width:"63%",borderRadius:5,backgroundColor:theme()["border-soft"]}}/>
      </View>}
-     {panel.phase()==="failed"&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0,paddingHorizontal:12,backgroundColor:theme()["panel-bg"]}}>
-      <Text role="status" style={{color:theme()["text-secondary"],textAlign:"center",fontSize:13}}>{panelOpenFailure(props.locale,panel.view?.title[props.locale]??"",panel.failure)}</Text>
+     {(panel.phase()==="failed"||panel.phase()==="waiting")&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0,paddingHorizontal:12,backgroundColor:theme()["panel-bg"]}}>
+      <Text role="status" style={{color:theme()["text-secondary"],textAlign:"center",fontSize:13}}>{panel.phase()==="waiting"?(zh()?"组件会话繁忙":"Session busy"):panelOpenFailure(props.locale,panel.view?.title[props.locale]??"",panel.failure)}</Text>
       <View role="button" focusable testID={"panel-retry-"+panel.panelId} onPress={()=>run(retry(panel))} focusVisibleStyle={ring()} style={{padding:12}}>
        <Text style={{color:theme().accent,fontSize:14}}>{zh()?"重试":"Retry"}</Text>
       </View>
@@ -547,7 +633,7 @@ export function Board(props:BoardProps){
      {panel.phase()==="disabled"&&<Text role="status" style={{marginTop:14,textAlign:"center",fontSize:14,color:theme()["text-secondary"]}}>{t("theComponentIsUnavailable")}</Text>}
     </View>
    </View>
-   {props.edit&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={end} onTouchCancel={()=>end()}>
+   {props.edit&&!constrained()&&<View class="absolute items-center justify-center" style={{top:0,left:0,right:0,bottom:0}} onTouchMove={move} onTouchEnd={end} onTouchCancel={()=>end()}>
     <View testID="layout-mask" class="absolute" focusVisibleStyle={pointerMask()?{outlineWidth:0}:{...ring(),outlineColor:theme()["focus-color"],outlineOffset:-4}} style={{top:inset(),left:inset(),right:inset(),bottom:inset(),backgroundColor:theme()["layout-mask-bg"]}} focusable ref={node=>origin=node}
      onBlur={()=>pointerMask.set(false)} onFocus={()=>chosen.set(panel.panelId)} onPress={()=>chosen.set(panel.panelId)} onTouchStart={event=>start(event)} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Escape","Enter"]}
      onKeyDown={event=>{
@@ -563,10 +649,10 @@ export function Board(props:BoardProps){
      <Canvas style={{position:"absolute",left:inset(),top:inset(),width:width()-2*inset(),height:height()-2*inset(),pointerEvents:"none"}} draw={(context,bounds)=>{
       context.setLineDash([4,3]);context.strokeStyle=theme()["layout-accent"];context.lineWidth=1;context.strokeRect(.5,.5,bounds.width-1,bounds.height-1);
      }}/>
-     <View class="flex-row" style={{gap:4,padding:4,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["menu-bg"],boxShadow:theme()["menu-shadow"]}}>
+     {width()>=106&&height()>=72&&<View class="flex-row" style={{gap:4,padding:4,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["menu-bg"],boxShadow:theme()["menu-shadow"]}}>
       <Button variant="icon" label={box().locked?(zh()?"解锁组件":"Unlock"):(zh()?"锁定组件":"Lock")} icon={box().locked?"reeflat-lock":"reeflat-unlock"} press={()=>save(()=>write(panel,{...box(),locked:!box().locked}))}/>
       <Button variant="icon" label={zh()?"移除组件":"Remove"} icon="reeflat-delete" press={remove}/>
-     </View>
+     </View>}
      {unlocked()&&<>
       {resizeDirections.map(direction=><ResizeHandle direction={direction} offset={offset} start={start}/>)}
       <Dimension direction={feedbackDirection()} box={box()} area={size()} activate={begin=>editWidth=begin} visible={/left|right/.test(feedbackDirection())} width={true} size={width()} limit={size().width} label={zh()?"组件宽度":"Width"} save={pixels=>adjust(true,pixels)}/>
@@ -589,19 +675,20 @@ export function Board(props:BoardProps){
  }
  return <View ref={node=>canvas=node} class="flex-1" style={{backgroundColor:theme().canvas}} onLayout={event=>{
   const next=event.bounds.size;
-  if(next.width>0&&next.height>0&&(next.width!==size().width||next.height!==size().height)){cancelDrag?.();size.set(next);}
+  if(next.width>0&&next.height>0&&(!measured||next.width!==size().width||next.height!==size().height)){
+   cancelDrag?.();measured=true;size.set(next);reflow();
+  }
  }}>
   <View class="absolute" style={{left:0,top:0,bottom:0,right:0}} onPress={()=>chosen.set("")} onContextMenu={event=>contextMenu("canvas",event.pagePosition,[],menu(),props.locale)}/>
-  {rendered.map(cell=>cell())}
+  <Each of={panels()} key={row=>row.key}>{row=>panelView(row())}</Each>
   {destination()}
-  {pages()>1&&<View class="absolute flex-row items-center" style={{right:8,top:8,backgroundColor:theme().surface,borderRadius:parseFloat(theme().radius)}}>
-   <Button variant="icon" icon="reeflat-chevron-left" label={zh()?"上一页":"Previous page"} disabled={!currentPage()} press={()=>turn(currentPage()-1)}/>
-   <Text style={{color:theme().text}}>{currentPage()+1} / {pages()}</Text>
-   <Button variant="icon" icon="reeflat-chevron-right" label={zh()?"下一页":"Next page"} disabled={currentPage()+1>=pages()} press={()=>turn(currentPage()+1)}/>
+  {overflow().length>0&&<View class="absolute flex-row items-center" style={{left:0,top:0,right:0,height:44,paddingHorizontal:6,gap:4,backgroundColor:theme().surface}}>
+   <Text style={{flex:1,fontSize:13,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{zh()?overflow().length+" 个组件未显示":overflow().length+" hidden"}</Text>
+   <Button variant="text" testID="manage-hidden" label={zh()?"管理":"Manage"} press={manage}/>
   </View>}
   {guides()?.verticalGuide!==undefined&&<View class="absolute" style={{left:guides()!.verticalGuide!*size().width,width:1,top:0,bottom:0,backgroundColor:theme().accent}}/>}
   {guides()?.horizontalGuide!==undefined&&<View class="absolute" style={{top:guides()!.horizontalGuide!*size().height,height:1,left:0,right:0,backgroundColor:theme().accent}}/>}
-  {props.edit&&<>
+  {props.edit&&!constrained()&&<>
    <View class="absolute" style={{top:16,left:size().width/2-55}}>
     <Button label={zh()?"添加组件":"Add components"} icon="reeflat-puzzle" size={20} variant="primary" bind={node=>launcher=node} press={picker}/>
    </View>

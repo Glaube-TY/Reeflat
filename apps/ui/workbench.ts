@@ -12,7 +12,7 @@ export interface Workbench extends Selection {
  listGeneration?:string;displaced?:(Member&{parentName:string})[];preferencesConflicted?:boolean;workspaces:{id:string;name:string;conflicted?:boolean;previousIndex?:number}[];panels:Member[];
 }
 export type SearchSourceInfo={key:string;state:string;fields:string[];enabled:boolean;defaultEnabled:boolean};
-export interface Declaration {role?:string;targetViewKey?:string;bento?:{defaultSize?:"W"|"S";sizes:string[];options?:{key:string;maxLength?:number;label?:Names}[];primaryViewKey?:string};key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
+export interface Declaration {role?:string;targetViewKey?:string;bento?:{defaultSize?:"W"|"S";sizes:string[];options?:{key:string;maxLength?:number;label?:Names}[];primaryViewKey?:string};key:string;title:Names;hosts:string[];preferredWidth?:number;preferredHeight?:number;minWidth?:number;minHeight?:number;maxInstances?:number|null;iconKey?:string;available?:boolean}
 export interface Plugin {installationId?:string;revision?:number;context?:string;issue?:string;appIcon?:string;defaultViewKey?:string;searchSources?:SearchSourceInfo[];key:string;name:Names;installed:boolean;bundled:boolean;enabled:boolean;trustedBuiltin:boolean;registered:boolean;available?:boolean;views:Declaration[];maxInstances?:number|null}
 export interface Snapshot {layoutState:string;layout:PanelLayout|null}
 export interface Sidebar {widths:Record<string,number>;state:string}
@@ -75,11 +75,12 @@ let reading=0;
 const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||
  operation==="platform.ui.sidebars.read"||operation.startsWith("platform.agent.")&&/\.(list|read)$/.test(operation);
 export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>){
+ const retries=operation==="platform.views.open"||operation==="platform.views.close"?8:
+  operation==="platform.workspaces.select"||operation==="platform.workspaces.layout.read"?3:0;
  for(let attempt=0;;attempt++){
   try{return await submit();}
   catch(reason){
-   if(attempt>=3||(reason!=="Busy"&&(!(reason instanceof Error)||reason.message!=="Busy"))||
-    !["platform.workspaces.select","platform.workspaces.layout.read","platform.views.open","platform.views.close"].includes(operation))throw reason;
+   if(attempt>=retries||(reason!=="Busy"&&(!(reason instanceof Error)||reason.message!=="Busy")))throw reason;
    await new Promise<void>(resolve=>setTimeout(resolve,8<<attempt));
   }
  }
@@ -198,7 +199,7 @@ export async function warmLayouts(current:Workbench,plugins:readonly Plugin[],va
  for(const neighbour of [current.workspaces[position+1],current.workspaces[position-1]]){
   if(!active())return;
   if(!neighbour)continue;
-  const members=current.panels.filter(member=>member.workspaceId===neighbour.id).slice(0,8);
+  const members=current.panels.filter(member=>member.workspaceId===neighbour.id);
   await readLayouts(neighbour.id,current.context,members,plugins,active,signal).catch(()=>{});
  }
 }
@@ -344,15 +345,20 @@ export function verifyBaseline(original:Workbench,latest:Workbench,operation:"ch
  }else{
   const target=(snapshot:Workbench)=>snapshot.workspaces.find(w=>w.id===workspaceId);
   const members=(snapshot:Workbench)=>snapshot.panels.filter(p=>p.workspaceId===workspaceId);
-  if(action==="recover"||action==="discard"||action==="reparent")return;
+  if(action==="recover"||action==="discard")return;
   if(!target(latest)||!target(original))throw Error("conflict");
   if(action==="rename"&&(target(latest)?.conflicted||target(original)?.name!==target(latest)?.name&&!original.listGeneration))throw Error("conflict");
-  if(action==="createPanel"){
+  if(action==="createPanel"||action==="movePanel"||action==="reparent"){
+   if(!same(members(original),members(latest)))throw Error("conflict");
    const {moduleKey,viewKey}=payload as Pick<Member,"moduleKey"|"viewKey">;
+   if(action==="reparent"&&!latest.displaced?.some(row=>row.panelId===panelId&&row.moduleKey===moduleKey&&row.viewKey===viewKey))throw Error("conflict");
    const plugin=plugins.find(row=>row.key===moduleKey);
    const view=plugin?.views.find(row=>row.key===viewKey);
    if(!plugin||!view||!permits(plugin,view,members(latest)))throw Error("view_unavailable");
-   if(!panelId||latest.panels.length>=2048||latest.panels.some(p=>p.panelId===panelId))throw Error("conflict");
+   if(action==="movePanel"){
+    const from=(payload as {fromWorkspaceId:string}).fromWorkspaceId;
+    if(!latest.panels.some(p=>p.workspaceId===from&&p.panelId===panelId&&p.moduleKey===moduleKey&&p.viewKey===viewKey))throw Error("conflict");
+   }else if(!panelId||latest.panels.length>=2048||latest.panels.some(p=>p.panelId===panelId))throw Error("conflict");
   }
   if(action==="removePanel"&&!members(latest).some(p=>p.panelId===panelId))throw Error("conflict");
  }
@@ -360,7 +366,7 @@ export function verifyBaseline(original:Workbench,latest:Workbench,operation:"ch
 export function transact(current:Workbench,operation:"change"|"preferences",payload:object,requestId:string,recovery?:WorkbenchRecovery,permitted?:(latest:Workbench)=>boolean){
  return serialize(current.context,async()=>{
   await recovery?.before(current,operation,payload);
-  const plugins="action" in payload&&payload.action==="createPanel"?await readPlugins():[];
+  const plugins="action" in payload&&(payload.action==="createPanel"||payload.action==="movePanel"||payload.action==="reparent")?await readPlugins():[];
   const latest=await readWorkbench();
   verifyBaseline(current,latest,operation,payload,plugins);
   if(permitted&&!permitted(latest))throw Error("cancelled");

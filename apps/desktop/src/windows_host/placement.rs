@@ -1,7 +1,10 @@
 use reeflat_core::workspace::{ApplicationSettings, Rectangle, WindowGeometry};
 use std::{
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -9,13 +12,14 @@ use windows::Win32::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
         MonitorFromPoint, MonitorFromWindow,
     },
-    UI::HiDpi::GetDpiForWindow,
+    UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
     UI::Shell::{
         ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage,
     },
     UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, MINMAXINFO, SW_MAXIMIZE, SW_RESTORE,
-        SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        GetClientRect, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, MINMAXINFO,
+        SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     },
 };
 
@@ -131,14 +135,130 @@ fn minimum_size(dpi: u32) -> POINT {
     }
 }
 
-fn window_minimum(window: HWND) -> POINT {
-    minimum_size(unsafe { GetDpiForWindow(window) })
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientSize {
+    width: u32,
+    height: u32,
+}
+
+struct WorkbenchLimits {
+    minimum: ClientSize,
+    zoom: u32,
+}
+
+static WORKBENCH: Mutex<WorkbenchLimits> = Mutex::new(WorkbenchLimits {
+    minimum: ClientSize {
+        width: 0,
+        height: 0,
+    },
+    zoom: 100,
+});
+
+pub(super) fn set_zoom(scale: f32) {
+    WORKBENCH.lock().unwrap().zoom = (scale * 100.0).round() as u32;
+}
+
+pub(super) fn clear_minimum() {
+    WORKBENCH.lock().unwrap().minimum = ClientSize::default();
+}
+
+fn client_limits(
+    request: ClientSize,
+    dpi: u32,
+    zoom: u32,
+    frame: POINT,
+    work: Rectangle,
+) -> (POINT, ClientSize) {
+    const UNIT: u64 = 96 * 100;
+    let shell = minimum_size(dpi);
+    let scale = u64::from(dpi.max(96)) * u64::from(zoom.max(1));
+    let axis = |logical: u32, floor: i32, border: i32, room: i64| {
+        let room = room.min(i64::from(i32::MAX)) as u64;
+        let border = border as u64;
+        let physical = (u64::from(logical) * scale).div_ceil(UNIT) + border;
+        let limit = physical.max(floor as u64).min(room) as i32;
+        let available = (room.saturating_sub(border) * UNIT / scale) as u32;
+        (limit, available)
+    };
+    let (x, width) = axis(request.width, shell.x, frame.x, work.width);
+    let (y, height) = axis(request.height, shell.y, frame.y, work.height);
+    (POINT { x, y }, ClientSize { width, height })
+}
+
+fn monitor_work(window: HWND) -> Option<Rectangle> {
+    monitor_info(window).and_then(|info| rectangle(info.rcWork))
+}
+
+fn restore_frame(window: HWND, dpi: u32) -> POINT {
+    unsafe {
+        let mut client = RECT::default();
+        if !IsZoomed(window).as_bool()
+            && !IsIconic(window).as_bool()
+            && let Some(bounds) = outer(window)
+            && GetClientRect(window, &mut client).is_ok()
+            && let Some(area) = rectangle(client)
+            && bounds.width >= area.width
+            && bounds.height >= area.height
+        {
+            return POINT {
+                x: (bounds.width - area.width) as i32,
+                y: (bounds.height - area.height) as i32,
+            };
+        }
+        let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        POINT {
+            x: (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding) * 2,
+            y: GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding,
+        }
+    }
+}
+
+fn window_limits(window: HWND, work: Rectangle) -> (POINT, ClientSize) {
+    let dpi = unsafe { GetDpiForWindow(window) }.max(96);
+    let frame = restore_frame(window, dpi);
+    let active = WORKBENCH.lock().unwrap();
+    client_limits(active.minimum, dpi, active.zoom, frame, work)
+}
+
+pub(super) fn request_minimum(parent: usize, surface: usize, call: super::HostCall) {
+    let Some(request) = call
+        .data()
+        .as_str()
+        .filter(|text| text.len() <= 128 && text.trim_start().starts_with('{'))
+        .and_then(|text| serde_json::from_str::<ClientSize>(text).ok())
+    else {
+        return call.reject("invalid_argument");
+    };
+    let window = HWND(parent as *mut _);
+    let Some(work) = monitor_work(window) else {
+        return call.reject("capability_unavailable");
+    };
+    {
+        let mut active = WORKBENCH.lock().unwrap();
+        if surface != super::PRIMARY_SURFACE.load(Ordering::Acquire) {
+            drop(active);
+            return call.reject("capability_unavailable");
+        }
+        active.minimum = request;
+    }
+    let (_, available) = window_limits(window, work);
+    super::notify(super::RESIZE);
+    let limited = request.width > available.width || request.height > available.height;
+    let reply = serde_json::json!({
+        "width": available.width, "height": available.height, "limited": limited
+    });
+    call.resolve(reply.to_string().into());
 }
 
 pub(super) fn track_limits(window: HWND, limits: &mut MINMAXINFO) {
-    limits.ptMinTrackSize = window_minimum(window);
     if let Some((monitor, work)) = maximized_bounds(window) {
+        if let Some(area) = rectangle(work) {
+            limits.ptMinTrackSize = window_limits(window, area).0;
+        }
         configure_maximize(limits, monitor, work);
+    } else {
+        limits.ptMinTrackSize = minimum_size(unsafe { GetDpiForWindow(window) });
     }
 }
 
@@ -160,12 +280,12 @@ fn clamp_bounds(
 ) -> Rectangle {
     let width = preferred
         .map_or(1280, |value| value.width)
-        .min(work.width)
-        .max(i64::from(minimum.x));
+        .max(i64::from(minimum.x))
+        .min(work.width);
     let height = preferred
         .map_or(800, |value| value.height)
-        .min(work.height)
-        .max(i64::from(minimum.y));
+        .max(i64::from(minimum.y))
+        .min(work.height);
     let axis = |preferred: Option<i32>, start: i32, room: i64| {
         let room = room.max(0);
         let start = i64::from(start);
@@ -220,7 +340,7 @@ impl WindowPlacement {
                 saved.map(|state| state.bounds),
                 work_area,
                 center,
-                window_minimum(window),
+                window_limits(window, work_area).0,
             );
             position(window, bounds).then_some(WindowGeometry {
                 format: 1,
@@ -241,17 +361,21 @@ impl WindowPlacement {
                 return false;
             }
             let maximized = IsZoomed(window).as_bool();
-            let minimum = window_minimum(window);
             let was_maximized = self.geometry.is_some_and(|state| state.maximized);
             if maximized {
                 if let Some(state) = &mut self.geometry {
                     state.maximized = true;
                 }
-            } else if let Some(bounds) = outer(window)
-                && let Some(work_area) = workspace(top_left(bounds))
-                && bounds.width >= i64::from(minimum.x)
-                && bounds.height >= i64::from(minimum.y)
+            } else if let Some(mut bounds) = outer(window)
+                && let Some(work_area) = monitor_work(window)
             {
+                let minimum = window_limits(window, work_area).0;
+                if bounds.width < i64::from(minimum.x) || bounds.height < i64::from(minimum.y) {
+                    bounds = clamp_bounds(Some(bounds), work_area, false, minimum);
+                    if !position(window, bounds) {
+                        return false;
+                    }
+                }
                 self.geometry = Some(WindowGeometry {
                     format: 1,
                     bounds,
@@ -320,9 +444,9 @@ impl WindowPlacement {
             }
         }
         if let Some(bounds) = outer(window)
-            && let Some(work) = workspace(top_left(bounds))
+            && let Some(work) = monitor_work(window)
         {
-            let fitted = clamp_bounds(Some(bounds), work, false, window_minimum(window));
+            let fitted = clamp_bounds(Some(bounds), work, false, window_limits(window, work).0);
             if (fitted.x, fitted.y, fitted.width, fitted.height)
                 != (bounds.x, bounds.y, bounds.width, bounds.height)
             {
@@ -452,6 +576,46 @@ mod tests {
             let fitted = clamp_bounds(Some(tiny), work, false, minimum_size(dpi));
             assert_eq!((fitted.width, fitted.height), (width, height));
         }
+    }
+
+    #[test]
+    fn workbench_minimum_counts_zoom_and_only_the_three_native_edges() {
+        let work = Rectangle {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let request = ClientSize {
+            width: 899,
+            height: 549,
+        };
+        let frame = POINT { x: 24, y: 12 };
+        let (limit, available) = client_limits(request, 144, 125, frame, work);
+        assert_eq!((limit.x, limit.y), (1710, 1042));
+        assert_eq!((available.width, available.height), (1011, 569));
+        let released = client_limits(ClientSize::default(), 144, 125, frame, work).0;
+        assert_eq!((released.x, released.y), (1140, 810));
+    }
+
+    #[test]
+    fn oversize_minimum_never_strands_a_window_on_a_small_monitor() {
+        let work = Rectangle {
+            x: 12,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        let request = ClientSize {
+            width: u32::MAX,
+            height: 700,
+        };
+        let frame = POINT { x: 16, y: 8 };
+        let (limit, available) = client_limits(request, 96, 100, frame, work);
+        assert_eq!((limit.x, limit.y), (640, 480));
+        assert_eq!((available.width, available.height), (624, 472));
+        let fitted = clamp_bounds(None, work, true, minimum_size(96));
+        assert_eq!((fitted.width, fitted.height), (640, 480));
     }
 
     #[test]

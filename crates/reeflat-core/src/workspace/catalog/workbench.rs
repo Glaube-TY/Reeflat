@@ -143,13 +143,35 @@ impl Host {
                         && service::valid_preferences(&v["preferences"]),
                     INVALID,
                 )?;
-                self.shared_command(string(&v, "requestId"), "preferences", &v["preferences"])
+                self.shared_command(
+                    string(&v, "requestId"),
+                    "preferences",
+                    &v["preferences"],
+                    None,
+                )
             }
             "platform.workspaces.change" => {
-                v.as_object_mut().ok_or(INVALID)?.remove("context");
+                let fields = v.as_object_mut().ok_or(INVALID)?;
+                fields.remove("context");
+                let layout_states = fields.remove("layoutStates");
                 let request = string(&v, "requestId");
                 require(service::valid_change(&v, request), INVALID)?;
-                self.shared_command(request, "workspace", &v)
+                if matches!(
+                    string(&v, "action"),
+                    "createPanel" | "movePanel" | "reparent"
+                ) {
+                    require(
+                        !ctx.external_agent
+                            && ctx.agent_provider.is_none()
+                            && ctx.session().is_none()
+                            && (ctx.transport.is_empty() || ctx.browser_desktop),
+                        CANVAS_REQUIRED,
+                    )?;
+                    require(!ctx.browser_desktop || layout_states.is_some(), INVALID)?;
+                } else {
+                    require(layout_states.is_none(), INVALID)?;
+                }
+                self.shared_command(request, "workspace", &v, layout_states.as_ref())
             }
             "platform.ui.sidebars.read" => {
                 require(shape(&v, "", ""), INVALID)?;
@@ -244,6 +266,9 @@ impl Host {
 
 fn workspace_targets(input: &Value) -> Vec<&str> {
     let workspace = string(input, "workspaceId");
+    if input["action"] == "movePanel" {
+        return vec![workspace, string(input, "fromWorkspaceId")];
+    }
     vec![if workspace.is_empty() { "*" } else { workspace }]
 }
 
@@ -256,14 +281,52 @@ fn overlaps_workspace(previous: &Value, next: &Value) -> bool {
     })
 }
 
+fn check_layout_states(
+    stores: &Stores,
+    device: &str,
+    workspace: &str,
+    observed: &Value,
+) -> Result<()> {
+    let states = observed.as_object().ok_or(INVALID)?;
+    require(
+        states.len() <= 2048
+            && states
+                .iter()
+                .all(|(panel, state)| is_id(panel) && state.as_str().is_some_and(valid_digest)),
+        INVALID,
+    )?;
+    let mut query = stores.db[1].prepare(&format!("SELECT p.panel_id{PANEL_SCOPE}"))?;
+    let mut count = 0;
+    for panel in query.query_map([workspace], |row| row.get::<_, String>(0))? {
+        let panel = panel?;
+        let expected = states.get(&panel).ok_or(CONFLICT)?;
+        let current = preferences::layout(&stores.db[0], &stores.g, device, workspace, &panel)?;
+        require(
+            expected.as_str() == Some(current.layout_state.as_str()),
+            CONFLICT,
+        )?;
+        count += 1;
+    }
+    require(states.len() == count, CONFLICT)
+}
+
 impl Host {
-    fn shared_command(&self, request: &str, op: &str, input: &Value) -> Result<Value> {
+    fn shared_command(
+        &self,
+        request: &str,
+        op: &str,
+        input: &Value,
+        layout_states: Option<&Value>,
+    ) -> Result<Value> {
         require(is_id(request), INVALID)?;
         let body = canonical(input)?;
         require(body.len() <= 32768, INVALID)?;
         let fingerprint = database::fingerprint(&format!("platform/{}", self.device), op, &body)?;
-        let binding =
-            (input["action"] == "createPanel").then(|| self.binding(string(input, "moduleKey")));
+        let binding = matches!(
+            string(input, "action"),
+            "createPanel" | "movePanel" | "reparent"
+        )
+        .then(|| self.binding(string(input, "moduleKey")));
         let mut stores = self.root.inner.lock().unwrap();
         stores.check()?;
         require(!stores.offline, DENIED)?;
@@ -296,6 +359,9 @@ impl Host {
         {
             require(hash == fingerprint, CONFLICT)?;
             return Err(UNKNOWN);
+        }
+        if let Some(states) = layout_states {
+            check_layout_states(&stores, &self.device, string(input, "workspaceId"), states)?;
         }
         {
             let mut statement = runtime.prepare(
@@ -401,16 +467,31 @@ impl Host {
                 MISSING,
             )?;
         }
+        if matches!(action, "createPanel" | "movePanel" | "reparent") {
+            require(input["state"] == workbench_state(g, db)?, CONFLICT)?;
+        }
+        if matches!(action, "create" | "recover") {
+            require(
+                db.query_row(
+                    "SELECT count(*) FROM workspaces WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )? < 128,
+                LARGE,
+            )?;
+        }
+        if matches!(action, "createPanel" | "reparent" | "recover") {
+            let restoring = (action == "recover").then_some(workspace);
+            let members = db.query_row(
+                "SELECT count(*) FROM workspace_panels p JOIN workspaces w USING(workspace_id)
+                 WHERE p.deleted_at IS NULL AND (w.deleted_at IS NULL OR w.workspace_id=?)",
+                [restoring],
+                |row| row.get::<_, usize>(0),
+            )?;
+            require(members + usize::from(restoring.is_none()) <= 2048, LARGE)?;
+        }
         match action {
             "create" => {
-                require(
-                    db.query_row(
-                        "SELECT count(*) FROM workspaces WHERE deleted_at IS NULL",
-                        [],
-                        |r| r.get::<_, usize>(0),
-                    )? < 128,
-                    LARGE,
-                )?;
                 reserve(db, workspace, "workspace")?;
                 let position = position::place(db, stores, input)?;
                 db.execute(
@@ -443,7 +524,7 @@ impl Host {
                 require(db.execute("UPDATE workspaces SET position=?,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NULL",params![position,stamp,workspace])?==1,CONFLICT)?;
                 changed.push(("workspace", workspace.into()));
             }
-            "createPanel" => {
+            "createPanel" | "movePanel" | "reparent" => {
                 let module = string(input, "moduleKey");
                 let view = string(input, "viewKey");
                 let binding = binding.ok_or(DENIED)??;
@@ -465,20 +546,45 @@ impl Host {
                             .is_none_or(|n| views < n),
                     CONFLICT,
                 )?;
-                require(db.query_row("SELECT count(*) FROM workspace_panels p JOIN workspaces w USING(workspace_id) WHERE w.deleted_at IS NULL AND p.deleted_at IS NULL",[],|r|r.get::<_,usize>(0))?<2048,LARGE)?;
-                reserve(db, panel, "workspace-panel")?;
-                db.execute(
-                    "INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,NULL)",
-                    params![panel, workspace, module, view, stamp, stamp],
-                )?;
+                if action != "createPanel" {
+                    let source = input["fromWorkspaceId"].as_str();
+                    require(
+                        db.execute(
+                            "UPDATE workspace_panels SET workspace_id=?1,updated_at=max(updated_at,?2)
+                             WHERE panel_id=?3 AND module_key=?4 AND view_key=?5 AND deleted_at IS NULL
+                               AND workspace_id IN (
+                                   SELECT workspace_id FROM workspaces
+                                   WHERE (?6 IS NULL AND deleted_at IS NOT NULL)
+                                      OR (workspace_id=?6 AND deleted_at IS NULL)
+                               )",
+                            params![workspace, stamp, panel, module, view, source],
+                        )? == 1,
+                        CONFLICT,
+                    )?;
+                } else {
+                    reserve(db, panel, "workspace-panel")?;
+                    db.execute(
+                        "INSERT INTO workspace_panels VALUES(?,?,?,?,?,?,NULL)",
+                        params![panel, workspace, module, view, stamp, stamp],
+                    )?;
+                }
                 changed.push(("workspace-panel", panel.into()));
             }
             "recover" => {
                 require(db.execute("UPDATE workspaces SET deleted_at=NULL,updated_at=max(updated_at,?) WHERE workspace_id=? AND deleted_at IS NOT NULL",params![stamp,workspace])?==1,CONFLICT)?;
                 changed.push(("workspace", workspace.into()));
             }
-            "discard" | "reparent" => {
-                require(db.execute("UPDATE workspace_panels SET workspace_id=CASE WHEN ?1='reparent' THEN ?2 ELSE workspace_id END,updated_at=max(updated_at,?3),deleted_at=CASE WHEN ?1='discard' THEN max(updated_at,?3) END WHERE panel_id=?4 AND deleted_at IS NULL AND workspace_id IN (SELECT workspace_id FROM workspaces WHERE deleted_at IS NOT NULL)",params![action,workspace,stamp,panel])?==1,CONFLICT)?;
+            "discard" => {
+                require(
+                    db.execute(
+                        "UPDATE workspace_panels SET updated_at=max(updated_at,?1),deleted_at=max(updated_at,?1)
+                         WHERE panel_id=?2 AND deleted_at IS NULL AND workspace_id IN (
+                             SELECT workspace_id FROM workspaces WHERE deleted_at IS NOT NULL
+                         )",
+                        params![stamp, panel],
+                    )? == 1,
+                    CONFLICT,
+                )?;
                 changed.push(("workspace-panel", panel.into()));
             }
             "clearPanels" => {

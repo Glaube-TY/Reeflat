@@ -1344,6 +1344,44 @@ reeflat.registerOperation('read',async input=>{
     Ok(())
 }
 #[test]
+fn micro_view_dimensions_preserve_valid_declared_minima() -> Result<()> {
+    let mut package = manifest("provider", PROVIDER, &[("read", "read"), ("send", "write")]);
+    package["views"][0]["preferredWidth"] = json!(0.01);
+    package["views"][0]["preferredHeight"] = json!(0.02);
+    package["views"][0]["minWidth"] = json!(40);
+    package["views"][0]["minHeight"] = json!(64);
+    let parsed = Package::inspect(&archive(&package, PROVIDER))?;
+    assert_eq!(parsed.manifest["views"][0]["minHeight"], 64);
+    for invalid in [json!(0), json!(-1), json!(1.5), json!(16385), json!("40")] {
+        package["views"][0]["minWidth"] = invalid;
+        assert!(Package::inspect(&archive(&package, PROVIDER)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn protected_dialog_slots_ignore_idle_surfaces_and_release_on_drop() -> Result<()> {
+    let mut views = Views::default();
+    let mut slots = Vec::new();
+    for client in ["first", "second"] {
+        for _ in 0..8 {
+            let surface = id()?;
+            let slot = views.reserve_dialog(&surface, Some(client))?;
+            assert!(Arc::ptr_eq(
+                &slot,
+                &views.reserve_dialog(&surface, Some(client))?
+            ));
+            slots.push(slot);
+        }
+        assert!(views.reserve_dialog(&id()?, Some(client)).is_err());
+    }
+    assert!(views.reserve_dialog(&id()?, Some("third")).is_err());
+    slots.pop();
+    views.reserve_dialog(&id()?, Some("third"))?;
+    Ok(())
+}
+
+#[test]
 fn desktop_workbench() -> Result<()> {
     let _fixture = services::service_fixture();
     let (parent, _proof, root) = super::super::tests::create()?;
