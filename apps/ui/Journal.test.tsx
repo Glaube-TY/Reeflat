@@ -1,4 +1,7 @@
 import {test,expect} from "nsh/test";
+import {moodColor,moodOptions} from "../../plugins/journal/src/MoodPicker";
+import {contrast,controlColors} from "./control-colors";
+import {resolveTokens} from "./appearance";
 import {dayLabel,monthWeeks,moveMonth,parseDay,parseTime} from "./date-grid";
 import {safeAttachmentName,validAttachmentLength} from "./view-resources";
 test("attachment lengths cross the host boundary without numeric coercion",()=>{
@@ -35,6 +38,16 @@ test("DateInput 和 TimeInput 拒绝半截、溢出与非闰年日期",()=>{
  for(const input of ["24:00","0:59","12:60","12:"])expect(parseTime(input)).toBe(null);
 });
 const entry:Entry={entryId:"a",day:20261221,revision:1,versionId:null,mood:"calm",body:"晴",minutes:590};
+test("心情颜色跟随主题语义，短色码与半透明覆盖不依赖表面红通道",()=>{
+ for(const mode of ["light","dark"] as const){
+  const tokens=resolveTokens(mode,mode);
+  expect(moodOptions.map(mood=>moodColor(mood,tokens))).toEqual([tokens.warning,tokens.success,tokens["text-muted"],tokens.info,tokens.danger]);
+  for(const mood of moodOptions)expect(contrast(moodColor(mood,tokens),tokens.surface)>=4.5).toBe(true);
+ }
+ const custom=resolveTokens("light","light",{surface:"#0ff",success:"#023",info:"#fff8"});
+ expect(moodColor("calm",custom)).toBe("#002233");
+ expect(contrast(moodColor("low",custom),controlColors(custom).surface)>=4.5).toBe(true);
+});
 test("空日以未筛选的完整月为准，未完成、失败、只读和草稿态禁写",()=>{
  const page={revision:"a",items:[entry],failed:false,cursor:null};
  const empty=(day:number,writable=true,pending=false)=>emptyDay(day,20261201,page,writable,pending);

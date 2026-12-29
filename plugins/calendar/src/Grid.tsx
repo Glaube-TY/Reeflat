@@ -1,6 +1,7 @@
 import {View,Scroll,Text,cleanup,signal,computed,effect,type ScrollRef,type ViewRef} from "nsh";
 import {ViewOwner} from "../../../apps/ui/view-host";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
+import {controlColors} from "../../../apps/ui/control-colors";
 import {ring} from "../../../apps/ui/ShellControls";
 import {blend,dayLabel,dayNumber,dateInput,monthStart,monthWeeks,months,weekdays} from "../../../apps/ui/date-grid";
 import {calendarDate} from "../../journal/src/dates.js";
@@ -10,15 +11,15 @@ import {entryText,hour,initialTimelineOffset,slots,type Period,type RecordItem} 
 type Grid={width:number;height:number;touch:boolean;locale:"zh"|"en";span:Period;days:Map<string,RecordItem[]>;show:(day:Date,node:ViewRef)=>void};
 const muted=()=>theme()["text-muted"];
 function surface(color:string,ratio:number){
- return blend(color,theme().surface,ratio*(color.length===9?parseInt(color.slice(7),16)/255:1));
+ return blend(color,theme().surface,ratio);
 }
 const border=()=>surface(theme()["border-soft"],.7);
 const small=12.13;
 const weekday=(index:number,zh:boolean)=>zh?"周"+"一二三四五六日"[index]:weekdays[index].slice(0,3);
 const tint=(current:boolean,index:number)=>current?surface(theme()["accent-soft"],.42):index>=5?blend(theme().canvas,theme().surface,.78):theme().surface;
 function NumberBadge(p:{value:number;today:boolean;size:number;large?:boolean;suffix?:boolean}){
- return <View class="items-center justify-center" style={{width:p.suffix?Math.max(p.size,p.value<10?26:34):p.size,height:p.size,borderRadius:p.size/2,backgroundColor:p.today?theme()["button-primary-bg"]:"transparent"}}>
-  <Text style={{color:p.today?theme()["button-primary-text"]:theme().text,fontSize:p.large?16.38:small,fontWeight:p.large||p.today?600:400}}>{p.value}{p.suffix?"日":""}</Text>
+ return <View class="items-center justify-center" style={{width:p.suffix?Math.max(p.size,p.value<10?26:34):p.size,height:p.size,borderRadius:p.size/2,backgroundColor:p.today?controlColors(theme()).primary.background:"transparent"}}>
+  <Text style={{color:p.today?controlColors(theme()).primary.color:theme().text,fontSize:p.large?16.38:small,fontWeight:p.large||p.today?600:400}}>{p.value}{p.suffix?"日":""}</Text>
  </View>;
 }
 function Card(p:{item:RecordItem;source:boolean;height:number}){

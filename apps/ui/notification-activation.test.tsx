@@ -5,7 +5,7 @@ import type {NoticeRoute} from "./notification-feed";
 async function workbench(panels:Member[]=[],mobile=false){
  const receipts:string[]=[],selections:string[]=[],opened:string[]=[],events:string[]=[];
  const surfaces=new Map<string,unknown>();
- const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:Date.now(),state:"s",
+ const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:jobId==="历史提醒"?new Date(2020,11,28,15,10).getTime():Date.now(),state:"s",
   payload:{title:{zh:jobId,en:jobId},body:{zh:"",en:""}}});
  let ready=false,activeWorkspaceId="one",changes=0,dismissed=0,allocated=0;
  const app=await open("./App.tsx",{width:mobile?390:1100,height:760,platform:mobile?"android":"windows",host:{handlers:{
@@ -93,6 +93,7 @@ test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败�
    await app.press("label:历史");
    await app.waitFor("label:更多通知");
    check("label:更多通知");
+   expect(app.shows("text:2020年12月28日")).toBe(true);
    await app.press("id:notification-close");
    await app.waitUntil(()=>!app.shows("id:notification-center"));
   }finally{app.dispose();}

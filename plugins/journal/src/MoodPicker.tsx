@@ -1,7 +1,7 @@
 import {Text,View} from "nsh";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {ring} from "../../../apps/ui/ShellControls";
-import {blend} from "../../../apps/ui/date-grid";
+import {blend,controlColors,opaqueCanvas,readable} from "../../../apps/ui/control-colors";
 import {moods, type Entry, type Mood, type Translate} from './client';
 
 export const moodOptions = Object.keys(moods) as Mood[];
@@ -31,23 +31,25 @@ export function moodSequence(entries: readonly Entry[]) {
 
 export const moodLabel = (mood: Mood, t: Translate) => t(moods[mood]);
 
-
-const dayColors={good:"#b97a1f",calm:"#317a6b",neutral:"#737780",low:"#4b6594",tired:"#7c6278"};
-const nightColors={good:"#d99b38",calm:"#4ba896",neutral:"#9398a3",low:"#7894c8",tired:"#a689a2"};
-export function moodColor(mood:Mood|null){
- return mood?(parseInt(theme().surface.slice(1,3),16)<128?nightColors:dayColors)[mood]:theme()["text-muted"];
+const moodTone={good:"warning",calm:"success",neutral:"text-muted",low:"info",tired:"danger"} as const;
+export function moodColor(mood:Mood|null,tokens=theme()){
+ const surface=controlColors(tokens).surface;
+ return readable(opaqueCanvas(tokens[moodTone[mood??"neutral"]],surface),surface);
 }
 export const tint=(mood:Mood|null)=>!mood||mood==="neutral"?"transparent":blend(moodColor(mood),theme().surface,.04);
 export function MoodDot(p:{mood:Mood|null;size?:number}){
  return <View style={{width:p.size??8,height:p.size??8,borderRadius:5,backgroundColor:moodColor(p.mood)}}/>;
 }
 export function MoodButton(p:{value:Mood|null;label:string;count?:number;active:boolean;touch:boolean;disabled?:boolean;menu?:boolean;change:()=>void}){
- const color=()=>p.value?moodColor(p.value):theme().accent;
+ const colors=()=>controlColors(theme());
+ const color=()=>p.value?moodColor(p.value):colors().accent;
+ const background=()=>p.menu?colors().selected.background:blend(color(),colors().surface,.11);
+ const text=()=>p.active?readable(p.menu?colors().selected.color:blend(color(),theme().text,.74),background()):readable(theme()["text-secondary"],colors().surface);
  return <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={p.label} accessibilityState={{selected:p.active}} disabled={p.disabled} onPress={p.change}
-  class="flex-row items-center" style={{width:p.menu?"100%":undefined,height:p.touch?44:p.menu?36:28,paddingHorizontal:p.menu?10:p.touch?6:8,gap:4,borderRadius:p.menu?6:16,backgroundColor:p.active?p.menu?theme()["accent-soft"]:blend(color(),theme().surface,.11):"transparent"}}
-  hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
-  {p.value&&<MoodDot mood={p.value}/>}<Text style={{fontSize:p.menu?14:13,color:p.active?p.menu?theme().accent:blend(color(),theme().text,.74):theme()["text-secondary"]}}>{p.label}</Text>
-  {!!p.count&&<Text style={{fontWeight:500,fontSize:13,color:theme()["text-secondary"]}}>{p.count}</Text>}
+  class="flex-row items-center" style={{width:p.menu?"100%":undefined,minHeight:p.touch?48:p.menu?36:28,paddingHorizontal:p.menu?10:p.touch?6:8,gap:4,borderRadius:p.menu?6:16,borderCurve:"continuous",backgroundColor:p.active?background():"transparent"}}
+  hoverStyle={{backgroundColor:p.active?background():theme()["row-hover-bg"]}}>
+  {p.value&&<MoodDot mood={p.value}/>}<Text style={{fontSize:p.menu?14:13,color:text()}}>{p.label}</Text>
+  {!!p.count&&<Text style={{fontWeight:500,fontSize:13,color:text()}}>{p.count}</Text>}
  </View>;
 }
 export function MoodPicker(p:{value:Mood|null;t:Translate;touch:boolean;filter?:boolean;disabled?:boolean;change:(value:Mood|null)=>void}){

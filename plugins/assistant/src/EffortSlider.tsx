@@ -1,4 +1,4 @@
-import {View,Text,signal,Canvas,effect,reduceMotion,type CanvasRenderingContext2D} from "nsh";
+import {View,Text,signal,Canvas,effect,lifecycle,reduceMotion,type CanvasRenderingContext2D} from "nsh";
 import {Slider} from "nsh/base";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {translate as translateUI, type MessageKey} from '../i18n/messages.mts';
@@ -78,10 +78,11 @@ export function EffortSlider(p:{dark:boolean;stops:string[];value:string;zh:bool
  const frame=signal({ratio:position.value,phase:0});
  effect(()=>{
   const ratio=target();
-  if(reduceMotion()){
+  if(reduceMotion()||lifecycle()!=="active"){
    position.value=ratio;position.velocity=0;frame.set({ratio,phase:0});
    return;
   }
+  if(position.value===ratio)return;
   let previous=0,phase=0,id=0;
   function draw(time:number){
    const seconds=previous?clamp((time-previous)/1000,.001,.033):1/60;
@@ -89,7 +90,7 @@ export function EffortSlider(p:{dark:boolean;stops:string[];value:string;zh:bool
    advanceSpring(position,ratio,seconds,true);
    phase+=seconds*(8+18*position.value);
    frame.set({ratio:clamp(position.value,0,1),phase});
-   id=requestAnimationFrame(draw);
+   if(position.value!==ratio)id=requestAnimationFrame(draw);
   }
   id=requestAnimationFrame(draw);
   return ()=>cancelAnimationFrame(id);

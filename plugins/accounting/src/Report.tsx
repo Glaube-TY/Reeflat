@@ -40,7 +40,7 @@ export function Report(p:{ctx:Ledger;month:string}){
      {[...total.categories].sort((a,b)=>a[1]>b[1]?-1:a[1]<b[1]?1:0).map(([name,value])=>
       <View class="flex-row" style={{gap:4,paddingVertical:4}}>
        <Text style={{flex:1,fontSize:14,lineHeight:21,color:theme().text}}>{name}</Text>
-       <Text style={{fontVariant:"tabular-nums",fontSize:14,lineHeight:21,fontWeight:600,color:theme().text}}>{decimal(value,currency)}</Text>
+       <Text style={{textAlign:"right",fontVariant:"tabular-nums",fontSize:14,lineHeight:21,fontWeight:600,color:theme().text}}>{decimal(value,currency)}</Text>
       </View>)}
      <Disclosure ctx={ctx} label={t("dailyIncomeAndExpenses")} expanded={expanded.get(currency)}>
       <CategoryChart testID={"trend-"+currency} currency={currency} days={days} month={month} income={t("income")} expense={t("expenses")} label={t("dailyIncomeAndExpenses")}/>

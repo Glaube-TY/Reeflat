@@ -16,6 +16,20 @@ test("短色码、透明度、承载底与相对亮度",()=>{
  expect(resolveTokens("light","light",{accent:"#f008"})["editor-caret-bg"]).toBe("#ff000016");
 });
 
+test("强调色勾选独立于主按钮配色，透明强调色与低对比前景安全配对",()=>{
+ for(const tokens of [light,dark]){
+  const fill=controlColors(tokens).accentFill;
+  expect(fill).toEqual({background:tokens.accent,color:tokens["on-accent"]});
+  expect(contrast(fill.color,fill.background)>=4.5).toBe(true);
+ }
+ for(const accent of ["#fff","#000","#ffff","#0008"]){
+  const tokens=resolveTokens("light","light",{accent,"on-accent":accent});
+  const {accentFill,surface}=controlColors(tokens);
+  expect(accentFill.background).toBe(opaqueCanvas(accent,surface));
+  expect(contrast(accentFill.color,accentFill.background)>=4.5).toBe(true);
+ }
+});
+
 test("文字、图标与所有交互底色成对解析",()=>{
  for(const tokens of [light,dark]){
   const controls=controlColors(tokens);

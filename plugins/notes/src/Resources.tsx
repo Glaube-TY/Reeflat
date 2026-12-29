@@ -30,8 +30,8 @@ export function imageCache(api:Pick<NotesClient,"readAsset">){
 export function noteDialog(title:string,width:number,body:()=>JSX.Element,canClose:()=>boolean,closed?:()=>void){
  const key="notes-dialog-"+ ++sequence;
  async function close(){if(layers.top()?.key===key)await layers.dismiss("programmatic");}
- presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose:canClose,returnFocus:()=>closed?.(),
- content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-32),maxHeight:windowSize().height-90,gap:12,padding:20,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
+ presentLayer({key,kind:"modal",keyboard:true,placement:"center",titlebar:shellTitlebar(),beforeClose:canClose,returnFocus:()=>closed?.(),
+ content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-32),flexShrink:1,maxHeight:windowSize().height-90,gap:12,padding:20,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
   <View class="flex-row items-center"><Text style={{flex:1,color:theme().text,fontSize:18,fontWeight:600}}>{title}</Text>
    <Button variant="icon" label="×" icon="reeflat-close" press={close}/></View>{body()}</View>});
  return close;
@@ -164,18 +164,22 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
     busy.set(false);await close();
    }catch{message.set(t("couldNotInsertYourInputIsKept"));}finally{busy.set(false);}
   }
+  const rowHeight=()=>touch()?48:40;
   const close=noteDialog(t(assets?"imagesAndAttachments":"insertWikilink"),480,()=><>
-   <Field search label={t(assets?"searchResources":"searchReferenceNotes")} placeholder={t(assets?"searchResourceNames":"searchTitlesOrText")} value={query()} set={text=>{query.set(text);clearTimeout(timer);serial++;timer=setTimeout(()=>void load(),200);}}/>
-   {assets&&<><Button label={t("importFiles")} disabled={busy()||importing()||disabled()} press={async()=>{await close();await upload(undefined,true);}}/>
-    <Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||progress()}</Text>
-    {failures().map(item=><Button label={item.file.name+" · "+t("checkAndContinueImport")} disabled={busy()} press={async()=>{await upload([item.file],false,item);await load();}}/>)}</>}
-   <Scroll style={{height:Math.min(280,windowSize().height*.38,Math.max(40,visibleRows().length*40+(next()?36:0)))}}>
-    {visibleRows().map(row=><View role="button" focusable class="flex-row items-center" style={{gap:8,minHeight:40,paddingHorizontal:8}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}
-      onPress={()=>{if(!("assetId" in row)||row.status==="ready")void add(row);else void recover(row);}}>
+   <View class="flex-row items-center" style={{gap:8}}>
+    <View class="flex-1"><Field search label={t(assets?"searchResources":"searchReferenceNotes")} placeholder={t(assets?"searchResourceNames":"searchTitlesOrText")} value={query()} set={text=>{query.set(text);clearTimeout(timer);serial++;timer=setTimeout(()=>void load(),200);}}/></View>
+    {assets&&<Button label={t("importFiles")} disabled={busy()||importing()||disabled()} press={async()=>{await close();await upload(undefined,true);}}/>}
+   </View>
+   {assets&&!!(error()||progress())&&<Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||progress()}</Text>}
+   <Scroll style={{flexShrink:1,height:Math.min(280,windowSize().height*.38,Math.max(1,visibleRows().length+(next()?1:0)+(assets?failures().length:0))*rowHeight())}}>
+    {assets&&failures().map(item=><Button label={item.file.name+" · "+t("checkAndContinueImport")} disabled={busy()} press={async()=>{await upload([item.file],false,item);await load();}}/>)}
+    {visibleRows().map(row=><View class="flex-row items-center" style={{gap:8,minHeight:rowHeight(),paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
      <Icon name={"assetId" in row&&row.mime.startsWith("image/")?"reeflat-image":"reeflat-notes"}/>
-     {"assetId" in row&&row.status==="ready"&&<Button variant="text" label={zh?"查看":"View"} press={async()=>{await close();fallback({...row,id:row.assetId,kind:"asset",title:row.name,href:"",markdown:""});}}/>}
-     <Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",color:theme().text}}>{"assetId" in row?row.name+(pending().includes(row.assetId)?(zh?" · 待插入":" · Ready to insert"):"")+(row.status==="pending"?" · "+t("importPending")+" · "+t("checkStatus"):" · "+formatCapacity(row.size)):row.title}</Text>
-     </View>)}
+     <Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",color:theme().text}}>{"assetId" in row?row.name+(pending().includes(row.assetId)?(zh?" · 待插入":" · Ready to insert"):"")+(row.status==="pending"?" · "+t("importPending"):" · "+formatCapacity(row.size)):row.title}</Text>
+     {"assetId" in row&&row.status==="ready"&&<Button variant="text" label={zh?"查看":"View"} height={rowHeight()} disabled={busy()} press={async()=>{await close();fallback({...row,id:row.assetId,kind:"asset",title:row.name,href:"",markdown:""});}}/>}
+     {"assetId" in row&&row.status==="pending"?<Button variant="text" label={t("checkStatus")} height={rowHeight()} disabled={busy()||disabled()} press={()=>recover(row)}/>:
+      <Button variant="text" label={zh?"插入":"Insert"} height={rowHeight()} disabled={busy()||disabled()} press={()=>add(row)}/>}
+    </View>)}
     {loading()||!visibleRows().length?<Text style={{color:theme()["text-secondary"]}}>{t(loading()?"loading":assets?"noMatchingResources":"noMatchingNotes")}</Text>:null}
     {next()&&<Button label={t("loadMore")} press={()=>load(true)}/>}
    </Scroll>

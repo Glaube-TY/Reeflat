@@ -53,6 +53,7 @@ function resolveControls(t:Colors){
  const input=opaqueCanvas(t["input-bg"],surface);
  const disabledInput=opaqueCanvas(t["input-disabled-bg"],surface);
  const menu=opaqueCanvas(t["menu-bg"],surface);
+ const accent=opaqueCanvas(t.accent,surface);
  const selected=opaqueCanvas(t["accent-soft"],surface);
  const primary=opaqueCanvas(t["button-primary-bg"],surface);
  const danger=opaqueCanvas(t.danger,surface);
@@ -75,6 +76,7 @@ function resolveControls(t:Colors){
  const state=(key:"button-primary-hover-bg"|"button-primary-active-bg")=>custom&&t[key]===base[key]?undefined:t[key];
  return {
   surface,accent:readable(t.accent,surface),
+  accentFill:{background:accent,color:readable(t["on-accent"],accent)},
   softInput:readable(t["input-text"],soft),softPlaceholder:readable(t["input-placeholder"],soft),
   disabledInput:readable(t["button-disabled-text"],disabledInput),
   focus:readable(t["focus-color"],surface,3),invalid:readable(t["input-invalid-border"],input,3),

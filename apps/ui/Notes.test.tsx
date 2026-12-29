@@ -4,10 +4,23 @@ import {validParents} from "../../plugins/notes/src/Actions";
 import {createNote,parseNote} from "../../plugins/notes/src/markdown";
 import {newReeflatId} from "../../packages/contracts/src/index";
 import {imageCache} from "../../plugins/notes/src/Resources";
-import {expect,test} from "nsh/test";
+import {expect,open,test} from "nsh/test";
 import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient,isKnownRejection} from "../../plugins/notes/src/client";
 import {connectView,type Surface} from "./view-host";
+
+test("资源选择器查看与插入使用独立触控目标",async()=>{
+ const app=await open("./NoteEditorWitness.tsx",{width:360,height:620,platform:"android",host:{params:{library:true},handlers:{}}});
+ try{
+  await app.press("label:Images and attachments");await app.waitFor("label:Insert");
+  const view=app.layout("label:View")!,insert=app.layout("label:Insert")!;
+  expect(view.x+view.width<insert.x&&view.height>=48&&insert.height>=48).toBe(true);
+  await app.press("label:View");await app.waitFor("label:Save as");
+  expect(app.texts().includes("inserted")).toBe(false);
+  await app.press("label:×");await app.press("label:Images and attachments");await app.waitFor("label:Insert");
+  await app.press("label:Insert");await app.waitFor("text:inserted");
+ }finally{app.dispose();}
+});
 
 test("宿主附件在资源库保留原始长度并按授权导出",async()=>{
  const length="4294967297",selection={ticket:"grant",name:"table.csv",size:length,hash:"a".repeat(64)};

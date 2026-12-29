@@ -17,10 +17,11 @@ function groupAt(now:Date,stamp:number){
  const day=(offset:number)=>+new Date(now.getFullYear(),now.getMonth(),now.getDate()+offset);
  return stamp<day(1)?"notificationToday":stamp<day(2)?"notificationTomorrow":stamp<day(7-(now.getDay()+6)%7)?"notificationThisWeek":"notificationLater";
 }
+const monthDay=(date:Date)=>date.getMonth()+1+"月"+date.getDate()+"日";
 export function clockLabel(locale:Language,stamp:number){
  const date=new Date(stamp);
  const pad=(value:number)=>String(value).padStart(2,"0");
- return locale==="zh"?date.getMonth()+1+"月"+date.getDate()+"日 "+pad(date.getHours())+":"+pad(date.getMinutes()):new Intl.DateTimeFormat("en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(date);
+ return locale==="zh"?monthDay(date)+" "+pad(date.getHours())+":"+pad(date.getMinutes()):new Intl.DateTimeFormat("en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(date);
 }
 export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boolean}){
  const safe=safeAreaInsets();
@@ -130,7 +131,7 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;navig
    {!page&&!fault()&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t("loadingNotifications")}</Text>}{page&&!page.items.length&&!page.errors.length&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t(feed==="upcoming"?"notificationNoUpcoming":feed==="history"?"notificationNoHistory":"noUnreadNotifications")}</Text>}
    {page?.items.map(item=>{
     const date=new Date(item.fireAt);
-    const group=feed==="upcoming"?t(groupAt(now,item.fireAt)):date.toDateString()===now.toDateString()?t("notificationToday"):date.toLocaleDateString(props.locale);
+    const group=feed==="upcoming"?t(groupAt(now,item.fireAt)):date.toDateString()===now.toDateString()?t("notificationToday"):props.locale==="zh"?date.getFullYear()+"年"+monthDay(date):date.toLocaleDateString(props.locale);
     const start=group!==prior;
     prior=group;
     return <>{start&&<Text style={{fontSize:13,fontWeight:600,marginTop:8,color:tokens()["text-secondary"]}}>{group}</Text>}{row(item,feed,start)}</>;

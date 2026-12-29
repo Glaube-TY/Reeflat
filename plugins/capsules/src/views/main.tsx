@@ -3,6 +3,7 @@ import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
 import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
+import {controlColors} from "../../../../apps/ui/control-colors";
 import {Segments} from "../../../../apps/ui/SettingsControls";
 import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -170,6 +171,7 @@ export function CapsulesView(p:ViewProps){
  }
  const gridWidth=signal(0);
  function tile(item:Capsule,cell:number){
+  const fill=()=>controlColors(theme()).accentFill;
   const selected=()=>marked().some(row=>row.capsuleId===item.capsuleId),active=()=>selecting()?selected():detail()?.capsuleId===item.capsuleId;
   const description=domain(item.sourceUrl)||item.sourceTitle,extra=item.source!=="component"&&item.source;
   function press(){
@@ -182,8 +184,8 @@ export function CapsulesView(p:ViewProps){
    <View role={selecting()?"checkbox":"button"} focusable accessibilityLabel={item.preview} accessibilityState={{checked:selected()}} focusVisibleStyle={ring()} onPress={press}
     disabled={!!review()||selecting()&&(!!item.reviewId||!selected()&&marked().length>=selectionLimit)}
     style={{padding:12,paddingRight:selecting()?36:12,gap:8,flex:1,minHeight:48}}>
-    {selecting()&&<View class="absolute items-center justify-center" style={{right:12,top:12,width:15,height:15,borderRadius:3,borderWidth:1,borderColor:item.reviewId?theme().border:theme()["text-muted"],backgroundColor:selected()?theme().accent:"transparent"}}>
-     {selected()&&<Icon name="reeflat-check" size={13} color={theme()["primary-fg"]}/>}</View>}
+    {selecting()&&<View class="absolute items-center justify-center" style={{right:12,top:12,width:15,height:15,borderRadius:3,borderCurve:"continuous",borderWidth:1,borderColor:item.reviewId?theme().border:theme()["text-muted"],backgroundColor:selected()?fill().background:"transparent"}}>
+     {selected()&&<Icon name="reeflat-check" size={13} color={fill().color}/>}</View>}
     <Text style={{fontSize:14,lineHeight:23,color:theme().text,numberOfLines:4,textOverflow:"ellipsis"}}>{item.preview}</Text>
     {!!(description||extra||item.attachmentCount)&&<View class="flex-row items-center" style={{gap:4,flexWrap:"wrap"}}>
      {!!extra&&<Text style={small()}>{extra}</Text>}

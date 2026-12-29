@@ -4,6 +4,8 @@ import {createNotesClient} from "../../plugins/notes/src/client";
 import {noteDraft} from "../../plugins/notes/src/draft";
 import {createNote} from "../../plugins/notes/src/markdown";
 import {Editor,type MarkdownHandle} from "./markdown/Editor";
+import {noteResources} from "../../plugins/notes/src/Resources";
+import {LayerHost} from "./LayerHost";
 
 function Witness(){
  const fileId="01000000-0000-7000-8000-000000000001",stamp="2026-01-01T00:00:00.000Z";
@@ -12,6 +14,8 @@ function Witness(){
  let revision=1,stored=createNote(fileId,"First",stamp,host.params?.multiline?"A\n=\nZ":"A").source,parent=0;
  const version=()=>"01000000-0000-7000-8000-"+String(100+revision).padStart(12,"0");
  const client=createNotesClient(async(operation,request)=>{
+  if(operation==="asset-list")return {items:[{assetId:"attachment",name:"Document.pdf",mime:"application/pdf",size:120,status:"ready",revision:1}],nextCursor:null};
+  if(operation==="resolve-reference")return {markdown:"inserted"};
   if(operation==="read-chunk"){
    if(missing)throw new OperationError("not_found");
    const bytes=new TextEncoder().encode(stored);
@@ -53,6 +57,10 @@ function Witness(){
   return {fileId,requestId,status:"committed",revision,versionId:version()};
  });
  const draft=noteDraft(client,()=>true,key=>key,true,()=>{}),stage=signal(""),ready=signal(false);
+ if(host.params?.library){
+  const resources=noteResources(client,"en",()=>fileId,markdown=>{stage.set(markdown);return true;},()=>false,async()=>{},()=>true,()=>[]);
+  return <View class="flex-1">{resources.tools()}<Text>{stage()}</Text><LayerHost/></View>;
+ }
  let editor:MarkdownHandle;
  cleanup(host.on("focus",()=>editor.navigate(1)));
  void draft.select(fileId).then(()=>{ready.set(true);stage.set("opened");});

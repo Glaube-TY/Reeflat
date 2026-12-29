@@ -1,5 +1,6 @@
 import {View,Scroll,Text,signal,windowSize,keyboardFrame,type Signal,type ViewRef} from "nsh";
-import {Input} from "../../../apps/ui/FormControls";
+import {controlColors} from "../../../apps/ui/control-colors";
+import {Input,controlSurface} from "../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {anchored} from "../../../apps/ui/DateControls";
 import {layers,layerOpen,presentLayer} from "../../../apps/ui/LayerHost";
@@ -19,7 +20,7 @@ export function sheet(ctx:Ledger,key:string,body:(close:()=>void)=>Content,onClo
  presentLayer({key,kind:"modal",placement:bottom?"bottom":"center",titlebar:shellTitlebar(),keyboard:true,
   beforeClose:()=>!ctx.writes.hasFlight(),returnFocus:onClose,content:()=>
    <View style={{width:Math.min(480,windowSize().width-(bottom?0:48)),maxHeight:Math.round((windowSize().height-keyboardFrame().height-shellTitlebar())*(bottom?.78:1))-(bottom?0:48),
-    borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
+    borderCurve:"continuous",borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
     {bottom&&<View style={{width:36,height:4,marginTop:8,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
     <Scroll style={{flexShrink:1}}><View style={{padding:bottom?27:35,gap:12}}>{body(close)}</View></Scroll>
    </View>});
@@ -55,7 +56,7 @@ export function Select(p:Common&{value:string;options:readonly (readonly [string
    <Button alignStart variant="ghost" label={label} selected={value===p.value} height={p.ctx.touch?44:36} press={()=>{close();p.change(value);}}/>)}</>);
  }
  return <View ref={node=>anchor=node} focusable role="button" accessibilityLabel={p.label} disabled={p.disabled} focusVisibleStyle={ring()} onPress={open}
-  class="flex-row items-center" style={{height:p.ctx.touch?44:36,paddingHorizontal:10,borderRadius:6,borderWidth:1,borderColor:theme()[p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}>
+  class="flex-row items-center" style={{...controlSurface(p.soft),height:p.ctx.touch?48:36,paddingHorizontal:10,borderRadius:parseFloat(theme()["select-radius"]),backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}>
   <Text style={{flex:1,fontSize:14,color:p.disabled?theme()["text-muted"]:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.options.find(pair=>pair[0]===p.value)?.[1]??""}</Text>
   <View style={{opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>
  </View>;
@@ -64,25 +65,26 @@ export function Edit(p:Common&{value:string;change:(value:string)=>void;limit?:n
  const focused=signal(false),key="ledger-categories-"+p.label;
  const active=()=>!p.disabled&&(focused()||!!p.options&&layerOpen(key));
  let anchor:ViewRef,group:ViewRef;
- const height=()=>p.large?52:p.ctx.touch?44:36;
+ const height=()=>p.large?52:p.ctx.touch?48:36;
  function suggest(){
   if(!p.options)return;
   void anchored(anchor,key,"anchor",close=><>{p.options?.filter(name=>name.toLowerCase().includes(p.value.trim().toLowerCase())).map(name=>
    <Button alignStart height={p.ctx.touch?44:36} variant="ghost" label={name} press={()=>{p.change(name);close();}}/>)}</>,group);
  }
- return <View ref={node=>group=node} class="flex-row items-center" style={{height:height(),borderRadius:6,borderWidth:1,borderColor:theme()[active()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft&&!active()?"surface-soft":"input-bg"]}}>
+ return <View ref={node=>group=node} class="flex-row items-center" style={{...controlSurface(),height:height(),borderColor:theme()[active()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft&&!active()?"surface-soft":"input-bg"]}}>
   <Input variant="joined" ref={node=>{anchor=node;if(node&&p.focus)requestAnimationFrame(()=>node.focus());}} value={p.value} accessibilityLabel={p.label} disabled={p.disabled}
    keyboardType={p.decimal?"decimal-pad":"default"} placeholder={p.placeholder} maxLength={p.limit??64} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
    onChange={event=>p.change(event.value)} onSubmit={()=>p.submit?.()} onCompositionChange={event=>layers.composition(event.composing)}
-   style={{flex:1,height:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,placeholderColor:theme()["text-muted"],fontVariant:"tabular-nums"}}/>
+   style={{flex:1,height:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,placeholderColor:theme()["text-muted"],fontVariant:p.decimal?"tabular-nums":undefined}}/>
   {p.options&&<Button variant="icon" size={14} icon="reeflat-chevron-down" height={height()} width={p.ctx.touch?44:28} disabledColor={theme()["text-muted"]} disabled={p.disabled} label={p.label} press={suggest}/>}
  </View>;
 }
 export function Check(p:Common&{value:boolean;change:(value:boolean)=>void}){
+ const fill=()=>controlColors(theme()).accentFill;
  return <View role="checkbox" focusable accessibilityLabel={p.label} accessibilityState={{checked:p.value}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>p.change(!p.value)}
   class="flex-row items-center" style={{minHeight:p.ctx.touch?44:22,gap:8}}>
-  <View class="items-center justify-center" style={{width:16,height:16,borderRadius:4,borderWidth:1,borderColor:p.value?theme().accent:theme()["text-muted"],backgroundColor:p.value?theme().accent:theme()["input-bg"]}}>
-   {p.value&&<Icon name="reeflat-check" size={14} color={theme()["button-primary-text"]}/>}
+  <View class="items-center justify-center" style={{width:16,height:16,borderRadius:4,borderCurve:"continuous",borderWidth:1,borderColor:p.value?fill().background:theme()["text-muted"],backgroundColor:p.value?fill().background:theme()["input-bg"]}}>
+   {p.value&&<Icon name="reeflat-check" size={14} color={fill().color}/>}
   </View><Text style={{fontSize:14,color:theme().text}}>{p.label}</Text>
  </View>;
 }
@@ -100,7 +102,7 @@ export function Row(p:{title:string;detail:string;amount:string;color?:string;op
    <View style={{flex:1,gap:4}}>
     <Text style={{fontSize:14,fontWeight:600,lineHeight:21,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>
     <Text style={{...secondary(),numberOfLines:1,textOverflow:"ellipsis"}}>{p.detail}</Text>
-   </View><Text style={{fontVariant:"tabular-nums",fontSize:14,fontWeight:500,color:p.color??theme().text}}>{p.amount}</Text>
+   </View><Text style={{textAlign:"right",fontVariant:"tabular-nums",fontSize:14,fontWeight:500,color:p.color??theme().text}}>{p.amount}</Text>
   </View>{p.children}
  </View>;
 }
@@ -109,7 +111,7 @@ export function Totals(p:{values:[string,string,string?][]}){
  const cell=()=>{const count=Math.max(1,Math.min(p.values.length,Math.floor((width()+8)/152)));return Math.floor((width()+8)/count)-8;};
  return <View class="flex-row" onLayout={event=>width.set(event.bounds.size.width)} style={{flexWrap:"wrap",gap:8,marginVertical:8}}>
   {p.values.map(([label,value,color])=><View style={{width:Math.max(1,cell()),padding:12,gap:4,borderWidth:1,borderColor:theme()["border-soft"],borderRadius:8,backgroundColor:theme()["surface-soft"]}}>
-   <Text style={secondary()}>{label}</Text><Text style={{fontVariant:"tabular-nums",fontWeight:600,fontSize:20.53,lineHeight:30,color:color??theme().text}}>{value}</Text>
+   <Text style={secondary()}>{label}</Text><Text style={{textAlign:"right",fontVariant:"tabular-nums",fontWeight:600,fontSize:20.53,lineHeight:30,color:color??theme().text}}>{value}</Text>
   </View>)}
  </View>;
 }

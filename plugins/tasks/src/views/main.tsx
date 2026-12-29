@@ -4,6 +4,7 @@ import {Input} from "../../../../apps/ui/FormControls";
 import {translate,type MessageKey} from "../../i18n/messages.mts";
 import {assetRuntime} from "../../../../apps/ui/view-resources";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
+import {controlColors} from "../../../../apps/ui/control-colors";
 import {SidebarSeparator,VirtualList} from "../../../../apps/ui/SharedControls";
 import {Icon,contextMenu,ring,run,type Item} from "../../../../apps/ui/ShellControls";
 import {invoke,type Sidebar} from "../../../../apps/ui/workbench";
@@ -351,8 +352,8 @@ export function TasksView(p:ViewProps){
      onSubmit={()=>void createQuick()} onCompositionChange={event=>composing=event.composing} focusStyle={{borderColor:theme().accent,backgroundColor:theme()["input-bg"]}}
      style={{flex:1,height:touch?44:36,borderRadius:6,borderWidth:1,borderColor:"transparent",color:theme().text,paddingHorizontal:12,placeholderColor:muted(),backgroundColor:theme()["surface-soft"]}}/>
     <View role="button" focusable accessibilityLabel={t("createTask")} disabled={ctx.locked||!title().trim()} onPress={()=>void createQuick()} class="items-center justify-center" focusVisibleStyle={ring()}
-     style={{width:touch?44:36,height:touch?44:36,borderRadius:6,backgroundColor:title().trim()?theme()["primary-bg"]:theme()["surface-soft"]}}>
-     <Icon name="reeflat-add" color={title().trim()?theme()["primary-fg"]:muted()}/>
+     style={{width:touch?48:36,height:touch?48:36,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",backgroundColor:title().trim()?controlColors(theme()).primary.background:theme()["surface-soft"]}}>
+     <Icon name="reeflat-add" color={title().trim()?controlColors(theme()).primary.color:muted()}/>
     </View>
    </View>}
   </View>;

@@ -25,7 +25,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  const branches=new Map<string,Branch>(),nodes=new Map<string,ViewRef>();
  const reader=new AbortController();
  let timer:ReturnType<typeof setTimeout>,composing=false,origin:ViewRef,scroll:(index:number)=>void,locating=0;
- const size=()=>p.touch?44:32,rowHeight=()=>p.touch?44:30;
+ const size=()=>p.touch?48:32,rowHeight=()=>p.touch?48:30;
  const invalidate=()=>revision.set(untracked(revision)+1);
  cleanup(()=>{clearTimeout(timer);reader.abort();locating++;});
  let last="";
@@ -161,16 +161,16 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
    return <View onLayout={()=>{if(branch()?.next&&!branch()?.error&&!branch()?.busy)void load(entry.branch!,true);}}>{branch()?.error&&<Text role="alert" style={{color:theme().danger}}>{t("cannotReadResultsYourSearchIsKept")}</Text>}
     <Button label={t(branch()?.busy?"loading":branch()?.error?"retry":"moreNotes")} variant="text" disabled={branch()?.busy} press={()=>load(entry.branch!,true)}/></View>;
   }
-  if(tag)return <View class="flex-row items-center" role="button" focusable accessibilityLabel={tag.name} onPress={()=>toggle(key)} style={{height:size(),gap:6,paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
+  if(tag)return <View class="flex-row items-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={tag.name} onPress={()=>toggle(key)} style={{height:size(),gap:6,paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
     <Icon name={expanded().has(key)?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Icon name="reeflat-tag" size={15}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{tag.name}</Text>{settings()?.values.show_tag_counts&&<Text style={{color:theme()["text-muted"]}}>{tag.count}</Text>}</View>;
   const id=row!.fileId,title=row!.title||t("untitled"),selected=()=>p.id===id;
   let node:ViewRef;
   return <View class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}} onContextMenu={event=>p.menu(row!,event.pagePosition,node)}>
-   {tab()==="documents"&&<Button variant="icon" icon={expanded().has(id)?"reeflat-chevron-down":"reeflat-chevron-right"} label={t(expanded().has(id)?"collapse":"expand")+title} size={14} width={p.touch?44:16} height={rowHeight()} press={()=>toggle(id)}/>}
+   {tab()==="documents"&&<Button variant="icon" icon={expanded().has(id)?"reeflat-chevron-down":"reeflat-chevron-right"} label={t(expanded().has(id)?"collapse":"expand")+title} size={14} width={p.touch?48:16} height={rowHeight()} press={()=>toggle(id)}/>}
    <View ref={element=>{node=element;nodes.set(key,node);}} role="button" focusable accessibilityLabel={title} class="flex-1 flex-row items-center" captureKeys={["ArrowUp","ArrowDown"]}
     onKeyDown={event=>{if(!event.isComposing&&["ArrowUp","ArrowDown"].includes(event.key))navigate(index,event.key==="ArrowUp"?-1:1);}}
-    onPress={()=>p.select(row!)} style={{height:rowHeight(),gap:8,paddingHorizontal:4,borderRadius:5,backgroundColor:selected()&&!p.single?theme()["row-selected-bg"]:"transparent"}} focusStyle={ring()} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
+    onPress={()=>p.select(row!)} style={{height:rowHeight(),gap:8,paddingHorizontal:4,borderRadius:5,backgroundColor:selected()&&!p.single?theme()["row-selected-bg"]:"transparent"}} focusVisibleStyle={ring(2)} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
     <DocumentIcon value={row!.icon}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontSize:14,color:selected()?theme().accent:theme().text}}>{title}</Text>
    </View></View>;
  }
@@ -179,19 +179,19 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  return <View class="flex-1" style={{paddingHorizontal:12,paddingTop:p.single?4:12,paddingBottom:p.single?4:12,gap:8,borderRightWidth:p.single?0:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface}}>
   <View class="flex-row items-center" style={{gap:4}}>
    {p.single&&<Button variant="icon" icon="reeflat-chevron-left" label={t("backToNote")} press={p.back} disabled={!p.id} height={size()} width={size()}/>}
-   {tab()==="documents"?<View class="flex-1 flex-row items-center" role="button" accessibilityLabel={t("newNote")} focusable disabled={p.disabled} onPress={p.create} style={{gap:8,paddingHorizontal:10,height:p.touch?44:36,borderRadius:6,backgroundColor:theme()["accent-soft"]}}><Icon name="reeflat-add" color={theme().accent}/><Text style={{color:theme().accent,fontWeight:500}}>{t("newNote")}</Text></View>:<Button variant="icon" icon={tab()==="outline"?"reeflat-expand":"reeflat-add"} label={t(tab()==="documents"?"newNote":tab()==="tags"?"tagTheCurrentNote":"expandAll")} disabled={tab()==="outline"?!p.id:p.disabled||tab()==="tags"&&!p.id} height={size()} width={size()} press={()=>tab()==="documents"?p.create():tab()==="tags"?p.addTag():p.fold(false)}/>}
+   {tab()==="documents"?<View class="flex-1 flex-row items-center" role="button" accessibilityLabel={t("newNote")} focusable focusVisibleStyle={ring(2)} disabled={p.disabled} onPress={p.create} style={{gap:8,paddingHorizontal:10,height:p.touch?48:36,borderRadius:6,backgroundColor:theme()["accent-soft"]}}><Icon name="reeflat-add" color={theme().accent}/><Text style={{color:theme().accent,fontWeight:500}}>{t("newNote")}</Text></View>:<Button variant="icon" icon={tab()==="outline"?"reeflat-expand":"reeflat-add"} label={t(tab()==="documents"?"newNote":tab()==="tags"?"tagTheCurrentNote":"expandAll")} disabled={tab()==="outline"?!p.id:p.disabled||tab()==="tags"&&!p.id} height={size()} width={size()} press={()=>tab()==="documents"?p.create():tab()==="tags"?p.addTag():p.fold(false)}/>}
    {tab()!=="documents"&&<View class="flex-1"/>}
    {tab()==="documents"&&<Button variant="icon" icon="reeflat-locate" label={t("revealCurrentNote")} disabled={!p.id} height={size()} width={size()} press={reveal}/>}
    <Button variant="icon" icon="reeflat-fold-vertical" label={t(tab()==="outline"?"foldAll":tab()==="tags"?"collapseTags":"collapseNoteTree")} height={size()} width={size()} press={()=>tab()==="outline"?p.fold(true):expanded.set(new Set([...expanded()].filter(key=>key.startsWith("#")!==(tab()==="tags"))))}/>
    {p.single&&settingsButton()}
   </View>
-  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,height:p.touch?46:36,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
+  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,height:p.touch?50:36,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
    <Icon name="reeflat-search" size={15}/><Input variant="joined" onFocus={()=>focusedSearch.set(true)} onBlur={()=>focusedSearch.set(false)} value={drafts()[tab()]} accessibilityLabel={placeholder()} placeholder={placeholder()} onCompositionChange={event=>{composing=event.composing;search(drafts()[tab()]);}} onChange={event=>search(event.value)}
-    style={{flex:1,height:p.touch?44:34}}/>
-   {!!drafts()[tab()]&&<Button width={p.touch?44:32} height={p.touch?44:32} label={t("clearSearch")} variant="icon" icon="reeflat-close" size={13} press={()=>search("")}/>}
+    style={{flex:1,height:p.touch?48:34}}/>
+   {!!drafts()[tab()]&&<Button width={p.touch?48:32} height={p.touch?48:32} label={t("clearSearch")} variant="icon" icon="reeflat-close" size={13} press={()=>search("")}/>}
   </View>
   {p.single&&<View class="flex-row items-center" style={{paddingHorizontal:4,borderRadius:22,backgroundColor:theme()["surface-soft"]}}>
-   {tabs.map((page,i)=><View class="flex-1 justify-center" role="button" focusable accessibilityLabel={t(["noteTree","outline","tags"][i])} onPress={()=>switchTo(page)} style={{height:44}}>
+   {tabs.map((page,i)=><View class="flex-1 justify-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={t(["noteTree","outline","tags"][i])} onPress={()=>switchTo(page)} style={{height:48}}>
     <View class="items-center justify-center" style={{height:36,borderRadius:18,backgroundColor:page===tab()?theme().surface:"transparent"}}><Text style={{fontSize:13,fontWeight:500,color:page===tab()?theme().accent:theme()["text-secondary"]}}>{t(["noteTree","outline","tags"][i])}</Text></View>
    </View>)}
   </View>}

@@ -3,7 +3,6 @@ use crate::workspace::tests::{Proof, create};
 
 const OLD_STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
 const OLD_RUNTIME: &str = "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d";
-const OLD_SCOPE: &str = "0b5b9430b03b6d54a1eb3eccb6e4df3305fc75a9a6c6e0c54c2c0ed6b7817cb5";
 
 struct Local;
 impl records::Authority for Local {
@@ -113,9 +112,11 @@ impl BoundedRoot {
             contents(&state, &runtime)?
         };
         let proof = clean(&path, &generation, &read(&path.join("reeflat.json"), 4096)?)?;
-        let scope = format!(
-            "reeflat-workspace-clean-admission:1:{}:{OLD_SCOPE}",
-            digest(path.to_string_lossy().as_bytes())
+        let scope = scope_with_state(
+            &path,
+            &database::bounded_schema(include_str!("../state.sql")),
+            database::previous_index_sql(),
+            &database::bounded_schema(include_str!("../runtime.sql")),
         );
         let seal = secrets.protect(&scope, &encode(&proof)?)?;
         replace(&path.join(CLEAN), &[HEADER, &seal].concat())?;

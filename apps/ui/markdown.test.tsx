@@ -90,6 +90,7 @@ test("聚焦后外部换版，继续键入不能以未显示的父版提交",asy
   try{
    await app.waitFor("text:opened");await app.host.send("focus","");await app.keyboard.press("end");
    await app.host.send("external",external);await app.waitFor("text:read 2");
+   await app.setColorScheme("dark");await app.setColorScheme("light");
    expect(app.texts().includes("A")).toBe(true);await app.type("label:正文","x");await app.host.send("save","");
    await app.waitUntil(()=>app.texts().some(value=>value.includes("|")));
    expect(app.texts().find(value=>value.includes("|"))).toBe(external==="B"?"false|true|0|Second|B|Ax":"true|false|2|Second|Ax|Ax");
@@ -195,12 +196,37 @@ test("长文边界、密集标题、单巨段和长围栏在原生列表保留�
  }finally{app.dispose();}
 },30000);
 
+test("长文切换外观保留编辑器实例、尾段选区、位置与撤销重做",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:780,height:640,platform:"windows",host:{handlers:{}}});
+ async function selection(){
+  await app.host.send("selection","");
+  return app.texts().find(value=>value.endsWith("|false"));
+ }
+ try{
+  await app.host.send("document",JSON.stringify({body:"前文段落\n\n",length:100000,mode:"live",embedded:true}));
+  await app.host.send("focus","100000");await app.wait(96);
+  await app.host.send("insert","x");await app.wait(96);
+  const before=await selection(),anchor=app.layout("id:markdown-input")!;
+  expect(before?.endsWith("|100001|100001|false")).toBe(true);
+  for(const mode of ["dark","light"] as const){
+   await app.setColorScheme(mode);await app.wait(64);
+   expect(await selection()).toBe(before);
+   expect(app.layout("id:markdown-input")!.y).toBe(anchor.y);
+  }
+  await app.keyboard.press("mod+z");await app.host.send("snapshot","");
+  expect(app.texts().some(value=>value.startsWith("100000|")&&value.endsWith("尾部END"))).toBe(true);
+  await app.keyboard.press("mod+shift+z");await app.host.send("snapshot","");
+  expect(app.texts().some(value=>value.startsWith("100001|")&&value.endsWith("尾部ENDx"))).toBe(true);
+ }finally{app.dispose();}
+},15000);
+
 test("组合输入期间不发布候选，不接受外部替换或模式切换",async()=>{
  const app=await open("./MarkdownWitness.tsx",{width:890,height:640,platform:"windows",host:{handlers:{}}});
  try{
   await app.host.send("document",JSON.stringify({body:"原",mode:"source"}));
   await app.host.send("focus","1");
   await app.compose("id:markdown-input","pin");
+  await app.setColorScheme("dark");
   await app.host.send("snapshot","");expect(app.texts().includes("1|原")).toBe(true);
   await app.host.send("external","另");
   await app.compose("id:markdown-input","");
