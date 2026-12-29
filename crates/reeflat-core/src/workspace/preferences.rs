@@ -157,8 +157,6 @@ pub struct GeometryUpdate {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-    #[serde(default)]
-    pub initial_z_index: i64,
 }
 fn layout(
     db: &Connection,
@@ -214,7 +212,7 @@ fn store(
     old: LayoutSnapshot,
     next: &PanelLayout,
 ) -> Result<LayoutSnapshot> {
-    require(next.valid(), INVALID)?;
+    require(next.valid() && next.z_index == 0, INVALID)?;
     if old.layout.as_ref() == Some(next) {
         return Ok(old);
     }
@@ -334,10 +332,7 @@ impl Root {
                 y: item.y,
                 width: item.width,
                 height: item.height,
-                z_index: old
-                    .layout
-                    .as_ref()
-                    .map_or(item.initial_z_index, |l| l.z_index),
+                z_index: 0,
                 locked: false,
                 view_config_json: old
                     .layout

@@ -12,7 +12,7 @@ import type {ThemePackage} from "./appearance";
 import {MobileWorkbench} from "./MobileWorkbench";
 import {Desktop} from "./Desktop";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
-import {DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
+import {titlebarHeight,DataSpacePicker,Titlebar,serviceRecovery,type HostSeed} from "./Startup";
 import {Button,shellTitlebar} from "./ShellControls";
 import {authorization,workbenchReceiver,type Receiver,acceptsTheme,readWorkbench,readCatalog,readPlugins,transact,allocate,invoke as command,type Workbench,type Plugin} from "./workbench";
 
@@ -190,7 +190,7 @@ function StartupScreen() {
       const value=await host.call<unknown>("ready",true);
       if(!active)return;
       const next:HostSeed=value==="zh"||value==="en"?{language:value,safe:true}:typeof value==="string"?JSON.parse(value):{safe:true};
-      shellTitlebar.set(next.desktop?34:0);
+      shellTitlebar.set(next.desktop?titlebarHeight:0);
       seed.set(next);
       safe.set(next.safe!==false);
       if(next.picker)return;
@@ -223,7 +223,7 @@ function StartupScreen() {
       {!!state()&&<><Text role="alert" style={{color:tokens().danger}}>{state()}</Text><Button label={language()==="zh"?"重试":"Retry"} variant="primary" press={start}/></>}
     </View></>}
     </View>
-    <LayerHost browser={seed().browser} titlebar={seed().desktop?34:0}/><FeedbackHost mobile={seed().mobile} locale={language()} titlebar={seed().desktop?34:0}/>
+    <LayerHost browser={seed().browser} titlebar={shellTitlebar()}/><FeedbackHost mobile={seed().mobile} locale={language()} titlebar={shellTitlebar()}/>
   </View>;
 }
 mount(StartupScreen);

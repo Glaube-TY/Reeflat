@@ -821,21 +821,46 @@ test("整文采用按版本提交，不覆盖为合并文本",async()=>{
  }
 });
 
-test("设置窗净宽 600 使用横向导航，601 使用侧栏",async()=>{
- for(const width of [648,649]){
+test("设置描述表用同一稳定键定位页面与分组",()=>{
+ expect(tabs.map(tab=>tab.key).sort()).toEqual(["about","account","agent","api","data","extensions","general","network","sync"]);
+ expect(new Set(tabs.map(tab=>tab.page)).size).toBe(tabs.length);
+ expect(new Set(tabs.map(tab=>tab.group)).size).toBe(4);
+ expect(tabs.every(tab=>!!tab.icon&&!!tab.title)).toBe(true);
+});
+
+test("设置窗口宽度 780 显示分类，781 并排显示详情",async()=>{
+ for(const width of [780,781]){
   const {app}=await settingsApp(width);
   try{
    await app.waitUntil(()=>!!app.layout("id:settings-tab-agent"));
-   expect(app.layout("id:settings-tab-agent")?.y===app.layout("id:settings-tab-general")?.y).toBe(width===648);
+   expect(app.layout("id:settings-tab-agent")!.y>app.layout("id:settings-tab-general")!.y).toBe(true);
+   expect(app.accessibility("id:settings-tab-general")?.role).toBe(width===780?"button":"tab");
+   const row=app.layout("id:settings-tab-general")!;
+   expect(width===780?row.width>=width-80:row.width<width/2).toBe(true);
+   await app.press("id:settings-tab-agent");
+   await app.waitFor("id:settings-content-agent");
+   expect(app.shows("id:settings-back")).toBe(width===780);
   }finally{app.dispose();}
  }
 });
 
-test("600 宽度使用横向设置导航",async()=>{
- const {app}=await settingsApp(600);
+test("分类与详情逐级返回，宽度变化保留网络草稿且不自动提交",async()=>{
+ const {app,writes,device}=await settingsApp(600);
  try{
-  await app.waitUntil(()=>!!app.layout("id:settings-tab-agent"));
-  expect(app.layout("id:settings-tab-agent")?.y).toBe(app.layout("id:settings-tab-general")?.y);
+  await app.press("id:settings-tab-network");
+  await app.waitFor("id:服务端口");await app.type("id:服务端口","5");await app.waitFor("id:保存");
+  await app.press("id:settings-back");
+  await app.waitFor("id:settings-tab-network");await app.press("id:settings-tab-network");
+  await app.waitFor("id:保存");
+  await app.setViewport(900,800);
+  await app.waitUntil(()=>!app.shows("id:settings-back"));
+  expect(app.accessibility("id:settings-tab-network")?.selected).toBe(true);
+  await app.setViewport(600,800);await app.waitFor("id:settings-back");
+  expect(app.shows("id:保存")).toBe(true);
+  await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:settings-back"));
+  await app.keyboard.press("escape");await app.waitFor("id:放弃修改");await app.press("id:放弃修改");
+  await app.waitUntil(()=>!app.shows("id:settings"));
+  expect(writes).toEqual([]);expect(device).toEqual(["read"]);
  }finally{app.dispose();}
 });
 

@@ -298,7 +298,7 @@ export function transact(current:Workbench,operation:"change"|"preferences",payl
  return result;
  });
 }
-export const fallbackLayout=(index:number):PanelLayout=>({x:index%2===0?.06:.52,y:.08+(Math.floor(index/2)%3)*.28,width:.42,height:.24,zIndex:index,locked:false,viewConfigJson:"{}"});
+export const fallbackLayout=(index:number):PanelLayout=>({x:index%2===0?.06:.52,y:.08+(Math.floor(index/2)%3)*.28,width:.42,height:.24,locked:false,viewConfigJson:"{}"});
 export function initialLayout(index:number,width=.42,height=.24):PanelLayout{
  const base=fallbackLayout(index);
  return {...base,width,height,x:Math.min(base.x,1-width),y:Math.min(base.y,1-height)};
@@ -309,9 +309,8 @@ export function panelInitialLayout(index:number,layout:PanelLayout|null,view?:Pi
 export function placedLayout(base:PanelLayout,point:{x:number;y:number}):PanelLayout{
  return {...base,x:Math.min(1-base.width,Math.max(0,point.x)),y:Math.min(1-base.height,Math.max(0,point.y))};
 }
-export function duplicateLayout(box:PanelLayout,highest:number){
- if(highest>=Number.MAX_SAFE_INTEGER)throw Error("layer_limit");
- return placedLayout({...box,locked:false,zIndex:Math.max(0,highest)+1},{x:box.x+.03,y:box.y+.03});
+export function duplicateLayout(box:PanelLayout){
+ return {...box,locked:false};
 }
 export function full(box:Geometry){return box.x===0&&box.y===0&&box.width===1&&box.height===1;}
 export function menuGroups(source:"button"|"panel"|"canvas"|"sidebar",specific:number){
@@ -320,6 +319,7 @@ export function menuGroups(source:"button"|"panel"|"canvas"|"sidebar",specific:n
 export function layoutJournal<T>(){
  const past:T[]=[],future:T[]=[];
  return {
+  clear(){past.length=0;future.length=0;},
   canUndo:()=>past.length>0,canRedo:()=>future.length>0,
   async apply(before:T,next:T,save:(value:T)=>Promise<void>){
    await save(next);past.push(before);if(past.length>100)past.shift();future.length=0;

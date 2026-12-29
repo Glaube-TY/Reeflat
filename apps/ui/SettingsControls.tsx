@@ -61,9 +61,9 @@ export function Group(p:{title:string;titleInset?:number;children?:Content}){
  </View>;
 }
 export function Row(p:{title?:string;inlineDetail?:string;agent?:boolean;bold?:boolean;inset?:boolean;badge?:string;warning?:string;error?:string;avatar?:boolean;code?:string;detail?:string;first?:boolean;stack?:boolean;minHeight?:number;horizontalPadding?:number;children?:Content}){
- const vertical=()=>p.stack||compact()&&!!p.detail;
- return <View style={{flexDirection:vertical()?"column":"row",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.horizontalPadding??(p.inset?0:p.agent?20:compact()?12:20),paddingVertical:p.agent?4:compact()?6:8,minHeight:p.minHeight??(p.agent?52:compact()?48:p.first?52:53),borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
-  {!!p.title&&<View style={{flexShrink:1,gap:2}}>
+ const vertical=()=>!!p.stack;
+ return <View style={{flexDirection:vertical()?"column":"row",flexWrap:vertical()?"nowrap":"wrap",alignItems:vertical()?"stretch":"center",justifyContent:"space-between",gap:vertical()?8:12,paddingHorizontal:p.horizontalPadding??(p.inset?0:p.agent?20:compact()?12:20),paddingVertical:p.agent?4:compact()?6:8,minHeight:p.minHeight??(p.agent?52:compact()?48:p.first?52:53),borderTopWidth:p.first?0:1,borderColor:theme()["border-soft"]}}>
+  {!!p.title&&<View style={{flexGrow:vertical()?0:1,flexBasis:vertical()?undefined:144,flexShrink:1,gap:2}}>
    <View class="flex-row items-center flex-wrap" style={{gap:8}}>
     {p.avatar&&<Icon name="reeflat-account" color={theme()["text-secondary"]} size={24}/>}
     <Label text={p.title!} medium bold={p.bold}/>{!!p.inlineDetail&&<Label text={p.inlineDetail!} small/>}

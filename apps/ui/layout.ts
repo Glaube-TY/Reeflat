@@ -1,5 +1,5 @@
 export interface Geometry {x:number;y:number;width:number;height:number}
-export interface PanelLayout extends Geometry {zIndex:number;locked:boolean;viewConfigJson:string}
+export interface PanelLayout extends Geometry {locked:boolean;viewConfigJson:string}
 export type ResizeDirection='left'|'right'|'top'|'bottom'|'topLeft'|'topRight'|'bottomLeft'|'bottomRight';
 export interface LayoutUpdate {layout:PanelLayout;verticalGuide?:number;horizontalGuide?:number}
 export const resizeDirections:ResizeDirection[]=['left','right','top','bottom','topLeft','topRight','bottomLeft','bottomRight'];
@@ -38,6 +38,82 @@ export function tilePanels(panels:readonly Placement[],{width,height}:Pick<Geome
  return result;
 }
 const threshold=.008;
+const epsilon=1e-9;
+export function overlaps(a:Geometry,b:Geometry){
+ return a.x+epsilon<b.x+b.width&&b.x+epsilon<a.x+a.width&&a.y+epsilon<b.y+b.height&&b.y+epsilon<a.y+a.height;
+}
+export function vacancy(box:PanelLayout,others:Geometry[]){
+ const clear=(candidate:Geometry)=>!others.some(row=>overlaps(candidate,row));
+ if(clear(box))return box;
+ const xs=new Set([box.x,0,1-box.width]),ys=new Set([box.y,0,1-box.height]);
+ for(const other of others){
+  xs.add(other.x-box.width).add(other.x+other.width);
+  ys.add(other.y-box.height).add(other.y+other.height);
+ }
+ let best:PanelLayout|undefined,distance=Infinity;
+ for(const x of xs)for(const y of ys){
+  if(x<0||y<0||x+box.width>1||y+box.height>1)continue;
+  const cost=(x-box.x)**2+(y-box.y)**2;
+  if(cost>=distance)continue;
+  const candidate={...box,x,y};
+  if(clear(candidate)){best=candidate;distance=cost;}
+ }
+ return best;
+}
+export function arrange(boxes:PanelLayout[],adding=false){
+ const result:PanelLayout[]=[],occupied:PanelLayout[]=[];
+ for(const locked of [true,false])for(const [index,box] of boxes.entries()){
+  if(box.locked!==locked)continue;
+  const found=vacancy(box,occupied);
+  if(!found){
+   if(adding&&boxes.some(row=>row.locked))return;
+   const grid=tilePanels(boxes.map((geometry,index)=>({panelId:String(index),geometry})),{width:2240,height:1440});
+   if(!grid)return;
+   for(const cell of grid)result[+cell.panelId]={...boxes[+cell.panelId],...cell.geometry};
+   return result;
+  }
+  result[index]=found;
+  occupied.push(found);
+ }
+ return result;
+}
+export function canvasPoint(point:{x:number;y:number},area:{pagePosition:{x:number;y:number};bounds:{size:{width:number;height:number}}}){
+ const {width,height}=area.bounds.size;
+ const x=(point.x-area.pagePosition.x)/width,y=(point.y-area.pagePosition.y)/height;
+ if(width>0&&height>0&&x>=0&&y>=0&&x<=1&&y<=1)return {x,y};
+}
+export function moveLayout(layout:PanelLayout,dx:number,dy:number,siblings:Geometry[]=[],snap=true):LayoutUpdate {
+ const proposal=proposedMove(layout,dx,dy,siblings,snap);
+ const legal=vacancy(proposal.layout,siblings)??layout;
+ if(legal===proposal.layout)return proposal;
+ return {layout:legal,verticalGuide:legal.x===proposal.layout.x?proposal.verticalGuide:legal.x+(dx>0?legal.width:0),
+  horizontalGuide:legal.y===proposal.layout.y?proposal.horizontalGuide:legal.y+(dy>0?legal.height:0)};
+}
+export function resizeLayout(layout:PanelLayout,direction:ResizeDirection,dx:number,dy:number,siblings:Geometry[]=[],snap=true,preserveAspect=false):LayoutUpdate {
+ const proposal=proposedResize(layout,direction,dx,dy,siblings,snap,preserveAspect);
+ const next=proposal.layout;
+ let stop=1,verticalGuide:number|undefined,horizontalGuide:number|undefined;
+ for(const neighbor of siblings){
+  if(!overlaps(next,neighbor))continue;
+  const contacts=[
+   {gap:neighbor.x-layout.x-layout.width,penetration:next.x+next.width-neighbor.x,x:neighbor.x},
+   {gap:layout.x-neighbor.x-neighbor.width,penetration:neighbor.x+neighbor.width-next.x,x:neighbor.x+neighbor.width},
+   {gap:neighbor.y-layout.y-layout.height,penetration:next.y+next.height-neighbor.y,y:neighbor.y},
+   {gap:layout.y-neighbor.y-neighbor.height,penetration:neighbor.y+neighbor.height-next.y,y:neighbor.y+neighbor.height}
+  ];
+  let entry=-1,vertical:number|undefined,horizontal:number|undefined;
+  for(const contact of contacts){
+   if(contact.gap < -epsilon)continue;
+   const gap=Math.max(0,contact.gap),time=gap/(gap+contact.penetration);
+   if(time>entry){entry=time;vertical=contact.x;horizontal=contact.y;}
+  }
+  if(entry>=0&&entry<stop){stop=entry;verticalGuide=vertical;horizontalGuide=horizontal;}
+ }
+ if(stop===1)return proposal;
+ const interpolate=(from:number,to:number)=>from+(to-from)*stop;
+ return {layout:normalized({...layout,x:interpolate(layout.x,next.x),y:interpolate(layout.y,next.y),
+  width:interpolate(layout.width,next.width),height:interpolate(layout.height,next.height)}),verticalGuide,horizontalGuide};
+}
 const clamp=(value:number,min:number,max:number)=>Math.max(min,Math.min(max,value));
 const leftEdge=(direction:ResizeDirection)=>direction==='left'||direction==='topLeft'||direction==='bottomLeft';
 const rightEdge=(direction:ResizeDirection)=>direction==='right'||direction==='topRight'||direction==='bottomRight';
@@ -65,12 +141,12 @@ function cornerEdges(layout:PanelLayout,direction:ResizeDirection,scale:number):
  const right=layout.x+layout.width,bottom=layout.y+layout.height,width=layout.width*scale,height=layout.height*scale;
  return [leftEdge(direction)?right-width:layout.x,topEdge(direction)?bottom-height:layout.y,leftEdge(direction)?right:layout.x+width,topEdge(direction)?bottom:layout.y+height];
 }
-export function moveLayout(layout:PanelLayout,deltaX:number,deltaY:number,siblings:Geometry[]=[],snap=true):LayoutUpdate {
+function proposedMove(layout:PanelLayout,deltaX:number,deltaY:number,siblings:Geometry[]=[],snap=true):LayoutUpdate {
  let next=normalized({...layout,x:layout.x+deltaX,y:layout.y+deltaY});if(!snap)return {layout:next};
  const horizontal=moveSnap(next.x,next.width,siblings.map(sibling=>[sibling.x,sibling.width])),vertical=moveSnap(next.y,next.height,siblings.map(sibling=>[sibling.y,sibling.height]));
  next=normalized({...next,x:horizontal?.position??next.x,y:vertical?.position??next.y});return {layout:next,verticalGuide:horizontal?.guide,horizontalGuide:vertical?.guide};
 }
-export function resizeLayout(layout:PanelLayout,direction:ResizeDirection,deltaX:number,deltaY:number,siblings:Geometry[]=[],snap=true,preserveAspect=false):LayoutUpdate {
+function proposedResize(layout:PanelLayout,direction:ResizeDirection,deltaX:number,deltaY:number,siblings:Geometry[]=[],snap=true,preserveAspect=false):LayoutUpdate {
  if(preserveAspect)return resizeAspect(layout,direction,deltaX,deltaY,siblings,snap);
  let left=layout.x,top=layout.y,right=left+layout.width,bottom=top+layout.height,verticalGuide:number|undefined,horizontalGuide:number|undefined;
  if(leftEdge(direction))left+=deltaX;if(rightEdge(direction))right+=deltaX;if(topEdge(direction))top+=deltaY;if(bottomEdge(direction))bottom+=deltaY;

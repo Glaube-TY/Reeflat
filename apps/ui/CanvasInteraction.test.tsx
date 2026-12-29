@@ -66,6 +66,64 @@ test("画布取消不写，释放保留末帧，单批确认，冲突后回读�
  }finally{confirm();app.dispose();}
 });
 
+test("相同首选位置按成员顺序排开，互换预览可取消，提交及撤销各写一批",async()=>{
+ const writes:{panelId:string;x:number}[][]=[];
+ const app=await open("./CanvasInteractionWitness.tsx",{width:1000,height:640,platform:"windows",host:{params:{pair:true},handlers:{
+  command:(packet:unknown)=>{
+   const {operationId:op,id,input}=JSON.parse(String(packet));
+   const result=op==="platform.workspaces.layout.read"?{layout:initialLayout(0,1,1),layoutState:input.panelId}:
+    op==="platform.workspaces.layout.batch"?{p:"next-p",q:"next-q"}:{};
+   if(op==="platform.workspaces.layout.batch")writes.push(input.updates);
+   return JSON.stringify({id,ok:op!=="platform.views.open",code:"view_unavailable",result});
+  }
+ }}});
+ try{
+  const left="id:layout-mask >> nth=0",right="id:layout-mask >> nth=1";
+  await app.waitFor(right);
+  const first=app.layout(left)!.x,second=app.layout(right)!.x;
+  expect(second-first).toBe(500);
+  const drag=(id:number)=>app.touch([{id,actions:[{type:"down",target:left,position:{x:90,y:160}},{type:"move",position:{x:690,y:170}}]}]);
+  await drag(1);
+  await app.waitFor("text:Swap positions");
+  expect(app.layout("id:canvas-destination")!.x).toBe(500);
+  await app.keyboard.press("escape");
+  await app.touch([{id:1,actions:[{type:"up"}]}]);
+  expect([app.shows("id:canvas-destination"),writes.length,app.layout(left)!.x]).toEqual([false,0,first]);
+  await drag(2);
+  await app.waitFor("text:Swap positions");
+  await app.touch([{id:2,actions:[{type:"up"}]}]);
+  await app.waitUntil(()=>app.layout(left)?.x===second);
+  expect(writes.length).toBe(1);
+  expect(writes[0].map(row=>[row.panelId,row.x])).toEqual([["p",.5],["q",0]]);
+  await app.press("id:Undo");
+  await app.waitUntil(()=>app.layout(left)?.x===first);
+  await app.press("id:Redo");
+  await app.waitUntil(()=>app.layout(left)?.x===second);
+  expect(writes.length).toBe(3);
+ }finally{app.dispose();}
+});
+
+test("超出挂载预算的组件可逐页到达，翻页不写布局",async()=>{
+ const seen=new Set<string>(),writes:string[]=[];
+ const app=await open("./CanvasInteractionWitness.tsx",{width:1230,height:660,platform:"windows",host:{params:{many:true},handlers:{
+  command:(packet:unknown)=>{
+   const {operationId:op,id,input}=JSON.parse(String(packet));
+   if(op.endsWith("layout.read"))seen.add(input.panelId);
+   if(op.endsWith("layout.batch")||op.endsWith("layout.write"))writes.push(op);
+   const result={layout:initialLayout(0,1,1),layoutState:input.panelId};
+   return JSON.stringify({id,ok:op!=="platform.views.open",code:"view_unavailable",result});
+  }
+ }}});
+ try{
+  await app.waitUntil(()=>seen.size===8);
+  await app.press("id:Next page");
+  await app.waitUntil(()=>seen.size===16);
+  await app.press("id:Next page");
+  await app.waitUntil(()=>seen.has("16"));
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+
 test("资源列表换位与改宽不重挂条目，修订和权限切换重新取图",async()=>{
  const app=await open("./CanvasInteractionWitness.tsx",{width:1000,height:600,platform:"windows",host:{params:{icons:true},handlers:{ready:true}}});
  try{

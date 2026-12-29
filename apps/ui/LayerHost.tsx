@@ -95,7 +95,7 @@ export function LayerHost(props:{titlebar?:number;browser?:boolean}){
         onFocusIn={()=>{within=true;}} onBlur={()=>fallback.set(false)}
         onFocusOut={()=>{within=false;requestAnimationFrame(ensureFocus);}}
         testID={entry.key} importantForAccessibility={inert()?"no-hide-descendants":"auto"}
-        style={{pointerEvents:inert()?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y-shadeTop(),maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:10,boxShadow:appearanceTokens()[entry.kind==="modal"||entry.kind==="confirm"?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
+        style={{pointerEvents:inert()?"none":"auto",position:"absolute",left:placement(entry).x,top:placement(entry).y-shadeTop(),maxWidth:placement(entry).availableWidth,maxHeight:placement(entry).availableHeight,opacity:bounds(entry).width?1:0,borderRadius:entry.placement==="page"?0:parseFloat(appearanceTokens()[modal(entry)?"dialog-radius":entry.kind==="popover"?"popover-radius":"menu-radius"]),boxShadow:entry.placement==="page"?undefined:appearanceTokens()[modal(entry)?"dialog-shadow":entry.kind==="popover"?"popover-shadow":"menu-shadow"]}}
         onLayout={event=>{
           const size=event.bounds.size,old=recorded.get(entry.key);
           if(size.width!==old?.width||size.height!==old.height){recorded.set(entry.key,size);layout.set(layout()+1);}

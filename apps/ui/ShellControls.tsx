@@ -30,11 +30,11 @@ export function Button(props:ButtonProps){
  const disabled=()=>props.busy||props.disabled;
  return <View class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} focusable={!disabled()} role="button" testID={props.testID??props.label} accessibilityLabel={props.label} accessibilityState={{selected:props.selected,busy:props.busy,disabled:disabled()}} disabled={disabled()}
   ref={node=>props.bind?.(node)} onFocus={props.focus} onPress={()=>{if(!disabled())run(props.press);}} focusVisibleStyle={ring(2)}
-  style={{width:props.width??(small()?32:undefined),height:props.height??(small()?32:36),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
+  style={{width:props.width??(small()?parseFloat(theme()["icon-button-size"]):undefined),height:props.height??(parseFloat(theme()[small()?"icon-button-size":"control-height"])),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
   hoverStyle={paint().hover}
   activeStyle={paint().active}>
    {props.icon&&<Icon name={props.icon} size={props.size} color={paint().color}/>}
-   {!small()&&<Text style={{fontSize:props.fontSize??14,fontWeight:props.variant==="primary"||props.medium||props.selected?500:400,color:paint().color}}>{props.label}</Text>}
+   {!small()&&<Text style={{fontSize:props.fontSize??parseFloat(theme()["type-font-size"]),fontWeight:props.variant==="primary"||props.medium||props.selected?500:400,color:paint().color}}>{props.label}</Text>}
    {props.trailingIcon&&<Icon name={props.trailingIcon} size={props.size} color={paint().color}/>}
  </View>;
 }
@@ -42,8 +42,8 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
  let accepted=false;
  const focus=focusRing(),cancel=()=>layers.dismiss("programmatic");
  presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:shellTitlebar(),focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>{origin?.focus();if(!accepted)decline?.();},
- content:()=><View style={{width:Math.min(420,windowSize().width-48),borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],padding:20,gap:20}}>
-  <Text style={{fontSize:14,lineHeight:20,color:theme().text}}>{message}</Text>
+ content:()=><View style={{width:Math.min(420,windowSize().width-48),borderRadius:parseFloat(theme()["dialog-radius"]),borderCurve:"continuous",borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],padding:20,gap:20}}>
+  <Text style={{fontSize:parseFloat(theme()["type-font-size"]),lineHeight:20,color:theme().text}}>{message}</Text>
   <View class="flex-row justify-end" style={{gap:8}}>
    <Button bind={node=>focus.register("cancel",node)} focus={()=>focus.focus("cancel")} label={locale==="zh"?"取消":"Cancel"} press={cancel}/>
    <Button bind={node=>focus.register("ok",node)} focus={()=>focus.focus("ok")} variant="danger" label={label} press={async()=>{accepted=true;if(await cancel())await submit();else accepted=false;}}/>
@@ -82,7 +82,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
      return <>
     {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
     <View role="menuitem" focusable disabled={item.disabled} accessibilityLabel={item.label} ref={node=>refs[index]=node} onFocus={()=>current.set(index)}
-     class="flex-row items-center justify-between" style={{height:touch?44:36.3,paddingHorizontal:12,borderRadius:7,borderCurve:"continuous",opacity:item.disabled?.65:1}}
+     class="flex-row items-center justify-between" style={{height:touch?48:parseFloat(theme()["menu-item-height"]),paddingHorizontal:12,borderRadius:parseFloat(theme().radius),borderCurve:"continuous",opacity:item.disabled?parseFloat(theme()["disabled-opacity"]):1}}
      hoverStyle={item.disabled?undefined:{backgroundColor:paint().hover}} activeStyle={item.disabled?undefined:{backgroundColor:paint().active}} focusVisibleStyle={ring(1)} onPress={()=>run(()=>activate(item,index))}
      onMouseEnter={()=>{if(item.children)run(()=>activate(item,index));}}
      captureKeys={["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"]} onKeyDown={event=>{
@@ -90,7 +90,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
       if(event.key==="Enter"||event.key==="ArrowRight"&&item.children)run(()=>activate(item,index));
       if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
      }}>
-     <View class="flex-row items-center" style={{gap:8}}>{item.icon&&<Icon name={item.icon} size={16} color={paint().color}/>}<Text style={{fontSize:14,color:paint().color}}>{item.label}</Text></View>
+     <View class="flex-row items-center" style={{gap:8}}>{item.icon&&<Icon name={item.icon} size={16} color={paint().color}/>}<Text style={{fontSize:parseFloat(theme()["type-font-size"]),color:paint().color}}>{item.label}</Text></View>
      {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={paint().color}/>}</View>}
      {item.children&&<Icon name="reeflat-chevron-right" color={paint().color} size={10}/>}
     </View></>;})}

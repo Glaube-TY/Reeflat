@@ -1,4 +1,48 @@
 import {expect,open,test} from "nsh/test";
+import {dialogMode} from "./Dialog";
+
+test("确认保持居中，短选择用底部面板，编辑和多字段提供返回入口",()=>{
+ const title={zh:"编辑",en:"Edit"},field={key:"name",kind:"text",label:title};
+ for(const touch of [true,false]){
+  for(const width of [360,1280]){
+   for(const kind of ["confirm","alert"] as const)expect(dialogMode({kind,title},touch,width)).toBe("center");
+   for(const kind of ["markdown","editor"] as const)expect(dialogMode({kind,title},touch,width)).toBe("page");
+   expect(dialogMode({kind:"form",title,fields:[field,{...field,key:"tag"}]},touch,width)).toBe("page");
+   expect(dialogMode({kind:"form",title,fields:[{...field,kind:"choice"}]},touch,width)).toBe("sheet");
+   expect(dialogMode({kind:"form",title,fields:[{...field,kind:"markdown"}]},touch,width)).toBe("page");
+   expect(dialogMode({kind:"form",title,fields:[field]},touch,width)).toBe(touch||width===360?"sheet":"center");
+  }
+ }
+});
+
+test("同一受保护编辑页跨窄宽保留草稿，返回一次且拒绝重复提交",async()=>{
+ const writes:string[]=[];
+ const name=(en:string)=>({en,zh:en});
+ const prompt={kind:"form",title:name("Details"),fields:["Name","Tag"].map(key=>({key,kind:"text",label:name(key)}))};
+ const app=await open("./DialogWitness.tsx",{platform:"windows",width:440,height:580,host:{handlers:{
+  command:(packet:unknown)=>{
+   const {id,operationId,input}=JSON.parse(String(packet));
+   expect(input.requestId).toBe("form");
+   const action=operationId.split(".").at(-1);
+   if(action!=="read")writes.push(action==="submit"?String(input.confirmed):action);
+   return JSON.stringify({id,ok:true,result:{requestId:"form",revision:2,phase:"waiting",completed:writes.includes("false"),prompt,textBytes:0,valuesBytes:0}});
+  }
+ }}});
+ try{
+  await app.press("id:edit");
+  await app.waitFor("id:Back");
+  await app.waitUntil(()=>app.layout("id:protected-dialog-form")?.width===440);
+  expect(app.layout("id:protected-dialog-form")!.y).toBe(34);
+  await app.type("label:Name","海风");
+  await app.setViewport(1024,780);
+  await app.waitUntil(()=>app.layout("id:protected-dialog-form")?.width===760);
+  expect(app.value("label:Name")).toBe("海风");
+  await app.press("id:Back");
+  await app.keyboard.press("escape");
+  await app.waitUntil(()=>!app.shows("id:Back"));
+  expect(writes).toEqual(["edit","false","ack"]);
+ }finally{app.dispose();}
+});
 
 test("局部主题热切保留草稿，主按钮文字跟随实际底色",async()=>{
  const app=await open("./LayerWitness.tsx",{platform:"windows",colorScheme:"light",host:{params:{

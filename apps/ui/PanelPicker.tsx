@@ -1,4 +1,5 @@
 import {View,Text,Scroll,signal,platform,windowSize,type ViewRef} from "nsh";
+import {canvasPoint} from "./layout";
 import type {Point} from "./layers";
 import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -6,7 +7,7 @@ import {Button,Icon,ring,run} from "./ShellControls";
 import {layers,presentLayer} from "./LayerHost";
 import {permits,readPlugins,type Plugin,type Declaration,type Member,type Locale} from "./workbench";
 
-export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plugin:Plugin,view:Declaration,drop?:Point)=>Promise<void>,origin?:ViewRef,catalog:Plugin[]=[]){
+export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plugin:Plugin,view:Declaration,drop?:Point)=>Promise<void>,origin?:ViewRef,catalog:Plugin[]=[],canvas?:ViewRef){
  const zh=locale==="zh",third=signal(false),query=signal(""),active=signal<Plugin|null>(null);
  const rows=signal<Plugin[]>(catalog),failed=signal(false),focused=signal(false);
  const width=()=>Math.min(20*parseFloat(theme()["type-font-size"]),windowSize().width-32);
@@ -41,7 +42,10 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
        const area=await palette.measure();
        if(!area||layers.top()?.key!=="panel-palette")return;
        const {pagePosition:origin,bounds:{size}}=area;
-       if(x<origin.x||y<origin.y||x>origin.x+size.width||y>origin.y+size.height)await choose(plugin,view,{x,y});
+       if(x>=origin.x&&y>=origin.y&&x<=origin.x+size.width&&y<=origin.y+size.height)return;
+       const board=await canvas?.measure();
+       const point=board&&canvasPoint({x,y},board);
+       if(point&&layers.top()?.key==="panel-palette")await choose(plugin,view,point);
       });
      }
      start=undefined;

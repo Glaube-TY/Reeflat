@@ -1,7 +1,7 @@
 import {View,Scroll,Text,signal,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring} from "./ShellControls";
-import {tabs,pages,discardChanges} from "./SettingsWindow";
+import {tabs,discardChanges} from "./SettingsWindow";
 import {message,native,type SettingsScope} from "./SettingsControls";
 import {visit,leavePage} from "./mobile-home";
 import {translate,type Language} from "./language";
@@ -25,20 +25,18 @@ export function Header(p:{surface?:boolean;title:string;locale:Language;back:()=
  </View>;
 }
 export type Sheet={back:()=>void;register:(back:()=>void)=>void};
-const groups=[[0,1,3],[2,4,5],[6,7],[8]];
+const groups=[...new Set(tabs.map(tab=>tab.group))];
 export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,"select"|"active"|"pending"|"writing"|"update">}){
- const mounted=tabs.map(([id])=>signal(p.start===id));
+ const mounted=new Map(tabs.map(({key})=>[key,signal(p.start===key)]));
  const path=signal([p.start]),active=()=>path().at(-1)!,available=signal(false);
  const scope:SettingsScope={...p.options,select,active,pending:new Map(),writing:new Set(),update:available.set};
- const t=message(scope),title=(id:string)=>t(!id?"settings.settings":id==="account"?"account.title":"settings.section."+id);
+ const t=message(scope),title=(id:string)=>t(tabs.find(tab=>tab.key===id)?.title??"settings.settings");
  let prior:ViewRef,backButton:ViewRef;
  function navigate(next:string[]){
   leavePage(scope.pending,scope.writing,()=>{
    if(!next.length)return p.back();
-   const previousIndex=tabs.findIndex(([id])=>id===active());
-   if(previousIndex>=0&&[...scope.pending.values()].some(check=>check()))mounted[previousIndex].set(false);
-   const target=tabs.findIndex(([id])=>id===next.at(-1));
-   if(target>=0)mounted[target].set(true);
+   if([...scope.pending.values()].some(check=>check()))mounted.get(active())?.set(false);
+   mounted.get(next.at(-1)!)?.set(true);
    path.set(next);
    requestAnimationFrame(()=>{(active()?backButton:prior)?.focus();});
   },action=>discardChanges(()=>scope.locale()==="zh",0,()=>backButton?.focus(),action));
@@ -50,9 +48,8 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
  <Header locale={scope.locale()} title={title(active())} back={back} bind={node=>backButton=node}/>
  <View style={{flex:1,display:active()?"none":"flex"}}><Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(13),paddingVertical:17,gap:18}}>
- {groups.map((group,index)=><View accessibilityLabel={t(["settings.app","settings.dataAndSync","settings.accessAndApi","settings.product"][index])} style={{backgroundColor:theme().surface,borderRadius:14,overflow:"hidden"}}>
- {group.map((number,i)=>{
-  const [id,icon]=tabs[number];
+ {groups.map(group=><View accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:14,overflow:"hidden"}}>
+ {tabs.filter(tab=>tab.group===group).map(({key:id,icon},i)=>{
   let node:ViewRef;
   return <View role="button" accessibilityLabel={title(id)} ref={ref=>node=ref} focusable focusVisibleStyle={ring()} onPress={()=>{prior=node;select(id);}} class="flex-row items-center" style={{gap:12,paddingLeft:12}} pressedStyle={{backgroundColor:theme()["button-hover-bg"]}}>
   <View class="items-center justify-center" style={{height:30,width:30,borderRadius:9,backgroundColor:theme()["surface-soft"]}}><Icon name={icon} size={18}/></View>
@@ -63,9 +60,9 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  })}
  </View>)}
  </View></Scroll></View>
- {tabs.map(([id],index)=>{
-  const Component=pages[index];
-  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{mounted[index]()&&<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>}</View>;
+ {tabs.map(({key:id,page:Component})=>{
+  const visited=mounted.get(id)!;
+  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>}</View>;
  })}
  </View>;
 }

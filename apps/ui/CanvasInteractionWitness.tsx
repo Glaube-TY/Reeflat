@@ -19,12 +19,12 @@ function Witness(){
  }
  const title={zh:"日历",en:"Calendar"};
  const current:Workbench={
-  context:"session",state:"one",activeWorkspaceId:"w",selectionState:"one",workspaces:[{id:"w",name:"Board"}],
-  panels:[{workspaceId:"w",panelId:"p",moduleKey:"calendar",viewKey:"main"}],
+  context:host.params.pair?"pair":"session",state:"one",activeWorkspaceId:"w",selectionState:"one",workspaces:[{id:"w",name:"Board"}],
+  panels:(host.params.many?Array.from({length:17},(_,index)=>String(index)):host.params.pair?["p","q"]:["p"]).map(panelId=>({workspaceId:"w",panelId,moduleKey:"calendar",viewKey:"main"})),
   preferences:{id:null,revision:1,globalThemeKey:"",workspaceSidebarVisible:false,panelHeadersVisible:true}
  };
  return <Board workspaceId="w" visible entering={false} mounted={()=>{}} locale="en" current={current}
   plugins={[{key:"calendar",name:title,installed:true,bundled:true,enabled:true,registered:true,trustedBuiltin:true,views:[{key:"main",hosts:["desktopCanvas"],title}]}]}
-  top={0} offset={0} settings={()=>{}} edit setEdit={()=>{}} attach={()=>{}} change={async()=>{}}/>;
+  top={0} settings={()=>{}} edit setEdit={()=>{}} attach={()=>{}} change={async()=>{}}/>;
 }
 mount(Witness);

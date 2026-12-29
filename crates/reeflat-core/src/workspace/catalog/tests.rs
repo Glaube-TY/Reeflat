@@ -1407,14 +1407,14 @@ fn desktop_workbench() -> Result<()> {
     let saved = call(
         &api,
         "platform.workspaces.layout.write",
-        json!({"context":host.context(),"workspaceId":workspace,"panelId":panel["panelId"],"layoutState":before["layoutState"],"layout":{"x":0,"y":0,"width":0.5,"height":1,"locked":false,"zIndex":1,"viewConfigJson":"{}"}}),
+        json!({"context":host.context(),"workspaceId":workspace,"panelId":panel["panelId"],"layoutState":before["layoutState"],"layout":{"x":0,"y":0,"width":0.5,"height":1,"locked":false,"zIndex":0,"viewConfigJson":"{}"}}),
     );
     let batch = json!({"context":host.context(),"workspaceId":workspace,"complete":true,"updates":[{"panelId":panel["panelId"],"layoutState":saved["layoutState"],"x":0.1,"y":0,"width":0.6,"height":1}]});
     let states = call(&api, "platform.workspaces.layout.batch", batch.clone());
     let after = call(&api, "platform.workspaces.layout.read", addresses);
     assert_eq!(states[string(panel, "panelId")], after["layoutState"]);
     assert_eq!(after["layout"]["width"], 0.6);
-    assert_eq!(after["layout"]["zIndex"], 1);
+    assert_eq!(after["layout"]["zIndex"], 0);
     assert!(
         api.invoke(
             &Context::default(),

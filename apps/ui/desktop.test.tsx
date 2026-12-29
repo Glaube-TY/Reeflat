@@ -1,6 +1,6 @@
 import {expect,open,test} from "nsh/test";
 import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
-import {moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
+import {arrange,overlaps,canvasPoint,moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
 import {light,dark} from "./kestrel";
 import {badgeColors} from "./notification-feed";
 import {placeLayer} from "./layers";
@@ -20,10 +20,42 @@ test("几何拖动只预览，松手一次提交，撤销重做遇到失败仍�
  await history.replay(3,false,write);await history.replay(0,true,write);
  expect(saved).toEqual([3,0,3]);
 });
+test("八向越界缩放在第一次接触邻接边时截停，禁用磁吸仍不穿透",()=>{
+ const origin={...initialLayout(0,.2,.2),x:.4,y:.4};
+ for(const direction of resizeDirections){
+  const key=direction.toLowerCase(),dx=key.includes("left")?-1:key.includes("right")?1:0,dy=key.includes("top")?-1:key.includes("bottom")?1:0;
+  const blocker={...origin,x:.4+.25*dx,y:.4+.25*dy};
+  for(const aspect of [true,false])for(const snap of [true,false]){
+   const {layout}=resizeLayout(origin,direction,dx,dy,[blocker],snap,aspect);
+   expect(overlaps(layout,blocker)).toBe(false);
+   if(dx)expect(Math.abs(layout.width-.25)<1e-8).toBe(true);
+   if(dy)expect(Math.abs(layout.height-.25)<1e-8).toBe(true);
+  }
+ }
+});
+test("合法空位、锁定、首选位置冲突排开、真实坐标与拖移贴齐",()=>{
+ const source={...initialLayout(0,.3,.5),x:0,y:0};
+ const target={...source,x:.4};
+ const moved=moveLayout(source,.16,0,[target],false);
+ expect(Math.abs(moved.layout.x-.1)<1e-8).toBe(true);
+ expect(overlaps(moved.layout,target)).toBe(false);
+ const full={...source,width:1,height:1};
+ expect(arrange([{...full,locked:true},source],true)).toBe(undefined);
+ const copies=arrange([source,duplicateLayout(source)],true)!;
+ expect(overlaps(copies[0],copies[1])).toBe(false);
+ const old=Array.from({length:8},(_,index)=>({...full,viewConfigJson:String(index),locked:index===1}));
+ const repaired=arrange(old)!;
+ expect(repaired).toEqual(arrange(old));
+ expect(repaired.map(box=>box.viewConfigJson)).toEqual(old.map(box=>box.viewConfigJson));
+ expect(repaired.some((box,i)=>repaired.slice(i+1).some(other=>overlaps(box,other)))).toBe(false);
+ const area={pagePosition:{x:262,y:36},bounds:{size:{width:940,height:750}}};
+ expect(canvasPoint({x:732,y:411},area)).toEqual({x:.5,y:.5});
+ expect(canvasPoint({x:260,y:411},area)).toBe(undefined);
+});
 test("八向缩放边界、磁吸阈值、等比缩放、平铺与菜单权限分流",()=>{
  const panel=initialLayout(0,.5,.25);
- const copy=duplicateLayout({...panel,locked:true},4);
- expect(copy).toEqual({...panel,x:panel.x+.03,y:panel.y+.03,zIndex:5});
+ const copy=duplicateLayout({...panel,locked:true});
+ expect(copy).toEqual(panel);
  expect(placedLayout(panel,{x:1,y:-1})).toEqual({...panel,x:.5,y:0});
  for(const direction of resizeDirections){
   for(const distance of [-2,2]){
@@ -116,16 +148,16 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
    const operation=JSON.parse(String(packet)).operationId;
    calls.push(operation);
    const result=operation==="platform.workspaces.read"?{context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Example"}],preferences:{workspaceSidebarVisible:true,panelHeadersVisible:true},panels:[{workspaceId:"w",panelId:"p",viewKey:"one",moduleKey:"sample"}]}:
-    operation==="platform.ui.sidebars.read"?{widths:{}}:operation==="platform.workspaces.layout.read"?{layout:initialLayout(0,1,1)}:{items:[],unreadCount:12};
+    operation.startsWith("platform.ui.sidebars.")?{widths:{}}:operation==="platform.workspaces.layout.read"?{layout:initialLayout(0,1,1)}:{items:[],unreadCount:12};
    return JSON.stringify({ok:true,result});
   },
  }}});
  try{
   await app.waitFor("text:不可用的面板");
   await app.waitFor("text:9+");
-  expect(app.viewStyle("id:unread-badge")?.backgroundColor).toBe("#ebeef2ff");
-  expect(badgeColors(light)).toEqual({backgroundColor:"#ebeef2",color:"#2c4f72"});
-  expect(badgeColors(dark)).toEqual({backgroundColor:"#293746",color:"#adcbea"});
+  expect(app.viewStyle("id:unread-badge")?.backgroundColor).toBe("#eaf3ffff");
+  expect(badgeColors(light)).toEqual({backgroundColor:"#eaf3ff",color:"#155ba6"});
+  expect(badgeColors(dark)).toEqual({backgroundColor:"#203753",color:"#95caff"});
   expect(calls).toContain("platform.plugins.list");
   expect(app.shows("id:mode")).toBe(false);
   expect(app.shows("text:Preview")).toBe(false);
@@ -138,6 +170,19 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
    expect(settings.y+settings.height<=height&&settings.y>height-60).toBe(true);
    expect(app.shows("text:不可用的面板")).toBe(true);
   }
+  await app.setViewport(820,640);
+  await app.drag("role:adjustable[workspace-sidebar]",{x:320,y:0});
+  expect(app.layout("id:workspace-island")!.width<=820-589).toBe(true);
+  const writes=calls.filter(action=>action.endsWith(".write")).length;
+  await app.setViewport(760,640);
+  await app.waitFor("id:expand-navigation");
+  expect(app.shows("id:workspace-island")).toBe(false);
+  await app.press("id:expand-navigation");
+  await app.waitFor("id:workspace-island");
+  await app.keyboard.press("escape");
+  await app.setViewport(1280,800);
+  await app.waitFor("id:workspace-island");
+  expect(calls.filter(action=>action.endsWith(".write")).length).toBe(writes);
   expect(reads()).toBe(beforeResize);
   const layoutReads=()=>calls.filter(action=>action==="platform.workspaces.layout.read").length;
   const beforeSettings=layoutReads();
@@ -153,13 +198,10 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   await app.waitFor("id:清空工作台");
   expect(app.shows("id:调整组件层级")).toBe(false);
   await app.press("id:layout-mask");
-  await app.waitFor("id:调整组件层级");
-  await app.press("id:调整组件层级");
-  await app.waitFor("text:组件置顶");
-  expect(app.shows("text:更多")).toBe(true);
-  await app.keyboard.press("escape");
+  expect(app.shows("id:调整组件层级")).toBe(false);
   await app.rightClick("text:不可用的面板");
   await app.waitFor("text:复制组件");
+  expect(app.shows("text:组件置顶")||app.shows("text:组件置底")).toBe(false);
   expect(app.shows("text:更多")).toBe(true);
   await app.keyboard.press("escape");
   await app.press("id:清空工作台");
@@ -202,7 +244,7 @@ test("三个选目录入口直接交给宿主，无效目录留在启动页",asy
   expect(app.shows("id:加入已有空间")).toBe(false);
   await app.press("id:新建数据空间");
   await app.press("text:Recent");
-  await app.waitFor("text:该文件夹非空且不是有效的数据空间目录，请重新选择");
+  await app.waitFor("text:无法打开此文件夹，请重试或选择其他文件夹。");
   expect(actions).toEqual(["open","create","D:/Recent"]);
  }finally{app.dispose();}
 });

@@ -902,6 +902,21 @@ fn admission(path: &std::path::Path) -> reeflat_core::workspace::Result<()> {
     Ok(())
 }
 
+fn selection_failure(path: &std::path::Path, reason: Error) -> &'static str {
+    use std::io::ErrorKind;
+    match path.read_dir().and_then(|mut rows| rows.next().transpose()) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => "permission_denied",
+        Err(error) if error.kind() == ErrorKind::NotFound => "directory_unavailable",
+        Ok(Some(_))
+            if reason.0 == "unsupported_format"
+                && matches!(path.join("reeflat.json").try_exists(), Ok(false)) =>
+        {
+            "non_empty_directory"
+        }
+        _ => "incompatible_root",
+    }
+}
+
 fn prepare_space(
     path: &std::path::Path,
     index: &WorkspaceIndex,
@@ -1021,8 +1036,8 @@ fn pick_space(
                     call.resolve("".into());
                     continue;
                 };
-                if prepare_space(&path, &index).is_err() {
-                    call.reject("incompatible_root");
+                if let Err(reason) = prepare_space(&path, &index) {
+                    call.reject(selection_failure(&path, reason));
                     continue;
                 }
                 std::process::Command::new(&exe)
@@ -1703,6 +1718,21 @@ fn activate_on_startup(has_requested_notification: bool, background: bool) -> bo
 
 #[cfg(test)]
 mod navigation_tests {
+    #[test]
+    fn directory_errors_require_positive_evidence() {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let classify =
+            |root: &std::path::Path| selection_failure(root, Error("unsupported_format"));
+        assert_eq!(classify(path), "incompatible_root");
+        assert_eq!(classify(&path.join("missing")), "directory_unavailable");
+        std::fs::write(path.join("notes.txt"), b"notes").unwrap();
+        assert_eq!(classify(path), "non_empty_directory");
+        std::fs::write(path.join("reeflat.json"), b"").unwrap();
+        assert_eq!(classify(path), "incompatible_root");
+    }
+
     #[test]
     fn workbench_frame_and_icons() {
         use super::*;

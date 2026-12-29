@@ -908,7 +908,6 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
         y: 0.,
         width: 0.4,
         height: 0.6,
-        initial_z_index: 7,
     };
     let states = root.set_geometries("desktop", &w, true, std::slice::from_ref(&update))?;
     assert_eq!(
@@ -916,7 +915,13 @@ fn layout_sidebar_and_application_settings() -> Result<()> {
         Err(CONFLICT)
     );
     let mut layout = root.panel_layout("desktop", &w, &p, None)?.layout.unwrap();
-    assert_eq!(layout.z_index, 7);
+    assert_eq!(layout.z_index, 0);
+    layout.z_index = 1;
+    assert!(
+        root.panel_layout("desktop", &w, &p, Some((&states[&p], &layout)))
+            .is_err()
+    );
+    layout.z_index = 0;
     layout.locked = true;
     update.layout_state = root
         .panel_layout("desktop", &w, &p, Some((&states[&p], &layout)))?
