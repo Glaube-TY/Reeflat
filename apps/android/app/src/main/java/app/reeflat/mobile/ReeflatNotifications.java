@@ -135,7 +135,7 @@ final class ReeflatNotifications {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent activation = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder notification = new Notification.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.reeflat).setContentTitle(title).setContentText(summary)
+            .setSmallIcon(R.drawable.ic_stat_reeflat).setContentTitle(title).setContentText(summary)
             .setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(activation);
         try {
             context.getSystemService(NotificationManager.class).notify(token, 1, notification.build());
