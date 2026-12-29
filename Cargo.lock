@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-android"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "jni",
  "reeflat-contract",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-contract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-runner"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "flate2",
  "serde_json",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-server"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
  "libc",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "reeflat-sync"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
  "getrandom 0.4.4",

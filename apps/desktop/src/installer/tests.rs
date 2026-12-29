@@ -47,8 +47,10 @@ fn signed_watermarks_bind_equal_versions_generations_and_channels() {
         )
     };
     let mut same = doc.clone();
-    same["version"] = json!("0.0.1");
-    same["assets"]["windowsSetup"]["filename"] = json!("Reeflat_0.0.1_x64-setup.exe");
+    let installed = reeflat_contract::APP_VERSION;
+    same["version"] = json!(installed);
+    same["assets"]["windowsSetup"]["filename"] =
+        json!(format!("Reeflat_{installed}_x64-setup.exe"));
     assert!(admit(&same).is_err());
     sign(&mut same, &signer, "manifest");
     assert_eq!(admit(&same).unwrap().offer()["phase"], "current");
@@ -120,10 +122,11 @@ fn android_only_release_requires_strict_code_and_installation_floor() {
             &key,
         )
     };
-    doc["assets"] = json!({"android":{"filename":"Reeflat_1.2.10_arm64-v8a.apk","packageId":"app.reeflat.mobile","minSdk":26,"abi":"arm64-v8a","size":32,"versionCode":1,"sha256":sha256(&[11u8;32][..]).unwrap()}});
+    let installed = reeflat_core::update::ANDROID_VERSION_CODE;
+    doc["assets"] = json!({"android":{"filename":"Reeflat_1.2.10_arm64-v8a.apk","packageId":"app.reeflat.mobile","minSdk":26,"abi":"arm64-v8a","size":32,"versionCode":installed,"sha256":sha256(&[11u8;32][..]).unwrap()}});
     sign(&mut doc, &signer, "manifest");
     assert!(validate(&doc).is_err());
-    doc["assets"]["android"]["versionCode"] = json!(2);
+    doc["assets"]["android"]["versionCode"] = json!(installed + 1);
     sign(&mut doc, &signer, "manifest");
     let available = validate(&doc).unwrap();
     assert_eq!(available.offer()["phase"], "available");
@@ -137,7 +140,7 @@ fn android_only_release_requires_strict_code_and_installation_floor() {
         )
         .is_err()
     );
-    reeflat_core::update::record_installation(profile.path(), 3).unwrap();
+    reeflat_core::update::record_installation(profile.path(), installed + 2).unwrap();
     assert!(available.refresh(profile.path()).is_err());
     assert!(!interrupted(&std::io::ErrorKind::InvalidData.into()));
     assert!(interrupted(&std::io::ErrorKind::TimedOut.into()));
