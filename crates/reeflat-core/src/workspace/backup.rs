@@ -3,14 +3,23 @@ use std::io::{Seek, SeekFrom, Write};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 const META: &str = "backup_metadata.json";
 const INDEX: &str = "backup_members.ndjson";
-const LIMIT: u64 = 1 << 40;
+mod inventory;
+#[cfg(test)]
+mod tests;
+pub(super) use inventory::Members;
+const PAYLOAD: &str = "backup_payload.bin";
+const LINE: usize = 32768;
+const SPACE: Error = Error("insufficient_storage");
 const UPGRADE: Error = Error("upgrade_required");
 const SERVER: &str = "files/.platform/server.key";
 const INCOMING: &str = "files/.platform/attachment-staging/";
 const OBJECTS: &str = "files/.platform/attachments/";
 impl From<zip::result::ZipError> for Error {
-    fn from(_: zip::result::ZipError) -> Self {
-        BAD
+    fn from(error: zip::result::ZipError) -> Self {
+        match error {
+            zip::result::ZipError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => SPACE,
+            _ => BAD,
+        }
     }
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -45,8 +54,20 @@ fn managed(name: &str) -> bool {
         )
 }
 fn valid(name: &str) -> bool {
+    if name.starts_with("database/") && !matches!(name, FLOOR | "database/manifest.json") {
+        return name
+            .strip_prefix("database/generations/")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(generation, file)| {
+                is_id(generation)
+                    && file
+                        .strip_suffix(".sqlite")
+                        .is_some_and(|role| ROLES.contains(&role))
+            });
+    }
     name.len() <= 4096
         && managed(name)
+        && name != "database"
         && !name.eq_ignore_ascii_case(SERVER)
         && name.split('/').all(leaf)
 }
@@ -65,10 +86,7 @@ pub(super) fn release(s: &str) -> Result<semver::Version> {
     Ok(v)
 }
 pub(super) fn limits(count: usize, meta: u64, index: u64) -> Result<()> {
-    require(
-        (1..=262144).contains(&count) && (1..=65536).contains(&meta) && index <= 64 << 20,
-        BAD,
-    )
+    require(count > 0 && (1..=65536).contains(&meta) && index > 0, BAD)
 }
 pub(super) fn metadata(raw: &[u8], count: usize, index: u64) -> Result<BackupMetadata> {
     limits(count, raw.len() as u64, index)?;
@@ -90,7 +108,7 @@ pub(super) fn metadata(raw: &[u8], count: usize, index: u64) -> Result<BackupMet
     require(
         m.required_features == [SPARSE_FORMAT]
             && m.format == "reeflat-backup"
-            && m.schema == 1
+            && m.schema == 2
             && m.scope == "workspace-full"
             && m.encryption == "none"
             && m.created_at > 0
@@ -110,35 +128,26 @@ pub(super) fn metadata(raw: &[u8], count: usize, index: u64) -> Result<BackupMet
 }
 fn transfer(mut input: impl Read, mut out: impl Write, limit: u64) -> Result<(u64, String)> {
     let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut total = 0;
+    let mut total = 0u64;
     let mut buffer = [0; 32768];
     loop {
         let n = input.read(&mut buffer).map_err(|_| BAD)?;
         if n == 0 {
             break;
         }
-        total += n as u64;
+        total = total.checked_add(n as u64).ok_or(BAD)?;
         require(total <= limit, BAD)?;
         sum.update(&buffer[..n]);
         out.write_all(&buffer[..n])?;
     }
     Ok((total, attachments::hex_digest(sum)))
 }
-fn immutable_object(name: &str) -> bool {
-    name.starts_with(OBJECTS)
-        || name
-            .strip_prefix("files/.platform/transfers/")
-            .is_some_and(valid_digest)
-        || name
-            .strip_prefix("files/")
-            .and_then(|path| path.split_once('/'))
-            .and_then(|(_, path)| path.strip_prefix(".reeflat/versions/"))
-            .is_some_and(is_id)
-}
-fn walk(root: &Path, dir: &str, names: &mut Vec<String>, large: &mut Vec<String>) -> Result<()> {
+fn walk(root: &Path, dir: &str, list: &mut Members) -> Result<()> {
     let folder = root.join(dir);
     let pin = Pin::new(&folder)?;
-    for entry in entries(&folder)? {
+    for item in fs::read_dir(&folder)? {
+        let entry = item?.path();
+        require(present(&entry)?, CHANGED)?;
         let leaf_name = entry.file_name().and_then(|v| v.to_str()).ok_or(UNSAFE)?;
         if dir == "files/.platform"
             && leaf_name.strip_prefix(".reeflat-").is_some_and(is_id)
@@ -155,9 +164,9 @@ fn walk(root: &Path, dir: &str, names: &mut Vec<String>, large: &mut Vec<String>
             continue;
         }
         let name = format!("{dir}/{leaf_name}");
-        require(present(&entry)?, CHANGED)?;
         if entry.is_dir() {
-            walk(root, &name, names, large)?;
+            require(name.len() <= 4096 && leaf(leaf_name), UNSAFE)?;
+            walk(root, &name, list)?;
             continue;
         }
         if name.eq_ignore_ascii_case(SERVER) {
@@ -171,55 +180,84 @@ fn walk(root: &Path, dir: &str, names: &mut Vec<String>, large: &mut Vec<String>
         {
             continue;
         }
-        require(valid(&name), UNSAFE)?;
-        if name.starts_with(OBJECTS) || name.starts_with(INCOMING) {
-            large.push(name)
-        } else {
-            names.push(name)
-        }
+        list.observe(root, &name)?;
     }
     pin.verify()
 }
-impl Stores {
-    pub(super) fn sources(&self) -> Result<Vec<String>> {
-        let mut names = vec![];
-        let mut large = vec![];
-        if present(&self.path.join("database/manifest.json"))? {
-            names.push("database/manifest.json".into())
-        }
-        names.extend([FLOOR.into(), "reeflat.json".into()]);
-        for dir in ["files", "plugins", "themes", "icons"] {
-            if dir == "files" || present(&self.path.join(dir))? {
-                walk(&self.path, dir, &mut names, &mut large)?
-            }
-        }
-        names.extend(large);
-        Ok(names)
+fn verify_local_marker(root: &Path) -> Result<()> {
+    let marker = root.join("files/.platform/.nosync");
+    if present(&marker)? {
+        require(read(&marker, 256)? == LOCAL_STORAGE, BAD)?;
     }
-    pub(super) fn backup(&self, output: &Path, snapshot: bool) -> Result<BackupMetadata> {
-        self.check()?;
+    Ok(())
+}
+pub(super) struct Cut {
+    pub path: PathBuf,
+    pub g: Generation,
+    pub db: [Connection; 4],
+    pub members: Members,
+    pub writes: u64,
+}
+impl Cut {
+    pub(super) fn capture(inner: &Mutex<Stores>) -> Result<Self> {
+        let (path, g, writes) = {
+            let stores = inner.lock().unwrap();
+            stores.check()?;
+            (
+                stores.path.clone(),
+                stores.g.clone(),
+                stores.rotation.writes,
+            )
+        };
+        recovery::layout(&path, &g)?;
+        verify_local_marker(&path)?;
+        let members = Members::scan(&path)?;
+        let mut readers = Vec::with_capacity(ROLES.len());
+        for i in 0..ROLES.len() {
+            readers.push(database::read_role(&path, &g, i)?);
+        }
+        let stores = inner.lock().unwrap();
+        stores.check()?;
+        require(stores.g == g && stores.rotation.writes == writes, CHANGED)?;
+        for (i, db) in readers.iter().enumerate() {
+            db.execute_batch("BEGIN")?;
+            database::verify_generation(db, i, &g)?;
+        }
+        Ok(Self {
+            path,
+            g,
+            db: readers.try_into().map_err(|_| GROUP)?,
+            members,
+            writes,
+        })
+    }
+    pub(super) fn archive(&self) -> Archive<'_> {
         Archive {
             path: &self.path,
             g: &self.g,
             db: &self.db,
-            members: self.sources()?,
+            members: &self.members,
         }
-        .write(
-            output,
-            snapshot,
-            || {},
-            |_, metadata| {
-                self.check()?;
-                Ok(metadata)
-            },
-        )
     }
 }
 pub(super) struct Archive<'a> {
     pub path: &'a Path,
     pub g: &'a Generation,
     pub db: &'a [Connection; 4],
-    pub members: Vec<String>,
+    pub members: &'a Members,
+}
+fn archive_peak(files: u64, index: u64, databases: &[u64]) -> Result<u64> {
+    let mut database_bytes = 0u64;
+    let mut peak = 0;
+    for &size in databases {
+        database_bytes = database_bytes.checked_add(size).ok_or(SPACE)?;
+        peak = peak.max(database_bytes.checked_add(size).ok_or(SPACE)?);
+    }
+    let sealing = database_bytes
+        .checked_add(files)
+        .and_then(|n| n.checked_add(index.checked_mul(2)?))
+        .ok_or(SPACE)?;
+    Ok(peak.max(sealing))
 }
 impl Archive<'_> {
     pub(super) fn write<T>(
@@ -227,7 +265,7 @@ impl Archive<'_> {
         output: &Path,
         snapshot: bool,
         release: impl FnOnce(),
-        verify: impl FnOnce(&Path, BackupMetadata) -> Result<T>,
+        verify: impl FnOnce(&Path, BackupMetadata, String) -> Result<T>,
     ) -> Result<T> {
         let parent = output.parent().ok_or(UNSAFE)?;
         #[cfg(windows)]
@@ -251,7 +289,7 @@ impl Archive<'_> {
             UNSAFE,
         )?;
         if snapshot {
-            require(parent == self.path.join("database/snapshots"), UNSAFE)?
+            require(parent == self.path.join(snapshots::SNAPSHOTS), UNSAFE)?
         } else if let Ok(name) = output.strip_prefix(self.path) {
             require(
                 !managed(&name.to_string_lossy().replace('\\', "/").to_lowercase()),
@@ -262,104 +300,122 @@ impl Archive<'_> {
         let pin = Pin::new(parent)?;
         require(!present(output)?, CONFLICT)?;
         let stage = Staging::new(parent)?;
+        let staged = Pin::new(&stage.path)?;
         let archive = stage.path.join("backup.zip");
-        let mut zip = ZipWriter::new(File::create_new(&archive)?);
-        let mut index = vec![];
-        let mut names = BTreeSet::new();
-        let mut add = |name: String, path: &Path| -> Result<()> {
-            require(valid(&name) && names.insert(name.to_lowercase()), UNSAFE)?;
-            let mut file = open_file(path)?;
-            let before = file.metadata()?;
-            let method = if snapshot || immutable_object(&name) || name.starts_with(INCOMING) {
-                CompressionMethod::Stored
-            } else {
-                CompressionMethod::Deflated
-            };
-            zip.start_file(
-                &name,
-                SimpleFileOptions::default()
-                    .compression_method(method)
-                    .large_file(before.len() >= u32::MAX as u64),
+        release();
+        let mut lengths = [0; ROLES.len()];
+        for (db, bytes) in self.db.iter().zip(&mut lengths) {
+            *bytes = db.query_row(
+                "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
+                [],
+                |r| r.get(0),
             )?;
-            let (bytes, sha256) = transfer(&mut file, &mut zip, LIMIT)?;
+        }
+        check_space(
+            parent,
+            archive_peak(self.members.bytes, self.members.index_bytes, &lengths)?,
+        )?;
+        let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(
+            256 << 10,
+            File::create_new(&archive)?,
+        ));
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .large_file(true);
+        zip.start_file(PAYLOAD, options)?;
+        let index_path = stage.path.join(INDEX);
+        let mut index = std::io::BufWriter::new(File::create_new(&index_path)?);
+        let mut content = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut add = |name: &str, path: &Path, expected: Option<&str>| -> Result<()> {
+            let mut file = open_file(path)?;
+            let before = inventory::stamp(&file)?;
+            require(expected.is_none_or(|v| v == before), CHANGED)?;
+            let length = file.metadata()?.len();
+            let (bytes, sha256) = transfer(&mut file, &mut zip, length)?;
             require(
-                before.len() == bytes
-                    && before.modified()? == file.metadata()?.modified()?
-                    && file_id(path)? == paths::identity(&file)?,
+                bytes == length
+                    && before == inventory::stamp(&file)?
+                    && file_id(path)? == identity(&file)?,
                 CHANGED,
             )?;
-            index.extend(encode(&Member {
-                path: name,
+            let line = encode(&Member {
+                path: name.into(),
                 bytes,
                 sha256,
-            })?);
-            index.push(b'\n');
-            limits(names.len(), 1, index.len() as u64)
+            })?;
+            if expected.is_some() {
+                content.update(&line);
+            }
+            require(line.len() < LINE, BAD)?;
+            index.write_all(&line)?;
+            index.write_all(b"\n")?;
+            Ok(())
         };
-        for name in self.members.iter().filter(|n| !immutable_object(n)) {
-            add(name.clone(), &self.path.join(name))?
-        }
-        release();
         for (i, role) in ROLES.iter().enumerate() {
-            self.db[i].backup("main", stage.path.join(role), None)?;
+            let copy = stage.path.join(role);
+            self.db[i].backup("main", &copy, None)?;
             if self.db[i].is_readonly("main")? {
                 self.db[i].execute_batch("ROLLBACK")?;
             }
-        }
-        let state = Connection::open_with_flags(
-            stage.path.join("state"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        recovery::references(self.path, &state)?;
-        drop(state);
-        for role in ROLES {
-            let copy = stage.path.join(role);
+            {
+                let image = Connection::open_with_flags(
+                    &copy,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                recovery::verify_store(self.path, &image, i, self.g)?;
+            }
             add(
-                format!("{GENERATIONS}/{}/{role}.sqlite", self.g.generation),
+                &format!("{GENERATIONS}/{}/{role}.sqlite", self.g.generation),
                 &copy,
+                None,
             )?;
+            fs::remove_file(copy)?;
         }
-        for name in self.members.into_iter().filter(|n| immutable_object(n)) {
-            let file = self.path.join(&name);
-            add(name, &file)?
-        }
+        self.members.visit(true, |name, _, proof| {
+            add(name, &self.path.join(name), Some(proof))
+        })?;
+        index.flush()?;
+        drop(index);
+        zip.start_file(INDEX, options)?;
+        let (bytes, sha256) = transfer(open_file(&index_path)?, &mut zip, u64::MAX)?;
         let m = BackupMetadata {
             required_features: self.g.required_features.clone(),
             format: "reeflat-backup".into(),
-            schema: 1,
+            schema: 2,
             min_app_version: APP_VERSION.into(),
             scope: "workspace-full".into(),
             encryption: "none".into(),
             member_index: Member {
                 path: INDEX.into(),
-                bytes: index.len() as u64,
-                sha256: digest(&index),
+                bytes,
+                sha256,
             },
             backup_id: id()?,
             data_space_id: self.g.space_id.clone(),
             created_at: now(),
-            files_count: names.len(),
+            files_count: self.members.count.checked_add(ROLES.len()).ok_or(SPACE)?,
             snapshot,
         };
         let mut raw = encode(&m)?;
         raw.push(10);
-        limits(names.len(), raw.len() as u64, index.len() as u64)?;
-        for (name, body) in [(INDEX, index), (META, raw)] {
-            zip.start_file(
-                name,
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-            )?;
-            zip.write_all(&body)?
-        }
-        zip.finish()?.sync_all()?;
+        limits(m.files_count, raw.len() as u64, bytes)?;
+        zip.start_file(META, options)?;
+        zip.write_all(&raw)?;
+        let mut finished = zip.finish()?;
+        finished.flush()?;
+        finished.get_ref().sync_all()?;
+        drop(finished);
+        fs::remove_file(index_path)?;
         let stamp = || -> Result<_> {
             let file = open_file(&archive)?;
             let stat = file.metadata()?;
             Ok((identity(&file)?, stat.len(), stat.modified()?))
         };
         let original = stamp()?;
-        let result = verify(&archive, m)?;
+        let result = verify(&archive, m, attachments::hex_digest(content))?;
         pin.verify()?;
+        staged.verify()?;
         require(stamp()? == original, CHANGED)?;
         #[cfg(target_os = "android")]
         move_private(&archive, output)?;
@@ -388,122 +444,179 @@ pub(super) fn ensure_dir(path: &Path) -> Result<()> {
     Pin::new(path)?;
     Ok(())
 }
-fn checked_entries(file: &mut File) -> Result<usize> {
-    let len = file.metadata()?.len();
-    let tail = len.min(65557);
-    file.seek(SeekFrom::End(-(tail as i64)))?;
-    let mut bytes = vec![0; tail as usize];
-    file.read_exact(&mut bytes)?;
-    let pos = bytes
-        .windows(4)
-        .rposition(|b| b == b"PK\x05\x06")
-        .ok_or(BAD)?;
-    let end = &bytes[pos..];
-    require(
-        end.len() >= 22
-            && end.len() == 22 + usize::from(u16::from_le_bytes(end[20..22].try_into().unwrap())),
-        BAD,
-    )?;
-    let mut count = u16::from_le_bytes(end[10..12].try_into().unwrap()) as u64;
-    if pos >= 20 && &bytes[pos - 20..pos - 16] == b"PK\x06\x07" {
-        let offset = u64::from_le_bytes(bytes[pos - 12..pos - 4].try_into().unwrap());
-        file.seek(SeekFrom::Start(offset))?;
-        let mut record = [0; 40];
-        file.read_exact(&mut record).map_err(|_| BAD)?;
-        require(&record[..4] == b"PK\x06\x06", BAD)?;
-        count = u64::from_le_bytes(record[32..].try_into().unwrap())
-    }
-    require((3..=262146).contains(&count), BAD)?;
-    file.rewind()?;
-    Ok(count as usize)
+fn check_space(parent: &Path, bytes: u64) -> Result<()> {
+    let required = bytes.checked_add(64 << 20).ok_or(SPACE)?;
+    require(snapshots::available(parent)?.1 >= required, SPACE)
 }
-pub(super) fn members(
-    raw: &[u8],
-    m: &BackupMetadata,
-    sizes: &BTreeMap<String, u64>,
-) -> Result<Vec<Member>> {
+fn directory(file: &mut File) -> Result<u64> {
+    let length = file.metadata()?.len();
+    require(length >= 98, BAD)?;
+    file.seek(SeekFrom::End(-98))?;
+    let mut tail = [0u8; 98];
+    file.read_exact(&mut tail)?;
+    file.rewind()?;
+    directory_start(&tail, length)
+}
+fn directory_start(tail: &[u8; 98], length: u64) -> Result<u64> {
+    require(length >= 98, BAD)?;
+    let end = &tail[76..];
     require(
-        m.member_index.bytes == raw.len() as u64 && m.member_index.sha256 == digest(raw),
+        end[..12] == *b"PK\x05\x06\0\0\0\0\x03\0\x03\0" && end[20..] == [0, 0],
         BAD,
     )?;
-    let mut found = BTreeSet::new();
-    let mut result = vec![];
-    for line in raw.split_inclusive(|b| *b == b'\n') {
-        require(line.len() <= 32768 && result.len() < m.files_count, BAD)?;
-        let member: Member = wire::decode(line).map_err(|_| BAD)?;
+    let size = u32::from_le_bytes(end[12..16].try_into().unwrap()) as u64;
+    let offset = u32::from_le_bytes(end[16..20].try_into().unwrap()) as u64;
+
+    let start = if tail[56..60] == *b"PK\x06\x07" {
+        let word = |n| u64::from_le_bytes(tail[n..n + 8].try_into().unwrap());
         require(
-            valid(&member.path)
-                && valid_digest(&member.sha256)
-                && sizes.get(&member.path) == Some(&member.bytes)
-                && found.insert(member.path.clone()),
+            tail[..4] == *b"PK\x06\x06"
+                && word(4) == 44
+                && word(16) == 0
+                && word(24) == 3
+                && word(32) == 3
+                && size == u32::MAX as u64
+                && (138..=4096).contains(&word(40))
+                && word(64) == length - 98
+                && tail[60..64] == [0; 4]
+                && tail[72..76] == [1, 0, 0, 0]
+                && word(48).checked_add(word(40)) == Some(length - 98)
+                && word(48).min(u32::MAX as u64) == offset,
             BAD,
         )?;
-        result.push(member)
+        word(48)
+    } else {
+        require(
+            (138..=4096).contains(&size) && offset + size == length - 22,
+            BAD,
+        )?;
+        offset
+    };
+    Ok(start)
+}
+fn container(mut file: File) -> Result<ZipArchive<File>> {
+    let start = directory(&mut file)?;
+    let mut zip = ZipArchive::new(file)?;
+    require(
+        zip.len() == 3
+            && zip.offset() == 0
+            && zip.central_directory_start() == start
+            && !zip.has_overlapping_files()?,
+        BAD,
+    )?;
+    let mut offset = 0;
+    for (i, name) in [PAYLOAD, INDEX, META].into_iter().enumerate() {
+        let f = zip.by_index(i)?;
+        let body = f.data_start().ok_or(BAD)?;
+        require(
+            f.header_start() == offset
+                && body > offset
+                && body - offset <= 4096
+                && f.name_raw() == name.as_bytes()
+                && f.is_file()
+                && f.unix_mode()
+                    .is_none_or(|v| matches!(v & 0o170000, 0 | 0o100000))
+                && f.compression() == CompressionMethod::Stored
+                && f.compressed_size() == f.size(),
+            BAD,
+        )?;
+        offset = body.checked_add(f.size()).ok_or(BAD)?;
     }
-    require(result.len() == m.files_count, BAD)?;
-    Ok(result)
+    require(offset == start, BAD)?;
+    Ok(zip)
+}
+pub(super) fn read_index(input: impl Read, m: &BackupMetadata, parent: &Path) -> Result<Members> {
+    use std::io::BufRead;
+    let mut members = Members::new(parent)?;
+    let mut reader = std::io::BufReader::with_capacity(128 << 10, input);
+    let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    loop {
+        line.clear();
+        let len = reader
+            .by_ref()
+            .take(LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| BAD)?;
+        if len == 0 {
+            break;
+        }
+        total = total.checked_add(len as u64).ok_or(BAD)?;
+        require(
+            len <= LINE
+                && line.last() == Some(&b'\n')
+                && total <= m.member_index.bytes
+                && members.count < m.files_count,
+            BAD,
+        )?;
+        sum.update(&line);
+        let member: Member = wire::decode(&line).map_err(|_| BAD)?;
+        require(valid_digest(&member.sha256), BAD)?;
+        members.insert(&member.path, member.bytes, &member.sha256)?;
+    }
+    require(
+        members.count == m.files_count
+            && m.member_index.bytes == total
+            && m.member_index.sha256 == attachments::hex_digest(sum),
+        BAD,
+    )?;
+    Ok(members)
 }
 pub(super) fn unpack(
-    mut source: File,
+    source: File,
     stage: &Path,
     snapshot: Option<&Snapshot>,
     secrets: &dyn SecretProtector,
 ) -> Result<BackupMetadata> {
-    let count = checked_entries(&mut source)?;
-    let mut zip = ZipArchive::new(source)?;
-    require(zip.len() == count, BAD)?;
-    let mut sizes = BTreeMap::new();
-    let mut folded = BTreeSet::new();
-    for i in 0..count {
-        let f = zip.by_index(i)?;
-        let name = f.name();
-        require(
-            f.name_raw() == name.as_bytes()
-                && f.is_file()
-                && f.unix_mode()
-                    .is_none_or(|v| matches!(v & 0o170000, 0 | 0o100000))
-                && folded.insert(name.to_lowercase())
-                && f.size() <= LIMIT
-                && (matches!(name, META | INDEX) || valid(name)),
-            BAD,
-        )?;
-        sizes.insert(name.to_string(), f.size());
-    }
-    let meta = *sizes.get(META).ok_or(BAD)?;
-    let idx = *sizes.get(INDEX).ok_or(BAD)?;
-    limits(count - 2, meta, idx)?;
+    let original = inventory::stamp(&source)?;
+    let mut zip = container(source)?;
+    let index = zip.by_index(1)?.size();
+    let length = zip.by_index(0)?.size();
     let mut raw = vec![];
-    transfer(zip.by_name(META)?, &mut raw, meta)?;
-    let m = metadata(&raw, count - 2, idx)?;
+    transfer(zip.by_index(2)?, &mut raw, 65536)?;
+    let count: usize = serde_json::from_slice::<BackupMetadata>(&raw)?.files_count;
+    let m = metadata(&raw, count, index)?;
     require(
         snapshot.is_some() == m.snapshot
             && snapshot
                 .is_none_or(|s| s.space_id == m.data_space_id && s.created_at == m.created_at),
         BAD,
     )?;
-    raw.clear();
-    transfer(zip.by_name(INDEX)?, &mut raw, idx)?;
-    let list = members(&raw, &m, &sizes)?;
-    let mut required = 64u64 << 20;
-    for entry in &list {
-        required = required.checked_add(entry.bytes).ok_or(BAD)?;
-        let name = entry.path.to_lowercase();
-        if name.starts_with(OBJECTS) || name.starts_with(INCOMING) {
-            require(name.rsplit('/').next().is_some_and(valid_digest), BAD)?
+    check_space(stage, length)?;
+    let list = read_index(zip.by_index(1)?, &m, stage)?;
+    require(list.bytes == length, BAD)?;
+    check_space(stage, length.checked_add(list.database_bytes).ok_or(SPACE)?)?;
+    let mut roles = 0;
+    let mut contents = std::io::BufReader::with_capacity(256 << 10, zip.by_index(0)?);
+    let mut held: Option<(PathBuf, Pin)> = None;
+    list.visit(false, |name, bytes, sha256| {
+        if name.starts_with("database/generations/") {
+            roles += 1;
+            require(roles <= ROLES.len(), BAD)?;
         }
-    }
-    require(
-        snapshots::available(stage)?.1 >= required,
-        Error("insufficient_storage"),
-    )?;
-    for entry in list {
-        let path = stage.join(&entry.path);
-        ensure_dir(path.parent().ok_or(BAD)?)?;
+        let path = stage.join(name);
+        let parent = path.parent().ok_or(BAD)?;
+        if !held.as_ref().is_some_and(|(folder, _)| folder == parent) {
+            ensure_dir(parent)?;
+            held = Some((parent.into(), Pin::new(parent)?));
+        }
+        let pin = &held.as_ref().ok_or(BAD)?.1;
+        pin.verify()?;
         let mut file = File::create_new(&path)?;
-        let (size, hash) = transfer(zip.by_name(&entry.path)?, &mut file, entry.bytes)?;
-        require(hash == entry.sha256 && size == entry.bytes, BAD)?;
+        let (size, hash) = transfer(contents.by_ref().take(bytes), &mut file, bytes)?;
+        require(hash == sha256 && size == bytes, BAD)?;
         file.sync_all()?;
-    }
+        require(identity(&file)? == file_id(&path)?, CHANGED)?;
+        pin.verify()
+    })?;
+    require(
+        contents.read(&mut [0]).map_err(|_| BAD)? == 0 && roles == ROLES.len(),
+        BAD,
+    )?;
+    verify_local_marker(stage)?;
+    drop((held, contents, list));
+    require(inventory::stamp(&zip.into_inner())? == original, CHANGED)?;
     for dir in REQUIRED_DIRS {
         ensure_dir(&stage.join(dir))?
     }
@@ -541,12 +654,16 @@ pub(super) fn restore(
     let pin = Pin::new(parent)?;
     let original = if present(target)? {
         let original = Pin::new(target)?;
-        require(entries(target)?.is_empty(), CONFLICT)?;
+        require(
+            fs::read_dir(target)?.next().transpose()?.is_none(),
+            CONFLICT,
+        )?;
         Some(original)
     } else {
         None
     };
     let mut stage = Staging::new(parent)?;
+    let staged = Pin::new(&stage.path)?;
     let file = open_file(source)?;
     if let Some(s) = snapshot {
         require(
@@ -562,15 +679,21 @@ pub(super) fn restore(
         write_new(&stage.path.join(SERVER), key)?
     }
     pin.verify()?;
+    staged.sync()?;
     if let Some(original) = original {
         original.verify()?;
-        require(entries(target)?.is_empty(), CONFLICT)?;
+        require(
+            fs::read_dir(target)?.next().transpose()?.is_none(),
+            CONFLICT,
+        )?;
         drop(original);
         #[cfg(windows)]
         fs::remove_dir(target)?;
     } else {
         require(!present(target)?, CONFLICT)?
     }
+    staged.verify()?;
+    drop(staged);
     fs::rename(&stage.path, target)?;
     stage.keep = true;
     pin.sync()?;
@@ -579,7 +702,18 @@ pub(super) fn restore(
 impl Root {
     pub fn create_backup(&self, output: &Path) -> Result<BackupMetadata> {
         let _reader = self.snapshot_writer.lock().unwrap();
-        self.inner.lock().unwrap().backup(output, false)
+        let cut = Cut::capture(&self.inner)?;
+        cut.archive().write(
+            output,
+            false,
+            || {},
+            |_, meta, _| {
+                let stores = self.inner.lock().unwrap();
+                require(stores.g == cut.g, CHANGED)?;
+                stores.check()?;
+                Ok(meta)
+            },
+        )
     }
     pub fn prepare_restore(&self, source: &Path, target: &Path) -> Result<BackupMetadata> {
         let stores = self.inner.lock().unwrap();
@@ -590,13 +724,9 @@ impl Root {
         } else {
             None
         };
-        restore(
-            source,
-            target,
-            stores.secrets.as_ref(),
-            None,
-            key.as_deref(),
-        )
+        let secrets = stores.secrets.clone();
+        drop(stores);
+        restore(source, target, secrets.as_ref(), None, key.as_deref())
     }
 }
 pub fn restore_backup(

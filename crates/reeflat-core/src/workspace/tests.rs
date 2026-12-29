@@ -187,18 +187,17 @@ fn envelopes_and_classification() -> Result<()> {
     raw.push(10);
     assert_eq!(raw, fixture!("backup_metadata.json"));
     let index = fixture!("backup_members.ndjson");
-    let sizes = index
-        .split_inclusive(|b| *b == 10)
-        .map(|s| {
-            let member: Member = serde_json::from_slice(s).unwrap();
-            (member.path, member.bytes)
-        })
-        .collect();
+    let list = backup::read_index(&index[..], &m, parent.path())?;
     let mut encoded = vec![];
-    for member in backup::members(index, &m, &sizes)? {
-        encoded.extend(encode(&member)?);
-        encoded.push(10)
-    }
+    list.visit(false, |path, bytes, hash| {
+        encoded.extend(encode(&Member {
+            path: path.into(),
+            bytes,
+            sha256: hash.into(),
+        })?);
+        encoded.push(10);
+        Ok(())
+    })?;
     assert_eq!(encoded, index);
     assert_eq!(
         backup::metadata(&encode(&m)?, 10, index.len() as u64),
@@ -354,6 +353,7 @@ fn isolation_and_only_missing_index_rebuild() -> Result<()> {
     )?;
     drop(db);
     let draft = recovery::hash_file(&dir.join("runtime.sqlite"))?;
+    let initial_recovery = entries(&path.join("files/.platform/recovery"))?;
     let versions = entries(&path.join("files/platform/.reeflat/versions"))?;
     let body = fs::read(&versions[0])?;
     fs::remove_file(&versions[0])?;
@@ -364,7 +364,10 @@ fn isolation_and_only_missing_index_rebuild() -> Result<()> {
     assert!(resume().is_err());
     assert_eq!(fs::read(&state)?, b"broken");
     assert_eq!(draft, recovery::hash_file(&dir.join("runtime.sqlite"))?);
-    assert!(entries(&path.join("files/.platform/recovery"))?.len() >= 2);
+    assert_eq!(
+        entries(&path.join("files/.platform/recovery"))?,
+        initial_recovery
+    );
     fs::write(&state, bytes)?;
     let db = Connection::open(&state)?;
     db.execute("CREATE TABLE unexpected(id)", [])?;
@@ -441,6 +444,9 @@ fn power_loss_wal_salts_and_commit() -> Result<()> {
     let validate = |bytes: &[u8]| recovery::validate_wal(bytes, bytes.len() as u64, &index[..96]);
     validate(&wal_bytes)?;
     assert!(validate(&wal_bytes[..wal_bytes.len() - 1]).is_err());
+    let frame_bytes = 24 + u32::from_be_bytes(wal_bytes[8..12].try_into().unwrap()) as usize;
+    let truncated = &wal_bytes[..wal_bytes.len() - frame_bytes];
+    assert_eq!(validate(truncated), Err(BAD));
     let mut bad = wal_bytes.clone();
     bad[40] ^= 1;
     assert!(validate(&bad).is_err());
@@ -451,8 +457,12 @@ fn power_loss_wal_salts_and_commit() -> Result<()> {
     validate(&extra)?;
     let resume = || Root::open(&path, Intent::Resume { expected: "" }, key.clone());
     fs::write(&base, &original)?;
-    fs::write(&wal, &bad)?;
     fs::write(&shm, &index)?;
+    fs::write(&wal, truncated)?;
+    assert!(resume().is_err());
+    assert_eq!(fs::read(&wal)?, truncated);
+    assert_eq!(fs::read(&base)?, original);
+    fs::write(&wal, &bad)?;
     assert!(resume().is_err());
     assert_eq!(fs::read(&wal)?, bad);
     fs::write(&wal, &extra)?;
@@ -769,11 +779,11 @@ fn resource_scope_filter_and_current() -> Result<()> {
 fn independent_backup_limits_and_tamper() -> Result<()> {
     for (count, meta, index, ok) in [
         (262144, 1, 1, true),
-        (262145, 1, 1, false),
+        (262145, 1, 1, true),
         (1, 65536, 1, true),
         (1, 65537, 1, false),
         (1, 1, 64 << 20, true),
-        (1, 1, (64 << 20) + 1, false),
+        (1, 1, (64 << 20) + 1, true),
     ] {
         assert_eq!(backup::limits(count, meta, index).is_ok(), ok)
     }
@@ -791,8 +801,8 @@ fn independent_backup_limits_and_tamper() -> Result<()> {
     );
     let mut raw = fixture!("backup_members.ndjson").to_vec();
     raw[10] ^= 1;
-    assert!(backup::members(&raw, &parsed, &BTreeMap::new()).is_err());
     let (parent, key, root) = create()?;
+    assert!(backup::read_index(&raw[..], &parsed, parent.path()).is_err());
     let output = parent.path().join("full.zip");
     root.create_backup(&output)?;
     let mut bytes = fs::read(&output)?;
@@ -809,7 +819,7 @@ fn independent_backup_limits_and_tamper() -> Result<()> {
         let mut entry = zip.by_index(i)?;
         let mut bytes = vec![];
         entry.read_to_end(&mut bytes)?;
-        if entry.name() == "reeflat.json" {
+        if entry.name() == "backup_payload.bin" {
             bytes[0] ^= 1
         }
         writer.start_file(entry.name(), zip::write::SimpleFileOptions::default())?;

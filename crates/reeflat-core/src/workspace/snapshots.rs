@@ -1,8 +1,8 @@
 use super::*;
 use reeflat_contract::broker::{Context, UpdateGate as Admission};
-const SNAPSHOTS: &str = "database/snapshots";
-const PIN: &str = "database/snapshots/pre-update.pin.seal";
-const SCOPE: &str = "reeflat-pre-update-pin";
+pub(super) const SNAPSHOTS: &str = "database/snapshots/stream-2";
+const PIN: &str = "database/snapshots/stream-2/pre-update.pin.seal";
+const SCOPE: &str = "reeflat-pre-update-pin:2";
 const PERIOD: Duration = Duration::from_secs(900);
 #[derive(Default)]
 pub(super) struct Rotation {
@@ -64,7 +64,7 @@ impl Stores {
         )?;
         Ok(Some(p))
     }
-    fn record(&self, key: &str, verify: bool) -> Result<Snapshot> {
+    fn record(&self, key: &str) -> Result<Snapshot> {
         require(is_id(key), DENIED)?;
         let seal = read(&self.archive(key, "seal"), 8192)?;
         let s: Snapshot = wire::decode(
@@ -82,15 +82,10 @@ impl Stores {
                 && s.created_at > 0,
             GROUP,
         )?;
-        if verify {
-            require(
-                s.sha256 == recovery::hash_file(&self.archive(key, "zip"))?.1,
-                BAD,
-            )?
-        }
+
         Ok(s)
     }
-    fn list(&mut self, verify: bool) -> Result<Vec<Snapshot>> {
+    fn list(&mut self) -> Result<Vec<Snapshot>> {
         let dir = self.path.join(SNAPSHOTS);
         let mut list = vec![];
         if present(&dir)? {
@@ -101,7 +96,7 @@ impl Stores {
                     .and_then(|v| v.strip_suffix(".seal"))
                     .filter(|s| is_id(s))
                 {
-                    match self.record(key, verify) {
+                    match self.record(key) {
                         Ok(s) => list.push(s),
                         Err(_) => {
                             if self.rotation.failure == 0 {
@@ -115,10 +110,7 @@ impl Stores {
         list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         Ok(list)
     }
-    fn trim(&mut self, newest: &str, pinned: &str) -> Result<()> {
-        let verified = self.list(true)?;
-        self.trim_verified(newest, pinned, verified)
-    }
+
     fn trim_verified(&self, newest: &str, pinned: &str, verified: Vec<Snapshot>) -> Result<()> {
         let mut count = usize::from(!newest.is_empty());
         for s in verified {
@@ -145,54 +137,53 @@ impl Stores {
         )?;
         id()
     }
-    fn capture(&self) -> Result<Snapshot> {
-        let key = self.capture_key()?;
-        let archive = self.archive(&key, "zip");
-        let m = self.backup(&archive, true)?;
-        self.seal_snapshot(verify_archive(
-            &archive,
-            key,
-            m,
-            &self.g,
-            self.secrets.as_ref(),
-        )?)
-    }
+
     fn seal_snapshot(&self, record: Snapshot) -> Result<Snapshot> {
         let key = &record.id;
         let seal = self
             .secrets
             .protect(&format!("reeflat-snapshot:{key}"), &encode(&record)?)?;
         write_new(&self.archive(key, "seal"), &seal)?;
-        require(record == self.record(key, false)?, BAD)?;
+        require(record == self.record(key)?, BAD)?;
         Ok(record)
     }
-    fn watermark(&self) -> Result<(String, u64)> {
-        let mut names = self.sources()?;
-        for role in ROLES {
-            let db = format!("{GENERATIONS}/{}/{role}.sqlite", self.g.generation);
-            let wal = format!("{db}-wal");
-            names.push(db);
-            if present(&self.path.join(&wal))? {
-                names.push(wal)
+}
+fn verified_snapshots(path: &Path, mut previous: Vec<Snapshot>) -> Vec<Snapshot> {
+    previous.retain(|s| {
+        let file = path.join(SNAPSHOTS).join(format!("{}.zip", s.id));
+        recovery::hash_file(&file).is_ok_and(|(_, hash)| hash == s.sha256)
+    });
+    previous
+}
+fn database_stamp(cut: &backup::Cut) -> Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for role in ROLES {
+        for suffix in ["", "-wal"] {
+            let path = cut
+                .g
+                .directory(&cut.path)
+                .join(format!("{role}.sqlite{suffix}"));
+            if present(&path)? {
+                let (bytes, sum) = recovery::hash_file(&path)?;
+                hash.update(&encode(&(role, suffix, bytes, sum))?);
             }
         }
-        let mut stamps = vec![];
-        let mut total = 0;
-        for name in names {
-            let path = self.path.join(&name);
-            let (size, hash) = recovery::hash_file(&path)?;
-            total += size + 4096 + 2 * name.len() as u64;
-            stamps.push((name, size, hash, path.metadata()?.modified()?))
-        }
-        Ok((
-            digest(encode(&(
-                stamps,
-                self.rotation.writes,
-                self.rotation.stamp,
-            ))?),
-            total,
-        ))
     }
+    Ok(attachments::hex_digest(hash))
+}
+fn content_stamp(cut: &backup::Cut) -> Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    cut.members.visit(true, |name, size, _| {
+        let (bytes, sha256) = recovery::hash_file(&cut.path.join(name))?;
+        require(bytes == size, CHANGED)?;
+        hash.update(&encode(&Member {
+            path: name.into(),
+            bytes,
+            sha256,
+        })?);
+        Ok(())
+    })?;
+    Ok(attachments::hex_digest(hash))
 }
 fn verify_archive(
     archive: &Path,
@@ -219,51 +210,33 @@ fn verify_archive(
     Ok(record)
 }
 fn rotate(inner: &Mutex<Stores>, after_cut: impl FnOnce()) -> Result<()> {
-    let mut stores = inner.lock().unwrap();
-    let writes = stores.rotation.writes;
-    if writes == stores.rotation.saved {
-        return Ok(());
-    }
-    stores.check()?;
-    let key = stores.capture_key()?;
-    let archive = stores.archive(&key, "zip");
-    let path = stores.path.clone();
-    let g = stores.g.clone();
-    let secrets = stores.secrets.clone();
-    let mut previous = stores.list(false)?;
-    let mut readers = Vec::with_capacity(ROLES.len());
-    for i in 0..ROLES.len() {
-        let db = database::read_role(&path, &g, i)?;
-        db.execute_batch("BEGIN")?;
-        database::verify_generation(&db, i, &g)?;
-        readers.push(db);
-    }
-    let readers: [Connection; 4] = readers.try_into().map_err(|_| GROUP)?;
-    let checkpoint = backup::Archive {
-        path: &path,
-        g: &g,
-        db: &readers,
-        members: stores.sources()?,
+    let (key, archive, secrets, previous) = {
+        let mut stores = inner.lock().unwrap();
+        if stores.rotation.writes == stores.rotation.saved {
+            return Ok(());
+        }
+        stores.check()?;
+        let key = stores.capture_key()?;
+        let archive = stores.archive(&key, "zip");
+        (key, archive, stores.secrets.clone(), stores.list()?)
     };
-    let (snapshot, mut stores) = checkpoint.write(
-        &archive,
-        true,
-        || {
-            drop(stores);
-            after_cut();
-        },
-        |staged, metadata| {
-            previous.retain(|s| {
-                let file = archive.with_file_name(format!("{}.zip", s.id));
-                recovery::hash_file(&file).is_ok_and(|(_, hash)| hash == s.sha256)
-            });
-            let snapshot = verify_archive(staged, key, metadata, &g, secrets.as_ref())?;
-            let current = inner.lock().unwrap();
-            require(current.g == g, CHANGED)?;
-            current.check()?;
-            Ok((snapshot, current))
-        },
-    )?;
+    let cut = backup::Cut::capture(inner)?;
+    let g = cut.g.clone();
+    let writes = cut.writes;
+    let (snapshot, mut stores, previous) =
+        cut.archive()
+            .write(&archive, true, after_cut, |staged, metadata, _| {
+                let snapshot = verify_archive(staged, key, metadata, &g, secrets.as_ref())?;
+                let previous = if previous.len() > 2 {
+                    verified_snapshots(&cut.path, previous)
+                } else {
+                    vec![]
+                };
+                let current = inner.lock().unwrap();
+                require(current.g == g, CHANGED)?;
+                current.check()?;
+                Ok((snapshot, current, previous))
+            })?;
     let mut pin = stores.pin_record()?;
     let snapshot = stores.seal_snapshot(snapshot)?;
     if pin.as_ref().is_some_and(|p| {
@@ -376,54 +349,107 @@ impl Root {
         let pinned = stores
             .pin_record()?
             .map_or(String::new(), |p| p.snapshot_id);
-        Ok((stores.list(false)?, stores.rotation.failure, pinned))
+        Ok((stores.list()?, stores.rotation.failure, pinned))
     }
     pub fn restore_snapshot(&self, key: &str, created: i64) -> Result<PathBuf> {
+        let _writer = self.snapshot_writer.lock().unwrap();
         let stores = self.inner.lock().unwrap();
         stores.check()?;
-        let s = stores.record(key, true).map_err(|_| CONFLICT)?;
+        let s = stores.record(key).map_err(|_| CONFLICT)?;
         require(s.created_at == created, CONFLICT)?;
         let target = stores
             .path
             .parent()
             .ok_or(UNSAFE)?
             .join(format!("reeflat-restored-{}", id()?));
-        backup::restore(
-            &stores.archive(key, "zip"),
-            &target,
-            stores.secrets.as_ref(),
-            Some(&s),
-            None,
-        )?;
+        let source = stores.archive(key, "zip");
+        let secrets = stores.secrets.clone();
+        drop(stores);
+        backup::restore(&source, &target, secrets.as_ref(), Some(&s), None)?;
         Ok(target)
     }
     pub fn ensure_pre_update(&self, target: &str) -> Result<Snapshot> {
         require(backup::release(target).is_ok(), DENIED)?;
         let _writer = self.snapshot_writer.lock().unwrap();
+        let cut = backup::Cut::capture(&self.inner)?;
+        let (old, stamp, key, archive, secrets) = {
+            let stores = self.inner.lock().unwrap();
+            require(
+                stores.g == cut.g && stores.rotation.writes == cut.writes,
+                CHANGED,
+            )?;
+            let old = stores
+                .pin_record()?
+                .filter(|p| {
+                    p.snapshot_id == stores.rotation.proven
+                        && p.saved_at == stores.rotation.stamp.to_string()
+                        && stores.rotation.writes == stores.rotation.saved
+                })
+                .and_then(|p| {
+                    stores
+                        .record(&p.snapshot_id)
+                        .ok()
+                        .filter(|s| s.created_at == p.created_at && s.sha256 == p.sha256)
+                });
+            let key = stores.capture_key()?;
+            let archive = stores.archive(&key, "zip");
+            (
+                old,
+                stores.rotation.stamp,
+                key,
+                archive,
+                stores.secrets.clone(),
+            )
+        };
+        let database = database_stamp(&cut)?;
+        let fingerprint = |content: String| -> Result<String> {
+            Ok(digest(encode(&(&database, content, stamp, cut.writes))?))
+        };
+        let previous = self.inner.lock().unwrap().list()?;
+        let previous = if previous.len() > 3 || old.is_some() {
+            verified_snapshots(&cut.path, previous)
+        } else {
+            vec![]
+        };
+        let mut reuse = None;
+        if let Some(s) = old {
+            if previous.contains(&s) {
+                let mark = fingerprint(content_stamp(&cut)?)?;
+                cut.members.verify(&cut.path)?;
+                if self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .pin_record()?
+                    .is_some_and(|p| p.journal_state == mark)
+                {
+                    reuse = Some((s, mark));
+                }
+            }
+        }
+        let (s, before) = if let Some(pair) = reuse {
+            pair
+        } else {
+            cut.archive().write(
+                &archive,
+                true,
+                || {},
+                |stage, m, content| {
+                    let snapshot = verify_archive(stage, key, m, &cut.g, secrets.as_ref())?;
+                    cut.members.verify(&cut.path)?;
+                    let live = self.inner.lock().unwrap();
+                    live.check()?;
+                    require(live.g == cut.g && live.rotation.stamp == stamp, CHANGED)?;
+                    Ok((snapshot, fingerprint(content)?))
+                },
+            )?
+        };
         let mut stores = self.inner.lock().unwrap();
         stores.check()?;
-        let (before, size) = stores.watermark()?;
-        let old = stores.pin_record()?;
-        let reuse = old
-            .filter(|p| {
-                p.snapshot_id == stores.rotation.proven
-                    && p.journal_state == before
-                    && p.saved_at == stores.rotation.stamp.to_string()
-                    && stores.rotation.writes == stores.rotation.saved
-            })
-            .and_then(|p| {
-                stores
-                    .record(&p.snapshot_id, true)
-                    .ok()
-                    .filter(|s| s.created_at == p.created_at && s.sha256 == p.sha256)
-            });
-        let s = if let Some(record) = reuse {
-            record
-        } else {
-            snapshot_budget(&stores.path, size)?;
-            stores.capture()?
-        };
-        require(before == stores.watermark()?.0, CONFLICT)?;
+        require(stores.g == cut.g && stores.rotation.stamp == stamp, CHANGED)?;
+        if s.id != stores.rotation.proven {
+            stores.seal_snapshot(s.clone())?;
+        }
         let pin = UpdatePin {
             snapshot_id: s.id.clone(),
             space_id: s.space_id.clone(),
@@ -445,7 +471,7 @@ impl Root {
         stores.rotation.proven = s.id.clone();
         stores.rotation.release.clear();
         stores.rotation.saved = stores.rotation.writes;
-        stores.trim("", &s.id)?;
+        stores.trim_verified("", &s.id, previous)?;
         Ok(s)
     }
     pub fn release_pre_update(&self, stable: bool, safe_mode: bool) -> Result<()> {
@@ -460,31 +486,32 @@ impl Root {
             return Ok(());
         };
         require(p.target_version == APP_VERSION, CONFLICT)?;
-        if stores
-            .list(true)?
+        let previous = stores.list()?;
+        let path = stores.path.clone();
+        let generation = stores.g.clone();
+        drop(stores);
+        let verified = verified_snapshots(&path, previous);
+        let mut stores = self.inner.lock().unwrap();
+        stores.check()?;
+        require(
+            stores.g == generation
+                && stores
+                    .pin_record()?
+                    .is_some_and(|v| v.snapshot_id == p.snapshot_id),
+            CHANGED,
+        )?;
+        if verified
             .iter()
             .any(|s| s.id != p.snapshot_id && s.created_at > p.pinned_at)
         {
             fs::remove_file(stores.path.join(PIN))?;
-            return stores.trim("", "");
+            return stores.trim_verified("", "", verified);
         }
         stores.rotation.release = p.snapshot_id;
         Err(CONFLICT)
     }
 }
-fn snapshot_budget(root: &Path, size: u64) -> Result<()> {
-    #[cfg(target_os = "android")]
-    let scratch = root;
-    #[cfg(not(target_os = "android"))]
-    let scratch = std::env::temp_dir();
-    let (a, b) = (available(root)?, available(&scratch)?);
-    let required = size
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(64 << 20))
-        .and_then(|n| n.checked_mul(if a.0 == b.0 { 2 } else { 1 }))
-        .ok_or(Error("insufficient_storage"))?;
-    require(a.1.min(b.1) >= required, Error("insufficient_storage"))
-}
+
 #[cfg(windows)]
 pub(super) fn available(path: &Path) -> Result<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;

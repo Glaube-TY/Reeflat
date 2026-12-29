@@ -1,6 +1,7 @@
 use super::*;
-use database::{rows, verify_known as verify};
-const MAX: u64 = 512 << 20;
+#[cfg(test)]
+use database::rows;
+use database::verify_known as verify;
 const HEADER: &[u8] = b"reeflat-workspace\0";
 pub(super) fn state_admission(
     path: &Path,
@@ -105,7 +106,7 @@ pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Res
     if size == 0 {
         return Ok(());
     }
-    require((32..=MAX).contains(&size), BAD)?;
+    require(size >= 32, BAD)?;
     let mut header = [0; 32];
     input.read_exact(&mut header)?;
     let magic = be(&header, 0);
@@ -124,6 +125,7 @@ pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Res
     require(sum == [be(&header, 24), be(&header, 28)], BAD)?;
     let valid = wal_index(index, &header, page);
     let empty = valid && native(index, 16) == 0 && native(index, 20) > 0;
+    let mut index_commit_seen = !valid || native(index, 16) == 0;
     let (mut committed, mut checked, mut damaged, mut unsealed) = (false, false, false, false);
     let mut stale: Option<[u8; 8]> = None;
     let mut frame = vec![0; stride as usize];
@@ -166,10 +168,11 @@ pub(super) fn validate_wal(mut input: impl Read, size: u64, index: &[u8]) -> Res
             checked = valid
                 && pos == native(index, 16) as u64
                 && pages == native(index, 20)
-                && sum == [native(index, 24), native(index, 28)]
+                && sum == [native(index, 24), native(index, 28)];
+            index_commit_seen |= checked;
         }
     }
-    Ok(())
+    require(index_commit_seen, BAD)
 }
 pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
     hash_input(&mut open_file(path)?)
@@ -464,18 +467,19 @@ fn runtime(db: &Connection) -> Result<()> {
         !db.prepare("SELECT 1 FROM scheduled_jobs")?.exists([])?,
         BAD,
     )?;
-    for row in rows(
+    database::visit_rows(
         db,
         "SELECT descriptor,descriptor_hash,byte_count FROM plugin_file_projections",
-    )? {
-        let body = row["descriptor"].as_str().ok_or(BAD)?;
-        require(
-            row["descriptor_hash"] == digest(body)
-                && row["byte_count"] == body.len()
-                && wire::decode_value(body.as_bytes()).is_ok(),
-            BAD,
-        )?
-    }
+        |row| {
+            let body = row["descriptor"].as_str().ok_or(BAD)?;
+            require(
+                row["descriptor_hash"] == digest(body)
+                    && row["byte_count"] == body.len()
+                    && wire::decode_value(body.as_bytes()).is_ok(),
+                BAD,
+            )
+        },
+    )?;
     let mut stmt=db.prepare("SELECT installation_id,module_key,content_hash,body FROM plugin_file_write_intents LIMIT 4097")?;
     let mut inputs = stmt.query([])?;
     let mut count = 0;
@@ -484,11 +488,11 @@ fn runtime(db: &Connection) -> Result<()> {
     while let Some(row) = inputs.next()? {
         let owner: String = row.get(0)?;
         let module: String = row.get(1)?;
-        let body: Vec<u8> = row.get(3)?;
+        let body = row.get_ref(3)?.as_blob().map_err(|_| BAD)?;
         require(
             is_id(&owner)
                 && reeflat_contract::schema::plugin_key(&module)
-                && row.get::<_, String>(2)? == digest(&body),
+                && row.get::<_, String>(2)? == digest(body),
             BAD,
         )?;
         let items = owners.entry((owner, module)).or_insert(0);
@@ -500,104 +504,205 @@ fn runtime(db: &Connection) -> Result<()> {
     records::validate_scoped_inputs(db)?;
     service::validate_intents(db)
 }
+struct InspectionFile {
+    source: PathBuf,
+    name: String,
+    key: Identity,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl InspectionFile {
+    fn check(&self, file: &File) -> Result<()> {
+        let metadata = file.metadata()?;
+        require(
+            identity(file)? == self.key
+                && file_id(&self.source)? == self.key
+                && metadata.len() == self.size
+                && metadata.modified()? == self.modified,
+            CHANGED,
+        )
+    }
+}
+
+struct Inspection {
+    bytes: u64,
+    images: Vec<InspectionFile>,
+    absent: Vec<PathBuf>,
+    missing: bool,
+}
+
+const NO_SPACE: Error = Error("insufficient_storage");
+const NO_CHECKPOINT: rusqlite::config::DbConfig =
+    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+fn wal_index_bytes(mut file: File, size: u64) -> Result<u64> {
+    const HEADER_SLOTS: u64 = 136 / 4;
+    const FRAMES_PER_BLOCK: u64 = 4096;
+    const BLOCK_BYTES: u64 = 32768;
+    require(size >= 32, BAD)?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    let page = be(&header, 8);
+    require((512..=65536).contains(&page) && page.is_power_of_two(), BAD)?;
+    let frames = (size - 32) / (u64::from(page) + 24);
+    Ok((frames + HEADER_SLOTS).div_ceil(FRAMES_PER_BLOCK) * BLOCK_BYTES)
+}
+
+impl Inspection {
+    fn capture(dir: &Path, rebuild: bool) -> Result<Self> {
+        let missing = !present(&dir.join("index.sqlite"))?;
+        require(!missing || rebuild, BAD)?;
+        let mut bytes: u64 = if missing { 4 << 20 } else { 1 << 20 };
+        let mut images = vec![];
+        let mut absent = vec![];
+        for role in ROLES {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let name = format!("{role}.sqlite{suffix}");
+                let source = dir.join(&name);
+                if !present(&source)? {
+                    require(!suffix.is_empty() || role == "index" && missing, BAD)?;
+                    absent.push(source);
+                    continue;
+                }
+                require(
+                    suffix != "-journal"
+                        && (suffix.is_empty() || rebuild && !missing)
+                        && !(missing && role == "index"),
+                    BAD,
+                )?;
+                let file = open_file(&source)?;
+                let key = identity(&file)?;
+                let metadata = file.metadata()?;
+                let size = metadata.len();
+                bytes = bytes.checked_add(size).ok_or(NO_SPACE)?;
+                if suffix == "-wal" && size != 0 {
+                    bytes = bytes
+                        .checked_add(wal_index_bytes(file, size)?)
+                        .ok_or(NO_SPACE)?;
+                }
+                images.push(InspectionFile {
+                    source,
+                    name: if suffix == "-shm" {
+                        format!("{role}.index")
+                    } else {
+                        name
+                    },
+                    key,
+                    size,
+                    modified: metadata.modified()?,
+                });
+            }
+        }
+        Ok(Self {
+            bytes,
+            images,
+            absent,
+            missing,
+        })
+    }
+}
+
+pub(super) fn inspection_bytes(dir: &Path) -> Result<u64> {
+    Ok(Inspection::capture(dir, true)?.bytes)
+}
+
 pub(super) fn inspect(path: &Path, g: &Generation, rebuild: bool) -> Result<()> {
+    let scratch = path.join("files/.platform/recovery");
+    let available = snapshots::available(&scratch)?.1;
+    inspect_with_space(path, g, rebuild, &scratch, available)
+}
+
+fn inspect_with_space(
+    path: &Path,
+    g: &Generation,
+    rebuild: bool,
+    scratch: &Path,
+    available: u64,
+) -> Result<()> {
     let dir = g.directory(path);
     let pin = Pin::new(&dir)?;
-    let mut copy = Staging::new(&path.join("files/.platform/recovery"))?;
-    let outcome = inspect_copy(path, g, &dir, &copy.path, rebuild);
-    if outcome.is_err() {
-        copy.keep = true
-    }
-    pin.verify()?;
-    outcome
-}
-fn inspect_copy(path: &Path, g: &Generation, dir: &Path, copy: &Path, rebuild: bool) -> Result<()> {
-    let missing = !present(&dir.join("index.sqlite"))?;
-    require(!missing || rebuild, BAD)?;
-    let mut left = MAX;
+    let plan = Inspection::capture(&dir, rebuild)?;
+    require(available >= plan.bytes, NO_SPACE)?;
+    let stage = Staging::new(scratch)?;
+    let copy = &stage.path;
+    let copy_pin = Pin::new(copy)?;
     let mut proofs = vec![];
-    let mut absent = vec![];
-    for role in ROLES {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let name = format!("{role}.sqlite{suffix}");
-            let source = dir.join(&name);
-            if !present(&source)? {
-                require(!suffix.is_empty() || role == "index", BAD)?;
-                absent.push(source);
-                continue;
-            }
-            require(
-                suffix != "-journal"
-                    && (!missing || suffix.is_empty())
-                    && (rebuild || suffix.is_empty()),
-                BAD,
-            )?;
-            let key = file_id(&source)?;
-            let mut input = open_file(&source)?;
-            let m = input.metadata()?;
-            left = left.checked_sub(m.len()).ok_or(BAD)?;
-            let target = copy.join(if suffix == "-shm" {
-                format!("{role}.index")
-            } else {
-                name
-            });
-            let mut dest = File::create_new(&target)?;
-            require(
-                std::io::copy(&mut (&mut input).take(m.len() + 1), &mut dest)? == m.len(),
-                CHANGED,
-            )?;
-            dest.sync_all()?;
-            proofs.push((source, key, m.modified()?, hash_file(&target)?));
-        }
+    for image in &plan.images {
+        let mut input = open_file(&image.source)?;
+        image.check(&input)?;
+        let target = copy.join(&image.name);
+        let mut dest = File::create_new(&target)?;
+        require(
+            std::io::copy(&mut (&mut input).take(image.size + 1), &mut dest)? == image.size,
+            CHANGED,
+        )?;
+        dest.sync_all()?;
+        image.check(&input)?;
+        proofs.push((image, hash_file(&target)?));
     }
     let recheck = || -> Result<()> {
-        for (source, key, modified, hash) in &proofs {
-            require(
-                file_id(source)? == *key
-                    && source.metadata()?.modified()? == *modified
-                    && hash_file(source)? == *hash,
-                CHANGED,
-            )?
+        copy_pin.verify()?;
+        pin.verify()?;
+        for (image, hash) in &proofs {
+            let mut file = open_file(&image.source)?;
+            image.check(&file)?;
+            require(hash_input(&mut file)? == *hash, CHANGED)?;
+            image.check(&file)?;
         }
-        for source in &absent {
+        for source in &plan.absent {
             require(!present(source)?, CHANGED)?
         }
-        Ok(())
+        pin.verify()
     };
     recheck()?;
-    for (i, role) in ROLES.iter().enumerate() {
+    for i in [0, 1, 3, 2] {
+        let role = ROLES[i];
         let wal = copy.join(format!("{role}.sqlite-wal"));
         if present(&wal)? {
             let mut header = vec![];
             let shm = copy.join(format!("{role}.index"));
             if present(&shm)? {
-                File::open(shm)?.take(96).read_to_end(&mut header)?;
+                open_file(&shm)?.take(96).read_to_end(&mut header)?;
             }
-            validate_wal(File::open(&wal)?, wal.metadata()?.len(), &header)?
+            let input = open_file(&wal)?;
+            let size = input.metadata()?.len();
+            validate_wal(
+                std::io::BufReader::with_capacity(256 << 10, input),
+                size,
+                &header,
+            )?;
         }
-        let build = missing && i == 2;
+        let build = plan.missing && i == 2;
         let db = database::connect(copy, i, build)?;
         if build {
-            database::index(&db, g, now())?
+            database::index(&db, g, now())?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            require(!present(&wal)? || wal.metadata()?.len() == 0, BAD)?;
+        } else {
+            require(db.set_db_config(NO_CHECKPOINT, true)?, BAD)?;
         }
-        verify(&db, i, g)?;
-        if i == 1 {
-            closure(path, &db, g)?
-        }
-        if i == 3 {
-            runtime(&db)?
-        }
+        verify_store(path, &db, i, g)?;
     }
     recheck()?;
-    if missing {
-        let target = dir.join("index.sqlite");
-        let mut out = File::create_new(&target)?;
-        std::io::copy(&mut File::open(copy.join("index.sqlite"))?, &mut out)?;
-        out.sync_all()?;
-        Pin::new(dir)?.sync()?
+    if plan.missing {
+        move_private(&copy.join("index.sqlite"), &dir.join("index.sqlite"))?;
+        pin.sync()?
     }
     Ok(())
 }
+
+pub(super) fn verify_store(path: &Path, db: &Connection, i: usize, g: &Generation) -> Result<()> {
+    verify(db, i, g)?;
+    if i == 1 {
+        closure(path, db, g)?
+    }
+    if i == 3 {
+        runtime(db)?
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct Clean {
@@ -653,6 +758,8 @@ fn scope(path: &Path, previous: bool) -> String {
 
 #[cfg(test)]
 mod capacity;
+#[cfg(test)]
+mod scale;
 
 fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Result<Clean> {
     let raw = secrets

@@ -250,13 +250,6 @@ fn copy_object(ctx: &Context, source: &Path, target: &Path) -> Result<()> {
     pin.sync()
 }
 
-fn reader(stores: &Stores, role: usize) -> Result<Connection> {
-    let snapshot = database::read_role(&stores.path, &stores.g, role)?;
-    snapshot.execute_batch("BEGIN")?;
-    database::verify_generation(&snapshot, role, &stores.g)?;
-    Ok(snapshot)
-}
-
 impl Host {
     pub(in crate::workspace::catalog) fn independent_copy(&self, ctx: &Context) -> Result<Value> {
         require(
@@ -267,20 +260,15 @@ impl Host {
             DENIED,
         )?;
         ctx.check_current().map_err(|_| DENIED)?;
-        let source = self.root.inner.lock().unwrap();
-        source.check()?;
-        let path = source.path.clone();
-        let original = source.g.clone();
-        let secrets = source.secrets.clone();
-        let core = reader(&source, 0)?;
-        let state = reader(&source, 1)?;
-        let runtime = reader(&source, 3)?;
-        let files: Vec<_> = source
-            .sources()?
-            .into_iter()
-            .filter(|file| local_file(file))
-            .collect();
-        drop(source);
+        let _writer = self.root.snapshot_writer.lock().unwrap();
+        let backup::Cut {
+            path,
+            g: original,
+            db: [core, state, _, runtime],
+            members: files,
+            ..
+        } = backup::Cut::capture(&self.root.inner)?;
+        let secrets = self.root.inner.lock().unwrap().secrets.clone();
 
         require(
             !runtime.prepare("SELECT 1 FROM sparse_import UNION ALL SELECT 1 FROM sparse_uploads WHERE received<bytes UNION ALL SELECT 1 FROM plugin_file_uploads UNION ALL SELECT 1 FROM plugin_file_projections WHERE phase<>'ready' UNION ALL SELECT 1 FROM plugin_file_write_intents UNION ALL SELECT 1 FROM plugin_data_write_intents WHERE outcome='unknown' LIMIT 1")?.exists([])?,
@@ -288,26 +276,32 @@ impl Host {
         )?;
         let parent = path.parent().ok_or(UNSAFE)?;
         let parent_pin = Pin::new(parent)?;
-        let mut required = 64_u64 << 20;
+        let full = Error("insufficient_storage");
+        let mut databases = 0_u64;
         for database in [&state, &runtime, &core] {
             let size: u64 = database.query_row(
-                "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
+                "SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size",
                 [],
                 |row| row.get(0),
             )?;
-            required = required.saturating_add(size.saturating_mul(3));
+            databases = databases.checked_add(size).ok_or(full)?;
         }
-        for name in &files {
-            let entry = path.join(name);
-            require(present(&entry)?, CHANGED)?;
-            required = required
-                .saturating_add(entry.metadata()?.len())
-                .saturating_add(4096);
-        }
-        require(
-            snapshots::available(parent)?.1 >= required,
-            Error("insufficient_storage"),
-        )?;
+        let mut objects = 0_u64;
+        files.visit(false, |name, size, _| {
+            if local_file(name) {
+                ctx.check_current().map_err(|_| DENIED)?;
+                objects = objects
+                    .checked_add(size)
+                    .and_then(|bytes| bytes.checked_add(4096))
+                    .ok_or(full)?;
+            }
+            Ok(())
+        })?;
+        let required = databases
+            .checked_add(databases.max(objects))
+            .and_then(|bytes| bytes.checked_add(4 << 20))
+            .ok_or(full)?;
+        require(snapshots::available(parent)?.1 >= required, full)?;
         let mut stage = Staging::new(parent)?;
         let staged = Pin::new(&stage.path)?;
         let replica = Root::open(&stage.path, Intent::Blank, secrets)?;
@@ -325,9 +319,17 @@ impl Host {
         }
         drop((core, state, runtime));
         drop(replica);
-        for name in &files {
-            copy_object(ctx, &path.join(name), &stage.path.join(name))?;
-        }
+        let inspection = recovery::inspection_bytes(&generation.directory(&stage.path))?;
+        require(
+            snapshots::available(parent)?.1 >= objects.checked_add(inspection).ok_or(full)?,
+            full,
+        )?;
+        files.checked_each(&path, |name| {
+            if local_file(name) {
+                copy_object(ctx, &path.join(name), &stage.path.join(name))?;
+            }
+            Ok(())
+        })?;
         recovery::layout(&stage.path, &generation)?;
         recovery::inspect(&stage.path, &generation, true)?;
         let source = self.root.inner.lock().unwrap();

@@ -8,11 +8,9 @@ const QUARANTINE: &str = "maintenance-quarantine";
 pub(super) type Reader =
     fn(&Path, &Generation, &dyn SecretProtector) -> Result<(Connection, PathBuf)>;
 
-#[derive(Default, Serialize, Deserialize)]
-struct Ledger {
-    wall: i64,
-    candidates: BTreeMap<String, (String, i64)>,
-}
+mod pages;
+mod survey;
+
 #[derive(Serialize, Deserialize)]
 struct Removal {
     relative: String,
@@ -26,7 +24,9 @@ struct Cut {
     protection: Arc<dyn SecretProtector>,
     revisions: [u64; 4],
     readers: Vec<(Connection, PathBuf, Identity, i64)>,
-    roots: BTreeSet<Vec<u8>>,
+    survey: Connection,
+    stage: Staging,
+    basis: String,
 }
 fn scope(g: &Generation, kind: &str) -> String {
     format!("retention:1:{}:{}:{kind}", g.state_id, g.generation)
@@ -76,22 +76,53 @@ pub(super) fn recover(base: &Path, g: &Generation, secrets: &dyn SecretProtector
     fs::remove_file(journal)?;
     pin.sync()
 }
+fn guard(stores: &Stores) -> Result<()> {
+    stores.check()?;
+    require(!stores.offline, DENIED)?;
+    if let Some(eligible) = stores.maintenance_guard {
+        require(
+            eligible(stores)? && stores.retention_reader.is_some(),
+            IN_USE,
+        )?;
+    }
+    let blocked = stores.db[0]
+        .prepare_cached(
+            "SELECT 1 FROM app_settings WHERE scope=? AND value_json<>'null' AND
+             (setting_key IN ('bucket-crossing','sync-mode-switch')
+              OR (? AND setting_key IN ('sync-v1-binding','bucket-binding')))",
+        )?
+        .exists(params![
+            format!("device:{}", stores.g.device_id),
+            stores.maintenance_guard.is_none()
+        ])?;
+    require(!blocked, IN_USE)
+}
 impl Cut {
     fn begin(root: &Root) -> Result<Self> {
         let stores = root.inner.lock().unwrap();
-        stores.check()?;
-        require(!stores.offline, DENIED)?;
-        let mut cut = Self {
-            base: stores.path.clone(),
-            generation: stores.g.clone(),
-            protection: stores.secrets.clone(),
-            revisions: std::array::from_fn(|i| stores.db[i].total_changes()),
-            readers: vec![],
-            roots: BTreeSet::new(),
-        };
+        guard(&stores)?;
+        let base = stores.path.clone();
+        let generation = stores.g.clone();
+        let protection = stores.secrets.clone();
+        let revisions = std::array::from_fn(|i| stores.db[i].total_changes());
         let extra = stores.retention_reader;
         drop(stores);
-        let dir = cut.generation.directory(&cut.base);
+        let dir = generation.directory(&base);
+        require(
+            !present(&dir.join(INTENT))? && !present(&dir.join(QUARANTINE))?,
+            IN_USE,
+        )?;
+        let stage = Staging::new(&dir)?;
+        let mut cut = Self {
+            base,
+            generation,
+            protection,
+            revisions,
+            readers: vec![],
+            survey: survey::open(&stage.path)?,
+            stage,
+            basis: String::new(),
+        };
         for (i, role) in ROLES.iter().enumerate() {
             let db = database::read_role(&cut.base, &cut.generation, i)?;
             database::verify_generation(&db, i, &cut.generation)?;
@@ -101,44 +132,8 @@ impl Cut {
             let (db, path) = reader(&cut.base, &cut.generation, cut.protection.as_ref())?;
             cut.watch(db, path)?;
         }
-        for (db, _, _, _) in &cut.readers {
-            require(
-                db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
-                BAD,
-            )?;
-            let mut tables = db.prepare(
-                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            )?;
-            for table in tables.query_map([], |r| r.get::<_, String>(0))? {
-                let name = table?;
-                let name = name.replace('"', "\"\"");
-                let selection = if name == "file_payloads" {
-                    "object_id"
-                } else {
-                    "*"
-                };
-                let mut stmt = db.prepare(&format!("SELECT {selection} FROM \"{name}\""))?;
-                let columns = stmt.column_count();
-                let mut rows = stmt.query([])?;
-                let mut count = 0;
-                while let Some(row) = rows.next()? {
-                    count += 1;
-                    if count % 128 == 0 {
-                        std::thread::yield_now()
-                    }
-                    for i in 0..columns {
-                        use rusqlite::types::ValueRef;
-                        if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(i)? {
-                            for key in bytes.split(|b| !b.is_ascii_hexdigit() && *b != b'-') {
-                                if matches!(key.len(), 36 | 64) && !cut.roots.contains(key) {
-                                    cut.roots.insert(key.to_vec());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        cut.basis = cut.basis()?;
+        cut.collect_roots()?;
         Ok(cut)
     }
     fn watch(&mut self, db: Connection, path: PathBuf) -> Result<()> {
@@ -148,7 +143,7 @@ impl Cut {
         Ok(())
     }
     fn validate(&self, stores: &Stores) -> Result<()> {
-        stores.check()?;
+        guard(stores)?;
         require(
             stores.g == self.generation
                 && stores.retention_reader.is_some() == (self.readers.len() > 4)
@@ -174,83 +169,33 @@ impl Cut {
             .protect(&scope(&self.generation, key), &serde_json::to_vec(record)?)?;
         replace(&path, &bytes)
     }
-    fn ledger(&self) -> Result<Ledger> {
-        let path = self.generation.directory(&self.base).join(LEDGER);
-        if !present(&path)? {
-            return Ok(Ledger::default());
-        }
-        let sealed = read(&path, 128 << 20)?;
-        Ok(serde_json::from_slice(
-            &self
-                .protection
-                .unprotect(&scope(&self.generation, LEDGER), &sealed)?,
-        )?)
-    }
-    fn locations(&mut self) -> Result<Vec<String>> {
-        let files = self.base.join("files");
-        let mut locations = vec![
-            ".platform/attachments".into(),
-            ".platform/attachment-staging".into(),
-            ".platform/transfers".into(),
-        ];
-        let transfers = files.join(".platform/transfers");
-        if present(&transfers)? {
-            let parent = Pin::new(&transfers)?;
-            for entry in fs::read_dir(&transfers)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let key = name.to_str().ok_or(UNSAFE)?;
-                require(
-                    !key.starts_with("space-join") && !entry.file_type()?.is_dir(),
-                    IN_USE,
-                )?;
-                if let Some(hash) = key.strip_suffix(".ref") {
-                    let relative =
-                        String::from_utf8(read(&entry.path(), 512)?).map_err(|_| UNSAFE)?;
-                    let target = referenced(&self.base, hash, &relative)?;
-                    require(present(&target)? || present(&transfers.join(hash))?, BAD)?;
-                    self.roots.insert(hash.as_bytes().to_vec());
-                    self.roots.insert(
-                        relative
-                            .rsplit('/')
-                            .next()
-                            .ok_or(UNSAFE)?
-                            .as_bytes()
-                            .to_vec(),
-                    );
-                } else if let Some((digest, _)) = key.split_once('.') {
-                    self.roots.insert(digest.as_bytes().to_vec());
-                }
-            }
-            parent.verify()?;
-        }
-        for entry in fs::read_dir(&files)? {
-            let owner = entry?.file_name();
-            let name = owner.to_str().ok_or(UNSAFE)?;
-            if leaf(name) && reeflat_contract::schema::plugin_key(name) {
-                locations.push(format!("{name}/.reeflat/versions"));
-            }
-        }
-        Ok(locations)
-    }
-
-    fn isolate(&self, root: &Root, record: &Removal, pin: &Pin) -> Result<bool> {
+    fn isolate(
+        &self,
+        root: &Root,
+        record: &Removal,
+        pin: &Pin,
+        prior: &pages::Prior,
+    ) -> Result<bool> {
         let source = self.base.join("files").join(&record.relative);
         let parent = self.generation.directory(&self.base);
         let journal = parent.join(INTENT);
         let quarantine = parent.join(QUARANTINE);
         let folder = Pin::new(&parent)?;
         require(!present(&journal)? && !present(&quarantine)?, IN_USE)?;
-        let file = open_file(&source)?;
+        let mut file = open_file(&source)?;
         let identity = identity(&file)?;
         if file.try_lock().is_err() {
             return Ok(false);
         }
+        let (bytes, hash) = recovery::hash_input(&mut file)?;
+        require(bytes == record.bytes && hash == record.hash, CHANGED)?;
+        prior.verify(&parent)?;
         self.save(INTENT, record)?;
         {
             let _uploads = root.sparse_writer.try_lock().map_err(|_| IN_USE)?;
             let stores = root.inner.lock().unwrap();
             self.validate(&stores)?;
+            prior.verify(&parent)?;
             folder.verify()?;
             require(
                 pin.placement_key(&source)? == record.stamp && file_id(&source)? == identity,
@@ -269,9 +214,14 @@ impl Cut {
             move_private(&source, &quarantine)?;
             pin.sync()?;
             folder.sync()?;
+            self.validate(&stores)?;
+            prior.verify(&parent)?;
+            require(
+                file_id(&quarantine)? == identity && file.metadata()?.len() == record.bytes,
+                CHANGED,
+            )?;
+            fs::remove_file(&quarantine)?;
         }
-        require(file_id(&quarantine)? == identity, CHANGED)?;
-        fs::remove_file(quarantine)?;
         drop(file);
         folder.sync()?;
         fs::remove_file(journal)?;
@@ -291,101 +241,61 @@ impl Root {
         protect: impl Fn(&str) -> Result<bool>,
     ) -> Result<Value> {
         let _lease = self.snapshot_writer.try_lock().map_err(|_| IN_USE)?;
-        let mut cut = Cut::begin(self)?;
-        {
-            let _uploads = self.sparse_writer.try_lock().map_err(|_| IN_USE)?;
-            let stores = self.inner.lock().unwrap();
-            cut.validate(&stores)?;
-            recover(&cut.base, &cut.generation, cut.protection.as_ref())?;
-        }
-        let mut ledger = cut.ledger()?;
-        let wall = clock.saturating_sub(ledger.wall).max(0);
+        let previous_seal = pages::claim(self)?;
+        let cut = Cut::begin(self)?;
+        let mut skipped = cut.candidates(protect)?;
         let mut previous = self.retention_start.lock().unwrap();
-        let elapsed = wall.min(monotonic.saturating_duration_since(*previous).as_secs() as i64);
-        let mut next = Ledger {
-            wall: clock.max(ledger.wall),
-            ..Default::default()
-        };
-        let mut removed = 0;
-        let mut skipped = 0;
+        let prior = cut.resume(&previous_seal)?;
+        let wall = clock.max(prior.wall);
+        let elapsed = wall
+            .saturating_sub(prior.wall)
+            .min(monotonic.saturating_duration_since(*previous).as_secs() as i64);
+        let mut next = pages::Writer::new(&cut.stage.path)?;
+        let mut removed = 0_u64;
         let mut removed_bytes = 0_u64;
         let mut eligible = 0_u64;
         let mut oldest = 0;
-        let mut inspected = 0;
-        let mut due = vec![];
-        for location in cut.locations()? {
-            let folder = cut.base.join("files").join(&location);
-            if !present(&folder)? {
-                continue;
-            }
-            let pin = Pin::new(&folder)?;
-            for entry in fs::read_dir(&folder)? {
-                inspected += 1;
-                if inspected % 128 == 0 {
-                    std::thread::yield_now()
-                }
-                let entry = entry?;
-                let name = entry.file_name();
-                let key = name.to_str().ok_or(UNSAFE)?;
-                let relative = format!("{location}/{key}");
-                if !valid_name(&relative) || cut.roots.contains(key.as_bytes()) {
-                    if key.ends_with(".ref") {
-                        skipped += 1;
-                    }
-                    continue;
-                }
-                let path = entry.path();
-                let stamp = pin.placement_key(&path)?;
-                let stage = location == ".platform/attachment-staging";
-                let (bytes, hash) = recovery::hash_file(&path)?;
-                require(
-                    stamp == pin.placement_key(&path)?
-                        && (stage || !valid_digest(key) || key == hash),
-                    CHANGED,
-                )?;
-                if cut.roots.contains(hash.as_bytes()) || protect(key)? || protect(&hash)? {
-                    skipped += 1;
-                    continue;
-                }
-                let age = ledger
-                    .candidates
-                    .remove(&relative)
-                    .filter(|(prior, _)| *prior == stamp)
-                    .map_or(0, |(_, age)| age.saturating_add(elapsed));
-                oldest = oldest.max(age);
-                next.candidates
-                    .insert(relative.clone(), (stamp.clone(), age));
-                if age < if stage { 7 * DAY } else { 30 * DAY } {
-                    skipped += 1;
-                    continue;
-                }
-                eligible = eligible.checked_add(bytes).ok_or(BAD)?;
+        let mut count = 0_u64;
+        cut.validate(&self.inner.lock().unwrap())?;
+        let mut scan = cut.survey.prepare(
+            "SELECT c.fingerprint,c.relative,c.stamp,c.hash,c.bytes,p.age
+             FROM candidates c LEFT JOIN prior p USING(fingerprint) ORDER BY c.fingerprint",
+        )?;
+        let mut rows = scan.query([])?;
+        while let Some(row) = rows.next()? {
+            let fingerprint = row.get::<_, [u8; 32]>(0)?;
+            let record = Removal {
+                relative: row.get(1)?,
+                stamp: row.get(2)?,
+                hash: row.get(3)?,
+                bytes: row.get(4)?,
+            };
+            let age = row
+                .get::<_, Option<i64>>(5)?
+                .map_or(0, |age| age.saturating_add(elapsed));
+            count += 1;
+            oldest = oldest.max(age);
+            let stage = record.relative.starts_with(".platform/attachment-staging/");
+            if age >= if stage { 7 * DAY } else { 30 * DAY } {
+                eligible = eligible.checked_add(record.bytes).ok_or(BAD)?;
                 if reclaim {
-                    let record = Removal {
-                        relative,
-                        stamp,
-                        hash,
-                        bytes,
-                    };
-                    due.push(record);
+                    let source = cut.base.join("files").join(&record.relative);
+                    let pin = Pin::new(source.parent().ok_or(UNSAFE)?)?;
+                    if cut.isolate(self, &record, &pin, &prior)? {
+                        removed += 1;
+                        removed_bytes += record.bytes;
+                        continue;
+                    }
+                    skipped += 1;
                 }
+            } else {
+                skipped += 1;
             }
-            pin.verify()?;
+            next.append(&fingerprint, age)?;
         }
         cut.validate(&self.inner.lock().unwrap())?;
-        let count = next.candidates.len();
-        for record in due {
-            let source = cut.base.join("files").join(&record.relative);
-            let pin = Pin::new(source.parent().ok_or(UNSAFE)?)?;
-            if cut.isolate(self, &record, &pin)? {
-                removed += 1;
-                removed_bytes += record.bytes;
-                next.candidates.remove(&record.relative);
-            } else {
-                skipped += 1
-            }
-        }
-        cut.save(LEDGER, &next)?;
+        drop(prior);
+        next.publish(&cut, wall)?;
         *previous = (*previous).max(monotonic);
         Ok(
             json!({"complete":true,"reason":"","candidates":count,"reclaimableBytes":eligible.to_string(),"removed":removed,"removedBytes":removed_bytes.to_string(),"skipped":skipped,"oldestSeconds":oldest,"finishedAt":clock.saturating_mul(1000)}),

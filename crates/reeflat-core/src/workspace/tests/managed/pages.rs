@@ -96,7 +96,7 @@ fn page_snapshot_releases_the_writer_and_checks_revocation() -> Result<()> {
 }
 
 #[test]
-fn previous_index_round_trip_with_old_proof_and_schema_one_backup() -> Result<()> {
+fn previous_index_round_trip_with_old_proof_and_streaming_backup() -> Result<()> {
     let (parent, secrets, root) = create()?;
     let path = parent.path().join("active");
     let g = root.generation();
@@ -106,7 +106,7 @@ fn previous_index_round_trip_with_old_proof_and_schema_one_backup() -> Result<()
         "data.create",
         json!({"typeKey":"items","requestId":id()?,"entityId":entity,"values":{"title":"retained"}}),
     )?;
-    let members = root.inner.lock().unwrap().sources()?;
+
     assert!(prepare_previous_index(&path, &g, secrets.as_ref()).is_err());
     drop(root);
     let archive = parent.path().join("prior.reeflat-backup");
@@ -137,9 +137,10 @@ fn previous_index_round_trip_with_old_proof_and_schema_one_backup() -> Result<()
         path: &path,
         g: &g,
         db: &db,
-        members,
+        members: &backup::Members::scan(&path)?,
     }
-    .write(&archive, false, || {}, |_, m| Ok(m))?;
+    .write(&archive, false, || {}, |_, m, _| Ok(m))?;
+
     println!("previous backup saved");
     drop(db);
     let target = parent.path().join("restored");

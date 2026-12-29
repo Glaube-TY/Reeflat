@@ -201,7 +201,7 @@ fn snapshot_size(root: &Root) -> Result<(String, u64)> {
     let id = snapshots[0].id.clone();
     let base = root.inner.lock().unwrap().path.clone();
     let size = base
-        .join("database/snapshots")
+        .join(crate::workspace::snapshots::SNAPSHOTS)
         .join(format!("{id}.zip"))
         .metadata()?
         .len();

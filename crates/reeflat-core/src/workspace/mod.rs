@@ -57,6 +57,7 @@ const UNKNOWN: Error = Error("unknown");
 const FORMAT: &str = "reeflat-workspace";
 const PURPOSE: &str = "reeflat-workspace-generation:1";
 const FLOOR: &str = "database/format-workspace-2";
+const LOCAL_STORAGE: &[u8] = b"Reeflat device-local storage; excluded from synchronization.\n";
 const GENERATIONS: &str = "database/generations";
 const ROLES: [&str; 4] = ["core", "state", "index", "runtime"];
 const RECOVERY: &str = "files/.platform/recovery/offline-snapshot";
@@ -553,7 +554,7 @@ impl Root {
         }
         for dir in ["database", "files/.platform"] {
             let marker = path.join(dir).join(".nosync");
-            let bytes = b"Reeflat device-local storage; excluded from synchronization.\n";
+            let bytes = LOCAL_STORAGE;
             if present(&marker)? {
                 require(read(&marker, 256)? == bytes, BAD)?
             } else {
