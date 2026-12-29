@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod local;
 #[test]
 fn configuration_boundaries() {
     let creds = json!({"username":"example","password":"testing"});
@@ -31,7 +32,7 @@ fn configuration_boundaries() {
 #[test]
 fn bounded_publication_and_batch_ownership() -> Result<()> {
     let previous: Head = serde_json::from_value(json!({
-        "header": {"format": 1, "kdf": 1, "slot": opaque()?, "directory": ""},
+        "header": {"format": 2, "generation":1, "kdf": 1, "slot": opaque()?, "directory": ""},
         "control":""
     }))?;
     let packet = encode(&Batch {
@@ -94,7 +95,7 @@ fn bounded_publication_and_batch_ownership() -> Result<()> {
     front.list_format = None;
     assert_eq!(front.validate_format(), Err(OLD));
     front.page.key = opaque()?;
-    front.validate_format()?;
+    assert_eq!(front.validate_format(), Err(OLD));
     front.list_format = Some("unknown".into());
     assert_eq!(front.validate_format(), Err(OLD));
     Ok(())
@@ -123,13 +124,13 @@ fn isolated_collection() -> Result<()> {
             assert_eq!(endpoint.get(&unknown, 256)?.unwrap().body, b"retained");
             println!("recovery only, no business objects removed");
         } else {
-            collect_losing_batch(&endpoint)?;
+            collect_losing_batch(&endpoint, None)?;
         }
     }
     Ok(())
 }
 
-fn collect_losing_batch(endpoint: &Endpoint) -> Result<()> {
+fn collect_losing_batch(endpoint: &Endpoint, audit: Option<&local::Audit>) -> Result<()> {
     let office = Office::new()?;
     let alice = office.session()?;
     let (folder, protector, root) = create()?;
@@ -179,9 +180,25 @@ fn collect_losing_batch(endpoint: &Endpoint) -> Result<()> {
     office.revoked.store(true, Ordering::SeqCst);
     assert_eq!(bucket.maintain(&root, &alice, true), Err(REVOKED));
     office.revoked.store(false, Ordering::SeqCst);
+    if let Some(audit) = audit {
+        let deletes = audit.deletes.load(Ordering::SeqCst);
+        audit.truncate.store(true, Ordering::SeqCst);
+        let incomplete = bucket.maintain(&root, &alice, true)?;
+        assert_eq!(incomplete["complete"], false);
+        assert_eq!(incomplete["owned"], 0);
+        assert_eq!(audit.deletes.load(Ordering::SeqCst), deletes);
+        assert_eq!(endpoint.inventory(false)?, before);
+        eprintln!(
+            "S11L3 {}",
+            json!({"truncated":true,"deleteRequests":0,"objects":before.len()})
+        );
+    }
     endpoint.faults.lost_delete.store(true, Ordering::SeqCst);
     let result = bucket.maintain(&root, &alice, true)?;
     println!("conditional deletion {result}");
+    if audit.is_some() {
+        assert_eq!(result["conditionalDelete"], true);
+    }
     if result["conditionalDelete"] == true {
         assert_eq!(result["removed"], orphaned.len());
         assert!(!endpoint.faults.lost_delete.load(Ordering::SeqCst));

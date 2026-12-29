@@ -49,7 +49,7 @@ fn cache_packet_bounds_and_eviction() -> Result<()> {
     assert!(!pool.populated());
     Ok(())
 }
-const SLOTS: usize = 8;
+pub(super) const SLOTS: usize = 8;
 const RETRY: Duration = Duration::from_secs(12);
 
 pub(in crate::workspace) struct Peer {
@@ -419,8 +419,9 @@ impl Root {
         let mut head = Head::parse(&endpoint.head()?.ok_or(STALE)?.body)?;
         let mut expected = mark.hash.clone();
         let mut revision = mark.revision;
+        let mut keys = preview.keys.duplicate()?;
         for index in 0..32 {
-            let keys = preview.keys.ancestor(&head.header)?;
+            keys.rewind(&endpoint, &head.header)?;
             let verified = head.verify(&keys, account, &live, false, index > 0)?;
             let front = verified.front;
             require(

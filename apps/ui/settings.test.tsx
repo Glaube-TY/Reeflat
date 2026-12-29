@@ -6,7 +6,7 @@ import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
 import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
 import {secureAddress,updateSize,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
-import {formatLanBytes,readConflictText} from "./SyncSettings";
+import {formatLanBytes,readConflictText,stageMergeText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 import {settingsTab,tabs} from "./SettingsWindow";
 import {installationOptions} from "./ExtensionSettings";
@@ -30,10 +30,38 @@ test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错
  });
  expect(result).toBe(prefix+"中");
  expect(offsets).toEqual([0,65536]);
+ const bom=await readConflictText("file",async offset=>({fileId:"file",offset,size:6,nextOffset:offset?null:3,contentBase64:"77u/"}));
+ expect(bom).toBe("\ufeff\ufeff");
  for(const [offset,size] of [[0,65537],[1,8193]]){
   const error=await readConflictText("file",async()=>({fileId:"file",offset,size,nextOffset:null,contentBase64:btoa("x".repeat(size))})).catch(reason=>reason.message);
   expect(error).toBe("invalid_version_chunk");
  }
+});
+
+test("分块读取长版本，合并凭据支持空正文、跨段表情与完整分支指纹",async()=>{
+ const part=btoa("a".repeat(65536));
+ const long=await readConflictText("file",async offset=>({fileId:"file",size:65*65536,offset,nextOffset:offset===64*65536?null:offset+65536,contentBase64:part}));
+ expect(long.length).toBe(65*65536);
+ for(const text of ["","a".repeat(4095)+"🌊中文"]){
+  let offset=0,joined="",count=0;
+  const proof=await stageMergeText(text,"request","heads",async frame=>{
+   const input=frame as {chunk:string;upload?:string;offset:string;finish:boolean};
+   expect(input.upload).toBe(count?String(count):undefined);
+   expect(input.offset).toBe(String(offset));
+   expect(input.chunk.length<=16384).toBe(true);
+   const raw=atob(input.chunk);
+   joined+=new TextDecoder("utf-8",{fatal:true}).decode(Uint8Array.from(raw,c=>c.charCodeAt(0)));
+   offset+=raw.length;
+   count++;
+   const candidate={format:"managed-merge-candidate-v1",ticket:"receipt",bytes:String(offset),sha256:"content",heads:"heads",baseFingerprint:"base"};
+   return {requestId:"request",status:"staged",selection:{offset:String(offset),...(input.finish?{candidate}:{upload:String(count)})}};
+  });
+  expect(joined).toBe(text);
+  expect(proof.bytes).toBe(String(new TextEncoder().encode(text).length));
+  expect(count).toBe(text?2:1);
+ }
+ const invalid=await stageMergeText("","request","heads",async()=>({status:"staged",requestId:"request",selection:{offset:"0",candidate:{format:"managed-merge-candidate-v1",ticket:"ticket",bytes:"0",sha256:"hash",heads:"stale",baseFingerprint:"base"}}})).catch(reason=>reason.message);
+ expect(invalid).toBe("invalid_version_chunk");
 });
 
 test("本地时间按界面语言确定格式",()=>{
@@ -82,6 +110,7 @@ test("共享主题写回与本机偏好隔离",async()=>{
 
 async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh",updater?:{snapshot:()=>object;install?:()=>object}){
  const writes:unknown[]=[],device:unknown[]=[];
+ let versionReads=0;
  const sample={entityId:"sample",title:"海岸",amount:12,revision:1,deletedAt:0};
  let conflict=true;
  const seatTime="2026-12-12T09:32:16Z";
@@ -166,7 +195,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.sync.status.read":progress,
     "platform.sync.bucket.read":{mode,local,kind:bucket?"webdav":"",active:!fresh&&(!recovery||resumed),revoked:recovery&&!resumed,paused:recovery&&!resumed,canHost:true,source:role!=="client"&&local==="hub",empty:fresh,unlock:initial==="sync-unlock"&&!resumed,offline:initial==="sync-offline",moved,legacyRelay:legacy,lan:traffic?lan:undefined,weak:initial==="sync-limited",pending:initial==="sync-waiting",generation:2,revision:4,term:5,memberGen:3,dirty:0,conflicts:progress.conflicts},
     "platform.sync.hosting.read":{role:recovery?role:local==="hub"?"hub":"",configured:!fresh,revoked:recovery&&!resumed,active:!fresh&&(!recovery||resumed),remoteAddress:"",progress},
-    "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",local:true},{transactionId:"remote",local:false}]}]},
+    "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",versionId:"original",size:72<<20,local:true},{transactionId:"remote",size:96<<20,local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
     "platform.account.status":{signedIn:sync||switching||initial==="seats-active",supported:sync||switching||initial==="guest"||initial.startsWith("seats-"),entitlements:sync?["selfHostedMultiDevice"]:[]},
@@ -242,6 +271,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
    if(["platform.account.login.replace","platform.account.installation.release","platform.account.workspace-device.revoke"].includes(operationId))writes.push({operationId,...input});
    if(operationId==="platform.agent.models.save")writes.push(input);
    if(operationId==="platform.workspaces.preferences"){writes.push(input);Object.assign(preferences,input.preferences);}
+   if(operationId==="platform.sync.conflicts.version")versionReads++;
    if(operationId==="platform.sync.maintenance.change"||operationId==="platform.sync.conflicts.resolve")writes.push(input);
    if(initial&&operationId==="platform.sync.maintenance.change"){
     if(input.action==="export")return JSON.stringify({ok:true,result:{id:"archive",path:"archive.zip",size:8193}});
@@ -261,7 +291,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  }}});
  if(width>600){const settings=language==="zh"?"id:设置":"id:Settings";await app.waitFor(settings);await app.press(settings);}
  await app.waitFor("id:settings-tab-general");
- return {app,writes,device};
+ return {app,writes,device,versionReads:()=>versionReads};
 }
 test("Tab 不切分区，子确认独占辅助树且 Escape 只关闭最上层",async()=>{
  const {app,writes}=await settingsApp(1280,"maintenance");
@@ -845,15 +875,16 @@ test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>
   expect(writes.length).toBe(1);
  }finally{app.dispose();}
 });
-test("整文采用按版本提交，不覆盖为合并文本",async()=>{
+test("直接选版只提交凭据，长文本零正文读取",async()=>{
  for(const [choice,transactionId] of [["保留当前版本","local"],["采用来向版本","remote"]]){
-  const {app,writes}=await settingsApp();
+  const {app,writes,versionReads}=await settingsApp();
   try{
    await app.press("id:settings-tab-sync");
    await app.waitFor("id:查看版本");await app.press("id:查看版本");
    await app.waitFor("id:"+choice);await app.press("id:"+choice);
    await app.waitUntil(()=>writes.length===1);
    expect(writes).toEqual([{context:"ctx",requestId:"request",fileId:"file",conflictFingerprint:"fingerprint",transactionId}]);
+   expect(versionReads()).toBe(0);
   }finally{app.dispose();}
  }
 });

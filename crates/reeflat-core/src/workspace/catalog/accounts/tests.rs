@@ -537,7 +537,7 @@ fn moved_client_keeps_unpublished_note_only_on_this_device_after_reopen() -> Res
     let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":id()?,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
     service.ok("hub/presence", json!({"published":true}));
     service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
-    let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{}});
+    let welcome = json!({"protocol":2,"requiredFeatures":sync::required_features(),"spaceId":host.space,"epoch":epoch,"summary":{}});
     let replacement = std::thread::spawn(move || -> Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
         let (mut socket, _) = listener.accept()?;
@@ -2044,13 +2044,14 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
         service.ok("entitlements", proof_reply(&host, KEY));
         service.ok("hub/selection", json!({"active":active,"selection":active}));
         let binding = host.setting("sync-v1-binding")?.unwrap();
-        let maintenance = host
+        let mut maintenance = host
             .root
             .inner
             .lock()
             .unwrap()
             .maintenance_review(&binding, false)?;
-        let welcome = json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"spaceId":host.space,"epoch":epoch,"summary":{},"lease":"verified","maintenance":maintenance});
+        maintenance["directory"] = host.root.fixture_directory(epoch)?;
+        let welcome = json!({"protocol":2,"requiredFeatures":sync::required_features(),"spaceId":host.space,"epoch":epoch,"summary":{},"lease":"verified","maintenance":maintenance});
         restored_writer(&service, &host, 9, 7);
         live_hub(&service, &active, 9);
         let owner = access.account_id.clone();

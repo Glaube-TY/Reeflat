@@ -25,6 +25,7 @@ mod runs;
 enum Upload {
     Attachment(reeflat_core::workspace::AttachmentWriter),
     Document(String),
+    Difference,
 }
 
 struct DocumentBody {
@@ -318,15 +319,33 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             {
                 return reject(403);
             }
-            let Ok(mut reader) = host.take_attachment(&access.ticket) else {
-                return reject(410);
-            };
-            let size = reader.size;
+            let (size, copy): (u64, Box<dyn FnOnce(&mut Chunks) -> bool + Send>) =
+                if access.difference {
+                    let Ok(mut source) = host.difference_source(&access.ticket) else {
+                        return reject(410);
+                    };
+                    let Ok(info) = source.metadata() else {
+                        return reject(410);
+                    };
+                    let size = info.len();
+                    (
+                        size,
+                        Box::new(move |out| io::copy(&mut source, out).ok() == Some(size)),
+                    )
+                } else {
+                    let Ok(mut reader) = host.take_attachment(&access.ticket) else {
+                        return reject(410);
+                    };
+                    (
+                        reader.size,
+                        Box::new(move |out| reader.copy_verified(out).is_ok()),
+                    )
+                };
             let (tx, rx) = mpsc::channel(4);
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 let mut output = Chunks(tx);
-                if reader.copy_verified(&mut output).is_err() {
+                if !copy(&mut output) {
                     let _ = output
                         .0
                         .blocking_send(Err(io::ErrorKind::InvalidData.into()));
@@ -412,6 +431,12 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             }) else {
                 return reject(400);
             };
+            let difference = input["kind"] == "difference";
+            if difference
+                && (name != format!("{ticket}.zip") || host.difference_source(ticket).is_err())
+            {
+                return reject(403);
+            }
             let filename = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
             let Ok(key) = reeflat_contract::ordered_id() else {
                 return reject(500);
@@ -429,6 +454,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                     owner: bearer.to_owned(),
                     client: client.to_owned(),
                     filename,
+                    difference,
                 },
             );
             return Json(json!({"ticket":key})).into_response();
@@ -449,13 +475,18 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             return Json(writer.shortage().unwrap_or_else(|| json!({}))).into_response();
         }
         let document = path == "/api/documents/import";
-        if !document && path != "/api/attachments/upload" || media != "application/octet-stream" {
+        let difference = path == "/api/attachments/difference";
+        if !document && !difference && path != "/api/attachments/upload"
+            || media != "application/octet-stream"
+        {
             return reject(415);
         }
         let Some(size) = reeflat_core::workspace::attachment_length(field("content-length")) else {
             return reject(411);
         };
-        let upload = if document {
+        let upload = if difference {
+            Upload::Difference
+        } else if document {
             let Ok(name) =
                 percent_encoding::percent_decode_str(field("x-reeflat-document")).decode_utf8()
             else {
@@ -478,13 +509,18 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             let _slot = slot;
             let mut writer = match upload {
                 Upload::Attachment(writer) => writer,
-                Upload::Document(name) => {
+                transfer => {
                     let mut body = DocumentBody {
                         chunks: rx,
                         current: io::Cursor::new(Vec::new()),
                         complete: false,
                     };
-                    return match host.stage_note(&name, Some(size), &mut body) {
+                    let staged = match transfer {
+                        Upload::Document(name) => host.stage_note(&name, Some(size), &mut body),
+                        Upload::Difference => host.receive_difference(&mut body, size, |_, _| true),
+                        Upload::Attachment(_) => unreachable!(),
+                    };
+                    return match staged {
                         Ok(receipt) if body.complete => Json(receipt).into_response(),
                         Ok(_) => reject(400),
                         Err(error) => (
@@ -902,6 +938,7 @@ struct Download {
     created: Instant,
     ticket: String,
     filename: String,
+    difference: bool,
 }
 struct Chunks(mpsc::Sender<io::Result<Bytes>>);
 impl Write for Chunks {

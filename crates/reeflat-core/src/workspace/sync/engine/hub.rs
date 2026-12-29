@@ -12,6 +12,8 @@ pub(super) struct Member {
     pub(super) public_key: String,
     pub(super) revoked: bool,
     #[serde(default)]
+    pub(super) retired: bool,
+    #[serde(default)]
     platform: String,
 }
 #[derive(Clone, Copy)]
@@ -142,33 +144,23 @@ impl SyncHub {
         let s = self.root.inner.lock().unwrap();
         s.check()?;
         s.check_peer(&self.epoch, device)?;
-        self.admit(&s.db[0], device, key, true, "")
+        self.admit(&s.db[0], device, key, "")
     }
-    fn admit(
-        &self,
-        db: &Connection,
-        device: &str,
-        key: &str,
-        explicit: bool,
-        platform: &str,
-    ) -> Result<String> {
+    fn admit(&self, db: &Connection, device: &str, key: &str, platform: &str) -> Result<String> {
         require(is_id(device) && public(key)?.len() == 32, AUTH)?;
         if let Some(m) = member(db, &self.epoch, device)? {
+            require(!m.revoked, REVOKED)?;
             require(m.public_key == key, AUTH)?;
-            if !m.revoked {
-                if !platform.is_empty() && m.platform != platform {
-                    db.execute("UPDATE app_settings SET value_json=json_set(value_json,'$.platform',?) WHERE scope=? AND setting_key=?",params![platform,format!("sync-v1-members:{}",self.epoch),device])?;
-                }
-                return Ok(m.generation);
+            if !platform.is_empty() && m.platform != platform {
+                db.execute("UPDATE app_settings SET value_json=json_set(value_json,'$.platform',?) WHERE scope=? AND setting_key=?",params![platform,format!("sync-v1-members:{}",self.epoch),device])?;
             }
-            require(explicit, REVOKED)?
+            return Ok(m.generation);
         }
-        let n:i64=db.query_row("SELECT count(*) FROM app_settings WHERE scope=? AND json_extract(value_json,'$.revoked')=0",[format!("sync-v1-members:{}",self.epoch)],|r|r.get(0))?;
-        require(n < 128, DENY)?;
         let m = Member {
             generation: id()?,
             public_key: key.into(),
             revoked: false,
+            retired: false,
             platform: platform.into(),
         };
         write_member(db, &self.epoch, device, &m)?;
@@ -304,7 +296,7 @@ impl SyncHub {
                 AUTH,
             )?;
             return Ok(
-                json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":g.space_id,"epoch":self.epoch}),
+                json!({"requiredFeatures":required_features(),"protocol":2,"spaceId":g.space_id,"epoch":self.epoch}),
             );
         }
         let after: Sequence = serde_json::from_value(r["afterSeq"].clone())?;
@@ -332,7 +324,7 @@ impl SyncHub {
         )?;
         let core = s.db[0].unchecked_transaction()?;
         let admitting = member(&core, &self.epoch, device)?.is_none();
-        let generation = self.admit(&core, device, key, false, text(r, "platform"))?;
+        let generation = self.admit(&core, device, key, text(r, "platform"))?;
         let mut maintenance = s.handshake_seal(
             &self.epoch,
             device,
@@ -341,19 +333,13 @@ impl SyncHub {
             &r["position"],
             admitting,
         )?;
-        maintenance["peers"] = json!(database::rows(
-            &core,
-            &format!(
-                "SELECT setting_key AS device,value_json AS membership FROM app_settings WHERE scope='sync-v1-members:{}' ORDER BY setting_key",
-                self.epoch
-            )
-        )?);
+        maintenance["directory"] = members::first(&core, &self.epoch)?;
         current()?;
         core.commit()?;
         let (latest, floor, _) = cursor(&s.db[1], space, &self.epoch)?;
         let lease=self.token("lease",&json!({"readOnly":false,"accountId":self.account,"spaceId":space,"epoch":self.epoch,"deviceId":device,"generation":generation,"domains":eligible,"writerKey":key,"hubBinding":r["hubBinding"],"expires":expires}))?;
         Ok(
-            json!({"inlineFile":1,"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":2,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"hubDevice":s.g.device_id,"hubSigningKey":STANDARD.encode(self.signing.verifying_key().as_bytes()),"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
+            json!({"inlineFile":1,"requiredFeatures":required_features(),"epoch":self.epoch,"latestSeq":Sequence(latest),"floorSeq":Sequence(floor),"protocol":2,"spaceId":space,"serverTimeMs":Sequence(ms),"domains":supported,"lease":lease,"hubDevice":s.g.device_id,"hubSigningKey":STANDARD.encode(self.signing.verifying_key().as_bytes()),"leaseExpiresAtMs":Sequence(expires),"baselineRequired":after.0<floor,"maintenance":maintenance}),
         )
     }
     pub(crate) fn local_publication(&self, ms: i64) -> Result<(String, String)> {
@@ -545,6 +531,7 @@ impl SyncHub {
                 for blob in u.changes.iter().flat_map(|c| &c.blobs) {
                     verify_object(&base, blob)?
                 }
+                managed::references::preflight(&base, u)?;
             }
             let mut changed = BTreeSet::new();
             for change in b.units.iter().flat_map(|u| &u.changes) {
@@ -1187,6 +1174,15 @@ impl SyncHub {
         let grant = self.grant(token, ms)?;
         match (method, endpoint) {
             ("GET", "capabilities") => answer(200, capabilities()),
+            ("POST", "members") => {
+                require(body.len() <= 1024, LIMIT)?;
+                let cursor = parse(body)?;
+                let stores = self.root.inner.lock().unwrap();
+                self.granted_member(&stores, &grant, ms)?;
+                let page = members::next(&stores.db[0], &self.epoch, &cursor)?;
+                (confirm.current)()?;
+                answer(200, page)
+            }
             ("POST", "receipt") => answer(200, self.receipt(token, &parse(body)?, ms)?),
             ("POST", "push") => answer(
                 200,
@@ -1227,31 +1223,73 @@ impl SyncHub {
                     }
                     let seq: Sequence = serde_json::from_value(baseline["sequence"].clone())?;
                     let s = self.root.inner.lock().unwrap();
-                    let mut stmt=s.db[1].prepare("SELECT domain||':'||type||'/'||entity_id,body FROM hub_sync_checkpoint WHERE checkpoint_seq=? AND domain||':'||type||'/'||entity_id>? ORDER BY 1 LIMIT ?")?;
+                    let (domain, kind, entity, offset): (String, String, String, u64) =
+                        if baseline["after"] == "" {
+                            Default::default()
+                        } else {
+                            serde_json::from_value(baseline["after"].clone())?
+                        };
+                    let db = &s.db[1];
+                    let mut stmt=db.prepare("SELECT domain,type,entity_id,rowid,length(body) FROM hub_sync_checkpoint WHERE checkpoint_seq=? AND (domain,type,entity_id)>=(?,?,?) ORDER BY domain,type,entity_id LIMIT ?")?;
+                    let mut results =
+                        stmt.query(params![seq.0, domain, kind, entity, limit + 1])?;
                     let mut rows = vec![];
-                    let mut last = String::new();
-                    let mut page = Value::Null;
                     let mut size = 1024;
-                    for entry in stmt
-                        .query_map(params![seq.0, text(&baseline, "after"), limit + 1], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                        })?
-                    {
-                        let (key, raw) = entry?;
-                        size += raw.len() + 1;
-                        if rows.len() == limit || size > MAX_PULL {
-                            require(!rows.is_empty(), LIMIT)?;
-                            baseline["after"] = json!(last);
-                            page = json!(self.token("page", &baseline)?);
+                    let mut next = Value::Null;
+                    let mut window = Value::Null;
+                    while let Some(row) = results.next()? {
+                        let key = (
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        );
+                        let length = row.get::<_, u64>(4)?;
+                        let position = if rows.is_empty() && window.is_null() {
+                            offset
+                        } else {
+                            0
+                        };
+                        let cursor = |at: u64| json!([key.0, key.1, key.2, at]);
+                        require(position < length, INTEGRITY)?;
+                        if !window.is_null()
+                            || rows.len() == limit
+                            || !rows.is_empty() && size + length > WINDOW_BYTES as u64
+                        {
+                            next = cursor(0);
                             break;
                         }
-                        last = key;
-                        rows.push(parse(&raw)?)
+                        let mut block =
+                            vec![0; (length - position).min(WINDOW_BYTES as u64) as usize];
+                        db.blob_open(
+                            rusqlite::MAIN_DB,
+                            "hub_sync_checkpoint",
+                            "body",
+                            row.get(3)?,
+                            true,
+                        )?
+                        .read_at_exact(&mut block, position as usize)?;
+                        if length > WINDOW_BYTES as u64 {
+                            let through = position + block.len() as u64;
+                            window = json!({"format":"checkpoint-window-v1","key":key,"offset":position,"bytes":length,"sha256":digest(&block),"body":STANDARD.encode(block)});
+                            if through < length {
+                                next = cursor(through);
+                                break;
+                            }
+                        } else {
+                            require(position == 0, INTEGRITY)?;
+                            size += length + 1;
+                            rows.push(serde_json::from_slice::<Value>(&block)?);
+                        }
                     }
-                    return answer(
-                        200,
-                        json!({"epoch":self.epoch,"checkpointSeq":seq,"entities":rows,"nextPageToken":page}),
-                    );
+                    let mut reply = json!({"epoch":self.epoch,"checkpointSeq":seq,"entities":rows,"nextPageToken":null});
+                    if !next.is_null() {
+                        baseline["after"] = next;
+                        reply["nextPageToken"] = json!(self.token("page", &baseline)?);
+                    }
+                    if !window.is_null() {
+                        reply["entityWindow"] = window
+                    }
+                    return answer(200, reply);
                 }
                 let after: Sequence = serde_json::from_value(json!(query.get("afterSeq")))?;
                 let page = self.pull(token, after, limit, ms)?;
@@ -1375,6 +1413,7 @@ impl SyncHub {
                 for block in blocks {
                     require(block.len() >= 64, INVALID)?;
                     let (hash, bytes) = block.split_at(64);
+                    require(bytes.len() <= 65536, LIMIT)?;
                     let hash = std::str::from_utf8(hash).map_err(|_| INVALID)?;
                     require(
                         seen.insert(hash) && digest(bytes) == hash,
@@ -1417,7 +1456,8 @@ impl SyncHub {
                 let hash = &path[6..];
                 let dest = object(&self.root.inner.lock().unwrap().path, hash)?;
                 if method == "GET" {
-                    let body = read(&dest, MAX_OBJECT as u64)?;
+                    require(open_file(&dest)?.metadata()?.len() <= 65536, LIMIT)?;
+                    let body = read(&dest, 65536)?;
                     require(digest(&body) == hash, INTEGRITY)?;
                     return Ok(Response {
                         status: 200,
@@ -1426,6 +1466,7 @@ impl SyncHub {
                         body,
                     });
                 }
+                require(body.len() <= 65536, LIMIT)?;
                 let exists = present(&dest)?;
                 self.root.store_sync_object(
                     &Blob {
@@ -1465,7 +1506,7 @@ impl Root {
     ) -> Result<Value> {
         let public = self.prepare_sync_identity()?;
         let g = self.generation();
-        let mut r = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
+        let mut r = json!({"requiredFeatures":required_features(),"protocol":2,"spaceId":g.space_id,"deviceId":g.device_id,"entitlement":entitlement,"nonce":id()?,"devicePublicKey":public,"deviceSignature":""});
         let join = domains.is_none();
         if let Some(channel) = channel {
             r["hubBinding"] = json!(channel.binding()?);
@@ -1502,7 +1543,7 @@ impl Root {
         let s = self.inner.lock().unwrap();
         s.check()?;
         Ok(member(&s.db[0], epoch, &s.g.device_id)?
-            .filter(|m| !m.revoked)
+            .filter(|m| !m.revoked && !m.retired)
             .map(|m| m.generation))
     }
     pub(crate) fn revoke_member(&self, epoch: &str, device: &str) -> Result<Value> {

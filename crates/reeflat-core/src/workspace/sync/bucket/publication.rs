@@ -10,6 +10,9 @@ fn slot(g: &Generation, account: &Account<'_>, target: &str) -> Result<String> {
         target,
     ))?))
 }
+fn writer_key(keys: &Keyring, writer: &str) -> String {
+    format!("bucket-writer-tip:{}:{writer}", keys.incarnation())
+}
 fn mark_key(epoch: &str) -> String {
     format!("bucket-mark:{epoch}")
 }
@@ -26,9 +29,7 @@ fn load(db: &Connection, epoch: &str) -> Result<Mark> {
 }
 fn current_mark(db: &Connection, keys: &Keyring) -> Result<Mark> {
     let mark = load(db, keys.epoch())?;
-    if mark.incarnation == keys.incarnation()
-        || mark.incarnation.is_empty() && keys.epoch() == keys.incarnation()
-    {
+    if mark.incarnation == keys.incarnation() {
         Ok(mark)
     } else {
         Ok(Mark::default())
@@ -43,6 +44,26 @@ impl Root {
             paused: None,
         }
         .step(self, account)
+    }
+    pub(super) fn writer_tip(
+        &self,
+        keys: &Keyring,
+        mark: &Mark,
+        writer: &str,
+    ) -> Result<Option<Tip>> {
+        let stores = self.inner.lock().unwrap();
+        stores.check()?;
+        let db = &stores.db[1];
+        require(current_mark(db, keys)?.hash == mark.hash, CONFLICT)?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value FROM plugin_metadata WHERE plugin_key='platform' AND setting_key=?",
+                [writer_key(keys, writer)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|v| serde_json::from_str(&v).map_err(Error::from))
+            .transpose()
     }
     pub(super) fn bucket_available(&self) -> Result<()> {
         let mut stores = self.inner.lock().unwrap();
@@ -234,6 +255,11 @@ impl Root {
                 public,
             )?);
         }
+        let (writer, tip) = mark.writers.first_key_value().ok_or(FORK)?;
+        db.execute(
+            "INSERT OR REPLACE INTO plugin_metadata VALUES('platform',?,?)",
+            params![writer_key(keys, writer), serde_json::to_string(tip)?],
+        )?;
         db.execute(
             "INSERT OR REPLACE INTO plugin_metadata VALUES('platform',?,?)",
             params![mark_key(epoch), serde_json::to_string(mark)?],
@@ -298,18 +324,14 @@ impl<'a> Bucket<'a> {
             head.check_rotation(&self.keys, account, live, &mark)?;
             return Err(UNLOCK_REQUIRED);
         }
-        let folder = root
-            .inner
-            .lock()
-            .unwrap()
-            .path
-            .join("files/.platform/transfers");
-        let spool = Staging::new(&folder)?;
+        let base = root.inner.lock().unwrap().path.clone();
+        let spool = Staging::new(&base.join("files/.platform/transfers"))?;
         let mut next = None;
         let mut count = 0u64;
         let mut barrier = live.clone();
+        let mut reader = self.keys.duplicate()?;
         loop {
-            let reader = self.keys.ancestor(&head.header)?;
+            reader.rewind(self.endpoint, &head.header)?;
             let verified = head.verify(&reader, account, &barrier, false, count > 0)?;
             barrier = verified.front.mode.clone();
             let front = &verified.front;
@@ -326,9 +348,10 @@ impl<'a> Bucket<'a> {
             let bytes = reader.download(self.endpoint, &front.page, None)?;
             let page: Page = serde_json::from_slice(&bytes)?;
             let sealed = self.keys.control(&bytes)?;
+            let directory = self.keys.control(&reader.unlock_material()?)?;
             fs::write(
                 spool.path.join(format!("{count}")),
-                encode(&(head, sealed))?,
+                encode(&(head, sealed, directory))?,
             )?;
             count += 1;
             if front.revision == mark.revision + 1 {
@@ -364,16 +387,20 @@ impl<'a> Bucket<'a> {
             std::ptr::eq(root, principal),
         )?;
         for index in (0..count).rev() {
-            let (head, sealed): (Head, String) =
+            let (head, sealed, directory): (Head, String, String) =
                 serde_json::from_slice(&fs::read(spool.path.join(index.to_string()))?)?;
-            let reader = self.keys.ancestor(&head.header)?;
+            let material = Zeroizing::new(self.keys.read_control(&directory)?);
+            let reader = Keyring::restore(head.header.clone(), &material)?;
             let verified = head.verify(&reader, account, live, false, index > 0)?;
             let bytes = self.keys.read_control(&sealed)?;
             let page: Page = serde_json::from_slice(&bytes)?;
             let front = &verified.front;
-            let mut writers = mark.writers.clone();
-            let tip = next_tip(writers.get(&verified.writer), &bytes)?;
-            writers.insert(verified.writer.clone(), tip);
+            let tip = next_tip(
+                root.writer_tip(&self.keys, &mark, &verified.writer)?
+                    .as_ref(),
+                &bytes,
+            )?;
+            let writers = BTreeMap::from([(verified.writer.clone(), tip)]);
             if front.writers != writers {
                 root.pause_bucket(&self.keys, FORK, Some(&head))?;
                 return Err(FORK);
@@ -420,7 +447,7 @@ impl<'a> Bucket<'a> {
                     STALE,
                 )?;
                 Bucket {
-                    keys: reader.ancestor(&head.header)?,
+                    keys: reader.duplicate()?,
                     endpoint: self.endpoint,
                     paused: None,
                 }
@@ -444,7 +471,7 @@ impl<'a> Bucket<'a> {
             let mut expected = blobs(&page.batches)?;
             if page.index.is_some() {
                 Bucket {
-                    keys: reader.ancestor(&head.header)?,
+                    keys: reader.duplicate()?,
                     endpoint: self.endpoint,
                     paused: None,
                 }
@@ -469,6 +496,9 @@ impl<'a> Bucket<'a> {
                 reader.receive(self.endpoint, map, root, &mut download)?;
             }
             require(expected.is_empty(), MISSING)?;
+            for unit in page.batches.iter().flat_map(|batch| &batch.units) {
+                engine::managed::references::preflight(&base, unit)?;
+            }
             let updated = Mark {
                 fenced: front.recycle_generation.is_some(),
                 handover: page.handover,

@@ -35,6 +35,12 @@ pub(super) struct Response {
     pub tag: String,
     pub body: Vec<u8>,
 }
+pub(super) mod listing;
+
+fn shard(key: &str) -> String {
+    let hash = digest(key);
+    format!("s{}/s{}/", &hash[..2], &hash[2..3])
+}
 fn safe(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 768
@@ -261,7 +267,12 @@ impl Endpoint {
             headers.insert("if-match".into(), tag.into());
         }
         require(method != "PUT" || !tag.is_empty(), DENY)?;
-        self.send(method, self.path(key)?, headers, body, limit)
+        let target = if matches!(self.auth, Auth::Dav(_)) && collection::valid_key(key) {
+            self.path(&(shard(key) + key))?
+        } else {
+            self.path(key)?
+        };
+        self.send(method, target, headers, body, limit)
     }
     pub(super) fn get(&self, key: &str, limit: usize) -> Result<Option<Response>> {
         let response = self.call("GET", key, "", &[], limit)?;
@@ -289,7 +300,16 @@ impl Endpoint {
                 }
             }
         }
-        let status = self.call("PUT", key, tag, body, 65536)?.status;
+        let mut status = self.call("PUT", key, tag, body, 65536)?.status;
+        if matches!(status, 404 | 409)
+            && matches!(self.auth, Auth::Dav(_))
+            && collection::valid_key(key)
+        {
+            let directory = shard(key);
+            self.mkdir(self.path(&directory[..4])?)?;
+            self.mkdir(self.path(&directory)?)?;
+            status = self.call("PUT", key, tag, body, 65536)?.status;
+        }
         #[cfg(test)]
         if key == HEAD {
             use std::sync::atomic::Ordering::SeqCst;
@@ -417,75 +437,6 @@ impl Endpoint {
         }
         require(seen, OLD)?;
         Ok(Some(names))
-    }
-    pub(super) fn empty(&self) -> Result<bool> {
-        Ok(self.inventory(true)?.is_empty())
-    }
-    pub(super) fn inventory(&self, first: bool) -> Result<BTreeSet<String>> {
-        let mut names = BTreeSet::new();
-        if matches!(self.auth, Auth::Dav(_)) {
-            for name in self.dav_list(self.path("")?, 1)?.unwrap_or_default() {
-                require(names.insert(name), OLD)?;
-            }
-            return Ok(names);
-        }
-        let mut token = String::new();
-        let mut seen = BTreeSet::new();
-        let directory = format!("{}/", self.prefix);
-        for _ in 0..2048 {
-            let mut url = self.base.clone();
-            let prefix = transport::escape(&format!("{}/", self.prefix), false);
-            let page = if token.is_empty() {
-                String::new()
-            } else {
-                format!("continuation-token={}&", transport::escape(&token, false))
-            };
-            url.set_query(Some(&format!(
-                "{page}list-type=2&max-keys=64&prefix={prefix}"
-            )));
-            let reply = self.send("GET", url, BTreeMap::new(), &[], 256 * 1024)?;
-            require(reply.status == 200, DOWN)?;
-            let doc = xml(&reply.body)?;
-            let root = doc.root_element();
-            require(root.tag_name().name() == "ListBucketResult", OLD)?;
-            for item in root
-                .children()
-                .filter(|node| matches!(node.tag_name().name(), "Contents" | "CommonPrefixes"))
-            {
-                if first {
-                    return Ok(BTreeSet::from([String::new()]));
-                }
-                let path = item
-                    .children()
-                    .find(|child| child.tag_name().name() == "Key")
-                    .and_then(|key| key.text())
-                    .and_then(|key| key.strip_prefix(&directory))
-                    .ok_or(OLD)?;
-                require(
-                    path.len() <= 768 && names.len() < 131072 && names.insert(path.to_owned()),
-                    OLD,
-                )?;
-            }
-            let field = |key: &str| {
-                root.children()
-                    .find(|n| n.tag_name().name() == key)
-                    .and_then(|n| n.text())
-                    .ok_or(OLD)
-            };
-            match field("IsTruncated")? {
-                "false" => return Ok(names),
-                "true" => {
-                    let next = field("NextContinuationToken")?;
-                    require(
-                        !next.is_empty() && next.len() <= 4096 && seen.insert(next.to_owned()),
-                        OLD,
-                    )?;
-                    token = next.into()
-                }
-                _ => return Err(OLD),
-            }
-        }
-        Err(LIMIT)
     }
     pub(super) fn conditional_delete(&self, key: &str, tag: &str) -> Result<()> {
         require(strong(tag), WEAK)?;

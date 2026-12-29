@@ -1232,7 +1232,7 @@ impl Host {
         let summary = space_summary(&s)?;
         let body = key.seal(
             &scope,
-            &encode(&json!({"protocol":2,"requiredFeatures":[SPARSE_FORMAT,sync::STREAM_FORMAT,sync::LIST_FORMAT],"waiting":waiting,"stamp":transfer_stamp(&s)?,"spaceId":self.space,"epoch":binding["epoch"],"transferReceipt":binding["transferReceipt"],"summary":summary}))?,
+            &encode(&json!({"protocol":2,"requiredFeatures":sync::required_features(),"waiting":waiting,"stamp":transfer_stamp(&s)?,"spaceId":self.space,"epoch":binding["epoch"],"transferReceipt":binding["transferReceipt"],"summary":summary}))?,
         )?;
         Ok(sync::Response {
             status: 200,

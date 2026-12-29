@@ -14,6 +14,7 @@ mod generation;
 mod local_commit;
 pub(super) mod managed;
 pub use generation::Anchor;
+pub(in crate::workspace) use generation::checkpoint;
 pub(crate) use generation::fence;
 pub use hub::*;
 use reeflat_contract::schema::plugin_key;
@@ -356,7 +357,9 @@ fn head_name(epoch: &str, key: &str) -> String {
 fn derived(change: &Change, name: &str) -> bool {
     matches!(name, "updatedAt" | "revision")
         || change.domain == "platform"
-            && (name == "updated" || change.kind == "workspace" && name == "placement")
+            && (name == "updated"
+                || change.kind == "workspace" && name == "placement"
+                || change.kind == "managed-file" && name == "assetReferences")
 }
 fn previous(db: &Connection, epoch: &str, key: &str) -> Result<Value> {
     let local=db.prepare_cached("SELECT tx_id,local_order FROM sync_pending WHERE epoch=? AND entity_key=? AND visible IS NOT 'reader' ORDER BY local_order DESC LIMIT 1")?.query_row(params![epoch,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
@@ -408,11 +411,17 @@ fn pending_projection_uses_the_requested_epoch() -> Result<()> {
     }
     Ok(())
 }
-fn stage_projection(db: &Connection, unit: &Unit, visible: &[Value], local: bool) -> Result<()> {
+fn stage_projection(
+    db: &Connection,
+    unit: &Unit,
+    visible: &[Value],
+    local: bool,
+    pages: &[Dependency],
+) -> Result<()> {
     require(visible.len() == unit.changes.len(), BAD)?;
     let t = &unit.transaction;
     let order = db.last_insert_rowid();
-    for dependency in t.dependencies.iter().filter(|dep| !dep.write) {
+    for dependency in t.dependencies.iter().chain(pages).filter(|dep| !dep.write) {
         db.execute(
             "INSERT INTO sync_pending VALUES(?,?,?,?,'reader')",
             params![t.epoch, dependency.key, t.id, order],
@@ -439,10 +448,10 @@ fn stage_projection(db: &Connection, unit: &Unit, visible: &[Value], local: bool
     }
     Ok(())
 }
-fn validate_dependencies(db: &Connection, unit: &Unit) -> Result<bool> {
+fn validate_dependencies(db: &Connection, unit: &Unit, pages: &[Dependency]) -> Result<bool> {
     let mut divergent = false;
     let mut checked = BTreeSet::new();
-    for dep in &unit.transaction.dependencies {
+    for dep in unit.transaction.dependencies.iter().chain(pages) {
         for hash in dep
             .readers
             .iter()
@@ -468,7 +477,7 @@ fn validate_dependencies(db: &Connection, unit: &Unit) -> Result<bool> {
     }
     Ok(divergent)
 }
-fn graph(db: &Connection, u: &Unit, conflict: bool) -> Result<()> {
+fn graph(db: &Connection, u: &Unit, conflict: bool, pages: &[Dependency]) -> Result<()> {
     let t = &u.transaction;
     let request = format!("v2request:{}:{}:{}", t.epoch, t.writer_id, t.request_id);
     require(
@@ -478,7 +487,7 @@ fn graph(db: &Connection, u: &Unit, conflict: bool) -> Result<()> {
     save_graph(db, &request, &json!(t.id))?;
     let mut branches = BTreeSet::new();
     if conflict {
-        for d in &t.dependencies {
+        for d in t.dependencies.iter().chain(pages) {
             if let Some(h) = graph_value(db, &head_name(&t.epoch, &d.key))?
                 && let Some(writer) = h["Writer"].as_str()
                 && !writer.is_empty()
@@ -492,7 +501,7 @@ fn graph(db: &Connection, u: &Unit, conflict: bool) -> Result<()> {
         &format!("v2tx:{}", t.id),
         &json!({"Unit":u,"State":if conflict{"conflict"}else{"applied"},"Branches":if conflict{json!(branches)}else{Value::Null}}),
     )?;
-    for dep in &t.dependencies {
+    for dep in t.dependencies.iter().chain(pages) {
         let mut head = graph_value(db, &head_name(&t.epoch, &dep.key))?
             .unwrap_or(json!({"Writer":"","Readers":[]}));
         if dep.write && !conflict {
@@ -564,7 +573,8 @@ fn project_checked(
     echo_only: bool,
 ) -> Result<(Option<Committed>, Value)> {
     let mobile = managed::mobile::candidate(db, path, unit)?;
-    let mut conflict = validate_dependencies(db, unit)?;
+    let pages = managed::references::load(path, db, unit)?;
+    let mut conflict = validate_dependencies(db, unit, &pages)?;
     let mut echo = db
         .prepare_cached("SELECT 1 FROM sync_pending WHERE tx_id=? AND visible<>'reader'")?
         .exists([&unit.transaction.id])?;
@@ -618,12 +628,6 @@ fn project_checked(
         if divergent {
             conflict = true;
             let branch = &unit.transaction.id;
-            require(
-                v["conflicts"]
-                    .as_array()
-                    .is_some_and(|entries| entries.len() < 32),
-                Error("conflict_limit"),
-            )?;
             let item = json!({"id":branch,"requestId":unit.transaction.request_id,"kind":if c.op=="delete"||v["deleted"]==true{"delete_edit"}else{"concurrent"},"baseRevision":c.base_revision,"current":v["fields"],"incoming":c.fields,"blobs":c.blobs,"operation":c.op});
             v["conflicts"].as_array_mut().ok_or(BAD)?.push(item);
             ids.push(branch);
@@ -690,7 +694,7 @@ fn project_checked(
         v["op"] = json!(c.op);
         changes.push(v)
     }
-    graph(db, unit, !ids.is_empty())?;
+    graph(db, unit, !ids.is_empty(), &pages)?;
     if let Some(expected) = committed {
         require(
             (std::ptr::eq(unit, &expected.original)
@@ -847,7 +851,7 @@ impl Stores {
         let epoch = text(&binding, "epoch");
         self.check_sync_write(epoch)?;
         let generation = if binding["role"] == "hub" {
-            self.db[0].query_row("SELECT json_extract(value_json,'$.generation') FROM app_settings WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.revoked')=0",params![format!("sync-v1-members:{epoch}"),self.g.device_id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()
+            self.db[0].query_row("SELECT json_extract(value_json,'$.generation') FROM app_settings WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.revoked')=0 AND coalesce(json_extract(value_json,'$.retired'),0)=0",params![format!("sync-v1-members:{epoch}"),self.g.device_id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()
         } else {
             binding["memberGeneration"]
                 .as_str()
@@ -891,7 +895,7 @@ impl Stores {
             captured_references: None,
         }
         .draft(changes, file_resolution)?;
-        let prepared = draft.sign(&key)?;
+        let prepared = draft.sign(&key, &self.path)?;
         prepared.enqueue(db, local, false)?;
         Ok(prepared.batch)
     }
@@ -912,6 +916,7 @@ struct BatchDraft {
     visible: Vec<Value>,
 }
 struct PreparedBatch {
+    pages: Vec<Dependency>,
     batch: Batch,
     visible: Vec<Value>,
     bytes: Vec<u8>,
@@ -1002,11 +1007,15 @@ impl BatchPreparation<'_> {
         for change in changes.iter().filter(|c| c.kind == "managed-file") {
             if let Some(assets) = change.fields.get("assetReferences") {
                 let ids = assets.value.as_array().ok_or(INVALID)?;
-                require(ids.len() <= 512, LIMIT)?;
                 for value in ids {
                     let asset = value.as_str().filter(|s| is_id(s)).ok_or(INVALID)?;
                     let key = format!("platform:managed-file/{asset}");
                     let head = previous(db, epoch, &key)?;
+                    require(
+                        !text(&head, "Writer").is_empty()
+                            || managed::references::checkpoint_asset(db, asset)?,
+                        MISSING,
+                    )?;
                     deps.entry(key.clone()).or_insert(Dependency {
                         key,
                         write: false,
@@ -1044,12 +1053,16 @@ impl BatchPreparation<'_> {
             changes,
             file_resolution,
         };
+        if let Some(choice) = &u.file_resolution {
+            managed::verify_choice(db, choice, &u)?;
+        }
         Ok(BatchDraft { unit: u, visible })
     }
 }
 impl BatchDraft {
-    fn sign(self, key: &SigningKey) -> Result<PreparedBatch> {
+    fn sign(self, key: &SigningKey, base: &Path) -> Result<PreparedBatch> {
         let mut u = self.unit;
+        let pages = managed::references::seal(base, &mut u)?;
         u.transaction.public_key = STANDARD.encode(key.verifying_key().to_bytes());
         u.transaction.id = u.fingerprint()?;
         u.transaction.signature =
@@ -1068,6 +1081,7 @@ impl BatchDraft {
         require(bytes.len() <= MAX_BATCH, LIMIT)?;
         let hash = digest(&bytes);
         Ok(PreparedBatch {
+            pages,
             batch,
             visible: self.visible,
             bytes,
@@ -1092,7 +1106,7 @@ impl PreparedBatch {
             return require(old == self.hash, CONFLICT);
         }
         if revalidate {
-            for dependency in &unit.transaction.dependencies {
+            for dependency in unit.transaction.dependencies.iter().chain(&self.pages) {
                 let current = previous(db, epoch, &dependency.key)?;
                 require(
                     current["Writer"] == dependency.head
@@ -1109,7 +1123,7 @@ impl PreparedBatch {
             }
         }
         db.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,self.bytes,self.hash])?;
-        stage_projection(db, unit, &self.visible, local)
+        stage_projection(db, unit, &self.visible, local, &self.pages)
     }
 }
 impl Root {
@@ -1371,6 +1385,15 @@ impl Root {
         page: &Value,
         authors: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Vec<Value>> {
+        self.apply_queued_page(epoch, page, authors, None)
+    }
+    fn apply_queued_page(
+        &self,
+        epoch: &str,
+        page: &Value,
+        authors: &BTreeMap<String, Vec<u8>>,
+        queued: Option<(&Generation, i64)>,
+    ) -> Result<Vec<Value>> {
         require(
             page["epoch"] == epoch && encode(page)?.len() <= MAX_PULL,
             INVALID,
@@ -1390,11 +1413,21 @@ impl Root {
             )?;
         }
         require(!s.offline, DENY)?;
+        require(queued.is_none_or(|(origin, _)| *origin == s.g), CONFLICT)?;
+        s.check_sync_write(epoch)?;
         let path = s.path.clone();
         let space = s.g.space_id.clone();
         let db = s.db[1].transaction()?;
         require(!db.prepare("SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='rx-gap' LIMIT 1")?.exists([epoch])?,PENDING)?;
         let (mut after, latest, floor) = validate_page(&db, &space, epoch, page, None)?;
+        let tail = held_tail(&db, &space, epoch)?;
+        if let Some((_, position)) = queued {
+            require(after == position && tail.is_some(), CONFLICT)?;
+            verify_held(&db, epoch, after, &page["entries"])?;
+            db.execute("DELETE FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='held-window' AND entity_id=?",params![epoch,after.to_string()])?;
+        } else {
+            require(tail.is_none(), PENDING)?;
+        }
         let mut events = vec![];
         for v in page["entries"].as_array().ok_or(INVALID)? {
             let entry: Entry = serde_json::from_value(v.clone())?;
@@ -1410,7 +1443,12 @@ impl Root {
             )?);
             after += 1;
         }
-        db.execute("INSERT OR REPLACE INTO sync_cursor(space_id,epoch,last_applied_seq,latest_seq,visible_seq,floor_seq,last_confirmed_at) VALUES(?,?,?,?,?,?,?)",params![space,epoch,after,latest.0,after,floor.0,now()])?;
+        require(tail.is_none_or(|end| after <= end), INTEGRITY)?;
+        let pending = tail
+            .filter(|end| after < *end)
+            .map(held_marker)
+            .transpose()?;
+        db.execute("INSERT OR REPLACE INTO sync_cursor(space_id,epoch,last_applied_seq,latest_seq,visible_seq,floor_seq,last_confirmed_at,pending_entry) VALUES(?,?,?,?,?,?,?,?)",params![space,epoch,after,latest.0,after,floor.0,now(),pending])?;
         db.commit()?;
         s.changed();
         drop(s);
@@ -1533,87 +1571,63 @@ impl Root {
             INVALID,
         )?;
         let entries = page["entries"].as_array().ok_or(INVALID)?;
-        let mut blocked = false;
-        let mut held = vec![];
         let origin = self.generation();
-        let space = origin.space_id.clone();
-        let after = self.watermark(epoch)?.2;
-        for (index, raw) in entries.iter().enumerate() {
+        let space = &origin.space_id;
+        let (after, tail) = {
+            let s = self.inner.lock().unwrap();
+            s.check()?;
+            (
+                validate_page(&s.db[1], space, epoch, page, None)?.0,
+                held_tail(&s.db[1], space, epoch)?,
+            )
+        };
+        if tail.is_none() && allowed(entries, domains)? {
+            match self.apply_page(epoch, page, authors) {
+                Err(MISSING) => (),
+                result => return result,
+            }
+        }
+        let latest: Sequence = serde_json::from_value(page["latestSeq"].clone())?;
+        let first: Sequence =
+            serde_json::from_value(entries.first().ok_or(MISSING)?["seq"].clone())?;
+        let start = first.0.checked_sub(1).ok_or(MISSING)?;
+        let end = tail.unwrap_or(after);
+        require((after..=end).contains(&start), MISSING)?;
+        let mut next = start;
+        for raw in entries {
             let entry: Entry = serde_json::from_value(raw.clone())?;
+            next = next.checked_add(1).ok_or(LIMIT)?;
             require(
-                entry.seq.0 == after + 1 + index as i64 && !entry.units.is_empty(),
+                entry.seq.0 == next && entry.seq <= latest && !entry.units.is_empty(),
                 MISSING,
             )?;
             for committed in &entry.units {
-                let u = &committed.original;
-                u.verify(&space, epoch, authors.get(&entry.writer_id).ok_or(DENY)?)?;
-                require(u.transaction.writer_id == entry.writer_id, DENY)?;
-                blocked |= u.changes.iter().any(|c| !domains.contains(&c.domain))
-            }
-            held.push(json!({"Sequence":entry.seq,"Body":STANDARD.encode(encode(&entry)?)}))
-        }
-        if !blocked {
-            match self.apply_page(epoch, page, authors) {
-                Err(MISSING) => (),
-                answer => return answer,
+                let unit = &committed.original;
+                unit.verify(space, epoch, authors.get(&entry.writer_id).ok_or(DENY)?)?;
+                require(unit.transaction.writer_id == entry.writer_id, DENY)?;
             }
         }
-        let mut s = self.inner.lock().unwrap();
-        s.check()?;
-        require(!s.offline && s.g == origin, DENY)?;
-        let tx = s.db[1].transaction()?;
-        require(
-            validate_page(&tx, &space, epoch, page, None)?.0 == after,
-            CONFLICT,
-        )?;
-        let bytes = encode(&held)?;
-        require(bytes.len() <= MAX_HELD, LIMIT)?;
-        let old: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT held_entries FROM sync_cursor WHERE space_id=? AND epoch=?",
-                [space.as_str(), epoch],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(prior) = old {
-            let previous: Vec<Value> = serde_json::from_slice(&prior)?;
-            require(held.starts_with(&previous), CONFLICT)?
-        }
-        let prior_marker = tx
-            .query_row(
-                "SELECT pending_entry FROM sync_cursor WHERE space_id=? AND epoch=?",
-                params![space, epoch],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(raw) = prior_marker {
-            let prior: Value = serde_json::from_slice(&raw)?;
-            let count = prior["count"]
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or(INTEGRITY)?;
-            require(
-                prior["after"] == after
-                    && count <= held.len()
-                    && prior["bodySha256"] == digest(encode(&&held[..count])?),
-                CONFLICT,
-            )?;
-        }
-        let marker =
-            encode(&json!({"after":after,"count":held.len(),"bodySha256":digest(&bytes)}))?;
-        tx.execute("INSERT INTO sync_cursor(space_id,epoch,pending_entry) VALUES(?,?,?) ON CONFLICT(space_id,epoch) DO UPDATE SET pending_entry=excluded.pending_entry",params![space,epoch,marker])?;
-        tx.commit()?;
-        drop(s);
-        self.cache_held(&origin, epoch, after, &held)?;
-        let stores = self.inner.lock().unwrap();
+        let _consumer = self.history_consumer.lock().unwrap();
+        let cache = self.held_consumer(&origin, epoch, true)?.ok_or(BAD)?;
+        let mut stores = self.inner.lock().unwrap();
         stores.check()?;
+        require(!stores.offline && stores.g == origin, CONFLICT)?;
+        stores.check_sync_write(epoch)?;
+        let tx = stores.db[1].transaction()?;
         require(
-            stores.g == origin && cursor(&stores.db[1], &space, epoch)?.2 == after,
+            validate_page(&tx, space, epoch, page, None)?.0 == after
+                && held_tail(&tx, space, epoch)? == tail,
             CONFLICT,
         )?;
-        stores.db[1].execute("UPDATE sync_cursor SET held_entries=NULL WHERE space_id=? AND epoch=? AND pending_entry=?",params![space,epoch,marker])?;
+        if start == end {
+            tx.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(0,?,'held-window',?,?)",params![epoch,start.to_string(),digest(encode(entries)?).as_bytes()])?;
+            tx.execute("INSERT INTO sync_cursor(space_id,epoch,pending_entry) VALUES(?,?,?) ON CONFLICT(space_id,epoch) DO UPDATE SET pending_entry=excluded.pending_entry",params![space,epoch,held_marker(next)?])?;
+        } else {
+            verify_held(&tx, epoch, start, &page["entries"])?;
+        }
+        tx.commit()?;
+        drop(stores);
+        cache.store_held(start, entries)?;
         Err(MISSING)
     }
     pub fn replay_held(
@@ -1622,39 +1636,66 @@ impl Root {
         authors: &BTreeMap<String, Vec<u8>>,
         domains: &BTreeSet<String>,
     ) -> Result<Vec<Value>> {
-        let s = self.inner.lock().unwrap();
-        s.check()?;
-        let held: Option<Vec<u8>> = s.db[1]
-            .query_row(
-                "SELECT held_entries FROM sync_cursor WHERE space_id=? AND epoch=?",
-                [s.g.space_id.as_str(), epoch],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let origin = s.g.clone();
-        let (after, known, floor) = pull_position(&s.db[1], &s.g.space_id, epoch)?;
-        drop(s);
-        let held = match held {
-            Some(legacy) => legacy,
-            None => match self.read_held_cache(&origin, epoch, after)? {
-                Some(body) => body,
-                None => return Ok(vec![]),
-            },
+        let origin = self.generation();
+        let (after, known, floor, tail) = {
+            let stores = self.inner.lock().unwrap();
+            stores.check()?;
+            let (after, known, floor) = pull_position(&stores.db[1], &origin.space_id, epoch)?;
+            let Some(tail) = held_tail(&stores.db[1], &origin.space_id, epoch)? else {
+                return Ok(vec![]);
+            };
+            (after, known, floor, tail)
         };
-        let mut entries = vec![];
-        let mut latest = Sequence(known);
-        for v in serde_json::from_slice::<Vec<Value>>(&held)? {
-            let entry = parse(&decode(text(&v, "Body"))?)?;
-            require(entry["seq"] == v["Sequence"], INTEGRITY)?;
-            latest = latest.max(serde_json::from_value(v["Sequence"].clone())?);
-            entries.push(entry)
-        }
-        self.receive_page(
-            epoch,
-            &json!({"epoch":epoch,"latestSeq":latest,"floorSeq":Sequence(floor),"entries":entries}),
-            authors,
-            domains,
-        )
+        let Some(cache) = self.held_consumer(&origin, epoch, false)? else {
+            return Ok(vec![]);
+        };
+        let Some(raw) = cache.held(after)? else {
+            return Ok(vec![]);
+        };
+        let entries: Vec<Value> = serde_json::from_slice(&raw)?;
+        require(!entries.is_empty() && allowed(&entries, domains)?, MISSING)?;
+        let page = json!({"epoch":epoch,"latestSeq":Sequence(known.max(tail)),"floorSeq":Sequence(floor),"entries":entries});
+        let result = self.apply_queued_page(epoch, &page, authors, Some((&origin, after)))?;
+        cache.release_held(after)?;
+        Ok(result)
     }
+}
+
+fn allowed(entries: &[Value], domains: &BTreeSet<String>) -> Result<bool> {
+    for raw in entries {
+        let entry: Entry = serde_json::from_value(raw.clone())?;
+        if entry
+            .units
+            .iter()
+            .flat_map(|u| &u.original.changes)
+            .any(|c| !domains.contains(&c.domain))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn held_marker(through: i64) -> Result<Vec<u8>> {
+    encode(&json!({"format":"held-windows-v1","through":through}))
+}
+fn held_tail(db: &Connection, space: &str, epoch: &str) -> Result<Option<i64>> {
+    let marker: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT pending_entry FROM sync_cursor WHERE space_id=? AND epoch=?",
+            params![space, epoch],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    marker
+        .map(|bytes| {
+            let marker: Value = serde_json::from_slice(&bytes)?;
+            require(marker["format"] == "held-windows-v1", PENDING)?;
+            marker["through"].as_i64().ok_or(INTEGRITY)
+        })
+        .transpose()
+}
+fn verify_held(db: &Connection, epoch: &str, after: i64, entries: &Value) -> Result<()> {
+    require(db.prepare("SELECT 1 FROM hub_sync_checkpoint WHERE checkpoint_seq=0 AND domain=? AND type='held-window' AND entity_id=? AND body=?")?.exists(params![epoch,after.to_string(),digest(encode(entries)?).as_bytes()])?,CONFLICT)
 }

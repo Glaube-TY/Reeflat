@@ -23,7 +23,12 @@ pub(super) struct Incoming {
 }
 trait Source: Read + std::io::Seek + Send {}
 impl<T: Read + std::io::Seek + Send> Source for T {}
+mod merge;
+pub(super) fn merge_base(current: &str, local: &str, heads: &str) -> Result<String> {
+    Ok(digest(encode(&(current, local, heads))?))
+}
 enum Grant {
+    Merge(merge::Candidate),
     Upload(Incoming),
     Download(AttachmentReader),
     Open { _copy: ReadOnlyCopy },

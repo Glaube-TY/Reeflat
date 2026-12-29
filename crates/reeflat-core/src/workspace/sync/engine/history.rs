@@ -17,6 +17,13 @@ impl HistoryRecord {
         generation::objects(&self.0)
     }
 
+    pub(in crate::workspace::sync) fn preflight(&self, path: &Path) -> Result<()> {
+        for committed in &self.0.units {
+            managed::references::preflight(path, &committed.original)?;
+        }
+        Ok(())
+    }
+
     fn original(&self, space: &str, epoch: &str) -> Result<Batch> {
         let entry = &self.0;
         require(

@@ -252,6 +252,27 @@ fn replace_selection(h: &Arc<Host>, choice: &Value) -> Result<()> {
     files.extension_file(path, Some((&encode(choice)?, revision)))?;
     h.shared_applied()
 }
+impl Host {
+    pub(in crate::workspace) fn trust_fixture(self: &Arc<Self>) {
+        let api = self.api();
+        let state = call(&api, "platform.extensions.trust.status", json!({}));
+        call(
+            &api,
+            "platform.extensions.trust.set",
+            json!({"context":self.context,"state":state["state"],"value":"trusted"}),
+        );
+    }
+    pub(in crate::workspace) fn publish_fixture(self: &Arc<Self>) -> Result<()> {
+        self.trust_fixture();
+        let choice = local_selection(self, &sample("alpha"))?;
+        replace_selection(self, &choice)?;
+        assert!(self.fixture_loaded());
+        Ok(())
+    }
+    pub(in crate::workspace) fn fixture_loaded(&self) -> bool {
+        self.binding("alpha").is_ok()
+    }
+}
 fn local_selection(h: &Host, m: &Value) -> Result<Value> {
     let bytes = archive(m, SCRIPT);
     let hash = digest(&bytes);

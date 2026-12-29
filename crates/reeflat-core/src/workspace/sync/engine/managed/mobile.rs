@@ -86,6 +86,87 @@ fn document(base: &Path, blob: &Blob) -> Result<Value> {
     catalog::Host::validate_mobile_layout(None, &doc["value"])?;
     Ok(doc)
 }
+pub(super) fn parent(unit: &Unit, key: &str) -> Result<String> {
+    unit.transaction
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.key == key && dependency.write)
+        .map(|dependency| dependency.head.clone())
+        .ok_or(BAD)
+}
+fn intersection(
+    ancestors: BTreeSet<String>,
+    mut next: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let mut roots = ancestors.into_iter();
+    let mut common = roots.next().ok_or(BAD)?;
+    let mut parents = BTreeMap::<String, String>::new();
+    for other in roots {
+        let mut paths = [common, other];
+        let mut visited = BTreeMap::new();
+        common = 'meet: loop {
+            require(paths.iter().any(|id| !id.is_empty()), BAD)?;
+            if paths[0] == paths[1] {
+                break paths[0].clone();
+            }
+            for (side, head) in paths
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, head)| !head.is_empty())
+            {
+                if let Some(prior) = visited.insert(head.clone(), side) {
+                    require(prior != side, BAD)?;
+                    break 'meet head.clone();
+                }
+                if let Some(parent) = parents.get(head) {
+                    *head = parent.clone();
+                } else {
+                    let parent = next(head)?;
+                    parents.insert(std::mem::replace(head, parent.clone()), parent);
+                }
+            }
+        };
+    }
+    require(!common.is_empty(), BAD)?;
+    Ok(common)
+}
+pub(super) fn ancestor(db: &Connection, file: &str, parents: BTreeSet<String>) -> Result<Unit> {
+    let key = format!("platform:managed-file/{file}");
+    let checked = |id: &str| {
+        let tx = member(db, id, file)?;
+        require(tx.fingerprint()? == id, INTEGRITY)?;
+        Ok(tx)
+    };
+    let prior = intersection(parents, |id| parent(&checked(id)?, &key))?;
+    checked(&prior)
+}
+
+#[test]
+fn mobile_common_point_covers_long_history_and_many_heads() -> Result<()> {
+    let parents = (0..34).map(|n| format!("{:06}", 5000 + n)).collect();
+    let mut calls = 0;
+    let point = intersection(parents, |id| {
+        calls += 1;
+        let index = id.parse::<usize>().map_err(|_| BAD)?;
+        Ok(if index == 0 {
+            String::new()
+        } else if index > 5000 {
+            "000001".to_owned()
+        } else {
+            format!("{:06}", index - 1)
+        })
+    })?;
+    assert_eq!(point, "000001");
+    assert!(calls <= 5035);
+    let cycle = BTreeSet::from(["left".to_owned(), "right".to_owned()]);
+    assert_eq!(intersection(cycle, |id| Ok(id.to_owned())), Err(BAD));
+    eprintln!(
+        "L3_COMMON_POINT {}",
+        json!({"heads":34,"lookups":calls,"cycleRejected":true})
+    );
+    Ok(())
+}
+
 pub(super) fn active_heads(
     db: &Connection,
     conflicts: &[Value],
@@ -301,7 +382,6 @@ pub(in crate::workspace::sync) fn candidate(
         let local=db.query_row("SELECT o.content_hash,o.size FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o USING(object_id) WHERE f.file_id=?",[&file.entity_id],|r|Ok(Blob{sha256:r.get(0)?,bytes:Sequence(r.get(1)?)}))?;
         skip = document(base, &local)?["value"] == doc["value"];
     }
-    require(previous.len() < 32, Error("conflict_limit"))?;
     previous.insert(t.id.clone());
     Ok(Some(Projection {
         heads: previous,

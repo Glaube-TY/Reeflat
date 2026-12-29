@@ -126,7 +126,11 @@ pub(super) fn metadata(raw: &[u8], count: usize, index: u64) -> Result<BackupMet
     )?;
     Ok(m)
 }
-fn transfer(mut input: impl Read, mut out: impl Write, limit: u64) -> Result<(u64, String)> {
+pub(super) fn transfer(
+    mut input: impl Read,
+    mut out: impl Write,
+    limit: u64,
+) -> Result<(u64, String)> {
     let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
     let mut total = 0u64;
     let mut buffer = [0; 32768];
@@ -447,7 +451,7 @@ pub(super) fn ensure_dir(path: &Path) -> Result<()> {
     Pin::new(path)?;
     Ok(())
 }
-fn check_space(parent: &Path, bytes: u64) -> Result<()> {
+pub(super) fn check_space(parent: &Path, bytes: u64) -> Result<()> {
     let required = bytes.checked_add(64 << 20).ok_or(SPACE)?;
     require(snapshots::available(parent)?.1 >= required, SPACE)
 }
@@ -497,7 +501,10 @@ fn directory_start(tail: &[u8; 98], length: u64) -> Result<u64> {
     };
     Ok(start)
 }
-fn container(mut file: File) -> Result<ZipArchive<File>> {
+fn container(file: File) -> Result<ZipArchive<File>> {
+    stream_container(file, [PAYLOAD, INDEX, META])
+}
+pub(super) fn stream_container(mut file: File, names: [&str; 3]) -> Result<ZipArchive<File>> {
     let start = directory(&mut file)?;
     let mut zip = ZipArchive::new(file)?;
     require(
@@ -508,7 +515,7 @@ fn container(mut file: File) -> Result<ZipArchive<File>> {
         BAD,
     )?;
     let mut offset = 0;
-    for (i, name) in [PAYLOAD, INDEX, META].into_iter().enumerate() {
+    for (i, name) in names.into_iter().enumerate() {
         let f = zip.by_index(i)?;
         let body = f.data_start().ok_or(BAD)?;
         require(

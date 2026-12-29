@@ -228,7 +228,7 @@ fn file_conflict_slices_distinguish_base_local_and_durable_remote() -> Result<()
         let hash = digest(text);
         let reference =
             json!({"baseSha256":base["contentHash"],"sha256":hash,"bytes":text.len().to_string()});
-        let branch = json!({"id":remote,"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
+        let branch = json!({"id":uid(205),"requestId":remote,"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
         {
             let stores = root.inner.lock().unwrap();
             let folder = stores.path.join("files/.platform/sync-blobs/durable");

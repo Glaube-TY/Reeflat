@@ -8,7 +8,7 @@ struct Selection<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     blob: Option<Blob>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Blob {
     sha256: String,
     bytes: String,
@@ -54,7 +54,7 @@ impl Session<'_> {
         let mut base = None;
         let mut remote = Map::new();
         for branch in conflicts {
-            let uuid = string(&branch, "id");
+            let uuid = string(&branch, "requestId");
             require(is_id(uuid), BAD)?;
             let incoming = &branch["incoming"];
             let text = &incoming["body"]["value"];
@@ -84,6 +84,60 @@ impl Session<'_> {
             base,
             remote,
         })
+    }
+    pub(in crate::workspace::records::session) fn merge_candidate(
+        &self,
+        v: &mut Value,
+    ) -> Result<Option<Value>> {
+        let staging = v["action"] == "stage";
+        require(
+            staging
+                || [
+                    "action",
+                    "baseVersionId",
+                    "chunk",
+                    "offset",
+                    "finish",
+                    "upload",
+                ]
+                .iter()
+                .all(|k| v.get(*k).is_none()),
+            ARG,
+        )?;
+        if !staging && v.get("candidate").is_none() {
+            return Ok(None);
+        }
+        self.check(false)?;
+        {
+            let s = self.root.inner.lock().unwrap();
+            let current = self.current_file(&s, string(v, "fileId"))?.ok_or(MISS)?;
+            require(s.sync_binding()?["role"] == "client", DENY)?;
+            if !staging {
+                let existing = self.resolution(&s, &current, v, false)?;
+                if existing["selection"].is_object() {
+                    let proof = &v["candidate"];
+                    require(
+                        proof["format"] == "managed-merge-candidate-v1"
+                            && proof["heads"] == v["conflictFingerprint"]
+                            && existing["selection"]["blob"]
+                                == json!({"sha256":proof["sha256"],"bytes":proof["bytes"]}),
+                        CONFLICT,
+                    )?;
+                    return Ok(Some(existing));
+                }
+            }
+            require(
+                self.branches(&s, &current)?.proof == v["conflictFingerprint"],
+                CONFLICT,
+            )?;
+        }
+        let owner = format!("plugin:{}:{}", self.module, self.installation);
+        if staging {
+            return self.root.stage_merge(&owner, v).map(Some);
+        }
+        v["blob"] = json!(self.root.accept_merge(&owner, v)?);
+        self.check(true)?;
+        Ok(None)
     }
     fn resolution(&self, s: &Stores, c: &Control, v: &Value, write: bool) -> Result<Value> {
         let fp = string(v, "conflictFingerprint");
@@ -121,16 +175,9 @@ impl Session<'_> {
             )?;
             if write {
                 require(
-                    status != "blocked"
-                        && match v["sourceBase64"].as_str() {
-                            Some(encoded) => {
-                                selected["blob"]["sha256"]
-                                    == digest(STANDARD.decode(encoded).map_err(|_| ARG)?)
-                            }
-                            None => selected["blob"].is_null(),
-                        },
+                    status != "blocked" && selected["blob"] == v["blob"],
                     CONFLICT,
-                )?
+                )?;
             }
             result["selection"] = selected.clone();
             if status=="blocked"{result["status"]=json!("rejected")}else if let Some(n)=seq&&db.prepare("SELECT 1 FROM sync_cursor WHERE space_id=? AND epoch=? AND last_applied_seq>=?")?.exists(params![s.g.space_id,epoch,n])?{
@@ -143,7 +190,10 @@ impl Session<'_> {
             return Ok(result);
         }
         s.check_sync_write(epoch)?;
-        require(v["blob"].is_null(), DENY)?;
+        require(
+            binding["paused"] != true && binding["revoked"] != true,
+            DENY,
+        )?;
         require(binding["role"] != "hub", UNAVAILABLE)?;
         let branches = self.branches(s, c)?;
         require(
@@ -154,28 +204,18 @@ impl Session<'_> {
                     .any(|b| b["transactionId"] == transaction),
             CONFLICT,
         )?;
-        let blob = if let Some(encoded) = v["sourceBase64"].as_str() {
-            let bytes = STANDARD.decode(encoded).map_err(|_| ARG)?;
+        if v.get("candidate").is_some() {
             require(
-                !bytes.is_empty() && std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0),
-                ARG,
+                v["candidate"]["baseFingerprint"]
+                    == crate::workspace::attachments::merge_base(&c.version, &c.request, fp)?,
+                CONFLICT,
             )?;
-            let sha256 = digest(&bytes);
-            let base = s.path.join("files/.platform/sync-blobs/durable");
-            backup::ensure_dir(&base)?;
-            let path = base.join(&sha256);
-            if !present(&path)? {
-                write_new(&path, &bytes)?
-            } else {
-                require(read(&path, bytes.len() as u64)? == bytes, BAD)?
-            }
-            Some(Blob {
-                sha256,
-                bytes: bytes.len().to_string(),
-            })
-        } else {
-            None
-        };
+        }
+        let blob = v
+            .get("blob")
+            .cloned()
+            .map(serde_json::from_value::<Blob>)
+            .transpose()?;
         let selection = Selection {
             conflict_fingerprint: fp,
             file_id: &c.file,

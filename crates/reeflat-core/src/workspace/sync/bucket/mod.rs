@@ -145,13 +145,14 @@ impl Head {
                     && front.mode.term <= live.term
                     && front.mode.member_gen <= live.member_gen)
                 && front.revision > 0
-                && front.writers.len() <= 128
+                && front.writers.len() == 1
                 && is_id(&front.request),
             STALE,
         )?;
         let sum = digest(encode(&(&self.header, &front))?);
         keys.matches(&account.account, &front.mode)?;
         let claims = account.verify(&signed.seal, &front.mode, keys.space(), &sum, fresh)?;
+        require(front.writers.contains_key(text(&claims, "deviceId")), FORK)?;
         let public = B64.decode(text(&claims, "publicKey")).map_err(|_| DENY)?;
         Ok(Verified {
             front,
@@ -369,10 +370,9 @@ impl Bucket<'_> {
             .map(|n| (n.cache, n.cache.revision()));
         let mut staged = lan::Packets::default();
         page.prepare(self, root, &batch, pool.map(|_| &mut staged))?;
-        let mut writers = mark.writers.clone();
         let bytes = encode(&page)?;
-        let tip = next_tip(writers.get(&writer), &bytes)?;
-        writers.insert(writer, tip);
+        let tip = next_tip(root.writer_tip(&self.keys, mark, &writer)?.as_ref(), &bytes)?;
+        let writers = BTreeMap::from([(writer, tip)]);
         let front = Front {
             list_format: Some(super::LIST_FORMAT.into()),
             recycle_generation: Some(revision),

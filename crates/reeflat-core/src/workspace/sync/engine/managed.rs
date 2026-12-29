@@ -1,5 +1,11 @@
 use super::*;
+use std::borrow::Cow;
+mod baseline;
+pub(super) use baseline::check_baseline;
+#[cfg(test)]
+pub(in crate::workspace::sync) mod documents;
 pub(super) mod mobile;
+pub(in crate::workspace::sync) mod references;
 fn relative(owner: &str, object: &str) -> Result<String> {
     require(plugin_key(owner) && leaf(owner) && is_id(object), UNSAFE)?;
     Ok(format!("{owner}/.reeflat/versions/{object}"))
@@ -35,7 +41,10 @@ fn capture(
     let mut fields = BTreeMap::new();
     for (field, value) in row.as_object().ok_or(BAD)? {
         let prior = &current["fields"][field];
-        if prior.is_object() && prior["value"] == *value {
+        if prior.is_object()
+            && prior["value"] == *value
+            && !(domain == "platform" && kind == "managed-file" && field == "assetReferences")
+        {
             continue;
         }
         let base = prior
@@ -103,6 +112,8 @@ struct FilePosition {
     file: String,
     revision: i64,
     #[serde(default)]
+    documents: bool,
+    #[serde(default)]
     record: i64,
     #[serde(default)]
     phase: u8,
@@ -121,12 +132,13 @@ impl FilePosition {
         base: &Path,
         scope: Option<(&str, i64, &str)>,
     ) -> Result<Option<(String, Vec<Change>)>> {
-        let mut select=db.prepare_cached("SELECT v.request_id,v.file_id,v.revision,f.logical_path FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE (v.file_id,v.revision)>(?1,?2) AND ((?3 IS NULL AND f.module_key<>'platform') OR (?3 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) AND CASE WHEN substr(f.logical_path,1,8)='imports/' THEN NOT EXISTS(SELECT 1 FROM local_commits c WHERE c.device_id=?4 AND c.request_id=v.request_id AND c.commit_seq>?3) ELSE NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?3 AND e.entity_kind='managed-file-version' AND e.entity_id=v.version_id) END)) ORDER BY v.file_id,v.revision LIMIT 32")?;
+        let mut select=db.prepare_cached("SELECT v.request_id,v.file_id,v.revision,f.logical_path FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE (v.file_id,v.revision)>(?1,?2) AND (f.module_key='notes' AND f.file_extension='md' AND f.logical_path NOT LIKE 'attachments/%')=?5 AND ((?3 IS NULL AND f.module_key<>'platform') OR (?3 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sync_entity_clock c WHERE c.domain='platform' AND c.type='managed-file-version' AND c.entity_id=v.version_id) AND CASE WHEN substr(f.logical_path,1,8)='imports/' THEN NOT EXISTS(SELECT 1 FROM local_commits c WHERE c.device_id=?4 AND c.request_id=v.request_id AND c.commit_seq>?3) ELSE NOT EXISTS(SELECT 1 FROM local_commit_edits e WHERE e.commit_seq>?3 AND e.entity_kind='managed-file-version' AND e.entity_id=v.version_id) END)) ORDER BY v.file_id,v.revision LIMIT 32")?;
         let mut rows = select.query(params![
             self.file,
             self.revision,
             scope.map(|p| p.1),
-            scope.map(|p| p.2)
+            scope.map(|p| p.2),
+            self.documents
         ])?;
         let mut changes = Vec::new();
         let mut length = 0usize;
@@ -153,6 +165,12 @@ impl FilePosition {
             if !grouped {
                 break;
             }
+        }
+        if request.is_none() && !self.documents {
+            self.documents = true;
+            self.file.clear();
+            self.revision = 0;
+            return self.page(db, base, scope);
         }
         Ok(request.map(|key| (key, changes)))
     }
@@ -397,7 +415,7 @@ impl Root {
             let core = database::read_role(&base, &origin, 0)?;
             database::verify_generation(&core, 0, &origin)?;
             let key = SigningMaterial::read(&core)?.open(&origin, secrets.as_ref())?;
-            let batch = draft.sign(&key)?;
+            let batch = draft.sign(&key, &base)?;
             let stores = self.inner.lock().unwrap();
             stores.check()?;
             require(
@@ -544,24 +562,6 @@ pub(super) fn stage_record_asset(base: &Path, command: &Value, row: &Value) -> R
     }
     Ok(())
 }
-fn record_note_metadata(file: &mut Value, contents: &[u8]) -> Result<()> {
-    note_revisions(file, contents);
-    if let Ok(markdown) = std::str::from_utf8(contents) {
-        let references = markdown
-            .split("rf-asset:")
-            .skip(1)
-            .filter_map(|tail| tail.get(..36))
-            .filter(|asset| is_id(asset))
-            .take(513)
-            .collect::<BTreeSet<_>>();
-        require(references.len() <= 512, LIMIT)?;
-        if !references.is_empty() {
-            file["assetReferences"] = json!(references);
-        }
-    }
-
-    Ok(())
-}
 pub(super) struct VersionMaterial {
     file: Value,
     version: Value,
@@ -621,6 +621,9 @@ impl VersionMaterial {
 
     pub(super) fn stage(&mut self, base: &Path) -> Result<()> {
         let b = &self.blob;
+        let markdown = self.file["moduleKey"] == "notes"
+            && self.file["fileExtension"] == "md"
+            && !text(&self.file, "path").starts_with("attachments/");
         if text(&self.file, "path").starts_with("imports/")
             && let Some(content) = &self.payload
         {
@@ -630,40 +633,32 @@ impl VersionMaterial {
                     && digest(content) == b.sha256,
                 INTEGRITY,
             )?;
-            if self.file["moduleKey"] == "notes" && self.file["fileExtension"] == "md" {
-                record_note_metadata(&mut self.file, content)?;
+            if markdown {
+                references::scan(&mut self.file, content.as_slice(), b)?;
             }
             self.object["packedContent"] = json!(B64.encode(content));
             return Ok(());
         }
-        if self.payload.is_none()
-            && b.bytes.0 > 65536
-            && (self.file["moduleKey"] != "notes"
-                || self.file["fileExtension"] != "md"
-                || text(&self.file, "path").starts_with("attachments/"))
-        {
-            return windows::register(base, b, text(&self.object, "relativePath"));
+        let relative = text(&self.object, "relativePath");
+        if self.payload.is_none() && b.bytes.0 > 65536 {
+            if markdown {
+                let source = open_file(&base.join("files").join(relative))?;
+                references::scan(&mut self.file, source, b)?;
+            }
+            return windows::register(base, b, relative);
         }
-        let mut source: Box<dyn Read> = if let Some(bytes) = self.payload.take() {
-            require(bytes.len() as i64 == b.bytes.0, INTEGRITY)?;
-            Box::new(std::io::Cursor::new(bytes))
+        if let Some(content) = &self.payload {
+            require(content.len() as i64 == b.bytes.0, INTEGRITY)?;
+            import_object(base, b, content.as_slice())?;
         } else {
-            let file = open_file(&base.join("files").join(text(&self.object, "relativePath")))?;
-            require(file.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
-            Box::new(file)
-        };
-        if self.file["moduleKey"] == "notes"
-            && self.file["fileExtension"] == "md"
-            && !text(&self.file, "path").starts_with("attachments/")
-        {
-            let mut contents = Vec::new();
-            require(b.bytes.0 <= 4 << 20, Error("body_too_large"))?;
-            std::io::Read::read_to_end(&mut (&mut source).take((4 << 20) + 1), &mut contents)?;
-            require(digest(&contents) == b.sha256, INTEGRITY)?;
-            record_note_metadata(&mut self.file, &contents)?;
-            source = Box::new(std::io::Cursor::new(contents));
+            let source = open_file(&base.join("files").join(relative))?;
+            require(source.metadata()?.len() == b.bytes.0 as u64, INTEGRITY)?;
+            import_object(base, b, source)?;
         }
-        import_object(base, b, source)
+        if markdown {
+            references::scan(&mut self.file, verified_object(base, b)?, b)?;
+        }
+        Ok(())
     }
     pub(super) fn changes(self, db: &Connection, epoch: Option<&str>) -> Result<Vec<Change>> {
         let file = text(&self.file, "fileId").to_owned();
@@ -738,237 +733,298 @@ pub(super) fn materialize(
     {
         position::project(db)?;
     }
-    let mut installed = None;
-    for (index, change) in unit
+    let records = unit
         .changes
         .iter()
         .enumerate()
         .filter(|(_, c)| c.domain != "platform")
-    {
-        let loaded;
-        let state = if let Some(rows) = projections {
-            rows.get(index).ok_or(BAD)?
-        } else {
-            loaded = read_entity(db, &change.domain, &change.kind, &change.entity_id)?;
-            &loaded
-        };
-        if state["fields"].get("reeflatCollectionSchema").is_some()
-            && state["conflicts"] == json!([])
-        {
-            if change.kind == "reeflat-attachments" && state["deleted"] != true {
-                let manifest: reeflat_contract::foundation::Manifest =
-                    serde_json::from_value(state["fields"]["manifest"]["value"].clone())?;
-                require(
-                    manifest.validate().is_ok()
-                        && manifest.attachment_id == change.entity_id
-                        && change.blobs.len() == 1
-                        && change.blobs[0].sha256 == manifest.sha256
-                        && change.blobs[0].bytes.0 == manifest.bytes,
-                    INTEGRITY,
-                )?;
-                windows::project(
-                    base,
-                    &change.blobs[0],
-                    &format!(".platform/attachments/{}", manifest.sha256),
-                )?;
-            }
-            records::apply_replica(
-                db,
-                &mut installed,
-                &change.domain,
-                &change.kind,
-                &change.entity_id,
-                state,
-            )?;
-        }
-    }
+        .map(|(index, change)| {
+            let state = match projections {
+                Some(rows) => Cow::Borrowed(rows.get(index).ok_or(BAD)?),
+                None => Cow::Owned(read_entity(
+                    db,
+                    &change.domain,
+                    &change.kind,
+                    &change.entity_id,
+                )?),
+            };
+            Ok((state, Some(change.blobs.as_slice())))
+        });
+    project_records(db, base, records)?;
     for c in unit
         .changes
         .iter()
         .filter(|c| c.domain == "platform" && c.kind == "managed-file-version")
     {
-        let version = &c.entity_id;
-        let v = fields(db, &c.kind, version)?;
-        let file = text(&v, "fileId");
-        let object_id = text(&v, "objectId");
-        require(
-            v["versionId"] == *version
-                && is_id(file)
-                && is_id(object_id)
-                && is_id(text(&v, "requestId")),
-            INVALID,
-        )?;
-        if read_entity(db, "platform", "managed-file", file)?["conflicts"] != json!([]) {
-            continue;
-        }
-        let f = fields(db, "managed-file", file)?;
-        let o = fields(db, "file-object", object_id)?;
-        let owner = text(&f, "moduleKey");
-        let name = text(&f, "path");
-        let ext = text(&f, "fileExtension");
-        let relative = relative(owner, object_id)?;
-        require(
-            mobile == (owner == "platform" && name == "settings/k-mobile-home.json")
-                && f["fileId"] == file
-                && o["objectId"] == object_id
-                && o["relativePath"] == relative
-                && ext.len() <= 16
-                && ext
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && (name.is_empty()
-                    || name
-                        .split('/')
-                        .all(|part| leaf(part) && !part.starts_with('.'))),
-            UNSAFE,
-        )?;
-        let hash = text(&o, "contentHash");
-        let size = o["size"].as_i64().ok_or(INVALID)?;
-        let packed = if let Some(content) = o.get("packedContent") {
-            require(
-                name.starts_with("imports/") && (0..=65536).contains(&size),
-                INVALID,
-            )?;
-            let encoded = content
-                .as_str()
-                .filter(|s| s.len() <= 87384)
-                .ok_or(INVALID)?;
-            let bytes = B64.decode(encoded).map_err(|_| INVALID)?;
-            require(
-                bytes.len() as i64 == size && digest(&bytes) == hash,
-                INTEGRITY,
-            )?;
-            Some(bytes)
-        } else {
-            None
-        };
-        require(
-            hash_valid(hash)
-                && size >= 0
-                && unit.changes.iter().any(|h| {
-                    h.entity_id == object_id
-                        && if packed.is_some() {
-                            h.blobs.is_empty()
-                        } else {
-                            h.blobs
-                                .iter()
-                                .any(|b| b.sha256 == hash && b.bytes.0 == size)
-                        }
-                }),
-            INTEGRITY,
-        )?;
-        let rev = v["revision"].as_i64().ok_or(INVALID)?;
-        require(rev >= 1 && f["revision"] == rev, INVALID)?;
-        let deleted = v["contentDeleted"] == 1 || v["contentDeleted"] == true;
-        let control = json!({"contentDeleted":deleted,"contentHash":hash,"expectedRevision":rev-1,"expectedState":v["expectedState"],"fileExtension":ext,"fileId":file,"mime":o["mime"],"moduleKey":owner,"objectId":object_id,"requestId":v["requestId"],"size":size,"versionId":version});
-        let mut control = control;
-        if !name.is_empty() {
-            control["path"] = json!(name)
-        }
-        let fingerprint = digest(canonical(&control)?);
-        require(v["requestDigest"] == fingerprint, INTEGRITY)?;
-        if db
-            .prepare("SELECT 1 FROM managed_file_versions WHERE version_id=?1 AND request_digest=?2 UNION ALL SELECT 1 FROM managed_file_branches WHERE version_id=?1 AND request_digest=?2")?
-            .exists([version, &fingerprint])?
+        project_version(db, base, &c.entity_id, Some((unit, mobile)), None)?;
+    }
+    Ok(())
+}
+fn project_records<'a>(
+    db: &Connection,
+    base: &Path,
+    rows: impl Iterator<Item = Result<(Cow<'a, Value>, Option<&'a [Blob]>)>>,
+) -> Result<()> {
+    let mut installed = None;
+    for row in rows {
+        let (state, blobs) = row?;
+        if state["fields"].get("reeflatCollectionSchema").is_none()
+            || state["conflicts"] != json!([])
         {
             continue;
         }
-        let starts_history = v["retiredParent"] == true;
-        let mut replaced_branch = false;
-        let (rev, prior, fingerprint) = if starts_history {
-            let previous = text(&v, "previousVersionId");
+        let owner = text(&state, "domain");
+        let kind = text(&state, "type");
+        let id = text(&state, "entityId");
+        if kind == "reeflat-attachments" && state["deleted"] != true {
+            let manifest: reeflat_contract::foundation::Manifest =
+                serde_json::from_value(state["fields"]["manifest"]["value"].clone())?;
+            let blob = Blob {
+                sha256: manifest.sha256.clone(),
+                bytes: Sequence(manifest.bytes),
+            };
             require(
-                rev > 1
-                    && is_id(previous)
-                    && previous != version
-                    && !db
-                        .prepare("SELECT 1 FROM managed_files WHERE file_id=?")?
-                        .exists([file])?
-                    && unit.changes.iter().any(|c| {
-                        c.kind == "managed-file" && c.entity_id == file && c.base_revision.is_none()
-                    }),
-                CONFLICT,
+                manifest.validate().is_ok()
+                    && manifest.attachment_id == id
+                    && match blobs {
+                        Some(list) => list == std::slice::from_ref(&blob),
+                        None => serde_json::from_value::<Vec<Blob>>(state["blobs"].clone())?
+                            .contains(&blob),
+                    },
+                INTEGRITY,
             )?;
-            db.prepare_cached("INSERT INTO entity_ownerships VALUES(?,'platform','platform','managed-file-version',NULL,?)")?.execute(params![previous,now()])?;
-            (rev, Some(previous.to_string()), fingerprint)
-        } else if mobile {
-            let current=db.query_row("SELECT f.revision,v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision WHERE f.file_id=? AND f.module_key='platform' AND f.logical_path=? AND f.deleted_at IS NULL",params![file,name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
-            require(current.is_some() == (rev > 1), CONFLICT)?;
-            let local = current.as_ref().map_or(0, |row| row.0);
-            control["expectedRevision"] = json!(local);
-            (
-                local.checked_add(1).ok_or(LIMIT)?,
-                current.map(|row| row.1),
-                digest(canonical(&control)?),
-            )
+            windows::project(
+                base,
+                &blob,
+                &format!(".platform/attachments/{}", manifest.sha256),
+            )?;
+        }
+        records::apply_replica(db, &mut installed, owner, kind, id, &state)?;
+    }
+    Ok(())
+}
+fn project_version(
+    db: &Connection,
+    base: &Path,
+    version: &str,
+    source: Option<(&Unit, bool)>,
+    branch: Option<&str>,
+) -> Result<()> {
+    let v = fields(db, "managed-file-version", version)?;
+    let file = text(&v, "fileId");
+    let object_id = text(&v, "objectId");
+    require(
+        v["versionId"] == version
+            && is_id(file)
+            && is_id(object_id)
+            && is_id(text(&v, "requestId")),
+        INVALID,
+    )?;
+    if read_entity(db, "platform", "managed-file", file)?["conflicts"] != json!([]) {
+        return require(source.is_some(), CONFLICT);
+    }
+    let f = fields(db, "managed-file", file)?;
+    let o = fields(db, "file-object", object_id)?;
+    let owner = text(&f, "moduleKey");
+    let name = text(&f, "path");
+    let ext = text(&f, "fileExtension");
+    let relative = relative(owner, object_id)?;
+    let mobile = owner == "platform" && name == "settings/k-mobile-home.json";
+    require(
+        source.is_none_or(|(_, expected)| mobile == expected)
+            && f["fileId"] == file
+            && o["objectId"] == object_id
+            && o["relativePath"] == relative
+            && ext.len() <= 16
+            && ext
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && (name.is_empty()
+                || name
+                    .split('/')
+                    .all(|part| leaf(part) && !part.starts_with('.'))),
+        UNSAFE,
+    )?;
+    let hash = text(&o, "contentHash");
+    let size = o["size"].as_i64().ok_or(INVALID)?;
+    let packed = if let Some(content) = o.get("packedContent") {
+        require(
+            name.starts_with("imports/") && (0..=65536).contains(&size),
+            INVALID,
+        )?;
+        let encoded = content
+            .as_str()
+            .filter(|s| s.len() <= 87384)
+            .ok_or(INVALID)?;
+        let bytes = B64.decode(encoded).map_err(|_| INVALID)?;
+        require(
+            bytes.len() as i64 == size && digest(&bytes) == hash,
+            INTEGRITY,
+        )?;
+        Some(bytes)
+    } else {
+        None
+    };
+    let blob = Blob {
+        sha256: hash.to_owned(),
+        bytes: Sequence(size),
+    };
+    require(hash_valid(hash) && size >= 0, INTEGRITY)?;
+    let declared;
+    let objects = if let Some((unit, _)) = source {
+        &unit
+            .changes
+            .iter()
+            .find(|h| h.domain == "platform" && h.kind == "file-object" && h.entity_id == object_id)
+            .ok_or(INTEGRITY)?
+            .blobs
+    } else {
+        declared = serde_json::from_value::<Vec<Blob>>(
+            read_entity(db, "platform", "file-object", object_id)?["blobs"].take(),
+        )?;
+        &declared
+    };
+    require(
+        if packed.is_some() {
+            objects.is_empty()
         } else {
-            if rev > 1 {
-                replaced_branch = preserve_local_branch(db, base, file, rev, &v)?;
-            }
-            let prior: Option<String> = db
+            objects.as_slice() == std::slice::from_ref(&blob)
+        },
+        INTEGRITY,
+    )?;
+    let rev = v["revision"].as_i64().ok_or(INVALID)?;
+    let current = f["revision"].as_i64().ok_or(INVALID)?;
+    require(
+        rev >= 1 && (current == rev || source.is_none() && rev < current),
+        INVALID,
+    )?;
+    if source.is_none() {
+        references::check_version(
+            db,
+            base,
+            &f,
+            &v,
+            &blob,
+            packed.as_deref(),
+            branch.is_none() && current == rev,
+        )?;
+    }
+    let deleted = v["contentDeleted"] == 1 || v["contentDeleted"] == true;
+    let control = json!({"contentDeleted":deleted,"contentHash":hash,"expectedRevision":rev-1,"expectedState":v["expectedState"],"fileExtension":ext,"fileId":file,"mime":o["mime"],"moduleKey":owner,"objectId":object_id,"requestId":v["requestId"],"size":size,"versionId":version});
+    let mut control = control;
+    if !name.is_empty() {
+        control["path"] = json!(name)
+    }
+    let fingerprint = digest(canonical(&control)?);
+    require(v["requestDigest"] == fingerprint, INTEGRITY)?;
+    if db
+            .prepare("SELECT 1 FROM managed_file_versions WHERE version_id=?1 AND request_digest=?2 UNION ALL SELECT 1 FROM managed_file_branches WHERE version_id=?1 AND request_digest=?2")?
+            .exists([version, &fingerprint])?
+        {
+            return Ok(());
+        }
+    let starts_history = v["retiredParent"] == true;
+    let mut replaced_branch = false;
+    let (rev, prior, fingerprint) = if starts_history {
+        let previous = text(&v, "previousVersionId");
+        require(
+            rev > 1
+                && is_id(previous)
+                && previous != version
+                && !db
+                    .prepare("SELECT 1 FROM managed_files WHERE file_id=?")?
+                    .exists([file])?
+                && source.is_none_or(|(unit, _)| {
+                    unit.changes.iter().any(|c| {
+                        c.kind == "managed-file" && c.entity_id == file && c.base_revision.is_none()
+                    })
+                }),
+            CONFLICT,
+        )?;
+        db.prepare_cached("INSERT INTO entity_ownerships VALUES(?,'platform','platform','managed-file-version',NULL,?)")?.execute(params![previous,now()])?;
+        (rev, Some(previous.to_string()), fingerprint)
+    } else if let Some(winner) = branch {
+        let previous = text(&v, "previousVersionId");
+        require(rev>1 && is_id(previous) && db.prepare_cached("SELECT 1 FROM managed_file_versions WHERE version_id=? AND file_id=? AND revision=? AND previous_version_id=?")?.exists(params![winner,file,rev,previous])?,CONFLICT)?;
+        (rev, Some(previous.to_owned()), fingerprint)
+    } else if mobile {
+        let current=db.query_row("SELECT f.revision,v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision WHERE f.file_id=? AND f.module_key='platform' AND f.logical_path=? AND f.deleted_at IS NULL",params![file,name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+        require(current.is_some() == (rev > 1), CONFLICT)?;
+        let local = current.as_ref().map_or(0, |row| row.0);
+        control["expectedRevision"] = json!(local);
+        (
+            local.checked_add(1).ok_or(LIMIT)?,
+            current.map(|row| row.1),
+            digest(canonical(&control)?),
+        )
+    } else {
+        if rev > 1 && source.is_some() {
+            replaced_branch = preserve_local_branch(db, base, file, rev, &v)?;
+        }
+        let prior: Option<String> = db
             .query_row("SELECT v.version_id FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id WHERE f.file_id=? AND f.module_key=? AND v.revision=? AND (f.revision=v.revision OR ?4 AND f.revision=v.revision+1)", params![file, owner, rev - 1,replaced_branch], |r| r.get(0))
             .optional()?;
-            require(
-                v["previousVersionId"] == json!(prior) && prior.is_some() == (rev > 1),
-                CONFLICT,
-            )?;
-            (rev, prior, fingerprint)
-        };
-        for (id, kind) in [
-            (file, "managed-file"),
-            (version.as_str(), "managed-file-version"),
-            (object_id, "file-object"),
-        ] {
-            if id == file && rev > 1 && !starts_history {
-                continue;
-            }
-            db.prepare_cached(
-                "INSERT INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",
-            )?
-            .execute(params![id, kind])?;
+        require(
+            v["previousVersionId"] == json!(prior) && prior.is_some() == (rev > 1),
+            CONFLICT,
+        )?;
+        (rev, prior, fingerprint)
+    };
+    for (id, kind) in [
+        (file, "managed-file"),
+        (version, "managed-file-version"),
+        (object_id, "file-object"),
+    ] {
+        if id == file && rev > 1 && !starts_history {
+            continue;
         }
-        db.prepare_cached("INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)")?
-            .execute(params![
-                object_id,
-                hash,
-                relative,
-                size,
-                o["mime"].as_str(),
-                o["createdAt"].as_i64(),
-                o["updatedAt"].as_i64()
-            ])?;
+        db.prepare_cached(
+            "INSERT INTO entity_ownerships VALUES(?,'platform','platform',?,NULL,NULL)",
+        )?
+        .execute(params![id, kind])?;
+    }
+    db.prepare_cached("INSERT INTO file_objects VALUES(?,?,?,?,?,?,?,NULL)")?
+        .execute(params![
+            object_id,
+            hash,
+            relative,
+            size,
+            o["mime"].as_str(),
+            o["createdAt"].as_i64(),
+            o["updatedAt"].as_i64()
+        ])?;
+    let insert = if branch.is_some() {
+        "INSERT INTO managed_file_branches VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?)"
+    } else {
         require(
             db.prepare_cached("INSERT INTO managed_files VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at,logical_path=excluded.logical_path WHERE module_key=excluded.module_key AND (revision=excluded.revision-1 OR ?9 AND revision=excluded.revision) AND file_extension=excluded.file_extension")?.execute(params![rev, f["createdAt"].as_i64(), f["updatedAt"].as_i64(), f["deletedAt"].as_i64(), file, owner, ext, name,replaced_branch],
             )? == 1,
             CONFLICT,
         )?;
-        db.prepare_cached("INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)")?
-            .execute(params![
-                rev,
-                v["createdAt"].as_i64(),
-                v["updatedAt"].as_i64(),
-                version,
-                file,
-                object_id,
-                prior,
-                v["requestId"].as_str(),
-                fingerprint,
-                v["expectedState"].as_str(),
-                deleted
-            ])?;
-        if let Some(content) = packed {
-            db.prepare_cached("INSERT INTO file_payloads VALUES(?,?)")?
-                .execute(params![object_id, content])?;
-        } else {
-            windows::project(
-                base,
-                &Blob {
-                    sha256: hash.to_owned(),
-                    bytes: Sequence(size),
-                },
-                &relative,
-            )?;
-        }
+        "INSERT INTO managed_file_versions VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?)"
+    };
+    let mut statement = db.prepare_cached(insert)?;
+    let params = params![
+        rev,
+        v["createdAt"].as_i64(),
+        v["updatedAt"].as_i64(),
+        version,
+        file,
+        object_id,
+        prior,
+        v["requestId"].as_str(),
+        fingerprint,
+        v["expectedState"].as_str(),
+        deleted,
+        branch
+    ];
+    let count = statement.parameter_count();
+    statement.execute(&params[..count])?;
+    if let Some(content) = packed {
+        db.prepare_cached("INSERT INTO file_payloads VALUES(?,?)")?
+            .execute(params![object_id, content])?;
+    } else {
+        windows::project(base, &blob, &relative)?;
     }
     Ok(())
 }
@@ -1187,7 +1243,7 @@ fn choice_blob(db: &Connection, choice: &Value) -> Result<Blob> {
     if let Some(blob) = choice.get("blob") {
         let selected: Blob = serde_json::from_value(blob.clone())?;
         require(
-            (1..=4 << 20).contains(&selected.bytes.0) && hash_valid(&selected.sha256),
+            selected.bytes.0 >= 0 && hash_valid(&selected.sha256),
             INVALID,
         )?;
         return Ok(selected);
@@ -1248,7 +1304,7 @@ impl Root {
             require(hash_valid(text(&document, "priorState")), BAD)?;
             Ok(document["value"].clone())
         };
-        let mut common: Option<Vec<String>> = None;
+        let mut parents = BTreeSet::new();
         let mut branches = vec![];
         let mut hashes = vec![];
         for head in heads {
@@ -1259,44 +1315,14 @@ impl Root {
             }) else {
                 continue;
             };
-            let key = change.key();
-            let mut parents = Vec::new();
-            let mut cursor = unit
-                .transaction
-                .dependencies
-                .iter()
-                .find(|d| d.key == key)
-                .ok_or(BAD)?
-                .head
-                .clone();
-            while !cursor.is_empty() {
-                require(parents.len() < 4096 && !parents.contains(&cursor), BAD)?;
-                let record = transaction(db, &cursor)?.ok_or(BAD)?;
-                let parent: Unit = serde_json::from_value(record["Unit"].clone())?;
-                parents.push(cursor);
-                cursor = parent
-                    .transaction
-                    .dependencies
-                    .iter()
-                    .find(|d| d.key == key)
-                    .ok_or(BAD)?
-                    .head
-                    .clone();
-            }
-            if let Some(earlier) = common.as_mut() {
-                earlier.retain(|id| parents.contains(id));
-            } else {
-                common = Some(parents);
-            }
+            parents.insert(mobile::parent(&unit, &change.key())?);
             branches.push(json!({"head":head,"writerId":unit.transaction.writer_id,"requestId":unit.transaction.request_id,"value":read_document(change)?}));
             hashes.push(head);
         }
         require(hashes.len() >= 2, BAD)?;
         let fingerprint = digest(format!("mobile-home\0{}", hashes.join("\0")));
         let choice = json!({"fileId":file,"conflictFingerprint":item["fingerprint"],"transactionId":item["versions"][0]["transactionId"]});
-        let prior = common.as_ref().and_then(|ids| ids.first()).ok_or(BAD)?;
-        let record = transaction(db, prior)?.ok_or(BAD)?;
-        let parent: Unit = serde_json::from_value(record["Unit"].clone())?;
+        let parent = mobile::ancestor(db, &file, parents)?;
         let value = read_document(
             parent
                 .changes
@@ -1434,12 +1460,23 @@ impl Root {
         request: &str,
         choice: Value,
     ) -> Result<Batch> {
+        self.queue_choice_checked(epoch, generation, request, choice, None)
+    }
+    pub(crate) fn queue_choice_checked(
+        &self,
+        epoch: &str,
+        generation: &str,
+        request: &str,
+        choice: Value,
+        expected_base: Option<&str>,
+    ) -> Result<Batch> {
         let target = self.file_conflicts(&json!({"fileId":choice["fileId"]}))?;
         if let Some(item) =
             target["items"].as_array().ok_or(BAD)?.iter().find(|v| {
                 v["fingerprint"] == choice["conflictFingerprint"] && v["type"].is_string()
             })
         {
+            require(expected_base.is_none(), INVALID)?;
             let entity = self.entity(
                 text(item, "moduleKey"),
                 text(item, "type"),
@@ -1453,8 +1490,17 @@ impl Root {
             return self.queue_unit(epoch, generation, request, vec![change], Some(choice));
         }
         let blob = self.file_choice(&choice)?;
-        self.sync_object(&blob)?;
+        let source = self.sync_object(&blob)?;
         let file = text(&choice, "fileId");
+        let markdown = {
+            let s = self.inner.lock().unwrap();
+            s.check()?;
+            s.db[1].prepare_cached("SELECT 1 FROM managed_files WHERE file_id=? AND module_key='notes' AND file_extension='md' AND logical_path NOT LIKE 'attachments/%'")?.exists([file])?
+        };
+        let mut revisions = json!({});
+        if markdown {
+            references::scan(&mut revisions, source, &blob)?;
+        }
         let s = self.inner.lock().unwrap();
         s.check()?;
         let db = &s.db[1];
@@ -1493,16 +1539,18 @@ impl Root {
             let fingerprint = digest(canonical(&control)?);
             let row = json!({"fileId":file,"objectId":object,"versionId":version,"previousVersionId":previous,"requestDigest":fingerprint,"expectedState":null,"contentDeleted":false,"createdAt":time,"updatedAt":time,"deletedAt":null,"revision":rev+1,"requestId":request});
             let reference = json!({"objectId":object,"contentHash":blob.sha256,"relativePath":relative(&owner,&object)?,"size":blob.bytes.0,"mime":mime,"createdAt":time,"updatedAt":time,"deletedAt":null});
+            revisions["revision"] = json!(rev + 1);
+            revisions["updatedAt"] = json!(time);
+            revisions["deletedAt"] = Value::Null;
+            if markdown {
+                for part in ["bodyRevision", "metadataRevision"] {
+                    if current["fields"].get(part).is_some() && revisions.get(part).is_none() {
+                        revisions[part] = Value::Null;
+                    }
+                }
+            }
             changes[0].fields.extend(
-                row_change(
-                    (db, epoch),
-                    "managed-file",
-                    file,
-                    json!({"revision":rev+1,"updatedAt":time,"deletedAt":null}),
-                    stamp,
-                    vec![],
-                )?
-                .fields,
+                row_change((db, epoch), "managed-file", file, revisions, stamp, vec![])?.fields,
             );
             changes.push(row_change(
                 (db, epoch),
@@ -1522,7 +1570,13 @@ impl Root {
             )?)
         }
         drop(s);
-        self.queue_unit(epoch, generation, request, changes, Some(choice))
+        self.queue_prepared(epoch, generation, request, Some(choice.clone()), |stores| {
+            if let Some(expected) = expected_base {
+                let (version,local)=stores.db[1].query_row("SELECT v.version_id,v.request_id FROM managed_files f JOIN managed_file_versions v ON f.file_id=v.file_id AND f.revision=v.revision WHERE f.file_id=?",[file],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
+                require(attachments::merge_base(&version,&local,text(&choice,"conflictFingerprint"))?==expected, CONFLICT)?;
+            }
+            Ok(changes)
+        })
     }
 }
 

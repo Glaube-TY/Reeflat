@@ -594,6 +594,9 @@ impl Host {
     }
 }
 impl Root {
+    pub(crate) fn generation_replaced(&self) {
+        self.committed(&[json!({"domain":"platform","type":"generation"})])
+    }
     pub(crate) fn committed(&self, changes: &[Value]) {
         if changes.is_empty() {
             return;
@@ -610,11 +613,31 @@ impl Root {
             .iter()
             .any(|change| change["domain"] == "platform" && change["type"] == "managed-file");
         for host in hosts {
-            if selections {
+            let generation = changes
+                .iter()
+                .any(|change| change["domain"] == "platform" && change["type"] == "generation");
+            if selections || generation {
                 host.selections_pending.store(true, Ordering::Release);
                 host.wake.notify_all();
             }
-            host.notify_content(changes, "sync")
+            if generation {
+                let mut domains = host
+                    .bindings
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                domains.extend(host.content.lock().unwrap().keys().cloned());
+                domains.insert("platform".into());
+                let invalidations = domains
+                    .into_iter()
+                    .map(|domain| json!({"domain":domain}))
+                    .collect::<Vec<_>>();
+                host.notify_content(&invalidations, "sync");
+            } else {
+                host.notify_content(changes, "sync")
+            }
         }
     }
 }

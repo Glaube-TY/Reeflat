@@ -355,7 +355,7 @@ impl HubClient {
                     &self.server_key,
                     &response["details"],
                     &probe["position"],
-                    true,
+                    None,
                     &current,
                 )?;
             }
@@ -370,22 +370,14 @@ impl HubClient {
         }
         require(
             response["protocol"] == 2
-                && response["requiredFeatures"]
-                    == json!([SPARSE_FORMAT, STREAM_FORMAT, LIST_FORMAT])
+                && response["requiredFeatures"] == required_features()
                 && response["spaceId"] == probe["spaceId"]
                 && (epoch.is_empty() || response["epoch"] == epoch)
                 && !text(&response, "lease").is_empty(),
             DENY,
         )?;
         if bound {
-            root.accept_seal_checked(
-                epoch,
-                &self.server_key,
-                &response["maintenance"],
-                &probe["position"],
-                false,
-                &current,
-            )?;
+            self.accept_welcome(root, epoch, &response, &probe["position"], &current)?;
         }
         Ok(response)
     }
@@ -585,7 +577,7 @@ impl HubClient {
         let maximum = if sealed {
             WIRE_LIMIT
         } else if object {
-            MAX_OBJECT
+            65536
         } else {
             MAX_PULL
         };
@@ -601,7 +593,9 @@ impl HubClient {
             body.len()
                 <= if sealed {
                     maximum
-                } else if object || target.ends_with("/object-window") {
+                } else if object {
+                    maximum
+                } else if target.ends_with("/object-window") {
                     WIRE_LIMIT
                 } else {
                     ENVELOPE

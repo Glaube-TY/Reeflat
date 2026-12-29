@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod members;
 pub(super) const RETIRED: Error = Error("device_retired");
 pub(super) const PENDING: Error = Error("sync_switch_pending");
 pub(super) const UNSETTLED: Error = Error("sync_switch_unsettled");
@@ -99,7 +100,7 @@ impl Stores {
     }
     pub(super) fn administrator(&self, epoch: &str) -> Result<String> {
         let m = hub::member(&self.db[0], epoch, &self.g.device_id)?.ok_or(DENY)?;
-        require(!m.revoked, DENY)?;
+        require(!m.revoked && !m.retired, DENY)?;
         let msg = format!(
             "reeflat-workspace-sync:2:authority\n{}\n{epoch}\n{}",
             self.g.space_id, m.generation
@@ -119,11 +120,12 @@ impl Stores {
         )?;
         let d = decision(&self.db[1], epoch, "hub")?;
         require(
-            !d["members"]
-                .as_array()
-                .ok_or(BAD)?
-                .iter()
-                .any(|m| m["deviceId"] == device && m["state"] == "retired"),
+            !hub::member(&self.db[0], epoch, device)?.is_some_and(|member| member.retired)
+                && !d["members"]
+                    .as_array()
+                    .ok_or(BAD)?
+                    .iter()
+                    .any(|m| m["deviceId"] == device && m["state"] == "retired"),
             RETIRED,
         )?;
         Ok(d)
@@ -183,7 +185,11 @@ impl Stores {
         while let Some(r) = rows.next()? {
             let device: String = r.get(0)?;
             let m: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
-            if device != self.g.device_id && device != newcomer && m["revoked"] != true {
+            if device != self.g.device_id
+                && device != newcomer
+                && m["revoked"] != true
+                && m["retired"] != true
+            {
                 require(is_id(&device) && is_id(text(&m, "generation")), BAD)?;
                 d["members"].as_array_mut().ok_or(BAD)?.push(json!({"deviceId":device,"generation":m["generation"],"platform":text(&m,"platform"),"state":"waiting"}));
             }
@@ -220,6 +226,11 @@ impl Stores {
                         .iter_mut()
                         .find(|m| m["deviceId"] == v["deviceId"] && m["state"] == "waiting")
                         .ok_or(CONFLICT)?;
+                    let changed = self.db[0].execute(
+                        "UPDATE app_settings SET value_json=json_set(value_json,'$.retired',json('true')) WHERE scope=? AND setting_key=? AND json_extract(value_json,'$.generation')=?",
+                        params![format!("sync-v1-members:{epoch}"), text(m,"deviceId"), text(m,"generation")],
+                    )?;
+                    require(changed == 1, CONFLICT)?;
                     m["state"] = json!("retired");
                     Ok(())
                 }
@@ -402,7 +413,10 @@ impl Root {
         position: &Value,
         retired: bool,
     ) -> Result<()> {
-        self.accept_seal_checked(epoch, server, seal, position, retired, &|| Ok(()))
+        let peers = (!retired)
+            .then(|| members::receive(epoch, seal, |_| Err(MISSING)))
+            .transpose()?;
+        self.accept_seal_checked(epoch, server, seal, position, peers.as_ref(), &|| Ok(()))
     }
     pub(in crate::workspace) fn accept_seal_checked(
         &self,
@@ -410,9 +424,10 @@ impl Root {
         server: &str,
         seal: &Value,
         position: &Value,
-        retired: bool,
+        peers: Option<&Connection>,
         current: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        let retired = peers.is_none();
         let s = self.inner.lock().unwrap();
         s.check()?;
         current()?;
@@ -434,7 +449,10 @@ impl Root {
                 },
             BAD,
         )?;
-        if !retired {
+        let controls = s.db[0].unchecked_transaction()?;
+        if let Some(peers) = peers {
+            members::install(&s, &controls, epoch, seal, peers)?;
+            current()?;
             s.ensure_history_boundary(epoch)?;
         }
         let receipt = &seal["receipt"];
@@ -478,36 +496,10 @@ impl Root {
             }
             Ok(())
         })?;
-        if !retired && let Some(peers) = seal["peers"].as_array() {
-            require(peers.len() <= 128, LIMIT)?;
-            let tx = s.db[0].unchecked_transaction()?;
-            for peer in peers {
-                let device = text(peer, "device");
-                let membership = text(peer, "membership");
-                let member: hub::Member = serde_json::from_str(membership)?;
-                require(
-                    is_id(device)
-                        && is_id(&member.generation)
-                        && B64.decode(&member.public_key).is_ok_and(|k| k.len() == 32),
-                    INVALID,
-                )?;
-                if device == s.g.device_id {
-                    require(
-                        !member.revoked
-                            && member.generation == seal["memberGeneration"]
-                            && member.public_key
-                                == B64.encode(s.sync_key()?.verifying_key().as_bytes()),
-                        DENIED,
-                    )?;
-                }
-                let scope = format!("sync-v1-members:{epoch}");
-                tx.execute("INSERT INTO app_settings VALUES(?,?,?,?) ON CONFLICT(scope,setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at WHERE value_json<>excluded.value_json",params![scope,device,membership,now()])?;
-            }
-            tx.commit()?;
-        }
         if !retired && binding["memberGeneration"] != d["memberGeneration"] {
-            s.db[0].execute("UPDATE app_settings SET value_json=json_set(value_json,'$.memberGeneration',?) WHERE scope=? AND setting_key='sync-v1-binding'",params![text(&d,"memberGeneration"),format!("device:{}",s.g.device_id)])?;
+            controls.execute("UPDATE app_settings SET value_json=json_set(value_json,'$.memberGeneration',?) WHERE scope=? AND setting_key='sync-v1-binding'",params![text(&d,"memberGeneration"),format!("device:{}",s.g.device_id)])?;
         }
+        controls.commit()?;
         Ok(())
     }
 }

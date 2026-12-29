@@ -1,4 +1,5 @@
 use super::*;
+mod checkpoint;
 mod maintenance;
 mod memory;
 mod mobile;
@@ -27,7 +28,7 @@ fn ticket(r: &Root, account: &str, at: i64) -> Result<String> {
 }
 #[test]
 fn oracle() -> Result<()> {
-    let handshake = json!({"requiredFeatures":[SPARSE_FORMAT,STREAM_FORMAT,LIST_FORMAT],"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
+    let handshake = json!({"requiredFeatures":required_features(),"protocol":2,"spaceId":"space","deviceId":"device","epoch":null,"afterSeq":Sequence(9007199254740993),"domains":{"notes":1},"entitlement":"","nonce":"nonce","devicePublicKey":"key","deviceSignature":""});
     for v in [
         json!("01"),
         json!("-1"),
@@ -181,12 +182,15 @@ fn hosted_test_pin() -> Result<String> {
 }
 #[test]
 fn signed_local_echo_skips_business_writes() -> Result<()> {
-    let (directory, _proof, root) = create()?;
+    let (_directory, _proof, root) = create()?;
     root.prepare_sync_identity()?;
-    let stores = root.inner.lock().unwrap();
-    let db = stores.db[1].unchecked_transaction()?;
     let epoch = id()?;
     let member = id()?;
+    let (_, request, _) = engine::managed::documents::write_note(&root, 16384, "local")?;
+    let stores = root.inner.lock().unwrap();
+    let db = stores.db[1].unchecked_transaction()?;
+    let changes = engine::managed::documents::note_changes(&db, &stores.path, &request, &epoch)?;
+    let note = stores.signed_batch(&epoch, &member, &request, changes, None)?;
     for table in [
         "workspaces",
         "workspace_panels",
@@ -208,12 +212,14 @@ fn signed_local_echo_skips_business_writes() -> Result<()> {
             )).expect("business write guard");
         }
     }
+    let (_, outcome) = engine::project_unit(&db, &stores.path, &note.units[0], None)?;
+    assert_eq!(outcome["echo"], true);
+    assert_eq!(outcome["state"], "accepted");
+    assert!(!db.prepare("SELECT 1 FROM sync_pending")?.exists([])?);
     for (domain, kind) in [
         ("platform", "workspace"),
         ("platform", "workspace-panel"),
         ("platform", "user-preferences"),
-        ("platform", "managed-file"),
-        ("platform", "managed-file-version"),
         ("notes", "note"),
         ("tasks", "task"),
         ("journal", "entry"),
@@ -231,7 +237,7 @@ fn signed_local_echo_skips_business_writes() -> Result<()> {
             .expect("signed local operation");
         let unit = &batch.units[0];
         let (_, outcome) =
-            engine::project_unit(&db, directory.path(), unit, None).expect("project echo");
+            engine::project_unit(&db, &stores.path, unit, None).expect("project echo");
         assert_eq!(outcome["echo"], true, "{domain}/{kind}");
         assert_eq!(outcome["state"], "accepted");
         assert!(!db.prepare("SELECT 1 FROM sync_pending")?.exists([])?);
@@ -618,12 +624,21 @@ fn three_devices() -> Result<()> {
         a.entity("content", "entry", &entity)?,
         b.entity("content", "entry", &entity)?
     );
-    hub.revoke(&b.generation().device_id)?;
-    assert_eq!(hub.grant(other, at), Err(Error("device_revoked")));
+    let removed = join("removed")?;
+    let welcome_removed = welcome(&removed, at)?;
+    let stale = text(&welcome_removed, "lease");
+    hub.revoke(&removed.generation().device_id)?;
+    assert_eq!(hub.grant(stale, at), Err(Error("device_revoked")));
     assert_ne!(hub.grant("invalid", at), Err(Error("device_revoked")));
-    assert!(welcome(&b, at).is_err());
-    hub.approve(&b.generation().device_id, &b.prepare_sync_identity()?)?;
-    assert!(hub.pull(other, Sequence(2), 16, at).is_err());
+    assert!(welcome(&removed, at).is_err());
+    assert_eq!(
+        hub.approve(
+            &removed.generation().device_id,
+            &removed.prepare_sync_identity()?
+        ),
+        Err(Error("device_revoked"))
+    );
+    assert!(hub.pull(stale, Sequence(2), 16, at).is_err());
     let second = welcome(&b, at)?;
     let other = text(&second, "lease");
     for _ in 0..8 {
@@ -707,7 +722,10 @@ fn three_devices() -> Result<()> {
     assert!(c.install_cold(&cut, anchor(), &changed[..], limit).is_err());
     assert_eq!(before, c.generation());
     let events = c.install_cold(&cut, anchor(), &wire[..], (MAX_OBJECT * 4) as u64)?;
-    assert_eq!(events.len(), 11);
+    assert_eq!(
+        events,
+        [json!({"domain":"platform","type":"generation","serverSeq":11})]
+    );
     assert_ne!(before, c.generation());
     assert_eq!(c.watermark(&epoch)?, (11, 0, 11));
     assert_eq!(c.sync_object(&blob)?.metadata()?.len(), MAX_OBJECT as u64);
@@ -1474,7 +1492,25 @@ fn membership_and_baseline() -> Result<()> {
             ),
         )?;
     }
-    assert_eq!(hub.approve(&id()?, &a.prepare_sync_identity()?), Err(DENY));
+    let extra = id()?;
+    let public = B64.encode(
+        SigningKey::from_bytes(&[128; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    hub.approve(&extra, &public)?;
+    hub.revoke(&extra)?;
+    assert_eq!(hub.approve(&extra, &public), Err(Error("device_revoked")));
+    let peer_key = B64.encode(
+        SigningKey::from_bytes(&[129; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    hub.approve(&id()?, &peer_key)?;
+    eprintln!(
+        "S11L3 {}",
+        json!({"approved":130,"revoked":1,"resurrection":false})
+    );
     {
         let s = a.inner.lock().unwrap();
         s.db[1].execute(
@@ -1520,7 +1556,7 @@ fn membership_and_baseline() -> Result<()> {
     assert_eq!(prefix.len(), 1);
     assert_eq!(a.watermark(&epoch)?.0, 2);
     assert_eq!(hub.push(token, &[&good], ms)?, prefix);
-    println!("MEMBERS cap=128 denied=129 baseline=2 expired=410 prefix=1 replay=1");
+    println!("MEMBERS approved=130 denied_revoked=1 baseline=2 expired=410 prefix=1 replay=1");
     Ok(())
 }
 #[test]

@@ -50,7 +50,6 @@ pub(super) fn member(object: &Object, owner: Option<&str>) -> Result<()> {
 impl Front {
     pub(super) fn validate_format(&self) -> Result<()> {
         let valid = match (self.recycle_generation, self.list_format.as_deref()) {
-            (None, None) => legacy(&self.page.key),
             (Some(generation), Some(LIST_FORMAT)) => {
                 generation == self.revision && batch_revision(&self.page.key) == Some(generation)
             }
@@ -134,19 +133,37 @@ impl Page {
     }
 }
 
-#[derive(Default)]
 struct Inventory {
-    remaining: BTreeSet<String>,
-    retained: BTreeSet<String>,
-    closed: BTreeMap<u64, String>,
+    db: Connection,
 }
 
 impl Inventory {
-    fn retain(&mut self, object: &Object) -> Result<()> {
-        if self.retained.insert(object.key.clone()) {
-            require(self.remaining.remove(&object.key), MISSING)?;
-        }
-        Ok(())
+    fn new() -> Result<Self> {
+        let db = storage::listing::ledger()?;
+        db.execute_batch(
+            "CREATE TABLE closed(revision TEXT PRIMARY KEY, parent TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE reclaim(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, class INTEGER NOT NULL, key TEXT UNIQUE, hash TEXT NOT NULL);
+             CREATE INDEX deletion_order ON reclaim(owner,class,id DESC)",
+        )?;
+        Ok(Self { db })
+    }
+    fn retain(&self, object: &Object) -> Result<()> {
+        let rows = self
+            .db
+            .prepare_cached("UPDATE names SET live=? WHERE key=? AND live IS NULL")?
+            .execute(params![object.hash, object.key])?;
+        require(rows == 1, MISSING)
+    }
+
+    fn candidate(&self, owner: &str, object: &Object, class: u8) -> Result<()> {
+        let rows = self
+            .db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO reclaim(owner,class,key,hash)
+             SELECT ?,?,key,? FROM names WHERE key=? AND live IS NULL",
+            )?
+            .execute(params![owner, class, object.hash, object.key])?;
+        require(rows == 1, INTEGRITY)
     }
 
     fn inspect(
@@ -156,15 +173,26 @@ impl Inventory {
         live: &Barrier,
         mark: &Mark,
     ) -> Result<()> {
-        self.remaining = bucket.endpoint.inventory(false)?;
-        require(self.remaining.remove(HEAD), MISSING)?;
+        bucket.endpoint.listing(&self.db, false)?;
+        require(
+            self.db.execute("DELETE FROM names WHERE key=?", [HEAD])? == 1,
+            MISSING,
+        )?;
         let mut expected = mark.hash.clone();
         let mut mode = live.clone();
         let mut current = Some(Head::parse(&bucket.endpoint.head()?.ok_or(MISSING)?.body)?);
         let mut revision = mark.revision;
         let mut fenced = mark.fenced;
+        let mut keys = bucket.keys.duplicate()?;
         while let Some(head) = current {
-            let keys = bucket.keys.ancestor(&head.header)?;
+            if keys.header.generation != head.header.generation {
+                require(
+                    keys.header.generation == head.header.generation.checked_add(1).ok_or(STALE)?,
+                    STALE,
+                )?;
+                self.retain(keys.history_page().ok_or(STALE)?)?;
+            }
+            keys.rewind(bucket.endpoint, &head.header)?;
             let verified = head.verify(&keys, account, &mode, false, revision < mark.revision)?;
             let front = verified.front;
             require(
@@ -177,10 +205,9 @@ impl Inventory {
             self.retain(&front.page)?;
             let bytes = keys.download(bucket.endpoint, &front.page, None)?;
             let page: Page = serde_json::from_slice(&bytes)?;
-            let objects = references(&keys, bucket.endpoint, &page, owner)?;
-            for object in objects {
-                self.retain(&object)?;
-            }
+            references(&keys, bucket.endpoint, &page, owner, |object, _| {
+                self.retain(object)
+            })?;
             if let Some(snapshot) = &page.snapshot {
                 require(
                     revision == 1 && snapshot.digest()? == bucket.keys.baseline(),
@@ -189,20 +216,18 @@ impl Inventory {
                 let mut next = snapshot.last.clone();
                 while let Some(fragment) = next {
                     member(&fragment, None)?;
-                    require(!self.retained.contains(&fragment.key), INTEGRITY)?;
                     self.retain(&fragment)?;
                     let bytes = keys.download(bucket.endpoint, &fragment, None)?;
                     let history: HistoryPage = serde_json::from_slice(&bytes)?;
                     let files = transfer::attachments(&history.records)?;
-                    for object in indexed_parts(
+                    indexed_parts(
                         &keys,
                         bucket.endpoint,
                         history.files,
                         files.into_values(),
                         None,
-                    )? {
-                        self.retain(&object)?;
-                    }
+                        |object, _| self.retain(object),
+                    )?;
                     next = history.previous;
                 }
             }
@@ -213,17 +238,22 @@ impl Inventory {
                 && page.handover.is_none()
                 && page.snapshot.is_none()
             {
-                self.closed.insert(revision, front.previous.clone());
+                self.db
+                    .prepare_cached("INSERT INTO closed VALUES(?,?)")?
+                    .execute(params![revision.to_string(), front.previous])?;
             }
             mode = front.mode;
             current = page.previous;
             expected = front.previous;
             revision = revision.checked_sub(1).ok_or(STALE)?;
         }
-        require(revision == 0 && expected.is_empty(), STALE)
+        require(
+            revision == 0 && expected.is_empty() && keys.header.generation == 1,
+            STALE,
+        )
     }
 
-    fn orphan(&self, bucket: &Bucket<'_>, key: &str, parent: &str) -> Result<Vec<Object>> {
+    fn orphan(&self, bucket: &Bucket<'_>, key: &str, parent: &str) -> Result<()> {
         let response = bucket.endpoint.get(key, MAX_PACKET)?.ok_or(MISSING)?;
         let manifest = Object {
             key: key.into(),
@@ -241,16 +271,14 @@ impl Inventory {
                 && digest(encode(page.previous.as_ref().ok_or(STALE)?)?) == parent,
             STALE,
         )?;
-        let mut objects = references(&bucket.keys, bucket.endpoint, &page, Some(key))?;
-        let mut unique = BTreeSet::new();
-        for object in &objects {
-            require(
-                !self.retained.contains(&object.key) && unique.insert(&object.key),
-                INTEGRITY,
-            )?;
-        }
-        objects.push(manifest);
-        Ok(objects)
+        references(
+            &bucket.keys,
+            bucket.endpoint,
+            &page,
+            Some(key),
+            |object, class| self.candidate(key, object, class),
+        )?;
+        self.candidate(key, &manifest, 2)
     }
 }
 
@@ -259,13 +287,20 @@ fn references(
     endpoint: &Endpoint,
     page: &Page,
     owner: Option<&str>,
-) -> Result<Vec<Object>> {
+    mut visit: impl FnMut(&Object, u8) -> Result<()>,
+) -> Result<()> {
     let mut expected = blobs(&page.batches)?;
     if page.index.is_some() {
         require(owner.is_some() && page.files.is_empty(), INTEGRITY)?;
-        return indexed_parts(keys, endpoint, page.index.clone(), expected.values(), owner);
+        return indexed_parts(
+            keys,
+            endpoint,
+            page.index.clone(),
+            expected.values(),
+            owner,
+            visit,
+        );
     }
-    let mut objects = vec![];
     for map in &page.files {
         let blob = map.blob();
         require(
@@ -275,57 +310,70 @@ fn references(
         )?;
         for object in &map.parts {
             member(object, owner)?;
-            objects.push(object.clone());
+            visit(object, 0)?;
         }
     }
-    require(expected.is_empty(), MISSING)?;
-    Ok(objects)
+    require(expected.is_empty(), MISSING)
 }
 
 fn indexed_parts<'a>(
     keys: &Keyring,
     endpoint: &Endpoint,
-    mut next: Option<Object>,
+    next: Option<Object>,
     mut files: impl Iterator<Item = &'a Blob>,
     owner: Option<&str>,
-) -> Result<Vec<Object>> {
-    let mut remaining = files.try_fold(0u64, |count, blob| {
+    visit: impl FnMut(&Object, u8) -> Result<()>,
+) -> Result<()> {
+    let remaining = files.try_fold(0u64, |count, blob| {
         let bytes = u64::try_from(blob.bytes.0).map_err(|_| INTEGRITY)?;
         count
             .checked_add(bytes.div_ceil(OBJECT as u64))
             .ok_or(LIMIT)
     })?;
-    require(remaining <= 131072, LIMIT)?;
-    let mut parts = Vec::new();
-    let mut pages = Vec::new();
+    walk_parts(
+        next,
+        remaining,
+        owner,
+        |object| {
+            let bytes = keys.download(endpoint, object, None)?;
+            Ok(serde_json::from_slice(&bytes)?)
+        },
+        visit,
+    )
+}
+
+fn walk_parts(
+    mut next: Option<Object>,
+    mut remaining: u64,
+    owner: Option<&str>,
+    mut fetch: impl FnMut(&Object) -> Result<IndexPage>,
+    mut visit: impl FnMut(&Object, u8) -> Result<()>,
+) -> Result<()> {
     while let Some(object) = next {
         member(&object, owner)?;
         require(remaining > 0, INTEGRITY)?;
-        let bytes = keys.download(endpoint, &object, None)?;
-        let index: IndexPage = serde_json::from_slice(&bytes)?;
+        visit(&object, 1)?;
+        let index = fetch(&object)?;
         let expected = (remaining - 1) % PARTS_PER_PAGE as u64 + 1;
         require(index.parts.len() as u64 == expected, INTEGRITY)?;
         for part in index.parts {
             member(&part, owner)?;
-            parts.push(part);
+            visit(&part, 0)?;
         }
         remaining -= expected;
-        pages.push(object);
         next = index.previous;
     }
-    require(remaining == 0, MISSING)?;
-    parts.extend(pages.into_iter().rev());
-    Ok(parts)
+    require(remaining == 0, MISSING)
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Analysis {
     complete: bool,
-    objects: usize,
-    retained: usize,
-    candidates: usize,
-    owned: usize,
+    objects: u64,
+    retained: u64,
+    candidates: u64,
+    owned: u64,
     removed: u64,
     removed_bytes: Sequence,
     conditional_delete: bool,
@@ -379,67 +427,134 @@ impl Bucket<'_> {
         let mark = root.bucket_mark(&self.keys)?;
         require(mark.ready && mark.handover.is_none(), STALE)?;
         self.authorize_maintenance(root, account, &live, &mark)?;
-        let mut inventory = Inventory::default();
+        let mut inventory = Inventory::new()?;
         let mut report = Analysis::default();
         match inventory.inspect(self, account, &live, &mark) {
             Ok(()) => report.complete = true,
             Err(OLD | LIMIT | MISSING | INTEGRITY) => return Ok(serde_json::to_value(report)?),
             Err(error) => return Err(error),
         }
-        report.retained = inventory.retained.len();
-        report.candidates = inventory.remaining.len();
-        report.objects = report.retained + report.candidates;
-        let mut groups = Vec::new();
-        for name in &inventory.remaining {
-            let Some(parent) =
-                batch_revision(name).and_then(|number| inventory.closed.get(&number))
-            else {
+        (report.objects, report.retained) =
+            inventory
+                .db
+                .query_row("SELECT count(*),count(live) FROM names", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        report.candidates = report.objects - report.retained;
+        let mut names = inventory
+            .db
+            .prepare("SELECT key FROM names WHERE live IS NULL ORDER BY key")?;
+        for item in names.query_map([], |row| row.get::<_, String>(0))? {
+            let name = item?;
+            let Some(revision) = batch_revision(&name) else {
                 continue;
             };
-            match inventory.orphan(self, name, parent) {
-                Ok(objects) => {
-                    report.owned += objects.len();
-                    groups.push(objects);
-                }
-                Err(STALE) => (),
-                Err(_) => report.complete = false,
+            let parent: Option<String> = inventory
+                .db
+                .prepare_cached("SELECT parent FROM closed WHERE revision=?")?
+                .query_row([revision.to_string()], |row| row.get(0))
+                .optional()?;
+            let Some(parent) = parent else { continue };
+            match inventory.orphan(self, &name, &parent) {
+                Ok(()) | Err(STALE) => (),
+                Err(_) => return Ok(serde_json::to_value(Analysis::default())?),
             }
         }
+        report.owned = inventory
+            .db
+            .query_row("SELECT count(*) FROM reclaim", [], |row| row.get(0))?;
         self.authorize_maintenance(root, account, &live, &mark)?;
-        if reclaim && report.complete && !groups.is_empty() {
+        if reclaim && report.owned > 0 {
             report.conditional_delete = self.endpoint.probe_delete().unwrap_or(false);
             if report.conditional_delete {
                 let mut deadline = self.authorize_maintenance(root, account, &live, &mark)?;
-                for group in groups {
-                    for object in group {
-                        let Some(reply) = self.endpoint.get(&object.key, MAX_PACKET)? else {
-                            continue;
-                        };
-                        if digest(&reply.body) != object.hash {
-                            report.complete = false;
-                            break;
-                        }
-                        if Instant::now() >= deadline
-                            || report.removed != 0 && report.removed.is_multiple_of(16)
-                        {
-                            deadline = self.authorize_maintenance(root, account, &live, &mark)?;
-                        }
-                        require(
-                            Instant::now() < deadline
-                                && (account.permits)(live.term, live.member_gen),
-                            STALE,
-                        )?;
-                        self.endpoint.conditional_delete(&object.key, &reply.tag)?;
-                        report.removed += 1;
-                        report.removed_bytes.0 = report
-                            .removed_bytes
-                            .0
-                            .checked_add(reply.body.len() as i64)
-                            .ok_or(LIMIT)?;
+                let mut selected = inventory
+                    .db
+                    .prepare("SELECT key,hash FROM reclaim ORDER BY owner,class,id DESC")?;
+                let mut rows = selected.query([])?;
+                while let Some(row) = rows.next()? {
+                    let object = Object {
+                        key: row.get(0)?,
+                        hash: row.get(1)?,
+                    };
+                    let Some(reply) = self.endpoint.get(&object.key, MAX_PACKET)? else {
+                        continue;
+                    };
+                    if digest(&reply.body) != object.hash {
+                        report.complete = false;
+                        break;
                     }
+                    if Instant::now() >= deadline
+                        || report.removed != 0 && report.removed.is_multiple_of(16)
+                    {
+                        deadline = self.authorize_maintenance(root, account, &live, &mark)?;
+                    }
+                    require(
+                        Instant::now() < deadline && (account.permits)(live.term, live.member_gen),
+                        STALE,
+                    )?;
+                    self.endpoint.conditional_delete(&object.key, &reply.tag)?;
+                    report.removed += 1;
+                    report.removed_bytes.0 = report
+                        .removed_bytes
+                        .0
+                        .checked_add(reply.body.len() as i64)
+                        .ok_or(LIMIT)?;
                 }
             }
         }
         Ok(serde_json::to_value(report)?)
     }
+}
+
+#[test]
+#[ignore]
+fn streamed_inventory_marks_more_than_131072_parts() -> Result<()> {
+    let inventory = Inventory::new()?;
+    let count = 131_073;
+    let pages = 33;
+    let object = |number: u64| Object {
+        key: format!("{number:048x}"),
+        hash: digest(number.to_le_bytes()),
+    };
+    let mut listed = inventory
+        .db
+        .prepare_cached("INSERT INTO names(key) VALUES(?)")?;
+    for number in 1..=count + pages {
+        listed.execute([object(number).key])?;
+    }
+    let mut remaining = count;
+    let mut visited = 0;
+    walk_parts(
+        Some(object(count + pages)),
+        count,
+        None,
+        |page| {
+            let number = count + pages - visited;
+            assert_eq!(page.key, object(number).key);
+            let end = remaining;
+            remaining -= (end - 1) % PARTS_PER_PAGE as u64 + 1;
+            visited += 1;
+            Ok(IndexPage {
+                previous: (remaining != 0).then(|| object(number - 1)),
+                parts: (remaining + 1..=end).map(object).collect(),
+            })
+        },
+        |part, _| inventory.retain(part),
+    )?;
+    assert_eq!(visited, pages);
+    assert_eq!(
+        inventory
+            .db
+            .query_row("SELECT count(live) FROM names", [], |r| r.get::<_, u64>(0))?,
+        count + pages
+    );
+    assert!(inventory.candidate("miss", &object(1), 0).is_err());
+    assert!(inventory.candidate("miss", &object(0), 0).is_err());
+    assert!(walk_parts(None, count, None, |_| Err(BAD), |_, _| Ok(())).is_err());
+    eprintln!(
+        "S11L3 {}",
+        json!({"parts":count,"indexPages":visited,"unlistedRejected":true,"activeRejected":true})
+    );
+    Ok(())
 }

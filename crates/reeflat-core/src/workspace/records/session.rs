@@ -120,12 +120,9 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "files.conflicts.resolve" => (
             true,
-            "requestId conflictFingerprint fileId transactionId ?blob ?sourceBase64",
+            "requestId conflictFingerprint fileId transactionId ?action ?baseVersionId ?chunk ?offset ?upload ?finish ?candidate",
         ),
-        "files.conflicts.outcome" => (
-            false,
-            "requestId conflictFingerprint fileId transactionId ?blob ?sourceBase64",
-        ),
+        "files.conflicts.outcome" => (false, "requestId conflictFingerprint fileId transactionId"),
         "files.lookup" => (false, "path ?logicalOnly"),
         "files.index.rebuild" => (false, "?cursor"),
         "files.search" => (false, "query ?limit ?cursor ?markdown ?literal"),
@@ -239,6 +236,8 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                     })
                 }),
                 "attachment" if operation == "files.upload.begin" => item.is_object(),
+                "candidate" if operation == "files.conflicts.resolve" => item.is_object(),
+                "finish" if operation == "files.conflicts.resolve" => item.is_boolean(),
                 "jobId" | "reuseTicket" | "entityId" | "fileId" | "requestId" | "versionId"
                 | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
@@ -249,6 +248,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                         operation,
                         "files.read.chunk"
                             | "files.conflicts.read"
+                            | "files.conflicts.resolve"
                             | "files.upload.read"
                             | "files.upload.append"
                             | "files.upload.begin"
@@ -357,13 +357,19 @@ impl Session<'_> {
         self.read_page(&query, "data.list", false)
     }
     pub fn execute(&self, operation: &str, input: &[u8]) -> Result<Value> {
-        let (write, request) = arguments(operation, input)?;
+        let (write, mut request) = arguments(operation, input)?;
         self.check(write)?;
         if matches!(
             operation,
             "data.get" | "data.list" | "data.aggregate" | "data.search"
         ) {
             return self.read_page(&request, operation, true);
+        }
+        if operation == "files.conflicts.resolve" {
+            if let Some(reply) = self.merge_candidate(&mut request)? {
+                self.check(true)?;
+                return Ok(reply);
+            }
         }
         if operation == "system.files.open" {
             return self.open_external(&request);

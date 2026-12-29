@@ -281,12 +281,12 @@ impl Bucket<'_> {
                 && root.watermark(epoch)?.0 <= through,
             STALE,
         )?;
-        let folder = {
+        let base = {
             let stores = root.inner.lock().unwrap();
             self.archive_binding(&stores, &origin)?;
-            stores.path.join("files/.platform/transfers")
+            stores.path.clone()
         };
-        let stage = Staging::new(&folder)?;
+        let stage = Staging::new(&base.join("files/.platform/transfers"))?;
         let mut pages = Spool::default();
         let mut next = snapshot.last.clone();
         let mut before = through;
@@ -314,6 +314,9 @@ impl Bucket<'_> {
         require(before == 0, MISSING)?;
         while !pages.head.is_empty() {
             let records: Vec<HistoryRecord> = pages.pop(&stage, &self.keys)?;
+            for record in &records {
+                record.preflight(&base)?;
+            }
             let cursor = root.drain_history(epoch)?;
             permit.renew(root)?;
             let mut stores = root.inner.lock().unwrap();

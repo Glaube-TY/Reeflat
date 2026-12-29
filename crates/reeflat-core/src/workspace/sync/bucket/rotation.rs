@@ -18,10 +18,9 @@ impl Head {
         mark: &Mark,
     ) -> Result<()> {
         keys.matches(&account.account, mode)?;
+        self.header.scope()?;
         require(
-            self.header.slot == keys.header.slot
-                && self.header.generation > keys.header.generation
-                && self.header.generation <= 128,
+            self.header.slot == keys.header.slot && self.header.generation > keys.header.generation,
             STALE,
         )?;
         let packet = B64
@@ -110,7 +109,7 @@ impl Root {
         let mode = account.mode()?;
         let (mark, current) = bucket.pull(self, account, &mode)?;
         require(mark.ready && mark.handover.is_none(), STALE)?;
-        let keys = bucket.keys.rotate(password, next)?;
+        let keys = bucket.keys.rotate(&endpoint, password, next)?;
         let updated = Bucket {
             endpoint: &endpoint,
             keys,
@@ -152,7 +151,12 @@ impl Root {
         let head = Head::parse(&current.body)?;
         head.check_rotation(&prior.keys, account, &mode, &self.bucket_mark(&prior.keys)?)?;
         let keys = head.header.open(password)?;
-        require(keys.includes(&prior.keys), DENY)?;
+        let mut reader = keys.duplicate()?;
+        reader.rewind(&endpoint, &prior.keys.header)?;
+        require(
+            *reader.unlock_material()? == *prior.keys.unlock_material()?,
+            DENY,
+        )?;
         head.verify(&keys, account, &mode, false, false)?;
         require(account.mode()? == mode, STALE)?;
         let bucket = Bucket {
@@ -173,24 +177,36 @@ fn history_remains_readable_after_two_rotations() -> Result<()> {
         term: 1,
         member_gen: 1,
     };
+    let provider = tests::local::Store::new()?;
+    let endpoint = provider.endpoint()?;
     let initial = Keyring::create("initial password", "account", &id()?, &mode)?;
     let original = initial.control(b"first")?;
     assert!(matches!(
-        initial.rotate("wrong password", "third password"),
+        initial.rotate(&endpoint, "wrong password", "third password"),
         Err(Error("sync_old_password_mismatch"))
     ));
-    let second = initial.rotate("initial password", "second password")?;
+    let second = initial.rotate(&endpoint, "initial password", "second password")?;
     let next = second.control(b"second")?;
-    let third = second.rotate("second password", "third password")?;
+    let third = second.rotate(&endpoint, "second password", "third password")?;
     assert!(third.header.open("second password").is_err());
     assert!(initial.read_control(&next).is_err());
+    let mut reader = third.duplicate()?;
+    reader.rewind(&endpoint, &second.header)?;
+    assert_eq!(reader.read_control(&next)?, b"second");
+    reader.rewind(&endpoint, &initial.header)?;
+    assert_eq!(reader.read_control(&original)?, b"first");
+    let page = third.history_page().ok_or(MISSING)?;
+    let stored = endpoint.get(&page.key, MAX_PACKET)?.ok_or(MISSING)?;
+    endpoint.put(&page.key, &stored.tag, b"torn")?;
     assert_eq!(
-        third.ancestor(&initial.header)?.read_control(&original)?,
-        b"first"
+        third.duplicate()?.rewind(&endpoint, &initial.header),
+        Err(INTEGRITY)
     );
+    let torn = endpoint.get(&page.key, MAX_PACKET)?.ok_or(MISSING)?;
+    endpoint.remove_block(&page.key, &torn.tag)?;
     assert_eq!(
-        third.ancestor(&second.header)?.read_control(&next)?,
-        b"second"
+        third.duplicate()?.rewind(&endpoint, &initial.header),
+        Err(MISSING)
     );
     Ok(())
 }

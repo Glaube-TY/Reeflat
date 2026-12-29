@@ -1,5 +1,5 @@
 use super::*;
-pub const COLD_MEDIA: &str = "application/vnd.reeflat.cold-v1+segments";
+pub const COLD_MEDIA: &str = "application/vnd.reeflat.cold-v2+segments";
 const BLOCK: usize = BLOCK_BYTES;
 const SEGMENT: usize = 64 << 20;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -45,7 +45,8 @@ impl ColdCut {
                 && hash_valid(&self.state)
                 && hash_valid(&self.history)
                 && (0..=1).contains(&self.floor_seq.0)
-                && self.latest_seq > self.floor_seq,
+                && self.latest_seq >= self.floor_seq
+                && self.latest_seq.0 > 0,
             DENY,
         )
     }

@@ -225,8 +225,7 @@ impl Host {
                 db.execute(&format!("DELETE FROM {table}{filter}"), [])?;
             }
             db.execute("INSERT OR REPLACE INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES (0,?,'switch','review',?)",params![domain,encode(&plan["review"])?])?;
-            db.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) SELECT 1,domain,type,entity_id,CAST(json_object('domain',domain,'type',type,'entityId',entity_id,'revision',CAST(revision AS TEXT),'deleted',deleted,'fields',json(CAST(fields AS TEXT)),'blobs',json(CAST(blobs AS TEXT))) AS BLOB) FROM sync_entity_clock",[])?;
-            let floor = i64::from(count(&db, "SELECT count(*) FROM sync_entity_clock")? > 0);
+            let floor = sync::checkpoint(&db)?;
             db.execute("INSERT INTO sync_cursor(space_id,epoch,visible_seq,latest_seq,floor_seq) VALUES(?,?,?,?,?)",params![self.space,epoch,floor,floor,floor])?;
             db.commit()?;
             plan["stage"] = json!("prepared");

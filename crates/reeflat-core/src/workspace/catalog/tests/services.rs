@@ -1700,7 +1700,7 @@ fn concurrent_summaries_and_three_way_merge() -> Result<()> {
                 ],
             )?;
         }
-        host.root.accept_seal(&epoch,&digest("server"),&json!({"stage":"active","memberGeneration":generation,"decisionId":id()?,"sealHash":digest("seal"),"sealSeq":"0"}),&Value::Null,false)?;
+        host.root.accept_fixture_seal(&epoch, &generation)?;
         let file = id()?;
         let original = invoke(
             "create",

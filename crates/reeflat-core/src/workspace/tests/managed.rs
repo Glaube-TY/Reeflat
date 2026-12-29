@@ -1505,7 +1505,7 @@ fn conflict_graph_and_client_choice() -> Result<()> {
     let request = uid(391);
     let reference =
         json!({"baseSha256":ack["contentHash"],"sha256":ack["contentHash"],"bytes":"5"});
-    let branch = json!({"id":uid(390),"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
+    let branch = json!({"id":uid(389),"requestId":uid(390),"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
     let epoch = uid(392);
     {
         let s = root.inner.lock().unwrap();
@@ -1556,6 +1556,110 @@ fn conflict_graph_and_client_choice() -> Result<()> {
             |r| r.get::<_, usize>(0)
         )?,
         1
+    );
+    Ok(())
+}
+#[test]
+fn conflict_candidate_authorization_and_complete_heads() -> Result<()> {
+    let (_parent, _secrets, root) = create()?;
+    let plugin = session(&root)?;
+    let file = uid(201);
+    let epoch = uid(392);
+    let original = call(&plugin, "files.write", write())?;
+    let branch = |remote| json!({"id":uid(remote+100),"requestId":uid(remote),"kind":"concurrent","baseRevision":"1","current":{},"incoming":{"body":{"value":{"sha256":original["contentHash"],"bytes":"5"},"base":null,"clock":{}}},"blobs":[]});
+    let heads = vec![branch(390)];
+    {
+        let s = root.inner.lock().unwrap();
+        let binding = json!({"role":"client","epoch":epoch,"serverKey":digest("server"),"address":"https://example.invalid","accountId":uid(411)});
+        s.db[0].execute(
+            "INSERT INTO app_settings VALUES(?,'sync-v1-binding',?,?)",
+            params![
+                format!("device:{}", s.g.device_id),
+                canonical(&binding)?,
+                now()
+            ],
+        )?;
+        s.db[1].execute("INSERT INTO plugin_metadata VALUES('platform',?,?)",params![format!("sync-maintenance:{epoch}"),canonical(&json!({"protocol":2,"role":"client","epoch":epoch,"stage":"active","decisionId":id()?,"memberGeneration":id()?,"sealSeq":"0","sealHash":digest("seal"),"imports":[],"members":[]}))?])?;
+        s.db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![file,encode(&heads)?])?;
+    }
+    let list = call(&plugin, "files.conflicts.list", json!({}))?;
+    let resolve = |request| json!({"fileId":file,"requestId":uid(request),"transactionId":uid(390),"conflictFingerprint":list["items"][0]["fingerprint"]});
+    let stage = |request: i32, body: &[u8]| -> Result<Value> {
+        let mut offset = 0;
+        let mut frame = resolve(request);
+        frame["action"] = json!("stage");
+        frame["baseVersionId"] = original["versionId"].clone();
+        loop {
+            let end = body.len().min(offset + 8192);
+            frame["offset"] = json!(offset.to_string());
+            frame["finish"] = json!(end == body.len());
+            frame["chunk"] = json!(STANDARD.encode(&body[offset..end]));
+            let next = call(&plugin, "files.conflicts.resolve", frame.clone())?;
+            assert_eq!(next["offset"], end.to_string());
+            if end == body.len() {
+                let mut final_request = resolve(request);
+                final_request["candidate"] = next["candidate"].clone();
+                assert_eq!(next["candidate"]["sha256"], digest(body));
+                assert_eq!(next["candidate"]["bytes"], end.to_string());
+                return Ok(final_request);
+            }
+            frame["upload"] = next["upload"].clone();
+            offset = end;
+        }
+    };
+    let mut wrong_base = resolve(400);
+    wrong_base["action"] = json!("stage");
+    wrong_base["baseVersionId"] = json!(uid(701));
+    wrong_base["offset"] = json!("0");
+    wrong_base["finish"] = json!(true);
+    wrong_base["chunk"] = json!("");
+    assert!(call(&plugin, "files.conflicts.resolve", wrong_base).is_err());
+    let large = vec![b'a'; (4 << 20) + 1];
+    for (request, body) in [(401, large.as_slice()), (402, b"".as_slice())] {
+        let submission = stage(request, body)?;
+        assert!(root.accept_merge("other", &submission).is_err());
+        let mut forged = submission.clone();
+        forged["candidate"]["baseFingerprint"] = json!(digest("other"));
+        assert!(call(&plugin, "files.conflicts.resolve", forged).is_err());
+        let result = call(&plugin, "files.conflicts.resolve", submission.clone())?;
+        assert_eq!(result["published"], false);
+        assert_eq!(
+            result["selection"]["blob"],
+            json!({"bytes":body.len().to_string(),"sha256":digest(body)})
+        );
+        assert_eq!(
+            call(&plugin, "files.conflicts.outcome", resolve(request))?,
+            result
+        );
+        assert_eq!(
+            call(&plugin, "files.conflicts.resolve", submission)?,
+            result
+        );
+        let blob: sync::Blob = serde_json::from_value(result["selection"]["blob"].clone())?;
+        assert_eq!(
+            root.sync_object(&blob)?.metadata()?.len(),
+            body.len() as u64
+        );
+    }
+    let stale = stage(403, b"stale")?;
+    root.inner.lock().unwrap().db[1].execute(
+        "UPDATE sync_entity_clock SET conflicts=? WHERE entity_id=?",
+        params![encode(&[branch(390), branch(391)])?, file],
+    )?;
+    assert!(call(&plugin, "files.conflicts.resolve", stale).is_err());
+    assert_eq!(
+        call(&plugin, "files.conflicts.outcome", resolve(403))?["status"],
+        "not-found"
+    );
+    let s = root.inner.lock().unwrap();
+    assert_eq!(
+        s.db[1].query_row("SELECT count(*) FROM sync_outbox", [], |r| r
+            .get::<_, usize>(0))?,
+        2
+    );
+    eprintln!(
+        "managed-merge-candidate-v1 mergedBytes={} empty=true staleRejected=true otherPrincipalRejected=true outbox=2",
+        large.len()
     );
     Ok(())
 }
@@ -1897,7 +2001,7 @@ fn managed_writes_commit_before_publication_and_keep_original_operations() -> Re
             ],
         )?;
     }
-    root.accept_seal(&epoch,&digest("server"),&json!({"stage":"active","memberGeneration":generation,"decisionId":id()?,"sealHash":digest("seal"),"sealSeq":"0"}),&Value::Null,false)?;
+    root.accept_fixture_seal(&epoch, &generation)?;
     let plugin = session(&root)?;
     let request = json!({"typeKey":"entries","requestId":uid(302),"entityId":uid(301),"values":{"title":"x"}});
     call(&plugin, "data.create", request.clone())?;

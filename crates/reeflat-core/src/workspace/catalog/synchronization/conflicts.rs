@@ -18,7 +18,7 @@ impl Host {
                     authority.is_some_and(|server| server.server_key() == b["serverKey"])
                 }))
     }
-    fn difference_source(&self, key: &str) -> Result<File> {
+    pub fn difference_source(&self, key: &str) -> Result<File> {
         let s = self.root.inner.lock().unwrap();
         s.check()?;
         let b = s.sync_binding()?;
@@ -44,6 +44,7 @@ impl Host {
         let size = source.metadata()?.len();
         let folder = target.parent().ok_or(INVALID)?;
         let pin = Pin::new(folder)?;
+        backup::check_space(folder, size)?;
         let previous = if present(target)? {
             Some(file_id(target)?)
         } else {
@@ -55,13 +56,13 @@ impl Host {
         let token = identity(&output)?;
         let result = (|| -> Result<()> {
             let mut offset = 0;
-            let mut block = [0; 8192];
+            let mut block = vec![0; 256 << 10];
             while offset < size {
                 require(
                     !self.closed.load(Ordering::Acquire) && progress(offset, size),
                     DENIED,
                 )?;
-                let n = (size - offset).min(8192) as usize;
+                let n = (size - offset).min(block.len() as u64) as usize;
                 source.read_exact(&mut block[..n])?;
                 output.write_all(&block[..n])?;
                 offset += n as u64;
@@ -94,41 +95,43 @@ impl Host {
         path: &Path,
         mut progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<Value> {
-        let mut source = open_file(path)?;
-        let b = self.setting(BINDING)?.ok_or(DENIED)?;
-        require(self.may_manage(&b), DENIED)?;
-        let generation = self.root.generation();
+        let source = open_file(path)?;
+        let token = identity(&source)?;
         let size = source.metadata()?.len();
-        require((1..=256 << 20).contains(&size), INVALID)?;
-        let mut offset = 0;
-        let mut key = String::new();
-        let mut block = [0; 8192];
-        while offset < size {
-            require(
-                !self.closed.load(Ordering::Acquire) && progress(offset, size),
-                DENIED,
-            )?;
-            let n = (size - offset).min(8192) as usize;
-            source.read_exact(&mut block[..n])?;
-            let s = self.root.inner.lock().unwrap();
-            require(s.g == generation, CHANGED)?;
-            let reply = s.upload_difference(string(&b, "epoch"), &key, offset, &block[..n])?;
-            if key.is_empty() {
-                key = string(&reply, "id").to_owned();
-            }
-            offset += n as u64;
-            require(reply["id"] == key && reply["offset"] == offset, CONFLICT)?;
-        }
-        require(
-            progress(size, size)
-                && file_id(path)? == identity(&source)?
-                && source.metadata()?.len() == size
-                && self.may_manage(&b),
-            CONFLICT,
-        )?;
-        Ok(json!({"id":key,"size":size}))
+        self.receive_difference(&source, size, |offset, total| {
+            progress(offset, total)
+                && (offset < total
+                    || file_id(path).is_ok_and(|current| current == token)
+                        && source.metadata().is_ok_and(|meta| meta.len() == size))
+        })
     }
-    pub(super) fn maintenance(&self, kind: &str, v: &Value) -> Result<Value> {
+    pub fn receive_difference(
+        &self,
+        source: impl Read,
+        size: u64,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Value> {
+        let binding = self.setting(BINDING)?.ok_or(DENIED)?;
+        let authorize = || {
+            require(
+                !self.closed.load(Ordering::Acquire)
+                    && self.may_manage(&binding)
+                    && self.setting(CROSSING)?.is_none()
+                    && self.setting(BUCKET)?.is_none()
+                    && !legacy_relay(&self.root.inner.lock().unwrap())?,
+                DENIED,
+            )
+        };
+        authorize()?;
+        self.root.receive_difference(
+            &binding,
+            source,
+            size,
+            |offset, total| !self.closed.load(Ordering::Acquire) && progress(offset, total),
+            authorize,
+        )
+    }
+    pub(super) fn maintenance(&self, ctx: &Context, kind: &str, v: &Value) -> Result<Value> {
         let op = string(v, "action");
         require(
             shape(v, "context", "action decisionId deviceId id offset chunk")
@@ -153,34 +156,74 @@ impl Host {
         s.check()?;
         require(s.sync_binding()? == b, CONFLICT)?;
         if kind == "read" && !key.is_empty() {
+            if b["role"] == "client" {
+                let token = DifferenceExport::capture(
+                    &s,
+                    key,
+                    string(&b, "epoch"),
+                    &s.difference_file(key)?,
+                )?;
+                require(
+                    self.difference_export.lock().unwrap().as_ref() == Some(&token),
+                    DENIED,
+                )?;
+            } else {
+                require(
+                    admin
+                        && array(&s.maintenance_review(&b, admin)?, "imports")
+                            .iter()
+                            .any(|entry| entry["id"] == key),
+                    DENIED,
+                )?;
+            }
             return s.read_difference(key, offset);
         }
         if kind == "change" {
             require(!s.offline && !self.closed.load(Ordering::Acquire), DENIED)?;
             let epoch = string(&b, "epoch");
-            if op == "export" {
-                let reply = s.export_difference(epoch)?;
-                let key = string(&reply, "id");
-                let file = s.difference_file(key)?;
-                *self.difference_export.lock().unwrap() =
-                    Some(DifferenceExport::capture(&s, key, epoch, &file)?);
-                return Ok(reply);
+            if matches!(op, "export" | "import") {
+                drop(s);
+                let authorize = || {
+                    ctx.check_current().map_err(|_| DENIED)?;
+                    require(
+                        !self.closed.load(Ordering::Acquire)
+                            && self.setting(BINDING)?.as_ref() == Some(&b)
+                            && self.setting(CROSSING)?.is_none()
+                            && self.setting(BUCKET)?.is_none()
+                            && (op != "import" || self.may_manage(&b)),
+                        DENIED,
+                    )
+                };
+                if op == "export" {
+                    let reply = self.root.export_difference(epoch, authorize)?;
+                    let key = string(&reply, "id");
+                    let s = self.root.inner.lock().unwrap();
+                    require(s.sync_binding()? == b, CONFLICT)?;
+                    let file = s.difference_file(key)?;
+                    *self.difference_export.lock().unwrap() =
+                        Some(DifferenceExport::capture(&s, key, epoch, &file)?);
+                    return Ok(reply);
+                }
+                require(admin, DENIED)?;
+                self.root
+                    .import_difference(epoch, string(v, "decisionId"), key, authorize)?;
+                return self
+                    .root
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .maintenance_review(&b, admin);
             }
             require(admin, DENIED)?;
-            match op {
-                "upload" => {
-                    return s.upload_difference(
-                        epoch,
-                        key,
-                        offset,
-                        &STANDARD.decode(string(v, "chunk")).map_err(|_| INVALID)?,
-                    );
-                }
-                "import" => s.import_difference(epoch, string(v, "decisionId"), key)?,
-                _ => {
-                    s.change_maintenance(epoch, v)?;
-                }
+            if op == "upload" {
+                return s.upload_difference(
+                    epoch,
+                    key,
+                    offset,
+                    &STANDARD.decode(string(v, "chunk")).map_err(|_| INVALID)?,
+                );
             }
+            s.change_maintenance(epoch, v)?;
         }
         s.maintenance_review(&b, admin)
     }
@@ -191,12 +234,7 @@ impl Host {
         }
         if kind == "version" {
             use std::io::{Seek, SeekFrom};
-            let list = self.root.file_conflicts(&Value::Null)?;
-            let file = array(&list, "items")
-                .iter()
-                .find(|i| i["fingerprint"] == v["fingerprint"])
-                .ok_or(CONFLICT)?;
-            let choice = json!({"fileId":file["fileId"],"conflictFingerprint":v["fingerprint"],"transactionId":v["transactionId"]});
+            let choice = json!({"fileId":v["fileId"],"conflictFingerprint":v["fingerprint"],"transactionId":v["transactionId"]});
             let blob = self.root.file_choice(&choice)?;
             let offset = u64::try_from(number(v, "offset")).map_err(|_| INVALID)?;
             require(offset <= blob.bytes.0 as u64, INVALID)?;
@@ -206,7 +244,7 @@ impl Host {
             stream.take(65536).read_to_end(&mut piece)?;
             let end = offset + piece.len() as u64;
             return Ok(
-                json!({"contentBase64":STANDARD.encode(piece),"offset":offset,"size":blob.bytes.0,"fileId":file["fileId"],"nextOffset":(end<blob.bytes.0 as u64).then_some(end)}),
+                json!({"contentBase64":STANDARD.encode(piece),"offset":offset,"size":blob.bytes.0,"fileId":v["fileId"],"nextOffset":(end<blob.bytes.0 as u64).then_some(end)}),
             );
         }
         let request = string(v, "requestId");
@@ -215,24 +253,37 @@ impl Host {
             CONFLICT,
         )?;
         let mut selected = json!({"fileId":v["fileId"],"transactionId":v["transactionId"],"conflictFingerprint":v["conflictFingerprint"]});
-        let replacement = if let Some(raw) = v["sourceBase64"].as_str() {
-            require(raw.len() <= ((4usize << 20).div_ceil(3)) * 4, LARGE)?;
-            let bytes = STANDARD.decode(raw).map_err(|_| INVALID)?;
+        let staged = kind == "resolve" && v["action"] == "stage";
+        if staged {
             require(
-                (1..=4 << 20).contains(&bytes.len())
-                    && !bytes.contains(&0)
-                    && std::str::from_utf8(&bytes).is_ok(),
+                shape(
+                    v,
+                    "context requestId fileId conflictFingerprint transactionId action baseVersionId offset chunk finish",
+                    "upload",
+                ),
                 INVALID,
             )?;
-            let blob = sync::Blob {
-                sha256: digest(&bytes),
-                bytes: Sequence(bytes.len() as i64),
-            };
-            selected["blob"] = json!(blob);
-            Some((blob, bytes))
-        } else {
-            None
-        };
+            let part = self.root.stage_merge(&self.context, v)?;
+            return Ok(
+                json!({"status":"staged","requestId":request,"selection":part,"published":false}),
+            );
+        }
+        require(
+            shape(
+                v,
+                "context requestId fileId conflictFingerprint transactionId",
+                if kind == "resolve" { "candidate" } else { "" },
+            ),
+            INVALID,
+        )?;
+        if let Some(receipt) = v.get("candidate") {
+            require(
+                receipt["format"] == "managed-merge-candidate-v1"
+                    && receipt["heads"] == selected["conflictFingerprint"],
+                INVALID,
+            )?;
+            selected["blob"] = json!({"sha256":receipt["sha256"],"bytes":receipt["bytes"]});
+        }
         let result = |status: &str, selection: Value| json!({"status":status,"requestId":request,"selection":selection,"published":status=="confirmed"});
         let Some(binding) = self.setting(BINDING)? else {
             return Ok(result("unknown", Value::Null));
@@ -278,11 +329,25 @@ impl Host {
             .member_generation(epoch)?
             .or_else(|| binding["memberGeneration"].as_str().map(str::to_owned))
             .ok_or(DENIED)?;
-        if let Some((blob, bytes)) = replacement {
-            self.root.store_sync_object(&blob, &bytes[..])?
+        require(
+            binding["paused"] != true && binding["revoked"] != true,
+            DENIED,
+        )?;
+        if v.get("candidate").is_some() {
+            let blob = self.root.accept_merge(&self.context, v)?;
+            require(
+                json!(blob) == selected["blob"]
+                    && self.setting(BINDING)?.as_ref() == Some(&binding),
+                CONFLICT,
+            )?;
         }
-        self.root
-            .queue_choice(epoch, &generation, request, selected.clone())?;
+        self.root.queue_choice_checked(
+            epoch,
+            &generation,
+            request,
+            selected.clone(),
+            v["candidate"]["baseFingerprint"].as_str(),
+        )?;
         if let Some(thread) = self.replication.lock().unwrap().as_ref() {
             thread.thread().unpark();
         }

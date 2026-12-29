@@ -8,6 +8,7 @@ pub(super) struct Barrier {
     pub(super) sealed: bool,
     through: Option<i64>,
     notes_pending: bool,
+    paged_pending: bool,
 }
 
 fn structural(unit: &Unit) -> bool {
@@ -102,6 +103,20 @@ impl Barrier {
     }
     pub(super) fn blocked(&self, unit: &Unit) -> bool {
         self.sealed
+            || unit
+                .changes
+                .iter()
+                .any(|c| c.fields.contains_key("assetReferencePages"))
+                && self
+                    .writes
+                    .iter()
+                    .any(|key| key.starts_with("platform:managed-file/"))
+            || self.paged_pending
+                && unit.changes.iter().any(|change| {
+                    change.domain == "platform"
+                        && change.kind == "managed-file"
+                        && !change.fields.contains_key("assetReferences")
+                })
             || self.notes_pending
                 && unit
                     .changes
@@ -117,6 +132,10 @@ impl Barrier {
     }
     pub(super) fn defer(&mut self, unit: &Unit) {
         self.sealed |= structural(unit);
+        self.paged_pending |= unit
+            .changes
+            .iter()
+            .any(|c| c.fields.contains_key("assetReferencePages"));
         self.transactions.insert(unit.transaction.id.clone());
         for dep in &unit.transaction.dependencies {
             if dep.write {
@@ -202,6 +221,9 @@ impl Root {
                     return Ok(Some(blob.clone()));
                 }
                 verify_object(&path, blob)?;
+            }
+            for committed in &entry.units {
+                managed::references::preflight(&path, &committed.original)?;
             }
         }
         Ok(None)

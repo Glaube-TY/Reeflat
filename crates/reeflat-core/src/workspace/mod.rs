@@ -27,6 +27,7 @@ mod preferences;
 pub mod records;
 mod recovery;
 mod retention;
+mod revisions;
 mod service;
 mod snapshots;
 pub mod sync;

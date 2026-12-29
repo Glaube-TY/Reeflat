@@ -84,7 +84,7 @@ pub(super) fn read_retained(
     Ok((db, path))
 }
 
-struct Consumer {
+pub(super) struct Consumer {
     db: Connection,
     scope: String,
     epoch: String,
@@ -131,7 +131,9 @@ impl Consumer {
         require(
             db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 1
                 && database::shape(&db)? == database::shape(&expected)?
-                && db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? == "ok",
+                && db.query_row("PRAGMA quick_check(consumers)", [], |row| {
+                    row.get::<_, String>(0)
+                })? == "ok",
             INTEGRITY,
         )?;
         pin.verify()?;
@@ -193,38 +195,41 @@ impl Consumer {
             .query_map([&self.epoch], SendTask::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
-    fn held(&self, after: i64) -> Result<Option<Vec<u8>>> {
+    fn page_key(&self, after: i64) -> String {
+        format!("{}:{after:020}", self.epoch)
+    }
+    pub(super) fn held(&self, after: i64) -> Result<Option<Vec<u8>>> {
         let row = self
             .db
             .query_row(
-                "SELECT after_seq,body,body_sha256 FROM held_pages WHERE epoch=?",
-                [&self.epoch],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+                "SELECT body,body_sha256 FROM held_pages WHERE epoch=? AND after_seq=?",
+                params![self.page_key(after), after],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
-        let Some((base, body, hash)) = row else {
-            return Ok(None);
-        };
-        require(base <= after && digest(&body) == hash, INTEGRITY)?;
-        Ok((base == after).then_some(body))
+        row.map(|(body, hash)| {
+            require(body.len() <= MAX_PULL && digest(&body) == hash, INTEGRITY)?;
+            Ok(body)
+        })
+        .transpose()
     }
-    fn store_held(&self, after: i64, held: &[Value]) -> Result<()> {
-        if let Some(raw) = self.held(after)? {
-            let prior: Vec<Value> = serde_json::from_slice(&raw)?;
-            require(held.starts_with(&prior), CONFLICT)?;
-        }
-        let bytes = encode(&held)?;
-        require(bytes.len() <= MAX_HELD, LIMIT)?;
+    pub(super) fn release_held(&self, after: i64) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO held_pages VALUES(?,?,?,?)",
-            params![self.epoch, after, bytes, digest(&bytes)],
+            "DELETE FROM held_pages WHERE epoch=? AND after_seq=?",
+            params![self.page_key(after), after],
         )?;
+        Ok(())
+    }
+    pub(super) fn store_held(&self, after: i64, held: &[Value]) -> Result<()> {
+        let bytes = encode(&held)?;
+        require(!held.is_empty() && bytes.len() <= MAX_PULL, LIMIT)?;
+        if self.db.execute(
+            "INSERT OR IGNORE INTO held_pages VALUES(?,?,?,?)",
+            params![self.page_key(after), after, bytes, digest(&bytes)],
+        )? == 0
+        {
+            require(self.held(after)?.as_ref() == Some(&bytes), CONFLICT)?;
+        }
         Ok(())
     }
     fn advance(&self, previous: i64, next: i64) -> Result<()> {
@@ -558,55 +563,23 @@ impl Commit {
 }
 
 impl Root {
-    pub(super) fn cache_held(
+    pub(super) fn held_consumer(
         &self,
         origin: &Generation,
         epoch: &str,
-        after: i64,
-        held: &[Value],
-    ) -> Result<()> {
-        let _consumer = self.history_consumer.lock().unwrap();
-        let (base, g, secrets) = {
+        create: bool,
+    ) -> Result<Option<Consumer>> {
+        let (base, secrets) = {
             let stores = self.inner.lock().unwrap();
             stores.check()?;
-            require(
-                stores.g == *origin
-                    && !stores.offline
-                    && cursor(&stores.db[1], &stores.g.space_id, epoch)?.2 == after,
-                CONFLICT,
-            )?;
-            (
-                stores.path.clone(),
-                stores.g.clone(),
-                stores.secrets.clone(),
-            )
+            require(stores.g == *origin && !stores.offline, CONFLICT)?;
+            stores.check_sync_write(epoch)?;
+            (stores.path.clone(), stores.secrets.clone())
         };
-        Consumer::open(&base, &g, epoch, secrets)?.store_held(after, held)
-    }
-    pub(super) fn read_held_cache(
-        &self,
-        origin: &Generation,
-        epoch: &str,
-        after: i64,
-    ) -> Result<Option<Vec<u8>>> {
-        let _consumer = self.history_consumer.lock().unwrap();
-        let (base, g, secrets) = {
-            let stores = self.inner.lock().unwrap();
-            stores.check()?;
-            require(
-                stores.g == *origin && cursor(&stores.db[1], &stores.g.space_id, epoch)?.2 == after,
-                CONFLICT,
-            )?;
-            (
-                stores.path.clone(),
-                stores.g.clone(),
-                stores.secrets.clone(),
-            )
-        };
-        if !present(&g.directory(&base).join("sync.sqlite"))? {
+        if !create && !present(&origin.directory(&base).join("sync.sqlite"))? {
             return Ok(None);
         }
-        Consumer::open(&base, &g, epoch, secrets)?.held(after)
+        Consumer::open(&base, origin, epoch, secrets).map(Some)
     }
     pub(super) fn outgoing_page(
         &self,
@@ -748,7 +721,7 @@ impl Root {
                 (
                     drafts
                         .into_iter()
-                        .map(|draft| draft.sign(key))
+                        .map(|draft| draft.sign(key, &base))
                         .collect::<Result<Vec<_>>>()?,
                     Some(public),
                 )

@@ -1,4 +1,6 @@
 use super::*;
+mod checkpoint;
+pub(in crate::workspace) use checkpoint::checkpoint;
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 pub(crate) fn fence(db: &[Connection; 4]) -> Result<Vec<(u64, i64)>> {
     db.iter()
@@ -41,10 +43,18 @@ pub(super) fn visit_history(
 fn state_hash(db: &Connection, mut dst: impl Write) -> Result<String> {
     let mut h = Sha256::new();
     let mut stmt=db.prepare("SELECT json_array(domain,type,entity_id,revision,deleted,CAST(tombstone_stamp AS TEXT),CAST(fields AS TEXT),CAST(opaque AS TEXT),CASE WHEN domain='platform' AND type='managed-file' AND json_type(CAST(fields AS TEXT),'$.body') IS NOT NULL THEN json_extract(CAST(fields AS TEXT),'$.body.value') ELSE NULLIF(NULLIF(CAST(blobs AS TEXT),'[]'),'null') END,NULLIF(NULLIF(CAST(conflicts AS TEXT),'[]'),'null')) FROM sync_entity_clock ORDER BY domain,type,entity_id")?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let row = row?;
-        h.update(row.as_bytes());
-        frame(&mut dst, row.as_bytes())?
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        for block in row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| INTEGRITY)?
+            .as_bytes()
+            .chunks(BLOCK_BYTES)
+        {
+            h.update(block);
+            frame(&mut dst, block)?;
+        }
     }
     frame(&mut dst, &[])?;
     Ok(hex(&h.finalize()))
@@ -121,7 +131,8 @@ impl SyncHub {
         let (latest, _, _) = cursor(db, &generation.space_id, &self.epoch)?;
         let floor = history_base(db, &self.epoch)?;
         require(
-            latest > floor
+            latest >= floor
+                && latest > 0
                 && (0..=1).contains(&floor)
                 && db.query_row(
                     "SELECT count(*) FROM hub_sync_log WHERE published=0",
@@ -136,15 +147,7 @@ impl SyncHub {
             state_hash(db, &mut pack)?
         };
         if floor > 0 {
-            let mut stmt=db.prepare("SELECT body FROM hub_sync_checkpoint WHERE checkpoint_seq=? ORDER BY domain,type,entity_id")?;
-            for row in stmt.query_map([floor], |r| r.get::<_, Vec<u8>>(0))? {
-                let raw = row?;
-                frame(&mut pack, &raw)?;
-                let entity = parse(&raw)?;
-                for b in serde_json::from_value::<Vec<Blob>>(entity["blobs"].clone())? {
-                    append(&mut pack, &b)?;
-                }
-            }
+            checkpoint::send_checkpoint(db, &mut pack, append)?;
         }
         frame(&mut pack, &[])?;
         let mut history = vec![];
@@ -169,7 +172,7 @@ impl SyncHub {
             generation: text(&grant, "generation").into(),
             hub: generation.device_id.clone(),
             state,
-            history: hex(&history),
+            history: history_seal(&history),
             key: STANDARD.encode(self.signing.verifying_key().as_bytes()),
         };
         drop(snapshot);
@@ -303,6 +306,33 @@ impl SyncHub {
         Ok(result)
     }
 }
+#[derive(Default)]
+struct CheckpointBudget {
+    bytes: u64,
+    records: u64,
+}
+impl CheckpointBudget {
+    fn batch(&mut self, bytes: u64, path: &Path) -> Result<bool> {
+        self.bytes = self.bytes.checked_add(bytes).ok_or(LIMIT)?;
+        self.records += 1;
+        if self.bytes < 4 << 20 && self.records < 512 {
+            return Ok(false);
+        }
+        require(
+            snapshots::available(path)?.1 > 64 << 20,
+            Error("storage_full"),
+        )?;
+        *self = Self::default();
+        Ok(true)
+    }
+}
+fn history_seal(history: &[u8]) -> String {
+    if history.is_empty() {
+        digest([])
+    } else {
+        hex(history)
+    }
+}
 type FetchObject<'a> = dyn Fn(&Blob) -> Result<()> + 'a;
 pub struct Anchor<'a> {
     pub epoch: &'a str,
@@ -401,10 +431,10 @@ impl Root {
                 && state.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))? >= 2,
             Error("candidate_durability_required"),
         )?;
-        let tx = db[1].transaction()?;
+        let mut tx = db[1].transaction()?;
         let mut history = vec![];
         tx.execute_batch("CREATE TEMP TABLE included (hash TEXT PRIMARY KEY,size INTEGER NOT NULL) WITHOUT ROWID")?;
-        let include = |blob: &Blob, source: &mut dyn Read| -> Result<()> {
+        let include = |tx: &Connection, blob: &Blob, source: &mut dyn Read| -> Result<()> {
             if tx.execute(
                 "INSERT OR IGNORE INTO included VALUES(?,?)",
                 params![blob.sha256, blob.bytes.0],
@@ -429,22 +459,30 @@ impl Root {
                 source,
             )
         };
-        let mut authors = BTreeMap::new();
-        let mut events = vec![];
-        let mut baseline_size = 0usize;
+        tx.execute_batch("CREATE TEMP TABLE authors (writer TEXT PRIMARY KEY,public_key BLOB NOT NULL) WITHOUT ROWID")?;
+        let mut budget = CheckpointBudget::default();
         loop {
-            let raw = read_frame(&mut pack, MAX_PULL)?;
-            if raw.is_empty() {
+            let header = read_frame(&mut pack, 16384)?;
+            if header.is_empty() {
                 break;
             }
-            baseline_size = baseline_size.checked_add(raw.len()).ok_or(LIMIT)?;
-            require(baseline_size <= 16 << 20 && cut.floor_seq.0 == 1, INTEGRITY)?;
-            let entity = parse(&raw)?;
-            for b in serde_json::from_value::<Vec<Blob>>(entity["blobs"].clone())? {
-                include(&b, &mut pack)?;
+            require(cut.floor_seq.0 == 1, INTEGRITY)?;
+            let bytes = checkpoint::receive_checkpoint(&tx, &mut pack, &header, |blob, source| {
+                include(&tx, blob, source)
+            })?;
+            if budget.batch(bytes, &path)? {
+                tx.commit()?;
+                tx = db[1].transaction()?;
             }
-            store_entity(&tx, &entity)?;
-            tx.execute("INSERT INTO hub_sync_checkpoint(checkpoint_seq,domain,type,entity_id,body) VALUES(1,?,?,?,?)",params![text(&entity,"domain"),text(&entity,"type"),text(&entity,"entityId"),raw])?;
+        }
+        require(history_base(&tx, &cut.epoch)? == cut.floor_seq.0, INTEGRITY)?;
+        let object_root = if fetch.is_some() {
+            &path
+        } else {
+            &scratch.path
+        };
+        if cut.floor_seq.0 == 1 {
+            managed::check_baseline(&tx, object_root)?;
         }
         for seq in cut.floor_seq.0 + 1..=cut.latest_seq.0 {
             let proof = read_frame(&mut pack, 4096)?;
@@ -453,36 +491,31 @@ impl Root {
             let author = parse(&proof)?;
             let e: Entry = serde_json::from_slice(&body)?;
             let key = decode(text(&author, "Key"))?;
-            require(
-                author["Writer"] == e.writer_id
-                    && e.seq.0 == seq
-                    && authors.entry(e.writer_id.clone()).or_insert(key.clone()) == &key,
-                INTEGRITY,
-            )?;
-            for blob in objects(&e) {
-                include(blob, &mut pack)?;
+            require(author["Writer"] == e.writer_id && e.seq.0 == seq, INTEGRITY)?;
+            if tx
+                .prepare_cached("INSERT OR IGNORE INTO authors VALUES(?,?)")?
+                .execute(params![e.writer_id, key])?
+                == 0
+            {
+                require(
+                    tx.prepare_cached("SELECT 1 FROM authors WHERE writer=? AND public_key=?")?
+                        .exists(params![e.writer_id, key])?,
+                    INTEGRITY,
+                )?;
             }
-            let applied = replay(
-                &tx,
-                if fetch.is_some() {
-                    &path
-                } else {
-                    &scratch.path
-                },
-                &g.space_id,
-                &cut.epoch,
-                &e,
-                &key,
-                false,
-            )?;
-            if events.len() < 512 {
-                events.extend(applied.into_iter().take(512 - events.len()));
+            for blob in objects(&e) {
+                include(&tx, blob, &mut pack)?;
+            }
+            replay(&tx, object_root, &g.space_id, &cut.epoch, &e, &key, false)?;
+            if budget.batch(body.len() as u64, &path)? {
+                tx.commit()?;
+                tx = db[1].transaction()?;
             }
         }
         require(
             pack.read(&mut [0])? == 0
                 && pack.limit() > 0
-                && hex(&history) == cut.history
+                && history_seal(&history) == cut.history
                 && state_hash(&tx, std::io::sink())? == cut.state,
             INTEGRITY,
         )?;
@@ -577,6 +610,10 @@ impl Root {
         s.identities = identities;
         s.changed();
         s.check()?;
-        Ok(events)
+        drop(s);
+        self.generation_replaced();
+        Ok(vec![
+            json!({"domain":"platform","type":"generation","serverSeq":cut.latest_seq.0}),
+        ])
     }
 }

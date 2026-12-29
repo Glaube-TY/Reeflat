@@ -1,6 +1,18 @@
 use super::*;
 pub const STREAM_FORMAT: &str = "authenticated-windows-v1";
 pub const LIST_FORMAT: &str = "workspace-order-v1";
+pub const FILE_PAGES: &str = "paged-file-dependencies-v1";
+pub const MEMBER_PAGES: &str = "paged-members-v1";
+pub(in crate::workspace) fn required_features() -> Value {
+    json!([
+        SPARSE_FORMAT,
+        STREAM_FORMAT,
+        LIST_FORMAT,
+        FILE_PAGES,
+        MEMBER_PAGES,
+        COLD_MEDIA
+    ])
+}
 pub const BLOCK_BYTES: usize = 256 << 10;
 pub const WINDOW_BYTES: usize = 4 * BLOCK_BYTES;
 pub const WIRE_LIMIT: usize = MAX_PULL + 65536;
@@ -50,7 +62,7 @@ pub(crate) fn hub_target<'a>(method: &str, target: &'a str) -> Result<(&'a str, 
 }
 pub const MAX_BATCH: usize = 1 << 20;
 pub const MAX_PULL: usize = 4 << 20;
-pub const MAX_HELD: usize = 16 << 20;
+
 pub const MAX_OBJECT: usize = 64 << 20;
 pub const ENVELOPE: usize = MAX_BATCH + 4 * 16 + 1;
 const INLINE_LIMIT: usize = 4096;
@@ -200,8 +212,7 @@ pub fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
 }
 pub(crate) fn check_protocol(request: &Value) -> Result<()> {
     require(
-        request["protocol"] == 2
-            && request["requiredFeatures"] == json!([SPARSE_FORMAT, STREAM_FORMAT, LIST_FORMAT]),
+        request["protocol"] == 2 && request["requiredFeatures"] == required_features(),
         VERSION,
     )
 }

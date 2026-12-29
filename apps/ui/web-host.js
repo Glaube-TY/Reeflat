@@ -16,11 +16,11 @@ async function attachmentRequest(path,body,media,position){
   await ensureClient();
   const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":media,"X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
   if(position)headers["X-Reeflat-Paste"]=position;
-  if(path==="upload"||path==="document")return new Promise((resolve,reject)=>{
+  if(path==="upload"||path==="document"||path==="difference")return new Promise((resolve,reject)=>{
     const request=new XMLHttpRequest(),status=document.createElement("output");
     const note=path==="document";
     if(note)headers["X-Reeflat-Document"]=encodeURIComponent(body.name);
-    request.open("POST",note?"/api/documents/import":"/api/attachments/upload");
+    request.open("POST",note?"/api/documents/import":"/api/attachments/"+path);
     for(const [name,value] of Object.entries(headers))request.setRequestHeader(name,value);
     request.responseType="json";
     status.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);max-width:85vw;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui";
@@ -48,18 +48,25 @@ async function attachmentRequest(path,body,media,position){
   if(!response.ok&&response.status!==507)throw Error("attachment_unavailable");
   return response.json();
 }
-function chooseAttachments(note=false){
+function chooseAttachments(kind="upload"){
   return new Promise((resolve,reject)=>{
     const input=document.createElement("input");
-    input.type="file";input.multiple=!note;
-    if(note)input.accept=".md,.markdown,.txt,.text";
+    input.type="file";input.multiple=kind==="upload";
+    if(kind==="document")input.accept=".md,.markdown,.txt,.text";
+    if(kind==="difference")input.accept=".zip";
     input.oncancel=()=>resolve("false");
     input.onchange=async()=>{
       try{
-        if(note){
+        if(kind!=="upload"){
           const file=input.files[0];
           if(!file)return resolve("false");
-          return resolve(JSON.stringify(await attachmentRequest("document",file,"application/octet-stream")));
+          if(kind==="difference"&&(!file.name.toLowerCase().endsWith(".zip")||!Number.isSafeInteger(file.size)||file.size<=0))throw Error("invalid_argument");
+          const result=await attachmentRequest(kind,file,"application/octet-stream");
+          if(kind==="difference"){
+            if(!result.id||result.size!==file.size)throw Error("invalid_argument");
+            return resolve(JSON.stringify({...result,name:file.name}));
+          }
+          return resolve(JSON.stringify(result));
         }
         const files=[];
         for(const file of input.files){
@@ -567,8 +574,13 @@ export async function createHost(player) {
       return JSON.stringify(await attachmentRequest("paste",bytes,"application/octet-stream",[upload,size,offset].join(":")));
     }
     if(name==="attachment.pick")return chooseAttachments();
-    if(name==="document.pick")return chooseAttachments(true);
-    if(name==="application.save")return JSON.parse(packet).ticket?saveAuthorized(packet):downloadAttachment(packet);
+    if(name==="document.pick")return chooseAttachments("document");
+    if(name==="difference.upload")return chooseAttachments("difference");
+    if(name==="application.save"){
+      const {kind,id,ticket}=JSON.parse(packet);
+      if(kind==="difference")return saveAuthorized(JSON.stringify({kind,ticket:id,name:id+".zip"}));
+      return ticket?saveAuthorized(packet):downloadAttachment(packet);
+    }
     if(name==="navigation.guard"){
       guard=mobile&&packet===true;
       if(!unwinding){

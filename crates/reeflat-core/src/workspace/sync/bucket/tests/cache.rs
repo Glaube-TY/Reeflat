@@ -89,7 +89,7 @@ fn serve(
         channel,
     )
 }
-fn verify_group(endpoint: &Endpoint) -> Result<()> {
+fn verify_group(endpoint: &Endpoint, document: bool) -> Result<()> {
     let office = Office::new()?;
     let (folder, protector, root) = create()?;
     let source = Arc::new(root);
@@ -123,8 +123,16 @@ fn verify_group(endpoint: &Endpoint) -> Result<()> {
     )?;
     bob.bind(&peer)?;
     println!("LAN joined");
-    let size = 9 << 20;
-    let blob = sized_attachment(&source, size)?;
+    let size = if document {
+        (64 << 20) + 65_537
+    } else {
+        9 << 20
+    };
+    let blob = if document {
+        engine::managed::documents::write_note(&source, size, "streamed note\n")?.2
+    } else {
+        sized_attachment(&source, size)?
+    };
     for _ in 0..8 {
         if !a.step(&source, &alice)? {
             break;
@@ -176,7 +184,17 @@ fn verify_group(endpoint: &Endpoint) -> Result<()> {
             return task();
         }
         std::thread::scope(|scope| {
-            let service = scope.spawn(|| serve(listener, &source, &alice, &office, fault));
+            let service = scope.spawn(|| -> Result<()> {
+                let connections = if document {
+                    size.div_ceil(OBJECT as u64).div_ceil(lan::SLOTS as u64)
+                } else {
+                    1
+                };
+                for _ in 0..connections {
+                    serve(listener.try_clone()?, &source, &alice, &office, fault)?;
+                }
+                Ok(())
+            });
             let outcome = task();
             if let Err(failure) = service.join().unwrap() {
                 println!("LAN server {}", failure.0);
@@ -185,7 +203,8 @@ fn verify_group(endpoint: &Endpoint) -> Result<()> {
         })
     };
     let full = segments::packet_length(OBJECT)? as u64;
-    let total = 2 * full + segments::packet_length(1 << 20)? as u64;
+    let total = (size / OBJECT as u64) * full
+        + segments::packet_length((size % OBJECT as u64) as usize)? as u64;
     let mut verify = || peer.verify_attachment(&bob);
     let assert_bytes = |group: &str, result: Value, via: u64| {
         println!(
@@ -213,6 +232,29 @@ fn verify_group(endpoint: &Endpoint) -> Result<()> {
         .unwrap()
         .parse::<u64>()
         .unwrap();
+    if document {
+        let received = initial["originBytes"]
+            .as_str()
+            .ok_or(BAD)?
+            .parse::<u64>()
+            .map_err(|_| BAD)?;
+        assert!(accepted > 0 && received > 0 && accepted + received >= total);
+        let fallback = run(Fault::Refused, &mut verify)?;
+        assert_bytes("forced-origin", fallback, 0);
+        let hit = run(Fault::Clean, &mut verify)?;
+        let peer_bytes = hit["peerBytes"]
+            .as_str()
+            .ok_or(BAD)?
+            .parse::<u64>()
+            .map_err(|_| BAD)?;
+        assert!(peer_bytes > 0 && peer_bytes < total);
+        assert_bytes("warm", hit, peer_bytes);
+        eprintln!(
+            "S11L3 {}",
+            json!({"document":size,"cacheHitBytes":peer_bytes,"forcedOriginBytes":total,"sha256":blob.sha256})
+        );
+        return Ok(());
+    }
     assert!(accepted >= total);
     assert_eq!(origin.status(true)["servedBytes"], accepted.to_string());
     enabled(false)?;
@@ -267,9 +309,16 @@ fn isolated_cache() -> Result<()> {
             endpoint.create_test_bucket()?;
             println!("LAN created");
         }
-        verify_group(&endpoint)?;
+        verify_group(&endpoint, false)?;
         strong += 1;
     }
     assert_eq!(strong, 2);
     Ok(())
+}
+
+#[test]
+#[ignore]
+fn managed_document_bucket_cache_and_forced_origin() -> Result<()> {
+    let store = local::Store::new()?;
+    verify_group(&store.endpoint()?, true)
 }

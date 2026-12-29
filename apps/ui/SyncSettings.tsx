@@ -1,4 +1,4 @@
-import {View,Scroll,windowSize,Picker,signal,effect,cleanup,type ViewRef} from "nsh";
+import {View,Scroll,windowSize,signal,effect,cleanup,type ViewRef} from "nsh";
 import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
 import {allocate,invoke,updateSyncAttention,type SyncNotice} from "./workbench";
@@ -11,7 +11,7 @@ import {formatCapacity} from "./view-resources";
 
 const metrics=["received","materialized","pendingMaterialization","conflicts","validationFailed","pendingSend","pendingReceive"];
 type Maintenance={role:string;stage:string;sealSeq?:string;sealHash?:string;decisionId?:string;canManage:boolean;pending:number;unknown:number;conflicts:number;drafts:number;members?:{deviceId:string;platform:string;state:string;displayName?:string;status?:string}[];imports?:{id:string;deviceId:string;count:number}[]};
-type Version={content?:object;transactionId:string;local:boolean;deleted:boolean};
+type Version={content?:object;size?:number;versionId?:string;transactionId:string;local:boolean;deleted:boolean};
 type Conflict={fileId:string;fingerprint:string;name:string;versions:Version[]};
 type Chunk={fileId:string;contentBase64:string;offset:number;nextOffset:number|null;size:number};
 function client(scope:SettingsScope){
@@ -25,7 +25,6 @@ const bytes64=(bytes:Uint8Array)=>{
 type Difference={id:string;size:number;path:string};
 type Upload={id:string;size:number;name:string};
 type Action="retire"|"activate"|"seal"|"import";
-const limit=256*1024*1024;
 async function maintenance(scope:SettingsScope){
  const call=client(scope),t=message(scope),read=()=>call<Maintenance>("maintenance.read");
  const status=signal<Maintenance>({role:"none",stage:"",pending:0,unknown:0,conflicts:0,drafts:0,canManage:false});
@@ -46,57 +45,26 @@ async function maintenance(scope:SettingsScope){
  const confirm=(action:Action,deviceId?:string,upload?:Upload)=>{
   const decisionId=action==="seal"?undefined:status().decisionId;
   const question=t("sync.confirm"+action[0].toUpperCase()+action.slice(1),deviceId??"");
-  const review=upload?[upload.name,upload.size+" B",upload.id,question].join("\n"):question;
+  const review=upload?[upload.name,formatCapacity(upload.size),upload.id,question].join("\n"):question;
   confirmAction(scope.locale(),review,t(action==="import"?"sync.importDifference":"sync."+action),()=>run("change",async()=>{
    status.set(await call<Maintenance>("maintenance.change",{action,decisionId,deviceId,id:upload?.id}));
   }));
  };
  const transfer=async<T,>(operation:string,input:object={})=>{
+  if(!scope.seed.desktop&&!scope.seed.android)return native<T>(operation,input);
   progress.set(0);
   let live=true;
   const timer=setInterval(()=>void native<number|null>("difference.progress").then(value=>{if(live&&value!==null)progress.set(value);}).catch(()=>{}),120);
   try{return await native<T>(operation,input);}finally{live=false;clearInterval(timer);}
  };
  const upload=()=>run("upload",async()=>{
-  let selected:Upload|false;
-  if(scope.seed.desktop||scope.seed.android)selected=await transfer<Upload|false>("difference.upload");
-  else{
-   const [picked]=await Picker.pickFiles({filters:[{name:"ZIP",extensions:["zip"]}],maxSize:limit});
-   if(!picked)return;
-   if(!picked.file||!picked.name.toLowerCase().endsWith(".zip")||!picked.size||picked.size>limit)throw Error("invalid_argument");
-   const bytes=new Uint8Array(await picked.file.arrayBuffer());
-   if(bytes.length!==picked.size)throw Error("invalid_argument");
-   let id:string|undefined;
-   for(let offset=0;offset<bytes.length;offset+=8192){
-    const chunk=bytes.subarray(offset,offset+8192);
-    const result:{id:string;offset:number}=await call("maintenance.change",{action:"upload",id,offset,chunk:bytes64(chunk)});
-    if(!result.id||id&&id!==result.id||result.offset!==offset+chunk.length)throw Error("invalid_argument");
-    id=result.id;
-    progress.set(Math.floor(result.offset*100/bytes.length));
-   }
-   if(!id)throw Error("invalid_argument");
-   selected={id,name:picked.name,size:bytes.length};
-  }
+  const selected=await transfer<Upload|false>("difference.upload");
   if(selected)confirm("import",undefined,selected);
  });
  const save=()=>run("save",async()=>{
   const item=archive();
-  if(!item||!item.size||item.size>limit)throw Error("invalid_argument");
-  if(scope.seed.desktop||scope.seed.android){await transfer("application.save",{kind:"difference",id:item.id});return;}
-  const parts:Uint8Array<ArrayBuffer>[]=[];
-  for(let offset=0;offset<item.size;){
-   const result=await call<{chunk:string;size:number}>("maintenance.read",{id:item.id,offset});
-   const raw=atob(result.chunk);
-   if(result.size!==item.size||!raw.length||raw.length>8192||offset+raw.length>item.size)throw Error("invalid_argument");
-   parts.push(Uint8Array.from(raw,c=>c.charCodeAt(0)));
-   offset+=raw.length;
-   progress.set(Math.floor(offset*100/item.size));
-  }
-  const link=(globalThis as typeof globalThis&{document:{createElement(tag:"a"):{href:string;download:string;click:()=>void}}}).document.createElement("a");
-  link.href=URL.createObjectURL(new Blob(parts,{type:"application/zip"}));
-  link.download=item.id+".zip";
-  link.click();
-  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  if(!item||!item.size)throw Error("invalid_argument");
+  await transfer("application.save",{kind:"difference",id:item.id});
  });
  const admin=()=>status().role==="hub"&&status().canManage;
  const blocked=()=>!!(status().members?.some(member=>member.state==="waiting")||status().pending||status().unknown||status().conflicts);
@@ -137,24 +105,66 @@ async function maintenance(scope:SettingsScope){
  </View>});
 }
 export async function readConflictText(fileId:string,readChunk:(offset:number)=>Promise<Chunk>){
-  let offset=0;
-  const bytes:number[]=[];
-  for(;;){
-   const chunk=await readChunk(offset);
-   const body=atob(chunk.contentBase64);
-   if(chunk.fileId!==fileId||chunk.offset!==offset||chunk.size>4*1024*1024||body.length>65536||offset+body.length>chunk.size)throw Error("invalid_version_chunk");
-   for(let i=0;i<body.length;i++)bytes.push(body.charCodeAt(i));
-   offset+=body.length;
-   if(chunk.nextOffset===null&&offset===chunk.size)return new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(bytes));
-   if(chunk.nextOffset!==offset||!body.length)throw Error("invalid_version_size");
+ const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+ const pieces:string[]=[];
+ let size:number|undefined,offset=0;
+ for(;;){
+  const chunk=await readChunk(offset);
+  const body=atob(chunk.contentBase64);
+  size??=chunk.size;
+  if(chunk.fileId!==fileId||chunk.offset!==offset||!Number.isSafeInteger(size)||chunk.size!==size||body.length>65536||offset+body.length>size)throw Error("invalid_version_chunk");
+  offset+=body.length;
+  const last=chunk.nextOffset===null;
+  if(last?offset!==size:chunk.nextOffset!==offset||!body.length||offset>=size)throw Error("invalid_version_size");
+  pieces.push(decoder.decode(Uint8Array.from(body,c=>c.charCodeAt(0)),{stream:!last}));
+  if(last)return pieces.join("");
+ }
+}
+type MergeProof={format:string;ticket:string;bytes:string;sha256:string;heads:string;baseFingerprint:string};
+type Staged={requestId:string;status:string;selection:{offset:string;upload?:string;candidate?:MergeProof}};
+export async function stageMergeText(body:string,requestId:string,heads:string,write:(frame:object)=>Promise<Staged>){
+ const encoder=new TextEncoder(),check=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+ let start=0,offset=0,upload:string|undefined;
+ for(;;){
+  let end=Math.min(start+4096,body.length);
+  if(end<body.length&&body.charCodeAt(end-1)>=0xd800&&body.charCodeAt(end-1)<=0xdbff)end--;
+  const part=body.slice(start,end),bytes=encoder.encode(part),finish=end===body.length;
+  if(check.decode(bytes)!==part)throw Error("invalid_version_chunk");
+  const result=await write({action:"stage",offset:String(offset),chunk:bytes64(bytes),finish,...(upload?{upload}:{})});
+  offset+=bytes.length;
+  const next=result.selection;
+  if(result.requestId!==requestId||result.status!=="staged"||next.offset!==String(offset))throw Error("invalid_version_chunk");
+  if(finish){
+   const proof=next.candidate;
+   if(proof?.format!=="managed-merge-candidate-v1"||proof.bytes!==String(offset)||!proof.ticket||proof.heads!==heads||!proof.baseFingerprint||!proof.sha256)throw Error("invalid_version_chunk");
+   return proof;
   }
+  if(!next.upload||next.upload===upload)throw Error("invalid_version_chunk");
+  upload=next.upload;
+  start=end;
+ }
 }
 async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after:()=>Promise<void>){
  const call=client(scope),t=message(scope);
- const read=(transactionId?:string)=>readConflictText(item.fileId,offset=>call<Chunk>("conflicts.version",{fingerprint:item.fingerprint,transactionId,offset}));
+ let stopped=false;
+ const read=(transactionId?:string)=>readConflictText(item.fileId,offset=>{
+  if(stopped)throw Error("closed");
+  return call<Chunk>("conflicts.version",{fileId:item.fileId,fingerprint:item.fingerprint,transactionId,offset});
+ });
  const own=item.versions.find(version=>version.local);
  if(!own)throw Error("conflict");
- const [base,local,remote]=own.content&&candidate.content?["",JSON.stringify(own.content,null,2),JSON.stringify(candidate.content,null,2)]:await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
+ const documents=signal<{base:string;local:string;remote:string}|undefined>(own.content&&candidate.content?{base:"",local:JSON.stringify(own.content,null,2),remote:JSON.stringify(candidate.content,null,2)}:undefined);
+ const baseVersionId=own.versionId;
+ const readError=signal(false);
+ const review=async()=>{
+  if(busy()||unknown())return;
+  busy.set(true);readError.set(false);
+  try{
+   const [base,local,remote]=await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
+   if(!stopped)documents.set({base,local,remote});
+  }catch{if(!stopped)readError.set(true);}
+  finally{busy.set(false);}
+ };
  const receipt={requestId:await allocate(),fileId:item.fileId,conflictFingerprint:item.fingerprint,transactionId:candidate.transactionId};
  const unknown=signal(false),busy=signal(false);
  async function apply(body?:string,transactionId=candidate.transactionId){
@@ -165,9 +175,12 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
  async function resolve(body?:string){
   if(busy())return;
   busy.set(true);
+  let submitted=false;
   try{
    type Outcome={requestId:string;status:string;published:boolean};
-   let result=await call<Outcome>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(body===undefined?{}:{sourceBase64:bytes64(new TextEncoder().encode(body))})});
+   const proof=body===undefined?undefined:await stageMergeText(body,receipt.requestId,receipt.conflictFingerprint,frame=>call<Staged>("conflicts.resolve",{...receipt,baseVersionId,...frame}));
+   submitted=true;
+   let result=await call<Outcome>(unknown()?"conflicts.outcome":"conflicts.resolve",{...receipt,...(proof?{candidate:proof}:{})});
    for(const delay of [150,350,700,1200,1800]){
     if(result.requestId!==receipt.requestId||result.status!=="unknown")break;
     await new Promise(done=>setTimeout(done,delay));
@@ -175,16 +188,28 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
    }
    if(result.requestId!==receipt.requestId||result.status!=="confirmed"||!result.published)throw Error("unknown");
    await closeDialog();await after();
-  }catch{unknown.set(true);throw Error(t("sync.recoveryIsUnconfirmedCheckTheOriginalRequest"));}
+  }catch{
+   if(!submitted)throw Error(t("sync.theConflictChangedRefreshTheVersions"));
+   unknown.set(true);throw Error(t("sync.recoveryIsUnconfirmedCheckTheOriginalRequest"));
+  }
   finally{busy.set(false);}
  }
- dialog(scope,"merge-review",item.name,740,()=> <><TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} base={base} local={local} remote={remote} onApply={apply} canApply={!own.content&&!unknown()&&!busy()}>
-   <View class="flex-row flex-wrap" style={{gap:16}}>
+ const choices=()=> <View class="flex-row flex-wrap" style={{gap:16}}>
     <Button variant="text" label={t("sync.keepCurrentVersion")} disabled={busy()||unknown()} press={()=>apply(undefined,own.transactionId)}/>
     <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted&&!candidate.content} press={()=>apply()}/>
-   </View>
-  </TextMergeReview>
- {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>);
+   </View>;
+ dialog(scope,"merge-review",item.name,740,()=>{
+  const text=documents();
+  return <>{text?<TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} {...text} onApply={apply} canApply={!own.content&&!unknown()&&!busy()}>
+   {choices()}
+  </TextMergeReview>:<>
+   {[own,candidate].map(version=><Label text={t(version.local?"sync.currentVersion":"sync.incomingVersion")+(version.size===undefined?"":" · "+formatCapacity(version.size))}/>)}
+   {choices()}
+   <Button variant="text" label={t("sync.manualMerge")} disabled={busy()||unknown()} press={review}/>
+   {readError()&&<Warning text={t("sync.couldNotReadThisVersionSelectItAgain")}/>}
+  </>}
+  {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>;
+ },()=>{stopped=true;return true;});
 }
 function restoreFailure(code:string,zh:boolean){
  const messages=[

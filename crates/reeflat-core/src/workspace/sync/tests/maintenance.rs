@@ -1230,6 +1230,74 @@ fn maintenance_signed_archive_native_round_trip() -> Result<()> {
 }
 
 #[test]
+#[ignore]
+fn difference_stream_scale_round_trip() -> Result<()> {
+    let p = Pair::new()?;
+    let decision = p.retire()?;
+    let epoch = &p.epoch;
+    let dir = p._dir.path();
+    let source = shared(p.client.clone(), &dir.join("source"))?;
+    let dest = shared(p.root.clone(), &dir.join("dest"))?;
+    let payload_size = 130u64 << 20;
+    let large = Blob {
+        sha256: reeflat_contract::sha256(std::io::repeat(42).take(payload_size)).unwrap(),
+        bytes: Sequence(payload_size as i64),
+    };
+    p.client
+        .store_sync_object(&large, std::io::repeat(42).take(payload_size))?;
+    let mut request_bytes = 0usize;
+    let mut object_count = 1usize;
+    {
+        let s = p.client.inner.lock().unwrap();
+        let folder = s.path.join("files/.platform/transfers");
+        let tx = s.db[1].unchecked_transaction()?;
+        let padding = "a".repeat(960 << 10);
+        for n in 0..140 {
+            let mut refs = vec![large.clone()];
+            for i in 0..118 {
+                let bytes = (n * 118u64 + i).to_le_bytes();
+                let hash = digest(bytes);
+                fs::write(folder.join(&hash), bytes)?;
+                refs.push(Blob {
+                    sha256: hash,
+                    bytes: Sequence(8),
+                });
+                object_count += 1;
+            }
+            let request = id()?;
+            let body = encode(
+                &json!({"requestId":request,"epoch":epoch,"units":[{"changes":[{"blobs":refs,"text":padding}]}]}),
+            )?;
+            request_bytes += body.len();
+            tx.execute("INSERT INTO sync_outbox(request_id,epoch,body,body_sha256,status) VALUES(?,?,?,?,'queued')",params![request,epoch,body,digest(&body)])?;
+        }
+        tx.commit()?;
+    }
+    assert!(request_bytes > 128 << 20 && object_count > 16385);
+    let export = broker(&source, "change", json!({"action":"export"}))?;
+    let bytes = export["size"].as_u64().unwrap();
+    assert!(bytes > 256 << 20);
+    let target = dir.join("portable.zip");
+    source.save_difference(text(&export, "id"), &target, |_, _| true)?;
+    let upload = dest.upload_difference(&target, |_, _| true)?;
+    let command = json!({"action":"import","id":upload["id"],"decisionId":decision});
+    let reviewed = broker(&dest, "change", command)?;
+    assert_eq!(reviewed["imports"][0]["count"], 140);
+    let s = p.root.inner.lock().unwrap();
+    let path = s.path.join(format!(
+        "files/.platform/sync-differences/{}.zip",
+        text(&upload, "id")
+    ));
+    assert_eq!(recovery::hash_file(&target)?, recovery::hash_file(&path)?);
+    let rows=s.db[1].query_row("SELECT count(*) FROM plugin_metadata WHERE plugin_key='platform' AND setting_key LIKE 'sync-return:%'",[],|r|r.get::<_,usize>(0))?;
+    assert_eq!(rows, 140);
+    eprintln!(
+        "offline-difference-stream-v2 archiveBytes={bytes} requestBytes={request_bytes} objects={object_count} verifiedRequests={rows} rehash=true"
+    );
+    Ok(())
+}
+
+#[test]
 fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
     use zip::{ZipWriter, write::SimpleFileOptions};
     let p = Pair::new()?;
@@ -1244,49 +1312,58 @@ fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
         let raw = encode(
             &json!({"requestId":request,"epoch":epoch,"units":[{"changes":[{"blobs":[{"sha256":hash,"bytes":"3"}]}]}],"extra":fault=="collision"}),
         )?;
-        let mut manifest = json!({"format":1,"spaceId":s.g.space_id,"epoch":epoch,"deviceId":device,"decisionId":decision,"after":"0","objects":{hash.clone():3},"requests":[{"id":request,"status":"queued","sequence":null,"original":STANDARD.encode(raw)}],"drafts":null});
+        let mut index = serde_json::to_vec(
+            &json!({"request":{"id":request,"status":"queued","sequence":null,"original":STANDARD.encode(&raw)}}),
+        )?;
+        index.push(b'\n');
+        if fault == "duplicate_request" {
+            index.extend_from_within(..);
+        }
+        let mut header = json!({"format":"offline-difference-stream-v2","spaceId":s.g.space_id,"epoch":epoch,"deviceId":device,"decisionId":decision,"after":"0",
+            "indexSha256":digest(&index),"indexBytes":index.len(),"counts":{"requestBytes":raw.len(),"requests":1,"drafts":0,"objects":1,"objectBytes":3}});
         match fault {
-            "wrong_space" => manifest["spaceId"] = json!(id()?),
-            "wrong_epoch" => manifest["epoch"] = json!(id()?),
-            "wrong_decision" => manifest["decisionId"] = json!(id()?),
-            "missing_ref" => manifest["objects"] = json!({}),
-            "duplicate_request" => {
-                manifest["requests"] = json!([manifest["requests"][0], manifest["requests"][0]])
-            }
+            "wrong_space" => header["spaceId"] = json!(id()?),
+            "wrong_epoch" => header["epoch"] = json!(id()?),
+            "wrong_decision" => header["decisionId"] = json!(id()?),
+            "missing_ref" => header["counts"]["objects"] = json!(0),
+            "unsupported" => header["format"] = json!("unknown"),
             _ => {}
         }
-        let body = serde_json::to_vec_pretty(&manifest)?;
         let mut sig = signing
             .sign(
                 format!(
-                    "reeflat-workspace-sync:2:offline-difference\n{}",
-                    digest(&body)
+                    "reeflat-workspace-sync:2:offline-difference-stream-v2\n{}",
+                    digest(serde_json::to_vec(&header)?)
                 )
                 .as_bytes(),
             )
             .to_bytes();
         if fault == "signature" {
-            sig[0] ^= 1
+            sig[0] ^= 1;
         }
         let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default();
-        zip.start_file("manifest.json", options)?;
-        zip.write_all(&body)?;
-        zip.start_file("signature", options)?;
-        zip.write_all(&sig)?;
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(true);
+        zip.start_file("difference_payload.bin", options)?;
         if fault != "missing" {
-            zip.start_file(format!("objects/{hash}"), options)?;
             zip.write_all(if fault == "tampered" { b"bad" } else { b"abc" })?;
         }
         if fault == "duplicate" {
-            zip.start_file(format!("objects/{}", "f".repeat(64)), options)?;
             zip.write_all(b"abc")?;
         }
+        zip.start_file("difference_requests.ndjson", options)?;
+        if fault == "tampered_request" {
+            index[2] ^= 1;
+        }
+        zip.write_all(&index)?;
+        zip.start_file("difference_seal.json", options)?;
+        zip.write_all(&serde_json::to_vec(
+            &json!({"header":header,"signature":STANDARD.encode(sig)}),
+        )?)?;
         let mut bytes = zip.finish()?.into_inner();
-        if fault == "duplicate" {
-            while let Some(i) = bytes.windows(64).position(|w| w == [b'f'; 64]) {
-                bytes[i..i + 64].copy_from_slice(hash.as_bytes())
-            }
+        if fault == "missing_tail" {
+            bytes.truncate(bytes.len() - 40);
         }
         Ok(bytes)
     };
@@ -1310,6 +1387,9 @@ fn maintenance_rejects_invalid_returns_and_retries_after_move() -> Result<()> {
         "wrong_epoch",
         "wrong_decision",
         "missing_ref",
+        "unsupported",
+        "tampered_request",
+        "missing_tail",
         "duplicate_request",
         "missing",
         "duplicate",
@@ -1639,7 +1719,7 @@ fn all_local_operations_survive_deleted_corrupt_and_readonly_sync_state() -> Res
             let session = root.record_session("notes", &installation, true, true, &Writer)?;
             let saved=session.execute("files.write",&encode(&json!({"fileId":existing,"requestId":id()?,"expectedRevision":0,"text":"existing branch body"}))?)?;
             let reference = json!({"baseSha256":saved["contentHash"],"sha256":saved["contentHash"],"bytes":"20"});
-            let conflict = json!({"id":branch,"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
+            let conflict = json!({"id":id()?,"requestId":branch,"kind":"field","baseRevision":"1","current":{},"incoming":{"body":{"value":reference,"base":null,"clock":{}}},"blobs":[]});
             let stores = root.inner.lock().unwrap();
             stores.db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![existing,encode(&[conflict])?])?;
         }

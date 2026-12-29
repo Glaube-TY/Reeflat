@@ -136,8 +136,7 @@ impl Host {
     }
     pub(super) fn synchronize(&self, ctx: &Context, name: &str, bytes: &[u8]) -> Result<Value> {
         require(
-            (bytes.len() <= 24000
-                || name == "platform.sync.conflicts.resolve" && bytes.len() <= 6 << 20)
+            bytes.len() <= 24000
                 && (ctx.transport.is_empty()
                     || browser_operation(name)
                         && self.options.backend == "docker"
@@ -287,7 +286,10 @@ impl Host {
         }
         if let Some(kind) = op.strip_prefix("maintenance.") {
             require(bytes.len() <= 16 << 10, INVALID)?;
-            return self.maintenance(kind, &v);
+            if matches!(string(&v, "action"), "export" | "import") {
+                drop(_guard);
+            }
+            return self.maintenance(ctx, kind, &v);
         }
         match op {
             "identity.read" | "identity.prepare" => {
@@ -466,8 +468,7 @@ impl Host {
                 let welcome = self.probe(ctx, &next, join)?;
                 require(
                     welcome["protocol"] == 2
-                        && welcome["requiredFeatures"]
-                            == json!([SPARSE_FORMAT, sync::STREAM_FORMAT, sync::LIST_FORMAT])
+                        && welcome["requiredFeatures"] == sync::required_features()
                         && is_id(string(&welcome, "epoch")),
                     Error("protocol_version"),
                 )?;
@@ -520,12 +521,17 @@ impl Host {
                 if !join && !already_bound {
                     let revision = self.hub_revision.load(Ordering::Acquire);
                     let channel = self.channel.lock().unwrap().clone().ok_or(DENIED)?;
-                    self.root.accept_seal_checked(
+                    HubClient {
+                        channel: Some(channel.clone()),
+                        server_key: string(&next, "serverKey").into(),
+                        address: string(&next, "address").into(),
+                        remote_address: string(&next, "remoteAddress").into(),
+                    }
+                    .accept_welcome(
+                        &self.root,
                         string(&next, "epoch"),
-                        string(&next, "serverKey"),
-                        &welcome["maintenance"],
+                        &welcome,
                         &Value::Null,
-                        false,
                         &|| {
                             require(
                                 !ctx.cancelled()
@@ -608,40 +614,62 @@ impl Host {
         let mut s = self.root.inner.lock().unwrap();
         s.check()?;
         let db = s.db[0].transaction()?;
-        let mut members = BTreeMap::new();
-        for pair in db
-            .prepare("SELECT setting_key,value_json FROM app_settings WHERE scope=?")?
-            .query_map([&scope], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-        {
+        let mut members = Vec::new();
+        let list = op == "devices.members";
+        let after = string(v, "after");
+        let device = string(v, "deviceId");
+        require(
+            if list {
+                after.is_empty() || is_id(after)
+            } else {
+                is_id(device)
+            },
+            INVALID,
+        )?;
+        let mut query = db.prepare(if list {
+            "SELECT setting_key,value_json FROM app_settings WHERE scope=? AND setting_key>? AND (json_extract(value_json,'$.revoked') OR coalesce(json_extract(value_json,'$.retired'),0))=? ORDER BY setting_key LIMIT 32"
+        } else {
+            "SELECT setting_key,value_json FROM app_settings WHERE scope=? AND setting_key=? AND ?"
+        })?;
+        for pair in query.query_map(
+            params![
+                scope,
+                if list { after } else { device },
+                !list || v["revoked"] == true
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
             let (device, raw) = pair?;
             let mut m: Value = serde_json::from_str(&raw)?;
-            if matches!(op, "devices.approve" | "devices.rename") && v["deviceId"] == device {
-                require(device != self.device || op == "devices.rename", DENIED)?;
-                match op{
- "devices.rename"=>{require(v["displayName"].as_str().is_some_and(|n|n.chars().count()<=64&&!n.contains(char::is_control)),INVALID)?;m["displayName"]=v["displayName"].clone()},
- "devices.approve" if db.query_row("SELECT count(*) FROM app_settings WHERE scope=? AND json_extract(value_json,'$.revoked')=0",[&scope],|r|r.get::<_,i64>(0))?>=128=>return Err(DENIED),
- _=>{require(m["revoked"]==true&&m["generation"]==v["generation"],CONFLICT)?;m["revoked"]=json!(false);m["generation"]=json!(id()?)}
- }
+            if op == "devices.approve" {
+                require(m["revoked"] == false, Error("device_revoked"))?;
+                require(m["retired"] != true, Error("device_retired"))?;
+                require(m["generation"] == v["generation"], CONFLICT)?;
+            }
+            if op == "devices.rename" {
+                require(
+                    v["displayName"]
+                        .as_str()
+                        .is_some_and(|n| n.chars().count() <= 64 && !n.contains(char::is_control)),
+                    INVALID,
+                )?;
+                m["displayName"] = v["displayName"].clone();
                 db.execute(
                     "UPDATE app_settings SET value_json=? WHERE scope=? AND setting_key=?",
                     params![canonical(&m)?, scope, device],
                 )?;
             }
             let name = string(&m, "displayName");
-            let mut item = json!({"id":device,"displayName":if name.is_empty(){device.as_str()}else{name},"name":name,"current":device==self.device,"status":if m["revoked"]==true{"revoked"}else{"approved"}});
+            let mut item = json!({"id":device,"displayName":if name.is_empty(){device.as_str()}else{name},"name":name,"current":device==self.device,"status":if m["revoked"]==true{"revoked"}else if m["retired"]==true{"retired"}else{"approved"}});
             if m["revoked"] == true {
                 item["generation"] = m["generation"].clone()
             }
-            members.insert(device, item);
+            members.push(item);
         }
-        require(
-            op == "devices.members" || members.contains_key(string(v, "deviceId")),
-            MISSING,
-        )?;
+        drop(query);
+        require(list || !members.is_empty(), MISSING)?;
         db.commit()?;
-        Ok(json!(members.into_values().collect::<Vec<_>>()))
+        Ok(Value::Array(members))
     }
 }
 pub(super) fn timestamp_ms() -> i64 {
@@ -1089,23 +1117,16 @@ impl Host {
                 && !sync::renewal_due(&welcome, timestamp_ms())?,
             CONFLICT,
         )?;
-        self.root.accept_seal_checked(
-            epoch,
-            &client.server_key,
-            &welcome["maintenance"],
-            &probe["position"],
-            false,
-            &|| {
-                require(
-                    !ctx.cancelled()
-                        && !self.closed.load(Ordering::Acquire)
-                        && access.permits(channel.fence)
-                        && channel.deadline > Instant::now()
-                        && prior.revision == self.hub_revision.load(Ordering::Acquire),
-                    CONFLICT,
-                )
-            },
-        )?;
+        client.accept_welcome(&self.root, epoch, &welcome, &probe["position"], &|| {
+            require(
+                !ctx.cancelled()
+                    && !self.closed.load(Ordering::Acquire)
+                    && access.permits(channel.fence)
+                    && channel.deadline > Instant::now()
+                    && prior.revision == self.hub_revision.load(Ordering::Acquire),
+                CONFLICT,
+            )
+        })?;
         current()?;
         let next = ReplicaLease {
             revision: prior.revision,
