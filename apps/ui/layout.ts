@@ -8,6 +8,17 @@ export const geometry=({x,y,width,height}:Geometry):Geometry=>({x,y,width,height
 export const sameGeometry=(a:Geometry,b:Geometry)=>a.x===b.x&&a.y===b.y&&a.width===b.width&&a.height===b.height;
 
 interface Placement {panelId:string;geometry:Geometry}
+export function readingOrder<T extends Placement>(panels:readonly T[],height:number){
+ const topFirst=panels.slice().sort((a,b)=>a.geometry.y-b.geometry.y||a.geometry.x-b.geometry.x);
+ const tolerance=Math.min(.04,16/height),ordered:T[]=[];
+ for(let first=0;first<topFirst.length;){
+  let last=first+1;
+  while(last<topFirst.length&&topFirst[last].geometry.y-topFirst[first].geometry.y<=tolerance)last++;
+  ordered.push(...topFirst.slice(first,last).sort((a,b)=>a.geometry.x-b.geometry.x||a.panelId.localeCompare(b.panelId)));
+  first=last;
+ }
+ return ordered;
+}
 export function tilePanels(panels:readonly Placement[],{width,height}:Pick<Geometry,'width'|'height'>):Placement[]|null {
  if(!panels.length||width<=0||height<=0)return null;
  const count=panels.length,axisLimit=Math.floor(1/minimum);
@@ -16,16 +27,7 @@ export function tilePanels(panels:readonly Placement[],{width,height}:Pick<Geome
  const columns=Math.min(maxColumns,Math.max(Math.ceil(Math.sqrt(count)),Math.ceil(count/maxRows)));
  const rows=Math.ceil(count/columns);
  if(rows>maxRows)return null;
-
- const topFirst=panels.slice().sort((a,b)=>a.geometry.y-b.geometry.y||a.geometry.x-b.geometry.x);
- const tolerance=Math.min(.04,16/height),ordered:Placement[]=[];
- for(let first=0;first<topFirst.length;){
-  let last=first+1;
-  while(last<topFirst.length&&topFirst[last].geometry.y-topFirst[first].geometry.y<=tolerance)last++;
-  ordered.push(...topFirst.slice(first,last).sort((a,b)=>a.geometry.x-b.geometry.x));
-  first=last;
- }
-
+ const ordered=readingOrder(panels,height);
  const result:Placement[]=[];
  for(let row=0;row<rows;row++){
   const cells=Math.floor(count/rows)+(row<count%rows?1:0);

@@ -1,4 +1,4 @@
-import {View,Text,Scroll,host,lifecycle,signal,computed,windowSize,keymap,cleanup,effect,untracked,type ViewRef} from "nsh";
+import {View,Text,Scroll,host,batch,lifecycle,signal,computed,windowSize,keymap,cleanup,effect,untracked,type ViewRef} from "nsh";
 import {Tooltip} from "nsh/base";
 import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -16,7 +16,7 @@ import {AssistantChat} from "../../plugins/assistant/src/AssistantChat";
 import type {Confirmation,Reference} from "../../plugins/assistant/src/types";
 import {badgeColors,type NoticeRoute} from "./notification-feed";
 import {presentNotificationCenter} from "./Notifications";
-import {authorization,syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
+import {authorization,warmLayouts,syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,invoke,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench,type Sidebar} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
@@ -40,7 +40,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const rows=computed(()=>current().workspaces);
  const displayed=signal<string|null>(null),entering=signal(""),requested=signal("");
  const queue=navigationQueue();
- type Place={id:string;used:number;presented?:boolean;actions?:BoardActions;node?:ViewRef;ready:Promise<void>;mounted:()=>void};
+ type Place={id:string;used:number;actions?:BoardActions;settled?:boolean};
  const seats=Array.from({length:8},()=>signal<Place|undefined>(undefined));
  let clock=0,alive=true,selecting=0,selectionIntent=0;
  const places=()=>seats.flatMap(seat=>seat()?[seat()!]:[]);
@@ -50,19 +50,17 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  function prepare(id:string){
   const existing=find(id);
   if(existing)return existing;
-  const available=places().filter(place=>place.id!==displayed()&&place.id!==entering()&&place.actions?.canSwitch()).sort((a,b)=>a.used-b.used);
+  const available=places().filter(place=>place.id!==displayed()&&place.actions?.canSwitch()).sort((a,b)=>a.used-b.used);
   const victims=new Set<Place>();
   let used=places().reduce((sum,place)=>sum+count(place.id),0);
   const incoming=count(id),maximum=Math.max(15,incoming+count(displayed()??""));
   while(places().length-victims.size>=seats.length||used+incoming>Math.min(16,maximum)){
    const oldest=available.shift();
-   if(!oldest)throw Error("view_unavailable");
+   if(!oldest)return;
    victims.add(oldest);used-=count(oldest.id);
   }
   for(const seat of seats)if(seat()&&victims.has(seat()!))seat.set(undefined);
-  let mounted!:()=>void;
-  const ready=new Promise<void>(resolve=>mounted=resolve);
-  const place:Place={id,used:++clock,mounted,ready};
+  const place:Place={id,used:++clock};
   seats.find(seat=>!seat())!.set(place);
   return place;
  }
@@ -89,43 +87,48 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return !board||await board.leave();
  }
  function present(place:Place){
-  editing.set(false);
-  if(displayed()!==place.id)deliveries.set([]);
-  place.presented=true;place.used=++clock;
-  displayed.set(place.id);entering.set("");requested.set("");
+  batch(()=>{
+   editing.set(false);
+   if(displayed()!==place.id)deliveries.set([]);
+   place.used=++clock;
+   displayed.set(place.id);entering.set("");requested.set("");
+  });
  }
+ function preview(id:string){
+  const place=prepare(id);
+  if(place)entering.set(displayed()===id?"":id);
+  return place;
+ }
+ effect(()=>{
+  const id=displayed(),state=current(),plugins=props.plugins;
+  if(!id||entering()||lifecycle()!=="active")return;
+  const controller=new AbortController();
+  const frame=requestAnimationFrame(()=>void warmLayouts(state,plugins,()=>alive&&!entering()&&displayed()===id,id,controller.signal));
+  cleanup(()=>{cancelAnimationFrame(frame);controller.abort();});
+ });
  function select(workspaceId:string,prepared=false,pure=false,allowed?:()=>boolean){
   if(!allowed)selectionIntent++;
-  const context=current().context;
+  const context=current().context,access=authorization();
   const immediate=()=>{
-   const source=front();
-   const place=find(workspaceId);
-   if(place?.presented&&place.actions?.ready()&&validTarget(current(),workspaceId)&&!editing()&&!layers.top()&&source?.canSwitch())present(place);
-   else requested.set(workspaceId);
+   requested.set(workspaceId);
+   if(validTarget(current(),workspaceId)&&!editing()&&!layers.top()&&front()?.canSwitch())preview(workspaceId);
   };
-  return queue.schedule(pure,async (latest,obsolete)=>{
+  return queue.schedule(pure,async latest=>{
    selecting++;
    try{
-    const valid=()=>alive&&latest()&&current().context===context&&validTarget(current(),workspaceId)&&
+    const valid=()=>alive&&latest()&&authorization()===access&&current().context===context&&validTarget(current(),workspaceId)&&
      (!allowed||allowed()&&(displayed()===workspaceId||!front()?.protected()));
     if(!valid())throw Error("conflict");
     const source=front();
     if(displayed()!==workspaceId&&!prepared&&source&&!source.canSwitch()&&!await source.leave())throw Error("cancelled");
     if(source!==front()&&displayed()!==workspaceId)return;
     if(!valid())return;
-    const place=prepare(workspaceId);
-    const hot=place.presented&&place.actions?.ready();
-    if(!hot)entering.set(workspaceId);
-    if(hot&&displayed()!==workspaceId)present(place);
+    const place=preview(workspaceId);
+    if(!place)throw Error("view_unavailable");
     await confirmSelection(snapshots,workspaceId,context,valid);
     if(!valid())return;
-    if(displayed()!==workspaceId){
-     if(!hot)await Promise.race([place.ready,obsolete]);
-     if(!valid())return;
-     if(!place.actions?.ready())throw Error("view_unavailable");
-     if(!hot&&place.node)await Promise.race([place.node.measure(),obsolete]);
-     if(valid()&&find(workspaceId)===place)present(place);
-    }
+    if(find(workspaceId)!==place)throw Error("cancelled");
+    present(place);
     if(valid()&&layers.top()?.key==="workspace-popover")await layers.dismiss("programmatic");
    }catch(error){
     if(alive&&latest()){
@@ -133,18 +136,13 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
      if(!latest())return;
      if(!actual||actual.context!==context)throw error;
      const confirmed=find(current().activeWorkspaceId);
-     if(confirmed?.presented&&confirmed.actions?.ready()&&validTarget(current(),confirmed.id)&&front()?.canSwitch())present(confirmed);
+     if(confirmed&&validTarget(current(),confirmed.id)&&front()?.canSwitch())present(confirmed);
      else if(!displayed()||!validTarget(current(),displayed()!))reconcile();
      throw error;
     }
    }finally{
     selecting--;
-    if(entering()===workspaceId){
-     const seat=seats.find(slot=>slot()?.id===workspaceId),place=seat?.();
-     if(place&&!place.presented&&!place.actions?.protected())seat?.set(undefined);
-     entering.set("");
-    }
-    if(latest())requested.set("");
+    if(latest()){entering.set("");requested.set("");}
    }
   },allowed?undefined:immediate);
  }
@@ -248,7 +246,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   if(destination!==displayed())await select(destination,false,true,valid);
   const board=front();
   const visible=()=>valid()&&board===front()&&displayed()===destination&&current().activeWorkspaceId===destination;
-  if(!visible()||!board?.ready())throw Error("cancelled");
+  if(!visible()||!board)throw Error("cancelled");
   await board.reachNotice({moduleKey,viewKey,detail,focus:true},visible,!!existing);
   if(!authorized()||board!==front()||current().activeWorkspaceId!==destination)throw Error("cancelled");
   if(layer?.key==="notification-center"&&layers.top()===layer)await layers.dismiss("programmatic");
@@ -281,10 +279,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
     finally{queued--;if(alive)void acknowledge(deliveryId,status);}
    });
   }));
-  requestAnimationFrame(async()=>{
-   await find(displayed())?.ready;
-   if(alive)void host.call("notification.ready",true).catch(()=>{});
-  });
+  requestAnimationFrame(()=>{if(alive&&(!displayed()||front()?.frameReady()))void host.call("notification.ready",true).catch(()=>{});});
  }
  const deliveries=signal<{serial:number;item:Reference}[]>([]),badge=signal(0);
  const ready=()=>assistantDrawerAvailable(props.seed.safeMode,props.plugins);
@@ -350,7 +345,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   </View>;
  }
  function workspace(row:Workspace,index:number){
-  const selected=()=>row.id===displayed();
+  const selected=()=>row.id===(entering()||displayed());
   let origin:ViewRef,dragging=false;
   function finish(){
    const active=gesture,target=drop();
@@ -421,7 +416,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    if(!selecting)run(()=>select(id,false,true));
    return;
   }
-  if(id&&validTarget(state,id)){prepare(id).presented=true;displayed.set(id);}
+  if(id&&validTarget(state,id)&&prepare(id))displayed.set(id);
   else displayed.set(null);
  }
  effect(()=>{
@@ -432,11 +427,11 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   const place=seat();
   if(!place)return;
   return untracked(()=>{
-   const workspaceId=place.id,visible=()=>displayed()===workspaceId;
+   const workspaceId=place.id,visible=()=>!entering()&&displayed()===workspaceId;
    const owner:AssistantNavigation={...navigation,identity:()=>current().context+"/"+workspaceId,handoff:()=>visible()?navigation.handoff():undefined};
    const preparing=()=>entering()===workspaceId;
-   return <View ref={node=>place.node=node} class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",opacity:preparing()&&!visible()?0:1,pointerEvents:visible()?"auto":"none"}}>
-    <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={place.mounted} current={current()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
+   return <View class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",pointerEvents:visible()?"auto":"none"}}>
+    <Board workspaceId={workspaceId} visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={()=>place.settled=true} current={current()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
    </View>;
   });
  }));

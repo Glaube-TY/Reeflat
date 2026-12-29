@@ -653,7 +653,7 @@ if(name==="application.link"){
     const issue=operationId==="platform.views.invoke"&&input?.operationId==="launcher/launch"&&ready()&&gesture!==used?{client,surfaceId:input.surfaceId,gesture}:undefined;
     if(issue)used=gesture;
     if(operationId==="platform.views.close"||issue)pendingLink=undefined;
-    const abort=operationId==="platform.search.query"?new AbortController():undefined;
+    const abort=operationId==="platform.search.query"||operationId==="platform.workspaces.layout.read"?new AbortController():undefined;
     if(abort)searches.set(id,abort);
     let response;
     try{response=await fetch("/api/broker",{method:"POST",redirect:"error",credentials:"omit",cache:"no-store",headers,body:packet,signal:abort?.signal});}

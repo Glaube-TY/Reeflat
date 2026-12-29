@@ -54,9 +54,10 @@ const projections=new Map<string,unknown>();
 let projectionEpoch=0;
 export function clearProjections(){projectionEpoch++;projections.clear();}
 export function sessionProjection<T>(kind:string,identity:string){
- const generation=authorization(),epoch=projectionEpoch,key=JSON.stringify([generation,kind,identity]);
+ const generation=authorization(),epoch=projectionEpoch,key=JSON.stringify([generation,epoch,kind,identity]);
  const valid=()=>epoch===projectionEpoch&&authorization()===generation;
  return {
+  key,valid,
   peek:()=>valid()?projections.get(key) as T|undefined:undefined,
   save(value:T){
    if(!valid())return;
@@ -68,6 +69,7 @@ export function sessionProjection<T>(kind:string,identity:string){
  };
 }
 let sequence=0;
+type LayoutTicket={active:()=>boolean;expired:Promise<never>};
 const readers:(()=>void)[]=[];
 let reading=0;
 const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||
@@ -82,31 +84,39 @@ export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>)
   }
  }
 }
-async function requestPacket(operation:string,packet:string,abort?:AbortSignal){
+async function requestPacket(operation:string,packet:string,abort?:AbortSignal,ticket?:LayoutTicket){
  const submit=async()=>{
-  if(abort?.aborted)throw Error("cancelled");
+  if(abort?.aborted||ticket&&!ticket.active())throw Error("cancelled");
   if(operation==="platform.sync.hosting.activate"||operation==="platform.sync.bucket.change"||operation==="platform.sync.bucket.read"||operation==="platform.sync.hosting.read")return host.call<string>("command",packet,{timeout:0});
   return host.call<string>("command",packet);
  };
  if(!backgroundRead(operation))return admitNavigation(operation,submit);
- if(reading===2)await new Promise<void>(resume=>readers.push(resume));else reading++;
+ if(reading===2)await new Promise<void>((resume,reject)=>{
+  readers.push(resume);
+  ticket?.expired.catch(reason=>{
+   const index=readers.indexOf(resume);
+   if(index>=0){readers.splice(index,1);reject(reason);}
+  });
+ });else reading++;
  try{
-  return await admitNavigation(operation,submit);
+  const sent=admitNavigation(operation,submit);
+  return await (ticket?Promise.race([sent,ticket.expired]):sent);
  }finally{
   const resume=readers.shift();
   if(resume)resume();else reading--;
  }
 }
-export async function invoke<T>(operationId:string,input:object={},abort?:AbortSignal):Promise<T>{
+export async function invoke<T>(operationId:string,input:object={},abort?:AbortSignal,ticket?:LayoutTicket):Promise<T>{
  const id=abort?await invoke<string>("identity.allocate"):"shell"+ ++sequence;
  const packet=JSON.stringify({format:1,id,operationId,input});
  const cancel=()=>void host.call("cancel",id).catch(()=>{});
  if(abort?.aborted)throw Error("cancelled");
  abort?.addEventListener("abort",cancel);
+ ticket?.expired.catch(cancel);
  try{
  const boundary=/^platform\.(account\.(?!(?:status|methods|profile\.read|devices\.read|grants\.read|login\.limit\.status)$)|sync\.(bind|unbind|reset|connect|disconnect)|marketplace\.install|plugins\.(enable|disable|install|remove|update|permissions))/.test(operationId);
  if(boundary)authorization.set(authorization()+1);
- const answer=JSON.parse(await requestPacket(operationId,packet,abort));
+ const answer=JSON.parse(await requestPacket(operationId,packet,abort,ticket));
  if(operationId==="platform.views.invoke"&&answer.id===id&&answer.code!=="unknown"&&answer.code!=="plugin_outcome_unknown"&&Array.isArray(answer.systemReceipts)){
   for(const {installationId,requestId} of answer.systemReceipts){
    try{await invoke("platform.system.actions.observe",{installationId,requestIds:[requestId],allowUnknown:false});}
@@ -119,6 +129,79 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  }finally{abort?.removeEventListener("abort",cancel);}
 }
 export const allocate=()=>invoke<string>("identity.allocate");
+export function panelKey(member:Member,plugins:readonly Plugin[]){
+ const plugin=plugins.find(row=>row.key===member.moduleKey);
+ return JSON.stringify([member.panelId,member.moduleKey,member.viewKey,plugin?.installationId,plugin?.revision]);
+}
+export function panelGeometry(member:Member,context:string,plugins:readonly Plugin[]){
+ return sessionProjection<Snapshot>("layout",JSON.stringify([context,member.workspaceId,panelKey(member,plugins)]));
+}
+export function peekLayouts(workspaceId:string,context:string,members:readonly Member[],plugins:readonly Plugin[]){
+ return members.map(member=>member.workspaceId===workspaceId?panelGeometry(member,context,plugins).peek():undefined);
+}
+const layoutReads=new Map<string,{consumers:Set<()=>boolean>;result:Promise<Snapshot|undefined>;cancelUnused:()=>void}>();
+function layoutRead(mirror:ReturnType<typeof panelGeometry>,member:Member,consumer:()=>boolean,request:typeof invoke){
+ const existing=layoutReads.get(mirror.key);
+ if(existing){
+  existing.consumers.add(consumer);
+  return existing;
+ }
+ const consumers=new Set([consumer]);
+ let stop!:()=>void,stopped=false;
+ const active=()=>!stopped&&mirror.valid()&&[...consumers].some(current=>current());
+ const expired=new Promise<never>((_,reject)=>{
+  stop=()=>{
+   stopped=true;
+   layoutReads.delete(mirror.key);
+   reject(Error("cancelled"));
+  };
+ });
+ const timer=setTimeout(stop,800);
+ const sent=request<Snapshot>("platform.workspaces.layout.read",{workspaceId:member.workspaceId,panelId:member.panelId},undefined,{active,expired});
+ const result=Promise.race([sent,expired]).catch(()=>undefined).finally(()=>{
+  clearTimeout(timer);
+  if(!stopped)layoutReads.delete(mirror.key);
+  stopped=true;
+ });
+ const reading={consumers,result,cancelUnused:()=>{if(!stopped&&!active())stop();}};
+ layoutReads.set(mirror.key,reading);
+ return reading;
+}
+export async function readLayouts(workspaceId:string,context:string,members:readonly Member[],plugins:readonly Plugin[],valid:()=>boolean,signal?:AbortSignal,request=invoke){
+ const mirrors=members.map(member=>panelGeometry(member,context,plugins));
+ const snapshots:Snapshot[]=[];
+ const active=()=>!signal?.aborted&&valid();
+ let next=0;
+ async function fill(){
+  while(next<members.length){
+   const index=next++,member=members[index],mirror=mirrors[index];
+   if(member.workspaceId!==workspaceId||!active()||!mirror.valid())throw Error("cancelled");
+   const cached=mirror.peek();
+   if(cached){snapshots[index]=cached;continue;}
+   const reading=layoutRead(mirror,member,active,request);
+   signal?.addEventListener("abort",reading.cancelUnused);
+   const value=await reading.result;
+   signal?.removeEventListener("abort",reading.cancelUnused);
+   if(!active()||!mirror.valid())throw Error("cancelled");
+   snapshots[index]=mirror.peek()??value??{layoutState:"",layout:null};
+   if(value)mirror.save(snapshots[index]);
+  }
+ }
+ await Promise.all([fill(),fill()]);
+ return snapshots;
+}
+export async function warmLayouts(current:Workbench,plugins:readonly Plugin[],valid:()=>boolean,workspaceId=current.activeWorkspaceId,signal?:AbortSignal){
+ const position=current.workspaces.findIndex(workspace=>workspace.id===workspaceId);
+ if(position<0)return;
+ const generation=authorization(),epoch=projectionEpoch;
+ const active=()=>!signal?.aborted&&generation===authorization()&&epoch===projectionEpoch&&valid();
+ for(const neighbour of [current.workspaces[position+1],current.workspaces[position-1]]){
+  if(!active())return;
+  if(!neighbour)continue;
+  const members=current.panels.filter(member=>member.workspaceId===neighbour.id).slice(0,8);
+  await readLayouts(neighbour.id,current.context,members,plugins,active,signal).catch(()=>{});
+ }
+}
 export function acceptsTheme(context:string,revision:number,current:Pick<Workbench,"context"|"preferences">){
  return current.context===context&&current.preferences.revision>=revision;
 }
@@ -224,7 +307,10 @@ export async function confirmSelection(snapshots:Receiver,workspaceId:string,con
   if(context!==before.context||!validTarget(before,workspaceId))throw Error("conflict");
   if(before.activeWorkspaceId===workspaceId)return;
   const ticket=snapshots.begin();
-  const result=await invoke<Selection&{workbenchState:string}>("platform.workspaces.select",{workspaceId,selectionState:before.selectionState,context});
+  const result=await invoke<Selection&{workbenchState:string}>("platform.workspaces.select",{workspaceId,selectionState:before.selectionState,context}).catch(async reason=>{
+   if(!current()&&snapshots.current().context===context)await snapshots.reload();
+   throw reason;
+  });
   if(result.activeWorkspaceId!==workspaceId||context!==snapshots.current().context)throw Error("workspace_changed");
   if(result.workbenchState!==before.state||!snapshots.accept({...before,activeWorkspaceId:workspaceId,selectionState:result.selectionState},ticket)){
    const actual=await snapshots.reload();
