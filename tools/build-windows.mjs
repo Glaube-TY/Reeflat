@@ -27,6 +27,7 @@ run(required("REEFLAT_NSH"),["build","apps/ui","-o","apps/ui/dist/native"]);
 run(process.execPath,["tools/emoji/build.mjs","apps/ui/dist/native"]);
 const assets=join(project,"apps/ui/dist/native/assets");
 const installedFiles=[],installedFolders=[];
+let installedBytes=0;
 const hash=createHash("sha256");
 const inventory=(directory)=>{
  for(const name of readdirSync(directory).sort()){
@@ -41,6 +42,7 @@ const inventory=(directory)=>{
   else if(info.isFile()){
    const key=relative(assets,entry).split(sep).join("/");
    installedFiles.push(relative(assets,entry));
+   installedBytes+=info.size;
    hash.update(JSON.stringify([key,info.size])).update(readFileSync(entry));
   }else throw Error("Asset must be a file");
  }
@@ -59,10 +61,12 @@ const application=join(bundle,name+".exe");
 const assetsOut=join(bundle,assetDirectory);
 copyFileSync(join(target,dev?"debug":"release","reeflat-desktop.exe"),application);
 if(signer)run(signer,[application]);
+installedBytes+=lstatSync(application).size+digest.length;
 cpSync(assets,assetsOut,{recursive:true,errorOnExist:true,force:false});
 mkdirSync(join(bundle,"licenses"));
 for(const [original,filename] of [["LICENSE","Reeflat.txt"],["LICENSE-NSH","NSH.txt"],["apps/ui/messages/EMOJI_LICENSES.txt","Emoji.txt"],["crates/reeflat-runner/LICENSE.fastSchema","fastSchema.txt"],["crates/reeflat-runner/LICENSE.quickjs","QuickJS.txt"],["crates/reeflat-sync/src/docs/LICENSE","Swagger UI.txt"]]){
  copyFileSync(join(project,original),join(bundle,"licenses",filename));
+ installedBytes+=lstatSync(join(bundle,"licenses",filename)).size;
 }
 const removal=join(output,"remove.nsh");
 const under=(key)=>'"$INSTDIR\\'+key+'"';
@@ -76,7 +80,7 @@ for(const key of readdirSync(join(bundle,"licenses")))instructions.push("Delete 
 writeFileSync(removal,instructions.join("\n")+"\n",{flag:"wx"});
 const stem=name+"_"+version+"_x64";
 const setup=join(output,stem+"-setup.exe");
-run(nsis,["/V3","/DAPP="+name,"/DVERSION="+version,"/DOUTPUT="+setup,"/DPAYLOAD="+bundle,"/DASSETS="+assetDirectory,"/DDIGEST="+digest,"/DREMOVAL="+removal,"/DEDITION="+(dev?"development":"release"),join(project,"apps/desktop/installer.nsi")]);
+run(nsis,["/V3","/INPUTCHARSET","UTF8","/DAPP="+name,"/DVERSION="+version,"/DOUTPUT="+setup,"/DPAYLOAD="+bundle,"/DASSETS="+assetDirectory,"/DDIGEST="+digest,"/DREMOVAL="+removal,"/DAPP_KIB="+Math.ceil(installedBytes/1024),"/DEDITION="+(dev?"development":"release"),join(project,"apps/desktop/installer.nsi")]);
 if(signer)run(signer,[setup]);
 const zip=join(output,stem+"-portable.zip");
 run("tar.exe",["-a","-cf",zip,"-C",bundle,name+".exe",assetDirectory,"licenses"]);

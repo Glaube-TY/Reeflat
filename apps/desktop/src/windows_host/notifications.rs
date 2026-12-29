@@ -22,10 +22,10 @@ use windows::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
                 CoInitializeEx, CoRegisterClassObject, CoRevokeClassObject, CoTaskMemFree,
                 CoUninitialize, IClassFactory, IClassFactory_Impl, IPersistFile,
-                REGCLS_MULTIPLEUSE,
+                REGCLS_MULTIPLEUSE, STGM_READ,
                 StructuredStorage::{
                     InitPropVariantFromCLSID, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0,
-                    PROPVARIANT_0_0_0, PropVariantClear,
+                    PROPVARIANT_0_0_0, PropVariantClear, PropVariantToGUID, PropVariantToString,
                 },
             },
             DataExchange::COPYDATASTRUCT,
@@ -43,8 +43,8 @@ use windows::{
             },
             Shell::{
                 FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, PropertiesSystem::IPropertyStore,
-                SHCNE_CREATE, SHCNF_FLUSH, SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath,
-                SHStrDupW, ShellLink,
+                SHCNE_CREATE, SHCNE_DELETE, SHCNF_FLUSH, SHCNF_PATHW, SHChangeNotify,
+                SHGetKnownFolderPath, SHStrDupW, ShellLink,
             },
         },
     },
@@ -108,6 +108,49 @@ fn registry_value(key: &str, name: &str, value: &str) -> windows::core::Result<(
     }
 }
 
+fn matches_shortcut(
+    path: &Path,
+    identity: &Identity,
+    executable: &Path,
+) -> windows::core::Result<bool> {
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|entry| entry.is_file() && !entry.is_symlink())
+    {
+        return Ok(false);
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?
+            .Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
+        let mut target = [0; 1024];
+        let mut arguments = [0; 1024];
+        link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+        link.GetArguments(&mut arguments)?;
+        let length = target.iter().position(|c| *c == 0).unwrap_or(target.len());
+        if arguments[0] != 0
+            || !std::ffi::OsString::from_wide(&target[..length])
+                .eq_ignore_ascii_case(executable.as_os_str())
+        {
+            return Ok(false);
+        }
+        let properties: IPropertyStore = link.cast()?;
+        let mut app = properties.GetValue(&PKEY_AppUserModel_ID)?;
+        let mut name = [0; 128];
+        let decoded = PropVariantToString(&app, &mut name);
+        PropVariantClear(&mut app)?;
+        decoded?;
+        let mut activator = properties.GetValue(&PKEY_AppUserModel_ToastActivatorCLSID)?;
+        let class = PropVariantToGUID(&activator);
+        PropVariantClear(&mut activator)?;
+        Ok(class? == identity.class
+            && name
+                .into_iter()
+                .take_while(|c| *c != 0)
+                .eq(identity.app.encode_utf16()))
+    }
+}
+
 pub(super) fn register(identity: &Identity, executable: &Path) -> windows::core::Result<()> {
     let class = format!("{{{:?}}}", identity.class);
     let app_key = format!(r"Software\Classes\AppUserModelId\{}", identity.app);
@@ -124,11 +167,35 @@ pub(super) fn register(identity: &Identity, executable: &Path) -> windows::core:
     {
         return Err(E_ACCESSDENIED.into());
     }
+    let register_server = || {
+        registry_value(&server_key, "", &command)?;
+        registry_value(&app_key, "DisplayName", identity.name)?;
+        registry_value(&app_key, "CustomActivator", &class)
+    };
     unsafe {
         let programs = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)?;
         let folder = PathBuf::from(std::ffi::OsString::from_wide(programs.as_wide()));
         CoTaskMemFree(Some(programs.0.cast()));
         let shortcut = folder.join(format!("{} Notifications.lnk", identity.name));
+        if identity.name == "Reeflat"
+            && matches_shortcut(&folder.join("Reeflat.lnk"), identity, executable).unwrap_or(false)
+        {
+            if existing_server.is_none() || existing_activator.is_none() {
+                register_server()?;
+            }
+            if matches_shortcut(&shortcut, identity, executable).unwrap_or(false)
+                && std::fs::remove_file(&shortcut).is_ok()
+            {
+                let removed = HSTRING::from(shortcut.as_os_str());
+                SHChangeNotify(
+                    SHCNE_DELETE,
+                    SHCNF_PATHW | SHCNF_FLUSH,
+                    Some(removed.as_ptr().cast()),
+                    None,
+                );
+            }
+            return Ok(());
+        }
         if let Ok(existing) = shortcut.symlink_metadata() {
             if existing.is_file()
                 && !existing.is_symlink()
@@ -140,6 +207,23 @@ pub(super) fn register(identity: &Identity, executable: &Path) -> windows::core:
             return Err(E_ACCESSDENIED.into());
         }
         let shortcut: Vec<_> = shortcut.as_os_str().encode_wide().chain([0]).collect();
+        save_notification_link(identity, executable, PCWSTR(shortcut.as_ptr()))?;
+        SHChangeNotify(
+            SHCNE_CREATE,
+            SHCNF_PATHW | SHCNF_FLUSH,
+            Some(shortcut.as_ptr().cast()),
+            None,
+        );
+    }
+    register_server()
+}
+
+fn save_notification_link(
+    identity: &Identity,
+    executable: &Path,
+    shortcut: PCWSTR,
+) -> windows::core::Result<()> {
+    unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let executable: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
         link.SetPath(PCWSTR(executable.as_ptr()))?;
@@ -163,19 +247,8 @@ pub(super) fn register(identity: &Identity, executable: &Path) -> windows::core:
         let _ = PropVariantClear(&mut activator);
         assigned?;
         properties.Commit()?;
-        link.cast::<IPersistFile>()?
-            .Save(PCWSTR(shortcut.as_ptr()), true)?;
-        SHChangeNotify(
-            SHCNE_CREATE,
-            SHCNF_PATHW | SHCNF_FLUSH,
-            Some(shortcut.as_ptr().cast()),
-            None,
-        );
+        link.cast::<IPersistFile>()?.Save(shortcut, true)
     }
-    registry_value(&server_key, "", &command)?;
-    registry_value(&app_key, "DisplayName", identity.name)?;
-    registry_value(&app_key, "CustomActivator", &class)?;
-    Ok(())
 }
 
 pub(super) fn valid_token(token: &str) -> bool {
@@ -616,6 +689,32 @@ impl Window {
             INBOX.lock().unwrap().complete(id, "unknown");
         }
         Ok(())
+    }
+}
+
+#[test]
+fn shortcut_ownership_checks_target_arguments_and_toast_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.lnk");
+    let filename = HSTRING::from(path.as_os_str());
+    let exe = std::env::current_exe().unwrap();
+    let installed = Identity::for_edition("installed").unwrap();
+    let dev = Identity::for_edition("development").unwrap();
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        save_notification_link(&installed, &exe, PCWSTR(filename.as_ptr())).unwrap();
+        assert!(matches_shortcut(&path, &installed, &exe).unwrap());
+        assert!(!matches_shortcut(&path, &dev, &exe).unwrap());
+        assert!(!matches_shortcut(&path, &installed, &directory.path().join("other.exe")).unwrap());
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        let file: IPersistFile = link.cast().unwrap();
+        file.Load(&filename, STGM_READ).unwrap();
+        link.SetArguments(&HSTRING::from("--other")).unwrap();
+        file.Save(&filename, true).unwrap();
+        drop(file);
+        drop(link);
+        assert!(!matches_shortcut(&path, &installed, &exe).unwrap());
+        CoUninitialize();
     }
 }
 

@@ -490,21 +490,27 @@ fn edition(exe: &std::path::Path, dev: bool) -> &'static str {
     if dev {
         return "development";
     }
-    let directory = registry_text(
-        windows::Win32::System::Registry::HKEY_CURRENT_USER,
-        r"Software\Reeflat\Installer",
-        "Directory",
-    );
-    if directory.map(PathBuf::from).is_some_and(|dir| {
-        dir.is_absolute()
-            && dir
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
-            && dir
-                .join("Reeflat.exe")
-                .as_os_str()
-                .eq_ignore_ascii_case(exe.as_os_str())
-    }) {
+    let registered = |key| {
+        registry_text(
+            windows::Win32::System::Registry::HKEY_CURRENT_USER,
+            key,
+            "Directory",
+        )
+        .map(PathBuf::from)
+        .is_some_and(|dir| {
+            dir.is_absolute()
+                && dir
+                    .join("Reeflat.exe")
+                    .as_os_str()
+                    .eq_ignore_ascii_case(exe.as_os_str())
+                && dir
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        })
+    };
+    if !registered(r"Software\ReeflatIsolated\Installer")
+        && registered(r"Software\Reeflat\Installer")
+    {
         "installed"
     } else {
         "portable"
