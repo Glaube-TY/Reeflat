@@ -1,4 +1,4 @@
-import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,type ViewRef} from "nsh";
+import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,fontScale,type ViewRef} from "nsh";
 import {PluginView,hasView,viewSequence} from "./PluginView";
 import {sameSurface,canSwitchView,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -46,7 +46,8 @@ export function MobileWorkbench(p:Props){
  const primary=()=>entries(records()),find=(route:string)=>primary().find(entry=>entry.route===route);
  const tabs=()=>home().value.tabs.flatMap(route=>find(route)??[]);
  const secondary=()=>!!selected()&&(!tabs().some(entry=>entry.route===selected())||trail().length>1);
- const width=()=>homeWidth(windowSize().width),count=()=>columns(width());
+ const width=()=>homeWidth(windowSize().width),count=()=>columns(width(),fontScale());
+ const cellWidth=()=>Math.floor(width()*100/count())/100;
  const icons=()=>home().value.icons.flatMap(route=>find(route)??[]).slice(0,count()*2-1);
  const offset=signal(0),height=signal(windowSize().height),distance=signal(0),refreshing=signal(false),keyboard=signal(false);
  const routes=navigationQueue(),pressedTab=signal<string|undefined>(undefined);
@@ -214,7 +215,7 @@ export function MobileWorkbench(p:Props){
  }
  p.registerNotice(openNotice);
  function refresh(){
-  if(refreshing()||!onHome()||layers.top())return;
+  if(refreshing()||!onHome()||layers.top()||keyboardFrame().height>0)return;
   const ticket=++round,started=Date.now();
   refreshing.set(true);distance.set(38);
   function end(){if(ticket===round){round++;distance.set(0);refreshing.set(false);}}
@@ -227,16 +228,17 @@ export function MobileWorkbench(p:Props){
    clearTimeout(release);release=setTimeout(end,Math.max(0,480-(Date.now()-started)));
   })();
  }
+ const pullBlocked=()=>offset()>1||!onHome()||refreshing()||!!layers.top()||keyboardFrame().height>0;
  let blocked=false;
  const reset=()=>{blocked=true;if(!refreshing())distance.set(0);};
  const pan=PanResponder.create({
-  onStartShouldSetPanResponderCapture:()=>{blocked=offset()>1||!onHome()||refreshing()||!!layers.top()||keyboardFrame().height>0;return false;},
+  onStartShouldSetPanResponderCapture:()=>{blocked=pullBlocked();return false;},
   onMoveShouldSetPanResponderCapture:(_,g)=>{
    if(Math.abs(g.dx)>8&&Math.abs(g.dx)>=g.dy||g.numberActiveTouches!==1||g.dy< -8)blocked=true;
    return eligiblePull(g.dx,g.dy,offset(),g.numberActiveTouches,blocked);
   },
-  onPanResponderMove:(_,g)=>{if(g.numberActiveTouches!==1||blocked)reset();else distance.set(pullDistance(g.dy));},
-  onPanResponderTerminate:reset,onPanResponderRelease:()=>{if(!blocked&&distance()>=56)refresh();else reset();}
+  onPanResponderMove:(_,g)=>{if(g.numberActiveTouches!==1||blocked||pullBlocked())reset();else distance.set(pullDistance(g.dy));},
+  onPanResponderTerminate:reset,onPanResponderRelease:()=>{if(!blocked&&!pullBlocked()&&distance()>=56)refresh();else reset();}
  });
  const unsubscribe=host.on("back",back);
  effect(()=>{
@@ -261,7 +263,7 @@ export function MobileWorkbench(p:Props){
  const hidden=(show:boolean)=>show?"flex" as const:"none" as const;
  const attention=()=>!!issue();
  function Edit(){
-  return <View class="flex-row items-center" role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.edit")} onPress={edit} style={{alignSelf:"center",height:44,paddingHorizontal:16,marginTop:16,borderRadius:22,borderWidth:1,borderColor:theme().border,backgroundColor:theme().surface,gap:6}}>
+  return <View class="flex-row items-center" role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.edit")} onPress={edit} style={{alignSelf:"center",minHeight:48,paddingHorizontal:16,marginTop:16,borderRadius:24,borderWidth:1,borderColor:theme().border,backgroundColor:theme().surface,gap:6}}>
   <Icon name="reeflat-rename" size={16} color={theme()["text-secondary"]}/><Text style={{fontSize:13,color:attention()?theme().warning:theme()["text-secondary"]}}>{t("mobileHome."+(issue()||"edit"))}</Text></View>;
  }
  const pull=()=>distance()>0,focus=()=>keyboard()&&inputModality()==="keyboard"&&!pull();
@@ -277,12 +279,13 @@ export function MobileWorkbench(p:Props){
  <Text style={{fontSize:12,color:refreshing()||distance()>=56?theme().accent:theme()["text-muted"]}}>{pull()?t("mobileHome."+(refreshing()?"refreshing":distance()>=56?"release":"pull")):""}</Text></View>
  <Scroll class="flex-1" onLayout={event=>height.set(event.bounds.size.height)} onScroll={event=>offset.set(event.offset.y)}>
  <View style={{width:windowSize().width,paddingHorizontal:(windowSize().width-width())/2,paddingTop:8+(reduceMotion()?0:distance()),paddingBottom:20}}>
- <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.refresh")} onFocus={()=>keyboard.set(true)} onBlur={()=>keyboard.set(false)} onPress={refresh} class="items-center justify-center" style={{position:"absolute",top:8,left:(windowSize().width-82)/2,height:36,width:82,zIndex:2,borderRadius:6,pointerEvents:focus()?"auto":"none",opacity:focus()?1:0}}>
+ <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.refresh")} onFocus={()=>keyboard.set(true)} onBlur={()=>keyboard.set(false)} onPress={refresh} class="items-center justify-center" style={{position:"absolute",top:8,left:(windowSize().width-82)/2,height:48,width:82,zIndex:2,borderRadius:6,pointerEvents:focus()?"auto":"none",opacity:focus()?1:0}}>
  <Text style={{fontSize:13,color:theme().accent}}>{t("mobileHome.refresh")}</Text></View>
  <View class="flex-row items-center" style={{height:48,marginHorizontal:-8}}>
  <View><Tool icon="reeflat-settings" dot={available()} label={t("workbench.settings")+(available()?" · "+t("settings.updateBadge"):"")} press={()=>settings()}/><RecoveryBadge current={current} recovery={p.recovery}/></View>
- <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("workbench.mobileSearch")} onPress={()=>open("search")} class="flex-row items-center" style={{flex:1,height:40,marginHorizontal:count()===5?8:4,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,opacity:focus()||reduceMotion()&&pull()?0:1,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
- <Icon name="reeflat-search" size={20} color={theme()["text-secondary"]}/><Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:14,color:theme()["text-secondary"]}}>{t("workbench.mobileSearch")}</Text></View>
+ <View role="button" testID="home-search" focusable focusVisibleStyle={ring()} accessibilityLabel={t("workbench.mobileSearch")} onPress={()=>open("search")} class="justify-center" style={{flex:1,height:48,marginHorizontal:count()===5?8:4,opacity:focus()||reduceMotion()&&pull()?0:1,borderRadius:20}}>
+ <View class="flex-row items-center" style={{height:40,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
+ <Icon name="reeflat-search" size={20} color={theme()["text-secondary"]}/><Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:14,color:theme()["text-secondary"]}}>{t("workbench.mobileSearch")}</Text></View></View>
  <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()?"settings.syncNeedsAttention":"sync.syncStatus")} dot={sync()} press={()=>settings("sync")}/>
  <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={notices}/>
  </View>
@@ -292,9 +295,9 @@ export function MobileWorkbench(p:Props){
  {[...icons(),undefined].map(entry=>{
   const label=()=>entry?.view.title[p.locale]??t("workbench.more");
   let node:ViewRef;
-  return <View ref={ref=>node=ref} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={label()} onPress={()=>{origin=node;open(entry?.route??"library");}} class="items-center" style={{width:Math.floor(width()*100/count())/100,gap:6}}>
+  return <View ref={ref=>node=ref} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={label()} onPress={()=>{origin=node;open(entry?.route??"library");}} class="items-center" style={{width:cellWidth(),gap:6}}>
   {entry?<PluginAppIcon row={entry.row} size={46}/>:<View class="items-center justify-center" style={{height:46,width:46,borderRadius:14,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface,overflow:"hidden"}}><View class="absolute inset-0" style={{backgroundColor:theme()["text-muted"],opacity:Number(theme()["mobile-home-tint"])}}/><Icon name="reeflat-more" size={22} color={theme()["text-muted"]}/></View>}
-  <Text style={{fontSize:12,lineHeight:16,fontWeight:500,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{label()}</Text>
+  <Text style={{width:cellWidth(),textAlign:"center",fontSize:12,lineHeight:18,fontWeight:500,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{label()}</Text>
   </View>;
  })}
  </View>
@@ -307,7 +310,7 @@ export function MobileWorkbench(p:Props){
  {searchMounted()&&<View style={{flex:1,display:hidden(selected()==="search")}}><MobileSearch records={records()} favorites={home().value.icons} locale={p.locale} visible={selected()==="search"} back={back} open={open} extensions={extensions} reload={reload}/></View>}
  {selected()==="settings"&&<MobileSettings start={target()} back={finish} register={register} options={options}/>}
  {selected()==="editor"&&<MobileHomeEditor initial={home()} locale={p.locale} records={records()} back={finish} register={register} done={next=>{request++;home.set(next);issue.set("");finish();}}/>}
- {!secondary()&&!!tabs().length&&<View testID="mobile-tabs" class="flex-row" style={{height:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
+ {!secondary()&&!!tabs().length&&<View testID="mobile-tabs" class="flex-row" style={{minHeight:56,backgroundColor:theme()["mobile-nav-bg"],borderTopWidth:1,borderColor:theme()["border-soft"]}}>
  {[undefined,...tabs()].map(entry=>{
   const route=entry?.route??"",label=()=>entry?.view.title[p.locale]??t("workbench.mobileHome"),color=()=>theme()[selected()===route?"mobile-nav-active-text":"mobile-nav-text"];
   return <View role="tab" accessibilityState={{selected:selected()===route}} accessibilityLabel={label()} focusable focusVisibleStyle={ring()} onTouchStart={()=>pressedTab.set(route)} onTouchCancel={()=>pressedTab.set(undefined)} onTouchEnd={()=>pressedTab.set(undefined)}

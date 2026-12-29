@@ -1,7 +1,7 @@
 import {View,Scroll,Text,signal,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring} from "./ShellControls";
-import {tabs,discardChanges} from "./SettingsWindow";
+import {tabs,settingsGroups,discardChanges} from "./SettingsWindow";
 import {message,native,type SettingsScope} from "./SettingsControls";
 import {visit,leavePage} from "./mobile-home";
 import {translate,type Language} from "./language";
@@ -18,14 +18,13 @@ export function Tool(p:{label:string;icon:string;press:()=>void;dot?:boolean;siz
  </View>;
 }
 export function Header(p:{surface?:boolean;title:string;locale:Language;back:()=>void;save?:()=>void;disabled?:boolean;label?:string;bind?:(node:ViewRef)=>void}){
- return <View class="flex-row items-center" style={{height:56,paddingHorizontal:8,backgroundColor:p.surface?theme().surface:theme().canvas,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
+ return <View class="flex-row items-center" style={{minHeight:56,paddingHorizontal:8,gap:8,backgroundColor:p.surface?theme().surface:theme().canvas,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
  <Tool label={translate(p.locale,"workbench.mobileBack")} icon="reeflat-chevron-left" press={p.back} bind={p.bind}/>
- <Text style={{flex:1,fontSize:15.87,fontWeight:600,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>
- {p.save&&<View role="button" focusable={!p.disabled} accessibilityLabel={p.label} accessibilityState={{disabled:!!p.disabled}} focusVisibleStyle={ring()} onPress={()=>{if(!p.disabled)p.save?.();}} class="justify-center" style={{height:48,paddingHorizontal:12,opacity:p.disabled?0.8:1}}><Text style={{fontSize:14,color:p.disabled?theme()["text-secondary"]:theme().accent}}>{p.label}</Text></View>}
+ <Text testID="mobile-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.title}</Text>
+ {p.save&&<View role="button" focusable={!p.disabled} accessibilityLabel={p.label} accessibilityState={{disabled:!!p.disabled}} focusVisibleStyle={ring()} onPress={()=>{if(!p.disabled)p.save?.();}} class="justify-center" style={{minWidth:48,minHeight:48,paddingHorizontal:12,opacity:p.disabled?0.8:1}}><Text style={{fontSize:14,color:p.disabled?theme()["text-secondary"]:theme().accent}}>{p.label}</Text></View>}
  </View>;
 }
 export type Sheet={back:()=>void;register:(back:()=>void)=>void};
-const groups=[...new Set(tabs.map(tab=>tab.group))];
 export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,"select"|"active"|"pending"|"writing"|"update">}){
  const mounted=new Map(tabs.map(({key})=>[key,signal(p.start===key)]));
  const path=signal([p.start]),active=()=>path().at(-1)!,available=signal(false);
@@ -33,13 +32,11 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  const t=message(scope),title=(id:string)=>t(tabs.find(tab=>tab.key===id)?.title??"settings.settings");
  let prior:ViewRef,backButton:ViewRef;
  function navigate(next:string[]){
-  leavePage(scope.pending,scope.writing,()=>{
-   if(!next.length)return p.back();
-   if([...scope.pending.values()].some(check=>check()))mounted.get(active())?.set(false);
-   mounted.get(next.at(-1)!)?.set(true);
-   path.set(next);
-   requestAnimationFrame(()=>{(active()?backButton:prior)?.focus();});
-  },action=>discardChanges(()=>scope.locale()==="zh",0,()=>backButton?.focus(),action));
+  if(!next.length)return leavePage(scope.pending,scope.writing,p.back,action=>discardChanges(()=>scope.locale()==="zh",0,()=>backButton?.focus(),action));
+  if(scope.writing.size)return;
+  mounted.get(next.at(-1)!)?.set(true);
+  path.set(next);
+  requestAnimationFrame(()=>{(active()?backButton:prior)?.focus();});
  }
  function select(key:string){if(active()!==key)navigate(visit(path(),key));}
  const back=()=>navigate(path().slice(0,-1));
@@ -47,13 +44,13 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  if(scope.seed.android)void native<{result?:{phase:string}}>("update.snapshot").then(reply=>available.set(["available","ready"].includes(reply.result?.phase??""))).catch(()=>{});
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
  <Header locale={scope.locale()} title={title(active())} back={back} bind={node=>backButton=node}/>
- <View style={{flex:1,display:active()?"none":"flex"}}><Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(13),paddingVertical:17,gap:18}}>
- {groups.map(group=><View accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:14,overflow:"hidden"}}>
+ <View style={{flex:1,display:active()?"none":"flex"}}><Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingVertical:16,gap:16}}>
+ {settingsGroups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
  {tabs.filter(tab=>tab.group===group).map(({key:id,icon},i)=>{
   let node:ViewRef;
-  return <View role="button" accessibilityLabel={title(id)} ref={ref=>node=ref} focusable focusVisibleStyle={ring()} onPress={()=>{prior=node;select(id);}} class="flex-row items-center" style={{gap:12,paddingLeft:12}} pressedStyle={{backgroundColor:theme()["button-hover-bg"]}}>
+  return <View role="button" testID={"mobile-category-"+id} accessibilityLabel={title(id)} ref={ref=>node=ref} focusable focusVisibleStyle={ring()} onPress={()=>{prior=node;select(id);}} class="flex-row items-center" style={{gap:12,paddingLeft:12}} pressedStyle={{backgroundColor:theme()["button-hover-bg"]}}>
   <View class="items-center justify-center" style={{height:30,width:30,borderRadius:9,backgroundColor:theme()["surface-soft"]}}><Icon name={icon} size={18}/></View>
-  <View class="flex-row items-center" style={{height:56,flex:1,paddingRight:16,borderTopWidth:i?1:0,borderColor:theme()["border-soft"]}}>
+  <View class="flex-row items-center" style={{minHeight:56,flex:1,paddingRight:16,borderTopWidth:i?1:0,borderColor:theme()["border-soft"]}}>
   <Text style={{flex:1,color:theme().text,fontSize:14}}>{title(id)}</Text>
   {id==="about"&&available()&&<View style={{height:8,width:8,borderRadius:4,backgroundColor:theme().accent}}/>}
   <Icon name="reeflat-chevron-right" color={theme()["text-secondary"]}/></View></View>;

@@ -51,7 +51,22 @@ export type Entry=ReturnType<typeof entries>[number];
 export const readHome=()=>invoke<HomeSnapshot>("platform.settings.shared.read",{key:"mobile-home",defaultValue:mobileHome});
 export const saveHome=async(base:HomeSnapshot,value:HomeLayout,requestId?:string)=>invoke<HomeSnapshot>("platform.settings.shared.change",homeRequest(base,value,requestId??await allocate()));
 export const homeWidth=(width:number)=>Math.max(0,Math.min(600,width-32));
-export const columns=(width:number)=>width<252?3:width<316?4:5;
+export function summaryMetrics(scale:number){
+ return {heading:Math.max(52,Math.ceil(24*scale)+16),row:Math.max(48,Math.ceil(38*scale)+10)};
+}
+export function bentoLayout(size:HomeCard["size"],width:number,viewport:number,scale:number){
+ const {heading,row}=summaryMetrics(scale);
+ const rows=Math.max(1,Math.min(size==="W"?3:2,Math.floor((viewport/2-heading-2)/row)));
+ const half=(width-12)/2;
+ return {width:size==="S"&&half>=104+56*scale?half:width,height:heading+row*rows+2,rows};
+}
+export function bentoVisible(start:number|undefined,box:{top:number;height:number}|undefined,offset:number,viewport:number){
+ return start!==undefined&&!!box&&box.height>0&&viewport>0&&start+box.top<offset+viewport&&start+box.top+box.height>offset;
+}
+export function columns(width:number,scale=1){
+ const labelWidth=Math.ceil(48*scale+6);
+ return width<Math.max(252,labelWidth*4)?3:width<Math.max(316,labelWidth*5)?4:5;
+}
 export const pullDistance=(dy:number)=>96*(1-Math.exp(-Math.max(0,dy-8)/88));
 export const eligiblePull=(dx:number,dy:number,top:number,touches:number,blocked:boolean)=>!blocked&&touches===1&&top<=1&&dy>8&&dy>Math.abs(dx)*1.3;
 export const pullPhase=(dy:number)=>pullDistance(dy)>=56?"armed":"pulling";

@@ -1,5 +1,6 @@
 import {PluginAppIcon} from "./PluginAppIcon";
-import {Marketplace} from "./Marketplace";
+import {Marketplace,extensionCard} from "./Marketplace";
+import {touch} from "./FormControls";
 import {openCollections} from "./ExtensionUse";
 import {View,signal,windowSize} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
@@ -145,6 +146,7 @@ async function catalog(scope:SettingsScope){
 }
 export function Extensions(props:Page){
  const scope=props.scope;
+ const slotWidth=signal(0);
  const t=message(scope),zh=()=>scope.locale()==="zh",page=signal(0),kind=signal(0),query=signal("");
  const list=guarded(scope,"extensions",()=>catalog(scope),{rows:[],safe:!!scope.seed.safeMode,pending:false});
  const safe=()=>list.value().safe;
@@ -253,19 +255,19 @@ export function Extensions(props:Page){
  }
  const builtIn=()=>list.value().rows.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
  const selected=(key:string)=>scope.appearance.theme()===key||key===builtIn()&&scope.appearance.theme()===defaultTheme;
- const useTheme=(key:string)=>selected(key)?<Pill accent text={t("settings.inUse")}/>:<Button height={24} fontSize={12} label={(zh()?"使用":"Use")} variant="text" disabled={list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
+ const useTheme=(key:string)=>selected(key)?<Pill accent text={t("settings.inUse")}/>:<Button fontSize={12} label={(zh()?"使用":"Use")} variant="text" disabled={list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
  const swatch=()=> <View class="flex-row" style={{gap:2,padding:8,width:44,height:44,alignItems:"center",backgroundColor:theme()["surface-soft"],borderRadius:10}}>{[theme().surface,theme().text,theme().accent].map(color=><View style={{width:9,height:9,borderRadius:5,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:color}}/>)}</View>;
- const card=()=>({width:rows().length+Number(!!kind()&&fits())>1&&windowSize().width>790?"48%" as const:"100%" as const,borderRadius:12,backgroundColor:theme().surface,borderWidth:1,borderColor:theme()["border-soft"]});
+ const card=()=>extensionCard(rows().length+Number(!!kind()&&fits())>1?slotWidth():0);
  const cardHeader=()=>({paddingHorizontal:20,paddingVertical:16,minHeight:106,flexGrow:1,gap:16});
  const market=(kind:string)=><Marketplace scope={scope} kind={kind} safe={safe()} trusted={trusted} reload={async()=>{await list.refresh();await scope.reload();}}/>;
- const footer=()=>({paddingHorizontal:20,height:48,alignItems:"center" as const,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]});
+ const footer=()=>({paddingHorizontal:16,paddingVertical:8,flexWrap:"wrap" as const,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]});
  const searchLabel=()=>kind()?(zh()?"搜索主题":"Search themes"):t("settings.searchPlugins");
  const fits=()=>!query().trim()||t("settings.reeflatDefaultSlate").includes(query().trim());
  const compatible=(version?:string)=>t("extension.compatible",version||"0.0.1");
  return <View style={{gap:16}}>
-  <View class="flex-wrap" style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",justifyContent:"space-between",borderBottomWidth:1,borderColor:theme()["border-soft"],paddingBottom:8,gap:4}}>
+  <View class="flex-row flex-wrap items-center justify-between" style={{borderBottomWidth:1,borderColor:theme()["border-soft"],paddingBottom:8,gap:8}}>
    <View class="flex-row" role="tablist">
-    {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{height:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
+    {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{minHeight:touch()?48:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
      page.set(index);
     }}><Label bold={page()===index} color={page()===index?theme().text:theme()["text-secondary"]} text={label}/></View>)}
    </View>
@@ -289,12 +291,12 @@ export function Extensions(props:Page){
     <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>
     <Button icon="reeflat-upload" label={t("settings.installFromFile")} disabled={safe()||list.disabled()} press={()=>trusted(install)}/>
    </View>
-   <View class="flex-row flex-wrap" style={{gap:16}}>
+   <View testID="extensions-grid" class="flex-row flex-wrap" onLayout={event=>slotWidth.set(event.bounds.size.width)} style={{gap:16,alignItems:"stretch"}}>
     {!!kind()&&fits()&&<View style={card()}>
      <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={t("settings.themeWithIcons")+(zh()?"，":", ")+t("settings.coolStonePaperWhiteAndSlateCobalt")}/></View></View>
      <View class="flex-row items-center justify-between" style={footer()}><Label small text={t("workbench.builtIn2")}/>{useTheme(builtIn())}</View>
     </View>}
-    {rows().map(row=><View style={card()}>
+    {rows().map(row=><View testID={"extension-card-"+row.key} style={card()}>
      <View role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} class="flex-row" style={cardHeader()}>
       {kind()&&!row.appIcon?swatch():<PluginAppIcon row={row}/>}
       <View class="flex-1" style={{gap:8}}>
@@ -303,7 +305,7 @@ export function Extensions(props:Page){
       </View>
      </View>
      <View class="flex-row items-center" style={footer()}>
-      <View class="flex-1"><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
+      <View style={{flexGrow:1}}><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
       {!!kind()&&row.registered&&useTheme(row.key)}
       {open(row)}
       {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.registered||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}

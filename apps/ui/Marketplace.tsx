@@ -1,4 +1,5 @@
-import {Image,View,Text,cleanup,signal,windowSize} from "nsh";
+import {Image,View,Text,cleanup,fontScale,signal} from "nsh";
+import {touch} from "./FormControls";
 import {Button,Icon} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {closeDialog,compact,dialog,Field,Label,localTime,Pill,type Page} from "./SettingsControls";
@@ -8,6 +9,11 @@ import {MarketReadme,visitMarketLink} from "./MarketReadme";
 type Listing={key:string;repository:string;health:string;installed:boolean;current:boolean;issue?:string;expectedRevision:number|null;sha256?:string;version?:string;
  metadata?:{name:Names;description:Names;author:string;appIcon:string;readme:{default:string;zh?:string;en?:string};preview?:string;minAppVersion:string;requiredFeatures:string[]}};
 type Catalog={context:string;items:Listing[];next?:string;sequence:number;publishedAt:string;offline:boolean;preview:boolean};
+
+export function extensionCard(slotWidth:number){
+ const half=Math.floor((slotWidth-16)/2);
+ return {width:half>=352*Math.max(1,fontScale())?half:"100%" as const,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous" as const,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface};
+}
 
 function asset(row:Listing,name:string){
  return invoke<{text?:string;image?:string}>("platform.marketplace.asset",{key:row.key,sha256:row.sha256,name});
@@ -27,6 +33,7 @@ function Artwork(p:{row:Listing;preview?:boolean}){
 }
 export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=>unknown)=>unknown;reload:()=>Promise<void>}){
  const scope=p.scope,zh=()=>scope.locale()==="zh";
+ const slotWidth=signal(0);
  const query=signal(""),busy=signal(false),problem=signal(""),page=signal<Catalog|undefined>(undefined);
  let generation=0,alive=true,timer:ReturnType<typeof setTimeout>|undefined;
  cleanup(()=>{alive=false;generation++;clearTimeout(timer);});
@@ -77,7 +84,7 @@ export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=
     }finally{busy.set(false);}
    });
   }
-  return <Button variant={allowed()?"primary":"text"} disabled={!allowed()||busy()} label={label(row)} height={30} press={install}/>;
+  return <Button variant={allowed()?"primary":"text"} disabled={!allowed()||busy()} label={label(row)} press={install}/>;
  }
  function details(row:Listing){
   const m=row.metadata,body=signal<string|undefined>(undefined);
@@ -92,7 +99,7 @@ export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=
      <Label small text={"Reeflat ≥ "+m!.minAppVersion}/>
      {!!m!.requiredFeatures?.length&&<Label small text={m!.requiredFeatures.join(" · ")}/>}
     </>}
-    <View role="link" focusable accessibilityLabel={row.repository} onPress={()=>visitMarketLink(repository)} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}}>
+    <View role="link" focusable accessibilityLabel={row.repository} onPress={()=>visitMarketLink(repository)} style={{minHeight:touch()?48:undefined,justifyContent:"center"}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}}>
      <Label color={theme().accent} text={row.repository}/>
     </View>
     <Label small text={(zh()?"集市 · ":"Marketplace · ")+health(row)}/>
@@ -116,17 +123,17 @@ export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=
   {!!page()&&<>
    <Label small text={status()+"  "+localTime(page()?.publishedAt,scope.locale())}/>
    {!page()!.items.length&&!busy()&&<Label text={zh()?"没有符合条件的扩展":"No matching extensions"}/>}
-   <View class="flex-row flex-wrap" style={{gap:16}}>
-    {page()!.items.map(row=><View style={{width:windowSize().width>790&&!p.scope.seed.mobile?"48%":"100%",borderRadius:12,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface}}>
+   <View testID="market-grid" class="flex-row flex-wrap" onLayout={event=>slotWidth.set(event.bounds.size.width)} style={{gap:16,alignItems:"stretch"}}>
+    {page()!.items.map(row=><View testID={"market-card-"+row.key} style={extensionCard(slotWidth())}>
      <View class="flex-row" role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} style={{padding:16,gap:12,flexGrow:1}}>
       <Artwork row={row}/>
       <View class="flex-1" style={{gap:6}}>
-       <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontWeight:600,fontSize:15,color:theme().text}}>{name(row)}</Text>
-       <Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:12,color:theme()["text-secondary"]}}>{row.metadata?row.metadata.author+" · "+row.version:row.repository}</Text>
-       <Text style={{numberOfLines:2,textOverflow:"ellipsis",height:38,lineHeight:19,fontSize:13,color:theme()["text-secondary"]}}>{row.metadata?.description[scope.locale()]??health(row)}</Text>
+       <Text style={{fontWeight:600,fontSize:15,color:theme().text}}>{name(row)}</Text>
+       <Label small text={row.metadata?row.metadata.author+" · "+row.version:row.repository}/>
+       <Text style={{lineHeight:19,fontSize:13,color:theme()["text-secondary"]}}>{row.metadata?.description[scope.locale()]??health(row)}</Text>
       </View>
      </View>
-     <View class="flex-row items-center justify-between" style={{height:50,paddingHorizontal:14,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
+     <View class="flex-row flex-wrap items-center justify-between" style={{paddingVertical:8,paddingHorizontal:14,gap:8,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
       <Pill flat warning={row.health!=="healthy"} text={health(row)}/>
       {!!row.metadata&&<Label small text={"≥ "+row.metadata.minAppVersion}/>}
       {action(row)}

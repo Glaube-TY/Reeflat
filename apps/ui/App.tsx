@@ -1,4 +1,5 @@
 import {translate} from "./language";
+import {touch} from "./FormControls";
 import {acceptSyncNotice,type SyncNotice} from "./workbench";
 import type {NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
@@ -20,6 +21,7 @@ type Reminder = {jobId:string, status:string, deliveryState:string, scheduleStat
 
 function StartupScreen() {
   const state = signal("");
+  cleanup(host.on("input.coarse",value=>touch.set(value===true)));
   const seed=signal<HostSeed>({safe:true,mode:startupMode});
   const session=signal<{current:Workbench;plugins:Plugin[]}|null>(null);
   const shared=signal<Workbench["preferences"]|undefined>(undefined);
@@ -191,6 +193,7 @@ function StartupScreen() {
       if(!active)return;
       const next:HostSeed=value==="zh"||value==="en"?{language:value,safe:true}:typeof value==="string"?JSON.parse(value):{safe:true};
       shellTitlebar.set(next.desktop?titlebarHeight:0);
+      if(next.browser||next.android)touch.set(!!(next.android||next.coarse||next.mobile));
       seed.set(next);
       safe.set(next.safe!==false);
       if(next.picker)return;

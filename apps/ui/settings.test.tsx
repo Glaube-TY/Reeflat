@@ -102,7 +102,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
- const app=await open("./App.tsx",{width,height:800,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
+ const app=await open("./App.tsx",{width,height:800,fontScale:initial==="market-large"?1.25:1,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language,mode:initial==="sync-strong-dark"?"dark":"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.preferences":()=>JSON.stringify({minimizeToTray:false,startupBehavior:"restore-last"}),
@@ -138,11 +138,17 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
      return ok({revision:sample.revision});
     }
    }
+   if(operationId==="platform.plugins.list"&&initial==="market-grid"&&input.kind==="plugin"){
+    const items=["alpha","beta"].map(key=>({key,name:{zh:key,en:key},version:"1.0.0",kind:"plugin",bundled:true,installed:true,enabled:false}));
+    return JSON.stringify({ok:true,result:{items}});
+   }
    if(operationId==="platform.marketplace.catalog"){
     if(initial==="closed")return JSON.stringify({ok:false,code:"marketplace_unconfigured"});
     const theme=input.kind==="theme",title=theme?"海风主题":"海风记录";
     const listing={key:theme?"sample-theme":"sample-plugin",repository:"sample/market",health:initial==="revoked"?"revoked":"healthy",version:marketRevision===null?"1.0.0":"1.0.1",sha256:"a".repeat(64),expectedRevision:marketRevision,installed:marketRevision!==null,current:marketRevision===1,metadata:{name:{zh:title,en:"Sample"},description:{zh:"说明",en:"Info"},author:"Sample",minAppVersion:"0.0.1",readme:{default:"README.md"},appIcon:"icon.png",requiredFeatures:[]}};
-    return JSON.stringify({ok:true,result:{context:"ctx",sequence:1,publishedAt:"2026-01-02T00:00:00.000Z",offline:initial==="cached",items:title.includes(input.query)?[listing]:[]}});
+    const items=title.includes(input.query)?[listing]:[];
+    if(initial==="market-grid"||initial==="market-large")items.push({...listing,key:"long-entry",metadata:{...listing.metadata,name:{zh:"海上日记",en:"Offshore journal"},description:{zh:"用日记记录风浪与航程。".repeat(7),en:"Keep a log of weather and sailing conditions. ".repeat(4)}}});
+    return JSON.stringify({ok:true,result:{context:"ctx",sequence:1,publishedAt:"2026-01-02T00:00:00.000Z",offline:initial==="cached",preview:initial==="market-preview",items}});
    }
    if(operationId==="platform.marketplace.asset")return JSON.stringify({ok:true,result:input.name==="README.md"?{text:"# 海风\n\n![说明](https://tracker.invalid/x)"}:{}});
    if(operationId==="platform.marketplace.install"){
@@ -178,7 +184,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.local-api.remote-address.read":"",
     "platform.plugins.sync-status":{pendingRequests:[],issues:{}},
     "platform.extensions.trust.status":{context:"ctx",state:trust,value:trust,affected:initial==="extensions"?[{key:"reader",name:{zh:"阅读",en:"Reader"},version:"1.0.0"}]:[]},
-    "platform.safety.read":{safeMode:false},
+    "platform.safety.read":{safeMode:initial==="market-safe"},
     "platform.plugins.api-access.read":{enabled:true,disabledOperations:[],platformOperations:[],plugins:[]},
     "platform.plugins.api-access.operations":[{key:"example.read",safety:"read",description:"Read"}],
     "identity.allocate":"request"
@@ -750,8 +756,39 @@ test("集市匿名详情、搜索、信任后安装与更新",async()=>{
   expect(writes[2]).toEqual({context:"ctx",key:"sample-plugin",sha256:"a".repeat(64),expectedRevision:0});
  }finally{app.dispose();}
 });
-test("离线、已撤销与尚未开放时均不提供安装",async()=>{
- for(const [mode,label] of [["cached","只读"],["closed","重试"],["revoked","已撤销"]]){
+test("扩展与集市按内容槽排列，拉宽设置导航后恢复单列",async()=>{
+ const {app,writes}=await settingsApp(1280,"market-grid");
+ try{
+  await app.press("id:settings-tab-extensions");
+  const installed=()=>app.layout("id:extension-card-alpha")!,other=()=>app.layout("id:extension-card-beta")!;
+  await app.waitUntil(()=>!!other()&&other().x>installed().x);
+  await app.press("text:集市");
+  const grid=()=>app.layout("id:market-grid")!,first=()=>app.layout("id:market-card-sample-plugin")!,second=()=>app.layout("id:market-card-long-entry")!;
+  await app.waitUntil(()=>!!second()&&second().x>first().x);
+  expect([second().y,second().height]).toEqual([first().y,first().height]);
+  expect(first().width>=352&&first().height>170).toBe(true);
+  await app.drag("role:adjustable[settings-nav]",{x:190,y:0});
+  await app.waitUntil(()=>grid().width<720&&first().width===grid().width);
+  expect(second().y>=first().y+first().height).toBe(true);
+  expect(second().height>first().height).toBe(true);
+  await app.press("text:已安装");
+  await app.waitUntil(()=>!!other()&&other().y>installed().y);
+  expect(installed().width).toBe(app.layout("id:extensions-grid")!.width);
+  expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+test("放大字号时长说明完整增高并保留单列",async()=>{
+ const {app}=await settingsApp(1280,"market-large");
+ try{
+  await app.press("id:settings-tab-extensions");await app.press("text:集市");
+  await app.waitFor("id:market-card-long-entry");
+  const first=app.layout("id:market-card-sample-plugin")!,second=app.layout("id:market-card-long-entry")!;
+  expect(first.width).toBe(app.layout("id:market-grid")!.width);
+  expect(second.y>=first.y+first.height&&second.height>first.height).toBe(true);
+ }finally{app.dispose();}
+});
+test("离线、已撤销、只读预览、安全模式与尚未开放时均不提供安装",async()=>{
+ for(const [mode,label] of [["cached","只读"],["closed","重试"],["revoked","已撤销"],["market-preview","只读"],["market-safe","安全模式只读"]]){
   const {app,writes}=await settingsApp(1280,mode);
   try{
    await app.press("id:settings-tab-extensions");await app.press("text:集市");

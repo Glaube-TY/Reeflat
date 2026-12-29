@@ -159,7 +159,7 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
    const invalid=Array.from(card.options?.[field.key]??"").length>max;
    return <View><View class="flex-row items-center" style={{gap:4}}>
    <View style={{flex:1}}><Label text={label} small/></View>
-   <Input invalid={invalid} accessibilityLabel={label} disabled={locked()} value={card.options?.[field.key]??""} style={{flex:3,height:44}} onChange={({value})=>{
+   <Input invalid={invalid} accessibilityLabel={label} disabled={locked()} value={card.options?.[field.key]??""} style={{flex:3,height:48}} onChange={({value})=>{
     const options={...card.options,[field.key]:value};
     if(!value)delete options[field.key];
     update({...card,options:Object.keys(options).length?options:undefined});
@@ -182,13 +182,13 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
  {i>0&&drag()!==i&&<Divider left={44}/>}
  <View class="flex-row items-center" style={{minHeight:56}}>
  <View ref={node=>grips.set(id,node)} role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("drag",name(route))} captureKeys={["ArrowUp","ArrowDown","Escape"]} onKeyDown={event=>{if(event.key==="Escape")stop();else if(event.key==="ArrowUp"?i>0:i+1<rows().length)move(i,i+(event.key==="ArrowUp"?-1:1));}}
- {...grip(i)} class="items-center justify-center" style={{width:44,height:44}}><Icon name="reeflat-grip" color={theme()["text-muted"]}/></View>
+ {...grip(i)} class="items-center justify-center" style={{width:48,height:48}}><Icon name="reeflat-grip" color={theme()["text-muted"]}/></View>
  {windowSize().width>360&&<Icon name={find(route)?.view.iconKey??"reeflat-component"} color={theme()["text-secondary"]}/>}<View class="flex-1 flex-row items-center" accessibilityLabel={name(route)} style={{marginLeft:8}}>
  <Text style={{flexShrink:1,numberOfLines:1,textOverflow:"ellipsis-middle",fontSize:14,color:theme().text}}>{find(route)?.view.title[p.locale]??route}</Text>
  {!find(route)&&<Text style={{fontSize:14,numberOfLines:1,color:theme().text}}>{translate(p.locale,"workbench.unavailable")}</Text>}</View>
- <Tool size={44} label={translate(p.locale,"workbench.moveUp")+name(route)} icon="reeflat-chevron-up" disabled={locked()||!i} press={()=>move(i,i-1)}/>
- <Tool size={44} label={translate(p.locale,"workbench.moveDown")+name(route)} icon="reeflat-chevron-down" disabled={locked()||i+1===rows().length} press={()=>move(i,i+1)}/>
- <Tool size={44} label={t("remove",name(route))} icon="reeflat-minus" disabled={locked()} press={()=>move(i,-1)}/>
+ <Tool label={translate(p.locale,"workbench.moveUp")+name(route)} icon="reeflat-chevron-up" disabled={locked()||!i} press={()=>move(i,i-1)}/>
+ <Tool label={translate(p.locale,"workbench.moveDown")+name(route)} icon="reeflat-chevron-down" disabled={locked()||i+1===rows().length} press={()=>move(i,i+1)}/>
+ <Tool label={t("remove",name(route))} icon="reeflat-minus" disabled={locked()} press={()=>move(i,-1)}/>
  </View>
  {card&&find(route)?.view.bento&&<Options card={card} entry={find(route)!}/>}
  </View>)}</View>

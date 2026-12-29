@@ -52,10 +52,7 @@ public final class MainActivity extends Activity {
     private void guard(boolean enabled) {
         if (guarded == enabled) return;
         guarded = enabled;
-        if (!enabled) {
-            androidx.core.view.WindowCompat.getInsetsController(getWindow(), view)
-                .hide(androidx.core.view.WindowInsetsCompat.Type.ime());
-        }
+        if (!enabled) hideKeyboard();
         if (removeBack != null) {
             removeBack.run();
             removeBack = null;
@@ -68,11 +65,19 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void back() {
+    private boolean keyboardVisible() {
         var insets = androidx.core.view.ViewCompat.getRootWindowInsets(view);
-        int keyboard = androidx.core.view.WindowInsetsCompat.Type.ime();
-        if (insets != null && insets.isVisible(keyboard)) {
-            androidx.core.view.WindowCompat.getInsetsController(getWindow(), view).hide(keyboard);
+        return insets != null && insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime());
+    }
+
+    private void hideKeyboard() {
+        androidx.core.view.WindowCompat.getInsetsController(getWindow(), view)
+            .hide(androidx.core.view.WindowInsetsCompat.Type.ime());
+    }
+
+    private void back() {
+        if (keyboardVisible()) {
+            hideKeyboard();
             return;
         }
         if (!view.handleBack() && guarded) view.send("back", null);
@@ -442,7 +447,25 @@ public final class MainActivity extends Activity {
         updates=ReeflatUpdates.shared(getApplication());
         notifications = new ReeflatNotifications(getApplicationContext(), () -> ReeflatAlarmScheduler.rearm(getApplicationContext()));
         acquire();
-        view = new NshView(this);
+        view = new NshView(this) {
+            private long keyboardBackDownTime = -1;
+
+            @Override public boolean dispatchKeyEventPreIme(android.view.KeyEvent event) {
+                if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+                    if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                        keyboardBackDownTime = guarded && keyboardVisible() ? event.getDownTime() : -1;
+                    }
+                    if (keyboardBackDownTime == event.getDownTime()) {
+                        if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                            keyboardBackDownTime = -1;
+                            if (!event.isCanceled()) hideKeyboard();
+                        }
+                        return true;
+                    }
+                }
+                return super.dispatchKeyEventPreIme(event);
+            }
+        };
         view.setParams(java.util.Collections.singletonMap("appearanceMode", startupMode));
         var window = getWindow();
         if (!MobileAppearance.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, getApplicationInfo().targetSdkVersion)) {

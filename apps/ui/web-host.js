@@ -1,5 +1,6 @@
 const sessionKey = "reeflat_session_token";
-const mobile = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches && Math.min(screen.width,screen.height)<=600;
+const coarse=typeof window!=="undefined"?window.matchMedia("(pointer: coarse)"):undefined;
+const mobile=!!coarse?.matches&&Math.min(screen.width,screen.height,window.innerWidth)<=600;
 const viewMode=mobile?"mobile":"desktop";
 const searches=new Map();
 const uploadColors={"light":{"background":"#0065d9","color":"#ffffff"},"dark":{"background":"#65acff","color":"#071527"}};
@@ -529,6 +530,7 @@ export async function createHost(player) {
   const ready=()=>document.visibilityState==="visible"&&document.hasFocus()&&navigator.userActivation?.isActive;
   const capture=event=>{if(event.isTrusted){gesture++;pendingLink=undefined;}};
   if(typeof window!=="undefined")for(const type of ["pointerup","keydown"])window.addEventListener(type,capture,true);
+  coarse?.addEventListener?.("change",event=>player.hostEvent("input.coarse",event.matches));
   let guard=false,unwinding=false;
   const mark=()=>history.pushState({reeflatMobile:true},"");
   if(mobile)window.addEventListener("popstate",()=>{
@@ -619,7 +621,7 @@ if(name==="application.link"){
       }
       await ensureClient();
       const language = localStorage.getItem("reeflat.language");
-      return JSON.stringify({browser:true,mobile,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
+      return JSON.stringify({browser:true,mobile,coarse:coarse?.matches,theme,origin:location.origin,port:location.port||(location.protocol==="https:"?"443":"80"),language:language==="zh"||language==="en"?language:"system",
         systemLanguage:navigator.language,mode:localAppearance(),safe,safeMode});
     }
     if (name === "appearance.preference") {

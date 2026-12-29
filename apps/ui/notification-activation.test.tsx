@@ -2,14 +2,14 @@ import {expect,open,test} from "nsh/test";
 import {initialLayout,type Member} from "./workbench";
 import type {NoticeRoute} from "./notification-feed";
 
-async function workbench(panels:Member[]=[]){
+async function workbench(panels:Member[]=[],mobile=false){
  const receipts:string[]=[],selections:string[]=[],opened:string[]=[],events:string[]=[];
  const surfaces=new Map<string,unknown>();
  const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:Date.now(),state:"s",
   payload:{title:{zh:jobId,en:jobId},body:{zh:"",en:""}}});
  let ready=false,activeWorkspaceId="one",changes=0,dismissed=0,allocated=0;
- const app=await open("./App.tsx",{width:1100,height:760,platform:"windows",host:{handlers:{
-  ready:()=>JSON.stringify({desktop:true,safe:true,language:"zh",mode:"light"}),
+ const app=await open("./App.tsx",{width:mobile?390:1100,height:760,platform:mobile?"android":"windows",host:{handlers:{
+  ready:()=>JSON.stringify({desktop:!mobile,mobile,android:mobile,safe:true,language:"zh",mode:"light"}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.retire":()=>true,
   "notification.ready":()=>{ready=true;return true;},
@@ -28,6 +28,7 @@ async function workbench(panels:Member[]=[]){
    }
    if(operation==="identity.allocate")result="01000000-0000-7000-8000-"+String(++allocated).padStart(12,"0");
    if(operation==="platform.workspaces.pending")result=[];
+   if(operation==="platform.settings.shared.read")result={state:"saved",value:{schema:1,icons:[],cards:[],tabs:[]}};
    if(operation==="platform.workspaces.change"){
     changes++;
     if(input.action==="createPanel"){
@@ -51,7 +52,7 @@ async function workbench(panels:Member[]=[]){
     if(input.input.id==="gone")return JSON.stringify({ok:false,id,code:"not_found"});
    }
    if(operation.startsWith("platform.events."))result={subscriptionId:"stream",sequence:0,kind:operation.endsWith("subscribe")?"snapshot":"idle",value:[]};
-   if(operation==="platform.notifications.dismiss")dismissed++;
+   if(operation==="platform.notifications.dismiss"&&++dismissed===1)return JSON.stringify({ok:false,id,code:"unavailable"});
    if(operation==="platform.notifications.list"){
     const history=input.feed==="history";
     result={items:input.feed==="upcoming"?[]:[notice(history?input.cursor?"更早提醒":"历史提醒":"待处理提醒")],
@@ -63,6 +64,40 @@ async function workbench(panels:Member[]=[]){
  const send=(deliveryId:string,route:NoticeRoute,expiresAt=Date.now()+15000)=>app.host.send("notification.activate",JSON.stringify({deliveryId,route,expiresAt}));
  return {app,send,ready:()=>ready,receipts,selections,opened,events,changes:()=>changes,dismissed:()=>dismissed};
 }
+
+test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败保留原项并可重试",async()=>{
+ for(const mobile of [false,true]){
+  const {app,dismissed}=await workbench([],mobile);
+  try{
+   await app.waitFor("label:通知中心");
+   const bell=app.layout("label:通知中心")!;
+   await app.press("label:通知中心");
+   await app.waitFor("label:标为已读");
+   const surface=app.layout("id:notification-center")!;
+   expect(mobile?surface.y+surface.height===760:surface.x>=bell.x+bell.width).toBe(true);
+   const check=(selector:string)=>{
+    const box=app.layout(selector)!,minimum=mobile?48:44;
+    expect(box.width>=minimum&&box.height>=minimum&&!box.clipped&&!box.hidden).toBe(true);
+   };
+   for(const selector of ["id:notification-close","label:待处理提醒","label:标为已读","label:历史"])check(selector);
+   expect(app.shows("text:今天")).toBe(true);
+   await app.press("label:标为已读");
+   await app.waitFor("label:重试");
+   check("label:重试");
+   expect(app.shows("text:待处理提醒")).toBe(true);
+   await app.press("label:重试");
+   await app.waitUntil(()=>!app.shows("label:重试"));
+   await app.press("label:标为已读");
+   await app.waitUntil(()=>!app.shows("text:待处理提醒"));
+   expect(dismissed()).toBe(2);
+   await app.press("label:历史");
+   await app.waitFor("label:更多通知");
+   check("label:更多通知");
+   await app.press("id:notification-close");
+   await app.waitUntil(()=>!app.shows("id:notification-center"));
+  }finally{app.dispose();}
+ }
+});
 
 test("通知激活按投递号去重，过期或缺少目标拒绝，打开中的中心翻页定位且不标已读",async()=>{
  const {app,send,ready,receipts,dismissed}=await workbench();

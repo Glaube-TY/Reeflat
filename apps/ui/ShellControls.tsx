@@ -6,7 +6,7 @@ import {layers,presentLayer,focusRing} from "./LayerHost";
 import {menuGroups,type Locale} from "./workbench";
 import type {Point,Anchor} from "./layers";
 import {buttonPaint,controlColors} from "./control-colors";
-import {ring} from "./FormControls";
+import {ring,touch} from "./FormControls";
 export const shellTitlebar=signal(0);
 export type SymbolName=keyof typeof icons;
 export type Action=()=>unknown;
@@ -30,7 +30,7 @@ export function Button(props:ButtonProps){
  const disabled=()=>props.busy||props.disabled;
  return <View class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} focusable={!disabled()} role="button" testID={props.testID??props.label} accessibilityLabel={props.label} accessibilityState={{selected:props.selected,busy:props.busy,disabled:disabled()}} disabled={disabled()}
   ref={node=>props.bind?.(node)} onFocus={props.focus} onPress={()=>{if(!disabled())run(props.press);}} focusVisibleStyle={ring(2)}
-  style={{width:props.width??(small()?parseFloat(theme()["icon-button-size"]):undefined),height:props.height??(parseFloat(theme()[small()?"icon-button-size":"control-height"])),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
+  style={{minWidth:touch()?48:undefined,minHeight:touch()?48:undefined,width:props.width??(small()?parseFloat(theme()["icon-button-size"]):undefined),height:props.height??(parseFloat(theme()[small()?"icon-button-size":"control-height"])),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
   hoverStyle={paint().hover}
   activeStyle={paint().active}>
    {props.icon&&<Icon name={props.icon} size={props.size} color={paint().color}/>}
@@ -51,7 +51,7 @@ export function confirmAction(locale:Locale,message:string,label:string,submit:A
  </View>});
 }
 export interface Item {label:string;icon?:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
-export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void,touch=false){
+export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void,largeTargets=false){
  let selected=false;
  const policy=menuGroups(source,items.length);
  const rows=policy.more?[...items,{label:locale==="zh"?"更多":"More",children:global,divider:true}]:policy.workbench?global:items;
@@ -82,7 +82,7 @@ export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Poi
      return <>
     {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
     <View role="menuitem" focusable disabled={item.disabled} accessibilityLabel={item.label} ref={node=>refs[index]=node} onFocus={()=>current.set(index)}
-     class="flex-row items-center justify-between" style={{height:touch?48:parseFloat(theme()["menu-item-height"]),paddingHorizontal:12,borderRadius:parseFloat(theme().radius),borderCurve:"continuous",opacity:item.disabled?parseFloat(theme()["disabled-opacity"]):1}}
+     class="flex-row items-center justify-between" style={{minHeight:largeTargets||touch()?48:parseFloat(theme()["menu-item-height"]),paddingHorizontal:12,borderRadius:parseFloat(theme().radius),borderCurve:"continuous",opacity:item.disabled?parseFloat(theme()["disabled-opacity"]):1}}
      hoverStyle={item.disabled?undefined:{backgroundColor:paint().hover}} activeStyle={item.disabled?undefined:{backgroundColor:paint().active}} focusVisibleStyle={ring(1)} onPress={()=>run(()=>activate(item,index))}
      onMouseEnter={()=>{if(item.children)run(()=>activate(item,index));}}
      captureKeys={["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"]} onKeyDown={event=>{

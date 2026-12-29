@@ -1,11 +1,11 @@
-import {inputModality,platform,split} from "nsh";
+import {inputModality,platform,signal,split} from "nsh";
 import {Input as NativeInput,Select as NativeSelect,Switch as NativeSwitch,type InputProps,type SelectProps,type SwitchProps} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 
 import {controlColors} from "./control-colors";
 
+export const touch=signal(platform.os==="android"||platform.os==="ios");
 const colors=()=>controlColors(theme());
-const touch=platform.os==="android"||platform.os==="ios";
 export const ring=(offset=1)=>({outlineWidth:1,outlineOffset:offset,outlineColor:colors().focus});
 const hover=()=>({borderColor:theme()["input-hover-border"]});
 const active=()=>({borderColor:colors().focus});
@@ -26,7 +26,7 @@ export function Input(props:FieldProps){
   ...(props.readonly?{backgroundColor:theme()["surface-soft"]}:{})
  }:{padding:0,borderWidth:0,backgroundColor:"transparent"};
  return <NativeInput {...native}
-  style={[{fontSize:parseFloat(theme()["type-font-size"]),color:soft()?colors().softInput:colors().input},base(),props.style,{placeholderColor:soft()?colors().softPlaceholder:colors().placeholder},touch&&{minHeight:48},invalid()]}
+  style={[{fontSize:parseFloat(theme()["type-font-size"]),color:soft()?colors().softInput:colors().input},base(),props.style,{placeholderColor:soft()?colors().softPlaceholder:colors().placeholder},touch()&&{minHeight:48},invalid()]}
   hoverStyle={[framed()&&!props.disabled&&!props.readonly&&hover(),props.hoverStyle,invalid()]}
   activeStyle={[framed()&&!props.disabled&&active(),props.activeStyle,invalid()]}
   focusStyle={[framed()&&active(),props.focusStyle,invalid()]}
@@ -36,11 +36,11 @@ export function Input(props:FieldProps){
 
 export function Select(props:SelectProps){
  return <NativeSelect {...props} focusable={props.focusable??true}
-  style={[controlSurface(),{height:parseFloat(theme()["control-height"]),borderRadius:parseFloat(theme()["select-radius"])},props.style,touch&&{minHeight:48}]}
+  style={[controlSurface(),{height:parseFloat(theme()["control-height"]),borderRadius:parseFloat(theme()["select-radius"])},props.style,touch()&&{minHeight:48}]}
   hoverStyle={[!props.disabled&&hover(),props.hoverStyle]} activeStyle={[!props.disabled&&active(),props.activeStyle]}
   focusVisibleStyle={[ring(),props.focusVisibleStyle]} disabledStyle={[disabled(),props.disabledStyle]}
   popupStyle={[{padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:parseFloat(theme()["menu-radius"]),borderCurve:"continuous",boxShadow:theme()["menu-shadow"]},props.popupStyle]}
-  itemStyle={[{fontSize:parseFloat(theme()["type-font-size"]),color:colors().select,padding:8},props.itemStyle,touch&&{minHeight:48}]}/>;
+  itemStyle={[{fontSize:parseFloat(theme()["type-font-size"]),color:colors().select,padding:8},props.itemStyle,touch()&&{minHeight:48}]}/>;
 }
 
 export function Switch(props:SwitchProps & {touch?:boolean}){
@@ -48,7 +48,7 @@ export function Switch(props:SwitchProps & {touch?:boolean}){
  const diameter=()=>parseFloat(theme()["switch-height"]),length=()=>parseFloat(theme()["switch-width"]);
  const thumb=()=>diameter()-6;
  return <NativeSwitch {...native}
-  style={[{alignItems:"center",justifyContent:"center",borderRadius:parseFloat(theme()["button-radius"])},props.style,(touch||size.touch)&&{minWidth:48,minHeight:48}]}
+  style={[{alignItems:"center",justifyContent:"center",borderRadius:parseFloat(theme()["button-radius"])},props.style,(touch()||size.touch)&&{minWidth:48,minHeight:48}]}
   focusVisibleStyle={[ring(2),props.focusVisibleStyle]}
   hoverStyle={[!props.disabled&&{backgroundColor:theme()["button-hover-bg"]},props.hoverStyle]}
   activeStyle={[!props.disabled&&{backgroundColor:theme()["button-active-bg"]},props.activeStyle]}

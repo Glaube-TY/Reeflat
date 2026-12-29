@@ -1,7 +1,7 @@
 import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard,Picker} from "nsh";
 import {controlColors} from "./control-colors";
 import {feedback} from "./Notifications";
-import {Input,Switch,controlSurface} from "./FormControls";
+import {Input,Switch,controlSurface,touch} from "./FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {shellTitlebar,Button,Icon,ring,run,contextMenu} from "./ShellControls";
 import {appearanceTokens as theme,type attachAppearance} from "./native-appearance";
@@ -41,7 +41,7 @@ export function localTime(value:string|number|undefined,locale:Locale,seconds=fa
  return calendar+" "+time+(seconds?" UTC"+(offset<0?"-":"+")+pad(Math.floor(Math.abs(offset)/60))+":"+pad(Math.abs(offset)%60):"");
 }
 export function Pill(p:{text:string;accent?:boolean;warning?:boolean;code?:boolean;flat?:boolean}){
- return <View class="justify-center" style={{borderRadius:p.flat?6:999,paddingHorizontal:p.flat?6:10,height:p.flat?18:22,borderWidth:p.flat?1:0,borderColor:theme()["tag-border"],backgroundColor:p.warning?theme()["warning-soft"]:p.accent?theme()["accent-soft"]:theme()["surface-soft"]}}>
+ return <View class="justify-center" style={{borderRadius:p.flat?6:999,paddingHorizontal:p.flat?6:10,minHeight:p.flat?18:22,borderWidth:p.flat?1:0,borderColor:theme()["tag-border"],backgroundColor:p.warning?theme()["warning-soft"]:p.accent?theme()["accent-soft"]:theme()["surface-soft"]}}>
   <Text style={{fontSize:12.13,fontFamily:p.code?"monospace":undefined,color:p.warning?theme().warning:p.accent?theme().accent:theme()["text-secondary"]}}>{p.text}</Text>
  </View>;
 }
@@ -82,7 +82,7 @@ export function SettingSwitch(p:{title:string;touch?:boolean;bind?:(node?:{focus
 }
 export function Segments(p:{plain?:boolean;touch?:boolean;syncMobile?:boolean;options:string[];icons?:string[];selected:number;change:(index:number)=>unknown;disabled?:boolean}){
  return <View class="flex-row items-center" role="group" style={{backgroundColor:p.plain||p.syncMobile?"transparent":theme()["surface-soft"],borderRadius:10,padding:p.plain||p.syncMobile?0:4,gap:2,alignSelf:"center"}}>
- {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} hoverStyle={p.disabled||p.selected===index?undefined:{backgroundColor:theme()["surface-hover"]}} activeStyle={p.disabled?undefined:{backgroundColor:theme()["surface-selected"]}} onPress={()=>run(()=>p.change(index))} class="flex-row items-center justify-center" style={{gap:5,paddingHorizontal:p.syncMobile?0:9,height:p.touch?48:p.syncMobile?44:p.plain?36:28,minWidth:p.touch||p.syncMobile?44:undefined,borderRadius:7,backgroundColor:p.syncMobile?"transparent":p.selected===index?p.plain?theme()["accent-soft"]:theme().surface:"transparent"}}>
+ {p.options.map((label,index)=><View role="button" focusable accessibilityLabel={label} accessibilityState={{selected:p.selected===index}} disabled={p.disabled} focusVisibleStyle={ring()} hoverStyle={p.disabled||p.selected===index?undefined:{backgroundColor:theme()["surface-hover"]}} activeStyle={p.disabled?undefined:{backgroundColor:theme()["surface-selected"]}} onPress={()=>run(()=>p.change(index))} class="flex-row items-center justify-center" style={{gap:5,paddingHorizontal:p.syncMobile?0:9,minHeight:touch()||p.touch?48:p.syncMobile?44:p.plain?36:28,minWidth:touch()||p.touch?48:p.syncMobile?44:undefined,borderRadius:7,backgroundColor:p.syncMobile?"transparent":p.selected===index?p.plain?theme()["accent-soft"]:theme().surface:"transparent"}}>
  {p.syncMobile?<View class="justify-center items-center" style={{height:32,minWidth:44,paddingHorizontal:8,borderRadius:6,backgroundColor:p.selected===index?theme()["accent-soft"]:"transparent"}}><Text style={{fontSize:12.5,fontWeight:500,color:p.selected===index?controlColors(theme()).selected.color:theme()["text-secondary"]}}>{label}</Text></View>:<>{p.icons&&<Icon name={p.icons[index]} size={15} color={p.selected===index?(p.plain?controlColors(theme()).selected.color:controlColors(theme()).accent):theme()["text-muted"]}/>}<Text style={{fontSize:p.plain?14:12.5,fontWeight:p.plain&&p.selected===index?600:500,color:p.selected===index?(p.plain?controlColors(theme()).selected.color:controlColors(theme()).accent):theme()["text-muted"]}}>{label}</Text></>}</View>)}
  </View>;
 }
@@ -92,20 +92,20 @@ export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];
   const anchor=await trigger.measure();
   if(!anchor)return;
   const {pagePosition:{x,y},bounds:{size}}=anchor;
-  if(compact()){
+  if(touch()){
    presentLayer({key:"setting-choice",kind:"modal",placement:"bottom",titlebar:shellTitlebar(),returnFocus:()=>trigger.focus(),content:()=><View style={{width:windowSize().width,padding:16,backgroundColor:theme().surface}}>
     {p.options.map((label,index)=><Button height={44} label={label} selected={index===p.selected} variant="ghost" press={async()=>{if(await closeDialog())await p.change(index);}}/>)}
    </View>});
   }else contextMenu("button",{x:x+size.width-180,y:y+size.height+4},p.options.map((label,index)=>({label,checked:index===p.selected,press:()=>p.change(index)})),[],p.locale,trigger);
  }
- const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,...controlSurface(true),height:compact()?44:36,paddingHorizontal:12,gap:12}} hoverStyle={p.disabled?undefined:{borderColor:theme()["input-hover-border"]}} activeStyle={p.disabled?undefined:{borderColor:controlColors(theme()).focus}} onPress={()=>run(open)}>
+ const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,...controlSurface(true),minHeight:touch()?48:compact()?44:36,paddingHorizontal:12,gap:12}} hoverStyle={p.disabled?undefined:{borderColor:theme()["input-hover-border"]}} activeStyle={p.disabled?undefined:{borderColor:controlColors(theme()).focus}} onPress={()=>run(open)}>
  <Label text={p.options[p.selected]??"…"} color={p.disabled?controlColors(theme()).disabled.color:controlColors(theme()).soft}/><Icon name="reeflat-chevron-down" size={12} color={controlColors(theme()).soft}/></View>;
  return p.stacked?<View style={{gap:8,width:154}}><Label small text={p.title}/>{control}</View>:<Row title={p.title} first={p.first}>{control}</Row>;
 }
 export function Field(p:{label:string;autoCorrect?:boolean;height?:number;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;invalid?:boolean;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
  return <View style={{gap:4,flexGrow:p.stretch?1:0,flexShrink:1,minWidth:90}}>
  <Input invalid={p.invalid||!!p.error} variant={p.search?"search":undefined} testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} autoCorrect={p.autoCorrect} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{height:p.multiline?92:p.height===44?46:36}}/>
- {p.search&&<View style={{position:"absolute",left:11,top:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
+ {p.search&&<View style={{position:"absolute",left:11,top:touch()?16:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
 export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean|Promise<boolean>,icon?:()=>Content,origin?:ViewRef){

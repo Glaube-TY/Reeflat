@@ -24,7 +24,7 @@ export const tabs:SettingsTab[]=[
  {key:"api",title:"settings.section.api",icon:"reeflat-api",page:PluginAPI,group:"settings.accessAndApi"},
  {key:"about",title:"settings.section.about",icon:"reeflat-info",page:About,group:"settings.product"}
 ];
-const groups=[...new Set(tabs.map(tab=>tab.group))];
+export const settingsGroups=[...new Set(tabs.map(tab=>tab.group))];
 const narrow=()=>windowSize().width<=780;
 const navigationKeys=["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"];
 export function settingsTab(index:number,key:string,composing:boolean){
@@ -109,7 +109,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
    </View>;
   }
   return <View role={narrow()?"group":"tablist"} accessibilityLabel={t("settings.settingsCategories")} style={{width:narrow()?size()-2:railWidth()-1,gap:narrow()?16:4,paddingHorizontal:narrow()?14:12,paddingVertical:12}}>
-   {narrow()?groups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
+   {narrow()?settingsGroups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
     {tabs.filter(tab=>tab.group===group).map(row)}
    </View>):tabs.map(row)}
   </View>;

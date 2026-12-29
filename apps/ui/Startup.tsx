@@ -5,7 +5,7 @@ import {Button,Icon,confirmAction,contextMenu,ring,run,shellTitlebar,type Symbol
 import {presentLayer,layers,focusRing} from "./LayerHost";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
-export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;mobile?:boolean;android?:boolean};
+export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;coarse?:boolean;mobile?:boolean;android?:boolean};
 export const titlebarHeight=34;
 const controlSlot={width:46,height:titlebarHeight-1};
 export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown;assistantBadge?:number;assistantBind?:(node:ViewRef)=>void;onDeactivate?:()=>void;fullscreen:(value:boolean)=>void}){
