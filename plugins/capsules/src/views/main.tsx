@@ -1,5 +1,6 @@
-import {View,Scroll,Text,signal,effect,cleanup,untracked,type ViewRef} from "nsh";
-import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
+import {View,Scroll,Text,signal,effect,cleanup,untracked,computed,type ViewRef} from "nsh";
+import {coldIndicator} from "../../../../apps/ui/shared-controls";
+import {StreamList,streamWindow} from "../../../../apps/ui/StreamList";
 import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
@@ -28,49 +29,38 @@ export function CapsulesView(p:ViewProps){
  const ctx:Context={client,t,touch,get locale(){return p.locale;},get active(){return p.available&&p.visible!==false;},get readOnly(){return p.readOnly||!p.available;}};
  const width=signal(0),sidebar=sideWidth("capsules-sidebar",400,340,560,.52,width),query=signal(""),archived=signal(false),selecting=signal(false);
  const marked=signal<Capsule[]>([]),detail=signal<Material|undefined>(undefined),review=signal<ReturnType<typeof reviewSession>|undefined>(undefined);
- const page=signal<Awaited<ReturnType<typeof client.list>>|undefined>(undefined),reading=signal(false),paging=signal(false),saving=signal(false);
+ const window=streamWindow<Capsule>(item=>item.capsuleId),reading=signal(false),saving=signal(false);
+ const {rows,page,busy:paging}=window;
  const error=signal(""),notice=signal(""),failed=signal(false),protect=editorProtection(),inspecting=()=>!!detail()||!!review(),wide=()=>width()>688;
- const rows=()=>page()?.items,selectable=()=>!archived()&&(selecting()||rows()?.some(row=>!row.reviewId));
+ const selectable=()=>!archived()&&(selecting()||rows().some(row=>!row.reviewId&&!row.conflicted));
  const source=(value?:string)=>value==="component"?t("componentCapture"):value;
- const matches=()=>rows()?.filter(row=>[row.preview,row.source,source(row.source),domain(row.sourceUrl),row.sourceTitle].some(s=>s?.toLowerCase().includes(query().trim().toLowerCase())));
- let sequence=0,request=0,origin="",filter:ViewRef,timer:ReturnType<typeof setTimeout>;
+ let request=0,origin="",filter:ViewRef,timer:ReturnType<typeof setTimeout>,scope="";
  const message=(text:string,failure=false)=>{clearTimeout(timer);failed.set(failure);notice.set(text);timer=setTimeout(()=>notice.set(""),3000);};
- const archivePage=(archived:boolean)=>p.session.projection<Awaited<ReturnType<typeof client.list>>>("capsules",String(archived));
- const enqueue=revalidation(),cold=coldIndicator(()=>!rows()&&!error());
- function load(more=false){
-  const mode=archived();
-  return enqueue(String(mode),async()=>{if(mode===archived())await fetchPage(more);});
+ const cold=coldIndicator(()=>!page()&&!window.error());
+ function load(){
+  const mode=archived(),text=query().trim(),key=JSON.stringify([mode,text]);
+  const read=({cursor,signal}:{cursor?:string;signal:AbortSignal})=>client.list(mode,cursor,text,signal);
+  error.set("");
+  if(scope===key)return window.refresh(read);
+  scope=key;
+  return window.start(read);
  }
- async function fetchPage(more:boolean){
-  if(!ctx.active||more&&(paging()||!page()?.nextCursor))return;
-  const mirror=archivePage(archived());
-  const ticket=++sequence,prior=more?page():undefined;
-  error.set("");paging.set(more);
-  try{
-   const result=await client.list(archived(),prior?.nextCursor??undefined);
-   while(!more&&sequence===ticket&&result.nextCursor&&result.items.length<(page()?.items.length??0)){
-    const next=await client.list(archived(),result.nextCursor);
-    result.items.push(...next.items);result.nextCursor=next.nextCursor;
-    if(!next.items.length)break;
-   }
-   if(sequence===ticket){
-    const next={...result,items:[...prior?.items??[],...result.items]};
-    page.set(next);mirror.save(next);
-   }
-  }catch(cause){
-   if(sequence!==ticket)return;
-   if(more&&(cause as {code:string}).code==="conflict"){void load();return;}
-   error.set(t(more?"unableToLoadMoreMaterial":"unableToLoadMaterial"));
-  }finally{if(ticket===sequence)paging.set(false);}
+ function step(back=false){
+  if(!ctx.active||review()||paging())return;
+  return back?window.previous():window.next();
  }
  const quick=capture(ctx,()=>width()<=600,()=>!!review(),()=>{message(t("captured"));void load();});
- effect(()=>{p.contentRevision;archived();if(!p.available){sequence++;page.set(undefined);detail.set(undefined);return;}if(ctx.active)untracked(()=>void load());else sequence++;});
+ effect(()=>{
+  p.contentRevision;archived();query();
+  if(!p.available){window.reset();detail.set(undefined);return;}
+  if(ctx.active)untracked(()=>void load());else window.cancel();
+ });
  effect(()=>protect(quick.dirty()||!!review()?.dirty()));
- cleanup(()=>{sequence++;request++;protect(false);clearTimeout(timer);});
+ cleanup(()=>{window.cancel();request++;protect(false);clearTimeout(timer);});
  function selection(enable=false){selecting.set(enable);marked.set([]);}
  function tab(index:number){
   if(review()||!!index===archived())return;
-  request++;reading.set(false);selection();detail.set(undefined);page.set(archivePage(!!index).peek());archived.set(!!index);
+  request++;reading.set(false);selection();detail.set(undefined);archived.set(!!index);
  }
  async function inspect(id:string){
   const ticket=++request;
@@ -130,7 +120,7 @@ export function CapsulesView(p:ViewProps){
     draft={items:originals,originals,title:"",body};
    }
    if(ticket===request)review.set(reviewSession(ctx,draft,back,()=>{
-    review.set(undefined);detail.set(undefined);selection();page.set(undefined);archived.set(true);message(t("archived"));
+    review.set(undefined);detail.set(undefined);selection();window.reset();archived.set(true);message(t("archived"));
    }));
   }catch{if(ticket===request){marked.set([]);message(t("theMaterialChangedSelectItAgain"));void load();}}
   finally{if(ticket===request)reading.set(false);}
@@ -170,6 +160,7 @@ export function CapsulesView(p:ViewProps){
  }
  const gridWidth=signal(0);
  function tile(item:Capsule,cell:number){
+  if(item.conflicted)return <View style={{...card(),width:cell,padding:12}}><Text role="status" style={{...small(),color:theme().warning}}>{t("conflict")}</Text></View>;
   const fill=()=>controlColors(theme()).accentFill;
   const selected=()=>marked().some(row=>row.capsuleId===item.capsuleId),active=()=>selecting()?selected():detail()?.capsuleId===item.capsuleId;
   const description=domain(item.sourceUrl)||item.sourceTitle,extra=item.source!=="component"&&item.source;
@@ -200,9 +191,35 @@ export function CapsulesView(p:ViewProps){
    </View>
   </View>;
  }
- function grid(){
-  const space=gridWidth(),minimum=wide()&&inspecting()?220:260,cols=width()<=600?1:Math.max(1,Math.floor((space+12)/(minimum+12)));
-  return matches()?.map(item=>tile(item,Math.floor((space+12)/cols)-12));
+ const columns=()=>width()<=600?1:Math.max(1,Math.floor((gridWidth()+12)/((wide()&&inspecting()?220:260)+12)));
+ const grid=computed(()=>{
+  const groups:Capsule[][]=[];
+  const size=columns(),items=rows();
+  for(let i=0;i<items.length;i+=size)groups.push(items.slice(i,i+size));
+  return groups;
+ });
+ function strip(items:Capsule[]){
+  const cell=Math.max(1,Math.floor((gridWidth()+12)/columns())-12);
+  return <View class="flex-row" style={{gap:12,paddingBottom:12}}>{items.map(item=>tile(item,cell))}</View>;
+ }
+ function top(){
+  return <View style={{gap:12,paddingVertical:12}}>
+    <View style={{width:"100%",display:archived()||selecting()?"none":"flex"}}>{quick.render()}</View>
+    {selecting()&&<View class="flex-row items-center" style={{...card(),gap:4,paddingVertical:4,paddingHorizontal:12,flexWrap:"wrap"}}>
+     <Text style={{flex:1,color:theme().text}}>{t("selectedCount",marked().length)}</Text>
+     <Button variant="text" height={bar} width={touch?48:40} disabled={!marked().length||!!review()} label={t("clearSelection")} press={()=>marked.set([])}/>
+     <Button variant="primary" height={bar} disabled={!marked().length||!!review()||reading()||ctx.readOnly} label={t("mergeOrganize",marked().length)} press={()=>organize(marked())}/>
+    </View>}
+   {window.back()&&<Button variant="text" height={bar} label={p.locale==="zh"?"上一组":"Previous material"} disabled={paging()||!!review()} press={()=>step(true)}/>}
+  </View>;
+ }
+ function bottom(){
+  const failure=()=>error()||(window.error()?t(page()?"unableToLoadMoreMaterial":"unableToLoadMaterial"):"");
+  return <View style={{paddingBottom:12}}>
+   {!!failure()&&<View class="flex-row items-center"><Text style={{color:theme().danger}}>{failure()}</Text><Button variant="text" label={t("retry")} height={bar} press={()=>load()}/></View>}
+   {(cold()||!!page()&&!failure()&&!rows().length&&!window.more()&&!window.back())&&<Text role="status" style={{color:small().color,textAlign:"center",padding:20}}>{t(!page()?"loading":query().trim()?"noFilterMatches":archived()?"noArchivedMaterial":"inboxIsEmpty")}</Text>}
+   {window.more()&&<Button variant="text" height={bar} label={t("moreMaterial")} disabled={paging()||!!review()} press={()=>step()}/>}
+  </View>;
  }
  return <View class="flex-1 flex-row" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>width.set(event.bounds.size.width)}>
   <View class="flex-1">
@@ -219,18 +236,12 @@ export function CapsulesView(p:ViewProps){
       press={()=>{selection(!selecting());detail.set(undefined);}}/>}
     </View>
    </View>
-   <Scroll style={{flex:1,backgroundColor:theme().canvas}}><View style={{padding:12}}><View style={{maxWidth:980,width:"100%",alignSelf:"center",gap:12}}>
-    <View style={{width:"100%",display:archived()||selecting()?"none":"flex"}}>{quick.render()}</View>
-    {selecting()&&<View class="flex-row items-center" style={{...card(),gap:4,paddingVertical:4,paddingHorizontal:12,flexWrap:"wrap"}}>
-     <Text style={{flex:1,color:theme().text}}>{t("selectedCount",marked().length)}</Text>
-     <Button variant="text" height={bar} width={touch?48:40} disabled={!marked().length||!!review()} label={t("clearSelection")} press={()=>marked.set([])}/>
-     <Button variant="primary" height={bar} disabled={!marked().length||!!review()||reading()||ctx.readOnly} label={t("mergeOrganize",marked().length)} press={()=>organize(marked())}/>
-    </View>}
-    {!!error()&&<View class="flex-row items-center"><Text style={{color:theme().danger}}>{error()}</Text><Button variant="text" label={t("retry")} height={bar} press={()=>load()}/></View>}
-    {(cold()||matches()?.length===0)&&<Text role="status" style={{color:small().color,textAlign:"center",padding:20}}>{t(!rows()?"loading":query().trim()?"noFilterMatches":archived()?"noArchivedMaterial":"inboxIsEmpty")}</Text>}
-    <View class="flex-row" style={{flexWrap:"wrap",gap:12}} onLayout={event=>gridWidth.set(event.bounds.size.width)}>{grid()}</View>
-    {!!page()?.nextCursor&&<Button variant="text" height={bar} label={t("moreMaterial")} disabled={paging()||!!review()} press={()=>load(true)}/>}
-   </View></View></Scroll>
+   <View class="flex-1" style={{backgroundColor:theme().canvas,paddingHorizontal:12}}>
+    <View class="flex-1" style={{maxWidth:980,width:"100%",alignSelf:"center"}} onLayout={event=>gridWidth.set(event.bounds.size.width)}>
+     <StreamList rows={grid()} identify={row=>row[0].capsuleId} render={strip} header={top} footer={bottom} estimatedItemSize={145} enabled={ctx.active&&!review()}
+      onStart={()=>void step(true)} onEnd={()=>void step()} onVisible={window.mark}/>
+    </View>
+   </View>
   </View>
   {inspecting()&&<View style={{position:wide()?"relative":"absolute",top:0,bottom:0,right:0,width:wide()?sidebar.width():width(),backgroundColor:theme().surface,borderLeftWidth:wide()?1:0,borderColor:theme()["border-soft"]}}>
    {review()?review()!.render():detail()&&detailBody(detail()!)}

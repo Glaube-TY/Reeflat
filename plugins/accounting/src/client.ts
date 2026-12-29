@@ -1,4 +1,4 @@
-import {signal} from "nsh";
+import {signal,effect,cleanup} from "nsh";
 import {allocate} from "../../../apps/ui/view-resources";
 import type {ViewSession} from "../../../apps/ui/view-host";
 import type {MessageKey} from "../i18n/messages.mts";
@@ -10,18 +10,55 @@ type Outcome={outcome:"unknown"|"confirmed"|"rejected";entityId?:string;reason?:
 const knownRejection=new Set(["conflict","invalid_argument","not_found","forbidden","read_only","statement_mismatch","statement_locked"]);
 export const version=(row?:Version|null)=>({expectedRevision:row?.revision??0,...(row?{expectedVersionId:row.versionId}:{})});
 
-export async function allPages<T>(invoke:Invoke,key:string,input:object={},active=()=>true){
- const items:T[]=[],seen=new Set<string>();
- let cursor:string|null=null;
+export function ledgerPage<T>(invoke:Invoke,key:string,active:()=>boolean,revision:()=>number,scope=()=>"{}"){
+ const current=signal<Page<T>>(),error=signal(false),loading=signal(false);
+ let turn=0,last="";
+ async function read(cursor?:string){
+  const ticket=++turn,filter=scope();
+  loading.set(true);error.set(false);
+  try{
+   const page=await invoke<Page<T>>(key,{...JSON.parse(filter),cursor});
+   if(cursor&&[page.nextCursor,page.previousCursor].includes(cursor))throw Error("invalid_page");
+   if(ticket===turn&&active()&&filter===scope())current.set(page);
+  }catch{if(ticket===turn)error.set(true);}
+  finally{if(ticket===turn)loading.set(false);}
+ }
+ effect(()=>{
+  revision();const filter=scope();
+  if(!active())return;
+  if(last!==filter){last=filter;current.set(undefined);}
+  void read();
+  cleanup(()=>{turn++;});
+ });
+ return {current,rows:()=>current()?.items??[],error,loading,read};
+}
+
+export type Rollup={keys:[Currency,string,string?];sum:string;count:number};
+export async function periodTotals(invoke:Invoke,query:object,daily:boolean,active=()=>true){
+ const totals=new Map<Currency,MonthlyTotals>(),days=new Map<Currency,Map<string,MonthlyTotals>>();
+ let cursor:string|null=null,state:string|undefined;
  do{
   if(!active())throw Error("cancelled");
-  const page:Page<T>=await invoke(key,{...input,...(cursor?{cursor}:{})});
-  items.push(...page.items);
+  const page:Page<Rollup>=await invoke("totals",{...query,bucket:daily?"day":undefined,cursor:cursor??undefined});
+  if(state&&state!==page.state||cursor&&cursor===page.nextCursor)throw Error("invalid_page");
+  state=page.state;
+  for(const {keys:[currency,kind,day],sum,count} of page.items){
+   const apply=(row:MonthlyTotals)=>{
+    if(kind==="transfer")row.transfers+=count;
+    if(kind==="expense")row.expense+=BigInt(sum);
+    if(kind==="income"||!daily&&kind==="refund")row.income+=BigInt(sum);
+    if(daily&&kind==="refund")row.expense-=BigInt(sum);
+    return row;
+   };
+   totals.set(currency,apply(totals.get(currency)??emptyMonth()));
+   if(daily&&day){
+    const dates=days.get(currency)??new Map<string,MonthlyTotals>();
+    dates.set(day,apply(dates.get(day)??emptyMonth()));days.set(currency,dates);
+   }
+  }
   cursor=page.nextCursor;
-  if(cursor&&seen.has(cursor))throw Error("invalid_page");
-  if(cursor)seen.add(cursor);
  }while(cursor);
- return items;
+ return {totals,days,state};
 }
 
 export function summarize(rows:Entry[],detail:boolean){

@@ -1,4 +1,8 @@
 {
+  "accounting.previousPage": "Previous",
+  "accounting.nextPage": "Next",
+  "accounting.rejectedRow": "Record {0} is invalid.",
+  "accounting.preparing": "Preparing ledger · {0} records",
   "accounting.negativeBalance": "Accounts with negative balances ({0}). Review the transactions.",
   "accounting.reviewAccounts": "View accounts",
   "accounting.account": "Account",

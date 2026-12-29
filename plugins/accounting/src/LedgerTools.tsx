@@ -1,8 +1,8 @@
 import {View,Text,signal,effect,cleanup} from "nsh";
 import {DateInput} from "../../../apps/ui/DateControls";
-import {Action,Check,Edit,Field,Footer,Row,Select,Title,Totals,accountOptions,confirm,secondary,sheet,type Ledger} from "./Controls";
+import {Action,Check,Pager,Edit,Field,Footer,Row,Select,Title,Totals,accountOptions,confirm,secondary,sheet,type Ledger} from "./Controls";
 import {currencies,kindLabels} from "./Forms";
-import {allPages,version} from "./client";
+import {ledgerPage,version} from "./client";
 import {decimal,localDay,toMinor,validDay,type Account,type Budget,type Currency,type DueBill,type MonthlyTotals,type Schedule} from "./model";
 
 export function reconciliation(ctx:Ledger,account:Account,done:()=>void){
@@ -75,9 +75,9 @@ function billForm(ctx:Ledger,row?:DueBill){
    </View>
    <Field label={t("entryType")}><Select ctx={ctx} label={t("entryType")} disabled={locked()} value={kind()} options={(["expense","income","transfer"] as const).map(key=>[key,t(kindLabels[key])])}
     change={value=>kind.set(value as Schedule["kind"])}/></Field>
-   <Field label={t("account")}><Select ctx={ctx} label={t("account")} disabled={locked()} value={accountId()} options={[["",t("chooseAnAccount")],...accountOptions(ctx.accounts().filter(a=>!a.archived||a.accountId===row?.accountId))]}
+   <Field label={t("account")}><Select ctx={ctx} pagedAccounts={[accountId(),targetId()]} label={t("account")} disabled={locked()} value={accountId()} options={[["",t("chooseAnAccount")],...accountOptions(ctx.accounts().filter(a=>!a.archived||a.accountId===row?.accountId))]}
     change={value=>{accountId.set(value);targetId.set("");}}/></Field>
-   {kind()==="transfer"?<Field label={t("toAccount")}><Select ctx={ctx} label={t("toAccount")} disabled={locked()} value={targetId()} options={[["",t("chooseAnAccount")],...accountOptions(targets())]} change={targetId.set}/></Field>:
+   {kind()==="transfer"?<Field label={t("toAccount")}><Select ctx={ctx} pagedAccounts={[accountId(),targetId()]} label={t("toAccount")} disabled={locked()} value={targetId()} options={[["",t("chooseAnAccount")],...accountOptions(targets())]} change={targetId.set}/></Field>:
     <Field label={t("category")}><Edit ctx={ctx} label={t("category")} disabled={locked()} value={category()} change={category.set}/></Field>}
    {row&&<Check ctx={ctx} label={t("active2")} value={active()} change={active.set} disabled={locked()}/>}
    <Footer>
@@ -88,13 +88,8 @@ function billForm(ctx:Ledger,row?:DueBill){
  });
 }
 export function Bills(p:{ctx:Ledger}){
- const {ctx}=p,{writes,t}=ctx,today=localDay(),rows=signal<DueBill[]>([]),error=signal(false);
- effect(()=>{
-  ctx.revision();
-  if(!ctx.active())return;
-  let live=true;cleanup(()=>live=false);
-  void allPages<DueBill>(ctx.invoke,"schedules",{},()=>live).then(result=>{if(live){rows.set(result);error.set(false);}}).catch(()=>{if(live)error.set(true);});
- });
+ const {ctx}=p,{writes,t}=ctx,today=localDay();
+ const page=ledgerPage<DueBill>(ctx.invoke,"schedules",ctx.active,ctx.revision),rows=page.rows;
  function record(bill:DueBill){
   const {nextDay,scheduleId}=bill;
   if(!nextDay||nextDay>today||writes.locked())return;
@@ -104,11 +99,12 @@ export function Bills(p:{ctx:Ledger}){
  }
  return <View style={{paddingVertical:8}}>
   <Action ctx={ctx} label={t("addRecurringBill")} disabled={writes.locked()} press={()=>billForm(ctx)}/>
-  {rows().map(row=><Row title={row.name} amount={decimal(row.amountMinor,row.currency)+" "+row.currency} open={()=>billForm(ctx,row)}
+  {rows().map(row=><Row title={row.name} amount={decimal(row.amountMinor,row.currency)+" "+row.currency} open={async()=>{if(await ctx.ensureAccounts(row))billForm(ctx,row);}}
    detail={(ctx.accounts().find(a=>a.accountId===row.accountId)?.name??row.currency)+" · "+(row.active?row.nextDay??t("noLaterDate"):t("paused"))}>
    {row.nextDay&&row.nextDay<=today&&<Action ctx={ctx} row label={t("post")} disabled={writes.locked()} press={()=>record(row)}/>}
   </Row>)}
-  {error()?<Action ctx={ctx} label={t("reloadBills")} press={ctx.reload}/>:!rows().length&&<Text style={{...secondary(),paddingVertical:16}}>{t("noRecurringBills")}</Text>}
+  <Pager ctx={ctx} page={page}/>
+  {page.current()&&!rows().length&&<Text style={{...secondary(),paddingVertical:16}}>{t("noRecurringBills")}</Text>}
  </View>;
 }
 function budgetForm(ctx:Ledger,month:string,row?:Budget){
@@ -143,7 +139,7 @@ export function BudgetList(p:{ctx:Ledger;month:string;rows:Budget[];totals:Map<C
   <Action ctx={ctx} label={t("setBudget")} disabled={ctx.writes.locked()} press={()=>budgetForm(ctx,p.month)}/>
   {p.rows.map(row=>{
    const summary=p.totals.get(row.currency);
-   const spent=row.category?summary?.categories.get(row.category)??0n:summary?.expense??0n;
+   const spent=row.spent!==undefined?BigInt(row.spent):row.category?summary?.categories.get(row.category)??0n:summary?.expense??0n;
    const remaining=BigInt(row.amountMinor)-spent;
    return <Row title={(row.category??t("totalMonthlyBudget"))+" · "+row.currency} detail={t("used")+" "+decimal(spent,row.currency)+" / "+decimal(row.amountMinor,row.currency)}
     amount={t(remaining<0n?"over":"left")+" "+decimal(remaining<0n?-remaining:remaining,row.currency)} open={()=>budgetForm(ctx,p.month,row)}/>;

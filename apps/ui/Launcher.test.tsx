@@ -26,12 +26,20 @@ test("启动项触摸与精细指针分流，浏览器仅对有效链接单击",
  expect(opensOnPress(item,1,true,false)).toBe(true);
  expect(opensOnPress({...item,uri:"file:invalid"},1,false,true)).toBe(false);
 });
-test("启动器分页越过空页与重复项",async()=>{
- let reads=0;
- const row={kind:"file",title:"Program",id:"item"};
- const client=createLauncherClient(async()=>({source:"desktop",bound:true,items:reads++?[row]:[],nextCursor:reads===3?null:String(reads)}));
- expect((await client.all("desktop")).items).toEqual([row]);
- expect(reads).toBe(3);
+test("三种来源独立读一屏，只有到达末端才读下一页",async()=>{
+ for(const source of ["desktop","folder","custom"] as const){
+  let reads=0;
+  const read=createLauncherClient(async()=>{
+   reads++;
+   const id=source==="custom"?"019e1ae4-f21b-7000-8111-11111111111"+reads:"item"+reads;
+   return {source,bound:true,items:[{id,kind:"file",title:"Program"}],nextCursor:reads===1?"2:1":null};
+  })(source,{sort:"type",descending:true},()=>{});
+  const signal=new AbortController().signal;
+  const first=await read({signal});
+  expect(reads).toBe(1);expect(first.items.length).toBe(1);
+  expect((await read({cursor:first.nextCursor!,signal})).nextCursor).toBe(null);
+  expect(reads).toBe(2);
+ }
 });
 test("新增网站仅在对应表单确认并完成后触发一次来源切换",async()=>{
  for(const [ok,confirmed,request] of [[true,false,"a"],[false,true,"a"],[true,true,"b"],[true,true,"a"]] as const){

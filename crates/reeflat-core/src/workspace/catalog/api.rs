@@ -161,6 +161,29 @@ impl Host {
         if service.closed() {
             self.retire()
         }
+        if b.builtin
+            && mode == "operation"
+            && ctx.read_only
+            && let Ok(request) = &result
+            && request.get("deferCalendarRead").is_some()
+            && shape(request, "deferCalendarRead", "")
+        {
+            let operation = b.package.operations.get(key).ok_or(UNAVAILABLE)?;
+            require(
+                operation.descriptor.domain_operation_key == "read" && b.current(),
+                DENIED,
+            )?;
+            require(ctx.check_current().is_ok(), DENIED)?;
+            let page = unpack(api.invoke(
+                ctx,
+                "api.calendar.items",
+                Some(&raw(&request["deferCalendarRead"])?),
+            ))?;
+            require(b.current() && ctx.check_current().is_ok(), DENIED)?;
+            require(encode(&page)?.len() <= 16384, LARGE)?;
+            require(operation.output.accepts(&page), UNAVAILABLE)?;
+            return Ok((page, false));
+        }
         result
             .map(|value| (value, importing.load(Ordering::Relaxed)))
             .map_err(|e| match e {

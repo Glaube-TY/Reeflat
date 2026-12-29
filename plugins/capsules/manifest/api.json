@@ -137,11 +137,12 @@
     {
       "key": "list",
       "domainOperationKey": "read",
-      "description": "按归档状态分页读取素材摘要。",
+      "description": "按归档状态分页读取素材摘要，在全部摘要、来源标签、来源标题和来源网址中检索。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "archived": {"type": "boolean"},
+          "query": {"type": "string"},
           "cursor": {"type": "string"}
         },
         "required": [

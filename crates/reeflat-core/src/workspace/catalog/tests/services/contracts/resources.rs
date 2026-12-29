@@ -427,7 +427,7 @@ fn check_resource_directory() -> Result<()> {
             ("launcher", 31),
             ("notes", 71),
             ("tasks", 96),
-            ("accounting", 16),
+            ("accounting", 19),
             ("calendar", 10),
             ("capsules", 22),
             ("journal", 21),
@@ -525,6 +525,35 @@ fn check_resource_directory() -> Result<()> {
             run("open-outcome", json!({"requestId":id()?}))?["outcome"],
             "unknown"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn shortcut_ordered_window() -> Result<()> {
+    with_services(|_, api, _, _| {
+        let view = mobile_view(api, "launcher");
+        let run = |key: &str, input| view_call(api, &view, &format!("launcher/{key}"), input);
+        for n in (0..14).rev() {
+            let mut input = run("allocate", json!({}))?;
+            input["values"] = json!({"title":format!("Entry {n:02}"),"kindKey":"link","target":"https://example.org/"});
+            run("create", input)?;
+        }
+        let mut query = json!({"source":"custom","sort":"name","descending":true});
+        let first = run("browse", query.clone())?;
+        assert_eq!(first["items"][0]["title"], "Entry 13");
+        query["cursor"] = first["nextCursor"].clone();
+        let middle = run("browse", query.clone())?;
+        assert_eq!(middle["items"][0]["title"], "Entry 08");
+        query["cursor"] = middle["previousCursor"].clone();
+        assert_eq!(run("browse", query.clone())?["items"], first["items"]);
+        query["cursor"] = middle["nextCursor"].clone();
+        let last = run("browse", query.clone())?;
+        assert_eq!(last["items"][3]["title"], "Entry 00");
+        assert!(last["nextCursor"].is_null());
+        query["descending"] = json!(false);
+        assert!(run("browse", query).is_err());
+        eprintln!("RESOURCE_CUSTOM rows=14 pages=3 reverse=true staleOrderRejected=true");
         Ok(())
     })
 }

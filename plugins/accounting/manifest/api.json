@@ -1,13 +1,76 @@
 {
   "operations": [
     {
-      "key": "accounts",
+      "key": "assets",
       "domainOperationKey": "read",
-      "description": "按页读取当前账本的账户和带符号余额数据。",
+      "description": "按币种精确汇总全部账户的资产与负债。",
+      "inputSchema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+      "outputSchema": {"type":"object","properties":{"items":{"type":"array","items":{}},"nextCursor":{},"previousCursor":{},"state":{"type":"string"},"totalCount":{"type":"integer"}},"required":["items","state","totalCount"],"additionalProperties":false}
+    },
+    {
+      "key": "prepare",
+      "domainOperationKey": "read",
+      "description": "按源版本继续准备账本，并报告导入进度。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "pending": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "processed": {
+            "type": "integer"
+          },
+          "batch": {}
+        },
+        "required": [
+          "pending",
+          "state",
+          "processed"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "totals",
+      "domainOperationKey": "read",
+      "description": "按本地记账日、币种与类别汇总精确整数金额。",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "month": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
           "cursor": {
+            "type": "string"
+          },
+          "fromDay": {
+            "type": "string"
+          },
+          "untilDay": {
+            "type": "string"
+          },
+          "around": {
+            "type": "string"
+          },
+          "bucket": {
             "type": "string"
           }
         },
@@ -33,7 +96,51 @@
           },
           "state": {
             "type": "string"
+          },
+          "previousCursor": {}
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "key": "accounts",
+      "domainOperationKey": "read",
+      "description": "按页读取当前账本的账户和带符号余额数据。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string"},
+          "cursor": {
+            "type": "string"
+          },
+          "around": {
+            "type": "string"
           }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor",
+          "totalCount",
+          "state"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "nextCursor": {},
+          "totalCount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "previousCursor": {}
         },
         "additionalProperties": false
       }
@@ -65,6 +172,9 @@
           },
           "untilDay": {
             "type": "string"
+          },
+          "around": {
+            "type": "string"
           }
         },
         "required": [],
@@ -89,7 +199,8 @@
           },
           "state": {
             "type": "string"
-          }
+          },
+          "previousCursor": {}
         },
         "additionalProperties": false
       }
@@ -503,6 +614,9 @@
           },
           "cursor": {
             "type": "string"
+          },
+          "around": {
+            "type": "string"
           }
         },
         "required": [],
@@ -527,7 +641,8 @@
           },
           "state": {
             "type": "string"
-          }
+          },
+          "previousCursor": {}
         },
         "additionalProperties": false
       }
@@ -603,6 +718,9 @@
         "properties": {
           "cursor": {
             "type": "string"
+          },
+          "around": {
+            "type": "string"
           }
         },
         "required": [],
@@ -627,7 +745,8 @@
           },
           "state": {
             "type": "string"
-          }
+          },
+          "previousCursor": {}
         },
         "additionalProperties": false
       }

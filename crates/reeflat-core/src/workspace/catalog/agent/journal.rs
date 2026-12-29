@@ -2,48 +2,14 @@ use super::*;
 use tools::{Output, Target, date, day};
 
 pub(super) fn range(t: &Target, h: &Arc<Host>, ctx: &Context, args: &Value) -> Result<Value> {
-    let mut from = date(string(args, "from"))?;
+    let from = date(string(args, "from"))?;
     let through = date(string(args, "through"))?;
-    let page = number(args, "page");
-    require(
-        from.year() > 0
-            && through >= from
-            && (through - from).whole_days() <= 92
-            && (0..=128).contains(&page),
-        INVALID,
-    )?;
-    let mut cursor = String::new();
-    for n in 1..=page.max(1) {
-        let mut items = vec![];
-        for _ in 0..4 {
-            let mut last = from;
-            while last < through && last.next_day().is_some_and(|v| v.month() == last.month()) {
-                last = last.next_day().ok_or(INVALID)?
-            }
-            let mut query =
-                json!({"from":day(&from.to_string())?,"through":day(&last.to_string())?});
-            if !cursor.is_empty() {
-                query["cursor"] = json!(cursor)
-            }
-            let result = t.invoke(h, ctx, "entries", &query, "")?;
-            items.extend_from_slice(array(&result, "items"));
-            cursor = string(&result, "nextCursor").into();
-            if cursor.is_empty() {
-                if last == through {
-                    require(n == page.max(1), INVALID)?;
-                    return Ok(json!({"items":items,"nextPage":null}));
-                }
-                from = last.next_day().ok_or(INVALID)?;
-            }
-            if !items.is_empty() {
-                break;
-            }
-        }
-        if n == page.max(1) {
-            return Ok(json!({"items":items,"nextPage":n+1}));
-        }
+    require(from.year() > 0 && through >= from, INVALID)?;
+    let mut query = json!({"from":day(&from.to_string())?,"through":day(&through.to_string())?});
+    if let Some(cursor) = args.get("cursor") {
+        query["cursor"] = cursor.clone();
     }
-    Err(INVALID)
+    t.invoke(h, ctx, "entries", &query, "")
 }
 pub(super) fn propose(
     h: &Arc<Host>,

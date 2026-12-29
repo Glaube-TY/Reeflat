@@ -11,6 +11,146 @@ fn events(host: &Arc<Host>) -> Result<Value> {
 }
 
 #[test]
+fn calendar_indexed_windows_and_local_buckets() -> Result<()> {
+    with_services(|host, _, _, _| {
+        let binding = host.binding("calendar")?;
+        let session = host.root.record_session(
+            "calendar",
+            &binding.installation,
+            true,
+            true,
+            binding.as_ref(),
+        )?;
+        let day = "2026-03-08T05:00:00.000Z";
+        let next = "2026-03-09T04:00:00.000Z";
+        let week = "2026-03-16T04:00:00.000Z";
+        let mut members = Vec::new();
+        for index in 0..3872 {
+            let (from, until) = match index {
+                0 => ("2026-03-07T07:30:00.000Z", day),
+                1 => ("2026-03-07T12:30:00.000Z", "2026-03-08T05:00:00.001Z"),
+                2 => ("2026-03-08T04:59:59.999Z", "2026-03-09T06:00:00.000Z"),
+                3 => ("2026-03-09T03:59:59.999Z", next),
+                4 => (week, "2026-03-18T05:00:00.000Z"),
+                5..=14 => (next, "2026-03-09T04:15:00.000Z"),
+                _ => ("2026-03-08T08:00:00.000Z", "2026-03-08T10:00:00.000Z"),
+            };
+            let event = id()?;
+            let title = format!("讲座 {}", 16 - index % 17);
+            let reminder = (index == 3).then_some(day);
+            let row = json!({"eventId":event,"title":title,"startAt":from,"endAt":until,"reminderAt":reminder});
+            members.push((event, row));
+        }
+        session.seed_json_members("events", &members)?;
+        let select = |from: &str, until: &str| {
+            let mut matches = members
+                .iter()
+                .filter(|(_, row)| string(row, "startAt") < until && string(row, "endAt") > from)
+                .map(|(id, row)| (string(row, "startAt"), string(row, "title"), id.as_str()))
+                .collect::<Vec<_>>();
+            matches.sort();
+            matches.into_iter().map(|k| k.2).collect::<Vec<_>>()
+        };
+        let query = |input: &Value| {
+            host.operation(&Context::default(), &binding, "events", Some(&raw(input)?))
+                .and_then(unpack)
+        };
+        let all = |from: &str, until: &str| -> Result<usize> {
+            let expected = select(from, until);
+            let mut input = json!({"from":from,"until":until});
+            let mut actual = Vec::new();
+            let (mut pages, mut preparing) = (0, 0);
+            loop {
+                let result = query(&input)?;
+                if result["pending"] == true {
+                    preparing += 1;
+                    assert!(preparing <= 20);
+                    continue;
+                }
+                pages += 1;
+                assert_eq!(result["totalCount"], expected.len());
+                let rows = array(&result, "items");
+                assert!(!rows.is_empty() && rows.len() <= 5);
+                if pages == 2 || pages == 600 || result["nextCursor"].is_null() {
+                    let previous = query(
+                        &json!({"from":from,"until":until,"cursor":result["previousCursor"]}),
+                    )?;
+                    let prior = array(&previous, "items")
+                        .iter()
+                        .map(|row| string(row, "eventId"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(prior, &expected[actual.len() - 5..actual.len()]);
+                    assert_eq!(previous["nextCursor"], input["cursor"]);
+                    assert_eq!(previous["previousCursor"].is_null(), pages == 2);
+                }
+                actual.extend(rows.iter().map(|r| string(r, "eventId").to_owned()));
+                assert!(actual.len() <= expected.len());
+                if result["nextCursor"].is_null() {
+                    break;
+                }
+                input["cursor"] = result["nextCursor"].clone();
+                if pages == 1 {
+                    let mut stale = input.clone();
+                    stale["until"] = json!("2026-04-01T00:00:00.000Z");
+                    assert_eq!(query(&stale), Err(CONFLICT));
+                }
+            }
+            assert_eq!(actual, expected);
+            println!(
+                "CALENDAR_RANGE from={from} until={until} matches={} pages={pages} pending={preparing} reverse=true scan=0 sorts=0 truth=true",
+                expected.len()
+            );
+            Ok(pages)
+        };
+        assert!(all(day, next)? > 257);
+        assert!(all(next, week)? > 1);
+        let buckets = [
+            "2026-03-07T05:00:00.000Z",
+            day,
+            next,
+            "2026-03-10T04:00:00.000Z",
+            "2026-03-11T04:00:00.000Z",
+        ];
+        let month = query(
+            &json!({"from":buckets[0],"until":buckets[4],"boundaries":buckets,"preview":true}),
+        )?;
+        let truth = buckets
+            .windows(2)
+            .map(|p| select(p[0], p[1]).len())
+            .collect::<Vec<_>>();
+        assert_eq!(month["counts"], json!(truth));
+        assert!(array(&month, "items").len() <= 8);
+        let january = time::macros::date!(2026 - 01 - 01);
+        let year = (0..=365)
+            .map(|n| format!("{}T00:00:00.000Z", january + time::Duration::days(n)))
+            .collect::<Vec<_>>();
+        let annual = query(&json!({"from":year[0],"until":year[365],"boundaries":year}))?;
+        assert!(array(&annual, "items").is_empty());
+        assert_eq!(array(&annual, "counts").len(), 365);
+        let mut totals = vec![0; 365];
+        for (_, event) in &members {
+            let start = string(event, "startAt");
+            let end = string(event, "endAt");
+            for (day, span) in year.windows(2).enumerate() {
+                if start < span[1].as_str() && end > span[0].as_str() {
+                    totals[day] += 1;
+                }
+            }
+        }
+        assert_eq!(annual["counts"], json!(totals));
+        let reminders = invoke(host, "calendar", "event-notifications", json!({}))?;
+        assert_eq!(array(&reminders, "items").len(), 1);
+        assert_eq!(reminders["items"][0]["id"], members[3].0);
+        println!(
+            "CALENDAR_BUCKETS days=365 offsets=23h members={} previews={} reminder=1 truth=true",
+            members.len(),
+            array(&month, "items").len()
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn calendar_dialogs() -> Result<()> {
     with_services(|host, api, _, _| {
         let view = mobile_view(api, "calendar");
@@ -184,6 +324,11 @@ fn three_calendar_sources() -> Result<()> {
         bad["cursor"] = json!("broken");
         assert!(fetch("accounting", bad).is_err());
         assert_eq!(array(&fetch("tasks", range())?, "items").len(), 1);
+        let mut summary = range();
+        summary["summary"] = json!(true);
+        let groups = fetch("tasks", summary)?;
+        assert!(array(&groups, "items").is_empty());
+        assert_eq!(groups["counts"][7], 1);
         let daily = fetch("accounting", range())?;
         assert_eq!(daily["items"][0]["id"], "2026-04-08");
         let old = host.binding("accounting")?;
@@ -193,6 +338,7 @@ fn three_calendar_sources() -> Result<()> {
         assert_eq!(sources()?, ["notes", "tasks"]);
         assert!(!old.current());
         assert!(fetch("accounting", range()).is_err());
+        assert_eq!(array(&fetch("tasks", range())?, "items").len(), 1);
         call(
             api,
             "platform.plugins.enable",
@@ -213,6 +359,103 @@ fn three_calendar_sources() -> Result<()> {
                 .is_some()
         );
         assert_eq!(fetch("accounting", range())?, daily);
+        Ok(())
+    })
+}
+
+#[test]
+fn calendar_tied_task_pages() -> Result<()> {
+    with_services(|host, api, _, tasks| {
+        for n in (0..10).rev() {
+            let due = if n == 9 {
+                "2026-04-09T09:00:00.000Z"
+            } else {
+                "2026-04-08T09:00:00.000Z"
+            };
+            view_call(
+                api,
+                &tasks,
+                "tasks/create",
+                json!({"taskId":id()?,"requestId":id()?,"values":{"title":format!("T{n}"),"statusKey":"open","priorityKey":null,"sortKey":n,"startAt":null,"dueAt":due}}),
+            )?;
+        }
+        let mut input = range();
+        let mut titles = Vec::new();
+        loop {
+            let page = invoke(
+                host,
+                "calendar",
+                "source-items",
+                json!({"provider":"tasks","range":input}),
+            )?;
+            for row in array(&page, "items") {
+                titles.push(string(row, "title").to_owned());
+            }
+            assert!(titles.len() <= 10);
+            if page["nextCursor"].is_null() {
+                break;
+            }
+            input["cursor"] = page["nextCursor"].clone();
+        }
+        assert_eq!(titles, (0..10).map(|n| format!("T{n}")).collect::<Vec<_>>());
+        Ok(())
+    })
+}
+
+#[test]
+fn calendar_isolates_registered_providers() -> Result<()> {
+    with_services(|host, api, _, _| {
+        disable(host, api, "journal")?;
+        let trust = call(api, "platform.extensions.trust.status", json!({}));
+        call(
+            api,
+            "platform.extensions.trust.set",
+            json!({"context":host.context,"state":trust["state"],"value":"trusted"}),
+        );
+        let key = "external-events";
+        let script = "reeflat.registerOperation('items',async()=>{await reeflat.listCalendarSources();return {items:[{}],nextCursor:null}})";
+        let mut spec = manifest(key, script, &[("items", "read")]);
+        spec["calendarSource"] = json!("items");
+        install(host, &spec, script, true);
+        let input = |provider: &str| json!({"provider":provider,"range":range()});
+        let read = move |host: &Arc<Host>, provider: &str| {
+            invoke(host, "calendar", "source-items", input(provider))
+        };
+        let provider = host.binding(key)?;
+        let calendar = host.binding("calendar")?;
+        let during = Arc::new(Mutex::new(None));
+        let ctx = Context::default().with_current(Arc::new({
+            let host = host.clone();
+            let calendar = calendar.clone();
+            let during = during.clone();
+            move |_| {
+                if provider.service.as_ref().unwrap().busy() {
+                    during.lock().unwrap().get_or_insert_with(|| {
+                        !calendar.service.as_ref().unwrap().busy() && read(&host, "tasks").is_ok()
+                    });
+                }
+                Ok(())
+            }
+        }));
+        let failure = host.operation(&ctx, &calendar, "source-items", Some(&raw(&input(key))?));
+        assert!(failure.is_err());
+        assert_eq!(*during.lock().unwrap(), Some(true));
+        assert!(calendar.current());
+        read(host, "tasks")?;
+        let disabled = disable(host, api, key)?;
+        assert!(read(host, key).is_err());
+        read(host, "tasks")?;
+        call(
+            api,
+            "platform.plugins.uninstall",
+            json!({"key":key,"revision":disabled["revision"]}),
+        );
+        assert!(read(host, key).is_err());
+        read(host, "tasks")?;
+        assert_eq!(source_keys(host)?, ["accounting", "notes", "tasks"]);
+        println!(
+            "CALENDAR_ISOLATION provider_active=true sibling_completed=true malformed=isolated disabled=isolated removed=isolated"
+        );
         Ok(())
     })
 }

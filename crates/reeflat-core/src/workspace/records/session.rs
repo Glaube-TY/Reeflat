@@ -124,8 +124,8 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "files.conflicts.outcome" => (false, "requestId conflictFingerprint fileId transactionId"),
         "files.lookup" => (false, "path ?logicalOnly"),
-        "files.index.rebuild" => (false, "?cursor"),
-        "files.search" => (false, "query ?limit ?cursor ?markdown ?literal"),
+        "files.index.rebuild" => (false, "?cursor ?filter"),
+        "files.search" => (false, "query ?limit ?cursor ?markdown ?literal ?filter"),
         "files.candidate.capture" => (true, "fileId requestId"),
         "files.materialize" => (true, "fileId revision ?path ?checkOnly"),
         "files.edit.prepare" => (
@@ -143,7 +143,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "files.upload.discard" => (true, "requestId fileId revision"),
         "files.list" => (
             false,
-            "?bodyQuery ?limit ?cursor ?deleted ?newestDeleted ?newestUpdated ?fileExtension ?createdFrom ?createdUntil ?pathPrefix",
+            "?bodyQuery ?limit ?cursor ?deleted ?newestDeleted ?newestUpdated ?fileExtension ?createdFrom ?createdUntil ?pathPrefix ?filter ?projection ?dayBoundaries",
         ),
         "files.recent" => (
             false,
@@ -159,7 +159,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "files.index.references" => (
             false,
-            "pathPrefix referenceMime fileExtension fileMime sortBy sortOrder ?cursor",
+            "pathPrefix referenceMime fileExtension fileMime sortBy sortOrder ?cursor ?filter",
         ),
         "files.index.summaries" => (false, "fileIds"),
         "files.index.displays" => (false, "items"),
@@ -283,7 +283,8 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                 "limit" | "maxTextBytes" | "maxRows" | "maxGroups" => {
                     item.as_i64().is_some_and(|n| n > 0)
                 }
-                "metrics" | "groupBy" => item.is_array(),
+                "metrics" | "groupBy" | "dayBoundaries" => item.is_array(),
+                "projection" => item.is_object(),
                 "date" => item.is_object(),
                 "values" | "manifest" | "readHeads" | "filter" | "blob" => item.is_object(),
                 "filters" | "anyFilters" | "mutations" | "edits" | "items" | "fileIds" => {
@@ -425,7 +426,21 @@ impl Session<'_> {
                     .map_err(|denied| if write { UNKNOWN } else { denied })?;
                 return result;
             }
-            self.files(&stores, operation, &request)
+            let mut result = self.files(&stores, operation, &request);
+            if matches!(
+                operation,
+                "files.index.rebuild" | "files.list" | "files.index.references"
+            ) && let Ok(page) = &mut result
+                && let Some(check) = page.as_object_mut().and_then(|o| o.remove("verifyBlock"))
+            {
+                drop(stores);
+                #[cfg(test)]
+                drop(_held);
+                self.execute("files.read.chunk", &encode(&check)?)?;
+                self.check(false)?;
+                return result;
+            }
+            result
         };
         if write && !matches!(operation, "files.upload.read" | "files.pending") {
             stores.changed()

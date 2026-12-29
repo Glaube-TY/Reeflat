@@ -109,11 +109,11 @@ export function ledgerForms(ctx:Ledger,reconcile:(account:Account,done:()=>void)
    </View>}
    <View style={{gap:8}}>
     <Field label={t(d().kind==="transfer"?"fromAccount":"account")}>
-     <Select ctx={ctx} label={t("account")} value={state().account?.accountId??""} options={state().account?accountOptions(accounts()):[["",t("chooseAnAccount")],...accountOptions(accounts())]}
+     <Select ctx={ctx} pagedAccounts={[state().account?.accountId??"",d().targetId]} label={t("account")} value={state().account?.accountId??""} options={state().account?accountOptions(accounts()):[["",t("chooseAnAccount")],...accountOptions(accounts())]}
       disabled={locked()||d().kind==="refund"} change={accountId=>{if(accountId)update({accountId,targetId:""});}}/>
     </Field>
     {d().kind==="transfer"&&<Field label={t("toAccount")}>
-     <Select ctx={ctx} label={t("toAccount")} value={d().targetId} disabled={locked()} options={[["",t("chooseASameCurrencyAccount")],...accountOptions(state().targets)]} change={targetId=>update({targetId})}/>
+     <Select ctx={ctx} pagedAccounts={[state().account?.accountId??"",d().targetId]} label={t("toAccount")} value={d().targetId} disabled={locked()} options={[["",t("chooseASameCurrencyAccount")],...accountOptions(state().targets)]} change={targetId=>update({targetId})}/>
     </Field>}
     {!accounts().length&&<Text style={secondary()}>{t("addAnAccountInAccountsYourAmountIs")}</Text>}
     {categorized()&&(split()?<View style={{gap:4}}>

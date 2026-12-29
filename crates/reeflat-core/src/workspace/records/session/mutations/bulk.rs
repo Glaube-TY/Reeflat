@@ -11,16 +11,43 @@ struct Batch {
     count: u64,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+pub(in crate::workspace::records::session) struct ImportProgress {
+    pub(in crate::workspace::records::session) rows: u64,
+    pub(in crate::workspace::records::session) batches: u64,
+    terminal: Option<String>,
+}
+impl ImportProgress {
+    pub(in crate::workspace::records::session) fn request(&self, scope: &str, key: &str) -> String {
+        derived(&format!("{scope}/{key}/batch/{}", self.rows))
+    }
+    pub(in crate::workspace::records::session) fn advance(
+        &mut self,
+        count: u64,
+        finished: bool,
+    ) -> Result<()> {
+        require(self.terminal.is_none(), CONFLICT)?;
+        self.rows = self.rows.checked_add(count).ok_or(LIMIT)?;
+        self.batches = self.batches.checked_add(1).ok_or(LIMIT)?;
+        if finished {
+            self.terminal = Some("completed".into());
+        }
+        Ok(())
+    }
+    pub(in crate::workspace::records::session) fn terminal(&self) -> bool {
+        self.terminal.is_some()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Job {
     collection: String,
     source: String,
     expected: String,
-    rows: u64,
-    batches: u64,
+    #[serde(flatten)]
+    progress: ImportProgress,
     pending: Option<Batch>,
     release: Option<String>,
-    terminal: Option<String>,
     error: Option<String>,
 }
 
@@ -33,6 +60,7 @@ fn chunk_hash(chunk: &str, next: &str) -> Result<String> {
 impl Job {
     fn status(&self, key: &str) -> Value {
         let state = self
+            .progress
             .terminal
             .as_deref()
             .unwrap_or(if self.pending.is_some() {
@@ -40,10 +68,10 @@ impl Job {
             } else {
                 "ready"
             });
-        json!({"jobId":key,"typeKey":self.collection,"sourceHash":self.source,"expectedHash":self.expected,"offset":self.rows,"batches":self.batches,"state":state,"error":self.error})
+        json!({"jobId":key,"typeKey":self.collection,"sourceHash":self.source,"expectedHash":self.expected,"offset":self.progress.rows,"batches":self.progress.batches,"state":state,"error":self.error})
     }
     fn persist(&self, s: &Stores, scope: &str, key: &str) -> Result<()> {
-        if self.terminal.is_some() {
+        if self.progress.terminal() {
             let archive = s.db[0].unchecked_transaction()?;
             archive.execute(
                 "INSERT INTO app_settings VALUES(?1||':receipt',?2,?3,?4)",
@@ -90,17 +118,13 @@ impl Job {
                         .is_some_and(|r| r.len() as u64 == batch.count && r.iter().all(|v| v == 1)),
                     BAD,
                 )?;
-                self.rows += batch.count;
-                self.batches += 1;
+                self.progress.advance(batch.count, batch.next.is_empty())?;
                 self.expected.clone_from(&batch.next);
                 self.error = None;
-                if self.expected.is_empty() {
-                    self.terminal = Some("completed".into())
-                }
             }
             "rejected" => {
                 self.error = Some(string(&proof, "error").to_owned());
-                self.terminal = Some("failed".into());
+                self.progress.terminal = Some("failed".into());
             }
             _ => return Err(BAD),
         }
@@ -178,11 +202,9 @@ impl Session<'_> {
                 collection: collection.into(),
                 source: source.into(),
                 expected: source.into(),
-                rows: 0,
-                batches: 0,
+                progress: Default::default(),
                 pending: None,
                 release: None,
-                terminal: None,
                 error: None,
             };
             job.persist(s, &scope, key)?;
@@ -201,7 +223,7 @@ impl Session<'_> {
                 CONFLICT,
             )?,
             "data.import.clear" => {
-                require(job.terminal.is_some(), CONFLICT)?;
+                require(job.progress.terminal(), CONFLICT)?;
                 db.execute(
                     "DELETE FROM app_settings WHERE scope=?1||':receipt' AND setting_key=?2",
                     params![scope, key],
@@ -209,19 +231,22 @@ impl Session<'_> {
                 return Ok(Value::Null);
             }
             "data.import.cancel" => {
-                if job.terminal.is_none() {
+                if job.progress.terminal.is_none() {
                     if !job.settle(s, self, &scope, key)? {
                         job.discard_uncommitted(s, self)?
                     }
-                    if job.terminal.is_none() {
+                    if job.progress.terminal.is_none() {
                         job.pending = None;
-                        job.terminal = Some("cancelled".into());
+                        job.progress.terminal = Some("cancelled".into());
                         job.persist(s, &scope, key)?;
                     }
                 }
             }
             "data.import.advance" => {
-                require(job.terminal.is_none() && v["offset"] == job.rows, CONFLICT)?;
+                require(
+                    job.progress.terminal.is_none() && v["offset"] == job.progress.rows,
+                    CONFLICT,
+                )?;
                 require(chunk_hash(chunk, next)? == job.expected, CHANGED)?;
                 if job.settle(s, self, &scope, key)? {
                     return Ok(job.status(key));
@@ -231,10 +256,13 @@ impl Session<'_> {
                 require(frame.as_object().is_some_and(|o| o.len() == 1), ARG)?;
                 let rows = frame["rows"].as_array().ok_or(ARG)?;
                 require((1..=32).contains(&rows.len()), ARG)?;
-                let request = derived(&format!("{scope}/{key}/batch/{}", job.rows));
+                let request = job.progress.request(&scope, key);
                 let mut commands = Vec::with_capacity(rows.len());
                 for (i, values) in rows.iter().enumerate() {
-                    let entity = derived(&format!("{scope}/{key}/row/{}", job.rows + i as u64));
+                    let entity = derived(&format!(
+                        "{scope}/{key}/row/{}",
+                        job.progress.rows + i as u64
+                    ));
                     let mut command = json!({"operation":"create","entityId":entity,"typeKey":job.collection,"expectedRevision":0,"values":values});
                     self.validate_mutation(&mut command, true, false)?;
                     commands.push(command)

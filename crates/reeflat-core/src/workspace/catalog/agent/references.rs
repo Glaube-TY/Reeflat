@@ -91,7 +91,12 @@ pub(super) fn search(h: &Arc<Host>, ctx: &Context, request: Search) -> Result<Va
             if archived {
                 cursor.drain(.."archive:".len());
             }
-            ("list", json!({"archived":archived}), "capsuleId", "")
+            (
+                "list",
+                json!({"archived":archived,"query":query}),
+                "capsuleId",
+                "",
+            )
         }
     };
     if !cursor.is_empty() {
@@ -138,10 +143,7 @@ pub(super) fn search(h: &Arc<Host>, ctx: &Context, request: Search) -> Result<Va
                 label[..label.floor_char_boundary(180)].to_owned()
             }
         };
-        if is_id(entity)
-            && !label.is_empty()
-            && (key != "capsules" || label.to_lowercase().contains(&query.to_lowercase()))
-        {
+        if is_id(entity) && !label.is_empty() {
             items.push(json!({"pluginKey":key,"entityId":entity,"title":label}));
         }
     }

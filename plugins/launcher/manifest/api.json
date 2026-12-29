@@ -246,6 +246,9 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "sort": {"type":"string"},
+          "descending": {"type":"boolean"},
+          "cancel": {"type":"boolean"},
           "cursor": {
             "type": "string"
           },

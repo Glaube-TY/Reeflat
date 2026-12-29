@@ -64,6 +64,7 @@
           "day": {
             "type": "integer"
           },
+          "mood": {"type":"string"},
           "anniversary": {
             "type": "integer"
           },
@@ -126,6 +127,7 @@
               "additionalProperties": false
             }
           },
+          "loading": {"type":"boolean"},
           "nextCursor": {}
         },
         "required": [
@@ -145,6 +147,7 @@
           "from": {
             "type": "integer"
           },
+          "mood": {"type":"string"},
           "until": {
             "type": "integer"
           },
@@ -167,6 +170,9 @@
               "type": "integer"
             }
           },
+          "loading": {"type":"boolean"},
+          "groups": {},
+          "samples": {},
           "nextCursor": {}
         },
         "required": [

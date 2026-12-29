@@ -13,6 +13,7 @@ export interface Selection {
   archivedAt: string | null;
 }
 export interface Capsule extends Selection {
+  conflicted?: boolean;
   createdAt: string;
   source?: string;
   sourceUrl: string | null;
@@ -140,7 +141,16 @@ export function capsuleClient(invoke: Invoke, allocateId=allocate) {
       return call<CaptureOutcome>('capture',{...input,...await prepare(input.capsuleId,input.body,'assets',input.assetIds)});
     },
     captureOutcome: ({requestId, capsuleId}: CaptureInput) => call<CaptureOutcome>('capture-outcome', {requestId, capsuleId}),
-    list: (archived: boolean, cursor?: string) => call<Page<Capsule>>('list', {archived, ...(cursor ? {cursor} : {})}),
+    async list(archived:boolean,cursor?:string,query='',signal?:AbortSignal) {
+      for (;;) {
+        signal?.throwIfAborted();
+        const page=await call<Page<Capsule>&{loading?:boolean}>('list',{archived,query,...(cursor?{cursor}:{})});
+        signal?.throwIfAborted();
+        if (!page.loading) return page;
+        if (!page.nextCursor || page.nextCursor===cursor) throw Error('index_stalled');
+        cursor=page.nextCursor;
+      }
+    },
     recent: () => call<RecentCapture[]>('recent', {}),
     read,
     async materials(items:Selection[]) {

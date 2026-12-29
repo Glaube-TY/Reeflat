@@ -1,4 +1,4 @@
-import {accountKinds,boundedMoney,boundedText,categoriesFor,currencyOf,idKey,monthRange,postings,validDay,
+import {accountKinds,boundedMoney,boundedText,currencyOf,idKey,monthRange,validDay,
  type Account,type Budget,type Entry,type Part,type Schedule} from './model';
 
 export type AccountValues = Omit<Account,'accountId'|'revision'|'versionId'|'postedMinor'>;
@@ -71,56 +71,4 @@ export function scheduleValues(value:Record<string,unknown>,accounts:ReadonlyMap
  const {day,kind,amountMinor,accountId,targetId,category,currency}=entryValues({...value,memo:null},accounts);
  check(kind==='expense'||kind==='income'||kind==='transfer');
  return {name:name.trim(),frequency,active,day,kind,amountMinor,accountId,targetId,category,currency};
-}
-
-export function balanceThrough(accountId:string,account:AccountValues,entries:Iterable<EntryValues>,day:string) {
- let result=BigInt(account.openingMinor);
- for(const entry of entries) if(entry.day<=day) {
-  for(const [id,change] of postings(entry)) if(id===accountId)result+=BigInt(change);
- }
- return result;
-}
-
-export function assess(accounts:ReadonlyMap<string,AccountValues>,entries:ReadonlyMap<string,EntryValues>,schedules:ReadonlyMap<string,ScheduleValues>,budgets:ReadonlyMap<string,BudgetValues>) {
- const posted=new Map<string,bigint>(),statements=new Map<string,bigint>();
- const refunds=new Map<string,Map<string,number>>(),occurrences=new Map<string,Set<string>>(),scopes=new Set<string>();
- for(const entry of entries.values()){
-  for(const [id,amount] of postings(entry)){
-   const day=accounts.get(id)?.statement?.day;
-   posted.set(id,(posted.get(id)??0n)+BigInt(amount));
-   if(day&&entry.day<=day)statements.set(id,(statements.get(id)??0n)+BigInt(amount));
-  }
-  if(entry.refundOf){
-   const expense=entries.get(entry.refundOf);
-   check(expense?.kind==='expense'&&expense.accountId===entry.accountId&&expense.currency===entry.currency&&expense.day<=entry.day);
-   const limits=new Map(categoriesFor(expense).map(part=>[part.category,part.amountMinor]));
-   const used=refunds.get(entry.refundOf)??new Map<string,number>();
-   for(const {category,amountMinor} of categoriesFor(entry)){
-    const total=(used.get(category)??0)+amountMinor;
-    check(total<=(limits.get(category)??0));
-    used.set(category,total);
-   }
-   refunds.set(entry.refundOf,used);
-  }
-  if(entry.occurrence){
-   const {scheduleId,day}=entry.occurrence,recorded=occurrences.get(scheduleId)??new Set<string>();
-   check(schedules.has(scheduleId)&&!recorded.has(day));
-   recorded.add(day);
-   occurrences.set(scheduleId,recorded);
-  }
- }
- for(const [id,account] of accounts){
-  const change=Number(posted.get(id)??0n),current=account.openingMinor+change;
-  check(boundedMoney(change)&&boundedMoney(current)&&(!account.archived||current===0));
-  if(account.statement)check(BigInt(account.openingMinor)+(statements.get(id)??0n)===BigInt(account.statement.amountMinor));
- }
- for(const schedule of schedules.values()){
-  check(!schedule.active||!accounts.get(schedule.accountId)?.archived&&(!schedule.targetId||!accounts.get(schedule.targetId)?.archived));
- }
- for(const budget of budgets.values()){
-  const scope=JSON.stringify([budget.month,budget.currency,budget.category]);
-  check(!scopes.has(scope));
-  scopes.add(scope);
- }
- return {posted,refunds,occurrences};
 }

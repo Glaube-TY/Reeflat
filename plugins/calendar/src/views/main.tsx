@@ -1,5 +1,5 @@
 import {View,Text,Scroll,signal,computed,cleanup,effect,untracked,windowSize,keyboardFrame,type ViewRef} from "nsh";
-import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
+import {coldIndicator} from "../../../../apps/ui/shared-controls";
 import type {JSX} from "nsh/jsx-runtime";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -10,11 +10,12 @@ import {DateInput,anchored} from "../../../../apps/ui/DateControls";
 import {dayNumber,dayLabel} from "../../../../apps/ui/date-grid";
 import {translate,localizedLabels} from "../../i18n/messages.mts";
 import {dayKey,timeAt,addDays} from "../dates.js";
-import {modes,dateValue,heading,period,entryText,byDay,generation,read,sources,type Source,type Mode,type Entry,type Period} from "../calendar";
+import {modes,dateValue,heading,period,entryText,summarize,inspectSource,generation,sources,type Source,type Mode,type Entry,type Group} from "../calendar";
+import {Agenda} from "../Agenda";
 import {MonthView,Timeline} from "../Grid";
 
 const own={key:"calendar",name:localizedLabels("calendar.events")};
-type Group={source:Source;items:Entry[];failed?:boolean};
+const empty=(source:Source):Group=>({source,items:[],counts:{},more:[]});
 const muted=()=>theme()["text-muted"];
 const title=(text:string)=><Text style={{fontSize:16.38,fontWeight:600,color:theme().text}}>{text}</Text>;
 export function CalendarView(p:ViewProps){
@@ -23,66 +24,69 @@ export function CalendarView(p:ViewProps){
  const width=signal(0),height=signal(0),compact=()=>width()<=600,wide=()=>width()>=760;
  const mode=signal<Mode>(touch?"day":"week"),date=signal(new Date()),span=computed(()=>period(mode(),date()));
  const hidden=signal(new Set<string>()),available=signal<Source[]>([own]),entries=signal<Group[]>([]),retry=signal(0);
- const detail=signal<Date|null>(null),rows=signal<Group[]>([]),loading=signal(false),pending=signal(false);
- const gridRequest=generation(),dayRequest=generation();
+ const detail=signal<Date|null>(null),pending=signal(false),directoryFailed=signal(false);
+ const gridRequest=generation();
  const active=()=>p.available&&p.visible!==false&&p.active!==false;
  const locked=()=>p.readOnly||!p.available||pending()||!!p.surface().dialogRequestId;
  let mounted=true,more:ViewRef,filter:ViewRef,jump:ViewRef,picker:ViewRef;
  const fail=(message:string,key:string)=>feedback.show(message,{tone:"error",duration:4200,key:"calendar-"+key});
  const reload=()=>retry.set(retry()+1);
  const shown=computed(()=>available().filter(row=>!hidden().has(row.key)));
- const days=computed(()=>byDay(entries().flatMap(group=>hidden().has(group.source.key)?[]:group.items.map(item=>({...item,source:group.source.key,sourceName:group.source.name[p.locale]}))),span()));
- async function load(source:Source,range:Period,current:()=>boolean,summary=false):Promise<Group>{
-  try{return {source,items:await read(call,source.key,range,p.locale,current,summary)};}
-  catch(error){
-   if(current()&&!["provider_unavailable","forbidden"].includes((error as {code?:string}).code??""))fail(t("unableToRead")+source.name[p.locale],source.key);
-   else if(current()&&source.key!==own.key)available.set(available().filter(row=>row.key!==source.key));
-   return {source,items:[],failed:true};
-  }
- }
- const refreshGrid=revalidation(),details=revalidation(),cold=coldIndicator(()=>loading()&&!rows().length);
- let periodKey="",detailKey="";
+ const summary=computed(()=>summarize(entries().filter(group=>!hidden().has(group.source.key)),span(),p.locale));
+ const cold=coldIndicator(()=>active()&&entries().some(group=>group.loading));
+ const failed=computed(()=>entries().filter(group=>group.failed&&!hidden().has(group.source.key)));
+ let periodKey="";
+ let retrySource=(source:Source)=>reload();
  if(p.session.watchSources)cleanup(p.session.watchSources((domains,reconcile)=>{
   if(active()&&(reconcile||shown().some(source=>source.key!==own.key&&domains.has(source.key))))reload();
  }));
  effect(()=>{
-  const current=gridRequest(),range=span(),summary=mode()==="year";
-  const key=JSON.stringify([range,summary,p.locale,[...hidden()]]);
+  const current=gridRequest(),range=span(),view=mode(),locale=p.locale,mutedSources=hidden();
+  const key=JSON.stringify([range,view,locale,[...mutedSources]]);
   const mirror=p.session.projection<Group[]>("calendar-grid",key);
-  retry();p.contentRevision;hidden();
+  retry();p.contentRevision;
   if(!p.available||periodKey!==key){
    periodKey=key;entries.set(p.available?mirror.peek()??[]:[]);
    if(!p.available)available.set([]);
   }
   if(!active())return;
-  untracked(()=>void refreshGrid(key,async()=>{
-   if(!current())return;
-   const local=load(own,range,current);
-   let list:Source[]=[];
-   try{list=await sources(call,current);}
-   catch{if(current())fail(t("unableToRead")+t("calendarSources2"),"sources");}
-   if(!current())return;
-   const groups=await Promise.all([local,...list.filter(source=>!hidden().has(source.key)).map(source=>load(source,range,current,summary))]);
-   if(!current())return;
-   const denied=new Set(groups.filter(group=>group.failed&&!available().some(item=>item.key===group.source.key)).map(group=>group.source.key));
-   available.set([own,...list.filter(source=>!denied.has(source.key))]);
-   entries.set(groups.filter(group=>!denied.has(group.source.key)).map(group=>group.failed?entries().find(previous=>previous.source.key===group.source.key)??group:group));
-   if(!groups.some(group=>group.failed))mirror.save(groups);
-  }));
+  untracked(()=>{
+   const previous=available();
+   const present=new Set([own.key]);
+   const replace=(group:Group)=>{
+    if(!current())return;
+    const updated=[...entries().filter(row=>row.source.key!==group.source.key),group];
+    entries.set(updated);
+    if(!updated.some(row=>row.failed||row.loading))mirror.save(updated);
+   };
+   const load=(source:Source)=>{
+    if(!current()||mutedSources.has(source.key))return;
+    const saved=entries().find(row=>row.source.key===source.key);
+    replace({...saved??empty(source),failed:false,loading:true});
+    void inspectSource(call,source,range,view,locale,current,replace);
+   };
+   retrySource=source=>{
+    if(present.has(source.key)){load(source);return;}
+    entries.set(entries().filter(row=>row.source.key!==source.key));
+    reload();
+   };
+   directoryFailed.set(false);
+   load(own);
+   void sources(call,current,source=>{
+    present.add(source.key);
+    load(source);
+   }).then(list=>{
+    if(!current())return;
+    for(const source of previous)if(!present.has(source.key))replace({...empty(source),failed:true});
+    available.set([own,...list]);
+   }).catch(()=>{
+    if(!current())return;
+    directoryFailed.set(true);
+    entries.set(entries().filter(group=>present.has(group.source.key)));
+   });
+  });
  });
- effect(()=>{
-  const current=dayRequest(),day=detail(),list=shown();
-  const key=JSON.stringify([day,p.locale,list.map(source=>source.key)]);
-  const mirror=p.session.projection<Group[]>("calendar-detail",key);
-  if(!p.available||key!==detailKey){rows.set(p.available?mirror.peek()??[]:[]);detailKey=key;}
-  if(!day||!active()||!list.length)return;
-  loading.set(true);
-  untracked(()=>void details(key,async()=>{
-   const result=await Promise.all(list.map(source=>load(source,period("day",day),current)));
-   if(current()){rows.set(result);if(!result.some(group=>group.failed))mirror.save(result);loading.set(false);}
-  }));
- });
- cleanup(()=>{mounted=false;gridRequest();dayRequest();if(layers.top()?.key.startsWith("calendar-"))void layers.dismiss("programmatic");});
+ cleanup(()=>{mounted=false;gridRequest();if(layers.top()?.key.startsWith("calendar-"))void layers.dismiss("programmatic");});
  async function open(key:string,input:object){
   if(locked())throw Error("view_unavailable");
   pending.set(true);
@@ -113,7 +117,8 @@ export function CalendarView(p:ViewProps){
    node?.focus();
   },content:()=><View role="dialog" style={{width:Math.min(bottom?480:size,windowSize().width-(bottom?0:48)),maxHeight:Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-48),backgroundColor:theme()["dialog-bg"],borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,borderWidth:1,borderColor:theme().border}}>
    {bottom&&<View style={{width:36,height:4,marginTop:8,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
-   <Scroll style={{flexShrink:1}}><View style={{padding:12,gap:8}}>{content(close)}</View></Scroll>
+   {center?<View style={{padding:12,gap:8,height:Math.min(480,Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-80))}}>{content(close)}</View>:
+    <Scroll style={{flexShrink:1}}><View style={{padding:12,gap:8}}>{content(close)}</View></Scroll>}
   </View>});
  }
  function itemRow(item:Entry,local:boolean){
@@ -134,12 +139,8 @@ export function CalendarView(p:ViewProps){
   detail.set(day);
   pop("day",node,520,()=><>
    {title(dayLabel(dayNumber(day),p.locale))}
-   {rows().filter(row=>row.failed||row.items.length).map(({source,items,failed},i)=><View style={{gap:4,borderTopWidth:i?1:0,borderColor:theme()["border-soft"],paddingTop:i?8:0}}>
-    <Text style={{fontSize:12.13,color:theme()["text-secondary"],fontWeight:600}}>{source.name[p.locale]+(items.length?" · "+items.length:"")}</Text>
-    {items.sort((a,b)=>+dateValue(a.start)-+dateValue(b.start)||a.title.localeCompare(b.title)).map(item=>itemRow(item,source.key===own.key))}
-    {failed&&<Button variant="text" label={t("retry")} height={touch?44:32} press={reload}/>}
-   </View>)}
-   {(cold()||!loading()&&!rows().some(row=>row.failed||row.items.length))&&<Text role="status" style={{color:muted(),fontSize:12.13}}>{t(loading()?"loading":"noItems")}</Text>}
+   <Agenda sources={shown()} locale={p.locale} touch={touch} day={day} call={call} active={active()&&!!detail()}
+    render={row=>itemRow(row,row.source===own.key)}/>
   </>,true);
  }
  function filters(){
@@ -173,7 +174,7 @@ export function CalendarView(p:ViewProps){
  }
  const hit=()=>touch?48:compact()?44:32;
  const measured=computed(()=>height()>0);
- const grid={get width(){return width();},get height(){return height();},touch,get locale(){return p.locale;},get span(){return span();},get days(){return days();},show};
+ const grid={get width(){return width();},get height(){return height();},touch,get locale(){return p.locale;},get span(){return span();},get days(){return summary().days;},get counts(){return summary().counts;},get more(){return summary().more;},show};
  return <View class="flex-1" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>{if(event.bounds.size.width>0)width.set(event.bounds.size.width);}}>
   <View class="flex-row items-center" style={{paddingHorizontal:compact()?8:16,paddingVertical:compact()?4:8,gap:compact()?4:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,fontSize:compact()?16.38:20.53,color:theme().text}}>{heading(mode(),span(),p.locale,touch)}</Text>
@@ -196,6 +197,13 @@ export function CalendarView(p:ViewProps){
    </View>}
    {wide()?<Button variant="primary" label={t("newEvent")} icon="reeflat-add" disabled={locked()} height={touch?48:36} press={()=>void create().catch(()=>{})}/>:<View role="button" focusable focusVisibleStyle={ring()} disabled={locked()} accessibilityLabel={t("newEvent")} onPress={()=>void create().catch(()=>{})} style={{width:hit(),height:hit(),borderRadius:8,backgroundColor:locked()?theme()["button-disabled-bg"]:theme()["button-primary-bg"]}} class="items-center justify-center"><Icon name="reeflat-add" color={theme()["button-primary-text"]}/></View>}
   </View>
+  {(directoryFailed()||failed().length>0||cold())&&<Scroll horizontal style={{flexGrow:0,height:hit()+4}}>
+   <View class="flex-row items-center" style={{gap:10,paddingHorizontal:12}}>
+    {directoryFailed()&&<Button variant="text" label={t("calendarSources")+" · "+t("retry")} height={hit()} press={reload}/>}
+    {failed().map(({source})=><Button variant="text" label={t("unableToRead")+source.name[p.locale]+" · "+t("retry")} height={hit()} press={()=>retrySource(source)}/>)}
+    {cold()&&entries().filter(group=>group.loading).map(({source})=><Text role="status" style={{fontSize:12.13,color:muted()}}>{source.name[p.locale]+" · "+t("loading")}</Text>)}
+   </View>
+  </Scroll>}
   <View class="flex-1" style={{overflow:"hidden"}} onLayout={event=>{if(event.bounds.size.height>0)height.set(event.bounds.size.height);}}>
    {measured()&&(mode()==="month"||mode()==="year"?<MonthView {...grid} year={mode()==="year"}/>:<Timeline {...grid} week={mode()==="week"}/>)}
   </View>

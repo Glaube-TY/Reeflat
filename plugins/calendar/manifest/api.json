@@ -12,6 +12,15 @@
           "until": {
             "type": "string"
           },
+          "boundaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preview": {
+            "type": "boolean"
+          },
           "cursor": {
             "type": "string"
           }
@@ -295,7 +304,13 @@
               "additionalProperties": false
             }
           },
-          "nextCursor": {}
+          "nextCursor": {},
+          "counts": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
         },
         "required": [
           "items",

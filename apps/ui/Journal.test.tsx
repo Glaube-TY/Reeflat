@@ -11,7 +11,7 @@ test("attachment lengths cross the host boundary without numeric coercion",()=>{
  expect(validAttachmentLength("9223372036854775807")).toBe(true);
  for(const invalid of [1,"","0","01","1.0","-1","+1"," 1","9223372036854775808"])expect(validAttachmentLength(invalid)).toBe(false);
 });
-import {emptyDay,monthEntries} from "../../plugins/journal/src/month-entries";
+import {emptyDay,monthEntries,type MonthPage} from "../../plugins/journal/src/month-entries";
 import {fitsBody} from "../../plugins/capsules/src/limits";
 import {journalClient,type Entry} from "../../plugins/journal/src/client";
 import {captureSource} from "../../plugins/capsules/src/Capture";
@@ -50,35 +50,69 @@ test("心情颜色跟随主题语义，短色码与半透明覆盖不依赖表�
  expect(contrast(moodColor("low",custom),controlColors(custom).surface)>=4.5).toBe(true);
 });
 test("空日以未筛选的完整月为准，未完成、失败、只读和草稿态禁写",()=>{
- const page={revision:"a",items:[entry],failed:false,cursor:null};
+ const page:MonthPage={revision:"a",items:[],groups:[[entry.day,[["calm",20]]]],failed:false};
  const empty=(day:number,writable=true,pending=false)=>emptyDay(day,20261201,page,writable,pending);
  expect(empty(20261220)).toBe(true);
  expect(empty(entry.day)).toBe(false);
  expect(empty(20261130)).toBe(false);
  expect(empty(20261220,false)).toBe(false);
  expect(empty(20261220,true,true)).toBe(false);
- for(const state of [undefined,{...page,failed:true},{...page,cursor:"b"}])expect(emptyDay(20261220,20261201,state,true,false)).toBe(false);
+ for(const state of [undefined,{...page,failed:true}])expect(emptyDay(20261220,20261201,state,true,false)).toBe(false);
 });
-test("月份分页跨页加载，过时响应作废，失败月可重新加载",async()=>{
+test("月历只读一次分组摘要，过时响应作废，失败月可重新加载",async()=>{
  const month=20261201;
- let failed=false;
- const cache=monthEntries({entries:async(_,cursor)=>{
+ let failed=false,calls=0;
+ const cache=monthEntries({monthDays:async(from,until)=>{
+  calls++;
+  expect([from,until]).toEqual([month,20270101]);
   if(failed)throw Error("busy");
-  return {items:[cursor?{...entry,entryId:"b"}:entry],nextCursor:cursor?null:"next"};
+  return {items:[{...entry,versionId:"committed"}],groups:[[entry.day,[["calm",10000]]]]};
  }});
- const pending=cache.read([month],"old");
+ const pending=cache.read(month,"old",null);
  cache.cancel();
  await pending;
- expect(cache.pages().size).toBe(0);
- await cache.read([month],"one");
- expect(cache.pages().get(month)?.items.length).toBe(2);
+ expect(cache.page()).toBe(undefined);
+ await cache.read(month,"one",null);
+ expect(cache.page()?.items.length).toBe(1);
+ expect(cache.page()?.groups[0][1][0][1]).toBe(10000);
  failed=true;
- await cache.read([month],"two");
- expect(cache.pages().get(month)?.failed).toBe(true);
+ await cache.read(month,"two",null);
+ expect(cache.page()?.failed).toBe(true);
  failed=false;
- await cache.read([month],"three");
- cache.update("a");
- expect(cache.pages().get(month)?.items[0]?.entryId).toBe("b");
+ await cache.read(month,"three",null);
+ expect(cache.page()?.failed).toBe(false);
+ expect(calls).toBe(4);
+});
+
+test("摘要准备完成才允许空日判断，首屏结果不追尾",async()=>{
+ const calls:string[]=[];
+ const client=journalClient(async(op,request)=>{
+  const query=request as {cursor?:string};
+  calls.push(op);
+  if(op==="month-days")return query.cursor?{groups:[[entry.day,[["calm",10000]]]],samples:[],nextCursor:null}:{loading:true,nextCursor:"build"};
+  if(op==="entries")return {items:[entry],nextCursor:"visible"};
+  throw Error(op);
+ });
+ const cache=monthEntries(client);
+ const pending=cache.read(20261201,"live","tired");
+ expect(emptyDay(entry.day,20261201,cache.page(),true,false)).toBe(false);
+ await pending;
+ expect(emptyDay(entry.day,20261201,cache.page(),true,false)).toBe(false);
+ expect(emptyDay(20261222,20261201,cache.page(),true,false)).toBe(true);
+ expect((await client.entries({day:entry.day})).nextCursor).toBe("visible");
+ expect(calls).toEqual(["month-days","month-days","entries"]);
+});
+
+test("胶囊先交服务端筛选，首屏不追完后续卡片",async()=>{
+ let count=0;
+ const client=capsuleClient(async(op,input)=>{
+  expect(op).toBe("list");
+  expect((input as {query:string}).query).toBe("海");
+  return ++count===1?{items:[],loading:true,nextCursor:"build"}:{items:[{capsuleId:"result"}],nextCursor:"more"};
+ });
+ const page=await client.list(false,undefined,"海");
+ expect(page.items[0].capsuleId).toBe("result");
+ expect(count).toBe(2);
 });
 test("捕获区分纯链接与正文，附件下载规避设备名和路径",()=>{
  expect(captureSource(" https://example.org/ ","").body).toBe("");

@@ -45,12 +45,28 @@ const scope=input=>input.panel?{panel:input.panel}:{};
 const iconPath=id=>'images/'+id.slice(-2)+'/'+id+'.png';
 const desktopNavigationFolders=/^::\{(?:031e4825-7b94-4dc3-b131-e946b44c8dd5|20d04fe0-3aea-1069-a2d8-08002b30309d|f02c1a0d-be21-4350-88b0-7367fc96ef3c)\}$/i;
 const launchable=item=>item.kind==='system'?!desktopNavigationFolders.test(item.entryKey):item.kind==='file'&&/\.(exe|com|lnk|url|appref-ms|bat|cmd)$/i.test(item.entryKey);
+const navigationFolders=['031e4825-7b94-4dc3-b131-e946b44c8dd5','20d04fe0-3aea-1069-a2d8-08002b30309d','f02c1a0d-be21-4350-88b0-7367fc96ef3c'].flatMap(id=>['::{'+id+'}','::{'+id.toUpperCase()+'}']);
 async function browse(input,trash=false){
  const source=input.source??'desktop';if(!['desktop','folder','custom'].includes(source))rejectOperation('invalid_argument');
- if(source==='custom'){const env=await getEnvironment();const page=await listRecords('shortcut',{deleted:trash,limit:5,...(input.cursor?{cursor:input.cursor}:{})});return {source,bound:true,displayName:null,items:page.items.filter(item=>item.kindKey==='link'||env.capabilities.includes(item.kindKey==='local'?'system.programs.open':'system.applications.open')).map(item=>({id:item.shortcutId,title:item.title.slice(0,128),kind:item.kindKey,...(item.kindKey==='link'?{uri:item.target}:{})})),nextCursor:page.nextCursor};}
- const offset=Number(input.cursor??0);if(!Number.isSafeInteger(offset)||offset<0||offset>4096)rejectOperation('invalid_argument');
- if(source==='desktop'){const page=await listDesktopItems({offset,limit:20});return {source,bound:true,displayName:null,items:page.items.filter(launchable).map(item=>({id:item.entryKey,title:item.displayName,kind:item.kind})),nextCursor:page.nextOffset===null?null:String(page.nextOffset)};}
- const binding=await getResourceBinding('root',scope(input));if(!binding.bound)return {source,...binding,items:[],nextCursor:null};const page=await listResourceDirectory('root',{...scope(input),offset,limit:20});return {source,...binding,items:page.items.filter(launchable).map(item=>({id:item.entryKey,title:item.displayName,kind:item.kind})),nextCursor:page.nextOffset===null?null:String(page.nextOffset)};
+ const {sort,descending}=resourceDisplay(input);
+ if(source==='custom'){
+  const {capabilities}=await getEnvironment();
+  const filters=[];
+  if(!capabilities.includes('system.programs.open'))filters.push({field:'kindKey',op:'ne',value:'local'});
+  if(!capabilities.includes('system.applications.open'))filters.push({field:'kindKey',op:'ne',value:'application'});
+  const orderBy=sort==='type'?'kindKey':sort==='name'?'title':'createdAt';
+  const page=await listRecords('shortcut',{deleted:trash,limit:5,window:true,orderBy,descending,filters,...(input.cursor?{cursor:input.cursor}:{})});
+  return {source,bound:true,displayName:null,items:page.items.map(item=>({id:item.shortcutId,title:item.title.slice(0,128),kind:item.kindKey,revision:item.revision,...(item.kindKey==='link'?{uri:item.target}:{})})),nextCursor:page.nextCursor,previousCursor:page.previousCursor??null};
+ }
+ const cursor=input.cursor?.match(/^([1-9]\d*):(0|[1-9]\d*)$/);
+ if(input.cursor!==undefined&&(!cursor||!Number.isSafeInteger(+cursor[1])||!Number.isSafeInteger(+cursor[2])))rejectOperation('invalid_argument');
+ const request={sort,descending,limit:20,...(cursor?{snapshot:+cursor[1],offset:+cursor[2]}:{offset:0}),...(input.cancel?{cancel:true}:{})};
+ const binding=source==='desktop'?{bound:true,displayName:null}:await getResourceBinding('root',scope(input));
+ if(!binding.bound)return {source,...binding,items:[],nextCursor:null};
+ const page=source==='desktop'?await listDesktopItems({...request,kinds:['system','file'],exclude:navigationFolders}):await listResourceDirectory('root',{...scope(input),...request});
+ const token=offset=>offset==null?null:page.snapshot+':'+offset;
+ const position={snapshot:page.snapshot,nextCursor:token(page.nextOffset),previousCursor:token(page.previousOffset),...(page.scanned?{scanned:page.scanned,progressCursor:token(0)}:{})};
+ return {source,...binding,items:page.items.filter(launchable).map(item=>({id:item.entryKey,title:item.displayName,kind:item.kind})),...position};
 }
 const prompt = record=>({kind:'form',title:localizedLabels(record ? "launcher.editShortcut" : "launcher.addWebsite"),
   fields:[

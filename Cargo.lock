@@ -2791,6 +2791,7 @@ dependencies = [
  "reeflat-core",
  "reeflat-runner",
  "reeflat-sync",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

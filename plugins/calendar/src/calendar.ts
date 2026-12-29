@@ -10,7 +10,9 @@ export type Source={key:string;name:Record<Language,string>};
 export type Entry={id:string;title:string;start:string;end?:string;label?:string};
 export type RecordItem=Entry&{source:string;sourceName:string};
 type Invoke=ViewSession["operation"];
-type Page<T>={items:T[];nextCursor:string|null};
+type Page<T>={items:T[];nextCursor:string|null;previousCursor?:string|null;counts?:number[];totalCount?:number};
+export type Preview={items:Entry[];counts:Record<string,number>;more:string[]};
+export type Group=Preview&{source:Source;failed?:boolean;loading?:boolean};
 type Appointment={eventId:string;title:string;startAt:string;endAt:string};
 export const dateValue=(value:string)=>new Date(value.length===10?value+"T00:00:00":value);
 export function period(mode:Mode,date:Date):Period{
@@ -56,32 +58,132 @@ export function generation(){
  let revision=0;
  return ()=>{const issued=++revision;return ()=>issued===revision;};
 }
-async function pages<T>(call:(cursor:string|null)=>Promise<Page<T>>,current:()=>boolean){
- const items:T[]=[],seen=new Set<string>();
- let cursor:string|null=null;
- do{
-  if(!current())return [];
-  const page:Page<T>=await call(cursor);
-  if(!current())return [];
-  cursor=page?.nextCursor;
-  if(!Array.isArray(page?.items)||cursor!==null&&(typeof cursor!=="string"||!cursor||cursor.length>4096||seen.has(cursor)||seen.size>=256))throw Error("invalid_calendar_page");
-  items.push(...page.items);
-  if(cursor)seen.add(cursor);
- }while(cursor);
- return items;
+function checkPage<T>(page:Page<T>,cursor?:string){
+ const token=page?.nextCursor;
+ if(!Array.isArray(page?.items)||token!==null&&(typeof token!=="string"||!token||token.length>4096||token===cursor))throw Error("invalid_calendar_page");
 }
-export function sources(call:Invoke,current:()=>boolean){
- return pages<Source>(after=>call("sources",after?{after}:{}),current);
-}
-export async function read(call:Invoke,provider:string,span:Period,locale:Language,current:()=>boolean,summary=false){
- const payload={from:span.start.toISOString(),until:span.end.toISOString()};
- const continuation=(cursor:string|null)=>cursor?{cursor}:{};
- if(provider==="calendar"){
-  const events=await pages<Appointment>(cursor=>call("events",{...payload,...continuation(cursor)}),current);
-  return events.map(row=>normalize({id:row.eventId,start:row.startAt,end:row.endAt,title:row.title}));
+export async function sources(call:Invoke,current:()=>boolean,found?:(row:Source)=>void){
+ const list:Source[]=[];
+ let after:string|undefined;
+ while(current()){
+  const page=await call<Page<Source>>("sources",after?{after}:{});
+  if(!current())break;
+  checkPage(page,after);
+  for(const source of page.items){
+   if(!source?.key||typeof source.name?.en!=="string"||typeof source.name.zh!=="string"||source.key<=(list.at(-1)?.key??""))throw Error("invalid_calendar_source");
+   list.push(source);found?.(source);
+  }
+  if(!page.nextCursor)break;
+  if(page.nextCursor!==page.items.at(-1)?.key)throw Error("invalid_calendar_page");
+  after=page.nextCursor;
  }
- const records=await pages<Entry>(cursor=>call("source-items",{provider,range:{...payload,fromDay:dayKey(span.start),untilDay:dayKey(span.end),locale,...(summary?{summary}:{}),...continuation(cursor)}}),current);
- return records.map(normalize);
+ return list;
+}
+function midnights(span:Period){
+ const bounds=[span.start];
+ for(let date=span.start;date<span.end;){
+  date=addDays(date,1);
+  bounds.push(date);
+ }
+ return bounds;
+}
+export const identity=(row:RecordItem)=>row.source+"/"+row.id;
+const lexical=(a:string,b:string)=>a<b?-1:a>b?1:0;
+export const ordered=(a:RecordItem,b:RecordItem)=>+dateValue(a.start)-+dateValue(b.start)||lexical(a.title,b.title)||lexical(a.source,b.source)||lexical(a.id,b.id);
+export async function readPage(call:Invoke,provider:string,span:Period,locale:Language,current:()=>boolean,cursor?:string,summary=false,preview=false):Promise<Page<Entry>>{
+ const payload={from:span.start.toISOString(),until:span.end.toISOString(),...(cursor?{cursor}:{})};
+ const empty={items:[],nextCursor:null};
+ let page:Page<Entry>;
+ if(!current())return empty;
+ if(provider==="calendar"){
+  const request={...payload,...(summary?{boundaries:midnights(span).map(day=>day.toISOString()),preview}:{})};
+  for(;;){
+   const result=await call<Page<Appointment>&{pending?:boolean}>("events",request);
+   if(!current())return empty;
+   if(result.pending){await new Promise(resolve=>setTimeout(resolve,0));if(!current())return empty;continue;}
+   checkPage(result,cursor);
+   page={...result,items:result.items.map(row=>({id:row.eventId,start:row.startAt,end:row.endAt,title:row.title}))};
+   break;
+  }
+ }else{
+  const range={...payload,fromDay:dayKey(span.start),untilDay:dayKey(span.end),locale,...(summary?{summary}:{})};
+  let checkpoint=cursor,distance=0,spanSize=1;
+  for(;;){
+   page=await call<Page<Entry>>("source-items",{provider,range:{...range}});
+   if(!current())return empty;
+   checkPage(page,range.cursor);
+   if(page.items.length||page.counts!==undefined||!page.nextCursor)break;
+   if(page.nextCursor===checkpoint)throw Error("invalid_calendar_page");
+   range.cursor=page.nextCursor;
+   if(++distance===spanSize){checkpoint=range.cursor;spanSize*=2;distance=0;}
+   await new Promise(resolve=>setTimeout(resolve,0));
+   if(!current())return empty;
+  }
+ }
+ const unique=new Map<string,Entry>();
+ for(const raw of page.items){
+  const item=normalize(raw);
+  if(dateValue(item.start)>=span.end||(item.end?dateValue(item.end)<=span.start:dateValue(item.start)<span.start))throw Error("outside_calendar_range");
+  unique.set(item.id,item);
+ }
+ if(page.counts!==undefined&&(!Array.isArray(page.counts)||page.counts.length&&(page.counts.length!==midnights(span).length-1||!page.counts.every(n=>Number.isSafeInteger(n)&&n>=0))))throw Error("invalid_calendar_summary");
+ return {...page,items:[...unique.values()]};
+}
+export async function previewRange(call:Invoke,source:string,span:Period,mode:Mode,locale:Language,current:()=>boolean):Promise<Preview>{
+ const bounds=midnights(span),items=new Map<string,Entry>(),counts:Record<string,number>={},more:string[]=[];
+ const summary=mode==="month"||mode==="year",local=source==="calendar";
+ async function sample(first:number,last:number):Promise<void>{
+  if(!current())return;
+  const range={start:bounds[first]!,end:bounds[last]!};
+  const page=await readPage(call,source,range,locale,current,undefined,summary,mode==="month");
+  if(!current())return;
+  if(page.nextCursor&&last-first>1){
+   const middle=Math.floor((first+last)/2);
+   await sample(first,middle);
+   await sample(middle,last);
+   return;
+  }
+  if(page.counts?.length){
+   page.counts.forEach((n,i)=>{counts[dayKey(bounds[first+i]!)]=n;});
+  }else if(last===first+1&&page.nextCursor){
+   const day=dayKey(range.start);
+   if(Number.isSafeInteger(page.totalCount)&&page.totalCount!>=page.items.length)counts[day]=page.totalCount!;
+   else more.push(day);
+  }
+  for(const item of page.items)items.set(item.id,item);
+ }
+ const length=(i:number)=>+bounds[i+1]!-+bounds[i]!;
+ for(let first=0;first<bounds.length-1&&current();){
+  const budget=!summary?7:local?(mode==="month"?4:120):32;
+  let last=Math.min(first+budget,bounds.length-1);
+  if(!local&&summary){
+   for(let i=first;i<last;i++){
+    if(length(i)!==86400000){last=Math.max(first+1,i);break;}
+   }
+  }
+  await sample(first,last);
+  first=last;
+ }
+ return {items:[...items.values()],counts,more};
+}
+export async function inspectSource(call:Invoke,source:Source,span:Period,mode:Mode,locale:Language,current:()=>boolean,show:(group:Group)=>void){
+ for(let attempt=0;current();attempt++){
+  try{
+   const preview=await previewRange(call,source.key,span,mode,locale,current);
+   if(current())show({source,...preview});
+   return;
+  }catch(error){
+   if(!current())return;
+   const reason=(error as {code?:string})?.code??(error instanceof Error?error.message:"");
+   if(reason==="cancelled"||reason==="view_unavailable")return;
+   if(!attempt&&!["provider_unavailable","forbidden","permission_denied","unauthorized","revoked"].includes(reason)){
+    await new Promise(resolve=>setTimeout(resolve,80));
+    continue;
+   }
+   show({source,items:[],counts:{},more:[],failed:true});
+   return;
+  }
+ }
 }
 export function byDay(records:RecordItem[],span:Period){
  const days=new Map<string,RecordItem[]>();
@@ -92,8 +194,24 @@ export function byDay(records:RecordItem[],span:Period){
    list.push(row);days.set(key,list);
   }
  }
- for(const list of days.values())list.sort((a,b)=>+dateValue(a.start)-+dateValue(b.start)||a.title.localeCompare(b.title));
+ for(const list of days.values())list.sort(ordered);
  return days;
+}
+export function summarize(groups:Group[],span:Period,locale:Language){
+ const days=new Map<string,RecordItem[]>(),counts=new Map<string,number>(),more=new Set<string>();
+ for(const group of groups){
+  if(group.failed)continue;
+  const records=group.items.map(row=>({...row,source:group.source.key,sourceName:group.source.name[locale]}));
+  const bucket=byDay(records,span);
+  for(const key of group.more)more.add(key);
+  for(const key of new Set([...bucket.keys(),...Object.keys(group.counts)])){
+   const entries=bucket.get(key)??[];
+   const total=group.counts[key]??entries.length;
+   if(total)counts.set(key,(counts.get(key)??0)+total);
+   if(entries.length)days.set(key,[...(days.get(key)??[]),...entries].sort(ordered));
+  }
+ }
+ return {days,counts,more};
 }
 export const hour=40;
 export function initialTimelineOffset(viewport:number){

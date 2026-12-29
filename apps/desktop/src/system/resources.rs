@@ -82,23 +82,87 @@ mod tests {
         assert!(result.is_err());
     }
     #[test]
-    fn bounded_pages_count_before_filtering() {
-        let (dir, input) = fixture();
+    fn paged_snapshot_progress_cancel_order_and_invalidation() {
+        let (dir, mut input) = fixture();
+        let entries = Directory::default();
+        let list = |v: &Value| entries.execute("one", "system.resources.list", v, &|| true);
         for i in 0..22 {
             File::create(dir.path().join(format!("{i:03}{}", "字".repeat(63)))).unwrap();
         }
-        let chain = Chain::pin(&input["grant"], "").unwrap();
-        let rows = listing(&chain, &input["grant"], "").unwrap();
-        let first = page(&rows, 0, 20).unwrap();
+        let first = list(&input).unwrap();
         assert!(serde_json::to_vec(&first).unwrap().len() <= 6144);
         let count = first["items"].as_array().unwrap().len();
         assert!(count < 20 && count > 0);
         assert_eq!(first["nextOffset"], count);
-        assert_eq!(page(&rows, 0, 21), Err(INVALID));
-        for i in 22..4097 {
-            File::create(dir.path().join(i.to_string())).unwrap();
+        for i in (0..4105).rev() {
+            File::create(dir.path().join(format!("file{i}.txt"))).unwrap();
         }
-        assert!(matches!(listing(&chain, &input["grant"], ""), Err(LARGE)));
+        std::fs::create_dir(dir.path().join("file-directory")).unwrap();
+        input["sort"] = json!("name");
+        input["query"] = json!("FILE");
+        let partial = list(&input).unwrap();
+        assert_eq!(partial["items"], json!([]));
+        assert!(partial["scanned"].as_u64().unwrap() > 0);
+        input["snapshot"] = partial["snapshot"].clone();
+        input["cancel"] = json!(true);
+        list(&input).unwrap();
+        input.as_object_mut().unwrap().remove("cancel");
+        assert_eq!(list(&input), Err(CHANGED));
+        input.as_object_mut().unwrap().remove("snapshot");
+        let mut progress = 0;
+        let mut pages = 0;
+        let mut expected = 0;
+        let mut snapshot = Value::Null;
+        loop {
+            let page = list(&input).unwrap();
+            if snapshot.is_null() {
+                snapshot = page["snapshot"].clone();
+            }
+            assert_eq!(snapshot, page["snapshot"]);
+            input["snapshot"] = snapshot.clone();
+            if let Some(scanned) = page["scanned"].as_u64() {
+                assert!(scanned > progress && page["items"] == json!([]));
+                progress = scanned;
+                continue;
+            }
+            pages += 1;
+            for row in page["items"].as_array().unwrap() {
+                let title = if expected == 0 {
+                    "file-directory".to_owned()
+                } else {
+                    format!("file{}.txt", expected - 1)
+                };
+                assert_eq!(row["displayName"], title);
+                expected += 1;
+            }
+            if page["nextOffset"].is_null() {
+                input["offset"] = page["previousOffset"].clone();
+                assert_eq!(
+                    list(&input).unwrap()["nextOffset"],
+                    expected - page["items"].as_array().unwrap().len()
+                );
+                break;
+            }
+            input["offset"] = page["nextOffset"].clone();
+        }
+        assert_eq!(expected, 4106);
+        assert!((4128 - 128..4128).contains(&progress));
+        assert_eq!(
+            entries
+                .listings
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .scanned,
+            4128
+        );
+        File::create(dir.path().join("file-new.txt")).unwrap();
+        assert_eq!(list(&input), Err(CHANGED));
+        eprintln!(
+            "F1_DIRECTORY scanned=4128 accepted={expected} pages={pages} progress={progress} cancelled=true changed=true reverse=true"
+        );
     }
 }
 use std::{
@@ -131,7 +195,10 @@ pub(super) struct Directory {
 }
 struct Listing {
     parent: String,
-    rows: Vec<(Value, String)>,
+    modified: u64,
+    pending: Option<std::fs::ReadDir>,
+    scanned: u64,
+    index: snapshot::Snapshot,
 }
 fn identity(file: &File) -> Result<String> {
     let meta = file.metadata()?;
@@ -332,78 +399,92 @@ fn allowed(grant: &Value, name: &str, directory: bool) -> bool {
                     "exe" | "com" | "lnk" | "url" | "appref-ms" | "bat" | "cmd"
                 ))
 }
-fn listing(chain: &Chain, grant: &Value, parent: &str) -> Result<Listing> {
-    let mut rows = vec![];
-    for (index, item) in std::fs::read_dir(&chain.path)?.enumerate() {
-        if index >= 4096 {
-            return Err(LARGE);
-        }
-        let item = item?;
-        let Ok(name) = item.file_name().into_string() else {
-            continue;
-        };
-        if !name_valid(&name)
-            || item.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+impl Listing {
+    fn new(chain: &Chain, input: &Value) -> Result<Self> {
+        Ok(Self {
+            parent: identity(chain.last())?,
+            modified: chain.last().metadata()?.last_write_time(),
+            pending: Some(std::fs::read_dir(&chain.path)?),
+            scanned: 0,
+            index: snapshot::Snapshot::new(input)?,
+        })
+    }
+    fn verify(&self, chain: &Chain) -> Result<()> {
+        if self.parent != identity(chain.last())?
+            || self.modified != chain.last().metadata()?.last_write_time()
         {
-            continue;
+            return Err(CHANGED);
         }
-        let key = if parent.is_empty() {
-            name.clone()
-        } else {
-            format!("{parent}/{name}")
-        };
-        if key.encode_utf16().count() > 1024 {
-            continue;
-        }
-        let file = child(chain.last(), &name, false)?;
-        let meta = file.metadata()?;
-        if !allowed(grant, &name, meta.is_dir()) {
-            continue;
-        }
-        let mut row = json!({"entryKey":key,"displayName":name,"kind":"directory"});
-        if meta.is_file() {
-            if meta.len() > 9007199254740991 {
-                return Err(LARGE);
+        Ok(())
+    }
+    fn read(
+        &mut self,
+        chain: &Chain,
+        input: &Value,
+        parent: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        self.verify(chain)?;
+        let offset = input["offset"].as_u64().ok_or(INVALID)?;
+        let grant = &input["grant"];
+        if let Some(entries) = &mut self.pending {
+            if offset != 0 {
+                return Err(INVALID);
             }
-            row["kind"] = json!("file");
-            row["size"] = json!(meta.len());
-        }
-        rows.push((row, identity(&file)?));
-    }
-    rows.sort_by_cached_key(|(row, _)| {
-        (
-            row["kind"] == "file",
-            row["displayName"]
-                .as_str()
-                .unwrap()
-                .encode_utf16()
-                .collect::<Vec<_>>(),
-        )
-    });
-    Ok(Listing {
-        parent: identity(chain.last())?,
-        rows,
-    })
-}
-fn page(list: &Listing, offset: usize, limit: usize) -> Result<Value> {
-    if offset > 4096 || offset > list.rows.len() || !(1..=20).contains(&limit) {
-        return Err(INVALID);
-    }
-    let mut result = json!({"items":[],"nextOffset":null});
-    for (row, _) in list.rows.iter().skip(offset).take(limit) {
-        let mut next = result.clone();
-        next["items"].as_array_mut().unwrap().push(row.clone());
-        let end = offset + next["items"].as_array().unwrap().len();
-        next["nextOffset"] = json!((end < list.rows.len()).then_some(end));
-        if serde_json::to_vec(&next).map_err(|_| INVALID)?.len() > 6144 {
-            if next["items"].as_array().unwrap().len() == 1 {
-                return Err(LARGE);
+            let began = std::time::Instant::now();
+            for _ in 0..128 {
+                if !current() {
+                    return Err(DENIED);
+                }
+                let Some(item) = entries.next() else {
+                    self.pending = None;
+                    break;
+                };
+                self.scanned += 1;
+                let item = item?;
+                let Ok(name) = item.file_name().into_string() else {
+                    continue;
+                };
+                if !name_valid(&name)
+                    || item.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    continue;
+                }
+                let key = if parent.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                if key.encode_utf16().count() > 1024 {
+                    continue;
+                }
+                let file = child(chain.last(), &name, false)?;
+                let meta = file.metadata()?;
+                if !allowed(grant, &name, meta.is_dir()) {
+                    continue;
+                }
+                let mut row = json!({"entryKey":key,"displayName":name,"kind":"directory"});
+                if meta.is_file() {
+                    if meta.len() > 9007199254740991 {
+                        return Err(LARGE);
+                    }
+                    row["kind"] = json!("file");
+                    row["size"] = json!(meta.len());
+                }
+                self.index.insert(&key, &row, identity(&file)?.as_bytes())?;
+                if began.elapsed() > std::time::Duration::from_millis(12) {
+                    break;
+                }
             }
-            break;
+            self.verify(chain)?;
+            if self.pending.is_some() {
+                return Ok(
+                    json!({"items":[],"nextOffset":null,"snapshot":self.index.id,"scanned":self.scanned}),
+                );
+            }
         }
-        result = next;
+        self.index.page(offset)
     }
-    Ok(result)
 }
 impl Directory {
     pub(super) fn forget(&self, state: &str) {
@@ -431,19 +512,37 @@ impl Directory {
         let chain = Chain::pin(grant, parent)?;
         let key = (installation.to_owned(), state.to_owned(), parent.to_owned());
         if listing_request {
-            let offset = input["offset"].as_u64().ok_or(INVALID)? as usize;
-            let limit = input["limit"].as_u64().ok_or(INVALID)? as usize;
-            if offset == 0 {
-                self.listings.lock().unwrap().remove(&key);
-                let list = listing(&chain, grant, parent)?;
-                self.listings.lock().unwrap().insert(key.clone(), list);
+            let mut lists = self.listings.lock().unwrap();
+            if input.get("snapshot").is_none() && input["offset"] == 0 {
+                if input["cancel"] == true {
+                    return Err(INVALID);
+                }
+                let listing = Listing::new(&chain, input)?;
+                lists.insert(key.clone(), listing);
+                if lists.len() > 48 {
+                    let oldest = lists
+                        .iter()
+                        .min_by_key(|(_, list)| list.index.id)
+                        .unwrap()
+                        .0
+                        .clone();
+                    lists.remove(&oldest);
+                }
+            } else {
+                lists.get(&key).ok_or(CHANGED)?.index.check(input)?;
             }
-            let guard = self.listings.lock().unwrap();
-            let list = guard.get(&key).ok_or(CHANGED)?;
-            if list.parent != identity(chain.last())? {
-                return Err(CHANGED);
+            if input["cancel"] == true {
+                lists.remove(&key);
+                return Ok(json!({"items":[],"nextOffset":null}));
             }
-            return page(list, offset, limit);
+            let result = lists
+                .get_mut(&key)
+                .ok_or(CHANGED)?
+                .read(&chain, input, parent, current);
+            if result.is_err() {
+                lists.remove(&key);
+            }
+            return result;
         }
         let mutable = op == "system.resources.menu";
         let file = child(chain.last(), name, mutable)?;
@@ -454,11 +553,12 @@ impl Directory {
         {
             let guard = self.listings.lock().unwrap();
             let list = guard.get(&key).ok_or(CHANGED)?;
-            if list.parent != identity(chain.last())?
-                || !list
-                    .rows
-                    .iter()
-                    .any(|(item, id)| item["displayName"] == name && *id == expected)
+            list.verify(&chain)?;
+            if list.pending.is_some()
+                || list
+                    .index
+                    .proof(input["entryKey"].as_str().ok_or(INVALID)?)?
+                    != expected.as_bytes()
             {
                 return Err(CHANGED);
             }

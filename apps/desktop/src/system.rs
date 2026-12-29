@@ -18,6 +18,7 @@ use windows::{
 mod interaction;
 mod namespace;
 mod resources;
+mod snapshot;
 pub use interaction::cancel_interaction;
 pub const CAPABILITIES: &[&str] = &[
     "system.resources.read",
@@ -48,6 +49,7 @@ const UNAVAILABLE: Error = Error("capability_unavailable");
 #[derive(Default)]
 pub struct Windows {
     entries: resources::Directory,
+    shell: namespace::Shell,
 }
 pub(crate) fn launch(path: &std::ffi::OsStr) -> Result<()> {
     let target = HSTRING::from(path);
@@ -323,6 +325,6 @@ impl Windows {
                 },
             );
         }
-        namespace::execute(op, v, current)
+        self.shell.execute(installation, op, v, current)
     }
 }

@@ -2,7 +2,7 @@ import {openingQueue} from "./mobile-home";
 import {resourceImage} from "./shared-controls";
 import type {ResourceItem} from "../../sdk/plugin/resource-client";
 
-export const resourceIdentity=(scope:string,row:ResourceItem)=>JSON.stringify([scope,row.id,row.kind,row.uri,row.title]);
+export const resourceIdentity=(scope:string,row:ResourceItem&{iconEpoch?:number})=>JSON.stringify([scope,row.id,row.kind,row.uri,row.title,row.revision,row.iconEpoch]);
 
 type Picture={identity:string;source:string|Promise<string|null>;retired?:boolean};
 

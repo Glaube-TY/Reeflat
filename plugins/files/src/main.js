@@ -5,9 +5,14 @@ registerView('main');
 register('browse',async(input)=>{
  const binding=await getResourceBinding('root',scope(input)),parent=input.parent??'';
  if(!binding.bound)return {...binding,parent:null,items:[],nextCursor:null};
- const offset=Number(input.cursor??0);if(!Number.isSafeInteger(offset)||offset<0||offset>4096)rejectOperation('invalid_argument');
- const page=await listResourceDirectory('root',{...scope(input),...(parent?{parentEntryKey:parent}:{}),offset,limit:20});
- return {...binding,parent:parent||null,items:page.items.map(entry=>({id:entry.entryKey,title:entry.displayName,kind:entry.kind,...(entry.size===undefined?{}:{size:entry.size})})),nextCursor:page.nextOffset===null?null:String(page.nextOffset)};
+ const {sort,descending}=resourceDisplay(input);
+ const cursor=input.cursor?.match(/^([1-9]\d*):(0|[1-9]\d*)$/);
+ if(input.cursor!==undefined&&(!cursor||!Number.isSafeInteger(+cursor[1])||!Number.isSafeInteger(+cursor[2])))rejectOperation('invalid_argument');
+ const request={sort,descending,limit:20,...(cursor?{snapshot:+cursor[1],offset:+cursor[2]}:{offset:0}),...(input.cancel?{cancel:true}:{})};
+ const page=await listResourceDirectory('root',{...scope(input),...(parent?{parentEntryKey:parent}:{}),...request,query:input.query??''});
+ const token=offset=>offset==null?null:page.snapshot+':'+offset;
+ const position={snapshot:page.snapshot,nextCursor:token(page.nextOffset),previousCursor:token(page.previousOffset),...(page.scanned?{scanned:page.scanned,progressCursor:token(0)}:{})};
+ return {...binding,parent:parent||null,items:page.items.map(entry=>({id:entry.entryKey,title:entry.displayName,kind:entry.kind,...(entry.size===undefined?{}:{size:entry.size})})),...position};
 });
 register('icon',input=>resourceEntryIcon('root',input.id,input.pixelSize??32,scope(input)));
 register('choose',()=>selectResourceDirectory('root'));

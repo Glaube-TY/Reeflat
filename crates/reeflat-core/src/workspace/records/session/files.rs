@@ -8,6 +8,7 @@ mod drafts;
 mod import;
 mod index;
 mod open;
+mod projection;
 mod retire;
 pub(super) const EXTERNAL: Error = Error("external_change");
 const FENCES: &str = "native:file-request-fences";

@@ -278,18 +278,22 @@ register('capture-outcome', async ({requestId, capsuleId}) => {
   return completeCapture(data);
 });
 
-register('list', async ({archived, cursor}) => {
+register('list', async ({archived, cursor, query=''}) => {
+  if (query.length>320 || query.includes('\0')) rejectOperation('invalid_argument');
   const page = await fileReferenceSummaries({
-    pathPrefix: 'cards', referenceMime: archived ? archivedMime : inboxMime, fileExtension: 'json',
-    fileMime: materialMime, sortBy: archived ? 'reference' : 'created', sortOrder: 'desc', ...(cursor ? {cursor} : {}),
+    pathPrefix:'cards', referenceMime:archived ? archivedMime : inboxMime, fileExtension:'json',
+    fileMime:materialMime, sortBy:archived ? 'reference' : 'created', sortOrder:'desc', cursor,
+    filter:{fields:['preview','source','sourceTitle','sourceUrl'],query,
+      select:['capsuleId','materialId','attachmentCount','createdAt','archivedAt','noteId','reviewId','requestId']},
   });
-  const items = await Promise.all(page.items.map(async ({fileId}) => {
-    const card = await lookupFile(path('cards', fileId), {logicalOnly: true});
-    if (!card) rejectOperation('conflict');
-    const item = await readCard(card.fileId);
-    if (item.materialId !== fileId || !!item.archivedAt !== archived) rejectOperation('conflict');
-    return {...item,sourceUrl:item.sourceUrl?.slice(0,180).toWellFormed()};
-  }));
+  if (page.loading) return {items:[],loading:true,nextCursor:page.nextCursor};
+  const items = page.items.map(({fileId,reference}) => {
+    if (reference.conflicted) return {capsuleId:reference.fileId,revision:reference.revision,conflicted:true};
+    const {revision,values:card} = reference;
+    if (card.capsuleId!==reference.fileId || card.materialId !== fileId || !!card.archivedAt !== archived)
+      rejectOperation('conflict');
+    return {...card,revision,sourceUrl:card.sourceUrl?.slice(0,180).toWellFormed()};
+  });
   return {items, nextCursor: page.nextCursor};
 });
 

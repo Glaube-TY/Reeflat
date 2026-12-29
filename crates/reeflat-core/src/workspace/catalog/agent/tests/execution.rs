@@ -584,6 +584,51 @@ fn simulate_lost_reply(h: &Host, plan: &Value) -> Result<()> {
     })
 }
 #[test]
+fn document_windows_agent_read_follows_the_same_version_to_eof() -> Result<()> {
+    with_services(|h, _, _, _| {
+        let (_listener, _sid, _) = setup(h)?;
+        let entry = id()?;
+        let body = "海岸🌊".repeat(980);
+        let input = json!({"entryId":entry,"requestId":id()?,"revision":0,"versionId":null,"day":20260228,"minutes":0,"mood":"neutral","body":body});
+        unpack(h.operation(
+            &Context::default(),
+            &h.binding("journal")?,
+            "save-entry",
+            Some(&raw(&input)?),
+        )?)?;
+        let fetch = |input: &Value| -> Result<Value> {
+            let tools::Output::Reply(row) =
+                tools::dispatch(h, &Context::default(), "journal_read", input, &json!({}))?
+            else {
+                panic!("read expected")
+            };
+            Ok(row)
+        };
+        let first = fetch(&json!({"entryId":entry}))?;
+        let mut joined = string(&first, "body").to_owned();
+        let mut offset = first["nextOffset"].clone();
+        let mut parts = 1;
+        while !offset.is_null() {
+            let next = fetch(
+                &json!({"entryId":entry,"revision":first["revision"],"versionId":first["versionId"],"offset":offset}),
+            )?;
+            assert_eq!(next["versionId"], first["versionId"]);
+            joined.push_str(string(&next, "text"));
+            assert_ne!(next["nextOffset"], offset);
+            offset = next["nextOffset"].clone();
+            parts += 1;
+        }
+        assert_eq!(joined, body);
+        assert!(parts > 1);
+        eprintln!(
+            "JOURNAL_TOOL {}",
+            json!({"bytes":joined.len(),"parts":parts,"exact":true})
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn journal_attachment_receipt_and_scope() -> Result<()> {
     with_services(|h, _, _, _| {
         let (listener, sid, _) = setup(h)?;

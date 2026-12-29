@@ -1,14 +1,13 @@
 import {translate} from '../i18n/messages.mts';
-import {deleteFile,fileWriteOutcome,fileWriteState,listFiles,pendingFileWrites,readConfiguration,readTextFile,
+import {deleteFile,fileWriteOutcome,fileWriteState,listFiles,pendingFileWrites,readConfiguration,
  registerOperation,registerSettings,registerView,rejectOperation,writeTextFile} from '@reeflat/plugin';
-import {boundedMoney,boundedText,categoriesFor,idKey,monthRange,nextBill,postings,validDay} from './model';
-import {accountValues,assess,balanceThrough,budgetValues,entryValues,scheduleValues} from './rules';
-import {groups,readImportedRecords,recordKinds} from './imported-records';
+import {boundedMoney,boundedText,categoriesFor,idKey,monthRange,postings,validDay} from './model';
+import {accountValues,budgetValues,entryValues,scheduleValues} from './rules';
+import {projectionSchema} from './imported-records';
 
 const invalid=()=>rejectOperation('invalid_argument');
 const conflict=()=>rejectOperation('conflict');
 const json='application/json';
-let cache,loading;
 
 function operation(name,handler){
  registerOperation(name,async input=>{
@@ -21,137 +20,90 @@ function operation(name,handler){
  });
 }
 
-async function ledger(){
- const page=await listFiles({limit:20});
- if(page.conflictCount)conflict();
- if(page.state===cache?.state)return cache;
- if(page.state===loading?.state)return loading.task;
- const request={state:page.state,task:loadLedger(page,cache?.files)};
- loading=request;
- try{
-  const result=await request.task;
-  if(loading===request)cache=result;
-  return result;
- }finally{if(loading===request)loading=undefined;}
-}
-
-async function loadLedger(page,prior){
- const state=page.state, files=new Map();
- for(;;){
-  if(page.state!==state||page.conflictCount)conflict();
-  for(const metadata of page.items){
-   const {fileId,versionId,revision,path,mime}=metadata;
-   const imported=path==='imports/'+fileId+'.json'&&mime===json;
-   const group=imported?'imports':groups.find(name=>path===name+'/'+fileId+'.json'&&mime===json);
-   if(!group||files.has(fileId))invalid();
-   let values;
-   const previous=prior?.get(fileId);
-   if(previous?.versionId===versionId)values=previous.values;
-   else if(imported)values=await readImportedRecords(metadata);
-   else{
-    const file=await readTextFile(fileId,{revision});
-    if(file.versionId!==versionId)conflict();
-    try{values=JSON.parse(file.text);}catch{invalid();}
-    if(!values||typeof values!=='object'||Array.isArray(values))invalid();
-   }
-   files.set(fileId,{group,versionId,revision,values});
+async function readProjection(query){
+ for(let step=0;step<24;step++){
+  const page=await listFiles({projection:{schema:projectionSchema,...query}});
+  if(page.rejected){
+   if(query.progress)return {pending:false,state:"",processed:0,batch:page};
+   invalid();
   }
-  if(!page.nextCursor)break;
-  page=await listFiles({limit:20,cursor:page.nextCursor});
+  if(!page.pending||query.progress)return page;
  }
- return project(files,state);
+ rejectOperation('plugin_index_not_ready');
 }
 
-function project(files,state){
- const data=Object.fromEntries(groups.map(group=>[group,new Map()]));
- const ids=new Set(),origins=new Set(),locations=new Map();
- for(const [fileId,file] of files)if(file.group==='imports'){
-  for(const group of groups)for(const row of file.values[group]){
-   const id=row[recordKinds[group]],origin=row.origin;
-   if(ids.has(id)||files.get(id)?.group==='imports'||origin&&origins.has(group+':'+origin))invalid();
-   ids.add(id);
-   if(origin)origins.add(group+':'+origin);
-   locations.set(id,{group,importId:fileId,revision:0});
-   data[group].set(id,{row,versionId:file.versionId,revision:1,origin});
-  }
- }
- for(const [id,{group,versionId,revision,values:row}] of files)if(group!=='imports'){
-  const base=data[group].get(id),location=locations.get(id);
-  if(location?.group!==group&&ids.has(id)||row.importId!==location?.importId||row.removed&&!location)invalid();
-  ids.add(id);
-  locations.set(id,{group,importId:location?.importId,revision});
-  data[group].set(id,{row,versionId,revision:revision+(base?1:0),origin:base?.origin});
- }
- const accounts=new Map(),entries=new Map(),budgets=new Map(),schedules=new Map();
- for(const group of groups){
-  const target={accounts,entries,budgets,schedules}[group];
-  for(const [id,{row,versionId,revision,origin}] of data[group]){
-   if(row.removed)continue;
-   const values=group==='accounts'?accountValues(row):group==='entries'?entryValues(row,accounts):
-    group==='budgets'?budgetValues(row):scheduleValues(row,accounts);
-   if(row.currency!==values.currency)invalid();
-   target.set(id,{...values,[recordKinds[group]]:id,revision,versionId,...(origin?{origin}:{})});
-  }
- }
- const {posted,refunds,occurrences}=assess(accounts,entries,schedules,budgets);
- for(const [id,account] of accounts)accounts.set(id,{...account,postedMinor:Number(posted.get(id)??0n)});
- return {state,files,ids,locations,accounts,entries,budgets,schedules,refunds,occurrences,
-  sortedEntries:[...entries.values()].sort((left,right)=>right.day.localeCompare(left.day)||right.entryId.localeCompare(left.entryId))};
+operation('prepare',async()=>readProjection({progress:true}));
+
+function snapshot(){
+ const view={state:null,async read(group,query={}){
+  const page=await readProjection({group,...query});
+  if(view.state&&view.state!==page.state)conflict();
+  view.state=page.state;
+  return page;
+ }};
+ view.one=async(group,id)=>idKey(id)?(await view.read(group,{id})).items[0]:invalid();
+ return view;
 }
 
-function paginate(items,cursor,state,scope,limit){
- let offset=0;
- if(cursor){
-  let value;
-  try{value=JSON.parse(cursor);}catch{invalid();}
-  if(!value||value.state!==state||value.scope!==scope)conflict();
-  if(!Number.isSafeInteger(value.offset)||value.offset<1||value.offset>=items.length)invalid();
-  offset=value.offset;
- }
- const rows=[];
- let length=0;
- for(const item of items.slice(offset,offset+limit)){
-  length+=JSON.stringify(item).length;
-  if(rows.length&&length>4000)break;
-  rows.push(item);
- }
- const next=offset+rows.length;
- return {items:rows,totalCount:items.length,state,nextCursor:next<items.length?JSON.stringify({state,scope,offset:next}):null};
-}
-
-operation('accounts',async ({cursor})=>{
- const {accounts,state}=await ledger();
- return paginate([...accounts.values()],cursor,state,'accounts',16);
-});
-
-function entryBoundary(entries,day,inclusive){
- let low=0,high=entries.length;
- while(low<high){
-  const mid=Math.floor((low+high)/2),candidate=entries[mid].day;
-  if(candidate>day||!inclusive&&candidate===day)low=mid+1;
-  else high=mid;
- }
- return low;
-}
-
-operation('entries',async ({month,fromDay,untilDay,accountId,category,kind,cursor})=>{
+function selection({month,fromDay,untilDay,accountId,category,kind,cursor,around}){
  const span=month===undefined?null:monthRange(month);
  if(month!==undefined&&!span||accountId!==undefined&&!idKey(accountId)||
     kind!==undefined&&!['expense','income','transfer','adjustment','refund'].includes(kind)||
     category!==undefined&&!boundedText(category,64)||fromDay!==undefined&&!validDay(fromDay)||
     untilDay!==undefined&&!validDay(untilDay)||fromDay&&untilDay&&fromDay>untilDay)invalid();
- const {state,sortedEntries}=await ledger();
- const start=Math.max(span?entryBoundary(sortedEntries,span[1],false):0,untilDay?entryBoundary(sortedEntries,untilDay,true):0);
- const end=Math.min(span?entryBoundary(sortedEntries,span[0],false):sortedEntries.length,fromDay?entryBoundary(sortedEntries,fromDay,false):sortedEntries.length);
- const matching=sortedEntries.slice(start,end).filter(row=>(!accountId||row.accountId===accountId||row.targetId===accountId)&&
-  (!kind||row.kind===kind)&&(!category||categoriesFor(row).some(part=>part.category===category)));
- return paginate(matching,cursor,state,JSON.stringify([month,fromDay,untilDay,accountId,category,kind]),8);
+ return {from:span&&(!fromDay||span[0]>fromDay)?span[0]:fromDay,until:span?.[1],through:untilDay,
+  filters:{account:accountId,category,kind},cursor,around};
+}
+
+async function posted(view,id,through){
+ const page=await view.read('entries',{filters:{account:id},through,aggregate:{by:['kind','accountId'],sum:'amountMinor',equals:{accountId:id}}});
+ if(page.nextCursor)invalid();
+ let total=0n;
+ for(const {keys:[kind,source],sum} of page.items)total+=BigInt(sum)*(kind==='expense'||kind==='transfer'&&source?-1n:1n);
+ return total;
+}
+
+async function account(view,id){
+ const row=await view.one('accounts',id);
+ if(!row)invalid();
+ return row;
+}
+
+async function referenced(view,...entries){
+ const accounts=new Map();
+ for(const row of entries)if(row)for(const key of [row.accountId,row.targetId])
+  if(key&&!accounts.has(key))accounts.set(key,await account(view,key));
+ return accounts;
+}
+
+operation('accounts',async input=>{
+ const view=snapshot(),page=await view.read('accounts',{...input,limit:16});
+ for(const row of page.items){
+  accountValues(row);
+  const balance=await posted(view,row.accountId);
+  row.postedMinor=Number(balance);
+  if(!boundedMoney(row.postedMinor)||!boundedMoney(row.openingMinor+row.postedMinor)||row.archived&&row.openingMinor+row.postedMinor!==0)invalid();
+ }
+ return page;
 });
 
-function current(rows,id,{expectedRevision,expectedVersionId}){
+operation('assets',async ()=>snapshot().read('accounts',{filters:{archived:false},aggregate:{by:['currency'],
+ balance:{key:'accountId',initial:'openingMinor',group:'entries',field:'account',value:'amountMinor',direction:'kind',subtract:['expense','transfer']}}}));
+
+operation('entries',async input=>snapshot().read('entries',{...selection(input),limit:12}));
+operation('totals',async input=>{
+ const by=['currency','kind'];
+ if(input.bucket==='day')by.push('day');
+ if(input.bucket==='category')return snapshot().read('entries',{...selection(input),limit:16,
+  aggregate:{by:['currency','category'],sum:'amountMinor',split:'parts',negate:{kind:'refund'},whereIn:{kind:['expense','refund']}}});
+ if(input.bucket&&!['day','category'].includes(input.bucket))invalid();
+ return snapshot().read('entries',{...selection(input),aggregate:{by,sum:'amountMinor'}});
+});
+
+async function current(view,group,id,{expectedRevision,expectedVersionId}){
  if(!idKey(id)||!Number.isSafeInteger(expectedRevision)||expectedRevision<0||
     (expectedRevision===0?expectedVersionId!==undefined:!idKey(expectedVersionId)))invalid();
- const existing=rows.get(id);
+ const existing=await view.one(group,id);
  if(expectedRevision===0?existing:existing?.revision!==expectedRevision||existing.versionId!==expectedVersionId)conflict();
  return existing;
 }
@@ -161,114 +113,144 @@ function publicOutcome(result){
   ...(result.fileId?{entityId:result.fileId}:{})};
 }
 
-async function save(group,view,id,{requestId,expectedRevision},values){
+async function save(group,view,id,{requestId,expectedRevision},values,previous){
  if(!idKey(requestId))invalid();
  const original=await fileWriteOutcome(requestId);
  if(original.status!=='unknown'||original.fileId)rejectOperation('plugin_outcome_unknown');
- const location=view.locations.get(id);
- if(expectedRevision===0&&view.ids.has(id))conflict();
- const request={fileId:id,requestId,expectedRevision:location?.revision??0,expectedState:view.state};
- const result=values===null&&!location?.importId?await deleteFile(request):await writeTextFile({
+ const importId=previous?.importId;
+ const request={fileId:id,requestId,expectedRevision:expectedRevision-(importId?1:0),expectedState:view.state};
+ const result=values===null&&!importId?await deleteFile(request):await writeTextFile({
   ...request,fileExtension:'json',mime:json,...(request.expectedRevision===0?{path:group+'/'+id+'.json'}:{}),
-  text:JSON.stringify({...values,...(values===null?{removed:true}:{}),...(location?.importId?{importId:location.importId}:{})}),
+  text:JSON.stringify({...values,...(values===null?{removed:true}:{}),...(importId?{importId}:{})}),
  });
  if(result.status!=='committed'||result.fileId!==id||result.requestId!==requestId)rejectOperation('plugin_outcome_unknown');
  return publicOutcome(result);
 }
 
 operation('save-account',async input=>{
- const view=await ledger(),previous=current(view.accounts,input.accountId,input);
+ const view=snapshot(),id=input.accountId,previous=await current(view,'accounts',id,input);
  const values=accountValues({...input,statement:previous?.statement});
  if(previous&&(previous.currency!==values.currency||previous.openingMinor!==values.openingMinor)||!previous&&values.archived)invalid();
- const accounts=new Map(view.accounts).set(input.accountId,values);
- assess(accounts,view.entries,view.schedules,view.budgets);
- return save('accounts',view,input.accountId,input,values);
+ if(values.archived&&(BigInt(values.openingMinor)+await posted(view,id)!==0n||
+    (await view.read('schedules',{filters:{account:id,active:true}})).totalCount))invalid();
+ return save('accounts',view,id,input,values,previous);
 });
 
 operation('statement-balance',async ({accountId,day})=>{
- const view=await ledger(),account=view.accounts.get(accountId);
- if(!account||!validDay(day))invalid();
- return {balanceMinor:balanceThrough(accountId,account,view.entries.values(),day).toString(),currency:account.currency};
+ if(!validDay(day))invalid();
+ const view=snapshot(),row=await account(view,accountId);
+ return {balanceMinor:(BigInt(row.openingMinor)+await posted(view,accountId,day)).toString(),currency:row.currency};
 });
 operation('reconcile',async input=>{
- const view=await ledger(),previous=current(view.accounts,input.accountId,input);
+ const view=snapshot(),previous=await current(view,'accounts',input.accountId,input);
  if(!previous||input.undo&&(!previous.statement||input.day!==undefined||input.amountMinor!==undefined))invalid();
  const {accountId,day,amountMinor}=input;
  if(!input.undo&&(!validDay(day)||!boundedMoney(amountMinor)||previous.statement&&day<previous.statement.day))invalid();
- if(!input.undo&&balanceThrough(accountId,previous,view.entries.values(),day)!==BigInt(amountMinor))
+ if(!input.undo&&BigInt(previous.openingMinor)+await posted(view,accountId,day)!==BigInt(amountMinor))
   return {outcome:'rejected',reason:'statement_mismatch'};
  const values=accountValues({...previous,statement:input.undo?undefined:{day,amountMinor}});
- return save('accounts',view,accountId,input,values);
+ return save('accounts',view,accountId,input,values,previous);
 });
 
-function writeEntry(view,input,remove=false,occurrence){
- const {accounts,entries}=view;
- const previous=current(entries,input.entryId,input);
+async function refundBalance(view,expense,except){
+ const page=await view.read('entries',{filters:{refund:expense.entryId},aggregate:{by:['category','accountId','currency'],sum:'amountMinor',split:'parts',except}});
+ if(page.nextCursor||page.items.length&&expense.kind!=='expense')invalid();
+ const left=new Map(categoriesFor(expense).map(part=>[part.category,part.amountMinor]));
+ for(const {keys:[category,id,currency],min,sum} of page.items){
+  const value=left.get(category)-Number(sum);
+  if(!(value>=0)||min<expense.day||id!==expense.accountId||currency!==expense.currency)invalid();
+  left.set(category,value);
+ }
+ return left;
+}
+
+async function writeEntry(view,input,remove=false,occurrence){
+ const previous=await current(view,'entries',input.entryId,input);
  if(remove&&!previous)invalid();
+ const accounts=await referenced(view,previous,remove?null:input);
  const next=remove?null:entryValues({...input,targetId:input.targetId??null,category:input.category??null,
   memo:input.memo??null,occurrence:occurrence??previous?.occurrence},accounts);
  if(previous?.refundOf&&next&&next.refundOf!==previous.refundOf)invalid();
- for(const entry of [previous,next])if(entry)for(const [id] of postings(entry)){
-  const account=accounts.get(id);
-  if(account.statement&&entry.day<=account.statement.day)return {outcome:'rejected',reason:'statement_locked'};
-  if(next===entry&&account.archived)invalid();
+ const changes=new Map();
+ for(const entry of [previous,next])if(entry)for(const [id,amount] of postings(entry)){
+  const source=accounts.get(id);
+  if(source.statement&&entry.day<=source.statement.day)return {outcome:'rejected',reason:'statement_locked'};
+  if(next===entry&&source.archived)invalid();
+  changes.set(id,(changes.get(id)??0n)+BigInt(next===entry?amount:-amount));
  }
- const candidate=new Map(entries);
- if(next)candidate.set(input.entryId,next);
- else candidate.delete(input.entryId);
- assess(accounts,candidate,view.schedules,view.budgets);
- return save('entries',view,input.entryId,input,next);
+ for(const [id,delta] of changes){
+  const source=accounts.get(id),amount=Number(await posted(view,id)+delta),balance=amount+source.openingMinor;
+  if(!boundedMoney(amount)||!boundedMoney(balance)||source.archived&&balance)invalid();
+ }
+ if(previous?.kind==='expense')await refundBalance(view,{...next,entryId:input.entryId});
+ if(next?.refundOf){
+  const source=await view.one('entries',next.refundOf);
+  if(source?.kind!=='expense'||source.entryId===input.entryId||source.accountId!==next.accountId||next.day<source.day)invalid();
+  const left=await refundBalance(view,source,input.entryId);
+  for(const part of categoriesFor(next))if((left.get(part.category)??0)<part.amountMinor)invalid();
+ }
+ return save('entries',view,input.entryId,input,next,previous);
 }
-
-operation('save-entry',async input=>writeEntry(await ledger(),input));
-operation('remove-entry',async input=>writeEntry(await ledger(),input,true));
+operation('save-entry',async input=>writeEntry(snapshot(),input));
+operation('remove-entry',async input=>writeEntry(snapshot(),input,true));
 operation('refund-balance',async ({entryId,except})=>{
- const view=await ledger(),entry=view.entries.get(entryId);
- if(entry?.kind!=='expense')invalid();
- const left=new Map(view.refunds.get(entryId));
- const prior=except?view.entries.get(except):undefined;
- if(prior?.refundOf===entryId)for(const {category,amountMinor} of categoriesFor(prior))
-  left.set(category,(left.get(category)??0)-amountMinor);
- return categoriesFor(entry).map(({category,amountMinor})=>({category,amountMinor:amountMinor-(left.get(category)??0)}));
+ const view=snapshot(),entry=await view.one('entries',entryId);
+ if(entry?.kind!=='expense'||except&&!idKey(except))invalid();
+ return [...await refundBalance(view,entry,except)].map(([category,amountMinor])=>({category,amountMinor}));
 });
 
-operation('budgets',async ({month,cursor})=>{
+operation('budgets',async ({month,cursor,around})=>{
  if(month!==undefined&&!monthRange(month))invalid();
- const {state,budgets}=await ledger();
- return paginate([...budgets.values()].filter(row=>!month||row.month===month),cursor,state,month??'budgets',20);
+ const view=snapshot(),page=await view.read('budgets',{filters:{month},cursor,around,limit:16});
+ for(const row of page.items){
+  const [from,until]=monthRange(row.month);
+  const result=await view.read('entries',{from,until,filters:{category:row.category??undefined},
+   aggregate:{by:[],sum:'amountMinor',split:'parts',negate:{kind:'refund'},whereIn:{kind:['expense','refund']},
+    wherePart:{currency:row.currency,category:row.category??undefined}}});
+  row.spent=result.items[0]?.sum??'0';
+ }
+ return page;
 });
 operation('save-budget',async input=>{
- const view=await ledger(),previous=current(view.budgets,input.budgetId,input);
+ const view=snapshot(),previous=await current(view,'budgets',input.budgetId,input);
  if(input.remove&&!previous)invalid();
- const budgets=new Map(view.budgets);
  const values=input.remove?null:budgetValues({...input,category:input.category??null});
- if(values)budgets.set(input.budgetId,values);
- else budgets.delete(input.budgetId);
- assess(view.accounts,view.entries,view.schedules,budgets);
- return save('budgets',view,input.budgetId,input,values);
+ if(values){
+  const filters={month:values.month,currency:values.currency};
+  const page=await view.read('budgets',{filters,aggregate:{by:['category'],only:{category:values.category},except:input.budgetId}});
+  if(page.totalCount)invalid();
+ }
+ return save('budgets',view,input.budgetId,input,values,previous);
 });
 
-operation('schedules',async ({cursor})=>{
- const {state,schedules,occurrences}=await ledger();
- return paginate([...schedules.values()].map(row=>{
-  const registered=occurrences.get(row.scheduleId)??new Set();
-  return {...row,hasHistory:registered.size>0,nextDay:nextBill(row,registered)};
- }),cursor,state,'schedules',12);
+async function sequence(view,row){
+ const {scheduleId,frequency,day}=row;
+ if(!validDay(day)||!['weekly','monthly','yearly'].includes(frequency))invalid();
+ const interval=frequency==='weekly'?{days:7}:{months:frequency==='monthly'?1:12};
+ const {firstMissing,occupied}=await view.read('entries',{sequence:{field:'occurrence.scheduleId',target:scheduleId,start:day,...interval}});
+ return {nextDay:row.active?firstMissing:null,hasHistory:occupied};
+}
+operation('schedules',async input=>{
+ const view=snapshot(),page=await view.read('schedules',{...input,limit:12});
+ for(const row of page.items)Object.assign(row,await sequence(view,row));
+ return page;
 });
 operation('save-schedule',async input=>{
- const view=await ledger(),previous=current(view.schedules,input.scheduleId,input);
+ const view=snapshot(),previous=await current(view,'schedules',input.scheduleId,input);
+ const recorded=previous&&(await view.read('entries',{filters:{schedule:input.scheduleId},limit:1})).totalCount;
  if(input.remove){
-  if(!previous||view.occurrences.get(input.scheduleId)?.size)invalid();
-  return save('schedules',view,input.scheduleId,input,null);
+  if(!previous||recorded)invalid();
+  return save('schedules',view,input.scheduleId,input,null,previous);
  }
- const values=scheduleValues({...input,targetId:input.targetId??null,category:input.category??null},view.accounts);
- if(previous&&view.occurrences.get(input.scheduleId)?.size&&(previous.day!==values.day||previous.frequency!==values.frequency))invalid();
- assess(view.accounts,view.entries,new Map(view.schedules).set(input.scheduleId,values),view.budgets);
- return save('schedules',view,input.scheduleId,input,values);
+ const accounts=await referenced(view,input);
+ const values=scheduleValues({...input,targetId:input.targetId??null,category:input.category??null},accounts);
+ if(values.active&&[...accounts.values()].some(item=>item.archived))invalid();
+ if(recorded&&(previous.day!==values.day||previous.frequency!==values.frequency))invalid();
+ return save('schedules',view,input.scheduleId,input,values,previous);
 });
 operation('post-schedule',async input=>{
- const view=await ledger(),schedule=current(view.schedules,input.scheduleId,input);
- const next=schedule&&nextBill(schedule,view.occurrences.get(input.scheduleId)??new Set());
+ const view=snapshot(),schedule=await current(view,'schedules',input.scheduleId,input);
+ const next=schedule&&(await sequence(view,schedule)).nextDay;
  if(!next||next!==input.day||!idKey(input.entryId))conflict();
  return writeEntry(view,{...schedule,entryId:input.entryId,requestId:input.requestId,expectedRevision:0,
   day:input.postingDay??next,memo:schedule.name},false,{scheduleId:input.scheduleId,day:next});
@@ -277,16 +259,11 @@ operation('post-schedule',async input=>{
 operation('calendar-items',async ({fromDay,untilDay,locale,cursor})=>{
  if(!validDay(fromDay)||!validDay(untilDay)||fromDay>=untilDay||Date.parse(untilDay)-Date.parse(fromDay)>372*86400000)invalid();
  if(!(await readConfiguration()).values.calendar_summary)return {items:[],nextCursor:null};
- const {state,sortedEntries}=await ledger(),counts=new Map();
- const start=entryBoundary(sortedEntries,untilDay,false),end=entryBoundary(sortedEntries,fromDay,false);
- for(let i=start;i<end;i++){
-  const day=sortedEntries[i].day;counts.set(day,(counts.get(day)??0)+1);
- }
- const items=[...counts].sort(([left],[right])=>left.localeCompare(right)).map(([day,count])=>({
-  id:day,start:day,title:translate(locale, count===1 ? "accounting.calendarEntryCountOne" : "accounting.calendarEntryCountMany", [count]),
+ const page=await snapshot().read('entries',{from:fromDay,until:untilDay,aggregate:{by:['day']},limit:16,cursor});
+ const items=page.items.map(({keys:[day],count})=>({
+  id:day,start:day,title:translate(locale,count===1?"accounting.calendarEntryCountOne":"accounting.calendarEntryCountMany",[count]),
  }));
- const page=paginate(items,cursor,state,JSON.stringify([fromDay,untilDay,locale]),16);
- return {items:page.items,nextCursor:page.nextCursor};
+ return {items,nextCursor:page.nextCursor};
 });
 
 operation('pending',async ()=>{

@@ -1,5 +1,6 @@
 use super::*;
 mod branches;
+mod windows;
 use base64::engine::general_purpose::URL_SAFE;
 #[derive(Serialize)]
 struct State<'a> {
@@ -319,49 +320,11 @@ impl Session<'_> {
         tx.commit()?;
         Ok(Value::Null)
     }
-    fn rebuild(&self, s: &Stores, state: &str) -> Result<Value> {
-        let tx = s.db[2].unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM managed_file_search_fts WHERE module_key=?",
-            [&self.module],
-        )?;
-        let mut excluded = vec![];
-        let mut count = 0;
-        let mut files=s.db[1].prepare("SELECT file_id,created_at FROM managed_files WHERE module_key=? AND deleted_at IS NULL ORDER BY created_at,file_id")?;
-        let mut rows = files.query([&self.module])?;
-        while let Some(row) = rows.next()? {
-            let file: String = row.get(0)?;
-            let time: i64 = row.get(1)?;
-            let c = self.current_file(s, &file)?.ok_or(BAD)?;
-            if c.is_attachment() {
-                excluded.push(file);
-                continue;
-            }
-            let bytes = c.bytes(s)?;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                excluded.push(file);
-                continue;
-            };
-            if text.contains('\0') {
-                excluded.push(file);
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO managed_file_search_fts VALUES(?,?,?,?,?)",
-                params![self.module, c.file, c.version, time, text],
-            )?;
-            count += 1
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO managed_file_search_metadata VALUES(?,?,?,'ready')",
-            params![self.module, body(&(&s.g.state_id, state))?, id()?],
-        )?;
-        self.check(false)?;
-        tx.commit()?;
-        Ok(json!({"indexed":count,"excludedBinary":excluded,"complete":true,"nextCursor":null}))
-    }
     pub(super) fn file_index(&self, s: &Stores, op: &str, v: &Value) -> Result<Value> {
         let state = self.file_state(s)?;
+        if op == "files.list" && v["projection"].is_object() {
+            return self.project_files(s, &v["projection"], &state);
+        }
         let limit = v["limit"].as_u64().unwrap_or(20) as usize;
         let recent = op == "files.recent";
         let prefix = string(v, "pathPrefix");
@@ -369,7 +332,7 @@ impl Session<'_> {
         let mut items = vec![];
         let mut conflicts = 0;
         match op {
-            "files.index.rebuild" => return self.rebuild(s, &state),
+            "files.index.rebuild" => return self.rebuild(s, v, &state),
             "files.index.displays" => return self.cache(s, v),
             "files.index.summaries" => {
                 let files = v["fileIds"].as_array().ok_or(ARG)?;
@@ -387,51 +350,9 @@ impl Session<'_> {
                 }
                 return Ok(Value::Array(items));
             }
-            "files.search" => {
-                let query = string(v, "query").trim();
-                require(
-                    !query.is_empty() && query.encode_utf16().count() <= 256 && limit <= 20,
-                    ARG,
-                )?;
-                require(s.db[2].prepare("SELECT 1 FROM managed_file_search_metadata WHERE module_key=? AND source_proof=? AND status='ready'")?.exists(params![self.module,body(&(&s.g.state_id,&state))?])?,Error("plugin_index_not_ready"))?;
-                let literal = v["literal"] == true;
-                require(
-                    v["markdown"] != true || literal && self.module == "notes",
-                    DENY,
-                )?;
-                let phrase = if literal {
-                    query.to_string()
-                } else {
-                    format!("\"{}\"", query.replace('"', "\"\""))
-                };
-                let predicate = if literal {
-                    "instr(lower(content),lower(?))>0"
-                } else {
-                    "managed_file_search_fts MATCH ?"
-                };
-                let (scope, offset) = page_start(v, &state)?;
-                require(limit > 0 && offset <= i64::MAX as usize, ARG)?;
-                let mut stmt=s.db[2].prepare(&format!("SELECT file_id,version_id FROM managed_file_search_fts WHERE module_key=? AND {predicate} ORDER BY file_created_at DESC,file_id LIMIT ? OFFSET ?"))?;
-                let mut next = None;
-                for row in stmt.query_map(params![self.module, phrase, limit + 1, offset], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })? {
-                    let (file, version) = row?;
-                    if items.len() == limit {
-                        next = Some(
-                            URL_SAFE
-                                .encode(encode(&(scope, offset.checked_add(limit).ok_or(ARG)?))?),
-                        );
-                        break;
-                    }
-                    require(
-                        self.current_file(s, &file)?
-                            .is_some_and(|c| c.version == version && !c.content_deleted),
-                        Error("plugin_index_not_ready"),
-                    )?;
-                    items.push(json!({"fileId":file,"versionId":version}));
-                }
-                return Ok(json!({"items":items,"nextCursor":next}));
+            "files.search" => return self.search_index(s, v, &state, limit),
+            "files.list" if v["filter"].is_object() => {
+                return self.sorted_fields(s, v, &state, limit);
             }
             "files.list" => require(
                 limit <= 20
@@ -523,8 +444,45 @@ impl Session<'_> {
                 SqlValue::Text(format!("{prefix}0")),
             ]);
         }
-        let filtered =
-            !search.is_empty() || v["createdFrom"].is_string() || v["createdUntil"].is_string();
+        let second = |value: &Value| -> Result<i64> {
+            let micros = reeflat_contract::wire::parse_utc_time(value.as_str().ok_or(ARG)?)
+                .map_err(|_| ARG)?;
+            Ok((micros + 999_999).div_euclid(1_000_000))
+        };
+        if let Some(bounds) = v["dayBoundaries"].as_array() {
+            require(
+                (2..=368).contains(&bounds.len())
+                    && search.is_empty()
+                    && !descending
+                    && v["cursor"].is_null()
+                    && v["createdFrom"].is_null()
+                    && v["createdUntil"].is_null(),
+                ARG,
+            )?;
+            let mut statement = s.db[1].prepare_cached(&format!(
+                "SELECT count(*) FROM managed_files INDEXED BY file_catalog_created WHERE {filter} AND created_at>=? AND created_at<?"
+            ))?;
+            let mut counts = vec![];
+            let mut start = second(&bounds[0])?;
+            for bound in &bounds[1..] {
+                let end = second(bound)?;
+                require(end >= start, ARG)?;
+                let bounds = [SqlValue::Integer(start), SqlValue::Integer(end)];
+                counts.push(statement.query_row(
+                    rusqlite::params_from_iter(values.iter().chain(&bounds)),
+                    |r| r.get::<_, i64>(0),
+                )?);
+                start = end;
+            }
+            return Ok(json!({"items":[],"counts":counts,"nextCursor":null}));
+        }
+        for (field, predicate) in [("createdFrom", ">="), ("createdUntil", "<")] {
+            if let Some(bound) = v.get(field) {
+                filter.push_str(&format!(" AND created_at{predicate}?"));
+                values.push(SqlValue::Integer(second(bound)?));
+            }
+        }
+        let filtered = !search.is_empty();
         let mut total = 0usize;
         let mut skip = number(v, "offset") as usize;
         let mut counting = filtered && !recent;
@@ -581,11 +539,6 @@ impl Session<'_> {
         while let Some(row) = rows.next()? {
             let file: String = row.get(0)?;
             let at = stamp(row.get(1)?)?;
-            if v["createdFrom"].as_str().is_some_and(|t| t > at.as_str())
-                || v["createdUntil"].as_str().is_some_and(|t| t <= at.as_str())
-            {
-                continue;
-            }
             let c = self.current_file(s, &file)?.ok_or(BAD)?;
             if !search.is_empty()
                 && (c.is_attachment()
@@ -651,51 +604,5 @@ impl Session<'_> {
             result["conflictCount"] = json!(conflicts);
         }
         Ok(result)
-    }
-}
-impl Session<'_> {
-    fn references(&self, s: &Stores, v: &Value, state: &str) -> Result<Value> {
-        let prefix = string(v, "pathPrefix");
-        valid_path(prefix)?;
-        let ext = string(v, "fileExtension");
-        let reference = string(v, "referenceMime");
-        let mime = string(v, "fileMime");
-        require(
-            (1..=16).contains(&ext.len())
-                && ext
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && (1..=255).contains(&reference.len())
-                && (1..=255).contains(&mime.len()),
-            ARG,
-        )?;
-        let (column, tie) = match string(v, "sortBy") {
-            "reference" => ("mv.created_at", "mv.version_id"),
-            "updated" => ("target.updated_at", "target.file_id"),
-            "created" => ("target.created_at", "target.file_id"),
-            _ => return Err(ARG),
-        };
-        let direction = match string(v, "sortOrder") {
-            "asc" => "ASC",
-            "desc" => "DESC",
-            _ => return Err(ARG),
-        };
-        let mut stmt=s.db[1].prepare(&format!("SELECT target.file_id,f.file_id FROM managed_files f JOIN managed_file_versions mv ON mv.file_id=f.file_id AND mv.revision=f.revision JOIN file_objects mo ON mo.object_id=mv.object_id JOIN managed_files target ON target.module_key=f.module_key AND target.file_id=substr(f.logical_path,length(?1)+2,36) JOIN managed_file_versions tv ON tv.file_id=target.file_id AND tv.revision=target.revision JOIN file_objects objects ON objects.object_id=tv.object_id WHERE f.module_key=?2 AND f.deleted_at IS NULL AND f.file_extension='json' AND mo.mime=?3 AND f.logical_path=?1||'/'||target.file_id||'.json' AND target.deleted_at IS NULL AND target.file_extension=?4 AND objects.mime=?5 ORDER BY {column} {direction},{tie} {direction}"))?;
-        let mut entries = vec![];
-        for row in stmt.query_map(params![prefix, self.module, reference, ext, mime], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (file, link) = row?;
-            require(!self.has_conflict(s, &link)?, CONFLICT)?;
-            let c = self.current_file(s, &file)?.ok_or(BAD)?;
-            let mut item = c.metadata();
-            if let Some(d) = self.display(s, &c, false)? {
-                item["display"] = json!({"title":d["title"],"icon":d["icon"]})
-            }
-            entries.push(item)
-        }
-        let mut output = page(entries, v, state, 5)?;
-        output.as_object_mut().ok_or(BAD)?.remove("totalCount");
-        Ok(output)
     }
 }

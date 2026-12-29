@@ -148,75 +148,50 @@ register('entry', async ({entryId, revision, versionId:expectedVersion, deleted 
  return {...record.value, nextOffset:record.nextOffset, bodyBytes:String(BigInt(record.file.size) - BigInt(bytes(header)))};
 });
 
-async function datedEntry(file, byDate, deleted) {
- const location = entryLocation(file);
- if (!location || location.link && !byDate || byDate && file.mime === movedMime) return null;
- const record = await entryFile(location.entryId, location.link ? {} : {revision: file.revision, ...(deleted ? {deleted} : {})});
- if (!record || location.link && record.value.day !== location.day) return null;
- if (!location.link && record.file.versionId !== file.versionId) rejectOperation('conflict');
- return record.value;
-}
+const fieldOrder = {mimes:[mime,movedMime],fields:['day','minutes','mood','body'],modulus:10000};
+const textIndex = {mimes:fieldOrder.mimes,text:'body'};
 
-const summary = (entry, around = 0) => ({...entry, body: [...entry.body.slice(Math.max(0, around - 90))].slice(0, 360).join('')});
-
-register('entries', async ({day, anniversary, before, cursor, deleted = false, from, through}) => {
+register('entries', async ({day, anniversary, before, cursor, deleted=false, from, through, mood}) => {
  if (day !== undefined && !isDay(day) || anniversary !== undefined && !isDay(20000000 + anniversary) ||
      day !== undefined && anniversary !== undefined || before !== undefined && (!isDay(before) || anniversary === undefined) ||
      (from !== undefined || through !== undefined) && (!isDay(from) || !isDay(through) || from > through || day !== undefined || anniversary !== undefined) ||
-     deleted && (day !== undefined || anniversary !== undefined)) rejectOperation('invalid_argument');
- const matching = anniversary === undefined ? null : String(anniversary).padStart(4, '0');
- const sameMonth = !deleted && from !== undefined && Math.floor(from / 100) === Math.floor(through / 100);
- const exactDay = day ?? (sameMonth && from === through ? from : undefined);
- const pathPrefix = exactDay !== undefined ? dayPath(exactDay) : matching ?
-  'entries/' + matching.slice(0, 2) + '/' + matching.slice(2) : sameMonth ? 'entries/' + dateInput(from).slice(5, 7) : 'entries';
- const page = await listFiles({pathPrefix, cursor, limit: 6, deleted, newestDeleted: deleted});
- const items = [];
- for (const file of page.items) {
+     deleted && (day !== undefined || anniversary !== undefined || from !== undefined)) rejectOperation('invalid_argument');
+ const filter = {...fieldOrder, from:day ?? from, through:day ?? through ?? (before ? before-1 : undefined),
+   ascending:day !== undefined, remainder:anniversary, facet:mood};
+ const page = await listFiles({pathPrefix:'entries',limit:6,deleted,filter,cursor});
+ if (page.loading) return {items:[],loading:true,nextCursor:page.nextCursor};
+ const items = page.items.map(file => {
   const location = entryLocation(file);
-  if (!location || before !== undefined && location.day >= before) continue;
-  if (from !== undefined && (sameMonth || file.mime === mime) && (location.day < from || location.day > through)) continue;
-  const value = await datedEntry(file, day !== undefined || !!matching || sameMonth, deleted);
-  if (value && (from === undefined || value.day >= from && value.day <= through)) items.push(summary(value));
- }
- return {items, nextCursor: page.nextCursor};
+  const [day,minutes,mood,body] = file.values;
+  if (!location || location.link || (day === location.day) !== (file.mime === mime)) rejectOperation('conflict');
+  return {...details({day,minutes,mood}),body,entryId:file.fileId,revision:file.revision,versionId:file.versionId};
+ });
+ return {items,nextCursor:page.nextCursor};
 });
 
-register('month-days', async ({from, until, cursor}) => {
+register('month-days', async ({from, until, cursor, mood}) => {
  if (!isDay(from) || !isDay(until) && until !== 100000101 || until <= from || from % 100 !== 1)
   rejectOperation('invalid_argument');
- const page = await listFiles({pathPrefix: 'entries/' + dateInput(from).slice(5, 7), cursor, limit: 16});
- const days = new Set();
- for (const file of page.items) {
-  const location = entryLocation(file);
-  if (!location || location.day < from || location.day >= until || days.has(location.day)) continue;
-  if (file.mime === mime || location.link && await datedEntry(file, true, false)) days.add(location.day);
- }
- return {days: [...days], nextCursor: page.nextCursor};
+ const nextMonth = from%10000 === 1201 ? from+8900 : from+100;
+ if (until > nextMonth) rejectOperation('invalid_argument');
+ const through = Math.min(until-1,from+30);
+ const page = await listFiles({pathPrefix:'entries',cursor,filter:{...fieldOrder,from,through,grouped:true,samples:2,facet:mood}});
+ if (page.loading) return {days:[],loading:true,nextCursor:page.nextCursor};
+ return {days:page.groups.map(group=>group[0]),groups:page.groups,samples:page.samples,nextCursor:null};
 });
 
-register('index', async ({cursor}) => rebuildFileTextIndex({cursor}));
+register('index', async ({cursor}) => rebuildFileTextIndex({cursor,filter:textIndex}));
 register('find', async ({query, cursor}) => {
  const value = query.trim();
  if (!value || value.length > 160) rejectOperation('invalid_argument');
- const needle = value.split(/["\\]/).reduce((best, word) => word.trim().length > best.length ? word.trim() : best, '') || value;
- const page = await searchFiles({query: needle, literal: true, limit: 5, cursor});
+ const page = await searchFiles({query:value,literal:true,filter:textIndex,limit:5,cursor});
  const items = [];
  for (const hit of page.items) {
   const record = await entryFile(hit.fileId);
-  if (!record) continue;
-  if (record.file.versionId !== hit.versionId) rejectOperation('conflict');
-  let text = record.value.body, offset = record.nextOffset;
-  for (;;) {
-   const index = text.toLowerCase().indexOf(value.toLowerCase());
-   if (index >= 0) { items.push(summary({...record.value, body:text}, index)); break; }
-   if (offset === null) break;
-   const part = await readPart(hit.fileId, {offset, revision:record.value.revision});
-   if (part.versionId !== hit.versionId || part.nextOffset !== null && BigInt(part.nextOffset) <= BigInt(offset)) rejectOperation('conflict');
-   text = text.slice(-value.length-90) + part.text;
-   offset = part.nextOffset;
-  }
+  if (!record || record.file.versionId !== hit.versionId) rejectOperation('conflict');
+  items.push({...record.value,body:hit.snippet});
  }
- return {items, nextCursor: page.nextCursor};
+ return {items,nextCursor:page.nextCursor};
 });
 
 async function checkVersion(input, deleted = false) {

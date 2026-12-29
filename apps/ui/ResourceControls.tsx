@@ -8,6 +8,7 @@ import {resourceIdentity,resourcePictures} from "./resource-icons";
 import {authorization} from "./workbench";
 import type {ResourceItem} from "../../sdk/plugin/resource-client";
 import type {Point} from "./layers";
+import {streamWindow,type WindowPage} from "./StreamList";
 
 export type ResourceRow=ResourceItem&{depth?:number;expanded?:boolean};
 export function sortResources<T extends ResourceItem>(items:T[],display:ResourceDisplay,locale:string){
@@ -75,7 +76,26 @@ export function opensOnPress(row:ResourceRow,clicks:number,touch:boolean,browser
  }
  return clicks===2;
 }
+export function resourceWindow<T extends ResourceItem,P extends WindowPage<T>>(capacity=8){
+ const pages=streamWindow<T,P>(row=>row.id,capacity);
+ let edge:T|undefined;
+ function viewport(visible:ResourceRow[],backward:boolean){
+  if(pages.busy()||pages.error())return;
+  const rows=pages.rows(),first=rows[0],last=rows.at(-1);
+  if(!first||!last)return;
+  const shown=new Set(visible.map(item=>item.id));
+  const before=backward&&shown.has(first.id)&&pages.back(),after=shown.has(last.id)&&pages.more();
+  if(!before&&!after){edge=undefined;return;}
+  const request=before?first:last;
+  if(request===edge)return;
+  edge=request;
+  if(before)void pages.previous();else void pages.next();
+ }
+ return {...pages,viewport};
+}
+
 export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:boolean;tree:boolean;touch:boolean;display:ResourceDisplay;scope:string;label:string;busy:boolean;selected:string;
+ viewport?:(rows:ResourceRow[],backward:boolean)=>void;
  select:(id:string)=>void;activate:(item:ResourceRow,toggle?:boolean)=>void;expandLabel:(open:boolean)=>string;menu:(item:ResourceRow,node:ViewRef,point?:Point)=>void;icon:(id:string,pixels:number)=>Promise<unknown>;bind:(cursor:ResourceCursor)=>void}){
  const bounds=signal({width:0,height:0}),offset=signal(0);
  const geometry=computed(()=>resourceGeometry(bounds().width,bounds().height,p.display,p.tree,p.tree&&p.touch,p.fitWidth?p.items.length:undefined));
@@ -106,6 +126,29 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
   return rows;
  });
  const length=computed(()=>(geometry().column&&!geometry().horizontal?Math.min(p.items.length,geometry().count):Math.ceil(p.items.length/geometry().count))*geometry().step+geometry().gap);
+ let prior:ResourceRow[]=[],backward=false;
+ const boundary=computed(()=>visible().map(entry=>entry.row));
+ effect(()=>{
+  const items=p.items,g=geometry();
+  untracked(()=>{
+   if(prior.length&&items.length&&g.step){
+    const slot=Math.max(0,Math.floor(offset()/g.step))*g.count;
+    const id=prior[slot]?.id,next=items.findIndex(row=>row.id===id);
+    if(next>=0&&Math.floor(next/g.count)!==Math.floor(slot/g.count)){
+     const to=Math.max(0,offset()+(Math.floor(next/g.count)-Math.floor(slot/g.count))*g.step);
+     offset.set(to);
+     scroll?.scrollTo(g.horizontal?{x:to,animated:false}:{y:to,animated:false});
+    }
+   }
+   prior=items;
+  });
+ });
+ effect(()=>{
+  const rows=boundary(),busy=p.busy;
+  if(busy||!rows.length)return;
+  const frame=requestAnimationFrame(()=>{if(boundary()===rows&&!p.busy)p.viewport?.(rows,backward);});
+  return ()=>cancelAnimationFrame(frame);
+ });
  function Entry(entry:{row:ResourceRow;index:number}){
   const id=entry.row.id,selected=()=>p.selected===id;
   const identity=computed(()=>resourceIdentity(scope(),entry.row));
@@ -156,7 +199,7 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
    </View>
   </View>;
  }
- return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>offset.set(geometry().horizontal?event.offset.x:event.offset.y)}>
+ return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>{const to=geometry().horizontal?event.offset.x:event.offset.y;if(to!==offset())backward=to<offset();offset.set(to);}}>
   <View style={{width:geometry().horizontal?length():bounds().width,height:geometry().horizontal?bounds().height:length()}}>
    <Each of={visible()} key={entry=>entry.key}>{entry=><Entry row={entry().row} index={entry().index}/>}</Each>
   </View>

@@ -10,13 +10,30 @@ fn valid_page(page: &Value, parent: &str, offset: u64, limit: u64) -> bool {
     let Some(rows) = page["items"].as_array() else {
         return false;
     };
-    let end = offset + rows.len() as u64;
+    let Some(end) = offset.checked_add(rows.len() as u64) else {
+        return false;
+    };
     let mut seen = BTreeSet::new();
-    shape(page, "items nextOffset", "")
+    shape(page, "items nextOffset", "previousOffset snapshot scanned")
         && rows.len() as u64 <= limit
-        && end <= 4096
+        && end <= 9007199254740991
+        && page.get("snapshot").is_none_or(|value| {
+            value
+                .as_u64()
+                .is_some_and(|n| (1..=9007199254740991).contains(&n))
+        })
+        && page
+            .get("previousOffset")
+            .is_none_or(|value| value.is_null() || value.as_u64().is_some_and(|n| n < offset))
+        && page.get("scanned").is_none_or(|value| {
+            value.as_u64().is_some_and(|n| n > 0)
+                && offset == 0
+                && rows.is_empty()
+                && page["snapshot"].is_u64()
+                && page["nextOffset"].is_null()
+        })
         && (page["nextOffset"].is_null()
-            || !rows.is_empty() && end < 4096 && page["nextOffset"].as_u64() == Some(end))
+            || !rows.is_empty() && page["nextOffset"].as_u64() == Some(end))
         && rows.iter().all(|item| {
             let key = string(item, "entryKey");
             let (directory, name) = key.rsplit_once('/').unwrap_or(("", key));
@@ -61,7 +78,7 @@ fn resource_page_bounds() {
         20
     ));
     assert!(!valid_page(&json!({"items":[],"nextOffset":1}), "a", 1, 20));
-    assert!(!valid_page(
+    assert!(valid_page(
         &json!({"items":[row],"nextOffset":4096}),
         "a",
         4095,
@@ -464,7 +481,7 @@ impl Host {
             let offset = v
                 .get("offset")
                 .map_or(Some(0), Value::as_u64)
-                .filter(|n| *n <= 4096)
+                .filter(|n| *n <= 9007199254740991)
                 .ok_or(INVALID)?;
             let limit = v
                 .get("limit")
@@ -477,15 +494,34 @@ impl Host {
             )?;
             let parent = string(v, "parentEntryKey");
             require(
-                shape(v, "slot", "panel parentEntryKey offset limit")
+                shape(
+                    v,
+                    "slot",
+                    "panel parentEntryKey offset limit snapshot query sort descending cancel",
+                ) && v.get("snapshot").is_none_or(|value| {
+                    value
+                        .as_u64()
+                        .is_some_and(|n| (1..=9007199254740991).contains(&n))
+                }) && v
+                    .get("query")
+                    .is_none_or(|value| value.as_str().is_some_and(|s| s.len() <= 4096))
+                    && v.get("sort").is_none_or(|value| {
+                        matches!(value.as_str(), Some("default" | "name" | "type"))
+                    })
+                    && v.get("descending").is_none_or(Value::is_boolean)
+                    && v.get("cancel")
+                        .is_none_or(|value| value.is_boolean() && v["snapshot"].is_u64())
                     && (parent.is_empty() || entry(parent)),
                 INVALID,
             )?;
-            let page = native.dispatch(
-                &b.installation,
-                op,
-                &json!({"grant":grant,"parentEntryKey":parent,"offset":offset,"limit":limit}),
-            )?;
+            let mut request =
+                json!({"grant":grant,"parentEntryKey":parent,"offset":offset,"limit":limit});
+            for field in ["snapshot", "query", "sort", "descending", "cancel"] {
+                if let Some(option) = v.get(field) {
+                    request[field] = option.clone();
+                }
+            }
+            let page = native.dispatch(&b.installation, op, &request)?;
             require(
                 valid_page(&page, parent, offset, limit) && canonical(&page)?.len() <= 6144,
                 UNAVAILABLE,

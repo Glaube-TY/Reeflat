@@ -1,7 +1,7 @@
 import {translate, localizedLabels} from '../i18n/messages.mts';
 import {
   openLink, registerOperation, registerNotificationSource, notificationStatus, notificationConflicts, registerView, registerEntitySource, listEntitySources, resolveEntitySource, describeEntitySource, openEntitySource, rejectOperation, newId, openDialog,
-  createRecord, updateRecord, deleteRecord, restoreRecord, getRecord, listRecords,
+  createRecord, updateRecord, deleteRecord, restoreRecord, getRecord, listRecords, aggregateRecords,
   pendingRecordWrites, recordWriteOutcome, forgetRecordWrite, commitRecords, getViewState, setViewState,
 } from '@reeflat/plugin';
 import {validateTaskValues as values,previewNext,seriesModel} from './model.ts';
@@ -91,30 +91,77 @@ registerTask('schedule',async input=>{
  return {items:page.items.map(scheduleItem),nextCursor:page.nextCursor,totalCount:page.totalCount};
 });
 
-registerTask('calendar-items', async ({from,until,fromDay,untilDay,locale,cursor}) => {
-  if (!Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(until)) ||
-    Date.parse(until) <= Date.parse(from) || Date.parse(until)-Date.parse(from)>372*86400000 ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(untilDay) ||
-    fromDay>=untilDay || !['en','zh'].includes(locale)) rejectOperation('invalid_argument');
-  const between = (field,first,last) => [{field,op:'gte',value:first},{field,op:'lt',value:last}];
-  const page = await listRecords('task', {limit:4, window:true, ...(cursor ? {cursor} : {}),
-    filters:[{field:'statusKey',op:'eq',value:'open'},{field:'someday',op:'eq',value:false}],
-    anyFilters:[between('startAt',from,until),between('dueAt',from,until),between('planDay',fromDay,untilDay)]});
-  const planned = translate(locale, "tasks.planned2");
-  const due = translate(locale, "tasks.due2");
-  const first = Date.parse(from), last = Date.parse(until);
-  const inside = time => time && Date.parse(time)>=first && Date.parse(time)<last;
-  const items = page.items.flatMap(row => {
-    const {taskId,title,startAt,dueAt,planDay} = row;
-    const trimmed = Array.from(title).slice(0,160).join('');
-    return [
-      ...(inside(startAt) ? [{id:taskId+':start',title:trimmed,start:startAt,label:planned}] : []),
-      ...(inside(dueAt) ? [{id:taskId+':due',title:trimmed,start:dueAt,label:due}] : []),
-      ...(planDay && planDay>=fromDay && planDay<untilDay && !startAt
-        ? [{id:taskId+':day',title:trimmed,start:planDay,label:planned}] : []),
-    ];
-  });
-  return {items,nextCursor:page.nextCursor};
+registerTask('calendar-items', async ({from,until,fromDay,untilDay,locale,summary,cursor}) => {
+  const day = 86400000, start = Date.parse(from), end = Date.parse(until), first = Date.parse(fromDay);
+  const length = (Date.parse(untilDay) - first) / day;
+  if (!(end > start && end-start <= 372*day) || !(length >= 1 && length <= 372) ||
+      !/^\d{4}-\d\d-\d\d$/.test(fromDay) || !/^\d{4}-\d\d-\d\d$/.test(untilDay) ||
+      !['en','zh'].includes(locale)) rejectOperation('invalid_argument');
+  const fields = ['startAt','dueAt','planDay'];
+  const offsetMinutes = (first-start)/60000;
+  const extra = field => field === 'planDay' ? [{field:'startAt',op:'eq',value:null}] : [];
+  const bounds = field => [{field,op:'gte',value:field === 'planDay' ? fromDay : from},
+    {field,op:'lt',value:field === 'planDay' ? untilDay : until},...extra(field)];
+  if (summary) {
+    if (cursor || (length > 1 && end-start !== length*day)) rejectOperation('invalid_argument');
+    const counts = Array(length).fill(0);
+    for (const field of fields) {
+      const irregular = length === 1 && end-start !== day;
+      const options = {metrics:[{op:'count',as:'count'}],groupBy:['statusKey','someday'],
+        filters:irregular ? bounds(field) : extra(field),
+        ...(irregular ? {} : {date:{field,start:fromDay,end:untilDay,interval:'day',
+          ...(field === 'planDay' ? {} : {offsetMinutes})}})};
+      let next;
+      do {
+        const result = await aggregateRecords('task', {...options,...(next ? {cursor:next} : {})});
+        for (const {key,metrics} of result.groups) {
+          if (key.statusKey === 'open' && key.someday === false) {
+            counts[irregular ? 0 : (Date.parse(key[field])-first)/day] += metrics.count;
+          }
+        }
+        next = result.nextCursor;
+      } while (next);
+    }
+    return {items:[],nextCursor:null,counts};
+  }
+  let lanes = [[], [], []];
+  if (cursor) {
+    try { lanes = JSON.parse(cursor); } catch { rejectOperation('invalid_argument'); }
+    if (!Array.isArray(lanes) || lanes.length !== fields.length ||
+        lanes.some(value => value !== null && (!Array.isArray(value) || value.length>2 ||
+          value.some(part=>typeof part!=='string'||!part)))) rejectOperation('invalid_argument');
+  }
+  const heads = [], items = [];
+  const instant = value => value.length === 10 ? Date.parse(value)-offsetMinutes*60000 : Date.parse(value);
+  for (let n = 0; n < 4; n++) {
+    for (let index = 0; index < fields.length; index++) {
+      if (lanes[index] === null || heads[index]) continue;
+      const field = fields[index], [stamp,afterTitle] = lanes[index];
+      const [lower,upper,...optional] = bounds(field);
+      if (stamp && (stamp<lower.value || stamp>=upper.value)) rejectOperation('invalid_argument');
+      const filters = [...optional,{field:'statusKey',op:'eq',value:'open'},{field:'someday',op:'eq',value:false}];
+      const tied = value => listRecords('task',{orderBy:'title',window:true,limit:1,
+        ...(afterTitle ? {cursor:afterTitle} : {}),filters:[{field,op:'eq',value},...filters]});
+      let page = afterTitle ? await tied(stamp) : await listRecords('task',{orderBy:field,window:true,limit:2,
+        filters:[stamp ? {field,op:'gt',value:stamp} : lower,upper,...filters]});
+      const same = page.items.length>1 && page.items[0][field]===page.items[1][field];
+      if (same) page = await tied(page.items[0][field]);
+      const row = page.items[0];
+      if (!row) { lanes[index] = null; continue; }
+      const item = {id:row.taskId+[':start',':due',':day'][index],title:Array.from(row.title).slice(0,160).join(''),
+        start:row[field],label:translate(locale,index === 1 ? "tasks.due2" : "tasks.planned2")};
+      const next = afterTitle || same ? [row[field],...(page.nextCursor ? [page.nextCursor] : [])] :
+        page.items.length>1 || page.nextCursor ? [row[field]] : null;
+      heads[index] = {index,item,next};
+    }
+    const head = heads.filter(Boolean).sort(({item:a},{item:b})=>instant(a.start)-instant(b.start) ||
+      (a.title<b.title?-1:a.title>b.title?1:a.id<b.id?-1:1))[0];
+    if (!head) break;
+    items.push(head.item);
+    lanes[head.index] = head.next;
+    heads[head.index] = null;
+  }
+  return {items,nextCursor:lanes.every(value=>value===null) ? null : JSON.stringify(lanes)};
 });
 
 const statusLabels = {"open":"tasks.status.open", "completed":"tasks.status.completed", "skipped":"tasks.status.skipped"};

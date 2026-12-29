@@ -3,7 +3,7 @@ import {resolveTokens} from "./appearance";
 import {chartColors} from "./CategoryChart";
 import {tooltipBox,categoryStatistics,trendStatistics} from "./summary-statistics";
 import {validMonth,allowedDate} from "./DateControls";
-import {ledgerWrites,summarize,allPages,type Invoke} from "../../plugins/accounting/src/client";
+import {ledgerWrites,summarize,periodTotals,type Invoke} from "../../plugins/accounting/src/client";
 import {entryState} from "../../plugins/accounting/src/Forms";
 import {currencyScale,moneyLimit,decimal,toMinor,monthRange,type Account,type Entry,type Currency} from "../../plugins/accounting/src/model";
 
@@ -112,7 +112,7 @@ test("未确认结果只核对不重发，恢复、冲突刷新和分页防环",
  const invoke=(async(key:string)=>{
   calls.push(key);
   if(key==="pending")return ["previous"];
-  if(key==="entries")return {items:[],nextCursor:"a"};
+  if(key==="totals")return {items:[],nextCursor:"a"};
   if(mode==="conflict"||mode==="down")throw Error(mode);
   return {outcome:mode};
  }) as Invoke;
@@ -129,5 +129,16 @@ test("未确认结果只核对不重发，恢复、冲突刷新和分页防环",
  expect(writes.unconfirmed()).toBe(true);
  mode="confirmed";await writes.check();
  expect(writes.locked()).toBe(false);
- expect(await allPages(invoke,"entries").catch(error=>error.message)).toBe("invalid_page");
+ expect(await periodTotals(invoke,{},true).catch(error=>error.message)).toBe("invalid_page");
+});
+
+test("按币种与本地日期统计金额，超安全整数与退款精确",async()=>{
+ const invoke=(async(key:string,query:{cursor?:string})=>{
+  if(key!=="totals")throw Error("unexpected_read");
+  if(query.cursor)return {state:"same",items:[{keys:["CNY","refund","2026-03-08"],sum:"99",count:2},{keys:["JPY","income","2026-03-09"],sum:"1",count:1}],nextCursor:null};
+  return {state:"same",items:[{keys:["CNY","expense","2026-03-08"],sum:"9999999999999999",count:20003}],nextCursor:"more"};
+ }) as Invoke;
+ const summary=await periodTotals(invoke,{month:"2026-03"},true);
+ expect(summary.totals.get("CNY")?.expense).toBe(9999999999999900n);
+ expect(summary.days.get("JPY")?.get("2026-03-09")?.income).toBe(1n);
 });

@@ -1,11 +1,10 @@
 import {localizedLabels} from '../i18n/messages.mts';
 import {
-  deleteFile, fileWriteOutcome, listCalendarSources, listFiles, newId, openDialog, readCalendarSource,
+  deleteFile, fileWriteOutcome, listCalendarSources, listFiles, newId, openDialog,
   readTextFile, registerEntitySource, registerNotificationSource, registerOperation, registerView, rejectOperation, writeTextFile,
 } from '@reeflat/plugin';
 
-const pageSize = 5;
-let eventCache = {state:null, records:new Map(), ordered:[], latestEnd:[], reminders:[]};
+const schema = {groups:{events:{columns:['eventId','title','startAt','endAt','reminderAt'], range:['startAt','endAt','title','reminderAt']}}};
 const dateField = (key, message, initial) => ({key, label:localizedLabels(message), kind:'dateTime', initial});
 const invalid = () => rejectOperation('invalid_argument');
 
@@ -41,41 +40,27 @@ function windowRange(input) {
   return {from, until};
 }
 
-function eventBoundary(length, precedes) {
-  let low = 0, high = length;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (precedes(mid)) low = mid + 1;
-    else high = mid;
+async function page(range, cursor) {
+  const projection = {schema,range:{group:'events',...range,...(cursor ? {cursor} : {})}};
+  for (let turn = 0; turn < 4; turn++) {
+    const result = await listFiles({projection});
+    if (!result.pending) return result;
   }
-  return low;
+  return {pending:true};
 }
 
 async function events(input) {
-  const {from, until} = windowRange(input);
-  const current = await eventSnapshot();
-  const first = eventBoundary(current.ordered.length, index => current.latestEnd[index] <= from);
-  const last = eventBoundary(current.ordered.length, index => current.ordered[index].startAt < until);
-  const matching = current.ordered.slice(first, last).filter(event => event.endAt > from);
-  let offset = 0;
-  if (input.cursor) {
-    let cursor;
-    try { cursor = JSON.parse(input.cursor); } catch { invalid(); }
-    if (!cursor || cursor.state !== current.state || cursor.from !== from || cursor.until !== until ||
-        !Number.isSafeInteger(cursor.offset) || cursor.offset < 1 || cursor.offset >= matching.length) {
-      rejectOperation('conflict');
-    }
-    offset = cursor.offset;
+  const range = windowRange(input);
+  if (input.boundaries) {
+    range.boundaries = input.boundaries.map(instant);
+    range.preview = !!input.preview;
   }
-  const next = offset + pageSize;
-  return {items:matching.slice(offset, next), totalCount:matching.length,
-    nextCursor:next < matching.length ? JSON.stringify({state:current.state, from, until, offset:next}) : null};
+  return page(range, input.cursor);
 }
 
-async function ownEvent(eventId, metadata) {
-  const file = await readTextFile(eventId, metadata ? {revision:metadata.revision} : {});
-  if (file.fileExtension !== 'json' || file.mime !== 'application/json' ||
-      (metadata && file.versionId !== metadata.versionId)) rejectOperation('conflict');
+async function ownEvent(eventId) {
+  const file = await readTextFile(eventId);
+  if (file.fileExtension !== 'json' || file.mime !== 'application/json') rejectOperation('conflict');
   let values;
   try { values = JSON.parse(file.text); } catch { invalid(); }
   if (values?.eventId !== eventId || typeof values.title !== 'string' || !values.title.trim() ||
@@ -85,54 +70,16 @@ async function ownEvent(eventId, metadata) {
   return {eventId, title:values.title, startAt, endAt, reminderAt, revision:file.revision, versionId:file.versionId};
 }
 
-async function eventSnapshot() {
-  const limit = 16;
-  let page = await listFiles({limit});
-  const state = page.state;
-  if (state === eventCache.state) return eventCache;
-  const records = new Map();
-  for (;;) {
-    if (page.state !== state) rejectOperation('conflict');
-    for (const file of page.items) {
-      if (file.fileExtension !== 'json' || file.mime !== 'application/json') continue;
-      const cached = eventCache.records.get(file.fileId);
-      records.set(file.fileId, cached?.versionId === file.versionId ? cached : await ownEvent(file.fileId, file));
-    }
-    if (!page.nextCursor) break;
-    page = await listFiles({limit, cursor:page.nextCursor});
-  }
-  const ordered = [...records.values()].sort((left, right) => left.startAt.localeCompare(right.startAt) || left.eventId.localeCompare(right.eventId));
-  let end = '';
-  const latestEnd = [];
-  for (const event of ordered) {
-    if (event.endAt > end) end = event.endAt;
-    latestEnd.push(end);
-  }
-  const reminders = ordered.filter(event => event.reminderAt !== null)
-    .sort((left, right) => left.reminderAt.localeCompare(right.reminderAt) || left.eventId.localeCompare(right.eventId));
-  eventCache = {state, records, ordered, latestEnd, reminders};
-  return eventCache;
-}
-
 async function eventNotifications(input) {
-  const {state, reminders} = await eventSnapshot();
-  let offset = 0;
-  if (input.cursor) {
-    let cursor;
-    try { cursor = JSON.parse(input.cursor); } catch { invalid(); }
-    if (!cursor || cursor.state !== state || !Number.isSafeInteger(cursor.offset) || cursor.offset < 1 || cursor.offset >= reminders.length) {
-      rejectOperation('conflict');
-    }
-    offset = cursor.offset;
-  }
-  const next = offset + pageSize;
+  const result = await page({reminders:true}, input.cursor);
+  if (result.pending) rejectOperation('plugin_index_not_ready');
   return {
-    items: reminders.slice(offset, next).map(event => ({
+    items: result.items.map(event => ({
       id:event.eventId, occurrenceKey:'event', fireAt:event.reminderAt,
       title:{en:event.title, zh:event.title}, body:localizedLabels("calendar.reminder"),
       target:{sourceKey:'event', entityId:event.eventId},
     })),
-    nextCursor:next < reminders.length ? JSON.stringify({state, offset:next}) : null,
+    nextCursor:result.nextCursor,
   };
 }
 
@@ -208,7 +155,7 @@ operation('save-event', saveEvent);
 operation('delete-event', removeEvent);
 operation('outcome', ({requestId}) => fileWriteOutcome(requestId));
 operation('sources', ({after}) => listCalendarSources(after));
-operation('source-items', ({provider, range}) => readCalendarSource(provider, range));
+operation('source-items', ({provider, range}) => ({deferCalendarRead:{provider,input:range}}));
 operation('open-event', openEvent);
 operation('confirm-delete', confirmDelete);
 operation('submit-event', input => !input.confirmed ? null : input.context.remove

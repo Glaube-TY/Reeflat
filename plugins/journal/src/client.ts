@@ -20,8 +20,10 @@ export type Entry = {
 };
 export type Attempt = {requestId: string; revision: number};
 export type Draft = Entry & {attempt: Attempt | null; conflict: boolean};
-export type Page<T> = {items: T[]; nextCursor: string | null};
-export type EntryFilter = {day?: number; anniversary?: number; before?: number; deleted?: boolean; from?: number; through?: number};
+export type Page<T> = {items:T[];nextCursor:string|null;loading?:boolean};
+export type EntryFilter = {day?:number;anniversary?:number;before?:number;deleted?:boolean;from?:number;through?:number;mood?:Mood};
+export type DayCounts = [number,[Mood|null,number][]];
+type Month = {days:number[];groups:DayCounts[];samples:[string,string,number,number,number,Mood|null,string][];loading?:boolean;nextCursor:string|null};
 type Outcome = {outcome: 'confirmed' | 'rejected' | 'unknown'; revision: number | null; versionId: string | null; error: string | null};
 export type {Translator as Translate} from '../i18n/messages.mts';
 export function draftFrom(entry: Entry): Draft {
@@ -48,8 +50,17 @@ export function isRejected(error: unknown): error is OperationError {
 export function journalClient(invoke: Invoke) {
  const call = <T>(operation: string, input: unknown = {}) => invoke(operation, input) as Promise<T>;
  const assets = createAssetClient(call, assetRuntime);
- const entries = (filter: EntryFilter, cursor?: string) =>
-  call<Page<Entry>>('entries', {...filter, ...(cursor ? {cursor} : {})});
+ async function prepared<T extends {loading?:boolean;nextCursor:string|null}>(operation:string,input:object,cursor?:string,signal?:AbortSignal) {
+  for (;;) {
+   signal?.throwIfAborted();
+   const response=await call<T>(operation,{...input,...(cursor?{cursor}:{})});
+   signal?.throwIfAborted();
+   if (!response.loading) return response;
+   if (!response.nextCursor || response.nextCursor===cursor) throw Error("index_stalled");
+   cursor=response.nextCursor;
+  }
+ }
+ const entries=(filter:EntryFilter,cursor?:string,signal?:AbortSignal)=>prepared<Page<Entry>>('entries',filter,cursor,signal);
  async function entry(entryId: string, revision?: number, deleted = false) {
   const first = await call<(Entry & {nextOffset?: number|string}) | null>('entry', {
    entryId, ...(revision === undefined ? {} : {revision}), ...(deleted ? {deleted} : {}),
@@ -103,30 +114,23 @@ export function journalClient(invoke: Invoke) {
   }
   return {...draft,body:chunks.join('')};
  }
- async function monthDays(from: number, until: number) {
-  const days = new Set<number>();
-  let cursor: string | undefined;
-  do {
-   const page = await call<{days: number[]; nextCursor: string | null}>('month-days', {from, until, ...(cursor ? {cursor} : {})});
-   for (const day of page.days) days.add(day);
-   cursor = page.nextCursor ?? undefined;
-  } while (cursor);
-  return days;
+ async function monthDays(from:number,until:number,mood:Mood|null,signal:AbortSignal){
+  const page=await prepared<Month>('month-days',{from,until,...(mood?{mood}:{})},undefined,signal);
+  if(page.nextCursor || !page.groups || !page.samples)throw Error("incomplete_month");
+  const items=page.samples.map(([entryId,versionId,revision,day,minutes,mood,body])=>({entryId,versionId,revision,day,minutes,mood,body}));
+  return {items,groups:page.groups};
  }
- let building: Promise<void> | undefined;
- async function find(query: string, cursor?: string) {
-  if (!query) return {items: [], nextCursor: null};
-  if (!cursor) {
-   building ??= (async () => {
-    let next: string | undefined;
-    do {
-     const page = await call<{nextCursor: string | null}>('index', next ? {cursor: next} : {});
-     next = page.nextCursor ?? undefined;
-    } while (next);
-   })().finally(() => {building = undefined;});
-   await building;
+ async function find(query:string,cursor?:string,signal?:AbortSignal) {
+  if (!query) return {items:[],nextCursor:null};
+  if (!cursor) await prepared<{loading?:boolean;nextCursor:string|null}>('index',{},undefined,signal);
+  for (;;) {
+   signal?.throwIfAborted();
+   const page = await call<Page<Entry>>('find',{query,...(cursor?{cursor}:{})});
+   signal?.throwIfAborted();
+   if (page.items.length || !page.nextCursor) return page;
+   if (cursor === page.nextCursor) throw Error("index_stalled");
+   cursor = page.nextCursor;
   }
-  return call<Page<Entry>>('find', {query, ...(cursor ? {cursor} : {})});
  }
  async function importAttachment(file: import("../../../sdk/plugin/assets-client").ImportFile, original?: AssetImportError) {
   const asset = await assets.importAsset(file, original?.identity);

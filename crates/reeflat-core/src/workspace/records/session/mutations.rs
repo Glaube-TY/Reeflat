@@ -1,6 +1,7 @@
 use super::*;
 mod asset;
 mod bulk;
+pub(super) use bulk::ImportProgress;
 mod query;
 mod typed;
 impl Stores {

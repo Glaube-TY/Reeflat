@@ -187,7 +187,13 @@
               "additionalProperties": false
             }
           },
-          "nextCursor": {}
+          "nextCursor": {},
+          "counts": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
         },
         "required": [
           "items",

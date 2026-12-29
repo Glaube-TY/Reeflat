@@ -1,4 +1,8 @@
 {
+  "recordIndexes": [
+    {"collection":"shortcut","field":"title","direction":"asc"},
+    {"collection":"shortcut","field":"kindKey","direction":"asc"}
+  ],
   "storage": {
     "format": 1,
     "types": [

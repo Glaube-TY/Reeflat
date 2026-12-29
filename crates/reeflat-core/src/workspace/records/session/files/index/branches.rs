@@ -345,6 +345,169 @@ fn bucket(extension: &str, mime: &str) -> String {
     format!("{extension}:{}", digest(mime.as_bytes()))
 }
 
+fn created_key(at: i64, title: &str) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{:016x}", (at as u64) ^ (1 << 63));
+    for unit in title.encode_utf16() {
+        write!(&mut key, "{unit:04x}").unwrap();
+    }
+    key
+}
+
+impl Branches<'_> {
+    fn created_range(
+        &self,
+        field: &str,
+        bounds: &(String, String),
+        after: Option<&Boundary>,
+        limit: usize,
+    ) -> Result<Vec<Boundary>> {
+        let start = (&bounds.0, "");
+        let (lower, id) = after.map_or(start, |key| (&key.0, key.1.as_str()));
+        let mut stmt = self.db.prepare_cached(
+            "SELECT text_key,entity_id FROM record_index_rows INDEXED BY record_text_order
+             WHERE collection=? AND field_id=? AND deleted=0 AND (text_key,entity_id)>(?,?) AND text_key<?
+             ORDER BY text_key,entity_id LIMIT ?",
+        )?;
+        Ok(stmt
+            .query_map(
+                params![self.group, field, lower, id, bounds.1, limit],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl Session<'_> {
+    fn project_created(
+        &self,
+        s: &Stores,
+        index: &Branches,
+        file: &str,
+        current: Option<&Control>,
+        at: i64,
+    ) -> Result<()> {
+        if let Some(old) = index.value("entries", file)? {
+            index.remove(&old, file)?;
+            index.remove("entries", file)?;
+        }
+        let Some(c) = current.filter(|c| !c.content_deleted && !c.is_attachment()) else {
+            return Ok(());
+        };
+        let Some(mime) = c.mime.as_deref() else {
+            return Ok(());
+        };
+        let display = self.display(s, c, true)?;
+        let kind = if display.is_some() {
+            "ordered"
+        } else {
+            "missing"
+        };
+        let field = format!("{kind}/{}", bucket(&c.extension, mime));
+        let key = created_key(at, display.as_ref().map_or("", |row| string(row, "title")));
+        index.put(&field, file, &key, c.revision())?;
+        index.put("entries", file, &field, c.revision())
+    }
+
+    fn created_page(&self, s: &Stores, v: &Value, revision: &str, limit: usize) -> Result<Value> {
+        let filter = &v["filter"];
+        let second = |key: &str| -> Result<i64> {
+            let micros =
+                reeflat_contract::wire::parse_utc_time(string(filter, key)).map_err(|_| ARG)?;
+            Ok((micros + 999_999).div_euclid(1_000_000))
+        };
+        let from = second("createdFrom")?;
+        let until = second("createdUntil")?;
+        require(
+            from <= until
+                && string(v, "parentId").is_empty()
+                && v["around"].is_null()
+                && v["descending"] != true
+                && string(v, "mime") == string(filter, "mime"),
+            ARG,
+        )?;
+        let scope = bucket(string(v, "fileExtension"), string(v, "mime"));
+        let field = format!("ordered/{scope}");
+        let bounds = (created_key(from, ""), created_key(until, ""));
+        let model = self.model(s, "creation", &Value::Null)?;
+        let index = Branches {
+            db: &s.db[2],
+            group: model.scope.clone(),
+        };
+        let state = hash(&(
+            &index.group,
+            &s.g.generation,
+            &self.installation,
+            self.authority.reader(),
+            revision,
+            &field,
+            filter,
+            limit,
+        ))?;
+        let signer = &self.root.cursor_key;
+        let sign = |file: &str, position: &str| -> Result<String> {
+            let encoded = URL_SAFE.encode(encode(&(file, digest(position.as_bytes())))?);
+            let signature = hmac::sign(signer, format!("{state}/{encoded}").as_bytes());
+            Ok(format!("{encoded}.{}", URL_SAFE.encode(signature)))
+        };
+        let mut after = None;
+        if let Some(cursor) = v["cursor"].as_str() {
+            let (encoded, signature) = cursor.split_once('.').ok_or(ARG)?;
+            hmac::verify(
+                signer,
+                format!("{state}/{encoded}").as_bytes(),
+                &URL_SAFE.decode(signature).map_err(|_| ARG)?,
+            )
+            .map_err(|_| CONFLICT)?;
+            let (file, previous): (String, String) =
+                serde_json::from_slice(&URL_SAFE.decode(encoded).map_err(|_| ARG)?)
+                    .map_err(|_| ARG)?;
+            if !file.is_empty() {
+                let anchor = index.bounds(&field, &file)?;
+                require(previous == digest(anchor.0.as_bytes()), CONFLICT)?;
+                after = Some(anchor);
+            }
+        }
+        if model
+            .ensure(self, s, revision, |file, current, at| {
+                self.project_created(s, &index, file, current, at)?;
+                Ok(true)
+            })?
+            .is_some()
+        {
+            return Ok(json!({"items":[],"missing":[],"nextCursor":sign("",&id()?)?}));
+        }
+        let mut missing = vec![];
+        for (_, file) in index.created_range(&format!("missing/{scope}"), &bounds, None, 5)? {
+            let c = self.current_file(s, &file)?.ok_or(CONFLICT)?;
+            missing.push(json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash}));
+        }
+        if !missing.is_empty() {
+            return Ok(
+                json!({"items":[],"missing":missing,"nextCursor":sign("",string(&missing[0],"fileId"))?}),
+            );
+        }
+        let mut keys = index.created_range(&field, &bounds, after.as_ref(), limit + 1)?;
+        let next = if keys.len() > limit {
+            keys.pop();
+            let edge = keys.last().ok_or(BAD)?;
+            Some(sign(&edge.1, &edge.0)?)
+        } else {
+            None
+        };
+        let mut items = vec![];
+        for (key, file) in keys {
+            let c = self.current_file(s, &file)?.ok_or(CONFLICT)?;
+            let display = self.display(s, &c, true)?.ok_or(CONFLICT)?;
+            let at = (u64::from_str_radix(key.get(..16).ok_or(BAD)?, 16).map_err(|_| BAD)?
+                ^ (1 << 63)) as i64;
+            require(key == created_key(at, string(&display, "title")), CONFLICT)?;
+            items.push(json!({"fileId":file,"title":display["title"],"createdAt":stamp(at)?}));
+        }
+        Ok(json!({"items":items,"missing":[],"nextCursor":next}))
+    }
+}
+
 impl Session<'_> {
     fn branch_group(&self) -> String {
         format!("@file-branch:{}", self.module)
@@ -401,6 +564,25 @@ impl Session<'_> {
             db,
             group: self.branch_group(),
         };
+        let model = self.model(s, "creation", &Value::Null)?;
+        let created = Branches {
+            db,
+            group: model.scope,
+        };
+        if created.value("status", "source")?.is_some() {
+            for item in items {
+                if item["branch"].is_object() && item["selection"].is_null() {
+                    let file = string(item, "fileId");
+                    let current = self.current_file(s, file)?;
+                    let at: i64 = s.db[1].query_row(
+                        "SELECT created_at FROM managed_files WHERE file_id=?",
+                        [file],
+                        |row| row.get(0),
+                    )?;
+                    self.project_created(s, &created, file, current.as_ref(), at)?;
+                }
+            }
+        }
         if index.value("boundary", "state")?.is_none() {
             return Ok(());
         }
@@ -488,6 +670,10 @@ impl Session<'_> {
         let filter = &v["filter"];
         let tag = string(filter, "tag");
         let category = string(filter, "kind");
+        if category == "created" {
+            require(offset == 0, ARG)?;
+            return self.created_page(s, v, revision, limit);
+        }
         let tags = category == "tags";
         let relation = matches!(category, "backlinks" | "outgoing");
         let pending = category == "pending";

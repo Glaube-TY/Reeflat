@@ -1,5 +1,6 @@
-import {Text,Scroll,View,signal,effect,cleanup,untracked,computed,type ScrollRef,type ViewRef} from "nsh";
-import {revalidation,coldIndicator} from "../../../../apps/ui/shared-controls";
+import {Text,Scroll,View,signal,effect,cleanup,untracked,computed,type ViewRef} from "nsh";
+import {coldIndicator} from "../../../../apps/ui/shared-controls";
+import {StreamList,streamWindow,type WindowRequest} from "../../../../apps/ui/StreamList";
 import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
@@ -8,7 +9,7 @@ import {Segments} from "../../../../apps/ui/SettingsControls";
 import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
 import {allocate,sideWidth} from "../../../../apps/ui/view-resources";
 import {anchored} from "../../../../apps/ui/DateControls";
-import {dayLabel,monthStart,monthEnd,moveDay,moveMonth} from "../../../../apps/ui/date-grid";
+import {dayLabel,monthStart,monthEnd,moveDay} from "../../../../apps/ui/date-grid";
 import {editorProtection} from "../../../../apps/ui/view-host";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {composer,type JournalContext} from "../Composer";
@@ -22,7 +23,6 @@ import {blankEntry,draftFrom,isRejected,journalClient,type Draft,type Entry,type
 const displayModes = {stream: "journal.timeline", day: "journal.day", month: "journal.month2"} as const;
 type ViewMode = keyof typeof displayModes;
 type ToolMode = 'search' | 'memories' | 'trash';
-const noMonths: readonly number[] = [];
 const latestFirst = (left: Entry, right: Entry) => right.day - left.day || latestEntryFirst(left, right);
 
 function groupEntries(entries: Entry[], group: (entry: Entry) => number) {
@@ -42,95 +42,97 @@ export function JournalView(p:ViewProps){
  const client=journalClient(p.session.operation),touch=p.surface().mount!=="desktop",bar=touch?48:36;
  const t:Translate=(key,args)=>translate(p.locale,key,args),width=signal(0),narrow=computed(()=>width()<=680);
  const sidebar=sideWidth("journal-sidebar",308,260,420,.42,width),today=dayNumber(new Date()),day=signal(today),month=computed(()=>monthStart(day()));
- const mode=signal<ViewMode>("stream"),tool=signal<ToolMode|null>(null),filter=signal<Mood|null>(null),earlier=signal<number[]>([]);
- const writing=signal(false),search=signal(""),searchFocused=signal(false),query=signal(""),loading=signal(false),readError=signal(false),revision=signal(0);
+ const mode=signal<ViewMode>("stream"),tool=signal<ToolMode|null>(null),filter=signal<Mood|null>(null);
+ const writing=signal(false),search=signal(""),searchFocused=signal(false),query=signal(""),revision=signal(0);
  const retained=signal<Draft|null>(null),draftReady=signal(false),draftError=signal(false),moving=signal(false),notice=signal(""),protect=editorProtection();
- const cache=monthEntries(client),page=signal<Page<Entry>|undefined>(undefined),current=signal<ReturnType<typeof composer>|undefined>(undefined);
- const restoreRequests=new Map<string,string>(),restoring=signal(""),offsets=new Map<string,number>(),dates=new Map<number,ViewRef>();
- let generation=0,origin="",position=0,editorPosition=0,alive=true,readKey="",lastSaved="",composing=false,returningFromDetail=false;
- let searchInput:ViewRef,reading:ScrollRef,filterButton:ViewRef,moreButton:ViewRef,timer:ReturnType<typeof setTimeout>;
+ const cache=monthEntries(client),current=signal<ReturnType<typeof composer>|undefined>(undefined);
+ const window=streamWindow<Entry,Page<Entry>>(entry=>entry.entryId),{page,busy:loading,error:readError}=window;
+ const restoreRequests=new Map<string,string>(),restoring=signal(""),offsets=new Map<string,number>();
+ let origin="",position=0,editorPosition=0,alive=true,readKey="",composing=false,returningFromDetail=false;
+ let searchInput:ViewRef,reading:((index:number)=>void)|undefined,filterButton:ViewRef,moreButton:ViewRef,timer:ReturnType<typeof setTimeout>;
  const ctx:JournalContext={client,t,touch,get locale(){return p.locale;},get narrow(){return narrow();}};
  const active=()=>p.available&&p.visible!==false&&!writing(),writable=()=>!p.readOnly&&p.available&&draftReady()&&!retained();
  const stream=()=>!tool()&&mode()==="stream",overview=()=>!tool()&&mode()==="month",daily=()=>!tool()&&mode()==="day";
  const present=()=>tool()??mode(),key=()=>present()+":"+(tool()==="search"?query():day());
  const targetDay=()=>mode()==="stream"?today:day(),pending=()=>!!current()?.pending();
- const inline=()=>stream()&&month()===monthStart(today)&&(writable()||pending());
- const scope=()=>tool()?noMonths:stream()?[month(),...earlier()]:overview()||!narrow()?[month()]:noMonths;
  const refresh=()=>revision.set(untracked(revision)+1);
- const token=()=>p.contentRevision+":"+revision();
- const monthPage=()=>{const value=cache.pages().get(month());return value?.revision===token()?value:undefined;};
+ const token=()=>[p.contentRevision,revision(),month(),filter()].join(":");
+ const monthPage=()=>{const value=cache.page();return value?.revision===token()?value:undefined;};
+ const ready=()=>!!monthPage()&&!monthPage()!.failed;
+ const inline=()=>stream()&&month()===monthStart(today)&&(ready()&&writable()||pending());
  const items=()=>monthPage()?.items??[],matches=(entry:Entry)=>!filter()||entry.mood===filter();
  const monthDates=computed(()=>groupEntries(items(),entry=>entry.day));
  const visibleDates=computed(()=>groupEntries(items().filter(matches).sort(latestFirst),entry=>entry.day));
- const streamRows=computed(()=>groupEntries(scope().flatMap(id=>cache.pages().get(id)?.items??[]).sort(latestFirst),entry=>entry.day));
- const historical=computed(()=>[...streamRows()].map(([date,all])=>({date,all,shown:all.filter(matches)})).filter(row=>row.shown.length&&(!inline()||row.date!==today)));
+ const counts=computed(()=>new Map(monthPage()?.groups??[]));
+ const rows=computed(()=>{
+  const sections:Entry[][]=[];
+  for(const entry of window.rows()){
+   if(!matches(entry))continue;
+   const last=sections.at(-1);
+   if(!tool()&&last&&last.length<3&&last[0].day===entry.day)last.push(entry);
+   else sections.push([entry]);
+  }
+  return sections;
+ });
  const empty=(value:number)=>emptyDay(value,month(),monthPage(),writable()&&!moving(),pending());
  const label=()=>calendarLabel(day(),p.locale==="zh");
  function message(text:string){notice.set(text);clearTimeout(timer);timer=setTimeout(()=>notice.set(""),3500);}
  function scroll(y:number){
   position=y;
-  requestAnimationFrame(()=>{if(alive)reading?.scrollTo({y,animated:false});});
+  requestAnimationFrame(()=>{if(alive)reading?.(y);});
  }
  function choose(next:ViewMode,action:ToolMode|null=null){
   offsets.set(present(),position);tool.set(action);mode.set(next);scroll(offsets.get(present())??0);
  }
  function toggle(value:ToolMode){choose(mode(),tool()===value?null:value);}
  function select(value:number){
-  if(monthStart(value)!==month())earlier.set([]);
   day.set(value);
  }
  function navigate(value:number){select(value);scroll(0);}
  function changeMonth(value:number){navigate(value+Math.min(day()%100,monthEnd(value)%100)-1);}
  function calendarDay(value:number){
   select(value);
-  if(overview()&&!narrow()){choose("day");return;}
-  if(!stream())return;
-  const node=dates.get(value);
-  if(!node||!(inline()&&value===today||historical().some(item=>item.date===value))){choose("day");scroll(0);return;}
-  void Promise.all([node.measure(),reading.measure()]).then(([from,to])=>{
-   if(from&&to&&day()===value)scroll(Math.max(0,position+from.pagePosition.y-to.pagePosition.y-12));
+  if(overview()||stream()){
+   const index=rows().findIndex(row=>row[0].day===value);
+   if(stream()&&index>=0)scroll(index);
+   else if(!overview()||!narrow()){choose("day");scroll(0);}
+  }
+ }
+ const read=({cursor,signal}:WindowRequest)=>{
+  if(tool()==="search")return client.find(query(),cursor,signal);
+  const mood=filter()??undefined;
+  const input=tool()==="trash"?{deleted:true}:tool()==="memories"?{anniversary:day()%10000,before:day()}:
+   stream()?{from:10101,through:monthEnd(month()),mood}:{day:day(),mood};
+  return client.entries(input,cursor,signal);
+ };
+ const cold=coldIndicator(()=>loading()&&!page());
+ effect(()=>{
+  const version=token();
+  if(active()&&!tool())untracked(()=>void cache.read(month(),version,filter()));else cache.cancel();
+ });
+ effect(()=>{
+  const scope=(stream()?month():key())+":"+filter(),enabled=active()&&(!overview()||narrow())&&(tool()!=="search"||!!query());
+  token();
+  untracked(()=>{
+   if(!enabled){if(!p.available||!writing()&&p.visible!==false)window.reset();else window.cancel();return;}
+   if(readKey!==scope)void window.start(read);
+   else void window.refresh(read);
+   readKey=scope;
   });
- }
- const read=(cursor?:string)=>tool()==="search"?client.find(query(),cursor):client.entries(tool()==="trash"?{deleted:true}:tool()==="memories"?{anniversary:day()%10000,before:day()}:{day:day()},cursor);
- const enqueue=revalidation(),cold=coldIndicator(()=>loading()&&!page());
- function load(more=false){
-  const scope=key();
-  return enqueue(scope,async()=>{if(scope===key()&&active())await fetchEntries(more);});
- }
- async function fetchEntries(more:boolean){
-  const serial=++generation,previous=readKey===key()?page():undefined;
-  readKey=key();loading.set(true);readError.set(false);
-  if(!previous)page.set(undefined);
-  try{
-   const first=await read(more?previous?.nextCursor??undefined:undefined);
-   if(serial!==generation)return;
-   const result=more?{...first,items:[...previous?.items??[],...first.items]}:first;
-   while(result.nextCursor&&(result.items.length<(previous?.items.length??0)||daily()&&lastSaved&&!result.items.some(row=>row.entryId===lastSaved))){
-    const next=await read(result.nextCursor);
-    if(serial!==generation)return;
-    result.items.push(...next.items);result.nextCursor=next.nextCursor;
-   }
-   lastSaved="";page.set(result);
-  }catch{if(serial===generation)readError.set(true);}finally{if(serial===generation)loading.set(false);}
- }
- effect(()=>{
-  const months=scope(),version=token();
-  if(active()&&months.length)untracked(()=>void cache.read(months,version));else cache.cancel();
  });
- effect(()=>{
-  key();token();
-  if(active()&&(tool()||daily())&&(tool()!=="search"||query()))untracked(()=>void load());
-  else{generation++;loading.set(false);readError.set(false);if(!p.available||tool()==="search")page.set(undefined);}
- });
+ function step(back=false){
+  if(!active()||loading())return;
+  return back?window.previous():window.next();
+ }
  const share=(entry:Entry)=>p.available&&entry.revision?p.assistant?.share({pluginKey:"journal",entityId:entry.entryId,title:dateInput(entry.day)+" "+t("journal.journal")})??Promise.resolve():Promise.resolve();
  function replace(value:Draft,recovered=false){
   current()?.dispose();
   current.set(composer({...ctx,get narrow(){return narrow();},get locale(){return p.locale;},get jot(){return !writing();},get targetDay(){return targetDay();},
    get showDate(){return stream()&&month()!==monthStart(today);},get readOnly(){return !writable();},
    onSaved:entry=>{
-    if(daily()){lastSaved=entry.entryId;if(writing())select(entry.day);}
-    cache.update(entry.entryId,{...entry,body:[...entry.body.slice(0,720)].slice(0,360).join("")});refresh();
-   },onRemove:id=>{cache.update(id);refresh();void reset();},onClose:()=>void back(),onExpand:enter,onShare:p.assistant?share:undefined},value,recovered));
+    if(daily()&&writing())select(entry.day);
+    refresh();
+   },onRemove:()=>{refresh();void reset();},onClose:()=>void back(),onExpand:enter,onShare:p.assistant?share:undefined},value,recovered));
  }
  async function init(recover=false){
   if(moving())return;
@@ -198,7 +200,7 @@ export function JournalView(p:ViewProps){
   }else if(target.create&&!await open())throw Error("create_failed");
  },async()=>(!moving()||returningFromDetail)&&(!current()||(await current()!.close()).allowed),back,()=>!moving()&&!current());
  effect(()=>protect(!!current()?.dirty()));
- cleanup(()=>{alive=false;generation++;clearTimeout(timer);cache.cancel();current()?.dispose();protect(false);});
+ cleanup(()=>{alive=false;window.cancel();clearTimeout(timer);cache.cancel();current()?.dispose();protect(false);});
  async function restore(entry:Entry){
   if(restoring()||p.readOnly)return;
   restoring.set(entry.entryId);
@@ -281,67 +283,68 @@ export function JournalView(p:ViewProps){
  }
  function overviewPanel(){
   return <View style={{paddingHorizontal:narrow()?12:24,paddingTop:narrow()?4:20}}>
-   <JournalCalendar ctx={ctx} overview day={day()} today={today} rows={visibleDates()} select={calendarDay} change={changeMonth} open={open} empty={empty} add={write}/>
+   <JournalCalendar ctx={ctx} overview day={day()} today={today} counts={counts()} mood={filter()} rows={visibleDates()} select={calendarDay} change={changeMonth} open={open} empty={empty} add={write}/>
    {narrow()&&<View class="flex-row items-center" style={{gap:5,marginTop:8}}>
     <Text style={title()}>{label().title}</Text><Text style={secondary()}>{"· "+label().weekday}</Text>
     {touch&&empty(day())&&<Button variant="icon" icon="reeflat-add" width={44} height={44} size={16} color={theme()["text-muted"]} label={t("journal.writeOnDate",[dayLabel(day(),p.locale)])} press={()=>{if(empty(day()))write(day());}}/>}
    </View>}
   </View>;
  }
- const lastMonth=()=>earlier().at(-1)??month(),previous=()=>moveMonth(lastMonth(),-1),lastPage=()=>cache.pages().get(lastMonth());
  function feedback(text:string){return <Text role="status" style={{color:theme()["text-muted"],fontSize:13,padding:10}}>{text}</Text>;}
  function entries(rows:Entry[],date=false){
   return rows.map((entry,index)=><View style={{borderTopWidth:tool()&&(index>0||tool()==="memories")?1:0,borderColor:theme()["border-soft"]}}><EntryCard entry={entry} showDate={date} ctx={ctx} open={open}
    restore={tool()==="trash"?()=>void restore(entry):undefined} disabled={p.readOnly||!!restoring()} pending={restoring()!==entry.entryId&&restoreRequests.has(entry.entryId)}/></View>);
  }
- function results(){
-  const list=(page()?.items??[]).filter(matches);
-  if(!list.length&&!loading()&&page()&&!page()?.nextCursor&&!readError())return feedback(t(filter()?"journal.noEntriesMatchTheMoodFilter":tool()==="search"?"journal.noMatchingEntries":tool()==="trash"?"journal.noDeletedEntries":tool()==="memories"?"journal.noPastEntriesOnThisDate":"journal.noEntriesForThisDay"));
-  if(tool()==="memories")return [...groupEntries(list.sort(latestFirst),entry=>Math.floor(entry.day/10000))].map(([year,group])=><View style={{marginTop:20}}><Text style={{...title(),paddingBottom:8}}>{t("journal.calendarYear",[year])}</Text>{entries(group)}</View>);
-  if(daily())return list.length?<DayCard day={day()} ctx={ctx} today={today} all={page()!.items} items={list.sort((a,b)=>latestEntryFirst(b,a))} open={open}/>:null;
-  return entries(list,true);
+ const spacing=()=>({width:"100%" as const,maxWidth:mode()==="stream"?900:720,alignSelf:"center" as const,paddingHorizontal:narrow()?12:20});
+ function render(row:Entry[],index:number){
+  const date=row[0].day;
+  return <View style={spacing()}>
+   {stream()||daily()?<DayCard day={date} ctx={ctx} today={today} first={!inline()&&!index} last={index===rows().length-1} timeline={stream()}
+    items={row} all={row} open={open} write={stream()&&date!==today&&writable()&&!pending()?()=>write(date):undefined}/>:
+    <>{tool()==="memories"&&<Text style={{...title(),paddingVertical:8}}>{t("journal.calendarYear",[Math.floor(date/10000)])}</Text>}{entries(row,!!tool())}</>}
+  </View>;
  }
- const spacing=()=>({width:"100%" as const,maxWidth:mode()==="stream"?900:720,alignSelf:"center" as const});
- function feed(){
-  return <View style={{paddingVertical:8,paddingBottom:24,...spacing()}}>
-   {inline()?<DayCard day={today} ctx={ctx} today={today} first last={!historical().length} timeline all={streamRows().get(today)??[]} items={(streamRows().get(today)??[]).filter(matches)}
-    bind={node=>dates.set(today,node)} open={open} jot={()=>current()?.jot(true)} jotMood={current()?.item().mood}/>:
-    (writable()||pending())&&(!tool()||pending())&&(!overview()||narrow()||pending())&&<View style={{marginBottom:daily()?0:12}}>{current()?.jot(false)}</View>}
-   {stream()&&<>
-    {historical().map(({date,all,shown},index)=><DayCard day={date} today={today} items={shown} all={all} timeline ctx={ctx} first={!inline()&&!index} last={index===historical().length-1}
-     bind={node=>dates.set(date,node)} open={open} write={date!==today&&writable()&&!pending()?()=>write(date):undefined}/>)}
-    {!!monthPage()&&!monthPage()!.cursor&&!monthPage()!.failed&&!historical().length&&(!inline()||filter()&&!streamRows().get(today)?.some(matches))&&feedback(t(filter()?"journal.noEntriesMatchTheMoodFilter":"journal.noEntriesThisMonth"))}
-    {!!previous()&&!!lastPage()&&!lastPage()!.cursor&&!lastPage()!.failed&&<Button alignStart variant="text" fontSize={13} color={theme()["text-muted"]} height={bar}
-     label={t(earlier().length?"journal.loadEarlierEntries":"journal.viewPreviousMonth")} press={()=>earlier.set([...earlier(),monthStart(previous()!)])}/>}
-   </>}
-   {overview()&&narrow()&&<>{entries(visibleDates().get(day())??[])}
-    {!!monthPage()&&!monthPage()!.cursor&&!monthPage()!.failed&&!visibleDates().get(day())&&feedback(t(filter()?"journal.noEntriesMatchTheMoodFilter":"journal.noEntriesForThisDay"))}</>}
-   {(daily()||!!tool())&&<>{results()}{!!page()?.nextCursor&&<Button variant="text" height={bar} label={t("journal.moreEntries2")} disabled={loading()} press={()=>load(true)}/>}</>}
-   {(cold()||(stream()||overview())&&(!lastPage()||lastPage()?.cursor)&&!lastPage()?.failed)&&feedback(t(tool()==="search"?"journal.searching":"journal.loadingEntries"))}
-   {(readError()||scope().some(value=>cache.pages().get(value)?.failed))&&<View class="flex-row items-center">{feedback(t("journal.readingIncomplete"))}<Button height={bar} label={t("journal.retry")} variant="text" press={refresh}/></View>}
+ function top(){
+  return <View>
+   <View style={spacing()}>{browse()}</View>
+   {overview()&&overviewPanel()}
+   <View style={{paddingVertical:8,...spacing()}}>
+    {inline()?<DayCard day={today} ctx={ctx} today={today} first last={!rows().length} timeline all={monthDates().get(today)??[]} items={[]}
+     open={open} jot={()=>current()?.jot(true)} jotMood={current()?.item().mood}/>:
+     (ready()&&writable()||pending())&&(!tool()||pending())&&(!overview()||narrow()||pending())&&<View style={{marginBottom:daily()?0:12}}>{current()?.jot(false)}</View>}
+    {window.back()&&<Button variant="text" height={bar} label={p.locale==="zh"?"上一组":"Previous entries"} disabled={loading()} press={()=>step(true)}/>}
+   </View>
+  </View>;
+ }
+ function bottom(){
+  return <View style={{...spacing(),paddingBottom:24}}>
+   {(!overview()||narrow())&&!rows().length&&!loading()&&!!page()&&!window.more()&&!window.back()&&!readError()&&
+    feedback(t(filter()?"journal.noEntriesMatchTheMoodFilter":tool()==="search"?"journal.noMatchingEntries":tool()==="trash"?"journal.noDeletedEntries":tool()==="memories"?"journal.noPastEntriesOnThisDate":stream()?"journal.noEntriesThisMonth":"journal.noEntriesForThisDay"))}
+   {(cold()||!tool()&&!monthPage())&&feedback(t(tool()==="search"?"journal.searching":"journal.loadingEntries"))}
+   {!!readError()||!tool()&&monthPage()?.failed?<View class="flex-row items-center">{feedback(t("journal.readingIncomplete"))}<Button height={bar} label={t("journal.retry")} variant="text" press={refresh}/></View>:
+    window.more()&&<Button variant="text" height={bar} label={t(stream()?"journal.loadEarlierEntries":"journal.moreEntries2")} disabled={loading()} press={()=>step()}/>}
   </View>;
  }
  function summary(){
-  const days=monthDates().size,total=items().length;
+  const days=counts().size,totals=[...counts().values()].flat(),total=totals.reduce((sum,[,count])=>sum+count,0);
   return <View style={{borderTopWidth:1,borderColor:theme()["border-soft"],marginTop:16,paddingTop:16,gap:8}}>
    <Text style={secondary()}>{total?t(days===1?total===1?"journal.monthSummaryOneDayOneEntry":"journal.monthSummaryOneDayManyEntries":total===1?"journal.monthSummaryManyDaysOneEntry":"journal.monthSummaryManyDaysManyEntries",[days,total]):t("journal.noEntriesThisMonth")}</Text>
    <View class="flex-row" style={{flexWrap:"wrap",gap:4}}>
-    {moodOptions.map(value=>{const count=items().filter(item=>item.mood===value).length;return count?<MoodButton label={moodLabel(value,t)} count={count} value={value} active={filter()===value} touch={touch} change={()=>filter.set(filter()===value?null:value)}/>:null;})}
+    {moodOptions.map(value=>{const count=totals.reduce((sum,[key,count])=>sum+(key===value?count:0),0);return count?<MoodButton label={moodLabel(value,t)} count={count} value={value} active={filter()===value} touch={touch} change={()=>filter.set(filter()===value?null:value)}/>:null;})}
    </View>
   </View>;
  }
  return <View class="flex-1" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>width.set(event.bounds.size.width)}>
   {writing()?<View class="flex-1" style={{paddingHorizontal:narrow()?12:20}}>{current()?.full()}</View>:<>
    {heading()}<View class="flex-row flex-1">
-    <Scroll style={{flex:1,backgroundColor:theme().canvas}} ref={node=>reading=node} onScroll={event=>{position=event.offset.y;}}>
-     <View style={{paddingHorizontal:narrow()?12:20}}><View style={spacing()}>{browse()}</View></View>
-     {overview()&&overviewPanel()}
-     <View style={{paddingHorizontal:narrow()?12:20}}>{feed()}</View>
-    </Scroll>
+    <View class="flex-1" style={{backgroundColor:theme().canvas}}>
+     <StreamList rows={rows()} identify={row=>row[0].entryId} render={render} estimatedItemSize={156} header={top} footer={bottom} enabled={active()}
+      onStart={()=>void step(true)} onEnd={()=>void step()} bind={move=>reading=move} onVisible={id=>{window.mark(id);position=rows().findIndex(row=>row[0].entryId===id);}}/>
+    </View>
     {!tool()&&!narrow()&&!overview()&&<View style={{width:sidebar.width(),borderLeftWidth:1,borderColor:theme()["border-soft"]}}>
      <Scroll class="flex-1"><View style={{padding:16}}>
-      <JournalCalendar ctx={ctx} today={today} day={day()} rows={monthDates()} select={calendarDay} change={changeMonth} open={open}/>
-      {!!monthPage()&&!monthPage()!.cursor&&!monthPage()!.failed&&summary()}
+      <JournalCalendar ctx={ctx} today={today} day={day()} counts={counts()} rows={monthDates()} select={calendarDay} change={changeMonth} open={open}/>
+      {ready()&&summary()}
      </View></Scroll>
      <View class="absolute" style={{left:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name="journal-sidebar" edge="start" container={width()} width={sidebar.width()} min={260} max={420} onResize={sidebar.resize} onCommit={sidebar.commit}/></View>
     </View>}

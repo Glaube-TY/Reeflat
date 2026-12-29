@@ -26,7 +26,7 @@ fn service_contracts() -> Result<()> {
     with_services(|host, api, _, _| {
         let mut descriptors = BTreeMap::new();
         let mut manifests = BTreeMap::new();
-        for (key, total) in PLUGINS.into_iter().zip([16, 10, 22, 21]) {
+        for (key, total) in PLUGINS.into_iter().zip([19, 10, 22, 21]) {
             let binding = host.binding(key)?;
             let registered = host
                 .scoped(actor(&binding))
@@ -59,7 +59,7 @@ fn service_contracts() -> Result<()> {
                 Err(CONFLICT)
             );
         }
-        assert_eq!(descriptors.len(), 69);
+        assert_eq!(descriptors.len(), 72);
         println!(
             "CONTRACT_DIRECTORY {}",
             json!({"descriptors":descriptors,"manifests":manifests})

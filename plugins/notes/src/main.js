@@ -195,16 +195,30 @@ async function noteSummary(file, deleted = false) {
   const value = rememberSummary(header.file, header.fields);
   return {...value, tags: [...value.tags]};
 }
-registerNotes('calendar-items', async ({from,until,locale,summary,cursor}) => {
+registerNotes('calendar-items', async ({from,until,fromDay,untilDay,locale,summary,cursor}) => {
   const duration = Date.parse(until)-Date.parse(from);
   if (!(duration>0 && duration<=372*86400000) || !['en','zh'].includes(locale)) rejectOperation('invalid_argument');
-  const page = await listFiles({fileExtension:'md',createdFrom:from,createdUntil:until,limit:4,...(cursor ? {cursor} : {})});
-  const items = [];
-  for (const file of page.items) {
-    if (!isNoteFile(file)) continue;
-    const title = summary ? (translate(locale, "notes.note")) : (await noteSummary(file)).title;
-    items.push({id:file.fileId,title,start:file.createdAt,label:translate(locale, "notes.created")});
+  if (summary) {
+    const days = (Date.parse(untilDay)-Date.parse(fromDay))/86400000;
+    if (cursor || !Number.isInteger(days) || days < 1 || days > 372 || (days > 1 && days*86400000 !== duration)) rejectOperation('invalid_argument');
+    const dayBoundaries = Array.from({length:days+1},(_,i)=>i === days ? until : new Date(Date.parse(from)+i*86400000).toISOString());
+    const {counts} = await listFiles({fileExtension:'md',dayBoundaries});
+    return {items:[],nextCursor:null,counts};
   }
+  const filter = {kind:'created',mime:'text/markdown',createdFrom:from,createdUntil:until};
+  const plan = {parentId:'',fileExtension:'md',mime:filter.mime,filter,limit:4,...(cursor ? {cursor} : {})};
+  let page = await fileBranch(plan);
+  if (page.missing.length) {
+    const projections = [];
+    for (const file of page.missing) {
+      const header = await readNoteHeader(file.fileId,file.revision);
+      if (header.file.versionId!==file.versionId || header.file.contentHash!==file.contentHash) rejectOperation('conflict');
+      projections.push(branchProjection(header.file,rememberSummary(header.file,header.fields)));
+    }
+    await persistBranchProjections(projections);
+    page = await fileBranch(plan);
+  }
+  const items = page.items.map(file=>({id:file.fileId,title:file.title,start:file.createdAt,label:translate(locale,"notes.created")}));
   return {items,nextCursor:page.nextCursor};
 });
 

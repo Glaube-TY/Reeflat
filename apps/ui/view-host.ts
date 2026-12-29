@@ -70,7 +70,7 @@ const revisions=new Map<string,number>();
 const versionOf=(key:string)=>pageGeneration+"/"+(revisions.get(key)??0);
 const restricted=/draft|password|secret|credential|authorization|cookie|token|base64|attachment|outcome|pending|ticket|privatekey|api[-_]?key|verification|body-read|binary|transfer|^(?:read|entry|open|launch|rebuild|export)$|(?:^|-)open-|^open-|^get-file|^download|^resource/i;
 export function pageValue(value:unknown){
- if(!value||typeof value!=="object")return;
+ if(!value||typeof value!=="object"||"pending" in value&&value.pending===true||"progressCursor" in value||"snapshot" in value)return;
  const encoded=JSON.stringify(value);
  if(encoded.length<=65536&&!/"[^"]*(?:password|secret|credential|authorization|cookie|token|base64|privatekey|api[-_]?key|verificationcode|filebytes|filecontent|rawfile|attachmentbytes)[^"]*"\s*:/i.test(encoded))return encoded;
 }

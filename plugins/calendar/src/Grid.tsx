@@ -4,11 +4,10 @@ import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {controlColors} from "../../../apps/ui/control-colors";
 import {ring} from "../../../apps/ui/ShellControls";
 import {blend,dayLabel,dayNumber,dateInput,monthStart,monthWeeks,months,weekdays} from "../../../apps/ui/date-grid";
-import {calendarDate} from "../../journal/src/dates.js";
 import {dayKey,addDays} from "./dates.js";
-import {entryText,hour,initialTimelineOffset,slots,type Period,type RecordItem} from "./calendar";
+import {dateValue,entryText,hour,initialTimelineOffset,slots,type Period,type RecordItem} from "./calendar";
 
-type Grid={width:number;height:number;touch:boolean;locale:"zh"|"en";span:Period;days:Map<string,RecordItem[]>;show:(day:Date,node:ViewRef)=>void};
+type Grid={width:number;height:number;touch:boolean;locale:"zh"|"en";span:Period;days:Map<string,RecordItem[]>;counts:Map<string,number>;more:Set<string>;show:(day:Date,node:ViewRef)=>void};
 const muted=()=>theme()["text-muted"];
 function surface(color:string,ratio:number){
  return blend(color,theme().surface,ratio);
@@ -54,8 +53,11 @@ function Month(p:{grid:Grid;month:number;width:number;mini:boolean;multi:boolean
  const size=()=>p.width/7;
  const extra=computed(()=>weeks().map(days=>{
   if(p.mini)return 0;
-  const count=Math.max(...days.map(day=>day?g.days.get(dateInput(day))?.length??0:0));
-  return count?Math.min(2,count)*23+(count>2?19:0)+10:0;
+  return Math.max(0,...days.map(day=>{
+   if(!day)return 0;
+   const key=dateInput(day),count=g.counts.get(key)??0,visible=Math.min(2,g.days.get(key)?.length??0);
+   return count||g.more.has(key)?visible*23+(count>visible||g.more.has(key)?19:0)+10:0;
+  }));
  }));
  const rowHeight=(index:number)=>p.mini?p.multi?(g.touch?46:42):Math.max(44,Math.floor(p.width/8.7)):Math.max(40,(g.height-26-extra().reduce((a,b)=>a+b,0))/weeks().length)+extra()[index];
  function week(days:(number|null)[],index:number){
@@ -65,14 +67,14 @@ function Month(p:{grid:Grid;month:number;width:number;mini:boolean;multi:boolean
   return <View class="flex-row" style={{height:rowHeight(index)}}>
    {cells.map((day,i)=>{
     let node:ViewRef;
-    const count=lists[i].length;
+    const key=day?dateInput(day):"",count=g.counts.get(key)??0,visible=Math.min(2,lists[i].length),more=g.more.has(key);
     return <View role={day?"button":undefined} focusable={!!day} focusVisibleStyle={ring()} ref={value=>node=value}
      accessibilityLabel={day?[dayLabel(day,g.locale),...lists[i].map(row=>row.title)].join(" · "):undefined}
-     onPress={()=>{if(day)g.show(calendarDate(day),node);}}
+     onPress={()=>{if(day)g.show(dateValue(key),node);}}
      style={{width:size(),borderBottomWidth:1,borderRightWidth:1,borderColor:border(),alignItems:"flex-end",backgroundColor:day?tint(day===today,i):theme().surface,overflow:"hidden"}}>
       {!!day&&<View style={{marginTop:day===today?4:0,marginRight:day===today?4:2}}><NumberBadge suffix={g.locale==="zh"} value={day%100} today={day===today} size={p.mini?22:26}/></View>}
-      {p.mini&&count>0&&<Text style={{alignSelf:"center",fontSize:small,color:theme()["text-secondary"]}}>{count}</Text>}
-      {!p.mini&&count>2&&<Text style={{marginTop:47,marginLeft:5,alignSelf:"flex-start",fontSize:small,color:theme().text}}>+{count-2}</Text>}
+      {p.mini&&(count>0||more)&&<Text style={{alignSelf:"center",fontSize:small,color:theme()["text-secondary"]}}>{String(count)+(more?"+":"")}</Text>}
+      {!p.mini&&(count>visible||more)&&<Text style={{marginTop:visible*23+1,marginLeft:5,alignSelf:"flex-start",fontSize:small,color:theme().text}}>{(count>visible?"+"+(count-visible):"")+(more?"…":"")}</Text>}
     </View>;
    })}
    {bars.map(bar=><View style={{pointerEvents:"none",position:"absolute",top:(cells[bar.index]===today?37:29)+bar.line*23,left:size()*bar.index+2,width:size()*bar.span-4}}>
@@ -116,7 +118,9 @@ export function Timeline(p:Grid&{week:boolean}){
  const axis=52,minimum=p.touch?56:46;
  const days=computed(()=>indexes(p.week?7:1).map(index=>{
   const date=addDays(p.span.start,index),items=p.days.get(dayKey(date))??[];
-  return {date,all:items.filter(item=>item.start.length===10),blocks:slots(items,date,p.touch)};
+  const missing=(p.counts.get(dayKey(date))??0)-items.length;
+  const suffix=missing>0?" +"+missing:p.more.has(dayKey(date))?" …":"";
+  return {date,suffix,all:items.filter(item=>item.start.length===10),blocks:slots(items,date,p.touch)};
  }));
  const lines=()=>Math.min(2,Math.max(...days().map(day=>day.all.length)));
  const width=()=>Math.max((p.width-axis)/days().length,p.week?58:0,...days().map(day=>Math.max(1,...day.blocks.map(block=>block.count))*minimum+6));
@@ -139,7 +143,7 @@ export function Timeline(p:Grid&{week:boolean}){
   const style=()=>({width:width(),borderRightWidth:1,borderColor:border(),backgroundColor:tint(current(),weekdayIndex)});
   if(part==="heading")return <View ref={node=>origin=node} focusable role="button" accessibilityLabel={label()} focusVisibleStyle={ring()} onFocus={()=>reveal(index)} onPress={()=>p.show(date,origin)}
    class="items-center justify-center" style={{...style(),height:headingHeight,gap:4,backgroundColor:theme().surface}}>
-   <Text style={{color:muted(),fontSize:small,fontWeight:600}}>{weekday(weekdayIndex,p.locale==="zh")}</Text>
+   <Text style={{color:muted(),fontSize:small,fontWeight:600,numberOfLines:1,textOverflow:"ellipsis"}}>{weekday(weekdayIndex,p.locale==="zh")+day.suffix}</Text>
    <NumberBadge size={28} large value={date.getDate()} today={current()}/>
   </View>;
   if(part==="all")return <View ref={node=>origin=node} focusable role="button" accessibilityLabel={[label(),...day.all.map(item=>item.title)].join(" · ")}

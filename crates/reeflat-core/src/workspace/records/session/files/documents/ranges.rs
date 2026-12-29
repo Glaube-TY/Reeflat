@@ -5,6 +5,39 @@ use ring::{
 };
 use std::time::Instant;
 
+impl Control {
+    pub(in crate::workspace::records::session::files) fn index_bytes(
+        &self,
+        s: &Stores,
+        offset: u64,
+    ) -> Result<Vec<u8>> {
+        if !self.external() {
+            require(offset == 0, BAD)?;
+            return self.bytes(s);
+        }
+        require(offset < self.size && offset % (BLOCK as u64) == 0, BAD)?;
+        let check = Error("file_index_seal_required");
+        let seal = seal(&s.db[3], self)?.ok_or(check)?;
+        let table = signatures(&s.path, self);
+        require(present(&table)?, check)?;
+        let mut tags = open_file(&table)?;
+        let block = offset / (BLOCK as u64);
+        tags.seek(SeekFrom::Start(block.checked_mul(32).ok_or(BAD)?))?;
+        let mut tag = [0; 32];
+        tags.read_exact(&mut tag).map_err(|_| check)?;
+        let mut input = open_file(&s.path.join("files").join(self.relative_object()))?;
+        require(input.metadata()?.len() == self.size, MISMATCH)?;
+        input.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; (self.size - offset).min(BLOCK as u64) as usize];
+        input.read_exact(&mut bytes)?;
+        require(
+            signature(binding(&seal.key, self), block, &bytes).as_ref() == tag,
+            check,
+        )?;
+        Ok(bytes)
+    }
+}
+
 struct Seal {
     key: [u8; 32],
     revisions: Value,

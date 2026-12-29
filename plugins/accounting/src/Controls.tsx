@@ -9,8 +9,9 @@ import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import type {TextKey,Writes,Invoke} from "./client";
 import type {Account} from "./model";
 
+type PagerSource={current:()=>{previousCursor?:string|null;nextCursor:string|null}|undefined;error:()=>boolean;loading:()=>boolean;read:(cursor?:string)=>Promise<void>};
 export type Ledger={t:(key:TextKey,...args:number[])=>string;locale:"zh"|"en";touch:boolean;compact:()=>boolean;writes:Writes;invoke:Invoke;
- accounts:()=>Account[];tell:(key:TextKey)=>void;check:()=>Promise<void>;reload:()=>void;revision:()=>number;active:()=>boolean};
+ retainAccounts:(ids:string[])=>void;ensureAccounts:(row:{accountId:string;targetId:string|null})=>Promise<boolean>;accountPage:PagerSource;accounts:()=>Account[];tell:(key:TextKey)=>void;check:()=>Promise<void>;reload:()=>void;revision:()=>number;active:()=>boolean};
 type Content=JSX.Element;
 export const secondary=()=>({fontSize:12.13,lineHeight:18,color:theme()["text-secondary"]});
 export const categories:TextKey[]=["category.food","category.shopping","category.transport","category.housing","category.health","category.leisure","category.salary","other"];
@@ -49,11 +50,12 @@ export function Action(p:Common&{press:()=>unknown;primary?:boolean;row?:boolean
    width={p.ctx.touch&&!p.primary&&p.label.length<=3?44:undefined} disabled={p.disabled} press={p.press}/>}
  </View>;
 }
-export function Select(p:Common&{value:string;options:readonly (readonly [string,string])[];change:(value:string)=>void}){
+export function Select(p:Common&{pagedAccounts?:string[];value:string;options:readonly (readonly [string,string])[];change:(value:string)=>void}){
  let anchor:ViewRef;
  function open(){
+  if(p.pagedAccounts)p.ctx.retainAccounts(p.pagedAccounts);
   void anchored(anchor,"accounting-select",264,close=><>{p.options.map(([value,label])=>
-   <Button alignStart variant="ghost" label={label} selected={value===p.value} height={p.ctx.touch?44:36} press={()=>{close();p.change(value);}}/>)}</>);
+   <Button alignStart variant="ghost" label={label} selected={value===p.value} height={p.ctx.touch?44:36} press={()=>{close();p.change(value);}}/>)}{p.pagedAccounts&&<Pager ctx={p.ctx} page={p.ctx.accountPage}/>}</>);
  }
  return <View ref={node=>anchor=node} focusable role="button" accessibilityLabel={p.label} disabled={p.disabled} focusVisibleStyle={ring()} onPress={open}
   class="flex-row items-center" style={{...controlSurface(p.soft),height:p.ctx.touch?48:36,paddingHorizontal:10,borderRadius:parseFloat(theme()["select-radius"]),backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}>
@@ -119,5 +121,14 @@ export function Empty(p:{label:string;account?:boolean}){
  return <View class="items-center justify-center" style={{gap:8,paddingVertical:40}}>
   <Icon name={p.account?"reeflat-account":"reeflat-inbox"} size={28} color={theme()["text-muted"]}/>
   <Text style={{fontSize:14,color:theme()["text-secondary"]}}>{p.label}</Text>
+ </View>;
+}
+
+export function Pager(p:{ctx:Ledger;page:PagerSource}){
+ const {ctx,page}=p;
+ return <View class="flex-row items-center justify-end" style={{gap:8}}>
+  {!!page.current()?.previousCursor&&<Action ctx={ctx} label={ctx.t("previousPage")} disabled={page.loading()} press={()=>page.read(page.current()?.previousCursor??undefined)}/>}
+  {!!page.current()?.nextCursor&&<Action ctx={ctx} label={ctx.t("nextPage")} disabled={page.loading()} press={()=>page.read(page.current()?.nextCursor??undefined)}/>}
+  {page.error()&&<Action ctx={ctx} label={ctx.t("reload")} press={()=>page.read()}/>}
  </View>;
 }

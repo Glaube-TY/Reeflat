@@ -42,6 +42,7 @@ export interface Entry extends Version {
  occurrence?: {scheduleId: string; day: string};
 }
 export interface Budget extends Version {
+ spent?:string;
  budgetId: string;
  month: string;
  currency: Currency;
@@ -68,6 +69,7 @@ export interface DueBill extends Schedule {
 export interface Page<T> {
  items: T[];
  nextCursor: string | null;
+ previousCursor?: string | null;
  totalCount: number;
  state: string;
 }
@@ -123,40 +125,6 @@ export function postings(entry: PostingEntry): [string, number][] {
 
 export function categoriesFor(entry: Pick<Entry, 'amountMinor' | 'category' | 'parts'>): Part[] {
  return entry.parts ?? (entry.category ? [{category:entry.category,amountMinor:entry.amountMinor}] : []);
-}
-
-export function billDay(start: string, frequency: Schedule['frequency'], index: number): string | null {
- const [year, month, day] = start.split('-').map(Number);
- const target = frequency === 'weekly'
-  ? new Date(Date.UTC(year, month - 1, day + 7 * index))
-  : new Date(Date.UTC(year, month - 1 + (frequency === 'yearly' ? 12 : 1) * index, 1));
- if (!Number.isFinite(target.valueOf()) || target.getUTCFullYear() > 9999) return null;
- if (frequency !== 'weekly') {
-  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(day, last));
- }
- return target.toISOString().slice(0,10);
-}
-
-export function nextBill(schedule: Pick<Schedule,'day'|'frequency'|'active'>, recorded: ReadonlySet<string>): string | null {
- if (!schedule.active) return null;
- for (let index = 0; index <= recorded.size; index++) {
-  const day = billDay(schedule.day,schedule.frequency,index);
-  if (!day || !recorded.has(day)) return day;
- }
- return null;
-}
-
-export function balances(rows: Iterable<{currency: Currency; minor: number | bigint}>) {
- const totals = new Map<Currency, {assets: bigint; liabilities: bigint}>();
- for (const {currency, minor} of rows) {
-  const current = totals.get(currency) ?? { assets: 0n, liabilities: 0n };
-  const value = BigInt(minor);
-  if (value < 0n) current.liabilities -= value;
-  else current.assets += value;
-  totals.set(currency, current);
- }
- return totals;
 }
 
 export type MonthlyTotals = {income: bigint; expense: bigint; transfers: number; categories: Map<string, bigint>};

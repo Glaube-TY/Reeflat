@@ -455,11 +455,15 @@ pub(super) fn references(
             }
             "journal" => {
                 require(v["entryId"] == *key, REF)?;
+                row["truncated"] = json!(!v["nextOffset"].is_null());
+                row["revision"] = v["revision"].clone();
+                row["versionId"] = v["versionId"].clone();
                 row["title"] = json!(references::title(string(&v, "body"), 180));
                 string(&v, "body").into()
             }
             _ => {
                 require(v["capsuleId"] == *key, REF)?;
+                row["truncated"] = json!(!v["nextOffset"].is_null());
                 row["title"] = v["preview"].clone();
                 v.get("body")
                     .unwrap_or(&v["preview"])
@@ -715,14 +719,21 @@ pub(super) fn dispatch(
             json!({"source":"Calendar","items":rows,"more":items.len()>12||!result["nextCursor"].is_null()})
         }
         "journal_list_range" => journal::range(&t, h, ctx, input)?,
-        "journal_search" => read("find", input)?,
-        "journal_read" | "capsules_read" => {
-            let mut result = read(if key == "journal" { "entry" } else { "read" }, input)?;
-            if result["body"].is_string() {
-                result["body"] = json!(clip(string(&result, "body"), 4000))
+        "journal_search" => {
+            let result = read("find", input)?;
+            if result["status"] == "indexing" {
+                let progress = read("index", &json!({}))?;
+                if progress["complete"] == true {
+                    read("find", input)?
+                } else {
+                    result
+                }
+            } else {
+                result
             }
-            result
         }
+        "journal_read" => read("entry", input)?,
+        "capsules_read" => read("read", input)?,
         "capsules_list" => read("list", input)?,
         "journal_attach" => return journal::propose(h, ctx, &t, input, req, now.date()),
         "journal_create" => {
