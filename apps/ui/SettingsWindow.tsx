@@ -24,6 +24,7 @@ export const tabs:SettingsTab[]=[
  {key:"api",title:"settings.section.api",icon:"reeflat-api",page:PluginAPI,group:"settings.accessAndApi"},
  {key:"about",title:"settings.section.about",icon:"reeflat-info",page:About,group:"settings.product"}
 ];
+const groups=[...new Set(tabs.map(tab=>tab.group))];
 const narrow=()=>windowSize().width<=780;
 const navigationKeys=["Home","End","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"];
 export function settingsTab(index:number,key:string,composing:boolean){
@@ -94,20 +95,23 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
   });
  }
  function navigation(){
-  return <View role={narrow()?"group":"tablist"} accessibilityLabel={t("settings.settingsCategories")} style={{width:narrow()?size()-2:railWidth()-1,gap:4,paddingHorizontal:12,paddingVertical:12}}>
-   {tabs.map(({key,icon,title,group},index)=>{
-    const active=()=>key===selected();
-    return <View ref={node=>nodes.set(key,node)} role={narrow()?"button":"tab"} testID={"settings-tab-"+key} accessibilityLabel={t(title)} accessibilityState={{selected:active()}} focusable={narrow()||active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={navigationKeys} onKeyDown={event=>{
-     const next=settingsTab(index,event.key,event.isComposing);
+  function row(tab:SettingsTab,index:number){
+    const {key,icon,title}=tab,active=()=>key===selected();
+    return <View ref={node=>nodes.set(key,node)} role={narrow()?"button":"tab"} testID={"settings-tab-"+key} accessibilityLabel={t(title)} accessibilityState={{selected:active()}} focusable={narrow()||active()} focusVisibleStyle={ring(narrow()?-2:1)} onPress={()=>select(key)} captureKeys={navigationKeys} onKeyDown={event=>{
+     const next=settingsTab(tabs.indexOf(tab),event.key,event.isComposing);
      if(next===undefined)return;
      if(narrow())nodes.get(tabs[next].key)?.focus();else select(tabs[next].key);
-    }} class="flex-row items-center" style={{gap:8,height:narrow()?48:36,marginTop:narrow()&&index&&tabs[index-1].group!==group?8:0,paddingHorizontal:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",backgroundColor:narrow()||active()?theme().surface:"transparent",boxShadow:active()?theme()["card-shadow"]:undefined}} hoverStyle={active()?undefined:{backgroundColor:theme()["button-hover-bg"]}} activeStyle={{backgroundColor:theme()["button-active-bg"]}}>
+    }} class="flex-row items-center" style={{gap:8,height:narrow()?48:36,paddingHorizontal:12,borderTopWidth:narrow()&&index?1:0,borderColor:theme()["border-soft"],borderRadius:narrow()?0:parseFloat(theme()["button-radius"]),borderCurve:"continuous",backgroundColor:active()?theme().surface:"transparent",boxShadow:active()?theme()["card-shadow"]:undefined}} hoverStyle={active()?undefined:{backgroundColor:theme()["button-hover-bg"]}} activeStyle={{backgroundColor:theme()["button-active-bg"]}}>
     <Icon name={icon} color={active()?theme().accent:theme()["tab-text"]}/>
     <Text class="flex-1" style={{numberOfLines:1,textOverflow:"ellipsis",color:active()?theme().text:theme()["tab-text"],fontSize:14,fontWeight:active()?600:400}}>{t(title)}</Text>
     {key==="about"&&available()&&<View style={{width:7,height:7,borderRadius:4,backgroundColor:theme().accent}}/>}
     {narrow()&&<Icon name="reeflat-chevron-right" color={theme()["text-secondary"]}/>}
    </View>;
-   })}
+  }
+  return <View role={narrow()?"group":"tablist"} accessibilityLabel={t("settings.settingsCategories")} style={{width:narrow()?size()-2:railWidth()-1,gap:narrow()?16:4,paddingHorizontal:narrow()?14:12,paddingVertical:12}}>
+   {narrow()?groups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
+    {tabs.filter(tab=>tab.group===group).map(row)}
+   </View>):tabs.map(row)}
   </View>;
  }
  function Panel(props:{tab:SettingsTab}){
@@ -119,9 +123,9 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  }
  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
  content:()=><View role="dialog" style={{flexDirection:narrow()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>
-  {narrow()&&<View class="flex-row items-center" style={{gap:4,height:52,paddingHorizontal:selected()?6:18,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
-   {!!selected()&&<Button variant="icon" label={t("workbench.mobileBack")} icon="reeflat-chevron-left" width={44} height={44} testID="settings-back" bind={node=>back=node} press={()=>select("")}/>}
-   <Text role="header" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
+  {narrow()&&<View class="flex-row items-center" style={{gap:12,height:52,paddingHorizontal:16,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
+   {!!selected()&&<Button variant="icon" label={t("workbench.mobileBack")} icon="reeflat-chevron-left" width={32} height={32} testID="settings-back" bind={node=>back=node} press={()=>select("")}/>}
+   <Text role="header" testID="settings-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
   </View>}
   <View accessibilityElementsHidden={detail()} style={{display:detail()?"none":"flex",pointerEvents:detail()?"none":"auto",flex:narrow()?1:undefined,width:narrow()?size()-2:railWidth(),borderRightWidth:narrow()?0:1,borderColor:theme()["border-soft"]}}>
    <Scroll class="flex-1">{navigation()}</Scroll>

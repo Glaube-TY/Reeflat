@@ -179,7 +179,13 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   expect(app.shows("id:workspace-island")).toBe(false);
   await app.press("id:expand-navigation");
   await app.waitFor("id:workspace-island");
+  const drawer=app.layout("id:workspace-island")!,frame=app.layout("id:workspace-frame")!;
+  expect(drawer.y-frame.y).toBe(8);
+  expect(frame.height-drawer.height).toBe(16);
+  expect(app.shows("id:expand-navigation")).toBe(false);
+  expect(app.layout("id:unread-badge")!.y-app.layout("id:workspace-tools")!.y>=9).toBe(true);
   await app.keyboard.press("escape");
+  await app.waitFor("id:expand-navigation");
   await app.setViewport(1280,800);
   await app.waitFor("id:workspace-island");
   expect(calls.filter(action=>action.endsWith(".write")).length).toBe(writes);

@@ -33,7 +33,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const snapshots=props.snapshots??workbenchReceiver(props.initial),current=snapshots.current,editing=signal(host.params.action==="edit"),fullscreen=signal(false);
  const width=signal(192),draft=signal<(Workspace&{targetId?:string;requestId?:string;baseline:Workbench})|null>(null),name=signal(""),drop=signal(-1);
- const narrow=computed(()=>sidebarLimit(windowSize().width)<minimumSidebar),hidden=computed(()=>narrow()||!current().preferences.workspaceSidebarVisible);
+ const drawerOpen=()=>layerOpen("workspace-popover");
+ const narrow=computed(()=>sidebarLimit(windowSize().width)<minimumSidebar),hidden=computed(()=>narrow()||!current().preferences.workspaceSidebarVisible||drawerOpen());
  const sidebarWidth=computed(()=>Math.max(minimumSidebar,Math.min(width(),sidebarLimit(windowSize().width))));
  const top=()=>props.seed.desktop&&!fullscreen()?titlebarHeight:0;
  const rows=computed(()=>current().workspaces);
@@ -380,7 +381,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  function sidebar(floating:boolean){
 
   return <View testID="workspace-island" style={{width:floating?Math.min(windowSize().width-16,sidebarWidth()):sidebarWidth()-16,
-   height:floating?Math.min(windowSize().height*.8,78+36*(rows().length+(draft()?.id===""?1:0))+(props.seed.browser?40:0)):"100%",
+   height:floating?Math.max(0,windowSize().height-top()-16):"100%",
    paddingHorizontal:6,paddingVertical:8,borderRadius:parseFloat(theme()["popover-radius"]),borderCurve:"continuous",borderWidth:1,
    borderColor:theme()[floating?"popover-border":"border-soft"],backgroundColor:theme().surface,boxShadow:theme()[floating?"popover-shadow":"card-shadow"]}}>
    {props.seed.browser&&ready()&&<View class="flex-row items-center justify-end" style={{paddingRight:8,height:40}}><View><Button icon="reeflat-assistant" variant="icon" label={zh()?"AI 助理":"AI assistant"} bind={node=>assistantButton=node} press={async()=>{if(floating&&layers.top()?.key==="workspace-popover"&&!await layers.dismiss("programmatic"))return;openAssistant();}}/>{badge()>0&&<Text class="absolute" style={{right:0,top:0,color:theme().danger,fontSize:10,pointerEvents:"none"}}>{Math.min(99,badge())}</Text>}</View></View>}
@@ -396,7 +397,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
      </View>)}
     </View>
    </Scroll>
-   <View class="flex-row items-center flex-wrap" style={{paddingTop:8,justifyContent:"space-between",borderTopWidth:1,borderColor:theme()["border-soft"]}}>
+   <View testID="workspace-tools" class="flex-row items-center flex-wrap" style={{paddingTop:floating?14:8,justifyContent:"space-between",borderTopWidth:1,borderColor:theme()["border-soft"]}}>
     <View><Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={()=>settings()}/><RecoveryBadge recovery={props.recovery} current={current}/></View>
     <View tooltip={<Tooltip style={{padding:6,borderRadius:6,backgroundColor:theme()["menu-bg"]}}><Text style={{fontSize:12,color:theme().text}}>{syncLabel()}</Text></Tooltip>}>
      <Button variant="icon" label={syncLabel()} icon="reeflat-sync" bind={node=>syncButton=node} press={()=>settings("sync")}/>
@@ -446,7 +447,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   {props.seed.desktop&&<Titlebar onDeactivate={cancelMove} name={props.seed.spaceName||"Reeflat"} locale={props.locale} assistant={ready()?()=>openAssistant():undefined} assistantBadge={badge()} assistantBind={node=>assistantButton=node} fullscreen={fullscreen.set}/>}
 
   <View testID="workspace-frame" class="flex-1 flex-row">
-   {hidden()?<View class="items-center" style={{width:40,paddingVertical:8}}>
+   {hidden()?<View class="items-center" accessibilityElementsHidden={drawerOpen()} style={{width:40,paddingVertical:8,visibility:drawerOpen()?"hidden":"visible"}}>
     <Button variant="icon" label={t("workspaceSidebar")+" (Alt+B)"} testID="expand-navigation" icon="reeflat-sidebar-expand" bind={node=>expand=node} press={narrow()?popup:toggle}/>
     <View class="flex-1"/>
     <Button variant="icon" label={zh()?"设置":"Settings"} icon="reeflat-settings" bind={node=>settingsButton=node} press={()=>settings()}/>

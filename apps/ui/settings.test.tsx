@@ -837,9 +837,18 @@ test("设置窗口宽度 780 显示分类，781 并排显示详情",async()=>{
    expect(app.accessibility("id:settings-tab-general")?.role).toBe(width===780?"button":"tab");
    const row=app.layout("id:settings-tab-general")!;
    expect(width===780?row.width>=width-80:row.width<width/2).toBe(true);
+   if(width===780){
+    const agent=app.layout("id:settings-tab-agent")!,extensions=app.layout("id:settings-tab-extensions")!;
+    expect(agent.y-row.y-row.height).toBe(0);
+    expect(app.layout("id:settings-tab-data")!.y-extensions.y-extensions.height).toBe(16);
+   }
    await app.press("id:settings-tab-agent");
    await app.waitFor("id:settings-content-agent");
    expect(app.shows("id:settings-back")).toBe(width===780);
+   if(width===780){
+    const back=app.layout("id:settings-back")!,title=app.layout("id:settings-heading")!;
+    expect([back.width,back.height,title.x-back.x-back.width]).toEqual([32,32,12]);
+   }
   }finally{app.dispose();}
  }
 });
